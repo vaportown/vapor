@@ -103,6 +103,20 @@ async fn act(
     if let Some(refused) = crate::http::local_person_refusal(&state, &guard, &headers, peer) {
         return refused;
     }
+    if let HomeRequest::Input { action } = request {
+        if peer.is_none() {
+            return axum::http::StatusCode::FORBIDDEN.into_response();
+        }
+        let reply = crate::session_approval::input::for_screen(state.clone(), action).await;
+        if let Some(refused) = crate::http::local_person_refusal(&state, &guard, &headers, peer) {
+            return refused;
+        }
+        return (
+            [(axum::http::header::CACHE_CONTROL, "no-store")],
+            Json(reply),
+        )
+            .into_response();
+    }
     if let HomeRequest::ShowNeed {
         group,
         block,
@@ -118,10 +132,16 @@ async fn act(
         let reply = crate::rex_link::show_need(&state, group, block, need, seen, pid).await;
         return Json(reply.unwrap_or(HomeReply::Done)).into_response();
     }
-    if let HomeRequest::Look { sessions, rows } = &request {
+    if let HomeRequest::Look {
+        sessions,
+        rows,
+        detail,
+    } = &request
+    {
         // The words go only to the screen that asks.
         let screen = peer.map(|peer| peer.named_by(&headers));
         let view = recent::View {
+            detail: *detail && sessions.len() == 1,
             tiles: sessions.clone(),
             rows: rows.clone(),
             count: 0,
@@ -134,6 +154,8 @@ async fn act(
 
 pub(crate) async fn carry_out(state: &DaemonState, request: HomeRequest) -> HomeReply {
     let result = match request {
+        // Input also requires the originating process, checked in act.
+        HomeRequest::Input { .. } => Err(No::new(Refusal::Failed, "Open this session from Vapor.")),
         HomeRequest::DiskWatch { action } => disk::act(state, action).await,
         HomeRequest::Start {
             key,

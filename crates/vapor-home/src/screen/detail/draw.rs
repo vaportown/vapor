@@ -1,0 +1,496 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+use super::*;
+use crate::dictation::Taps;
+use vapor_proto::home::{Moment, MomentKind};
+
+/// Wrap once per width and update. Each keystroke visits only the visible rows.
+#[derive(Default)]
+pub(super) struct Cache {
+    stamp: Option<(u64, u64, Page, u16)>,
+    rows: Vec<(Tone, String)>,
+}
+
+impl Cache {
+    fn words(&mut self, title: &str, text: &str, width: usize) {
+        if text.is_empty() {
+            return;
+        }
+        if !title.is_empty() {
+            if !self.rows.is_empty() {
+                self.rows.push((Tone::Dim, String::new()));
+            }
+            self.rows.push((Tone::Name, title.to_owned()));
+        }
+        self.rows
+            .extend(wrap(text, width, 0).into_iter().map(|s| (Tone::Text, s)));
+    }
+
+    fn read(&mut self, page: Page, session: &Session, home: &Home, cx: &Cx) {
+        let recent = home.recent(&session.id);
+        // Routine updates elsewhere shouldn't rewrap a long answer.
+        let version = match page {
+            Page::Latest
+                if matches!(session.state, SessionState::Working | SessionState::Done)
+                    && recent
+                        .is_some_and(|r| r.moments.iter().any(|m| m.kind == MomentKind::Said)) =>
+            {
+                0
+            }
+            Page::Activity if session.state != SessionState::NeedsYou => 0,
+            _ => home.version,
+        };
+        let stamp = (version, recent.map_or(0, |r| r.seq), page, cx.width);
+        if self.stamp == Some(stamp) {
+            return;
+        }
+        self.stamp = Some(stamp);
+        self.rows.clear();
+        let width = usize::from(cx.width).saturating_sub(1);
+        let moments = tiles::past(session, recent);
+        let said = moments.iter().rposition(|m| m.kind == MomentKind::Said);
+        let asked = moments.iter().rposition(|m| m.kind == MomentKind::Asked);
+        let moment = |this: &mut Self, title: &str, m: &Moment| {
+            let when = tiles::time(m.at, cx.now, cx.utc_offset);
+            this.words(&format!("{title} · {when}"), &m.text, width);
+        };
+        match page {
+            Page::Latest => {
+                let current = matches!(
+                    session.state,
+                    SessionState::NeedsYou | SessionState::WaitingForUsage { .. }
+                );
+                if current {
+                    if let Some(need) = tiles::need(session, home) {
+                        self.words("Needs you", &need.text, width);
+                        if let Some(detail) = &need.detail {
+                            self.words("", detail, width);
+                        }
+                    } else {
+                        self.words(status(session), &tiles::doing(session, home, cx), width);
+                    }
+                }
+                let start = asked.max(said).map_or(0, |i| i + 1);
+                if let Some(update) = moments[start..]
+                    .iter()
+                    .rfind(|m| m.kind == MomentKind::Update)
+                {
+                    moment(self, "Latest update", update);
+                }
+                if let Some(i) = asked.filter(|_| asked > said) {
+                    moment(self, "You asked", &moments[i]);
+                }
+                if let Some(i) = said {
+                    let label = if asked > said {
+                        "Previous answer"
+                    } else {
+                        "Latest answer"
+                    };
+                    moment(self, label, &moments[i]);
+                } else if !current && !session.summary.is_empty() {
+                    self.words("Summary", &session.summary, width);
+                }
+                if let Some(i) = asked.filter(|_| asked < said) {
+                    moment(self, "You asked", &moments[i]);
+                }
+                if self.rows.is_empty() {
+                    self.words("", "No recorded answer yet.", width);
+                }
+            }
+            Page::History => {
+                self.words("Session", &session.title, width);
+                self.words("", &session.folder, width);
+                if let Some(branch) = &session.branch {
+                    self.words("", branch, width);
+                }
+                if session.state != SessionState::NeedsYou {
+                    self.words("Summary", &session.summary, width);
+                }
+                for chapter in home
+                    .chapters
+                    .iter()
+                    .rev()
+                    .filter(|c| c.session == session.id)
+                {
+                    self.words(
+                        &format!("Chapter {}", chapter.number),
+                        &chapter.title,
+                        width,
+                    );
+                    self.words("", &chapter.summary, width);
+                }
+                for m in moments.iter().rev() {
+                    match m.kind {
+                        MomentKind::Asked => moment(self, "You", m),
+                        MomentKind::Said => moment(self, "Answer", m),
+                        _ => {}
+                    }
+                }
+            }
+            Page::Activity => {
+                for m in moments.iter().rev() {
+                    let label = match m.kind {
+                        MomentKind::Said | MomentKind::Asked => continue,
+                        MomentKind::Update => "Update",
+                        MomentKind::ReasoningSummary => "Thinking summary",
+                        MomentKind::Agent => "Agent",
+                        MomentKind::Edited => "Edit",
+                        MomentKind::Ran => "Command",
+                        MomentKind::Read => "Read",
+                        MomentKind::Used => "Tool",
+                    };
+                    moment(self, label, m);
+                    for line in &m.lines {
+                        self.words("", &line.text, width);
+                    }
+                }
+                if self.rows.is_empty() {
+                    self.words("", "No recorded activity yet.", width);
+                }
+            }
+        }
+    }
+}
+
+fn status(session: &Session) -> &'static str {
+    match session.state {
+        SessionState::Working => "Working",
+        SessionState::NeedsYou => "Needs you",
+        SessionState::WaitingForUsage { .. } => "Waiting for usage",
+        SessionState::Done => "Done",
+        SessionState::Closed => "Closed",
+    }
+}
+
+fn words(tone: Tone, text: impl Into<String>) -> Line {
+    Line::new("content", vec![Piece::new(tone, text)])
+}
+
+fn columns(cols: u16) -> (Margins, Option<Margins>) {
+    if cols < 110 {
+        return (Margins::of(cols), None);
+    }
+    let total = cols.min(164);
+    let left = total * 5 / 8;
+    let from = (cols - total) / 2;
+    (
+        Margins::around(from, left - 4),
+        Some(Margins::around(from + left, total - left - 4)),
+    )
+}
+
+fn sidebar(frame: &mut Frame, margin: Margins, session: &Session, home: &Home, rows: u16) {
+    let width = usize::from(margin.width).saturating_sub(2);
+    let mut lines = vec![Line::heading("details", "Session")];
+    lines.extend(tiles::facts(session, home, width));
+    if session.state != SessionState::NeedsYou && !session.summary.is_empty() {
+        lines.push(Line::blank());
+        lines.push(Line::heading("summary", "Summary"));
+        lines.extend(
+            wrap(&session.summary, width, 0)
+                .into_iter()
+                .take(6)
+                .map(|s| words(Tone::Text, s)),
+        );
+    }
+    let mut chapters = home
+        .chapters
+        .iter()
+        .rev()
+        .filter(|c| c.session == session.id)
+        .peekable();
+    if chapters.peek().is_some() {
+        lines.push(Line::blank());
+        lines.push(Line::heading("chapters", "Chapters"));
+    }
+    for c in chapters.take(usize::from(rows)) {
+        lines.push(words(Tone::Title, format!("{}  {}", c.number, c.title)));
+        lines.extend(
+            few(&c.summary, width, 3)
+                .into_iter()
+                .map(|s| words(Tone::Dim, s)),
+        );
+    }
+    frame.beside(
+        margin,
+        0..rows,
+        Which::Sessions,
+        lines,
+        &mut Scroll::default(),
+    );
+}
+
+impl Screen {
+    pub(super) fn reply_cx(&self) -> Cx {
+        Cx {
+            focused: true,
+            rows: (self.rows / 5).clamp(1, 5),
+            width: columns(self.cols).0.width,
+            ..self.cx(Which::Sessions)
+        }
+    }
+
+    pub(in crate::screen) fn draw_detail(&mut self) {
+        let mut cx = self.reply_cx();
+        let (margin, side) = columns(self.cols);
+        let mut frame = Frame::empty(self.cols);
+        let reader = self.replies.reader.as_mut().unwrap();
+        let session = self.home.session(&reader.id);
+        let draft = &self.replies.drafts[&reader.id];
+        cx.focused = draft.pending.is_none();
+        let voice = &self.replies.voice;
+        let narrow = margin.width < 46;
+        let mut header = vec![Piece::tap(
+            Tone::Dim,
+            if narrow { " ‹ Back " } else { " Esc Back " },
+            "back",
+        )];
+        let mut rex = Vec::new();
+        let mut head = vec![];
+        if let Some(s) = session {
+            header.push(Piece::new(Tone::Title, format!("  {}", s.title)));
+            if matches!(s.place, Place::Rex { .. }) && s.state != SessionState::Closed {
+                rex.push(Piece::tap(
+                    Tone::Text,
+                    if narrow {
+                        " Rex "
+                    } else {
+                        " Ctrl+R Open in Rex "
+                    },
+                    "rex",
+                ));
+            }
+            head.push(Line::new("session", header).right(rex));
+            let login = self
+                .home
+                .usage
+                .logins
+                .iter()
+                .find(|l| Some(&l.id) == s.login.as_ref());
+            let name = login.map_or(s.client.name(), |l| &l.name);
+            let model = format!("{} · {}", tiles::model(s), name);
+            head.push(
+                Line::new("model", vec![Piece::new(Tone::Dim, model)]).right(vec![
+                    tiles::sign(s, &self.home),
+                    Piece::new(Tone::Text, format!(" {}", status(s))),
+                ]),
+            );
+            reader.cache.read(reader.page, s, &self.home, &cx);
+            if let Some(side) = side {
+                sidebar(&mut frame, side, s, &self.home, self.rows);
+            }
+        } else {
+            header.push(Piece::new(Tone::Caution, " Session closed"));
+            head.push(Line::new("session", header));
+            reader.cache = Cache::default();
+        }
+        let field = voice.shown(&draft.field);
+        let mut input =
+            field
+                .as_ref()
+                .unwrap_or(&draft.field)
+                .lines("reply", "Reply to this session…", &cx);
+        let timing = session.and_then(|s| reader.timing(s));
+        let question = session.and_then(|s| tiles::need(s, &self.home));
+        let available = self.away.is_none() && !self.missed;
+        let notice = if self.paste_notice.is_some() {
+            "Paste interrupted"
+        } else if !available {
+            "Offline. Draft kept."
+        } else if let Some(p) = &draft.pending {
+            match p.phase {
+                Some(Phase::Queued) => "Queued for the next turn",
+                Some(Phase::OutcomeUnknown) => "Unconfirmed. Check Rex first.",
+                _ => "Sending…",
+            }
+        } else if !draft.note.is_empty() {
+            &draft.note
+        } else if !draft.field.text().trim().is_empty()
+            && !session_input::valid_text(draft.field.text().trim())
+        {
+            correction(draft.field.text().trim())
+        } else if session.is_none() || session.is_some_and(|s| s.state == SessionState::Closed) {
+            "Session closed. Draft kept."
+        } else if session.is_some_and(|s| s.state == SessionState::NeedsYou) {
+            "Reply after the request."
+        } else if timing.is_none() {
+            if reader.query.is_some() {
+                "Checking session…"
+            } else {
+                "Reply unavailable. Open the pane."
+            }
+        } else if timing == Some(Timing::Queue) {
+            "Queue for the next turn"
+        } else {
+            "Reply"
+        };
+        let mut buttons = vec![];
+        if let Some(now) = voice.now() {
+            let taps = Taps {
+                speak: "speak".into(),
+                cancel: "back".into(),
+                enter: "send".into(),
+            };
+            let keys = voice.keys(&now, "↵", "finish", taps);
+            let line = fit::line(voice.head(&now), keys, cx.width);
+            input.push(line);
+            if let Some(note) = now.note {
+                input.splice(
+                    0..0,
+                    few(&note, usize::from(cx.width), 3)
+                        .into_iter()
+                        .map(|s| words(Tone::Caution, s)),
+                );
+            }
+        } else {
+            if self.paste_notice.is_some() {
+                buttons.push(Piece::tap(Tone::Text, " Esc Review ", "review-paste"));
+            } else if let Some(p) = &draft.pending {
+                buttons.push(Piece::tap(
+                    Tone::Text,
+                    if narrow { " Check " } else { " Ctrl+L Check " },
+                    "check",
+                ));
+                if p.phase == Some(Phase::Queued) {
+                    buttons.push(Piece::tap(
+                        Tone::Text,
+                        if narrow {
+                            " Cancel "
+                        } else {
+                            " Ctrl+X Cancel "
+                        },
+                        "cancel",
+                    ));
+                } else if p.phase == Some(Phase::OutcomeUnknown) && p.checks >= 4 {
+                    buttons.push(Piece::tap(
+                        Tone::Text,
+                        if narrow {
+                            " New reply "
+                        } else {
+                            " Ctrl+N New reply "
+                        },
+                        "new",
+                    ));
+                }
+            } else {
+                if voice.hears() {
+                    buttons.push(Piece::tap(
+                        Tone::Text,
+                        if narrow { " Voice " } else { " F2 Voice " },
+                        "speak",
+                    ));
+                }
+                if available && question.is_some() {
+                    buttons.push(Piece::tap(
+                        Tone::On,
+                        if narrow {
+                            " Review request "
+                        } else {
+                            " Ctrl+G Review request "
+                        },
+                        "question",
+                    ));
+                } else if available && let Some(timing) = timing {
+                    if session.is_some_and(|s| reader.steer(s)) {
+                        buttons.push(Piece::tap(
+                            Tone::Text,
+                            if narrow { " Steer " } else { " Ctrl+S Steer " },
+                            "steer",
+                        ));
+                    }
+                    let label = if timing == Timing::Queue {
+                        " ↵ Queue "
+                    } else {
+                        " ↵ Send "
+                    };
+                    buttons.push(Piece::tap(
+                        if draft.field.is_empty() {
+                            Tone::Dim
+                        } else {
+                            Tone::On
+                        },
+                        label,
+                        "send",
+                    ));
+                }
+            }
+            let wide_note = buttons.iter().map(Piece::width).sum::<usize>() + notice.len() + 2
+                > usize::from(cx.width);
+            if wide_note && !buttons.is_empty() && self.rows >= 10 {
+                input.insert(0, words(Tone::Caution, notice));
+                input.push(Line::new("buttons", Vec::new()).right(buttons));
+            } else {
+                input
+                    .push(Line::new("buttons", vec![Piece::new(Tone::Dim, notice)]).right(buttons));
+            }
+        }
+        let bottom = self.rows.saturating_sub(input.len() as u16);
+        let top = bottom.min(head.len() as u16 + 1);
+        reader.height = usize::from(bottom - top);
+        reader.lines = reader.cache.rows.len();
+        reader.scroll(0);
+        let pages = [
+            (Page::Latest, "Latest", "latest"),
+            (Page::History, "History", "history"),
+            (Page::Activity, "Activity", "activity"),
+        ];
+        let compact = cx.width < 35;
+        let tabs = pages.map(|(page, label, tap)| {
+            let label = if compact && page == Page::Activity {
+                "Log"
+            } else {
+                label
+            };
+            let tone = if reader.page == page {
+                Tone::On
+            } else {
+                Tone::Dim
+            };
+            Piece::tap(
+                tone,
+                if compact {
+                    format!("{label} ")
+                } else {
+                    format!(" {label} ")
+                },
+                tap,
+            )
+        });
+        let mut navigation = Vec::new();
+        if reader.lines > reader.height {
+            navigation.push(Piece::tap(Tone::Text, " ↑ ", "previous"));
+            if !narrow {
+                navigation.push(Piece::new(
+                    Tone::Dim,
+                    format!(
+                        "{}–{} / {}",
+                        reader.offset + 1,
+                        (reader.offset + reader.height).min(reader.lines),
+                        reader.lines
+                    ),
+                ));
+            }
+            navigation.push(Piece::tap(Tone::Text, " ↓ ", "next"));
+        }
+        head.push(Line::new("pages", tabs.into()).right(navigation));
+        let mut add = |y, line| frame.foot(Region::Main, margin, y, (Which::Sessions, line));
+        for (y, line) in (0..top).zip(head) {
+            add(y, line);
+        }
+        for (y, (tone, text)) in (top..bottom).zip(reader.cache.rows.iter().skip(reader.offset)) {
+            add(y, words(*tone, text));
+        }
+        for (y, line) in (bottom..self.rows).zip(input) {
+            add(y, line);
+        }
+        let last = std::mem::replace(&mut self.frame, frame);
+        let sessions = session.into_iter().map(|s| s.id.clone()).collect();
+        self.watch(InView {
+            sessions,
+            rows: Vec::new(),
+            detail: true,
+        });
+        self.replaced(last);
+    }
+}

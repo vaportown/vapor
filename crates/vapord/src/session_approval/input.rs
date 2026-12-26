@@ -8,6 +8,7 @@ use super::*;
 use axum::http::Uri;
 use vapor_proto::{
     LeaseToken,
+    home::{HomeReply, Refusal as Why, SessionInput},
     selection_effects::{SelectionPresence, request_id},
     session_input::*,
 };
@@ -220,6 +221,95 @@ enum Action {
     Receive(ReceiveInput),
     Settle(SettleInput),
 }
+enum Output {
+    Available(Availability),
+    Delivery(Receipt),
+    Claim(Option<ClaimedInput>),
+}
+
+impl IntoResponse for Output {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Available(value) => answer(value),
+            Self::Delivery(value) => answer(value),
+            Self::Claim(value) => answer(value),
+        }
+    }
+}
+
+fn check(
+    state: &DaemonState,
+    db: &VaporStore,
+    key: &InputKey,
+    cancel: bool,
+) -> Result<Receipt, Error> {
+    if key.subject.host_id != state.host_id().0
+        || !request_id(&key.request_id)
+        || !key.subject.valid()
+    {
+        return Err(Error::BAD_REQUEST);
+    }
+    db.input_status(key, DaemonState::now_secs(), cancel)
+        .map_err(storage)
+}
+
+fn send_action(send: SendInput) -> Result<(String, Action), Error> {
+    if !valid_text(&send.text)
+        || !request_id(&send.request_id)
+        || match send.timing {
+            Timing::Steer => !send.steer_turn.as_deref().is_some_and(request_id),
+            _ => send.steer_turn.is_some(),
+        }
+    {
+        return Err(Error::BAD_REQUEST);
+    }
+    Ok((send.target.subject.session_id.clone(), Action::Send(send)))
+}
+
+// [sessions.open] Resolve a row only when reading. A send must carry the
+// precise target that the screen offered, even if that row has since moved.
+pub(crate) async fn for_screen(state: DaemonState, request: SessionInput) -> HomeReply {
+    let result = crate::blocking::run(move || {
+        if state.event_log().is_closing() {
+            return Err(Error::SERVICE_UNAVAILABLE);
+        }
+        let db = state
+            .vapor_store()
+            .map_err(|_| Error::SERVICE_UNAVAILABLE)?;
+        let (wrapper, action) = match request {
+            SessionInput::Check { key, cancel } => {
+                return check(&state, &db, &key, cancel).map(Output::Delivery);
+            }
+            SessionInput::Read { session } => {
+                let task = state.get_task(&session).ok_or(Error::NOT_FOUND)?;
+                let (subject, _) = binding(&state, &task)?;
+                (subject.session_id.clone(), Action::Read(subject))
+            }
+            SessionInput::Send { input } => send_action(*input)?,
+        };
+        let id = state
+            .task_id_for_session(&wrapper)
+            .ok_or(Error::NOT_FOUND)?;
+        dispatch(&state, &db, &id, wrapper, action, None)
+    })
+    .await
+    .unwrap_or(Err(Error::SERVICE_UNAVAILABLE));
+    match result {
+        Ok(Output::Available(offer)) => HomeReply::Input {
+            offer: Box::new(offer),
+        },
+        Ok(Output::Delivery(receipt)) => HomeReply::Delivery { receipt },
+        Err(Error::NOT_FOUND | Error::CONFLICT | Error::BAD_REQUEST) => HomeReply::Refused {
+            why: Why::Changed,
+            say: "Check the session before sending a reply.".into(),
+        },
+        _ => HomeReply::Refused {
+            why: Why::Failed,
+            say: "Couldn’t confirm delivery. Check the session in Rex.".into(),
+        },
+    }
+}
+
 async fn handle(
     State(state): State<DaemonState>,
     Extension(guard): Extension<Arc<Guard>>,
@@ -251,34 +341,13 @@ async fn handle(
         let (wrapper, action) = match op.as_str() {
             "status" | "cancel" => {
                 let key: InputKey = decode(&body)?;
-                if key.subject.host_id != state.host_id().0
-                    || !request_id(&key.request_id)
-                    || !key.subject.valid()
-                {
-                    return Err(Error::BAD_REQUEST);
-                }
-                let receipt = db
-                    .input_status(&key, DaemonState::now_secs(), op == "cancel")
-                    .map_err(storage)?;
-                return Ok(answer(receipt));
+                return Ok(answer(check(&state, &db, &key, op == "cancel")?));
             }
             "read" => {
                 let s: Subject = decode(&body)?;
                 (s.session_id.clone(), Action::Read(s))
             }
-            "send" => {
-                let send: SendInput = decode(&body)?;
-                if !valid_text(&send.text)
-                    || !request_id(&send.request_id)
-                    || match send.timing {
-                        Timing::Steer => !send.steer_turn.as_deref().is_some_and(request_id),
-                        _ => send.steer_turn.is_some(),
-                    }
-                {
-                    return Err(Error::BAD_REQUEST);
-                }
-                (send.target.subject.session_id.clone(), Action::Send(send))
-            }
+            "send" => send_action(decode(&body)?)?,
             "receive" | "settle" => {
                 let Writer::Wrapper { session } = &writer else {
                     return Err(Error::FORBIDDEN);
@@ -309,13 +378,20 @@ async fn handle(
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.strip_prefix("Bearer "))
             .ok_or(Error::FORBIDDEN)?;
-        let result = dispatch(&state, &db, &id, wrapper, action, caller, bearer)?;
+        let result = dispatch(
+            &state,
+            &db,
+            &id,
+            wrapper,
+            action,
+            caller.map(|pid| (pid, bearer)),
+        )?;
         if guard.authenticated_writer(&headers, peer).ok() != Some(writer)
             || state.event_log().is_closing()
         {
             return Err(Error::FORBIDDEN);
         }
-        Ok(result)
+        Ok(result.into_response())
     })
     .await
     .unwrap_or(Err(Error::SERVICE_UNAVAILABLE))
@@ -327,9 +403,8 @@ fn dispatch(
     id: &str,
     wrapper: String,
     action: Action,
-    caller: Option<u32>,
-    bearer: &str,
-) -> Result<Response, Error> {
+    caller: Option<(u32, &str)>,
+) -> Result<Output, Error> {
     if state.event_log().is_closing() {
         return Err(Error::SERVICE_UNAVAILABLE);
     }
@@ -352,7 +427,7 @@ fn dispatch(
         .with_approval_task(id, |task| {
             let (subject, pid) = binding(state, task)?;
             if subject.session_id != wrapper
-                || caller.is_some_and(|p| p != pid)
+                || caller.is_some_and(|(p, _)| p != pid)
                 || task.account_id.as_ref() != Some(&lease.account_id)
                 || task.provider != lease.provider
             {
@@ -374,6 +449,7 @@ fn dispatch(
                 })
                 .ok_or(Error::NOT_FOUND)?;
             if let Action::Receive(p) = &action {
+                let (_, bearer) = caller.ok_or(Error::FORBIDDEN)?;
                 // Reject late polls before a stale child can change the registered
                 // recipient or spend a new turn.
                 if p.poll == 0
@@ -482,7 +558,7 @@ impl Offer {
         task: &TaskRecord,
         action: Action,
         now: u64,
-    ) -> Result<Response, Error> {
+    ) -> Result<Output, Error> {
         let available =
             task.attention.is_none() && matches!(task.state, TaskState::Working | TaskState::Idle);
         let fresh = self.fresh();
@@ -509,7 +585,7 @@ impl Offer {
                 if !available || !fresh || subject != self.target.subject {
                     return Err(Error::NOT_FOUND);
                 }
-                Ok(answer(Availability {
+                Ok(Output::Available(Availability {
                     target: self.target.clone(),
                     prompt_revision: self.prompt_revision,
                     idle: self.idle && !self.waiting,
@@ -533,7 +609,7 @@ impl Offer {
                     });
                     self.steer_turn = None;
                 }
-                Ok(answer(receipt))
+                Ok(Output::Delivery(receipt))
             }
             Action::Send(send) => {
                 if !available
@@ -551,7 +627,7 @@ impl Offer {
                         self.reply = Some(send.request_id);
                     }
                 }
-                Ok(answer(receipt))
+                Ok(Output::Delivery(receipt))
             }
             Action::Receive(p) => {
                 // The serial wrapper finishes any previous turn in hand before it
@@ -582,9 +658,9 @@ impl Offer {
                             },
                         )
                         .map_err(storage)?;
-                        return Ok(answer(None::<ClaimedInput>));
+                        return Ok(Output::Claim(None));
                     }
-                    return Ok(answer(Some(ClaimedInput {
+                    return Ok(Output::Claim(Some(ClaimedInput {
                         instance: self.target.instance.clone(),
                         binding: p.binding,
                         request_id: send.request_id,
@@ -593,7 +669,7 @@ impl Offer {
                     })));
                 }
                 if !self.idle || !self.waiting {
-                    return Ok(answer(None::<ClaimedInput>));
+                    return Ok(Output::Claim(None));
                 }
                 let claim = db
                     .claim_input(&self.target, &p.binding, now)
@@ -604,7 +680,7 @@ impl Offer {
                 }
                 self.waiting = claim.is_some();
                 self.idle = claim.is_none();
-                Ok(answer(claim))
+                Ok(Output::Claim(claim))
             }
             Action::Settle(done) => {
                 let receipt = db.settle_input(&self.target, &done).map_err(storage)?;
@@ -616,7 +692,7 @@ impl Offer {
                 {
                     self.claimed_prompt = None;
                 }
-                Ok(answer(receipt))
+                Ok(Output::Delivery(receipt))
             }
         }
     }
@@ -664,11 +740,10 @@ pub(crate) async fn test_prompt(
             &id,
             session,
             Action::Receive(claim),
-            Some(pid),
-            &wrapper,
+            Some((pid, &wrapper)),
         )
         .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.into_response().status(), StatusCode::OK);
     })
     .await
     .unwrap();
@@ -759,7 +834,11 @@ mod tests {
         let call = |op: &str, actor: &str, data: &Value| {
             let app = router.clone();
             let pointer = if actor == person { 1 } else { pid };
-            let path = format!("/v2/session-input/{op}");
+            let path = if op == "home" {
+                vapor_proto::home::ACT.to_owned()
+            } else {
+                format!("/v2/session-input/{op}")
+            };
             let request = Request::post(path)
                 .extension(ConnectInfo(Peer::Process(pointer)))
                 .header("host", "127.0.0.1:7845")
@@ -795,6 +874,29 @@ mod tests {
         let (code, offered) = call("read", person, &subject).await;
         assert_eq!(code, StatusCode::OK);
         assert_eq!(offered["idle"], false);
+        // [sessions.open] The screen resolves the row, not its shared title.
+        // It and the local input route see the same target and receipts.
+        let home = |action: Value| json!({"do":"input","action":action});
+        let read = home(json!({"kind":"read","session":task_b.id}));
+        assert_ne!(call("home", &second, &read).await.0, StatusCode::OK);
+        let (code, result) = call("home", person, &read).await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(result["offer"], offered);
+        let key = json!({"subject":subject,"request_id":"ba".repeat(16)});
+        let input = json!({"request_id":key["request_id"], "target":offered["target"],
+            "text":"Read the second example","prompt_revision":1,"timing":"queue"});
+        let send = home(json!({"kind":"send","input":input}));
+        assert_ne!(call("home", &second, &send).await.0, StatusCode::OK);
+        let (code, queued) = call("home", person, &send).await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(queued["receipt"]["phase"], "queued");
+        assert_eq!(call("status", person, &key).await.1, queued["receipt"]);
+        let cancel = home(json!({"kind":"check","cancel":true,"key":key}));
+        assert_eq!(
+            call("home", person, &cancel).await.1["receipt"]["phase"],
+            "cancelled"
+        );
+        assert_eq!(call("status", person, &key).await.1["phase"], "cancelled");
         let id = "a".repeat(32);
         assert_eq!(offered["prompt_revision"], 1);
         let turn = "7".repeat(32);

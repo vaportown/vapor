@@ -13,7 +13,13 @@ Run `vapor` in Rex to open the screen. Press Ctrl+F to search, or `/` while a se
 
 At an empty prompt, press Up to bring back a prompt that you sent from this screen. Up again goes further back, and Down returns to newer ones and to the empty prompt. Enter starts it with the model in the heading.
 
-Press Enter on a session to open its pane. If it has no saved conversation, press Tab until the list shows the closed sessions, select it, and press Enter to put its request back in the prompt. Check the request, client, and folder before pressing Enter again to start it. `vapor sessions resume <id>` requires a saved conversation.
+Tap a live session or press Enter to read the latest answer. Scroll with the wheel, Page Up, or Page Down. Tab switches between the answer, history, and activity. Press Esc to go back. Each session keeps its draft until you close Vapor.
+
+Type a reply and press Enter. At an idle prompt, the agent receives it on its next poll. While the agent works, Enter queues the reply for the next turn. Choose **Steer** to change the current Codex turn when it offers that action. Choose **Review request** to answer a pending question under **Needs you**.
+
+Use one line of up to 500 UTF-8 bytes. Press Ctrl+R to open the pane in Rex for longer messages, commands, or text containing `@`. If delivery is uncertain, choose **Check** to look up the same message before writing another one.
+
+If a closed session has no saved conversation, press Tab until the list shows the closed sessions, select it, and press Enter to put its request back in the prompt. Check the request, client, and folder before pressing Enter again to start it. `vapor sessions resume <id>` requires a saved conversation.
 
 A session that you start by hand takes its title from the first line of your first request, with keys and passwords removed. Its client’s own title or its first chapter replaces it. A name that you give the session stays.
 

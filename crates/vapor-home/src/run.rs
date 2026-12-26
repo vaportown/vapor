@@ -496,6 +496,9 @@ fn drive_loop<'a>(
         parts[Which::Setup as usize] = Box::new(FirstRun::new(computer, wake));
     }
     let mut screen = Screen::new(parts, saved, options.block.clone());
+    if options.voice {
+        screen.reply_voice(voice(), options.motion);
+    }
     let layout_dir = options.saved.as_deref().and_then(|path| path.parent());
     if let Some(dir) = layout_dir {
         let (style, keep_model) = crate::appearance::Style::read(dir).unwrap_or_default();
@@ -2005,7 +2008,7 @@ mod tests {
             (4_000, Event::Daemon(1, FromDaemon::Restart)),
         ];
         let (ended, played) = play_until(&Options::default(), events, 600_000, &[]);
-        let opens = |r: &HomeRequest| matches!(r, HomeRequest::Open { .. });
+        let opens = |r: &HomeRequest| matches!(r, HomeRequest::Look { detail: true, .. });
         assert!(played.requests.iter().any(opens), "{:?}", played.requests);
         assert_eq!(ended, Ended::Exit(Exit::Restart), "{}", played.shown);
     }
@@ -2511,7 +2514,11 @@ mod tests {
         let opens = |at| {
             let mut requests = play(13_500, Some((at, there))).requests.into_iter();
             requests.find_map(|request| match request {
-                HomeRequest::Open { session, .. } => Some(session),
+                HomeRequest::Look {
+                    detail: true,
+                    sessions,
+                    ..
+                } => sessions.into_iter().next(),
                 _ => None,
             })
         };

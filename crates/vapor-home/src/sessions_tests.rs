@@ -494,14 +494,14 @@ fn the_last_row_has_the_title_that_its_own_row_cuts() {
         let Foot { left, right } = part.foot(&home, &cx);
         fit::line(left, right, width).text()
     };
-    let whole = "working · Claude B · Opus high  Enter open";
+    let whole = "working · Claude B · Opus high  Enter details";
     assert_eq!(foot("s0", None, 50), whole);
-    let cut = "Split billing into its own service  Enter open";
+    let cut = "Split billing into its own service  Enter details";
     assert_eq!(foot("s7", None, 50), cut);
-    let wide = "working · Claude B · Fable max with Ultra · /src/api  Enter open";
+    let wide = "working · Claude B · Fable max with Ultra · /src/api  Enter details";
     assert_eq!(foot("s7", None, 75), wide);
     // The preview has it, too.
-    let beside = "Claude B · Fable max with Ultra  Enter open";
+    let beside = "Claude B · Fable max with Ultra  Enter details";
     assert_eq!(foot("s7", Some((44, 37)), 50), beside);
 }
 
@@ -523,14 +523,14 @@ fn the_last_row_says_what_a_chapter_is_about() {
         fit::line(left, right, width).text()
     };
     let about = "The retry starts before the lock is released.";
-    assert_eq!(foot(&home, 75), format!("{about}  Enter open"));
+    assert_eq!(foot(&home, 75), format!("{about}  Enter details"));
     // Its row has only the title here, so the words stay as long as they fit.
     assert_eq!(foot(&home, 50), format!("{about}  ↵"));
     assert_eq!(foot(&home, 30), "The retry starts before th…  ↵");
     for chapter in &mut home.chapters {
         chapter.summary.clear();
     }
-    assert_eq!(foot(&home, 50), "Fix the race  Enter open");
+    assert_eq!(foot(&home, 50), "Fix the race  Enter details");
 }
 
 // [screen.widths]
@@ -881,21 +881,15 @@ fn the_chat_of_an_archived_mission_is_among_the_closed_sessions() {
 }
 
 #[test]
-fn enter_opens_the_pane() {
+fn enter_opens_the_details_including_sessions_outside_rex() {
     let mut home = busy();
     let mut part = opened(&home);
-    let open = |id: &str| HomeRequest::Open {
-        session: id.into(),
-        from: None,
-    };
     let did = press(&mut part, &home, &[Code::Down, Code::Enter]);
-    assert_eq!(asks(&did), Some(&open("s1")));
-    // No pane shows this one, so the line says where it runs.
+    assert_eq!(did, Did::And(Then::Detail("s1".into())));
     part.at = Item::Session("s12".into());
     part.show = Show::Working;
     let did = press(&mut part, &home, &[Code::Enter]);
-    let words = "This session runs outside Rex, in /src/ops.".to_owned();
-    assert_eq!(did, Did::And(Then::Say(words)));
+    assert_eq!(did, Did::And(Then::Detail("s12".into())));
 
     // The rows move, and the highlight stays on its session.
     let mut part = opened(&home);

@@ -4,7 +4,9 @@ Press F2 on Vapor's screen and speak. The words appear in the prompt, where you 
 
 F2 also works under **Needs you**, in the field of **Other…** and of a question without choices. Enter sends the answer after the last words, and only to the request that you read.
 
-After Enter, the session starts once the last words are there. What you type or paste until then begins the next prompt. If the recognizer fails, nothing starts, and the words stay in the prompt for you to read.
+For a new prompt, Enter starts the session once the last words are there. What you type or paste until then begins the next prompt. If the recognizer fails, nothing starts, and the words stay in the prompt for you to read.
+
+In a [live session](prompt-history.md), press F2 to dictate a reply. Press Enter to finish dictating. Read the text and make any corrections, then press Enter again to send or queue the reply.
 
 ## What listens
 

@@ -135,6 +135,7 @@ impl Bed {
 pub(in crate::home) fn view(tiles: &[&str], rows: &[&str]) -> View {
     let own = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect();
     View {
+        detail: false,
         tiles: own(tiles),
         rows: own(rows),
         count: 0,
@@ -1253,7 +1254,12 @@ async fn only_the_person_can_look() {
     };
     let look = |token| {
         let (sessions, rows) = (vec!["a".to_owned()], vec!["b".to_owned()]);
-        let look = serde_json::to_vec(&HomeRequest::Look { sessions, rows }).unwrap();
+        let look = serde_json::to_vec(&HomeRequest::Look {
+            sessions,
+            rows,
+            detail: false,
+        })
+        .unwrap();
         ask(Request::post(ACT), token, Body::from(look))
     };
     let feed = Request::get(format!("{FEED}?format={FORMAT}"));
@@ -1261,7 +1267,12 @@ async fn only_the_person_can_look() {
     let id = feed.headers()["x-vapor-feed"].to_str().unwrap().to_owned();
     let numbered = async |number: u64, sessions| {
         let rows = Vec::new();
-        let body = serde_json::to_vec(&HomeRequest::Look { sessions, rows }).unwrap();
+        let body = serde_json::to_vec(&HomeRequest::Look {
+            sessions,
+            rows,
+            detail: false,
+        })
+        .unwrap();
         let request = Request::post(ACT).header("x-vapor-look", format!("{id}.{number}"));
         let response = ask(request, "fixture", Body::from(body)).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
@@ -1333,4 +1344,27 @@ async fn visible_work_shows_recent_output_once_and_stops_at_turn_end() {
     touch(&bed.state);
     assert!(screen.next().await);
     assert!(screen.home.live.is_empty());
+}
+
+// [sessions.open] Pinning and leaving change the amount read even when
+// the file and selected session haven't changed.
+#[tokio::test(start_paused = true)]
+async fn session_detail_reads_the_whole_answer_only_while_pinned() {
+    let bed = Bed::new().await;
+    let message = format!("{}End of the answer", "line of text\n".repeat(640));
+    bed.append(&format!(".claude/projects/-work-api/{TALK}.jsonl"),
+        &json!({"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":message}]}}));
+    let mut screen = Screen::open(&bed, None).await;
+    bed.look(None, &["a"]);
+    assert!(screen.next().await);
+    let preview = screen.words("a").last().unwrap().to_string();
+    assert!(preview.ends_with('…'));
+    let mut detail = view(&["a"], &[]);
+    detail.detail = true;
+    bed.state.home_signal().looks.update(None, detail, None);
+    assert!(screen.next().await);
+    assert_eq!(screen.words("a"), ["One", message.as_str()]);
+    bed.look(None, &["a"]);
+    assert!(screen.next().await);
+    assert_eq!(screen.words("a"), ["One", preview.as_str()]);
 }

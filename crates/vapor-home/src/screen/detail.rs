@@ -1,0 +1,579 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! [sessions.open] A pinned session has its own text cursor. Nothing typed
+//! here reaches the launcher, even if the row disappears while editing.
+
+use super::*;
+use crate::cursor::{Field, Typed};
+use crate::dictation::{self, Dictation, End};
+use crate::tiles;
+use crate::voice::{State, Voice};
+use vapor_proto::home::{Client, Place, Refusal, Session, SessionInput};
+use vapor_proto::session_input::{self, Availability, InputKey, Phase, SendInput, Timing};
+
+mod draw;
+
+#[derive(Default)]
+pub(super) struct Replies {
+    reader: Option<Reader>,
+    drafts: HashMap<String, Draft>,
+    pub(super) voice: Dictation,
+}
+
+#[derive(Default)]
+struct Draft {
+    field: Field,
+    note: String,
+    pending: Option<Pending>,
+}
+
+struct Pending {
+    key: InputKey,
+    phase: Option<Phase>,
+    checks: u8,
+}
+
+#[derive(Default)]
+struct Reader {
+    id: String,
+    page: Page,
+    offset: usize,
+    height: usize,
+    lines: usize,
+    offer: Option<Box<Availability>>,
+    changed: Option<Since>,
+    query: Option<u64>,
+    next: Option<u64>,
+    cache: draw::Cache,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Page {
+    #[default]
+    Latest,
+    History,
+    Activity,
+}
+
+impl Reader {
+    fn select(&mut self, page: Page) {
+        self.page = page;
+        self.offset = 0;
+    }
+
+    fn scroll(&mut self, by: isize) {
+        self.offset = self
+            .offset
+            .saturating_add_signed(by)
+            .min(self.lines.saturating_sub(self.height));
+    }
+
+    fn timing(&self, session: &Session) -> Option<Timing> {
+        let offer = self.offer.as_ref()?;
+        match session.state {
+            SessionState::Working if !offer.idle => Some(Timing::Queue),
+            SessionState::Done if offer.idle => Some(Timing::Reply),
+            _ => None,
+        }
+    }
+
+    fn steer(&self, session: &Session) -> bool {
+        self.timing(session) == Some(Timing::Queue)
+            && self
+                .offer
+                .as_ref()
+                .is_some_and(|offer| offer.steer_turn.is_some())
+    }
+}
+
+impl Replies {
+    pub(super) fn open(&self) -> bool {
+        self.reader.is_some()
+    }
+
+    pub(super) fn editing(&self) -> bool {
+        self.reader
+            .as_ref()
+            .is_some_and(|r| !self.drafts[&r.id].field.is_empty())
+    }
+
+    pub(super) fn wake_at(&self) -> Option<u64> {
+        self.reader.as_ref()?.next
+    }
+
+    pub(super) fn shown(&mut self, ms: u64) {
+        if let Some(since) = self.reader.as_mut().and_then(|r| r.changed.as_mut()) {
+            since.show(ms);
+        }
+    }
+
+    pub(super) fn disconnected(&mut self) {
+        if let Some(reader) = &mut self.reader {
+            reader.offer = None;
+            reader.cache = draw::Cache::default();
+            reader.query = None;
+            reader.next = Some(0);
+        }
+    }
+
+    pub(super) fn note(&mut self, id: &str, words: String) {
+        if let Some(draft) = self.drafts.get_mut(id) {
+            draft.note = words;
+        }
+    }
+
+    pub(super) fn paste(&mut self, text: &str) -> bool {
+        let Some(reader) = &self.reader else {
+            return false;
+        };
+        let draft = self.drafts.get_mut(&reader.id).unwrap();
+        if draft.pending.is_some() {
+            return true;
+        }
+        draft.note.clear();
+        if !self.voice.paste(text) {
+            self.voice.stop(&mut draft.field);
+            if !draft.field.paste(text) {
+                draft.note = "Paste too long. Shorten it and try again.".into();
+            }
+        }
+        true
+    }
+
+    pub(super) fn hush(&mut self) -> bool {
+        let Some(reader) = &self.reader else {
+            return false;
+        };
+        self.voice
+            .hush(&mut self.drafts.get_mut(&reader.id).unwrap().field)
+    }
+
+    pub(super) fn hear(&mut self) {
+        let Some(reader) = &self.reader else { return };
+        let draft = self.drafts.get_mut(&reader.id).unwrap();
+        match self.voice.hear(&mut draft.field) {
+            Some(End::Failed(words)) => draft.note = words,
+            Some(End::Over) => draft.note = "Review your reply before sending.".into(),
+            Some(End::Full(later) | End::Send(later)) => {
+                dictation::write(&mut draft.field, later);
+                draft.note = "Review your reply before sending.".into();
+            }
+            _ => {}
+        }
+    }
+
+    // A late answer belongs to the original request, never the current row.
+    pub(super) fn receive(&mut self, number: u64, action: SessionInput, reply: HomeReply, ms: u64) {
+        let active = self.reader.as_mut().filter(|r| r.query == Some(number));
+        if let Some(reader) = active {
+            reader.query = None;
+            reader.next = Some(ms + 2_000);
+            if let SessionInput::Read { session } = &action {
+                let next = match reply {
+                    HomeReply::Input { offer }
+                        if offer.target.subject.task_id == *session && *session == reader.id =>
+                    {
+                        Some(offer)
+                    }
+                    _ => None,
+                };
+                if reader.offer != next {
+                    if reader.offer.is_some()
+                        && next.is_some()
+                        && let Some(draft) = self.drafts.get_mut(session)
+                        && !draft.field.is_empty()
+                    {
+                        draft.note = "Turn changed. Review your reply.".into();
+                    }
+                    reader.changed = Some(Since::Pending);
+                    reader.offer = next;
+                }
+                return;
+            }
+        }
+        let (session, request_id) = match &action {
+            SessionInput::Read { .. } => return,
+            SessionInput::Send { input } => (&input.target.subject.task_id, &input.request_id),
+            SessionInput::Check { key, .. } => (&key.subject.task_id, &key.request_id),
+        };
+        let Some(draft) = self.drafts.get_mut(session) else {
+            return;
+        };
+        let Some(pending) = draft
+            .pending
+            .as_mut()
+            .filter(|p| p.key.request_id == *request_id)
+        else {
+            return;
+        };
+        let phase = match reply {
+            HomeReply::Delivery { receipt } if receipt.request_id == *request_id => receipt.phase,
+            HomeReply::Refused {
+                why: Refusal::Changed,
+                ..
+            } if matches!(action, SessionInput::Send { .. }) => Phase::Refused,
+            _ => Phase::OutcomeUnknown,
+        };
+        pending.phase = Some(phase);
+        draft.note = match phase {
+            Phase::Submitted => {
+                draft.field.take();
+                draft.pending = None;
+                "Sent".into()
+            }
+            Phase::Queued => "Queued for the next turn".into(),
+            Phase::OutcomeUnknown => "Delivery unconfirmed".into(),
+            Phase::Refused | Phase::Expired | Phase::Cancelled => {
+                draft.pending = None;
+                if phase == Phase::Cancelled {
+                    "Cancelled. Draft kept."
+                } else {
+                    "Not sent. Check the session."
+                }
+                .into()
+            }
+        };
+        if let Some(reader) = self
+            .reader
+            .as_mut()
+            .filter(|r| r.id == *session && r.query.is_none())
+        {
+            reader.offer = None;
+            reader.next = Some(ms + 500);
+        }
+    }
+}
+
+impl Screen {
+    #[cfg(test)]
+    pub(crate) fn reading_session(&self) -> Option<&str> {
+        self.replies.reader.as_ref().map(|r| r.id.as_str())
+    }
+
+    pub(crate) fn reply_voice(&mut self, voice: Voice, motion: bool) {
+        self.replies.voice = Dictation::new(voice, motion);
+    }
+
+    pub(super) fn read_session(&mut self, id: String) {
+        if self.is_busy() || self.paste_notice.is_some() || self.home.session(&id).is_none() {
+            return;
+        }
+        self.idle.cancel();
+        self.replies.drafts.entry(id.clone()).or_default();
+        self.replies.reader = Some(Reader {
+            id,
+            next: Some(0),
+            ..Reader::default()
+        });
+        self.pointer = None;
+        self.stale = true;
+        self.poll_detail();
+    }
+
+    fn leave_detail(&mut self) {
+        let Some(reader) = self.replies.reader.take() else {
+            return;
+        };
+        self.replies
+            .drafts
+            .retain(|_, d| !d.field.is_empty() || d.pending.is_some());
+        // A quick visit can end before a new look goes out. Keep the old
+        // preview in that case, since the feed has no reason to send it twice.
+        if self.look.sent.as_ref().is_some_and(|look| look.detail) {
+            self.home.recent.retain(|r| r.session != reader.id);
+        }
+        self.prompt_returned = Some(Since::Pending);
+        self.by_daemon = true;
+        self.stale = true;
+    }
+
+    fn input_request(&mut self, action: SessionInput) {
+        self.ask(Which::Sessions, HomeRequest::Input { action });
+        let reader = self.replies.reader.as_mut().unwrap();
+        reader.query = Some(self.asked_so_far);
+        reader.next = None;
+    }
+
+    pub(super) fn poll_detail(&mut self) {
+        if self.replies.wake_at().is_none_or(|due| due > self.ms) {
+            return;
+        }
+        let reader = self.replies.reader.as_mut().unwrap();
+        reader.next = Some(self.ms + GLANCE);
+        if self.away.is_some() || self.missed || self.elsewhere {
+            return;
+        }
+        let draft = self.replies.drafts.get_mut(&reader.id).unwrap();
+        if let Some(pending) = &mut draft.pending {
+            if pending.phase == Some(Phase::OutcomeUnknown) && pending.checks >= 4 {
+                reader.next = None;
+                return;
+            }
+            pending.checks = pending.checks.saturating_add(1);
+            let key = pending.key.clone();
+            self.input_request(SessionInput::Check { key, cancel: false });
+        } else if self.home.session(&reader.id).is_some_and(can_receive) {
+            let session = reader.id.clone();
+            self.input_request(SessionInput::Read { session });
+        } else {
+            reader.offer = None;
+        }
+    }
+
+    fn submit_reply(&mut self, steer: bool, arrived: u64) {
+        let reader = self.replies.reader.as_ref().unwrap();
+        if self.away.is_some()
+            || self.missed
+            || !self.held.is_empty()
+            || self.paste_notice.is_some()
+            || self.replies.voice.is_open()
+            || reader.changed.is_some_and(|since| !since.held(arrived))
+            || self.pressed_again(arrived)
+        {
+            return;
+        }
+        let Some(session) = self.home.session(&reader.id).filter(|s| can_receive(s)) else {
+            return;
+        };
+        let Some(offer) = &reader.offer else { return };
+        let timing = if steer {
+            if !reader.steer(session) {
+                return;
+            }
+            Timing::Steer
+        } else if let Some(timing) = reader.timing(session) {
+            timing
+        } else {
+            return;
+        };
+        let draft = self.replies.drafts.get_mut(&reader.id).unwrap();
+        if draft.pending.is_some() {
+            return;
+        }
+        let text = draft.field.text().trim();
+        if text.is_empty() {
+            return;
+        }
+        if !session_input::valid_text(text) {
+            draft.note = correction(text).into();
+            return;
+        }
+        let input = Box::new(SendInput {
+            target: offer.target.clone(),
+            request_id: prompt::new_key(),
+            prompt_revision: offer.prompt_revision,
+            timing,
+            steer_turn: if steer {
+                offer.steer_turn.clone()
+            } else {
+                None
+            },
+            text: text.to_owned(),
+        });
+        draft.pending = Some(Pending {
+            key: InputKey {
+                subject: input.target.subject.clone(),
+                request_id: input.request_id.clone(),
+            },
+            phase: None,
+            checks: 0,
+        });
+        draft.note = "Sending…".into();
+        self.pressed = Some(arrived);
+        self.input_request(SessionInput::Send { input });
+    }
+
+    fn check_reply(&mut self, cancel: bool) {
+        let reader = self.replies.reader.as_ref().unwrap();
+        if reader.query.is_some() || self.away.is_some() || self.missed {
+            return;
+        }
+        let Some(pending) = &self.replies.drafts[&reader.id].pending else {
+            return;
+        };
+        if cancel && pending.phase != Some(Phase::Queued) {
+            return;
+        }
+        self.input_request(SessionInput::Check {
+            key: pending.key.clone(),
+            cancel,
+        });
+    }
+
+    fn detail_key(&mut self, key: Key, arrived: u64) {
+        let plain = key == Key::plain(key.code);
+        let speaking = self.replies.voice.is_open();
+        self.replies.hear();
+        // The last words arrived with this key. Show them before accepting a send.
+        if speaking && !self.replies.voice.is_open() && (key.code == Code::Enter || key.ctrl) {
+            return;
+        }
+        let cx = self.reply_cx();
+        let reader = self.replies.reader.as_mut().unwrap();
+        let draft = self.replies.drafts.get_mut(&reader.id).unwrap();
+        let voice = &mut self.replies.voice;
+        if key == Key::plain(Code::Enter)
+            && voice.is_open()
+            && voice.now().is_none_or(|n| n.state != State::Asking)
+        {
+            // A spoken reply always gets an editable review before delivery.
+            voice.stop(&mut draft.field);
+            return;
+        }
+        if draft.pending.is_none() && voice.key(key, &mut draft.field) {
+            return;
+        }
+        let page = reader.height.saturating_sub(1).max(1) as isize;
+        match key.code {
+            Code::Esc if !voice.is_open() => self.leave_detail(),
+            Code::Char('r') if key.ctrl && !voice.is_open() => {
+                let session = reader.id.clone();
+                if self.home.session(&session).is_some_and(|s| {
+                    matches!(s.place, Place::Rex { .. }) && s.state != SessionState::Closed
+                }) {
+                    self.ask(
+                        Which::Sessions,
+                        HomeRequest::Open {
+                            session,
+                            from: None,
+                        },
+                    );
+                }
+            }
+            Code::Char('g') if key.ctrl && !voice.is_open() => {
+                if let Some(tap) = self
+                    .home
+                    .session(&reader.id)
+                    .and_then(|s| tiles::need(s, &self.home))
+                    .map(queue::item)
+                {
+                    self.leave_detail();
+                    self.pressed = Some(arrived);
+                    self.done(Which::Sessions, Did::And(Then::Tap(Which::Queue, tap)));
+                }
+            }
+            Code::Char('s') if key.ctrl => self.submit_reply(true, arrived),
+            Code::Char('x') if key.ctrl => self.check_reply(true),
+            // A missing receipt must never turn a repeated Enter into a retry.
+            Code::Char('n')
+                if key.ctrl
+                    && draft.pending.as_ref().is_some_and(|p| {
+                        p.phase == Some(Phase::OutcomeUnknown) && p.checks >= 4
+                    }) =>
+            {
+                draft.pending = None;
+                draft.field = Field::default();
+                draft.note.clear();
+                reader.next = Some(0);
+            }
+            Code::Char('l') if key.ctrl => self.check_reply(false),
+            Code::Enter if plain => self.submit_reply(false, arrived),
+            Code::Tab => reader.select(match (reader.page, key.shift) {
+                (Page::Latest, false) | (Page::Activity, true) => Page::History,
+                (Page::History, false) | (Page::Latest, true) => Page::Activity,
+                _ => Page::Latest,
+            }),
+            Code::PageUp => reader.scroll(-page),
+            Code::PageDown => reader.scroll(page),
+            Code::Up | Code::Down if draft.field.is_empty() || draft.pending.is_some() => {
+                reader.scroll(if key.code == Code::Up { -1 } else { 1 })
+            }
+            _ => {
+                if draft.pending.is_none() && draft.field.key(key, &cx) == Typed::Changed {
+                    draft.note.clear();
+                }
+            }
+        }
+    }
+
+    pub(super) fn detail_input(&mut self, input: &Input, arrived: u64) -> bool {
+        match *input {
+            Input::Key(key) => {
+                if self.paste_notice.is_some() && (key.code == Code::Enter || key.ctrl) {
+                    return true;
+                }
+                self.detail_key(key, arrived);
+            }
+            Input::Point { .. } => {}
+            Input::Wheel { by, .. } => self.replies.reader.as_mut().unwrap().scroll(by.into()),
+            Input::Tap { col, row } => {
+                if self.shown_at.is_none_or(|ms| ms > arrived) {
+                    return true;
+                }
+                let Some(hit) = targets::hit(&self.frame, col, row) else {
+                    return true;
+                };
+                if !self.targets.settled(hit.row, arrived) {
+                    return true;
+                }
+                if self.paste_notice.is_some() {
+                    if hit.tap.0 == "back" || hit.tap.0 == "review-paste" {
+                        self.paste_notice = None;
+                    }
+                    return true;
+                }
+                let cx = self.reply_cx();
+                let reader = self.replies.reader.as_mut().unwrap();
+                let ctrl = |letter| Key {
+                    ctrl: true,
+                    ..Key::plain(Code::Char(letter))
+                };
+                let key = match hit.tap.0.as_str() {
+                    "back" => Key::plain(Code::Esc),
+                    "rex" => ctrl('r'),
+                    "speak" => Key::plain(Code::F2),
+                    "send" => Key::plain(Code::Enter),
+                    "steer" => ctrl('s'),
+                    "question" => ctrl('g'),
+                    "check" => ctrl('l'),
+                    "cancel" => ctrl('x'),
+                    "new" => ctrl('n'),
+                    "previous" => Key::plain(Code::PageUp),
+                    "next" => Key::plain(Code::PageDown),
+                    tab @ ("latest" | "history" | "activity") => {
+                        reader.select(match tab {
+                            "history" => Page::History,
+                            "activity" => Page::Activity,
+                            _ => Page::Latest,
+                        });
+                        return true;
+                    }
+                    _ => {
+                        if !self.replies.voice.is_open()
+                            && self.replies.drafts[&reader.id].pending.is_none()
+                        {
+                            self.replies
+                                .drafts
+                                .get_mut(&reader.id)
+                                .unwrap()
+                                .field
+                                .tap(&hit.tap, hit.cell, &cx);
+                        }
+                        return true;
+                    }
+                };
+                self.detail_key(key, arrived);
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
+fn can_receive(session: &Session) -> bool {
+    matches!(session.state, SessionState::Working | SessionState::Done)
+        && session.client != Client::OpenCode
+        && !session.cut_off
+}
+
+fn correction(text: &str) -> &'static str {
+    if text.len() > vapor_proto::selection_effects::MAX_TYPED {
+        "Use at most 500 bytes or open Rex."
+    } else if text.contains('@') || text.starts_with(['/', '!', '#']) || text.starts_with("Vapor:")
+    {
+        "Use Rex for commands or @ names."
+    } else {
+        "Use one line of text or open Rex."
+    }
+}

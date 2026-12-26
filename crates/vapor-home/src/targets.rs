@@ -974,13 +974,7 @@ mod tests {
         assert!(screen.effects().is_empty());
         screen.frame();
         screen.input(enter(), 3_099);
-        let expected = HomeRequest::Open {
-            session: key,
-            from: None,
-        };
-        assert!(
-            matches!(screen.effects().as_slice(), [Effect::Ask(_, request)] if *request == expected)
-        );
+        assert_eq!(screen.reading_session(), Some(key.as_str()));
     }
 
     // [queue.show-all]
