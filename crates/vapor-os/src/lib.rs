@@ -6,6 +6,7 @@
 //! Every platform conditional the host needs lives in this crate, behind one portable
 //! interface per module.
 //!
+//! - [`disk`]: space available on the filesystem for a job's scratch directory.
 //! - [`host`]: the operating system's version and the administrator's managed settings.
 //! - [`paths`]: the folders Vapor keeps its configuration, data, state, and caches in.
 //! - [`peer`]: which local process is on the other end of a connection, and whose
@@ -56,6 +57,7 @@ pub mod codex;
 pub mod command_output;
 #[cfg(not(unix))]
 pub mod console;
+pub mod disk;
 pub mod host;
 pub mod keep_awake;
 #[cfg(feature = "local-reply")]

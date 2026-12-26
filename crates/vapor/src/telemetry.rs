@@ -37,7 +37,10 @@ const TRAIL_WAIT_REPORT: &str = "trail session-waits";
 const CODEX_DOCTOR: &str = "doctor codex";
 
 fn passive(command: &str) -> bool {
-    matches!(command, "telemetry" | TRAIL_WAIT_REPORT | CODEX_DOCTOR)
+    matches!(
+        command,
+        "telemetry" | "shepherd" | TRAIL_WAIT_REPORT | CODEX_DOCTOR
+    )
 }
 
 /// Starts telemetry for a run of `vapor` with `args`: sets up the recorder and the
@@ -154,6 +157,7 @@ pub(crate) fn command_name(args: &[String]) -> &'static str {
         "trail" => "trail",
         "event" | "events" => "event",
         "notification" | "notifications" => "notification",
+        "shepherd" => "shepherd",
         "presence" => "presence",
         "attention" => "attention",
         "ask" => "ask",
@@ -309,6 +313,7 @@ mod tests {
     #[test]
     fn command_names_are_enumerated_and_never_carry_argument_values() {
         assert!(passive(name(&["doctor", "codex", "--invalid"])));
+        assert!(passive(name(&["shepherd", "check", "--invalid"])));
         assert_eq!(name(&["doctor", "--json"]), "doctor");
         assert_eq!(name(&[]), "tui");
         assert_eq!(name(&["harness", "ls"]), "harness ls");

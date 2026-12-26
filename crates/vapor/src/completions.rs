@@ -350,6 +350,20 @@ pub const COMMANDS: &[CommandSpec] = &[
         flags: &["--json", "-h", "--help"],
     },
     CommandSpec {
+        name: "shepherd",
+        description: "Check disk space before a job",
+        subcommands: &["check"],
+        flags: &[
+            "--scratch",
+            "--reserve",
+            "--pending",
+            "--dir",
+            "--json",
+            "-h",
+            "--help",
+        ],
+    },
+    CommandSpec {
         name: "doctor",
         description: "Check Vapor services or a local Codex package",
         subcommands: &["codex"],
@@ -721,6 +735,7 @@ mod tests {
         "msg",
         "event",
         "notification",
+        "shepherd",
         "doctor",
         "settings",
         "update",

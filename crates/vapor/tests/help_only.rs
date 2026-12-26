@@ -296,3 +296,55 @@ async fn a_word_that_a_command_does_not_know_is_an_error_that_says_what_it_takes
         .collect();
     assert!(ignored.is_empty(), "{}", ignored.join("\n"));
 }
+
+/// [shepherd.disk] A decision is local even on first use, on a mistake, and
+/// when a requested folder does not exist. Nothing creates the scratch tree.
+#[tokio::test]
+async fn shepherd_checks_the_requested_volume_without_starting_work() {
+    let programs = programs();
+    let cmd = "shepherd check --scratch 1MiB --reserve 0B --dir missing/target";
+    let first = run(programs.path(), format!("{cmd} --json")).await;
+    assert_eq!(first.exit(), Some(0), "{:?}", first.output);
+    assert!(first.touched_nothing());
+    let report: serde_json::Value = serde_json::from_str(&first.said()).unwrap();
+    assert_eq!(report["status"], "fits");
+    assert_eq!(report["source"], "ancestor");
+    assert_eq!(report["scratch_bytes"], 1 << 20);
+    assert_eq!(
+        report["remaining_bytes"],
+        report["available_bytes"].as_u64().unwrap() - (1 << 20)
+    );
+    assert!(report["age_ms"].is_u64());
+    assert!(!first.said().contains("missing"));
+
+    let cases = [
+        ("shepherd check --scratch 1B --reserve 0B", 0, "Fits"),
+        (
+            "shepherd check --scratch 18446744073709551615B --reserve 0B",
+            1,
+            "Short",
+        ),
+        (
+            "shepherd check --scratch unknown --reserve 1GiB",
+            3,
+            "Unknown",
+        ),
+        (
+            "shepherd check --scratch 1GiB --reserve 0B --dir missing/../other",
+            3,
+            "Unknown",
+        ),
+        ("shepherd check --scratch -1 --reserve 0B", 2, ""),
+        ("shepherd check --scratch 1GiB --reserve 0B --run", 2, ""),
+    ];
+    for (typed, exit, message) in cases {
+        let result = run(programs.path(), typed.to_owned()).await;
+        assert_eq!(result.exit(), Some(exit), "{typed}: {:?}", result.output);
+        assert!(result.touched_nothing(), "{typed}: {:?}", result.left);
+        assert!(
+            result.said().starts_with(message),
+            "{typed}: {}",
+            result.said()
+        );
+    }
+}

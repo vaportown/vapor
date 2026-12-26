@@ -64,6 +64,12 @@ A mission is a piece of work that goes on until it is done. It has a brief, a lo
 - To sign in, the person runs `vapor harness login <id>` in a terminal of their own, or `vapor harness login <claude|codex|antigravity>` for a new login.
 - Vapor can claim free resets automatically. Leave these commands to the person. To remove a harness, switch logins, or claim a reset manually, they can run `vapor harness rm <id>`, `vapor harness switch <id>`, or `vapor harness claim-reset <id>`.
 
+## Check space before a job
+
+Run `vapor shepherd check --scratch 2GiB --reserve 10GiB --dir target --json` on the computer that would do the work. Use the job's estimated peak additional space, the person's chosen reserve, and the folder that will hold the output. Sizes take a whole number and B, KiB, MiB, GiB, or TiB. Add `--pending 512MiB` only for other writes that have yet to use space on that volume. With no folder, Vapor checks the current directory. A missing folder uses its nearest existing parent.
+
+Read `status` and the exit code. `fits` exits 0, `short` exits 1, and `unknown` exits 3 for an unreadable volume or `--scratch unknown`. Invalid arguments exit 2. A reading reserves nothing. Check again before starting. A shortfall gives no permission to delete files or send work elsewhere.
+
 ## Find earlier work
 
 `vapor search "<words>" [--project <name>]` searches session titles and summaries on this host and prints JSON. Search before you ask the person something Vapor may know. `vapor event ls` lists what happened on this host, in order, and `vapor event tail` follows it.

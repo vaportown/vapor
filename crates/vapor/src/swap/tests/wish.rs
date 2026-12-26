@@ -1269,7 +1269,7 @@ fn a_question_about_another_added_folder_gets_no_key() {
     }
 }
 
-// [settings.quiet]
+// [settings.now]
 /// No login's own settings let a client pay, or go on after a limit, without the person. What
 /// they typed for this session holds.
 #[test]

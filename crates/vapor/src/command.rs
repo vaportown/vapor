@@ -30,6 +30,7 @@ mod harness_login;
 mod opencode;
 pub use opencode::SummaryRoute;
 mod settings;
+mod shepherd;
 mod to_daemon;
 mod usage;
 use crate::shared::{account_room, label, session_row, session_table_header, terminal_safe};
@@ -57,6 +58,7 @@ enum Command {
     SessionInput(Vec<String>),
     Event(Vec<String>),
     Notification(Vec<String>),
+    Shepherd(shepherd::Action),
     Presence(Vec<String>),
     Attention(Vec<String>),
     Ask(Vec<String>),
@@ -222,6 +224,7 @@ where
         "trail" => Ok(Command::Trail(iter.collect())),
         "event" | "events" => Ok(Command::Event(iter.collect())),
         "notification" | "notifications" => Ok(Command::Notification(iter.collect())),
+        "shepherd" => shepherd::parse(iter).map(Command::Shepherd),
         "presence" => Ok(Command::Presence(iter.collect())),
         "attention" => Ok(Command::Attention(iter.collect())),
         "ask" => {
@@ -1125,6 +1128,7 @@ pub async fn run_from_env() -> ExitCode {
                 | Command::Completions(_)
                 | Command::Settings(_)
                 | Command::CodexDoctor { .. }
+                | Command::Shepherd(_)
                 | Command::SessionApproval(_)
                 | Command::SessionInput(_)
                 | Command::RexTyped(_)
@@ -1378,6 +1382,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
         Command::Trail(args) => crate::trail::run(args).await,
         Command::Event(args) => crate::event_cli::run(&args).await,
         Command::Notification(args) => crate::notification_cli::run(&args).await,
+        Command::Shepherd(action) => shepherd::run(action),
         Command::Presence(args) => Ok(crate::presence_cli::run("presence", &args)),
         Command::Attention(args) => Ok(crate::presence_cli::run("attention", &args)),
         Command::Ask(args) => crate::notification_cli::run_ask(&args).await,
