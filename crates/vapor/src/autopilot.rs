@@ -2443,6 +2443,7 @@ impl Inbox {
                 vapor_proto::MessageDeliveryMode::BtwSideChat
                     | vapor_proto::MessageDeliveryMode::UrgentInterrupt
             );
+            let reply = typing.message.id.starts_with(session_input::INBOX_REF);
             let person_typed_since = last_typed_ms
                 .is_some_and(|at| at.saturating_add(TYPED_SLACK_MS) >= typing.typed_ms);
             let may_enter = !person_typed_since
@@ -2469,21 +2470,25 @@ impl Inbox {
                     self.unconfirmed = Some(InboxWrite::Enter);
                     return InboxAction::Type(b"\r".to_vec());
                 }
-                InboxStep::Started { .. }
-                    if person_typed_since
-                        && typing.message.id.starts_with(session_input::INBOX_REF) =>
-                {
-                    INBOX_UNCONFIRMED
-                }
+                InboxStep::Started { .. } if person_typed_since && reply => INBOX_UNCONFIRMED,
                 InboxStep::Started { .. }
                     if working
                         && !allows_while_working
-                        && (!typing.message.id.starts_with(session_input::INBOX_REF)
-                            || (at_empty_prompt && clear_to_submit)) =>
+                        && (!reply || (at_empty_prompt && clear_to_submit)) =>
                 {
                     InboxSettle::SENT
                 }
                 InboxStep::Started { until } if now < until => return InboxAction::Nothing,
+                // A quick echo can precede a slow Enter. Give the client time
+                // to clear the composer. A reply never gets a second Enter.
+                InboxStep::Started { until }
+                    if reply
+                        && clear_to_submit
+                        && !at_empty_prompt
+                        && now < until + self.pace.echo_wait.saturating_sub(typing.grace) =>
+                {
+                    return InboxAction::Nothing;
+                }
                 InboxStep::Started { .. } => {
                     // A stale frame can show the draft after the client accepted
                     // Enter. A Mission prompt has no receiver-side deduplication.
@@ -2586,13 +2591,12 @@ impl Inbox {
                 };
             }
         };
-        // A person's reviewed line and a message bound to one recipient take one idle
-        // opportunity, so their Enter is given up after the short wait. Any other
-        // message waits longer for a client that draws the text late. Each step of
-        // that wait checks every rule the first Enter is sent under.
+        // A reply can wait for the exact text on this same prompt. A key,
+        // question, turn, or change of recipient ends the wait immediately.
+        // A selection sent to one recipient keeps its short deadline.
         let short_wait = self.pace.enter_delay + self.pace.answer_grace;
         let echo_wait = if message.selection_binding.is_some()
-            || message.id.starts_with(session_input::INBOX_REF)
+            && !message.id.starts_with(session_input::INBOX_REF)
         {
             short_wait
         } else {
@@ -4834,7 +4838,7 @@ mod tests {
                 )
             } else {
                 inbox.tick(
-                    drafted(start, at + ANSWER_GRACE),
+                    drafted(start, at + ECHO_WAIT),
                     &TermModes::default(),
                     &mut shown,
                 )
@@ -4850,7 +4854,7 @@ mod tests {
             assert_eq!(result, expected);
             inbox.offer(reply());
             assert_eq!(
-                blind(&mut inbox, quiet(start, Duration::from_secs(12))),
+                blind(&mut inbox, quiet(start, at + ECHO_WAIT + ENTER_DELAY)),
                 expected
             );
             assert!(!inbox.holding());
@@ -4875,6 +4879,87 @@ mod tests {
             assert_eq!(
                 blind(&mut inbox, quiet(start, IDLE_SETTLE)),
                 settled(REPLY, INBOX_REFUSED)
+            );
+        }
+    }
+
+    #[test]
+    fn person_reply_waits_for_a_slow_codex_before_and_after_a_single_enter() {
+        for delay in [ENTER_DELAY, Duration::from_secs(12)] {
+            let start = Instant::now();
+            let mut inbox = Inbox::new(Pace::default());
+            let mut request = reply();
+            request.selection_binding.as_mut().unwrap().provider = vapor_proto::ProviderKind::Codex;
+            request.text = "Keep the first example".into();
+            blind(&mut inbox, quiet(start, Duration::ZERO));
+            inbox.offer(request);
+            assert_eq!(
+                blind(&mut inbox, quiet(start, IDLE_SETTLE)),
+                InboxAction::Type(b"Keep the first example".to_vec())
+            );
+            let entered = IDLE_SETTLE + delay;
+            if delay > ANSWER_GRACE {
+                assert_eq!(
+                    inbox.tick(
+                        drafted(start, entered - ENTER_DELAY),
+                        &TermModes::default(),
+                        &mut |_| false
+                    ),
+                    InboxAction::Nothing
+                );
+            }
+            assert_eq!(
+                inbox.tick(
+                    drafted(start, entered),
+                    &TermModes::default(),
+                    &mut |text| text == "Keep the first example"
+                ),
+                enter()
+            );
+            // A stale draft can survive both the normal grace and a slow first draw.
+            assert_eq!(
+                inbox.tick(
+                    drafted(start, entered + Duration::from_secs(14)),
+                    &TermModes::default(),
+                    &mut |_| true
+                ),
+                InboxAction::Nothing
+            );
+            let mut working = quiet(start, entered + Duration::from_secs(15));
+            working.working = true;
+            assert_eq!(
+                blind(&mut inbox, working),
+                settled(REPLY, InboxSettle::SENT)
+            );
+            assert!(!inbox.holding());
+        }
+    }
+
+    #[test]
+    fn person_reply_cannot_wait_past_an_interruption_in_a_slow_composer() {
+        for change in 0..3 {
+            let (mut inbox, start) = reply_ready();
+            assert!(matches!(
+                blind(&mut inbox, quiet(start, IDLE_SETTLE)),
+                InboxAction::Type(_)
+            ));
+            let mut frame = drafted(start, Duration::from_secs(10));
+            assert_eq!(
+                inbox.tick(frame, &TermModes::default(), &mut |_| false),
+                InboxAction::Nothing
+            );
+            match change {
+                0 => frame.working = true,
+                1 => frame.clear_to_submit = false,
+                _ => frame.last_typed_ms = Some(frame.now_ms),
+            }
+            assert_eq!(
+                blind(&mut inbox, frame),
+                settled(REPLY, InboxSettle::LEFT_IN_EDITOR)
+            );
+            assert_eq!(
+                blind(&mut inbox, drafted(start, Duration::from_secs(12))),
+                InboxAction::Nothing
             );
         }
     }
@@ -4998,7 +5083,7 @@ mod tests {
                 match i {
                     0 => frame.working = true,
                     1 => frame.clear_to_submit = false,
-                    2 if entering => frame.now += ANSWER_GRACE,
+                    2 if entering => frame.now += ECHO_WAIT,
                     2 => frame.at_empty_prompt = false,
                     _ => frame.last_typed_ms = Some(frame.now_ms),
                 }
@@ -5044,7 +5129,7 @@ mod tests {
                         inbox.tick(frame, &TermModes::default(), &mut |_| false),
                         InboxAction::Nothing
                     );
-                    frame.now += ANSWER_GRACE;
+                    frame.now += ECHO_WAIT;
                 }
             }
             assert!(matches!(
