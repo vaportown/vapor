@@ -78,3 +78,52 @@ fn open_the_same_database_before_and_after_starting_vapor() {
         Some("local:ben")
     );
 }
+
+// [field.project]
+#[test]
+fn ask_suggests_the_replacement_and_keeps_its_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_vapor-field"))
+            .env_clear()
+            .env("HOME", dir.path())
+            .current_dir(dir.path())
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let question = "When should an upload retry?";
+    let empty = run(&["ask", question]);
+    assert!(empty.status.success());
+    assert!(String::from_utf8_lossy(&empty.stdout).contains("vapor-field find"));
+
+    let save = ["--as", "ada", "decide", "upload.retry"];
+    let file = "src/upload.rs";
+    let old = board(run(&[
+        &save[..],
+        &["Retry an upload at once.", "--file", file, "--json"],
+    ]
+    .concat()));
+    let number = old.entries[0].id.to_string();
+    let source = "https://example.org/upload";
+    let rule = "When should an upload retry? Wait for the lock.";
+    let latest = board(run(&[
+        &save[..],
+        &[rule, "--replaces", &number, "--source", source, "--json"],
+    ]
+    .concat()));
+    let hits = board(run(&["ask", question, "--file", file, "--json"]));
+    assert_eq!(hits.entries, latest.entries);
+    assert_eq!(hits.entries[0].draft.source.as_deref(), Some(source));
+    assert!(hits.chapters.is_empty() && !hits.more);
+    let text = run(&["ask", question]);
+    assert!(text.status.success());
+    let output = String::from_utf8(text.stdout).unwrap();
+    assert!(output.contains(rule) && output.contains(source));
+    assert!(!output.contains("at once"));
+    assert!(
+        board(run(&["ask", question, "--file", "other.rs", "--json"]))
+            .entries
+            .is_empty()
+    );
+}

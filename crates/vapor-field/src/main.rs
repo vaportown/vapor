@@ -14,18 +14,22 @@ const HELP: &str = "\
 Share decisions and reserve files with other agents on this computer.
 
   vapor-field [--file PATH] [--topic TOPIC] [--history]
+  vapor-field ask QUESTION [--file PATH]
   vapor-field find [TEXT] [--since DATE] [--until DATE]
   vapor-field --as NAME note TOPIC TEXT [--file PATH] [--source URL]
   vapor-field --as NAME decide TOPIC TEXT [--file PATH] [--source URL] [--replaces NUMBER]
   vapor-field --as NAME work TOPIC TEXT --file PATH
   vapor-field --as NAME done NUMBER
 
-  vapor-field --as ada work upload \"Test retries.\" --file src/upload.rs
+  vapor-field --as ada decide retries \"When should uploads retry? Wait for the lock.\"
+  vapor-field ask \"When should uploads retry?\"
   vapor-field find --file src/upload.rs
 
 Use a short lowercase name for each writer. Anyone can reuse a local name.
-Reads accept --file, --topic, --source, --session local:NAME, --kind decision|note|work,
---since, --until, --history, and --page N. Add --json to any command.
+Use ask to suggest up to three current decisions by matching words.
+With find or no subcommand, use --file, --topic, --source, --session local:NAME,
+--kind decision|note|work, --since, --until, --history, and --page N.
+Add --json to any command.
 Use UTC dates or RFC 3339 times. --until shows the board before that time.
 Use --history for replaced decisions and past work. Use an HTTPS source without a query.
 A replacement needs the number of the current decision on its topic.
@@ -49,13 +53,13 @@ fn run(args: &[String]) -> Result<String, String> {
         return Err("Leave private values out of shared records.".into());
     }
     let (action, json) = parse(args).map_err(|e| e.replace("vapor field", "vapor-field"))?;
-    let page = match &action {
-        Action::Read(q) => q.page,
+    let (page, suggest) = match &action {
+        Action::Read(q) => (q.page, q.suggest),
         Action::Write(draft) => {
             check_draft(draft)?;
-            0
+            (0, false)
         }
-        Action::Done(_) => 0,
+        Action::Done(_) => (0, false),
     };
     let folder = env::current_dir()
         .ok()
@@ -77,7 +81,7 @@ fn run(args: &[String]) -> Result<String, String> {
     if json {
         serde_json::to_string(&board).map_err(|e| e.to_string())
     } else {
-        Ok(render(&board, page, "vapor-field"))
+        Ok(render(&board, page, suggest, "vapor-field"))
     }
 }
 

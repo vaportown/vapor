@@ -25,7 +25,7 @@ PAGES = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascrip
 
 
 def offline(snapshot):
-    # Only Harbor fixture data goes in this self-contained text-search copy.
+    # Escape authored text before embedding the snapshot in a script element.
     template = (WEB / "index.html").read_text()
     data = json.dumps(snapshot, ensure_ascii=True).replace("<", "\\u003c")
     return template.replace('<link rel="stylesheet" href="style.css">',

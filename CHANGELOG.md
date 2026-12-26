@@ -2,6 +2,13 @@
 
 The [release page](https://github.com/vaportown/vapor/releases) describes the versions before 0.8.0.
 
+## 0.8.8 (prerelease)
+
+- **Pass a decision to another session.** Use `vapor field ask "When should uploads retry?"` to find related decisions across worktrees. Check the writer and source. Use `vapor field find --file src/upload.rs` to see reservations, notes, and chapters. [Try the handoff](docs/field.md).
+- **Find the right project.** Project badges distinguish sessions in one folder. On narrow screens, switch lists with the tabs at the bottom.
+- **Review an issue before filing.** Preview a report offline before sending it to GitHub.
+- **Watch disk space.** Use Vapor Shepherd to check space before starting a job.
+
 ## 0.8.7
 
 - **Review mission edits in Needs you.** A session outside a mission can propose changes to its title, brief, schedule, or worker count. Check the changed lines and choose Allow once or Reject. An approval covers that edit alone.

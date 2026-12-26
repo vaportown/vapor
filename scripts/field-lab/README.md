@@ -24,6 +24,7 @@ python3 -B scripts/field-lab/lab.py evaluate
 Read each cell as first place, first three, and total questions. A hit requires the current decision on the expected topic with the expected text. A note on that topic gets no credit.
 
 - `literal` calls the standalone command for each query. Its timing includes process startup.
+- `ask` runs the standalone question lookup over current decisions, including process startup.
 - `tokens` weights matching words by how rarely they appear on this board.
 - `topics` also brings the current decision to the top of a matching note's topic.
 - `hybrid` adds similarity from a local model. A literal match takes precedence.
