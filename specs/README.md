@@ -27,4 +27,10 @@ The witness configurations force TLC to find a renewal that extends a deadline a
 
 [NotificationRecord](NotificationRecord.tla) interleaves reports, retries, answers, and resolution. A request ID belongs to one writer. An answer must match the record version it names, and a resolved record cannot change. The faulty configuration lets a second writer take the same request ID.
 
-The checks cover the states reachable under the bounds in the configuration files. Use the Rust tests for parsing, storage, process failures, and interaction with Rex.
+## Recovering a question
+
+[QuestionRecovery](QuestionRecovery.tla) follows one session and one reader through a question, a replacement, and a withdrawal. The session can stop reporting after any step. A retry can claim work before the next report and finish after it. Storage can fail between the write and the read.
+
+The screen must catch up if storage and the connection recover, stay available, and enabled work runs. No step requires a fresh report from the session. The faulty configurations drop a failed write, miss the wake after a failed read, or replay an old question. The missed wake must also produce a trace where the screen waits forever.
+
+The checks cover the states reachable under the bounds in the configuration files. Use the Rust tests for parsing, storage, process failures, and interaction with Rex. The macOS tests compare banner retries with a reference rule across all orderings of two failures, their deadlines, replacement, withdrawal, one disconnect, and one change to and from a quiet view. They stop at submission to macOS.

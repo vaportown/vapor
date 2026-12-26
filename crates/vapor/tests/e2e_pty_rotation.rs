@@ -6165,6 +6165,95 @@ perl -0777 -MIO::Select -e '
         assert_eq!(needs_you_kinds(&events.lock().unwrap()), Vec::new());
     }
 
+    // [queue.first] A queued question needs an answer even while Codex continues its turn.
+    fn real_pty_reports_and_withdraws_a_question_during_a_running_turn() {
+        let dir = unique_temp_dir("working-question");
+        let store = LocalPoolStore::in_memory();
+        let mut account = make_claude_account("codex:work", "Work", &dir);
+        account.provider = ProviderKind::Codex;
+        store.upsert_account(account).unwrap();
+        let mut config = RunnerConfig::new(ProviderKind::Codex, dir.to_string_lossy().as_ref());
+        config.session_id = SessionId("working-question".into());
+        config.pace = fast_pace();
+        config.cols = 80;
+        let frame = |name, queue| {
+            frame_file(
+                &dir,
+                name,
+                &format!(
+                    "\x1b[2J\x1b[H• Working (4s · esc to interrupt)\r\n{queue}\r\n› Ask Codex to do anything\r\n\r\n  GPT-6.3-Astra persistent · ~"
+                ),
+            )
+        };
+        let ask = frame(
+            "asking",
+            "• Queued follow-up inputs\r\n  ? 1 question\r\n    ⇧← to answer\r\n",
+        );
+        let work = frame("working", "");
+        let script = dir.join("client.sh");
+        let seen = dir.join("seen");
+        let cleared = dir.join("cleared");
+        write_executable_script(
+            &script,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\nstty raw -echo min 0 time 0\n\
+             cat '{ask}'\nwhile [ ! -f '{}' ]; do sleep 0.02; done\n\
+             cat '{work}'\nwhile [ ! -f '{}' ]; do sleep 0.02; done\n\
+             test -z \"$(dd bs=1 count=1 2>/dev/null | wc -c | tr -d ' 0')\"\n",
+                seen.display(),
+                cleared.display()
+            ),
+        );
+        let (events, sink) = event_log();
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |_, mut spec| {
+                spec.program = script.to_string_lossy().into_owned();
+                spec.argv.clear();
+                spec
+            })
+            .with_event_callback(move |event| {
+                if let PoolEvent::SessionStatus {
+                    activity: SessionActivity::Working,
+                    attention,
+                    ..
+                } = &event
+                {
+                    match attention {
+                        Some(a) if a.kind == AttentionKind::Question => {
+                            fs::write(&seen, "").unwrap()
+                        }
+                        None if seen.exists() => fs::write(&cleared, "").unwrap(),
+                        _ => {}
+                    }
+                }
+                sink(event);
+            })
+            .run_with_writer(SharedBuf::default(), None)
+            .unwrap();
+        let events = events.lock().unwrap();
+        assert_eq!(outcome.exit_code, 0, "{events:?}");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(
+                    event,
+                    PoolEvent::SessionStatus {
+                        attention: Some(_),
+                        ..
+                    }
+                ))
+                .count(),
+            1
+        );
+        assert!(!events.iter().any(|event| matches!(
+            event,
+            PoolEvent::SessionStatus {
+                activity: SessionActivity::NeedsYou,
+                ..
+            }
+        )));
+    }
+
     fn real_pty_reports_the_clients_window_title_without_its_animated_glyph() {
         let dir = unique_temp_dir("window-title");
         let cfg = dir.join("cfg");
@@ -17211,6 +17300,7 @@ exit 8
         real_pty_rotates_in_place_on_usage_limit_and_delivers_handoff,
         real_pty_hands_a_claude_session_to_codex_when_no_claude_harness_has_room,
         real_pty_ends_a_walk_when_the_pool_offers_a_tried_harness_again,
+        real_pty_reports_and_withdraws_a_question_during_a_running_turn,
         real_pty_reports_the_clients_window_title_without_its_animated_glyph,
         real_pty_presses_an_approved_request_while_the_client_redraws_nothing,
         real_pty_named_command_never_starts_another_provider,
