@@ -45,7 +45,7 @@ use vapor_proto::home::{
 const SPEAK: &str = "down down right right right f2";
 
 const HELP: &str = "look [--width N] [--height N] [--dark | --light] [--plain] [--color]
-     [--frame N] [--state busy|activity|team|nine|evening|answered|one|many|crowd|stopped|old-daemon|rough|morning|quiet|low]
+     [--frame N] [--state busy|activity|projects|team|nine|evening|answered|one|many|crowd|stopped|old-daemon|rough|morning|quiet|low]
      [--state careful|queue|needs|twenty|long-request|spoken|download|offline|prompt]
      [--state started|uncounted|voice|voice-paused|voice-asks|voice-denied|used-up|instead]
      [--state first-run|sign-in|no-rex|defaults|key|remote-control]
@@ -133,6 +133,7 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
     let small = [
         ("busy", "busy", "", "", ""),
         ("activity", "activity", "", "", ""),
+        ("projects", "projects", "", "", ""),
         ("quiet", "quiet", "", "", ""),
         ("keys", "busy", "", "down ?", ""),
         ("issue", "quiet", "", "? ctrl+b", ""),
@@ -158,6 +159,7 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
     let large = [
         ("busy", "busy", "", "", ""),
         ("activity", "activity", "", "", ""),
+        ("projects", "projects", "", "", ""),
         ("quiet", "quiet", "", "", ""),
         ("many", "many", "", "", ""),
         ("morning", "morning", "", "", ""),
@@ -527,6 +529,7 @@ impl Shot {
             "busy" | "queue" | "offline" => (sample::busy(), "Fix the flaky upload test"),
             "team" => (team(), ""),
             "activity" => (activity(), ""),
+            "projects" => (projects(), ""),
             "nine" => (sample::nine(), "Fix the flaky upload test"),
             "evening" => (sample::evening(), ""),
             "prompt" | "voice" | "voice-paused" | "voice-asks" | "voice-denied" => (people(), ""),
@@ -618,6 +621,20 @@ impl Shot {
         ];
         if queue.contains(&self.state.as_str()) {
             give(&mut screen, Input::Key(Key::plain(Code::Down)));
+        }
+        // Follow the bottom tabs before looking for a row. Login codes also
+        // occur in the prompt and in session rows.
+        let tab = match self.tap.as_str() {
+            "5 active" => Some("Missions"),
+            "Settings" | "Add a login" | "2×0" | "3×0" => Some("Usage"),
+            word if word.starts_with('@') => Some("Usage"),
+            _ => None,
+        };
+        if let Some(tab) = tab
+            && let Ok((col, row)) = find(&mut screen, self.rows, tab)
+            && row + 1 == self.rows
+        {
+            give(&mut screen, Input::Tap { col, row });
         }
         if !self.tap.is_empty() {
             // The words may be below the end of a short pane. A high one has other words.
@@ -744,6 +761,30 @@ fn site() -> Home {
         login.name = name.into();
         true
     });
+    home
+}
+
+/// Seven sessions started in the same folder under the same Rex heading.
+fn projects() -> Home {
+    let mut home = activity();
+    home.choices.folders = ["desk", "studio", "lake.page", "atlas"]
+        .map(|name| format!("/src/{name}"))
+        .into();
+    home.groups[0].name = vapor_proto::home::OurGroup::Sessions.label();
+    home.groups[0].ours = true;
+    let titles = [
+        "Check Studio uploads on staging",
+        "Check lake.page uploads in production",
+        "Add rate limits to the public API",
+        "Choose a layout for Studio settings",
+        "Compare map libraries for Atlas",
+        "[docs] Publish release notes",
+        "Test the migration from Studio to Atlas",
+    ];
+    for (s, title) in home.sessions.iter_mut().zip(titles) {
+        s.folder = "/src/desk".into();
+        s.title = title.into();
+    }
     home
 }
 

@@ -566,14 +566,14 @@ fn project_color_survives_resizing_search_and_different_parent_folders() {
     let mut home = busy();
     let s = &mut home.sessions[0];
     s.folder = "/tmp/Lib-東京-render-worker".into();
-    let (color, name) = tiles::project(s).unwrap();
+    let (color, name) = tiles::project(tiles::project_name(s).unwrap(), 12);
     assert!(name.width() <= 12 && name.ends_with("orker") && name.starts_with("Lib-"));
     s.folder = "/another/lib-東京-render-worker/".into();
-    assert_eq!(tiles::project(s).unwrap().0, color);
+    assert_eq!(tiles::project(tiles::project_name(s).unwrap(), 12).0, color);
     s.folder = "/".into();
-    assert!(tiles::project(s).is_none());
+    assert!(tiles::project_name(s).is_none());
     s.folder = "/src/api".into();
-    let (tone, _) = tiles::project(s).unwrap();
+    let (tone, _) = tiles::project(tiles::project_name(s).unwrap(), 12);
     let part = searching(&home, "upload");
     for lines in [part.lines(&home, &narrow()), part.tile("s0", &home, &cx(3))] {
         assert!(
@@ -610,4 +610,62 @@ fn the_last_detail_row_explains_who_should_act() {
         rows[2].text().contains("Waiting for your input"),
         "{rows:?}"
     );
+}
+
+// [sessions.chapters] [sessions.search]
+#[test]
+fn one_launch_folder_can_have_two_project_badges() {
+    use vapor_proto::home::OurGroup;
+    let mut home = busy();
+    home.sessions.truncate(2);
+    home.choices
+        .folders
+        .extend(["/src/studio".into(), "/src/lake.page".into()]);
+    home.groups[0].name = OurGroup::Sessions.label();
+    home.sessions[0].title = "Check Studio after the upgrade".into();
+    home.sessions[1].title = "Check lake.page, including the index".into();
+    assert_eq!(home.sessions[0].folder, home.sessions[1].folder);
+    for width in [24, 27, 33, 37, 47] {
+        let phone = Cx {
+            width,
+            room: Some(20),
+            ..narrow()
+        };
+        let lines = Sessions::default().lines(&home, &phone);
+        let badges = lines
+            .iter()
+            .flat_map(|row| &row.right)
+            .filter(|p| {
+                matches!(
+                    p,
+                    Piece::Text {
+                        tone: Tone::Project(_),
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(badges, 2, "{width} cells: {:?}", text(&lines));
+        assert!(!text(&lines).join(" ").contains(&OurGroup::Sessions.label()));
+    }
+    let part = searching(&home, "check");
+    for (id, name) in [("s0", "studio"), ("s1", "lake.page")] {
+        for lines in [part.lines(&home, &narrow()), part.tile(id, &home, &cx(3))] {
+            let labels: Vec<_> = lines
+                .iter()
+                .filter(|line| line.key == id)
+                .flat_map(|line| &line.right)
+                .filter_map(|piece| match piece {
+                    Piece::Text {
+                        text,
+                        tone: Tone::Project(_),
+                        ..
+                    } => Some(text.to_lowercase()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(labels, [name], "{:?}", text(&lines));
+            assert!(!text(&lines).join(" ").contains(&OurGroup::Sessions.label()));
+        }
+    }
 }

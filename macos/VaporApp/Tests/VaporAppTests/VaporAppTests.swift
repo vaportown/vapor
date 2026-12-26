@@ -174,6 +174,15 @@ final class VaporAppTests: XCTestCase {
         XCTAssertNil(DaemonEndpoint.parse("http://127.0.0.1:7845\r\nX-Injected: 1"))
     }
 
+    // [screen.restart] The daemon refuses a different format with HTTP 426, even for the same release.
+    func testMenuBarRequestsTheDaemonsHomeFormat() throws {
+        let source = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../../../crates/vapor-proto/src/home.rs").standardizedFileURL
+        let rust = try String(contentsOf: source, encoding: .utf8)
+        let format = try XCTUnwrap(rust.firstMatch(of: #/pub const FORMAT: u32 = ([0-9]+);/#))
+        XCTAssertEqual(homeWireFormat, try XCTUnwrap(UInt32(format.1)))
+    }
+
     func testHomeFeedDecodingAndIncrementalApply() throws {
         let allLine = """
         {"all":{"version":1,"rex":"connected","needs":[{"id":"n1","kind":"permission","from":"Rotate keys","session":"s-1","text":"Run make keys","reply":{"with":"one","answers":[{"id":"allow","label":"Allow"}]},"since":100,"seen":"v1"}],"missions":[{"id":"m1","title":"Check DNS","state":{"waiting_for_usage":{"until":999}},"status":"Waiting","failed":false}]}}
@@ -410,7 +419,7 @@ final class VaporAppTests: XCTestCase {
     func testFeedWatcherSkipsBadLinesHandlesReconnectAndStopsCleanly() throws {
         let attempt = LockedBox<Int>(0)
         let server = try MockLoopbackServer { request, fd in
-            guard request.hasPrefix("GET /v1/home/feed?format=6") else { return }
+            guard request.hasPrefix("GET /v1/home/feed?format=\(homeWireFormat) HTTP/1.0\r\n") else { return }
             let n = attempt.withLock { count -> Int in
                 count += 1
                 return count
@@ -799,7 +808,7 @@ final class VaporAppTests: XCTestCase {
 
     func testFeedWatcherAndNotificationCoordinatorDoNotBlastPreExistingNeedsOnConnect() throws {
         let server = try MockLoopbackServer { request, fd in
-            guard request.hasPrefix("GET /v1/home/feed?format=6") else { return }
+            guard request.hasPrefix("GET /v1/home/feed?format=\(homeWireFormat) HTTP/1.0\r\n") else { return }
             sendText(
                 fd,
                 "HTTP/1.0 200 OK\r\nContent-Type: application/x-ndjson\r\n\r\n" +

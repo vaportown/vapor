@@ -8,6 +8,7 @@
 //! opens the whole list. In a wide pane the sessions stand in columns of their own. See
 //! [`wide`].
 
+pub(crate) mod projects;
 mod rows;
 mod wide;
 
@@ -68,6 +69,7 @@ struct Section<'a> {
 
 #[derive(Debug, Default)]
 pub struct Sessions {
+    projects: projects::Projects,
     /// The search is there, and the list has the whole pane.
     open: bool,
     show: Show,
@@ -848,8 +850,11 @@ impl Part for Sessions {
     /// The highlight goes on from the part above or below. In a wide pane the loop leads it.
     fn enter(&mut self, from: From, home: &Home, cx: &Cx) {
         if !self.open && !cx.tiles {
-            let to = if from == From::Above { 0 } else { usize::MAX };
-            self.go(to, &self.items(home, cx));
+            match from {
+                From::Tab => self.settle(true, home, cx),
+                From::Above => self.go(0, &self.items(home, cx)),
+                From::Below => self.go(usize::MAX, &self.items(home, cx)),
+            }
             self.follow(home, cx);
         }
     }
