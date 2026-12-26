@@ -1,6 +1,8 @@
 /target
 /.build/
 /.swiftpm/
+/macos/VaporApp/.build/
+/macos/VaporApp/.swiftpm/
 /.lake
 /proofs/.lake
 /specs/states

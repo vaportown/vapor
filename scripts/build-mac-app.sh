@@ -1,0 +1,250 @@
+#!/usr/bin/env bash
+# Copyright 2026 XTE Industries LLC
+# SPDX-License-Identifier: FSL-1.1-MIT
+
+# Build and sign the thin macOS Vapor.app bundle.
+# Usage:
+#   bash scripts/build-mac-app.sh [output-app-path] [--install]
+set -euo pipefail
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+package_dir="$repo_root/macos/VaporApp"
+out_app="$repo_root/target/Vapor.app"
+install_app=0
+
+for arg in "$@"; do
+  case "$arg" in
+    --install)
+      install_app=1
+      ;;
+    --help|-h)
+      echo "Usage: bash scripts/build-mac-app.sh [output-app-path] [--install]"
+      exit 0
+      ;;
+    -*)
+      echo "Unknown option: $arg" >&2
+      exit 2
+      ;;
+    *)
+      out_app="$arg"
+      ;;
+  esac
+done
+
+case "$out_app" in
+  *.app) ;;
+  *)
+    echo "Output path must end with .app: $out_app" >&2
+    exit 2
+    ;;
+esac
+
+version="$(python3 - "$repo_root/Cargo.toml" <<'PY'
+import pathlib, re, sys
+text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+section = re.search(r"(?ms)^\[workspace\.package\]\s*(.*?)(?:^\[|\Z)", text)
+block = section.group(1) if section else text
+match = re.search(r'(?m)^version\s*=\s*"([^"]+)"', block)
+print(match.group(1) if match else "0.0.0")
+PY
+)"
+
+swift build -c release --package-path "$package_dir"
+bin_dir="$(swift build -c release --package-path "$package_dir" --show-bin-path)"
+binary="$bin_dir/VaporApp"
+if [[ ! -x "$binary" ]]; then
+  echo "Expected compiled binary at $binary" >&2
+  exit 1
+fi
+
+stage_dir="$(mktemp -d "${TMPDIR:-/tmp}/vapor-mac-app.XXXXXXXX")"
+trap 'rm -rf "$stage_dir"' EXIT
+
+app_stage="$stage_dir/Vapor.app"
+mkdir -p "$app_stage/Contents/MacOS" "$app_stage/Contents/Resources"
+cp "$binary" "$app_stage/Contents/MacOS/Vapor"
+chmod 755 "$app_stage/Contents/MacOS/Vapor"
+strip -x "$app_stage/Contents/MacOS/Vapor"
+
+# Generate AppIcon.icns using crisp resolution-independent Vapor wisp curves on a dark squircle tile.
+iconset="$stage_dir/AppIcon.iconset"
+mkdir -p "$iconset"
+swift - "$iconset" <<'SWIFT'
+import AppKit
+import CoreGraphics
+import Foundation
+
+let args = CommandLine.arguments
+guard args.count >= 2 else { exit(1) }
+let iconsetURL = URL(fileURLWithPath: args[1])
+
+func wispsPath(in rect: NSRect) -> NSBezierPath {
+    let sX = rect.width / 24.0
+    let sY = rect.height / 24.0
+    let tx = rect.minX
+    let ty = rect.minY
+
+    func pt(_ x: CGFloat, _ y: CGFloat) -> NSPoint {
+        NSPoint(x: tx + x * sX, y: ty + y * sY)
+    }
+
+    let path = NSBezierPath()
+
+    // Left shorter wisp
+    path.move(to: pt(4.2, 2.2))
+    path.curve(to: pt(6.6, 11.4), controlPoint1: pt(2.2, 6.2), controlPoint2: pt(4.6, 8.2))
+    path.curve(to: pt(5.0, 18.8), controlPoint1: pt(8.6, 14.6), controlPoint2: pt(7.2, 17.6))
+    path.curve(to: pt(8.7, 11.6), controlPoint1: pt(9.0, 16.4), controlPoint2: pt(10.0, 14.0))
+    path.curve(to: pt(5.6, 2.0), controlPoint1: pt(7.2, 8.8), controlPoint2: pt(4.2, 6.0))
+    path.close()
+
+    // Center tall dominant wisp
+    path.move(to: pt(10.0, 1.0))
+    path.curve(to: pt(12.2, 12.6), controlPoint1: pt(6.6, 5.8), controlPoint2: pt(9.8, 9.0))
+    path.curve(to: pt(10.2, 23.0), controlPoint1: pt(15.0, 16.8), controlPoint2: pt(13.2, 21.0))
+    path.curve(to: pt(15.2, 12.8), controlPoint1: pt(15.8, 20.4), controlPoint2: pt(17.2, 16.6))
+    path.curve(to: pt(11.6, 0.8), controlPoint1: pt(12.8, 8.8), controlPoint2: pt(9.4, 5.4))
+    path.close()
+
+    // Right secondary wisp
+    path.move(to: pt(17.2, 4.4))
+    path.curve(to: pt(18.8, 13.6), controlPoint1: pt(14.8, 8.0), controlPoint2: pt(16.8, 10.8))
+    path.curve(to: pt(17.2, 21.2), controlPoint1: pt(21.0, 16.6), controlPoint2: pt(19.6, 19.6))
+    path.curve(to: pt(21.2, 13.8), controlPoint1: pt(21.6, 18.8), controlPoint2: pt(22.6, 16.4))
+    path.curve(to: pt(18.6, 4.2), controlPoint1: pt(19.4, 10.6), controlPoint2: pt(17.0, 7.8))
+    path.close()
+
+    return path
+}
+
+func renderIcon(px: Int) -> Data? {
+    guard let rep = NSBitmapImageRep(
+        bitmapDataPlanes: nil,
+        pixelsWide: px,
+        pixelsHigh: px,
+        bitsPerSample: 8,
+        samplesPerPixel: 4,
+        hasAlpha: true,
+        isPlanar: false,
+        colorSpaceName: .deviceRGB,
+        bytesPerRow: 0,
+        bitsPerPixel: 0
+    ) else { return nil }
+    rep.size = NSSize(width: px, height: px)
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+    defer { NSGraphicsContext.restoreGraphicsState() }
+
+    let size = CGFloat(px)
+    let inset = size * 0.08
+    let tileRect = NSRect(x: inset, y: inset, width: size - inset * 2, height: size - inset * 2)
+    let radius = tileRect.width * 0.225
+    let tilePath = NSBezierPath(roundedRect: tileRect, xRadius: radius, yRadius: radius)
+
+    // Deep slate gradient matching Vapor's surface palette.
+    let grad = NSGradient(
+        starting: NSColor(srgbRed: 0.145, green: 0.15, blue: 0.18, alpha: 1.0),
+        ending: NSColor(srgbRed: 0.07, green: 0.075, blue: 0.095, alpha: 1.0)
+    )
+    grad?.draw(in: tilePath, angle: -90)
+
+    NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.12).setStroke()
+    tilePath.lineWidth = max(1.0, size * 0.012)
+    tilePath.stroke()
+
+    let markSide = tileRect.width * 0.56
+    let markRect = NSRect(
+        x: (size - markSide) / 2.0,
+        y: (size - markSide) / 2.0,
+        width: markSide,
+        height: markSide
+    )
+
+    let markPath = wispsPath(in: markRect)
+    let accent = NSGradient(
+        starting: NSColor(srgbRed: 1.0, green: 0.96, blue: 0.92, alpha: 1.0),
+        ending: NSColor(srgbRed: 0.91, green: 0.365, blue: 0.165, alpha: 1.0)
+    )
+    accent?.draw(in: markPath, angle: -75)
+    return rep.representation(using: .png, properties: [:])
+}
+
+let specs: [(String, Int)] = [
+    ("icon_16x16.png", 16),
+    ("icon_16x16@2x.png", 32),
+    ("icon_32x32.png", 32),
+    ("icon_32x32@2x.png", 64),
+    ("icon_128x128.png", 128),
+    ("icon_128x128@2x.png", 256),
+    ("icon_256x256.png", 256),
+    ("icon_256x256@2x.png", 512),
+    ("icon_512x512.png", 512),
+    ("icon_512x512@2x.png", 1024),
+]
+
+for (name, px) in specs {
+    guard let png = renderIcon(px: px) else { exit(2) }
+    try png.write(to: iconsetURL.appendingPathComponent(name))
+}
+SWIFT
+
+iconutil -c icns "$iconset" -o "$app_stage/Contents/Resources/AppIcon.icns"
+
+cat > "$app_stage/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleDisplayName</key>
+    <string>Vapor</string>
+    <key>CFBundleExecutable</key>
+    <string>Vapor</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
+    <key>CFBundleIdentifier</key>
+    <string>town.vapor.app</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>Vapor</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>${version}</string>
+    <key>CFBundleVersion</key>
+    <string>${version}</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>14.0</string>
+    <key>LSUIElement</key>
+    <true/>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSPrincipalClass</key>
+    <string>NSApplication</string>
+</dict>
+</plist>
+PLIST
+
+sign_identity="${VAPOR_SIGN_IDENTITY:--}"
+if [[ "$sign_identity" == "-" ]]; then
+  codesign --force --deep --sign - "$app_stage"
+else
+  codesign --force --deep --options runtime --timestamp --sign "$sign_identity" "$app_stage"
+fi
+codesign --verify --deep --strict "$app_stage"
+
+mkdir -p "$(dirname "$out_app")"
+rm -rf "$out_app"
+mv "$app_stage" "$out_app"
+
+echo "Built $out_app (version $version)"
+du -sh "$out_app"
+
+if [[ "$install_app" -eq 1 ]]; then
+  rm -rf "/Applications/Vapor.app"
+  cp -R "$out_app" "/Applications/Vapor.app"
+  codesign --verify --deep --strict "/Applications/Vapor.app"
+  echo "Installed /Applications/Vapor.app"
+fi

@@ -1,0 +1,456 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+import Foundation
+
+/// Wire format version for `GET /v1/home/feed?format=...`, matching `vapor_proto::home::FORMAT`.
+public let homeWireFormat: UInt32 = 6
+
+public enum RexState: String, Codable, Equatable, Sendable {
+    case connected
+    case connecting
+    case notRunning = "not_running"
+    case notInstalled = "not_installed"
+    case tooOld = "too_old"
+    case unknown
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = (try? container.decode(String.self)) ?? ""
+        self = RexState(rawValue: raw) ?? .unknown
+    }
+}
+
+public enum NeedKind: String, Codable, Equatable, Sendable {
+    case question
+    case permission
+    case signIn = "sign_in"
+    case usage
+    case review
+    case unknown
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = (try? container.decode(String.self)) ?? ""
+        self = NeedKind(rawValue: raw) ?? .unknown
+    }
+}
+
+public struct Answer: Codable, Equatable, Sendable {
+    public let id: String
+    public let label: String
+    public let covers: String?
+    public let opens: Bool
+
+    public init(id: String, label: String, covers: String? = nil, opens: Bool = false) {
+        self.id = id
+        self.label = label
+        self.covers = covers
+        self.opens = opens
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, label, covers, opens
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        label = try container.decode(String.self, forKey: .label)
+        covers = try container.decodeIfPresent(String.self, forKey: .covers)
+        opens = try container.decodeIfPresent(Bool.self, forKey: .opens) ?? false
+    }
+}
+
+public enum NeedReply: Equatable, Sendable, Decodable {
+    case one([Answer])
+    case several([Answer])
+    case text
+    case pane
+    case unknown
+
+    enum CodingKeys: String, CodingKey {
+        case with
+        case answers
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let kind = try container.decode(String.self, forKey: .with)
+        switch kind {
+        case "one":
+            self = .one(try container.decodeIfPresent([Answer].self, forKey: .answers) ?? [])
+        case "several":
+            self = .several(try container.decodeIfPresent([Answer].self, forKey: .answers) ?? [])
+        case "text":
+            self = .text
+        case "pane":
+            self = .pane
+        default:
+            self = .unknown
+        }
+    }
+}
+
+public struct Need: Equatable, Sendable, Decodable {
+    public let id: String
+    public let kind: NeedKind
+    public let from: String
+    public let client: String?
+    public let session: String?
+    public let mission: String?
+    public let text: String
+    public let detail: String?
+    public let held: String?
+    public let care: Bool
+    public let unchecked: Bool
+    public let failed: Bool
+    public let reply: NeedReply
+    public let since: UInt64
+    public let until: UInt64?
+    public let seen: String
+
+    public init(
+        id: String,
+        kind: NeedKind,
+        from: String,
+        client: String? = nil,
+        session: String? = nil,
+        mission: String? = nil,
+        text: String,
+        detail: String? = nil,
+        held: String? = nil,
+        care: Bool = false,
+        unchecked: Bool = false,
+        failed: Bool = false,
+        reply: NeedReply = .text,
+        since: UInt64 = 0,
+        until: UInt64? = nil,
+        seen: String = "1"
+    ) {
+        self.id = id
+        self.kind = kind
+        self.from = from
+        self.client = client
+        self.session = session
+        self.mission = mission
+        self.text = text
+        self.detail = detail
+        self.held = held
+        self.care = care
+        self.unchecked = unchecked
+        self.failed = failed
+        self.reply = reply
+        self.since = since
+        self.until = until
+        self.seen = seen
+    }
+
+    /// True when work is blocked waiting for a person's decision or sign-in.
+    public var isBlocking: Bool {
+        kind != .review
+    }
+
+    /// Session or mission ID that opens this item in Rex.
+    public var openTarget: String? {
+        session ?? mission
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, kind, from, client, session, mission, text, detail, held
+        case care, unchecked, failed, reply, since, until, seen
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        kind = try container.decode(NeedKind.self, forKey: .kind)
+        from = try container.decode(String.self, forKey: .from)
+        client = try container.decodeIfPresent(String.self, forKey: .client)
+        session = try container.decodeIfPresent(String.self, forKey: .session)
+        mission = try container.decodeIfPresent(String.self, forKey: .mission)
+        text = try container.decode(String.self, forKey: .text)
+        detail = try container.decodeIfPresent(String.self, forKey: .detail)
+        held = try container.decodeIfPresent(String.self, forKey: .held)
+        care = try container.decodeIfPresent(Bool.self, forKey: .care) ?? false
+        unchecked = try container.decodeIfPresent(Bool.self, forKey: .unchecked) ?? false
+        failed = try container.decodeIfPresent(Bool.self, forKey: .failed) ?? false
+        reply = try container.decodeIfPresent(NeedReply.self, forKey: .reply) ?? .unknown
+        since = try container.decodeIfPresent(UInt64.self, forKey: .since) ?? 0
+        until = try container.decodeIfPresent(UInt64.self, forKey: .until)
+        seen = try container.decode(String.self, forKey: .seen)
+    }
+}
+
+public enum MissionState: Equatable, Sendable, Decodable {
+    case needsYou
+    case waitingForUsage(until: UInt64?)
+    case working
+    case done
+    case resting
+    case paused
+    case archived
+    case unknown
+
+    private enum WaitingKeys: String, CodingKey {
+        case waitingForUsage = "waiting_for_usage"
+    }
+
+    private struct WaitingBody: Decodable {
+        let until: UInt64?
+    }
+
+    public init(from decoder: Decoder) throws {
+        if let single = try? decoder.singleValueContainer(),
+           let raw = try? single.decode(String.self)
+        {
+            switch raw {
+            case "needs_you": self = .needsYou
+            case "working": self = .working
+            case "done": self = .done
+            case "resting": self = .resting
+            case "paused": self = .paused
+            case "archived": self = .archived
+            default: self = .unknown
+            }
+            return
+        }
+        if let container = try? decoder.container(keyedBy: WaitingKeys.self),
+           let body = try? container.decode(WaitingBody.self, forKey: .waitingForUsage)
+        {
+            self = .waitingForUsage(until: body.until)
+            return
+        }
+        self = .unknown
+    }
+}
+
+public struct MissionSummary: Equatable, Sendable, Decodable {
+    public let id: String
+    public let title: String
+    public let state: MissionState
+    public let status: String
+    public let failed: Bool
+
+    public init(
+        id: String,
+        title: String,
+        state: MissionState,
+        status: String = "",
+        failed: Bool = false
+    ) {
+        self.id = id
+        self.title = title
+        self.state = state
+        self.status = status
+        self.failed = failed
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, title, state, status, failed
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        title = try container.decode(String.self, forKey: .title)
+        state = try container.decode(MissionState.self, forKey: .state)
+        status = try container.decodeIfPresent(String.self, forKey: .status) ?? ""
+        failed = try container.decodeIfPresent(Bool.self, forKey: .failed) ?? false
+    }
+}
+
+public struct HomeSnapshot: Equatable, Sendable, Decodable {
+    public let version: UInt64
+    public let rex: RexState
+    public let needs: [Need]
+    public let missions: [MissionSummary]
+
+    public init(
+        version: UInt64,
+        rex: RexState = .connecting,
+        needs: [Need] = [],
+        missions: [MissionSummary] = []
+    ) {
+        self.version = version
+        self.rex = rex
+        self.needs = needs
+        self.missions = missions
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case version, rex, needs, missions
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        version = try container.decode(UInt64.self, forKey: .version)
+        rex = try container.decodeIfPresent(RexState.self, forKey: .rex) ?? .unknown
+        needs = try container.decodeIfPresent([Need].self, forKey: .needs) ?? []
+        missions = try container.decodeIfPresent([MissionSummary].self, forKey: .missions) ?? []
+    }
+}
+
+public struct HomeChange: Equatable, Sendable, Decodable {
+    public let version: UInt64
+    public let rex: RexState?
+    public let needs: [Need]?
+    public let missions: [MissionSummary]?
+
+    public init(
+        version: UInt64,
+        rex: RexState? = nil,
+        needs: [Need]? = nil,
+        missions: [MissionSummary]? = nil
+    ) {
+        self.version = version
+        self.rex = rex
+        self.needs = needs
+        self.missions = missions
+    }
+}
+
+public enum HomeEvent: Equatable, Sendable, Decodable {
+    case all(HomeSnapshot)
+    case change(HomeChange)
+
+    enum CodingKeys: String, CodingKey {
+        case all
+        case change
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        if let snapshot = try container.decodeIfPresent(HomeSnapshot.self, forKey: .all) {
+            self = .all(snapshot)
+            return
+        }
+        if let delta = try container.decodeIfPresent(HomeChange.self, forKey: .change) {
+            self = .change(delta)
+            return
+        }
+        throw DecodingError.dataCorrupted(
+            DecodingError.Context(
+                codingPath: decoder.codingPath,
+                debugDescription: "Expected 'all' or 'change' home event"
+            )
+        )
+    }
+}
+
+/// Incremental state tracked from `/v1/home/feed`.
+public struct HomeFeedState: Equatable, Sendable {
+    public var version: UInt64
+    public var rex: RexState
+    public var needs: [Need]
+    public var missions: [MissionSummary]
+    public var hasSnapshot: Bool
+
+    public init() {
+        self.version = 0
+        self.rex = .connecting
+        self.needs = []
+        self.missions = []
+        self.hasSnapshot = false
+    }
+
+    /// Applies an event. Returns `false` when a `change` skipped a version and the feed must reopen.
+    @discardableResult
+    public mutating func apply(_ event: HomeEvent) -> Bool {
+        switch event {
+        case .all(let snapshot):
+            version = snapshot.version
+            rex = snapshot.rex
+            needs = snapshot.needs
+            missions = snapshot.missions
+            hasSnapshot = true
+            return true
+        case .change(let delta):
+            guard hasSnapshot, delta.version == version + 1 else {
+                return false
+            }
+            version = delta.version
+            if let rex = delta.rex {
+                self.rex = rex
+            }
+            if let needs = delta.needs {
+                self.needs = needs
+            }
+            if let missions = delta.missions {
+                self.missions = missions
+            }
+            return true
+        }
+    }
+}
+
+public enum HomeRequest: Encodable, Equatable, Sendable {
+    case show(from: String? = nil, folder: String? = nil, front: Bool = true)
+    case open(session: String, from: String? = nil)
+
+    enum CodingKeys: String, CodingKey {
+        case action = "do"
+        case from
+        case folder
+        case front
+        case session
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case .show(let from, let folder, let front):
+            try container.encode("show", forKey: .action)
+            try container.encodeIfPresent(from, forKey: .from)
+            try container.encodeIfPresent(folder, forKey: .folder)
+            if front {
+                try container.encode(true, forKey: .front)
+            }
+        case .open(let session, let from):
+            try container.encode("open", forKey: .action)
+            try container.encode(session, forKey: .session)
+            try container.encodeIfPresent(from, forKey: .from)
+        }
+    }
+}
+
+public enum HomeReply: Equatable, Sendable, Decodable {
+    case done
+    case shown(group: String, say: String?)
+    case refused(why: String, say: String)
+    case other(String)
+
+    enum CodingKeys: String, CodingKey {
+        case result
+        case group
+        case say
+        case why
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let result = try container.decode(String.self, forKey: .result)
+        switch result {
+        case "done":
+            self = .done
+        case "shown":
+            let group = try container.decode(String.self, forKey: .group)
+            let say = try container.decodeIfPresent(String.self, forKey: .say)
+            self = .shown(group: group, say: say)
+        case "refused":
+            let why = try container.decodeIfPresent(String.self, forKey: .why) ?? "failed"
+            let say = try container.decodeIfPresent(String.self, forKey: .say) ?? "Vapor refused the request."
+            self = .refused(why: why, say: say)
+        default:
+            self = .other(result)
+        }
+    }
+}
+
+public enum DaemonConnectionState: Equatable, Sendable {
+    case connecting
+    case connected(rex: RexState)
+    case offline(String)
+    case formatMismatch
+    case authRefused
+}
