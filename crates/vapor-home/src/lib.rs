@@ -7,6 +7,7 @@
 //! Only the drawing files know about characters, colors, and pictures, so another host can
 //! draw the same lines later. [`link::Link`] is the only way out to the daemon.
 
+pub mod bug;
 pub mod link;
 pub mod view;
 

@@ -18,11 +18,13 @@ import tomllib
 import zlib
 
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument(
+mode = parser.add_mutually_exclusive_group()
+mode.add_argument(
     "--package-only",
     action="store_true",
     help="verify archive layout, ABI, size budgets, versions, and isolated daemon health without repeating consumer E2E suites",
 )
+mode.add_argument("--recovery", action="store_true", help="rehearse Rex recovery and upgrades with pinned releases")
 parser.add_argument("target")
 args = parser.parse_args()
 
@@ -132,11 +134,14 @@ with tempfile.TemporaryDirectory(prefix="vapor-release-", dir="/tmp") as tempora
                 ("test-install-release-choice.py",),
                 ("test-install-concurrency.py", "scripts/install.sh", extracted),
             ])
+        if args.recovery:
+            suites.append(("trial/recovery.py", extracted))
         # A release build takes long, so one run shows every suite that fails.
         failed = []
         for script, *arguments in suites:
             try:
-                subprocess.run([sys.executable, "-B", f"scripts/{script}", *arguments], check=True, timeout=120)
+                timeout = 300 if script == "trial/recovery.py" else 120
+                subprocess.run([sys.executable, "-B", f"scripts/{script}", *arguments], check=True, timeout=timeout)
             except subprocess.SubprocessError as error:
                 failed.append(f"{script}: {type(error).__name__}")
         assert not failed, failed

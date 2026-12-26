@@ -750,7 +750,13 @@ mod tests {
     async fn the_first_checkpoint_respects_off_even_if_the_old_terminal_is_gone() {
         for retained in [false, true] {
             let fake = FakeRex::new();
-            let pid = std::process::id();
+            // This process lives only until the daemon has accepted the restore.
+            // Closing its stdin ends it before a wrapper can save a second record.
+            let mut wrapper = std::process::Command::new("/bin/cat")
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let pid = wrapper.id();
             let mut pane = seen(&server("local", "second"), Some(false));
             pane["pane"]["foreground"] = pid.into();
             let state = fake.daemon().with_rex_client(Arc::new(Says(pane)));
@@ -789,16 +795,37 @@ mod tests {
                 digest: run.digest(),
             };
             assert!(!state.claim_rex_restore(claim).await.unwrap());
+            assert!(wrapper.wait().unwrap().success());
+            state.reload_tasks();
             let saved = files.get(&reference(&session)).unwrap();
             assert!(!saved.working);
             assert_eq!(saved.conversation, run.conversation);
-            let opts = saved.options;
+            let opts = &saved.options;
             assert_eq!(opts.permissions, "off", "retained={retained}");
             assert!(
                 !opts.native_review && !opts.launch_questions && !opts.retries && !opts.followup
             );
             assert!(opts.primer);
             assert_eq!(opts.mode, run.options.mode);
+
+            let pid = std::process::id();
+            let mut pane = seen(&server("local", "third"), Some(false));
+            pane["pane"]["foreground"] = pid.into();
+            let restarted = state.with_rex_client(Arc::new(Says(pane)));
+            let next = SessionId("after-again".into());
+            let retry = || Claim {
+                reference: reference(&session),
+                session: next.clone(),
+                block: saved.block.clone(),
+                pid,
+                digest: saved.digest(),
+            };
+            assert!(!restarted.claim_rex_restore(retry()).await.unwrap());
+            assert!(restarted.claim_rex_restore(retry()).await.is_err());
+            let restored = files.get(&reference(&next)).unwrap();
+            assert_eq!(restored.conversation, run.conversation);
+            assert_eq!(restored.options.permissions, "off");
+            assert!(!restored.working);
         }
     }
 

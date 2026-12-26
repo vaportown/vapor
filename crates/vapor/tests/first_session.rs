@@ -397,7 +397,14 @@ fn an_issue_draft_can_start_before_a_login_and_survives_a_missing_browser() {
     screen.press("?");
     screen.until(|text| text.contains("GitHub bug"));
     screen.press("\x02");
-    screen.until(|text| text.contains("vapor bug"));
+    screen.until(|text| text.contains("Steps to reproduce"));
+    assert_eq!(home.calls(draft), 0);
+    screen.press("\x1b");
+    screen.until(|text| text.contains("GitHub bug"));
+    assert_eq!(home.calls(draft), 0);
+    screen.press("\x02");
+    screen.until(|text| text.contains("Steps to reproduce"));
+    screen.enter_until("vapor bug");
     assert_eq!(home.calls(draft), 1);
     assert!(home.logins().is_empty());
 }
