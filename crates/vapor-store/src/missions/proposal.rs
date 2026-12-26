@@ -210,6 +210,14 @@ impl VaporStore {
             let words = preview(conn, &old, edit)?;
             let base = base(&old)?;
             let input = serde_json::to_string(edit).map_err(|e| e.to_string())?;
+            // A rollback can leave a closed or pruned notification behind.
+            // Drop only its payload, never apply it or reuse its ID.
+            conn.execute_cached(
+                "DELETE FROM mission_edits WHERE mission_id=?1 AND NOT EXISTS (
+                   SELECT 1 FROM notifications WHERE id=mission_edits.notification AND state<>'resolved'
+                 )",
+                &[id.into()],
+            )?;
             if let Some(row) = conn
                 .query_cached(
                     "SELECT notification,session,edit,base FROM mission_edits WHERE mission_id=?1",

@@ -1616,3 +1616,42 @@ fn mission_review_shows_changed_lines_even_in_large_briefs() {
             .contains("New text.")
     );
 }
+
+// [missions.chat] A previous version can settle or prune the notification without
+// knowing about mission_edits. A retry must never return an already closed ID.
+#[test]
+fn an_edit_closed_during_a_rollback_does_not_block_the_next_one() {
+    let db = store();
+    let mission = start(&db, "a");
+    let edit = Edit {
+        max_workers: Some(2),
+        ..Edit::default()
+    };
+    let ask = || {
+        db.propose_mission_edit(HOST, &mission, "outside", &edit, NOW)
+            .unwrap()
+    };
+    let first = ask();
+    db.write_missions(|conn| {
+        conn.execute_cached(
+            "UPDATE notifications SET state='resolved' WHERE id=?1",
+            &[first.as_str().into()],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let next = ask();
+    assert_ne!(next, first);
+    db.write_missions(|conn| {
+        conn.execute_cached(
+            "DELETE FROM notifications WHERE id=?1",
+            &[next.as_str().into()],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let last = ask();
+    assert_ne!(last, next);
+    assert_eq!(ask(), last);
+    assert_eq!(db.mission_record(&mission.id).unwrap(), Some(mission));
+}

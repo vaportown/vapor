@@ -16,7 +16,7 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 - A row that is new or has moved ignores Enter and taps for 400 ms. `[screen.guard]`
 - The prompt, the choice above it, and the answers fit at 40, 60, and 80 columns. From 92 columns on, a preview stands beside them, and from 219 on, the sessions stand beside that, in as many columns as fit. `[screen.widths]`
 - An unchanged screen writes nothing but the moving signs of what works, and Vapor reads what a session does only while its row is in view. At the 95th percentile, CI allows 20 ms for the first frame and 8 ms for a key press. `[screen.fast]`
-- After a restart, the unsent prompt and the choice are back. `[screen.restart]`
+- When the local service switches to another installed build, the open screen reloads in the same pane, even if the version number matches. Every restart restores the unsent prompt and the choice. `[screen.restart]`
 - Only you can act through this screen. Vapor refuses an agent that tries to answer a request, change a setting, or open a session in Rex. `[screen.person-only]`
 
 ## What Vapor does by itself

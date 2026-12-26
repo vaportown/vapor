@@ -9,7 +9,7 @@
 
 use crate::client::{DEFAULT_DAEMON_URL, DaemonEndpoint};
 use crate::rex::typed::Place;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc::Sender};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -19,6 +19,7 @@ use vapor_home::run::{FeedLimit, FeedReader, Options};
 use vapor_home::saved::Saved;
 use vapor_proto::HealthResponse;
 use vapor_proto::home::{self as wire, Client, HomeEvent, HomeReply, HomeRequest, Refusal};
+use vapor_update::layout::Layout;
 use vapor_update::version::Version;
 
 /// Set on the copy that replaced an earlier one, so a daemon that is older than this
@@ -75,11 +76,11 @@ pub(crate) async fn run(here: bool) -> Result<(), String> {
         }
     }
     let release = crate::update_cli::hold_release();
-    if release.is_some() && daemon.start.is_some() {
-        daemon.layout = vapor_update::Context::discover(env!("CARGO_PKG_VERSION"))
-            .ok()
-            .map(|ctx| ctx.layout);
-    }
+    let installed = release
+        .as_ref()
+        .filter(|_| daemon.start.is_some())
+        .and_then(|marker| Installation::discover(Some(marker)));
+    daemon.installation = installed.clone();
     let options = Options {
         saved: vapor_os::paths::state_dir().map(|dir| dir.join("home-screen.json")),
         restart: std::env::var(RESTARTED).ok(),
@@ -98,7 +99,7 @@ pub(crate) async fn run(here: bool) -> Result<(), String> {
     let exit = vapor_home::run::run(Box::new(daemon), options).map_err(|e| e.to_string())?;
     if let Some(marker) = exit.restart_marker() {
         drop(release);
-        return Err(start_again(&marker).await);
+        return Err(start_again(&marker, installed).await);
     }
     Ok(())
 }
@@ -153,7 +154,7 @@ impl Daemon {
             at,
             token: Arc::new(|| crate::client::local_actor_token(Some(INSIDE))),
             start: managed.then(|| Arc::new(crate::daemon::start_for_setup) as Start),
-            layout: None,
+            installation: None,
             restarted: std::env::var_os(RESTARTED).is_some(),
             reply_within: REPLY_WITHIN,
             line_limit: LINE_LIMIT,
@@ -321,24 +322,69 @@ impl Daemon {
     }
 }
 
-/// Whether the installed release shows this screen from now on. After an update it is newer.
-/// After the way back it is older, and only the service of its own version can serve it. It
-/// takes over once, because after that it is the one that runs.
+/// The installer gives each build its own folder, even on a reinstall of the
+/// same version. The marker belongs to this process, while `current` can move.
+#[derive(Clone)]
+struct Installation {
+    layout: Layout,
+    running: Version,
+    folder: Option<String>,
+}
+
+impl Installation {
+    fn discover(marker: Option<&Path>) -> Option<Self> {
+        let ctx = vapor_update::Context::discover(env!("CARGO_PKG_VERSION")).ok()?;
+        Some(Self {
+            layout: ctx.layout,
+            running: ctx.running,
+            folder: marker
+                .and_then(|path| path.parent()?.file_name()?.to_str())
+                .map(str::to_owned),
+        })
+    }
+
+    // [screen.restart] Recheck before exec in case the installation changed
+    // while the screen was finishing a paste or saving the draft.
+    fn replacement(&self) -> Option<(Version, PathBuf)> {
+        let release = self.layout.current()?;
+        let already_running = match &self.folder {
+            Some(name) => *name == release.name,
+            None => release.version == self.running,
+        };
+        if already_running {
+            return None;
+        }
+        // An alias for the running folder would trigger a restart on every connection.
+        let program = vapor_os::update::release_program(
+            &self.layout.versions_dir(),
+            &self.layout.current_link().join("vapor"),
+        )?;
+        if program.parent()?.file_name()? != release.name.as_str()
+            || program.file_name()? != "vapor"
+        {
+            return None;
+        }
+        vapor_os::process::program_version(&program.metadata().ok()?)?;
+        Some((release.version, program))
+    }
+}
+
+/// A newer screen can replace an older service. For a rollback or another
+/// build of the same version, wait for the service to report that version.
 fn takes_over(installed: &Version, running: &Version, service: Option<&Version>) -> bool {
-    installed > running || (installed < running && service == Some(installed))
+    installed > running || service == Some(installed)
 }
 
 /// Replaces this process with the installed release. Returns only when that fails.
-async fn start_again(marker: &str) -> String {
+async fn start_again(marker: &str, installation: Option<Installation>) -> String {
     let service = async { Daemon::local().ok()?.version().await };
     let service = tokio::time::timeout(ANSWERS_WITHIN, service).await;
-    let installed = vapor_update::Context::discover(env!("CARGO_PKG_VERSION"))
-        .ok()
-        .and_then(|ctx| {
-            let release = ctx.layout.current()?;
+    let installed = installation
+        .or_else(|| Installation::discover(None))
+        .and_then(|install| {
+            let (version, program) = install.replacement()?;
             let service = service.ok().flatten();
-            takes_over(&release.version, &ctx.running, service.as_ref())
-                .then(|| ctx.layout.release_dir(&release).join("vapor"))
+            takes_over(&version, &install.running, service.as_ref()).then_some(program)
         });
     let error = match installed.map_or_else(vapor_os::update::running_program, Ok) {
         Ok(program) => {
@@ -365,7 +411,7 @@ struct Daemon {
     token: Arc<dyn Fn() -> Result<String, String> + Send + Sync>,
     start: Option<Start>,
     /// Only for an installed screen following the local service.
-    layout: Option<vapor_update::layout::Layout>,
+    installation: Option<Installation>,
     restarted: bool,
     reply_within: Duration,
     line_limit: u64,
@@ -388,7 +434,7 @@ impl Daemon {
             at: self.at.clone(),
             token: self.token.clone(),
             start: self.start.clone(),
-            layout: self.layout.clone(),
+            installation: self.installation.clone(),
             restarted: self.restarted,
             reply_within: self.reply_within,
             line_limit: self.line_limit,
@@ -466,6 +512,15 @@ impl Link for Daemon {
         }
         let daemon = self.worker();
         std::thread::spawn(move || {
+            // [queue.first] Read Rex's current session from the screen's own
+            // process. A LaunchAgent need not have Automation access to Rex.
+            if let HomeRequest::ShowNeed { group, .. } = &request
+                && vapor_os::host::idle_rex(Some(group), Duration::from_millis(wire::IDLE_MS))
+                    .is_none()
+            {
+                let _ = into.send(FromDaemon::Reply(number, HomeReply::Done));
+                return;
+            }
             let reply = runtime()
                 .and_then(|runtime| runtime.block_on(daemon.act(&request)))
                 .unwrap_or_else(|say| HomeReply::Refused {
@@ -598,11 +653,10 @@ impl Daemon {
         }
         // The service can restart into a release with the same feed format.
         // Wait for that service before moving the screen and its draft.
-        if let Some(installed) = self
-            .layout
+        if let Some((installed, _)) = self
+            .installation
             .as_ref()
-            .and_then(|layout| layout.current_version())
-            && Some(&installed) != Version::parse(env!("CARGO_PKG_VERSION")).as_ref()
+            .and_then(Installation::replacement)
         {
             let service = || async {
                 tokio::time::timeout(SOON, self.version())

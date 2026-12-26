@@ -38,6 +38,7 @@ int vapor_idle_rex(const char *group, double seconds) {
         NSWorkspace *workspace = NSWorkspace.sharedWorkspace;
         NSRunningApplication *front = workspace.frontmostApplication;
         if (![front.bundleIdentifier isEqualToString:@"com.superlogical.rex"] || !idle(seconds)) return 0;
+        if (group == NULL) return front.processIdentifier;
         AE *target = [AE descriptorWithProcessIdentifier:front.processIdentifier];
         // A permission prompt would itself interrupt the person.
         if (AEDeterminePermissionToAutomateTarget(target.aeDesc, kAECoreSuite, kAEGetData, false) != noErr) return 0;

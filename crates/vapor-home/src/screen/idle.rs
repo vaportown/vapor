@@ -96,7 +96,25 @@ impl Screen {
         let Some(block) = self.block.clone() else {
             return;
         };
-        self.ask(Which::Queue, HomeRequest::ShowNeed { block, need, seen });
+        let Some(vapor_proto::home::Place::Rex { group, .. }) = self
+            .home
+            .needs
+            .iter()
+            .find(|n| n.id == need)
+            .and_then(|n| self.home.session(n.session.as_deref()?))
+            .map(|s| &s.place)
+        else {
+            return;
+        };
+        self.ask(
+            Which::Queue,
+            HomeRequest::ShowNeed {
+                group: group.clone(),
+                block,
+                need,
+                seen,
+            },
+        );
         self.idle.sent = Some(self.asked_so_far);
     }
 

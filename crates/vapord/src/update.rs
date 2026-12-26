@@ -157,6 +157,12 @@ async fn detect_pending(versions_dir: &Path) -> Option<String> {
         .and_then(|rest| rest.iter().next())
         .and_then(|v| Version::parse(v.to_str()?))
     {
+        // [screen.restart] The installer gives even a rebuild of this version
+        // a new folder. A change to the same file's timestamp isn't a build.
+        Some(v) if program.parent() != started.program.parent() => {
+            vapor_os::process::program_version(&program.metadata().ok()?)?;
+            return Some(v.to_string());
+        }
         Some(v) => v,
         None => {
             let out = tokio::time::timeout(
@@ -424,17 +430,19 @@ mod tests {
         assert_eq!(jitter(0), Duration::ZERO);
     }
 
+    // [screen.restart]
     #[tokio::test]
     async fn a_command_leading_to_another_release_is_pending() {
         let root = std::env::temp_dir().join(format!("vapord-pending-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let versions = root.join("versions");
-        for v in ["0.0.1", "99.0.0"] {
+        let rebuilt = format!("{VERSION}+r2");
+        for v in [VERSION, "99.0.0", &rebuilt] {
             std::fs::create_dir_all(versions.join(v)).unwrap();
-            std::fs::write(versions.join(v).join("vapord"), v).unwrap();
+            vapor_test_support::write_executable(versions.join(v).join("vapord"), v, 0o755);
         }
         let current = root.join("current");
-        vapor_os::update::replace_with_symlink(Path::new("versions/0.0.1"), &current).unwrap();
+        vapor_os::update::replace_with_symlink(&versions.join(VERSION), &current).unwrap();
         let command = current.join("vapord");
         let program = std::fs::canonicalize(&command).unwrap();
         *STARTED.lock().unwrap() = Some(Started {
@@ -445,6 +453,12 @@ mod tests {
         assert_eq!(detect_pending(&versions).await, None);
         vapor_os::update::replace_with_symlink(Path::new("versions/99.0.0"), &current).unwrap();
         assert_eq!(detect_pending(&versions).await.as_deref(), Some("99.0.0"));
+        vapor_os::update::replace_with_symlink(&versions.join(rebuilt), &current).unwrap();
+        assert_eq!(detect_pending(&versions).await.as_deref(), Some(VERSION));
+        vapor_os::update::replace_with_symlink(&versions.join(VERSION), &current).unwrap();
+        assert_eq!(detect_pending(&versions).await, None);
+        vapor_os::update::replace_with_symlink(&versions.join("missing"), &current).unwrap();
+        assert_eq!(detect_pending(&versions).await, None);
         *STARTED.lock().unwrap() = None;
         std::fs::remove_dir_all(&root).unwrap();
     }

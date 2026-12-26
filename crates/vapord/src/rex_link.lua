@@ -192,11 +192,11 @@ local function apps(from)
 end
 
 -- Shows a tab in one of these apps, or tells why the first one didn't.
-local function show(tab, here)
+local function show(tab, here, timeout)
   local why
   for _, app in ipairs(here) do
     local shown, refused = rex.call("client.perform", {
-      client_id = app, action = "session.select", args = tab, timeout_ms = 1500,
+      client_id = app, action = "session.select", args = tab, timeout_ms = timeout or 1500,
     })
     if shown then return { shown = true } end
     why = why or refused
@@ -237,6 +237,9 @@ local function active(group, block)
 end
 
 function run.review(ask)
+  -- Rex's clock counts elapsed seconds including time spent waiting for a call.
+  -- An optional jump has a short lifetime, including time queued in the pipe.
+  if ask.clock then return { at = os.clock() } end
   local listed = rex.call("client.list", { kinds = { "app" } })
   local clients = listed and listed.clients or {}
   local client = clients[1]
@@ -244,9 +247,10 @@ function run.review(ask)
      client.principal.transport ~= "unix" or client.principal.pid ~= ask.pid then return {} end
   local tab, owner = active(ask.screen, ask.block)
   local source, here = active(ask.group, ask.from)
+  local elapsed = os.clock() - ask.at
   if not tab or not source or owner ~= client.client_id or here ~= client.client_id or
-     os.time() > ask.until_time then return {} end
-  return show({ session_id = ask.screen, window_id = tab }, { client.client_id })
+     elapsed < 0 or elapsed > 0.25 then return {} end
+  return show({ session_id = ask.screen, window_id = tab }, { client.client_id }, 250)
 end
 
 function run.focus(ask)

@@ -225,6 +225,15 @@ async fn an_agent_can_start_a_mission_and_retry_without_becoming_its_owner() {
             .resolution
             .is_some()
     );
+    let gone = super::super::needs::answer(
+        &state,
+        notification,
+        String::new(),
+        vapor_proto::home::Given::One("allow_once".into()),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(gone.1, "The mission changed. This edit was canceled.");
     let before = log(&state, &m.id);
     let Said::Mission { mission } = ask(&state, &agent, &request).await else {
         panic!()

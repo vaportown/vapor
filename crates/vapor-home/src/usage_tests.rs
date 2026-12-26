@@ -1442,6 +1442,13 @@ fn listed(part: &Usage, home: &Home) -> Vec<String> {
     crate::settings::tests::listed(&part.lines(home, &cx(48)))
 }
 
+fn selected_setting(part: &Usage, home: &Home) -> String {
+    listed(part, home)
+        .into_iter()
+        .find(|row| row.starts_with("> "))
+        .unwrap()
+}
+
 fn set(setting: Setting, on: bool) -> HomeRequest {
     HomeRequest::Set {
         to: [(setting, on)].into(),
@@ -1552,7 +1559,7 @@ fn turning_summaries_back_on_names_every_reader_even_before_the_feed_catches_up(
     assert_eq!(off, set(switch, false));
     part.reply_to(&off, HomeReply::Done, &home, &pane);
     let lines = part.lines(&home, &pane);
-    assert_eq!(listed(&part, &home)[7], "> [ ] Summarize sessions");
+    assert_eq!(selected_setting(&part, &home), "> [ ] Summarize sessions");
     let notice = lines
         .iter()
         .filter(|line| line.asks)
@@ -1566,7 +1573,7 @@ fn turning_summaries_back_on_names_every_reader_even_before_the_feed_catches_up(
     let on = asks(press(&mut part, &home, &pane, &[Code::Enter]));
     assert_eq!(on, set(Setting::SummarizeWithClaudeCodexAntigravity, true));
     part.reply_to(&on, HomeReply::Done, &home, &pane);
-    assert_eq!(listed(&part, &home)[7], "> [✓] Summarize sessions");
+    assert_eq!(selected_setting(&part, &home), "> [✓] Summarize sessions");
     assert!(text(&part.lines(&home, &pane)).contains("Antigravity"));
     assert_eq!(asks(part.tap(&tap, &home, &pane)), off);
 }
@@ -1596,7 +1603,7 @@ fn a_change_is_sent_at_once_and_shows_when_the_daemon_has_it() {
     let tap = Tap(Setting::RenewSignIns.name().into());
     let did = part.tap(&tap, &home, &pane);
     assert_eq!(asks(did), set(Setting::RenewSignIns, false));
-    assert_eq!(row(&part, &home, 8), "> [✓] Renew sign-ins");
+    assert_eq!(selected_setting(&part, &home), "> [✓] Renew sign-ins");
 
     // What the daemon says goes before what it said earlier.
     home.settings.rows[0].on = false;

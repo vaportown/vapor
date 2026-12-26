@@ -15,8 +15,8 @@ use crate::settings::{Quality, Setting, Settings};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// Raise this when an earlier screen could not read a new feed, and in each release that changes
-/// the screen: one that is open changes to the new program only when the daemon refuses its format.
+/// Raise this for an incompatible feed and in each release that changes the screen.
+/// Older screens rely on a 426 response to start the installed program.
 pub const FORMAT: u32 = 7;
 
 /// [queue.first] Minimum age of a request and of the last local input.
@@ -1485,6 +1485,7 @@ pub enum HomeRequest {
     /// Ask the foreground Rex app to return to this screen if the person is idle.
     /// A refusal leaves the request in the queue.
     ShowNeed {
+        group: String,
         block: String,
         need: String,
         seen: String,

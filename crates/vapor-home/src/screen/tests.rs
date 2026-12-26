@@ -2005,6 +2005,14 @@ fn idle_screen(width: u16) -> (Stage, Need) {
         note: None,
         fixed: None,
     });
+    let mut chat = crate::sample::busy().session("s0").unwrap().clone();
+    chat.id = "chat".into();
+    chat.place = vapor_proto::home::Place::Rex {
+        group: "work".into(),
+        tab: "tab".into(),
+        order: 0,
+    };
+    h.sessions.push(chat);
     h.needs.push(need("older", "An older item"));
     stage.event(HomeEvent::All(Box::new(h)), 0);
     stage.screen.frame();
@@ -2028,7 +2036,16 @@ fn idle_screen(width: u16) -> (Stage, Need) {
 
 fn jump(screen: &mut Screen) -> Option<u64> {
     screen.effects().into_iter().find_map(|e| match e {
-        Effect::Ask(number, HomeRequest::ShowNeed { need, seen, block }) => {
+        Effect::Ask(
+            number,
+            HomeRequest::ShowNeed {
+                need,
+                seen,
+                block,
+                group,
+            },
+        ) => {
+            assert_eq!(group, "work");
             assert_eq!(
                 (need.as_str(), seen.as_str(), block.as_str()),
                 ("fresh", "1", "vapor")
@@ -2078,7 +2095,7 @@ fn idle_highlights_only_the_new_request_with_no_answer_selected() {
 
 #[test]
 fn idle_skips_a_draft_input_stale_version_reconnect_and_the_off_switch() {
-    for case in 0..8 {
+    for case in 0..9 {
         let (mut s, mut n) = idle_screen(80);
         if case == 0 {
             s.screen.input(Input::Paste("draft".into()), 500);
@@ -2097,6 +2114,7 @@ fn idle_skips_a_draft_input_stale_version_reconnect_and_the_off_switch() {
             }
             6 => s.event(HomeEvent::All(Box::new(s.screen.home.clone())), 6999),
             7 => s.screen.input(Input::Focus(true), 6999),
+            8 => s.screen.home.sessions.clear(),
             _ => {}
         }
         s.screen.settle(7000);

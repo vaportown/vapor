@@ -147,11 +147,16 @@ pub(crate) async fn carry_out(state: &DaemonState, request: HomeRequest) -> Home
         } => crate::settings::set_choices(state, to, quality, confirm).await,
         // [`act`] knows which screen asks, so it has done this.
         HomeRequest::Look { .. } => Ok(HomeReply::Done),
-        HomeRequest::ShowNeed { block, need, seen } => {
-            Ok(crate::rex_link::show_need(state, &block, &need, &seen)
+        HomeRequest::ShowNeed {
+            group,
+            block,
+            need,
+            seen,
+        } => Ok(
+            crate::rex_link::show_need(state, &group, &block, &need, &seen)
                 .await
-                .unwrap_or(HomeReply::Done))
-        }
+                .unwrap_or(HomeReply::Done),
+        ),
         HomeRequest::Show {
             from,
             folder,

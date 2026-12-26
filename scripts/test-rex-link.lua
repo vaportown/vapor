@@ -316,8 +316,13 @@ end
 idle.views = { work = group("chat", "local"), home = group("screen", "local") }
 local app = { client_id = "local", connection_state = "connected", principal = { transport = "unix", pid = 42 } }
 idle.apps = { app }
+local clock = os.clock
+local elapsed = 10
+os.clock = function() return elapsed end
+local tick = idle.ask({run="review",clock=true})
+assert(tick.done.at == 10)
 local review = { run = "review", from = "chat", group = "work", block = "screen", screen = "home",
-                 pid = 42, until_time = os.time() + 60 }
+                 pid = 42, at = tick.done.at }
 local function check(expected)
   idle.ask(review)
   assert(not idle.did("session.focus_block"))
@@ -343,6 +348,9 @@ idle.views.work = group("chat", "local")
 review.pid = 43
 check(false)
 review.pid = 42
-review.until_time = 0
+elapsed = 10.251
 check(false)
+elapsed = 9
+check(false)
+os.clock = clock
 idle.stop()

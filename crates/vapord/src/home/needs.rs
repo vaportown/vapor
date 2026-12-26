@@ -562,6 +562,9 @@ fn failed() -> No {
 fn ended(state: &DaemonState, resolution: &Resolution, content: &Content) -> No {
     let words = match resolution.reason {
         Reason::Answered => "Already answered.",
+        Reason::Cleared if content.origin.signal == "mission_edit" => {
+            "The mission changed. This edit was canceled."
+        }
         Reason::Cleared if content.refs.session.is_some() => "Answered in the session.",
         Reason::Cleared => "Already done.",
         Reason::Expired => "The time to answer is over.",
