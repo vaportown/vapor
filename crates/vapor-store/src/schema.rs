@@ -28,6 +28,7 @@ const SCRIPTS: &[&str] = &[
     include_str!("mission_limits.sql"),
     include_str!("mission_auto_stop.sql"),
     include_str!("field.sql"),
+    include_str!("verification.sql"),
 ];
 
 /// The `_vapor_meta` value an open records once it has migrated a store: this version, its

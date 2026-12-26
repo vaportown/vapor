@@ -5,6 +5,9 @@
 
 #![forbid(unsafe_code)]
 
+pub mod verification;
+pub use verification::{check_fence, pin_checks, require_checks};
+
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::path::Path;
@@ -55,6 +58,11 @@ Read this project's decisions and work in Vapor Field. You can also use vapor bo
   vapor field decide TOPIC TEXT [--file PATH] [--source ID_OR_URL] [--replaces NUMBER]
   vapor field work TOPIC TEXT --file PATH
   vapor field done NUMBER
+  vapor field checks [ID] [--file PATH] [--history | --review]
+  vapor field replay ID [--json] -- COMMAND
+
+Checks read .vapor/checks.json. Review the tests before running a command.
+Only a replay from a terminal outside a session can count for a mission.
 
   vapor field find --file src/parser.rs
   vapor field note retries \"The server asks for a delay.\" --file src/parser.rs

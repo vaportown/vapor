@@ -268,6 +268,7 @@ impl Week {
             effort: None,
             models: Vec::new(),
             limit,
+            checks: None,
             auto_stop: None,
             read_to: 0,
             last_line: 0,

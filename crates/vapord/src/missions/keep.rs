@@ -8,17 +8,18 @@ use super::git::Copy;
 use super::hands::Real;
 use super::seen::Clock;
 use crate::state::DaemonState;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use vapor_core::missions::{Folder, Manager, Room, Seen, Step, View, Worker};
 use vapor_proto::home::Secs;
-use vapor_proto::missions::{Act, Author, Limit, MissionRecord};
+use vapor_proto::missions::{Act, Author, Checks, Limit, MissionRecord};
 use vapor_store::VaporStore;
 use vapor_store::locks::Mutex;
 use vapor_store::missions::{Delivery, Managed};
+use vapor_store::verification::Fence;
 
 /// The clock is compared this often, not counted down. So a computer that slept notices what
 /// it missed.
@@ -34,6 +35,106 @@ struct Retry {
     warned: bool,
 }
 
+/// A slow Git status must not overwrite a newer observation in the screen feed.
+#[derive(Debug)]
+struct CheckStatus {
+    sample: u64,
+    at: Option<Secs>,
+    revision: u64,
+    project: Option<String>,
+    checks: Checks,
+}
+
+#[derive(Debug, Default)]
+struct CheckFeed {
+    next: u64,
+    entries: BTreeMap<String, CheckStatus>,
+}
+
+impl CheckFeed {
+    // Reserve before reading Git so an intervening write also invalidates an
+    // observation in progress. Keep the last value visible during a refresh.
+    fn begin(&mut self, id: &str, revision: u64, project: Option<String>, checks: &Checks) -> u64 {
+        self.next += 1;
+        let sample = self.next;
+        match self.entries.get_mut(id) {
+            Some(old) if old.revision > revision => {}
+            Some(old)
+                if old.revision == revision
+                    && old.project == project
+                    && old.checks.required == checks.required =>
+            {
+                old.sample = sample;
+            }
+            _ => {
+                self.entries.insert(
+                    id.into(),
+                    CheckStatus {
+                        sample,
+                        at: None,
+                        revision,
+                        project,
+                        checks: checks.clone(),
+                    },
+                );
+            }
+        }
+        sample
+    }
+
+    fn save(&mut self, id: &str, sample: u64, now: Secs, checks: &Checks) -> bool {
+        let Some(saved) = self.entries.get_mut(id).filter(|s| s.sample == sample) else {
+            return false;
+        };
+        let changed = saved.at.is_none() || saved.checks != *checks;
+        saved.at = Some(now);
+        saved.checks.clone_from(checks);
+        changed
+    }
+
+    fn invalidate(&mut self, project: Option<&str>, topic: &str) -> bool {
+        let count = self.entries.len();
+        self.entries.retain(|_, saved| {
+            project
+                .zip(saved.project.as_deref())
+                .is_some_and(|(p, old)| p != old)
+                || !saved.checks.required.iter().any(|pin| pin.id == topic)
+        });
+        self.entries.len() != count
+    }
+}
+
+// [missions.list] A replay or decision can invalidate the previous result
+// while a display refresh is in Git. Worktrees share a project, topics do not.
+#[test]
+fn refreshing_after_a_field_write_cannot_restore_an_earlier_pass() {
+    let mut feed = CheckFeed::default();
+    let mut passed = Checks {
+        required: vec![vapor_proto::verification::Requirement {
+            id: "dns".into(),
+            digest: "a".repeat(64),
+        }],
+        problem: None,
+    };
+    let pending = feed.begin("one", 1, Some("repo".into()), &passed);
+    assert!(feed.save("one", pending, 10, &passed));
+    let other = feed.begin("two", 1, Some("other".into()), &passed);
+    assert!(feed.save("two", other, 10, &passed));
+    let slow = feed.begin("one", 1, Some("repo".into()), &passed);
+    assert!(!feed.invalidate(Some("repo"), "docs"));
+    assert!(feed.invalidate(Some("repo"), "dns"));
+    assert!(feed.entries.contains_key("two"));
+    assert!(!feed.entries.contains_key("one"));
+    let fresh = feed.begin("one", 1, Some("repo".into()), &passed);
+    assert!(!feed.save("one", slow, 11, &passed));
+    assert!(feed.entries["one"].at.is_none());
+    passed.problem = Some("Stale result.".into());
+    assert!(feed.save("one", fresh, 11, &passed));
+    let newer = feed.begin("one", 2, Some("repo".into()), &passed);
+    assert!(!feed.save("one", fresh, 12, &passed));
+    assert!(feed.save("one", newer, 12, &passed));
+}
+
 /// What other parts of the daemon ask about missions.
 #[derive(Debug, Default)]
 pub(crate) struct Memory {
@@ -41,9 +142,81 @@ pub(crate) struct Memory {
     turns: AtomicUsize,
     held: AtomicBool,
     import: Mutex<Option<Retry>>,
+    /// Only for the screen. A decision always gets its own fresh fence.
+    checks: Mutex<CheckFeed>,
 }
 
 impl Memory {
+    /// Retire the display result on the write path. The regular sweep also
+    /// notices external writers, such as the standalone Field command.
+    pub(crate) fn invalidate_checks(
+        &self,
+        state: &DaemonState,
+        project: Option<&str>,
+        topic: &str,
+    ) {
+        let changed = self
+            .checks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .invalidate(project, topic);
+        if changed {
+            crate::home::touch(state);
+            state.mission_wake().notify_one();
+        }
+    }
+
+    /// Read the working tree away from the screen feed and outside the
+    /// mission transaction. Cache the explanation, never the authorization.
+    pub(crate) fn refresh_checks(
+        &self,
+        state: &DaemonState,
+        db: &VaporStore,
+        mission: &mut MissionRecord,
+        now: Secs,
+    ) -> Option<Fence> {
+        let checks = mission.checks.as_mut()?;
+        let project = vapor_field::project(&mission.folder);
+        let sample = self.checks.lock().unwrap_or_else(|e| e.into_inner()).begin(
+            &mission.id,
+            mission.brief_revision,
+            project,
+            checks,
+        );
+        let fence = vapor_field::check_fence(db, &mission.folder, &checks.required);
+        checks.problem = fence.as_ref().err().cloned();
+        let changed = self.checks.lock().unwrap_or_else(|e| e.into_inner()).save(
+            &mission.id,
+            sample,
+            now,
+            checks,
+        );
+        if changed {
+            crate::home::touch(state);
+        }
+        fence.ok()
+    }
+
+    pub(crate) fn show_checks(&self, mission: &mut MissionRecord) -> Option<Secs> {
+        let checks = mission.checks.as_mut()?;
+        let cache = self.checks.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = cache.entries.get(&mission.id)?;
+        let at = saved.at?;
+        if saved.revision != mission.brief_revision || saved.checks.required != checks.required {
+            return None;
+        }
+        checks.problem.clone_from(&saved.checks.problem);
+        Some(at)
+    }
+
+    /// Refresh display data no more often than the regular mission sweep.
+    pub(super) fn checks_due(&self, mission: &mut MissionRecord, now: Secs) -> bool {
+        mission.checks.is_some()
+            && self
+                .show_checks(mission)
+                .is_none_or(|at| now.abs_diff(at) >= LOOK.as_secs())
+    }
+
     pub(crate) fn note(&self, active: bool, turns: usize) {
         self.active.store(active, Ordering::Relaxed);
         self.turns.store(turns, Ordering::Relaxed);
@@ -296,7 +469,8 @@ pub(super) fn prompt(mission: &MissionRecord, worker: &Worker, copy: Option<&Cop
          answer. Ask the person with `vapor ask --no-wait \"QUESTION\"`, and go on with what \
          doesn't depend on it. Vapor Forum and checkpoints are gone. If the work below names \
          them, use the log.\n\n\
-         Your work:\n\n{brief}",
+         {checks}Your work:\n\n{brief}",
+        checks = crate::home::missions::check_hint(mission),
         name = worker.name,
         title = mission.title,
         brief = worker.brief,

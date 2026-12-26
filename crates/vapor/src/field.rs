@@ -5,24 +5,36 @@
 
 use crate::{VaporClient, shared};
 use std::time::Duration;
-use vapor_field::{HELP, parse, render};
+use vapor_field::{HELP, parse, render, verification};
 use vapor_proto::field::{Action, Board, ROUTE, Request};
+use vapor_proto::verification as checks;
 
 pub async fn run(args: &[String]) -> Result<i32, String> {
     if args == ["--help"] || args == ["-h"] {
         println!("{HELP}");
         return Ok(0);
     }
-    let (action, json) = parse(args)?;
-    let page = match &action {
-        Action::Read(q) => q.page,
-        _ => 0,
-    };
     let folder = std::env::current_dir()
         .ok()
         .and_then(|dir| dir.into_os_string().into_string().ok())
         .ok_or("Vapor could not read the current folder.")?;
     let client = VaporClient::from_env()?;
+    if let Some(opts) = verification::options(args)? {
+        let mut report = send_checks(&client, &folder, opts.action.clone()).await?;
+        if let Some(finish) = verification::replay(&folder, &opts.action, &report)? {
+            report = send_checks(&client, &folder, finish).await?;
+        }
+        println!(
+            "{}",
+            shared::terminal_safe(&verification::display(&report, &opts, "vapor field")?)
+        );
+        return Ok(i32::from(!verification::exit_ok(&opts.action, &report)));
+    }
+    let (action, json) = parse(args)?;
+    let page = match &action {
+        Action::Read(q) => q.page,
+        _ => 0,
+    };
     let body = serde_json::to_vec(&Request { folder, action }).map_err(|e| e.to_string())?;
     let (status, bytes) =
         shared::send(&client, "POST", ROUTE, Some(&body), Duration::from_secs(20)).await?;
@@ -41,4 +53,29 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
         );
     }
     Ok(0)
+}
+
+async fn send_checks(
+    client: &VaporClient,
+    folder: &str,
+    action: checks::Action,
+) -> Result<checks::Report, String> {
+    let body = serde_json::to_vec(&checks::Request {
+        folder: folder.into(),
+        action,
+    })
+    .map_err(|e| e.to_string())?;
+    let (status, bytes) = shared::send(
+        client,
+        "POST",
+        checks::ROUTE,
+        Some(&body),
+        Duration::from_secs(40),
+    )
+    .await?;
+    if status == 404 {
+        return Err("The running daemon does not support Field checks.".into());
+    }
+    serde_json::from_str(&shared::answer(status, &bytes)?)
+        .map_err(|_| "Vapor could not read the Field checks.".into())
 }

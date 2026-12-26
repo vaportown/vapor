@@ -95,6 +95,58 @@ A Git repository and its linked worktrees share a board through their common Git
 
 Choose a stable topic such as `upload.retry`. Use up to 80 lowercase letters, digits, dots, underscores, or hyphens, starting with a letter or digit. Write one line of up to 2,048 bytes. File names are exact paths from the project root. Use `src/upload.rs` even from a subfolder. Field does not follow renames, expand globs, or combine paths that happen to point to the same file.
 
+## Replay a project check
+
+A command that selects zero tests can exit successfully. Field checks which tests ran. In a clean checkout of Vapor, look up the two cases that keep a mission from stopping prematurely.
+
+```sh
+vapor field checks --file crates/vapor-core/src/missions/stop.rs
+vapor field checks mission.worker.wait
+```
+
+One case gives a restarting worker an unread result. The other lets an idle worker stay open once it owes no result. A rule that waits for every worker to close would fail the second case.
+
+Review the command and the tests first. From a terminal outside a session, run the command after the double hyphen exactly as shown. Field runs it from the worktree root with your permissions. Use a project you trust.
+
+```sh
+vapor field replay mission.worker.wait -- cargo test --locked -p vapor-core --lib missions::stop::tests::auto_stop_waits_for_ -- --format pretty
+vapor field checks mission.worker.wait --history
+```
+
+The replay exits successfully when the expected cases pass on a clean revision. A failed or incomplete replay exits with an error. Field records the first failing case it recognizes. Run the test command by itself for the runner’s diagnostics. Use `--json` before `--` for a script.
+
+To draft a pull request summary, run `vapor field checks mission.worker.wait --review`. Look for changes to the definition, pinned tests, or decision. Field compares results across clean revisions only when the definition, decision, and writer category match. The earlier revision comes from local history and may be on another branch. Review the text and commit IDs before sharing it. Field posts nothing.
+
+Compare the latest result with the previous one in the history. Field shows up to 20 attempts per check, newest start first. It keeps the commit, definition digest, decision number when present, writer, time, result, and first known failure. Test output stays out of the board. A new attempt supersedes an older one at the start, even if you interrupt it.
+
+| State | What to do |
+| --- | --- |
+| Missing | Review the check and run it. |
+| Incomplete | Look for an interruption, a missing or skipped case, or an unsupported report format. |
+| Failed | Inspect the first named failure and run the runner directly. |
+| Stale | Check for uncommitted changes, another revision, an edited test, or a replacement decision. Replay on the intended commit. |
+| Advisory | A session or a standalone writer recorded a pass. For a mission, run it with `vapor field` in a separate terminal. |
+| Passed | A terminal outside a session reported the expected results for this clean revision and decision. |
+
+Use `vapor-field checks` and `vapor-field --as ada replay` for a standalone review. A session uses its starting worktree. A linked worktree on the same clean commit can read the result. A different commit needs its own run. The latest attempt on the shared board takes precedence.
+
+### Add a check to another project
+
+Copy a definition from [Vapor’s catalog](../.vapor/checks.json) into `.vapor/checks.json` at the Git root. Use version 1 and a list of up to 32 checks. Give each one a distinct Field topic as its `id`. A decision on that topic links the check to its history.
+
+- Describe the behavior in `claim`. Keep a small input that exposed the mistake in `counterexample`. In `control`, describe a nearby case that rules out a tempting fix. Keep both cases in a repeatable test.
+- List relevant paths in `files`. Include the test files in that list and in `tests`. Field pins the test contents and the definition. Include helpers and fixtures that define the expected answer.
+- List every expected name in `cases`. Select one Rust test binary with `runner` set to `rust` and `cargo test --locked` with `--format pretty`. For `node`, use Node.js 24 with `--test --test-reporter=tap` and flat tests. Use one string per argument in `command`. Additional tests, skips, duplicates, and renamed cases cannot count as a pass.
+- Commit the catalog and tests. Keep secrets out of all fields. Use regular files within the checkout. The catalog can use up to 64 KiB and each of up to 16 pinned test files can use up to 1 MiB. The CLI stops collecting after 15 minutes or 4 MiB on either output stream.
+
+### Decide what a result establishes
+
+A replay checks examples. Its scope ends at the named cases. Review visual quality, product intent, and assumptions separately. For concurrency or memory safety, keep the project’s model checks and proofs.
+
+The local CLI observes the process and sends the result to the daemon. Field trusts that terminal, the local database, the repository, and the runner. It checks Git state at the boundaries of the run. It does not attest to a toolchain, ignored files, dependencies, or changes made and reverted during a run. Treat an unfamiliar checkout as code to review before execution.
+
+[Require checks on a mission](missions.md) to keep an agent’s own report from satisfying the condition. Inspect `--history` before changing a requirement. Only the person can accept a changed definition. The manager never executes commands from the catalog.
+
 ## Find the reason for a decision
 
 ```sh

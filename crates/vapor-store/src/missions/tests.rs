@@ -1688,3 +1688,192 @@ fn an_edit_closed_during_a_rollback_does_not_block_the_next_one() {
     assert_eq!(ask(), last);
     assert_eq!(db.mission_record(&mission.id).unwrap(), Some(mission));
 }
+
+fn pins() -> Vec<Requirement> {
+    vec![Requirement {
+        id: "dns".into(),
+        digest: "a".repeat(64),
+    }]
+}
+
+// [missions.start-once] Losing power before the log and pins commit starts nothing.
+#[test]
+fn mission_checks_commit_with_the_brief_and_unreadable_pins_fail_closed() {
+    let db = store();
+    let new = NewMission {
+        key: "check".into(),
+        title: "DNS".into(),
+        brief: "Verify DNS.".into(),
+        folder: "/work".into(),
+        by: Author::Person,
+        auto_stop: None,
+    };
+    db.write_missions(|conn| {
+        conn.exec_batch(
+            "CREATE TEMP TRIGGER interrupted BEFORE INSERT ON mission_checks
+         BEGIN SELECT RAISE(ABORT, 'interrupted'); END;",
+        )
+    })
+    .unwrap();
+    let create = || db.create_mission_with_checks(&new, NOW, None, &pins());
+    assert!(create().is_err());
+    assert!(db.mission_started_by(&new.key).unwrap().is_none());
+    db.write_missions(|conn| conn.exec_batch("DROP TRIGGER interrupted"))
+        .unwrap();
+    let (first, created) = create().unwrap();
+    assert!(created);
+    assert_eq!(first.checks.as_ref().unwrap().required, pins());
+    assert_eq!(create().unwrap(), (first.clone(), false));
+    let other = start(&db, "ordinary");
+    db.write_missions(|conn| conn.exec_batch("UPDATE mission_checks SET pins='[]'"))
+        .unwrap();
+    assert!(db.managed_mission(&first.id).is_err());
+    let broken = db.list_missions(Some(&first.id), 0).unwrap().remove(0);
+    assert_eq!(broken.mission.status, Status::Paused);
+    assert!(broken.mission.status_line.contains("checks"));
+    assert_eq!(db.managed_missions().unwrap()[0].mission.id, other.id);
+}
+
+// [missions.chat] Sessions cannot relax a requirement, directly or by moving the folder.
+#[test]
+fn only_person_edits_can_pin_move_or_clear_and_each_change_revokes_done() {
+    let db = store();
+    let m = start(&db, "m");
+    let mut finish = step(&m);
+    finish.done = true;
+    finish.status_line = "Done.".into();
+    assert!(db.step_mission(HOST, &finish, NOW).unwrap());
+    let edit = Edit {
+        require_checks: Some(vec!["dns".into()]),
+        ..Edit::default()
+    };
+    assert!(db.edit_mission_checks(&m, &edit, &pins(), NOW).is_err());
+    let old = db.mission_record(&m.id).unwrap().unwrap();
+    assert!(old.done);
+    assert_eq!(old.status_line, "Done.");
+    let pinned = db.edit_mission_checks(&old, &edit, &pins(), NOW).unwrap();
+    assert!(!pinned.done);
+    assert!(pinned.status_line.is_empty());
+    assert!(pinned.brief_revision > old.brief_revision);
+    assert!(!db.step_mission(HOST, &step(&old), NOW).unwrap());
+    let clear = Edit {
+        require_checks: Some(Vec::new()),
+        ..Edit::default()
+    };
+    let move_to = Edit {
+        folder: Some("/elsewhere".into()),
+        ..Edit::default()
+    };
+    for change in [&edit, &clear, &move_to] {
+        assert!(
+            db.edit_mission(&m.id, change, Author::Chat, Some("chat"), NOW)
+                .is_err()
+        );
+        assert!(
+            db.propose_mission_edit(HOST, &pinned, "other", change, NOW)
+                .is_err()
+        );
+    }
+    assert!(db.edit_mission_checks(&pinned, &edit, &[], NOW).is_err());
+    // A daemon from before Field can write an ordinary folder edit.
+    assert!(
+        db.write_missions(
+            |conn| conn.exec_batch("UPDATE missions SET folder='/other',revision=revision+1")
+        )
+        .is_err()
+    );
+    let move_pinned = Edit {
+        require_checks: edit.require_checks,
+        ..move_to
+    };
+    let mut invalid = pins();
+    invalid[0].digest.clear();
+    assert!(
+        db.edit_mission_checks(&pinned, &move_pinned, &invalid, NOW)
+            .is_err()
+    );
+    assert_eq!(db.mission_record(&pinned.id).unwrap().unwrap(), pinned);
+    let moved = db
+        .edit_mission_checks(&pinned, &move_pinned, &pins(), NOW)
+        .unwrap();
+    assert_eq!(moved.folder, "/elsewhere");
+    assert_eq!(moved.checks, pinned.checks);
+    assert!(moved.brief_revision > pinned.brief_revision);
+    assert!(db.edit_mission_checks(&pinned, &clear, &[], NOW).is_err());
+    let free = db.edit_mission_checks(&moved, &clear, &[], NOW).unwrap();
+    assert!(free.checks.is_none());
+    assert!(!free.done);
+}
+
+// [missions.turn] A replay starting after a pass but before the write
+// voids the whole step, including the success notification.
+#[test]
+fn concurrent_replay_rolls_back_completion_and_the_notice() {
+    use vapor_proto::verification::{Attempt, CheckOutcome};
+    let db = store();
+    let m = start(&db, "m");
+    let edit = Edit {
+        require_checks: Some(vec!["dns".into()]),
+        ..Edit::default()
+    };
+    let pinned = db.edit_mission_checks(&m, &edit, &pins(), NOW).unwrap();
+    let mut finish = step(&pinned);
+    finish.done = true;
+    finish.status = Status::Paused;
+    finish.check_at = None;
+    finish.notices.push(NewNotice {
+        key: "lifecycle".into(),
+        title: "Mission finished".into(),
+        body: "Passed.".into(),
+        failed: false,
+        choices: vec!["Archive".into(), "Keep paused".into()],
+    });
+    assert!(db.step_mission(HOST, &finish, NOW).is_err());
+    assert!(
+        db.write_missions(|conn| conn.exec_batch("UPDATE missions SET done=1,revision=revision+1"))
+            .is_err()
+    );
+    let mut pass = Attempt {
+        number: 0,
+        worktree: "same".into(),
+        clean: true,
+        revision: "b".repeat(40),
+        digest: pins()[0].digest.clone(),
+        decision: None,
+        author: None,
+        started: NOW,
+        finished: Some(NOW + 1),
+        outcome: CheckOutcome::Passed,
+        failed_case: None,
+    };
+    pass.number = db.begin_check("repo", "dns", &pass).unwrap();
+    db.finish_check("repo", "dns", &pass).unwrap();
+    let old = db
+        .check_fence(&pinned.folder, "repo".into(), &pins(), vec![pass.number])
+        .unwrap();
+    pass.number = db.begin_check("repo", "dns", &pass).unwrap();
+    assert!(
+        !db.step_mission_with_checks(HOST, &finish, NOW, Some(&old))
+            .unwrap()
+    );
+    assert_eq!(db.mission_record(&m.id).unwrap().unwrap(), pinned);
+    assert!(open_questions(&db).is_empty());
+    db.finish_check("repo", "dns", &pass).unwrap();
+    let other_folder = db
+        .check_fence("/elsewhere", "repo".into(), &pins(), vec![pass.number])
+        .unwrap();
+    assert!(
+        db.step_mission_with_checks(HOST, &finish, NOW, Some(&other_folder))
+            .is_err()
+    );
+    assert!(open_questions(&db).is_empty());
+    let fresh = db
+        .check_fence(&pinned.folder, "repo".into(), &pins(), vec![pass.number])
+        .unwrap();
+    assert!(
+        db.step_mission_with_checks(HOST, &finish, NOW, Some(&fresh))
+            .unwrap()
+    );
+    assert!(db.mission_record(&m.id).unwrap().unwrap().done);
+    assert_eq!(open_questions(&db).len(), 1);
+}

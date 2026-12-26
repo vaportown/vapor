@@ -259,6 +259,11 @@ fn scoped_router(
                         post(crate::field::handle)
                             .layer(axum::extract::DefaultBodyLimit::max(32 * 1024)),
                     )
+                    .route(
+                        vapor_proto::verification::ROUTE,
+                        post(crate::field::checks)
+                            .layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
+                    )
                     .merge(crate::home::routes())
                     .merge(crate::home::missions::routes())
                     .route("/v1/tasks/{id}/archive", post(archive_selected)),

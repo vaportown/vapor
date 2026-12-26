@@ -998,6 +998,7 @@ fn the_screen_gets_the_start_of_each_line_and_a_name_for_who_wrote_it() {
         effort: None,
         models: Vec::new(),
         limit: None,
+        checks: None,
         auto_stop: None,
         read_to: 0,
         last_line: 3,
@@ -1815,4 +1816,66 @@ async fn review_keeps_sensitive_lines_out_of_needs_you() {
         &ask(&state, &agent, &request("Check the examples.")).await
     ));
     assert!(super::super::needs::read(&state).is_empty());
+}
+
+// [missions.chat] A checked request cannot fall back to an ordinary start,
+// and neither the chat nor another local session can remove a pin.
+#[tokio::test]
+async fn mission_checks_require_the_person_and_valid_definitions() {
+    let (_home, state) = state();
+    let create = Request::CreateChecked {
+        brief: "Wait for a pass.".into(),
+        folder: folder(&state),
+        key: None,
+        auto_stop: None,
+        require_checks: vec!["dns".into()],
+    };
+    let (_, outside) = session(&state, "outside", None).await;
+    assert!(refused(&ask(&state, "person", &create).await));
+    assert!(refused(&ask(&state, &outside, &create).await));
+    assert!(read(&state, &[], &[]).is_empty());
+
+    let id = new_mission(&state, "pinned").await;
+    let db = state.vapor_store().unwrap();
+    let before = db.mission_record(&id).unwrap().unwrap();
+    let edit = Edit {
+        require_checks: Some(vec!["dns".into()]),
+        ..Edit::default()
+    };
+    let pins = vec![vapor_proto::verification::Requirement {
+        id: "dns".into(),
+        digest: "a".repeat(64),
+    }];
+    db.edit_mission_checks(&before, &edit, &pins, DaemonState::now_secs())
+        .unwrap();
+    let (_, chat) = session(&state, "chat", Some((&id, Role::Chat))).await;
+    let (_, worker) = session(&state, "worker", Some((&id, Role::Worker))).await;
+    let clear = Request::Edit {
+        mission: Some(id.clone()),
+        edit: Edit {
+            require_checks: Some(Vec::new()),
+            ..Edit::default()
+        },
+    };
+    for token in [&chat, &worker, &outside] {
+        assert!(refused(&ask(&state, token, &clear).await));
+    }
+    let req = Request::Show {
+        mission: Some(id.clone()),
+        log: 0,
+    };
+    let Said::Mission { mission } = ask(&state, "person", &req).await else {
+        panic!()
+    };
+    let hint = chat_prompt(&mission.mission, &[]);
+    assert!(hint.contains("Field checks (dns)") && hint.contains("outside a session"));
+    let checks = mission.mission.checks.unwrap();
+    assert_eq!(checks.required, pins);
+    assert!(checks.problem.is_some());
+    let shown = read(&state, &[], &[]).pop().unwrap();
+    assert_eq!(shown.checks, Some(checks));
+    let Said::Mission { mission } = ask(&state, "person", &clear).await else {
+        panic!()
+    };
+    assert!(mission.mission.checks.is_none());
 }

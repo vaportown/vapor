@@ -226,9 +226,20 @@ public enum MissionState: Equatable, Sendable, Decodable {
 }
 
 public struct MissionSummary: Equatable, Sendable, Decodable {
+    public struct Checks: Equatable, Sendable, Decodable {
+        public struct Requirement: Equatable, Sendable, Decodable {
+            public let id: String
+            public let digest: String
+        }
+
+        public let required: [Requirement]
+        public let problem: String?
+    }
+
     public let id: String
     public let title: String
     public let state: MissionState
+    public let checks: Checks?
     public let status: String
     public let failed: Bool
 
@@ -236,18 +247,20 @@ public struct MissionSummary: Equatable, Sendable, Decodable {
         id: String,
         title: String,
         state: MissionState,
+        checks: Checks? = nil,
         status: String = "",
         failed: Bool = false
     ) {
         self.id = id
         self.title = title
         self.state = state
+        self.checks = checks
         self.status = status
         self.failed = failed
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, title, state, status, failed
+        case id, title, state, status, failed, checks
     }
 
     public init(from decoder: Decoder) throws {
@@ -255,6 +268,7 @@ public struct MissionSummary: Equatable, Sendable, Decodable {
         id = try container.decode(String.self, forKey: .id)
         title = try container.decode(String.self, forKey: .title)
         state = try container.decode(MissionState.self, forKey: .state)
+        checks = try container.decodeIfPresent(Checks.self, forKey: .checks)
         status = try container.decodeIfPresent(String.self, forKey: .status) ?? ""
         failed = try container.decodeIfPresent(Bool.self, forKey: .failed) ?? false
     }

@@ -9,6 +9,7 @@ pub mod dispatch;
 pub mod field;
 pub mod home;
 mod login;
+pub mod verification;
 pub use login::{FIRST_LOGIN, NATIVE_LOGIN, SHARING, Sharing, login_address, login_plan_code};
 pub mod messaging_shepherd;
 pub mod missions;

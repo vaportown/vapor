@@ -848,6 +848,7 @@ fn missions() -> Vec<Mission> {
                 limit: None,
                 models: Vec::new(),
                 every: None,
+                checks: None,
                 auto_stop: None,
                 failed: false,
             }

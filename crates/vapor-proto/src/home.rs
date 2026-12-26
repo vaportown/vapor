@@ -897,6 +897,8 @@ pub struct Mission {
     /// Shuts the mission off once the brief is met, with optional check and time bounds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_stop: Option<crate::missions::StopPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checks: Option<crate::missions::Checks>,
     /// The mission ended as failed after reaching an auto-stop bound.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub failed: bool,
