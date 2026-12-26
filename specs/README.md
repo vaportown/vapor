@@ -47,4 +47,10 @@ The model checks that no restart interrupts an active mission manager turn or pu
 
 Six faulty configurations verify that TLC catches each regression: ignoring running jobs on restart, restarting after a single quiet tick when a manager turn starts as `pending` flips, omitting the newer-version check, skipping `confirm_auto` on a paused config, ignoring the withdrawn list, and dropping `paused_folder` before a crash on a second rollback.
 
+## Delivering session inbox messages
+
+[InboxDelivery](InboxDelivery.tla) models idempotent queuing by key, single-claim polling, claim-time supersession (`plan_inbox`), 2-minute claim expiry, wrapper pasting with echo confirmation and Enter submission, settlement, in-place rotation, and wrapper crashes across active dialog, approval prompt, and user draft guards.
+
+No message is typed or submitted while a dialog, approval prompt, or user draft is active. Any queued message superseded by a newer message is settled untyped at claim time, and an unsettled claim survives a wrapper crash in the store until claim expiry returns it to the queue. Once an idle wrapper without rotation, dialogs, approval prompts, or user drafts stays up and fair actions run, every queued message settles. The faulty configurations bypass active UI guards before typing, skip claim-time supersession, drop claimed messages on crash, or disable claim expiry recovery.
+
 The checks cover the states reachable under the bounds in the configuration files. Use the Rust tests for parsing, storage, process failures, and interaction with Rex. The macOS tests compare banner retries with a reference rule across all orderings of two failures, their deadlines, replacement, withdrawal, one disconnect, and one change to and from a quiet view. They stop at submission to macOS.

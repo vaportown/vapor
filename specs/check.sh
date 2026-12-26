@@ -50,6 +50,7 @@ passes NotificationRecord NotificationRecord
 passes QuestionRecovery QuestionRecovery
 passes ExclusiveSlot ExclusiveSlot
 passes UpdateLifecycle UpdateLifecycle
+passes InboxDelivery InboxDelivery
 
 fails InPlaceRotation InPlaceRotationMutantRetire KeepTypedReplacement \
   '<ReplacementUserTyped.*last_replacement_disposition = "retired"'
@@ -82,3 +83,11 @@ fails UpdateLifecycle UpdateLifecycleMutantInstallBlocked AutoRespectsPauseAndBl
   '<WithdrawRelease\(.*<BgActivate'
 fails UpdateLifecycle UpdateLifecycleMutantLostPauseCrash PausePreservedOnCrash \
   '<ManualRollbackStart.*<CliCrash.*<DaemonResume'
+fails InboxDelivery InboxDeliveryMutantTypeIntoDialog NoTypeIntoGuard \
+  '<Claim.*<Toggle(Dialog|Approval|Draft).*<(TypeText|PressEnter)'
+fails InboxDelivery InboxDeliveryMutantSuperseded NoSupersededTyped \
+  '<Queue\(.*<Queue\(.*<Claim.*<TypeText'
+fails InboxDelivery InboxDeliveryMutantLostClaim AtLeastOnceAccounting \
+  '<Queue\(.*<Claim.*<WrapperCrash'
+fails InboxDelivery InboxDeliveryMutantNoExpiry EventuallySettled \
+  '<Claim.*<WrapperCrash.*<WrapperRestart'
