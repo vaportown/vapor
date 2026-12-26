@@ -14,7 +14,7 @@ fn link(at: SocketAddr) -> Daemon {
         at: DaemonEndpoint::parse(&format!("http://{at}")).unwrap(),
         token: Arc::new(|| Ok("person-token".into())),
         start: None,
-        layout: None,
+        installation: None,
         restarted: false,
         reply_within: PATIENCE,
         line_limit: 4096,
@@ -471,46 +471,113 @@ fn a_daemon_without_a_feed_for_it_restarts_the_screen_but_not_forever() {
 
 #[test]
 fn an_installed_screen_follows_a_new_service_even_when_the_feed_format_matches() {
+    follows_installed_screen("9.9.9", "9.9.9");
+}
+
+// [screen.restart]
+#[test]
+fn an_open_screen_follows_another_build_of_the_same_version() {
+    let version = env!("CARGO_PKG_VERSION");
+    follows_installed_screen(&format!("{version}+r2"), version);
+}
+
+fn test_installation(dir: &Path) -> Installation {
+    let version = env!("CARGO_PKG_VERSION");
+    Installation {
+        layout: Layout {
+            data_dir: dir.into(),
+            bin_dir: dir.join("bin"),
+        },
+        running: Version::parse(version).unwrap(),
+        folder: Some(version.into()),
+    }
+}
+
+fn activate(layout: &Layout, folder: &str) -> PathBuf {
+    let release = layout.versions_dir().join(folder);
+    std::fs::create_dir_all(&release).unwrap();
+    let program = release.join("vapor");
+    vapor_test_support::write_executable(&program, "#!/bin/sh\nexit 0\n", 0o755);
+    vapor_os::update::replace_with_symlink(&release, &layout.current_link()).unwrap();
+    program.canonicalize().unwrap()
+}
+
+fn follows_installed_screen(folder: &str, version: &str) {
     let dir = tempfile::tempdir().unwrap();
-    let layout = vapor_update::layout::Layout {
-        data_dir: dir.path().into(),
-        bin_dir: dir.path().join("bin"),
-    };
+    let install = test_installation(dir.path());
     let (listener, at) = listener();
     let (into, from) = channel();
     let mut daemon = link(at);
-    daemon.layout = Some(layout.clone());
+    daemon.installation = Some(install.clone());
     daemon.restarted = true;
     daemon.listen(into);
     let (mut first, ..) = accept(&listener);
     answer(&mut first, 200, &all());
     assert!(is_all(next(&from)));
-    vapor_os::update::symlink(&layout.versions_dir().join("9.9.9"), &layout.current_link())
-        .unwrap();
+    let program = activate(&install.layout, folder);
     drop(first);
     offline(&from);
     let (mut second, ..) = accept(&listener);
     answer(&mut second, 200, &all());
+    drop(second);
     let (mut service, request, _) = accept(&listener);
-    assert!(request.starts_with("GET /v1/health "));
-    answer(&mut service, 200, r#"{"status":"ok","version":"9.9.9"}"#);
+    assert!(
+        request.starts_with("GET /v1/health "),
+        "expected a version check before another feed"
+    );
+    let health = format!(r#"{{"status":"ok","version":"{version}"}}"#);
+    answer(&mut service, 200, &health);
     drop(service);
     assert_eq!(next(&from), FromDaemon::Restart);
+    let (target, path) = install.replacement().unwrap();
+    assert_eq!(path, program);
+    assert!(takes_over(&target, &install.running, Some(&target)));
+}
+
+// [screen.restart]
+#[test]
+fn a_rebuild_takes_over_once_and_only_from_an_installed_screen() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut install = test_installation(dir.path());
+    let rebuilt = format!("{}+r2", install.running);
+    let program = activate(&install.layout, &rebuilt);
+    assert_eq!(
+        install.replacement(),
+        Some((install.running.clone(), program.clone()))
+    );
+    install.folder = Some(rebuilt);
+    assert_eq!(install.replacement(), None);
+    install.folder = None;
+    assert_eq!(install.replacement(), None);
+    install.folder = Some(install.running.to_string());
+    std::fs::remove_file(program).unwrap();
+    assert_eq!(install.replacement(), None);
+}
+
+// [screen.restart]
+#[test]
+fn another_name_for_the_running_build_does_not_restart_the_screen() {
+    let dir = tempfile::tempdir().unwrap();
+    let install = test_installation(dir.path());
+    let layout = &install.layout;
+    let program = activate(layout, &install.running.to_string());
+    let alias = layout
+        .versions_dir()
+        .join(format!("{}+alias", install.running));
+    vapor_os::update::symlink(program.parent().unwrap(), &alias).unwrap();
+    vapor_os::update::replace_with_symlink(&alias, &layout.current_link()).unwrap();
+    assert_eq!(install.replacement(), None);
 }
 
 #[test]
 fn a_quiet_feed_retries_a_failed_service_check_even_before_the_first_frame() {
     let dir = tempfile::tempdir().unwrap();
-    let layout = vapor_update::layout::Layout {
-        data_dir: dir.path().into(),
-        bin_dir: dir.path().join("bin"),
-    };
-    vapor_os::update::symlink(&layout.versions_dir().join("9.9.9"), &layout.current_link())
-        .unwrap();
+    let install = test_installation(dir.path());
+    activate(&install.layout, "9.9.9");
     let (listener, at) = listener();
     let (into, from) = channel();
     let mut daemon = link(at);
-    daemon.layout = Some(layout);
+    daemon.installation = Some(install);
     daemon.restarted = true;
     daemon.listen(into);
     let (mut screen, ..) = accept(&listener);
