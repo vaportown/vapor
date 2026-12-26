@@ -128,9 +128,11 @@ const STATES: [State; 15] = [
         t.press("enter");
     }),
     ("another model", |t| {
+        t.press("ctrl+c");
         let until = Some(NOW + 9_600);
         t.home.models[0].models[1].room = Room::UsedUp { until };
         t.home.choices.instead = instead::astra();
+        t.paste(TEXT);
     }),
     ("starting", |t| _ = t.press("enter")),
     ("started", |t| {

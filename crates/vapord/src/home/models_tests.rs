@@ -11,6 +11,11 @@ use vapor_proto::{
     SessionId, TaskOrigin, TaskState, UsageSnapshot,
 };
 
+fn board(state: &DaemonState) -> (Vec<ModelRow>, Choices) {
+    let now = DaemonState::now_secs();
+    super::board(state, now, &state.logins_now(now).unwrap())
+}
+
 /// A daemon with its own folder.
 struct Place(tempfile::TempDir, DaemonState);
 
