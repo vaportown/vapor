@@ -20,6 +20,9 @@ use vapor_proto::selection_effects::WrapperObservation;
 use vapor_providers::trail::uuid;
 
 const LIMIT: Duration = Duration::from_millis(900);
+// Give Codex time to acknowledge this turn. Discovery, validation, and
+// the write keep their short deadlines. Never repeat a timed-out write.
+const STEER_ANSWER: Duration = Duration::from_secs(8);
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Channel {
@@ -110,7 +113,10 @@ async fn rpc<S: AsyncRead + AsyncWrite + Unpin>(
     params: Value,
 ) -> Option<Value> {
     let request = json!({"id":id,"method":method,"params":params});
-    socket.send(Message::text(request.to_string())).await.ok()?;
+    timeout(LIMIT, socket.send(Message::text(request.to_string())))
+        .await
+        .ok()?
+        .ok()?;
     for _ in 0..16 {
         let frame = socket.next().await?.ok()?;
         if matches!(frame, Message::Ping(_) | Message::Pong(_)) {
@@ -178,7 +184,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Turn<S> {
             return Untyped;
         }
         let answer = timeout(
-            LIMIT,
+            STEER_ANSWER,
             rpc(
                 &mut self.socket,
                 5,
@@ -293,18 +299,27 @@ mod tests {
                 "threadId":THREAD,"expectedTurnId":TURN,"input":[{"type":"text","text":"Use both examples"}]
             })
         );
+        // Confirmation can trail the accepted request on a busy client.
+        if case == "slow" {
+            tokio::time::advance(Duration::from_secs(4)).await;
+            tokio::task::yield_now().await;
+        }
+        if case == "silent" {
+            assert!(!matches!(socket.next().await, Some(Ok(Message::Text(_)))));
+            return;
+        }
         let id = &request["id"];
         let result = match case {
             "lost" => return,
             "replaced" => json!({"id":id,"error":{"code":-32600,"message":"turn changed"}}),
             "wrong" => json!({"id":id,"result":{"turnId":THREAD}}),
-            "accepted" => json!({"id":id,"result":{"turnId":TURN}}),
+            "accepted" | "slow" => json!({"id":id,"result":{"turnId":TURN}}),
             _ => unreachable!(),
         };
         respond(&mut socket, result).await;
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn session_input_only_confirms_the_exact_working_turn() {
         use WrapperObservation::*;
         let channel = Channel {
@@ -318,6 +333,8 @@ mod tests {
             ("question", Some(Untyped)),
             ("menu", Some(Untyped)),
             ("accepted", Some(Submitted)),
+            ("slow", Some(Submitted)),
+            ("silent", Some(Uncertain)),
             ("lost", Some(Uncertain)),
             ("replaced", Some(Untyped)),
             ("wrong", Some(Uncertain)),
@@ -332,7 +349,7 @@ mod tests {
                 let (result, ()) = tokio::join!(attempt, scripted(client, case));
                 assert_eq!(result, expected, "{case}");
             };
-            timeout(Duration::from_secs(3), test).await.unwrap();
+            timeout(Duration::from_secs(10), test).await.unwrap();
         }
     }
 }
