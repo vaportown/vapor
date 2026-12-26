@@ -20,6 +20,54 @@ fn request(args: &[&str]) -> Request {
     }
 }
 
+// [missions.start-once]
+#[test]
+fn shepherd_mission_sends_the_preview_and_an_old_daemon_cannot_drop_the_schedule() {
+    let mut args: Vec<String> = [
+        "--json",
+        "--model",
+        "neon",
+        "--every",
+        "45m",
+        "--instructions-stdin",
+    ]
+    .into_iter()
+    .map(Into::into)
+    .collect();
+    let read = || Ok("Report the build volume.".into());
+    let Plan::Preview(text) = shepherd_plan(&args, read).unwrap() else {
+        panic!()
+    };
+    let preview: serde_json::Value = serde_json::from_str(&text).unwrap();
+    args.push("--enable".into());
+    let Plan::Send {
+        request,
+        json: true,
+    } = shepherd_plan(&args, read).unwrap()
+    else {
+        panic!()
+    };
+    let Request::Shepherd {
+        brief,
+        schedule,
+        folder,
+    } = &request
+    else {
+        panic!()
+    };
+    assert_eq!(preview["brief"], brief.as_str());
+    assert!(brief.contains("Report the build volume."));
+    assert_eq!(preview["folder"], folder.as_str());
+    assert_eq!(schedule.model, Family::Neon);
+    assert_eq!(schedule.every_secs, 2700);
+    assert_eq!(serde_json::to_value(&request).unwrap()["do"], "shepherd");
+    assert!(answer(&request, 422, b"").unwrap_err().contains("matching"));
+    assert!(shepherd_plan(&args, || Err("Interrupted.".into())).is_err());
+    for invalid in ["  ", "{}", "hello\0", &"x".repeat(20_001)] {
+        assert!(shepherd_plan(&args, || Ok(invalid.into())).is_err());
+    }
+}
+
 #[test]
 fn missions_create_retries_keep_the_folder_brief_and_optional_key() {
     let cwd = std::env::current_dir().unwrap();
@@ -376,6 +424,7 @@ fn a_mission_reads_from_top_to_bottom() {
             run_at: Some(NOW + 40 * 3_600),
             chat: None,
             max_workers: 4,
+            effort: None,
             models: Vec::new(),
             limit: Some(1_500),
             auto_stop: None,
@@ -450,6 +499,22 @@ Log
      One test
      is left."
     );
+    // [missions.list]
+    assert_eq!(
+        plan(&["show", "Ship", "0.8", "--log", "2", "--follow"], ""),
+        Ok(Plan::Follow {
+            mission: Some("Ship 0.8".into()),
+            log: 2
+        })
+    );
+    assert!(plan(&["show", "--follow", "--json"], "").is_err());
+    let update = fresh_log(&shown, 2, NOW, 0);
+    assert!(update.contains("One test"));
+    assert!(!update.contains("Started w1"));
+    assert!(fresh_log(&shown, 3, NOW, 0).is_empty());
+    let mut gap = shown.clone();
+    gap.log.drain(..2);
+    assert!(fresh_log(&gap, 0, NOW, 0).contains("Missed 2"));
     let list = |shown| {
         let missions = vec![shown];
         let list = Request::List { all: false };
@@ -586,6 +651,7 @@ fn auto_stop_create_edit_validation_and_show_output() {
             run_at: None,
             chat: None,
             max_workers: 4,
+            effort: None,
             models: Vec::new(),
             limit: None,
             auto_stop: Some(StopPolicy {

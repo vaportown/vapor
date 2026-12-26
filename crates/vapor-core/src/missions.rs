@@ -1420,6 +1420,11 @@ impl<'a> Work<'a> {
         if mission.check_at != m.check_at && mission.check_at != mission.run_at {
             m.look_at = mission.check_at.or(m.look_at);
         }
+        // [missions.start-once] The first due worker already has its assignment.
+        // Leave the manager asleep unless a problem or a message wakes it.
+        if m.look_at.is_none() && mission.run_at.is_some() && mission.effort.is_some() {
+            m.look_at = Some(now + 7 * DAY);
+        }
         if m.look_at.is_none_or(|at| at > now + FURTHEST) {
             m.look_at = Some(now);
         }
@@ -1890,8 +1895,11 @@ impl<'a> Work<'a> {
             self.end(i, Why::MadeRoom);
         }
         let model = model_for(&mission.models, Some(self.view.seen.usual));
-        let name = self.hire(model, None, &mission.brief, true);
-        let text = format!("{name} starts on schedule with {}.", model.name());
+        let name = self.hire(model, mission.effort, &mission.brief, true);
+        let effort = mission
+            .effort
+            .map_or(String::new(), |e| format!(" at {} effort", e.name()));
+        let text = format!("{name} starts on schedule with {}{effort}.", model.name());
         self.line(Author::Vapor, EntryKind::Decision, text, None);
     }
 

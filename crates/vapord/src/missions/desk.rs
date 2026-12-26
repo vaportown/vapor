@@ -797,6 +797,21 @@ impl Desk {
         let wanted = worker_start(&wish, choices.quality, worker.model, worker.effort);
         let rows = self.hands.worker_models(&mission.models);
         let start = available_worker(&wish, choices.quality, &wanted, &rows, &mission.models);
+        if worker.scheduled
+            && let Some(level) = mission.effort
+            && (start.effort != Some(level)
+                || !rows
+                    .iter()
+                    .flat_map(|row| &row.models)
+                    .any(|model| model.family == start.family && model.efforts.contains(&level)))
+        {
+            let why = format!(
+                "No login offers {} at {} effort.",
+                start.family.name(),
+                level.name()
+            );
+            return Err(No::new(Refusal::UsedUp, why));
+        }
         let login = self.named_login(&rows, &start)?;
         let title = title_from_intent(&worker.brief).unwrap_or_default();
         let (folder, mission_folder) = match copy {

@@ -25,6 +25,12 @@ CREATE TABLE IF NOT EXISTS missions (
     CHECK((every_secs IS NULL) = (run_at IS NULL)),
     CHECK(check_at IS NULL OR run_at IS NULL OR check_at <= run_at)
 );
+-- A mission can start at its own effort without changing new sessions.
+CREATE TABLE IF NOT EXISTS mission_efforts (
+    mission_id TEXT PRIMARY KEY REFERENCES missions(id) ON DELETE CASCADE,
+    effort TEXT NOT NULL CHECK(effort IN ('low','medium','high','xhigh','max'))
+) WITHOUT ROWID;
+
 -- A version that cannot read a mission must leave the mission itself intact.
 CREATE TABLE IF NOT EXISTS mission_read_failures (
     mission_id TEXT PRIMARY KEY REFERENCES missions(id) ON DELETE CASCADE,

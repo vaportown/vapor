@@ -16,8 +16,8 @@ use vapor_home::missions::doing;
 use vapor_home::view::age;
 use vapor_proto::home::{Effort, Family, MissionAct, MissionFuel, Secs, SessionState};
 use vapor_proto::missions::{
-    AutoStop, Bound, Edit, Entry, EntryKind, Limit, ROUTE, Reply, Request, Schedule, Shown,
-    check_start_key,
+    AutoStop, Bound, Edit, Entry, EntryKind, Limit, ROUTE, Reply, Request, Schedule, Shepherd,
+    Shown, check_start_key,
 };
 use vapor_providers::antigravity::parse_rfc3339_to_unix_secs;
 
@@ -30,7 +30,7 @@ mission until its brief is met.
   vapor mission create \"BRIEF\" [--folder PATH] [--key KEY]
                        [--until-done] [--max-checks N] [--until 6h] [--json]
   vapor mission list [--all] [--json]          --all adds archived missions
-  vapor mission show [MISSION] [--log N] [--json]
+  vapor mission show [MISSION] [--log N] [--json | --follow]
 
   vapor mission log \"TEXT\" [--result | --problem] [--to MISSION]
   vapor mission worker start \"BRIEF\" [--model NAME] [--effort LEVEL] [--mission MISSION]
@@ -54,6 +54,8 @@ Add --until-done to stop a mission automatically once its brief is met, with opt
 --max-checks N and --until 6h (or an RFC3339 timestamp). At a bound, Vapor pauses and asks
 whether to extend or end the mission as failed, defaulting to ending as failed if unanswered.
 
+Use --follow to print new log entries until you press Ctrl+C. The mission keeps running.
+
 MISSION is an ID or a title. Without it, a command acts on the mission of the session that
 runs it. You and a mission's own chat can change it. Its workers write to its log.
 From a session outside a mission, edit asks you in Needs you before changing a title,
@@ -66,6 +68,11 @@ Write - in place of TEXT or BRIEF to read it from standard input.";
 #[derive(Debug, PartialEq)]
 enum Plan {
     Help,
+    Preview(String),
+    Follow {
+        mission: Option<String>,
+        log: u32,
+    },
     Send {
         request: Request,
         json: bool,
@@ -186,12 +193,17 @@ fn parse(
             }
         }
         "show" => {
-            let args = Args::read(rest, &["--json"], &["--log"])?;
+            let args = Args::read(rest, &["--json", "--follow"], &["--log"])?;
             json = args.has("--json");
-            Request::Show {
-                mission: args.mission(),
-                log: number(args.get("--log"), "--log")?.unwrap_or(10),
+            let mission = args.mission();
+            let log = number(args.get("--log"), "--log")?.unwrap_or(10);
+            if args.has("--follow") {
+                if json {
+                    return Err("Use --follow for the live log or --json for a snapshot.".into());
+                }
+                return Ok(Plan::Follow { mission, log });
             }
+            Request::Show { mission, log }
         }
         "log" => {
             let args = Args::read(rest, &["--result", "--problem"], &["--to"])?;
@@ -476,11 +488,102 @@ fn read_stdin() -> Result<String, String> {
     Ok(text)
 }
 
-pub async fn run(args: &[String]) -> Result<i32, String> {
-    let now = std::time::SystemTime::now()
+/// Preview and enable construct exactly the same brief and schedule.
+fn shepherd_plan(
+    args: &[String],
+    read: impl FnOnce() -> Result<String, String>,
+) -> Result<Plan, String> {
+    let args = Args::read(
+        args,
+        &["--enable", "--json", "--instructions-stdin"],
+        &["--folder", "--every", "--model"],
+    )?;
+    if !args.words.is_empty() {
+        return Err("Use --instructions-stdin to add instructions to the Shepherd brief.".into());
+    }
+    let mut schedule = Shepherd::default();
+    if let Some(value) = args.get("--model") {
+        schedule.model = model(value)?;
+    }
+    if let Some(value) = args.get("--every") {
+        schedule.every_secs = interval(value).ok_or("Write --every as 30m, 2h, 1d, or 1w.")?;
+    }
+    schedule.check()?;
+    let folder = start_folder(args.get("--folder"))?;
+    let mut brief = include_str!("shepherd.txt").to_owned();
+    if args.has("--instructions-stdin") {
+        let instructions = read()?;
+        let text = instructions.trim();
+        if text.is_empty() {
+            return Err("Write the project instructions on standard input.".into());
+        }
+        check_brief(text)?;
+        brief.push_str("\nProject instructions\n\n");
+        brief.push_str(text);
+        brief.push('\n');
+    }
+    if brief.len() > 20_000 || brief.contains('\0') {
+        return Err(
+            "Keep the Shepherd brief within 20,000 bytes and remove any null bytes.".into(),
+        );
+    }
+    if vapor_core::secrets::redact_secrets(&brief) != brief {
+        return Err("Remove possible secrets from the Shepherd brief.".into());
+    }
+    let json = args.has("--json");
+    if args.has("--enable") {
+        return Ok(Plan::Send {
+            request: Request::Shepherd {
+                folder,
+                brief,
+                schedule,
+            },
+            json,
+        });
+    }
+    let text = if json {
+        serde_json::json!({
+            "folder": folder,
+            "model": schedule.model,
+            "effort": Shepherd::EFFORT,
+            "every_secs": schedule.every_secs,
+            "max_workers": Shepherd::WORKERS,
+            "brief": brief,
+        })
+        .to_string()
+    } else {
+        format!(
+            "Preview for {folder}\nOne worker on {} at {} effort, first on enable and then every {}.\nAdd --enable to start.\n\n{brief}",
+            schedule.model.name(),
+            Shepherd::EFFORT.name(),
+            span(schedule.every_secs)
+        )
+    };
+    Ok(Plan::Preview(text))
+}
+
+pub(crate) async fn shepherd(args: &[String]) -> Result<i32, String> {
+    run_plan(shepherd_plan(args, read_stdin)?, now()).await
+}
+
+fn now() -> Secs {
+    std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs());
-    let (request, json) = match parse(args, now, read_stdin)? {
+        .map_or(0, |since| since.as_secs())
+}
+
+pub async fn run(args: &[String]) -> Result<i32, String> {
+    let now = now();
+    run_plan(parse(args, now, read_stdin)?, now).await
+}
+
+async fn run_plan(plan: Plan, now: Secs) -> Result<i32, String> {
+    let (request, json) = match plan {
+        Plan::Follow { mission, log } => return follow(mission, log).await,
+        Plan::Preview(text) => {
+            println!("{}", crate::shared::terminal_safe(&text));
+            return Ok(0);
+        }
         Plan::Help => {
             println!("{HELP}");
             return Ok(0);
@@ -501,6 +604,60 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
     Ok(0)
 }
 
+/// Resolve a title once. A rename or a second mission with the same title
+/// must never switch the stream to someone else's log.
+async fn follow(mut mission: Option<String>, mut log: u32) -> Result<i32, String> {
+    use std::io::Write;
+    let mut after = None;
+    loop {
+        let Reply::Mission { mission: shown } = send(&Request::Show { mission, log }).await? else {
+            return Err("Vapor didn't return the mission. Run vapor mission list.".into());
+        };
+        let id = &shown.mission.id;
+        let now = now();
+        let offset = vapor_os::terminal::utc_offset(now).unwrap_or(0);
+        let lines = if let Some(last) = after {
+            fresh_log(&shown, last, now, offset)
+        } else {
+            show(&shown, now, offset)
+        };
+        if !lines.is_empty() {
+            writeln!(
+                std::io::stdout().lock(),
+                "{}",
+                crate::shared::terminal_safe(&lines)
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        mission = Some(id.clone());
+        after = Some(shown.mission.last_line);
+        log = 50;
+        tokio::time::sleep(Duration::from_secs(15)).await;
+    }
+}
+
+fn fresh_log(shown: &Shown, last: u64, now: Secs, offset: i32) -> String {
+    let mut lines = Vec::new();
+    let mut seen = last;
+    for item in shown.log.iter().filter(|e| e.seq > last) {
+        if item.seq > seen + 1 {
+            lines.push(format!(
+                "Missed {} entries. Run vapor mission show {} --log {}.",
+                item.seq - seen - 1,
+                shown.mission.id,
+                shown.mission.last_line.saturating_sub(last)
+            ));
+        }
+        lines.push(format!(
+            "{}{}",
+            clock(item.at, now, offset),
+            entry(item, &shown.mission.id, now)
+        ));
+        seen = item.seq;
+    }
+    lines.join("\n")
+}
+
 fn json_reply(reply: &Reply) -> Result<String, String> {
     match reply {
         Reply::Missions { missions } => serde_json::to_string_pretty(missions),
@@ -519,6 +676,9 @@ async fn send(request: &Request) -> Result<Reply, String> {
 }
 
 fn answer(request: &Request, status: u16, reply: &[u8]) -> Result<Reply, String> {
+    if matches!(status, 400 | 404 | 422 | 426) && matches!(request, Request::Shepherd { .. }) {
+        return Err("The daemon refused the Shepherd mission. Check vapor mission list and use a matching CLI and daemon.".into());
+    }
     if matches!(status, 404 | 422) && matches!(request, Request::Create { .. }) {
         return Err("The daemon did not accept mission creation. Check vapor mission list before retrying. The CLI and daemon must both support vapor mission create.".into());
     }
@@ -554,6 +714,13 @@ fn words(request: &Request, reply: &Reply, now: Secs, offset: i32) -> String {
             let title = vapor_home::view::cut(&mission.mission.title, 48);
             let state = state(mission, now, offset);
             format!("{}  {title}  {state}", mission.mission.id)
+        }
+        (Request::Shepherd { .. }, Reply::Mission { mission }) => {
+            let id = &mission.mission.id;
+            format!(
+                "{}\nFollow the log with vapor mission show {id} --follow.",
+                show(mission, now, offset)
+            )
         }
         (Request::Show { .. }, Reply::Mission { mission }) => show(mission, now, offset),
         (_, Reply::Mission { mission }) => {
@@ -597,6 +764,22 @@ fn show(shown: &Shown, now: Secs, offset: i32) -> String {
         lines.push(format!(
             "A worker starts every {}, next {next}",
             span(every)
+        ));
+    }
+    if let Some(effort) = mission.effort {
+        let models = mission
+            .models
+            .iter()
+            .map(|model| model.name())
+            .collect::<Vec<_>>();
+        let allowed = if models.is_empty() {
+            "any allowed model".into()
+        } else {
+            models.join(", ")
+        };
+        lines.push(format!(
+            "Workers use {allowed} at {} effort.",
+            effort.name()
         ));
     }
     if let Some(policy) = mission.auto_stop {

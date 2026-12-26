@@ -1,7 +1,7 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! The check works offline. The person can also opt into a local daemon watch.
+//! Disk checks and a mission preview work offline. Watching or starting work takes an explicit command.
 
 use crate::client::{self, VaporClient};
 use crate::shared::label;
@@ -13,12 +13,14 @@ use vapor_os::disk::{self, Space};
 use vapor_proto::home::{self as wire, DiskAction, DiskReport, HomeReply, HomeRequest};
 
 const HELP: &str = "\
-Check whether a job would leave enough disk space.
+Check space for a job or schedule a local health check.
 
   vapor shepherd check --scratch <size|unknown> --reserve <size> [--pending <size>] [--dir <folder>] [--json]
   vapor shepherd watch --reserve <size> --recover <size> [--dir <folder>] [--json]
   vapor shepherd status [--json]
   vapor shepherd pause [--json]
+  vapor shepherd mission [--enable] [--folder PATH] [--every 2h]
+                         [--model sol|sonnet|opus|neon] [--instructions-stdin] [--json]
 
   vapor shepherd check --scratch 2GiB --reserve 10GiB --dir target
 
@@ -39,6 +41,13 @@ below the reserve. Two readings at or above --recover close it. Dismiss
 hides it for this incident. Run pause to stop and forget the watch.
 Vapor never deletes files to make room.
 
+Run mission to preview one worker on Sol at low effort every two hours.
+Use --instructions-stdin to append project instructions to the brief.
+Add --enable to start the first check and keep using your logins.
+Repeating it for the same folder returns the mission with its edits and
+pause intact. Use vapor mission show ID to read the log and see the next run.
+Use vapor mission pause ID to stop new runs. The disk watch is separate.
+
 Check exit codes
   0   Fits
   1   Short of space
@@ -48,6 +57,7 @@ Check exit codes
 #[derive(Debug, Eq, PartialEq)]
 pub(super) enum Action {
     Help,
+    Mission(Vec<String>),
     Monitor {
         action: DiskAction,
         json: bool,
@@ -63,8 +73,16 @@ pub(super) fn parse(mut args: impl Iterator<Item = String>) -> Result<Action, St
     let command = args.next();
     let command = match command.as_deref() {
         None | Some("-h" | "--help") => return Ok(Action::Help),
+        Some("mission") => {
+            let rest: Vec<_> = args.collect();
+            return Ok(if rest.iter().any(|a| a == "--help" || a == "-h") {
+                Action::Help
+            } else {
+                Action::Mission(rest)
+            });
+        }
         Some(cmd @ ("check" | "watch" | "status" | "pause")) => cmd,
-        _ => return Err("Run `vapor shepherd --help` for the disk commands.".into()),
+        _ => return Err("Run `vapor shepherd --help` for the commands.".into()),
     };
     let mut recover = None;
     let mut scratch = None;
@@ -307,6 +325,9 @@ async fn monitor(action: DiskAction, json: bool) -> Result<i32, String> {
 }
 
 pub(super) async fn run(action: Action) -> Result<i32, String> {
+    if let Action::Mission(args) = action {
+        return crate::mission::shepherd(&args).await;
+    }
     if let Action::Monitor { action, json } = action {
         return monitor(action, json).await;
     }
