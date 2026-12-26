@@ -229,13 +229,16 @@ def replay(vapor, opencode, home, unit):
     state = json.loads(agent("status", "--json").stdout)
     require(state["installed"] and state["suggested"] == before["suggested"]
             and all(set(item) == {"id", "name"} for item in state["suggested"])
-            and len(state["suggested"]) == 3, "Unexpected suggested models")
+            and len({item["id"] for item in state["suggested"]}) == len(state["suggested"]) == 11
+            and {"id": "meta/muse-glimmer-1.5", "name": "Muse Glimmer 1.5"} in state["suggested"],
+            "Unexpected suggested models")
     both_sources(agent("status").stdout)
     agent("usage", status=1)
     agent("login", status=1)
-    require(b"person's local client" in agent("--local", status=1).stderr,
-            "An agent could start the local session")
-    for flags in (("--auto",), ("--min-terminal-score", "60"), ("--choice", "standard"),
+    for flags in (("--local",), ("--auto",), ("--local", GLIMMER, "--auto")):
+        require(b"person's local client" in agent(*flags, status=1).stderr,
+                "An agent could start a session")
+    for flags in (("--min-terminal-score", "60"), ("--choice", "standard"),
                   ("benchmarks", "--json")):
         require(b"vapor opencode --model ID" in agent(*flags, status=2).stderr,
                 "A retired option did not explain how to pin a model")
@@ -286,13 +289,13 @@ def replay(vapor, opencode, home, unit):
             app_handoff("auto", "blocked", wrong)
             app_handoff("local", "blocked", wrong)
             app_handoff("choose", "blocked", wrong)
-        require(b"in progress" in check("setup", "auto", project="invalid").stdout,
+        require(b"in progress" in check("setup", "login", project="invalid").stdout,
                 "A local app precondition changed the plain setup command")
         busy = agent("status").stdout
         both_sources(busy)
         require(b"in progress" in busy and b"vapor opencode resolve" not in busy,
                 "Status offered to settle a busy request")
-        for page in ([], ["auto"], ["credits"]):
+        for page in ([], ["login"], ["credits"]):
             require(b"in progress" in agent("setup", *page).stdout,
                     "Setup offered recovery during an active request")
     for ledger in (dict(saved, paused=True), pending, dict(pending, connection=None)):
@@ -307,7 +310,7 @@ def replay(vapor, opencode, home, unit):
         both_sources(guidance)
         require(b"vapor opencode resolve" in guidance and b"private" not in guidance
                 and b"$" not in guidance, "Status omitted recovery or exposed the ledger")
-        for page in ([], ["login"], ["auto"], ["credits"]):
+        for page in ([], ["login"], ["credits"]):
             blocked = agent("setup", *page, status=1)
             require(b"vapor opencode resolve" in blocked.stderr and b"private" not in blocked.stderr
                     and not blocked.stdout, "Setup ignored a charge or exposed receipt details")
@@ -317,6 +320,9 @@ def replay(vapor, opencode, home, unit):
         require(b"vapor opencode resolve" in blocked.stderr and b"private" not in blocked.stderr
                 and not blocked.stdout and path.read_bytes() == snapshot,
                 "Listing models changed or exposed a disconnected hold")
+    # Plain setup auto opens the source chooser, where Ollama remains available.
+    require(b"vapor opencode in a personal terminal" in agent("setup", "auto", status=1).stderr,
+            "A pending OpenRouter charge blocked the source chooser")
     require(b"vapor opencode --local" in agent("setup", "local", status=1).stderr,
             "A pending OpenRouter charge blocked the local setup handoff")
     # A damaged paid ledger blocks paid setup. The alternate home keeps
@@ -402,9 +408,23 @@ def replay(vapor, opencode, home, unit):
                       (b"start in this folder", b"\r")], width=width)
                 play([(b"choose a source", b"l\r"), (b"ollama \xc2\xb7 fixture/one", b""),
                       (b"start in this folder", b"y\r"), (b"ollama", b"show folder"),
-                      (b"folder", b"\r"), (b"pwd", None)], width=width)
+                      (b"folder", b"\r"), (b"pwd", None)], "--no-auto-approve", width=width)
             require(local.models == ["fixture/one", "fixture/one"], "Local model did not stay pinned")
             require(local.paths.count("/api/show") >= 4, "Missing local metadata recheck")
+
+            # The text GGUF is below the generic cutoff. Review tools in
+            # OpenCode, and require a new choice if the build changes.
+            local.parameters = 27_854_794_240
+            local.models.clear()
+            for width in (60, 120):
+                local.glimmer = GGUF_DIGEST
+                play([(b"number or filter", b"1\r"), (GLIMMER.encode(), b""),
+                      (b"review edits", b""), (b"start in this folder", b"\r")], "--local", width=width)
+                local.glimmer = "b" * 64
+                play([(b"read-only tools", b""), (b"start in this folder", b"\r")],
+                     "--local", GLIMMER, width=width)
+            require(not local.models, "Cancelling Glimmer started inference")
+            local.glimmer = None
 
             # The active Ollama window can be smaller than the installed model.
             # Input and output limits require different recovery, with no retry.
@@ -416,11 +436,15 @@ def replay(vapor, opencode, home, unit):
                 local.models.clear()
                 play([(b"read-only tools", b""), (b"start in this folder", b"y\r"),
                       (b"ollama", b"show folder"), (b"folder", b"\r"),
-                      (message, b"\x03\x03")], "--local", "fixture/one", width=120)
+                      (message, b"\x03\x03")], "--no-auto-continue", "--local", "fixture/one", width=120)
                 require(local.models == ["fixture/one"], "Unexpected continuation")
             require(path.read_bytes() == snapshot, "Local sessions changed an OpenRouter hold")
         finally:
             local.shutdown()
+
+
+GLIMMER = "muse-glimmer-1.5:30b"
+GGUF_DIGEST = "3f2693b5ab12fd2daa553a1ea6f1866cde3c0e3687283c31a637ffdff82e2edf"
 
 
 def local_picker(play, local):
@@ -487,8 +511,11 @@ class Local(runpy.run_path(str(Path(__file__).with_name("opencode-protocol.py"))
         names = ["fixture/cloud", "fixture/one"]
         if getattr(self.server, "alternative", None):
             names.append("fixture/alternative")
+        if getattr(self.server, "glimmer", None):
+            names.append(GLIMMER)
         self.send_json({"models": [
-            {"name": name, "model": name, "size": 1000, "digest": "a"*64}
+            {"name": name, "model": name, "size": 1000,
+             "digest": self.server.glimmer if name == GLIMMER else "a"*64}
             for name in names
         ]})
 
@@ -505,7 +532,7 @@ class Local(runpy.run_path(str(Path(__file__).with_name("opencode-protocol.py"))
                 else:
                     self.send_json({"capabilities": ["completion"]})
                 return
-            require(body["model"] == "fixture/one", "Wrong model metadata")
+            require(body["model"] in ("fixture/one", GLIMMER), "Wrong model metadata")
             self.send_json({"capabilities": ["completion", "tools"], "model_info": {
                 "llama.context_length": 65536, "general.parameter_count": self.server.parameters,
             }})

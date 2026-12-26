@@ -4,7 +4,10 @@
 //! Installed Ollama weights only. A cloud alias is not a local model even
 //! when the server answering /api/tags is on the loopback interface.
 
-use super::{request::Review, routing::CONTEXT};
+use super::{
+    request::{Prompt, Review},
+    routing::CONTEXT,
+};
 use serde_json::{Value, json};
 
 pub const UNREADABLE: &str =
@@ -61,6 +64,25 @@ impl Installed {
         })
     }
 
+    pub fn is_glimmer_tag(&self) -> bool {
+        matches!(
+            self.id.as_str(),
+            "muse-glimmer-1.5:30b" | "muse-glimmer-1.5:latest"
+        )
+    }
+
+    /// Ollama lists the selected runner's manifest digest. The registry's
+    /// 30b and latest tags point to these MLX and llama.cpp builds.
+    /// https://registry.ollama.ai/v2/library/muse-glimmer-1.5/manifests/30b
+    pub fn is_glimmer_1_5(&self) -> bool {
+        self.is_glimmer_tag()
+            && matches!(
+                self.digest.strip_prefix("sha256:").unwrap_or(&self.digest),
+                "48d59e0e5f2db7772de3d77408f35ee67da3ee92d29a181ff4fed31e64c1e156"
+                    | "3f2693b5ab12fd2daa553a1ea6f1866cde3c0e3687283c31a637ffdff82e2edf"
+            )
+    }
+
     pub fn checked(&self, details: &Value) -> Result<Device, &'static str> {
         if !offline(details) {
             return Err(UNSUPPORTED);
@@ -88,9 +110,14 @@ impl Installed {
             return Err(TOO_SHORT);
         }
         let parameters = info.get("general.parameter_count").and_then(Value::as_u64);
-        // This conservative threshold only restricts the tool menu. Neither
-        // parameter count nor a model name can grant automatic authority.
-        let review = if parameters.is_some_and(|n| n >= 32_000_000_000) {
+        // The MLX package includes more parameters than the text GGUF.
+        // Use the release for both, even if a new build crosses the cutoff.
+        let coding = if self.is_glimmer_tag() {
+            self.is_glimmer_1_5()
+        } else {
+            parameters.is_some_and(|n| n >= 32_000_000_000)
+        };
+        let review = if coding {
             Review::Supervised
         } else {
             Review::ReadOnly
@@ -111,6 +138,16 @@ pub struct Device {
 }
 
 impl Device {
+    pub fn request(&self, prompt: Prompt) -> Value {
+        let mut body = prompt.body(&self.weights.id, None);
+        // Ollama defaults to xhigh. Keep room in the local output limit for
+        // the answer and tool arguments. Never forward a caller's settings.
+        if self.weights.is_glimmer_1_5() {
+            body["reasoning_effort"] = json!("high");
+        }
+        body
+    }
+
     pub fn tags(&self) -> Value {
         // OpenCode 2.6.4 rejects discovery without every string in its
         // TagsResponse schema. Omit values the broker has not verified.
@@ -126,6 +163,63 @@ impl Device {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // [prompt.choice] Both runners ship the same release. A renamed model
+    // or a replacement behind a mutable tag must not gain coding tools.
+    #[test]
+    fn glimmer_coding_tools_require_local_release_weights_and_capabilities() {
+        for (digest, count) in [
+            (
+                "48d59e0e5f2db7772de3d77408f35ee67da3ee92d29a181ff4fed31e64c1e156",
+                32_547_797_760_u64,
+            ),
+            (
+                "3f2693b5ab12fd2daa553a1ea6f1866cde3c0e3687283c31a637ffdff82e2edf",
+                27_854_794_240,
+            ),
+        ] {
+            let mut info = json!({"capabilities":["completion","vision","tools","thinking"],
+                "model_info":{"muse_glimmer.context_length":1048576,"general.parameter_count":count}});
+            let weights = |name: &str, digest: &str| {
+                Installed::parse(&json!({"name":name,"digest":digest,"size":19000000000_u64}))
+                    .unwrap()
+            };
+            for tag in ["muse-glimmer-1.5:latest", "muse-glimmer-1.5:30b"] {
+                let model = weights(tag, digest);
+                let device = model.checked(&info).unwrap();
+                assert_eq!(device.context, CONTEXT);
+                assert_eq!(device.review, Review::Supervised);
+                let replacement = weights(tag, &"a".repeat(64)).checked(&info).unwrap();
+                assert_eq!(replacement.review, Review::ReadOnly);
+                assert_ne!(replacement, device);
+                let request = |target: &Device| {
+                    let raw = json!({"model":tag,"messages":[{"role":"user","content":"test"}],
+                        "stream":true,"reasoning_effort":"xhigh"});
+                    target.request(Prompt::parse(raw, tag, target.review).unwrap())
+                };
+                assert_eq!(request(&device)["reasoning_effort"], "high");
+                assert!(request(&replacement).get("reasoning_effort").is_none());
+                info["remote_model"] = json!("remote");
+                assert!(model.checked(&info).is_err());
+                info["remote_model"] = Value::Null;
+                info["capabilities"] = json!(["completion"]);
+                assert_eq!(model.checked(&info), Err(NO_TOOLS));
+                info["capabilities"] = json!(["completion", "tools", "thinking"]);
+            }
+            for alias in [
+                "other/muse-glimmer-1.5:30b",
+                "muse-glimmer-1.5:test",
+                "muse-glimmer:30b",
+            ] {
+                let other = weights(alias, digest);
+                assert!(!other.is_glimmer_1_5());
+                assert_eq!(
+                    other.checked(&info).unwrap().review,
+                    weights("unrelated", digest).checked(&info).unwrap().review
+                );
+            }
+        }
+    }
+
     #[test]
     fn local_selection_distinguishes_incompatible_weights_from_broken_metadata() {
         let item = json!({"name":"model","digest":"a".repeat(64),"size":1024});
