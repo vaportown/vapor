@@ -61,6 +61,7 @@ enum Command {
     Agent(ProviderKind),
     AgentSetup,
     OpenCode(opencode::Action),
+    Grid(Vec<String>),
     Trail(Vec<String>),
     History(Vec<String>),
     SessionApproval(Vec<String>),
@@ -244,6 +245,7 @@ where
         },
         "opencode" => opencode::parse(iter.collect()).map(Command::OpenCode),
         "history" => Ok(Command::History(iter.collect())),
+        "grid" => Ok(Command::Grid(iter.collect())),
         "trail" => Ok(Command::Trail(iter.collect())),
         "event" | "events" => Ok(Command::Event(iter.collect())),
         "notification" | "notifications" => Ok(Command::Notification(iter.collect())),
@@ -1130,6 +1132,7 @@ pub async fn run_from_env() -> ExitCode {
         || matches!(
             parsed,
             Ok(Command::Help
+                | Command::Grid(_)
                 | Command::Desktop(_)
                 | Command::Layout(_)
                 | Command::Bug { .. }
@@ -1430,6 +1433,27 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
         Command::History(args) => crate::history_cli::run(&args).await,
         Command::SessionApproval(args) => crate::session_approval::run(&args).await,
         Command::SessionInput(args) => crate::session_approval::input(&args).await,
+        Command::Grid(args) => {
+            if args.is_empty() || asks_for_help(&args) || args == ["help"] {
+                println!(
+                    "vapor grid status | hosts | jobs\nvapor grid files cargo|swift\nvapor grid run [--mem GB] [--lane NAME] [--verify-only] -- COMMAND\nQueue a build with Vapor Grid on macOS. Install it separately from https://vapor.town/grid"
+                );
+                return Ok(0);
+            }
+            let path = env::var_os("PATH")
+                .and_then(|path| {
+                    env::split_paths(&path)
+                        .find(|dir| {
+                            vapor_os::process::command_file_in(dir, "vapor-grid") == Some(true)
+                        })
+                        .map(|dir| dir.join("vapor-grid"))
+                })
+                .ok_or(
+                    "Install Vapor Grid from https://vapor.town/grid and put `vapor-grid` on PATH.",
+                )?;
+            let error = vapor_os::update::exec(std::process::Command::new(path).args(args));
+            Err(format!("Vapor couldn't start `vapor-grid`: {error}"))
+        }
         Command::Trail(args) => crate::trail::run(args).await,
         Command::Event(args) => crate::event_cli::run(&args).await,
         Command::Notification(args) => crate::notification_cli::run(&args).await,
