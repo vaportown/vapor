@@ -157,6 +157,15 @@ mod tests {
         replacement["digest"] = json!("c".repeat(64));
         let list = installed(&json!({"models":[other,release]})).unwrap();
         assert_eq!(list[0].id, name);
+        let mut latest = release.clone();
+        latest["name"] = json!("muse-glimmer-1.5:latest");
+        let mut last = other.clone();
+        last["name"] = json!("xyz");
+        let both = installed(&json!({"models":[last,latest,other,release]})).unwrap();
+        assert_eq!(
+            both.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            [name, "muse-glimmer-1.5:latest", "abc", "xyz"]
+        );
         assert_eq!(
             installed(&json!({"models":[other,release,replacement]})),
             Err(MISSING)
