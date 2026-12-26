@@ -1192,16 +1192,18 @@ impl Screen {
         if self.frame.rows.iter().any(asks) {
             return None;
         }
-        let mut lines = self.lines(Which::Queue).into_iter();
-        let first = lines.find(|line| line.key != HEAD)?;
         let words = match self.home.needs.len() {
             0 => return None,
             1 => " 1 needs you".into(),
             count => format!(" {count} need you"),
         };
+        // Sent answers can be hidden before the next update removes them.
+        if self.lines(Which::Queue).iter().all(|line| line.key == HEAD) {
+            return None;
+        }
         let words = vec![Head::of(Which::Queue).sign, Piece::new(Tone::Text, words)];
         Some(Line {
-            tap: first.tap,
+            tap: Some(crate::view::Tap(HIDDEN_COUNT.into())),
             ..Line::new(HIDDEN_COUNT, Vec::new()).right(words)
         })
     }
@@ -2104,6 +2106,13 @@ impl Screen {
             if self.parts[open as usize].open() {
                 self.offer(open, esc, arrived);
             }
+        }
+        if count {
+            // Reach the queue without activating its first row. That row can
+            // be the button that dismisses a returned answer.
+            self.scroll = Scroll::default();
+            self.move_from(Which::Queue, From::Above);
+            return;
         }
         self.move_to(hit.which);
         let cx = self.cx(hit.which);

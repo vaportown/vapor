@@ -2662,3 +2662,37 @@ fn an_expanded_queue_stays_separate_from_the_list_on_a_phone() {
         assert!(answered(&screen.effects()).is_empty());
     }
 }
+
+// [screen.tap] [queue.person-answers]
+#[test]
+fn returning_through_the_count_keeps_an_answer_that_arrived_too_late() {
+    let mut home = sample::many(40);
+    home.needs.retain(|n| n.reply == Reply::Text);
+    let mut screen = on_a_day(home.clone(), 40, 24);
+    press(&mut screen, Code::Down, 1_000);
+    screen.input(Input::Paste("keep this text".into()), 2_000);
+    home.needs = sample::busy().needs;
+    home.needs.retain(|n| n.reply != Reply::Text);
+    home.version += 1;
+    screen.daemon(all(home), 4_000);
+    screen.settle(5_000);
+    assert!(text(&mut screen).contains("keep this text"));
+
+    screen.input(Input::Tap { col: 5, row: 23 }, 6_000);
+    for n in 1..=12 {
+        press(&mut screen, Code::Down, 6_000 + n * 1_000);
+    }
+    let hidden = text(&mut screen);
+    assert!(
+        hidden.contains("3 need you") && !hidden.contains("keep this text"),
+        "{hidden}"
+    );
+    screen.input(Input::Tap { col: 32, row: 20 }, 20_000);
+    let back = text(&mut screen);
+    assert_eq!(screen.focus, Which::Queue);
+    assert!(
+        back.contains("keep this text") && back.contains("Esc closes this."),
+        "{back}"
+    );
+    assert!(answered(&screen.effects()).is_empty());
+}
