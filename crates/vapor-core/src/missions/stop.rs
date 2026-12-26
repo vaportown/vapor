@@ -21,6 +21,18 @@ pub const END_FAILED: &str = "End as failed";
 /// How long Vapor waits for an answer to a bound question before ending the mission as failed.
 pub const ASK_EXPIRY: Secs = 24 * HOUR;
 
+const PAUSED_CHECKS: &str = "Paused at check limit; waiting for your answer.";
+const PAUSED_DEADLINE: &str = "Paused at deadline; waiting for your answer.";
+const FAILED_EXPIRED: &str = "Ended as failed after no answer before the deadline.";
+const FAILED_LIMIT: &str = "Ended as failed after reaching the auto-stop limit.";
+
+fn is_stop_status(line: &str) -> bool {
+    matches!(
+        line,
+        PAUSED_CHECKS | PAUSED_DEADLINE | FAILED_EXPIRED | FAILED_LIMIT
+    )
+}
+
 /// How an auto-stopping mission ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -122,11 +134,12 @@ fn reply(entry: &Entry, hit: LimitHit) -> Option<BoundReply> {
     }
 }
 
+/// Only the person's own brief rewrite or auto-stop edit may reset check counts and withdraw an
+/// open bound question. The mission chat cannot bypass bounds by editing the brief or tightening.
 fn resets_bounds(entry: &Entry) -> bool {
-    entry.kind == EntryKind::Brief
-        || (entry.kind == EntryKind::Decision
-            && matches!(entry.author, Author::Person | Author::Chat)
-            && AutoStop::is_logged(&entry.text))
+    entry.author == Author::Person
+        && (entry.kind == EntryKind::Brief
+            || (entry.kind == EntryKind::Decision && AutoStop::is_logged(&entry.text)))
 }
 
 fn span(secs: u64) -> String {
@@ -164,26 +177,51 @@ fn worker_busy(worker: &Worker, seen: Option<&SeenSession>) -> bool {
                     )
                 })
         }
+        Stage::Ended {
+            why: Why::Again, ..
+        } => true,
         Stage::Ended { .. } => false,
     }
 }
 
 impl Work<'_> {
-    /// Applies auto-stop rules: settles bound answers and expirations, stops cleanly when done,
-    /// and pauses to ask the person when a check or time bound is reached.
+    fn clear_stop_status(&mut self) {
+        if is_stop_status(&self.step.status_line) {
+            self.step.status_line.clear();
+        }
+    }
+
+    /// Applies auto-stop rules: settles bound answers and expirations, stops automatically when
+    /// done, and pauses to ask the person when a check or time bound is reached.
     pub(super) fn stop(&mut self) {
-        let Some(policy) = self.view.mission.auto_stop else {
-            let held = &mut self.step.manager.stop;
-            if held.asked.take().is_some() {
+        if self.step.status == Status::Archived {
+            if self.step.manager.stop.asked.take().is_some() {
                 self.step.withdraw.push(STOP_LIMIT.into());
             }
-            if held.outcome.take().is_some() {
+            if self.step.manager.stop.outcome.take().is_some() {
                 self.step.clear_notices.push(LIFECYCLE.into());
+            }
+            return;
+        }
+
+        let Some(policy) = self.view.mission.auto_stop else {
+            let held = &mut self.step.manager.stop;
+            let had_ask = held.asked.take().is_some();
+            let had_outcome = held.outcome.take().is_some();
+            if had_ask {
+                self.step.withdraw.push(STOP_LIMIT.into());
+            }
+            if had_outcome {
+                self.step.clear_notices.push(LIFECYCLE.into());
+            }
+            if had_ask || had_outcome {
+                self.clear_stop_status();
             }
             return;
         };
 
-        // Brief edits or explicit auto-stop edits reset check counters and clear prior outcomes.
+        // Brief edits or explicit auto-stop edits by the person reset check counters and clear
+        // prior bound prompts and stop outcomes.
         let reset_seq = self
             .view
             .unread
@@ -195,11 +233,16 @@ impl Work<'_> {
             let held = &mut self.step.manager.stop;
             held.heard = seq;
             held.checks = 0;
-            if held.asked.take().is_some() {
+            let had_ask = held.asked.take().is_some();
+            let had_outcome = held.outcome.take().is_some();
+            if had_ask {
                 self.step.withdraw.push(STOP_LIMIT.into());
             }
-            if held.outcome.take().is_some() {
+            if had_outcome {
                 self.step.clear_notices.push(LIFECYCLE.into());
+            }
+            if had_ask || had_outcome {
+                self.clear_stop_status();
             }
         }
 
@@ -223,9 +266,11 @@ impl Work<'_> {
                         let extended =
                             hit.extend(policy, self.view.now, self.step.manager.stop.checks);
                         policy = extended;
-                        self.step.auto_stop = Some(AutoStop::WhenDone(extended));
-                        self.step.manager.stop.outcome = None;
-                        self.step.clear_notices.push(LIFECYCLE.into());
+                        self.step.auto_stop = Some(AutoStop::when_done(extended));
+                        if self.step.manager.stop.outcome.take().is_some() {
+                            self.step.clear_notices.push(LIFECYCLE.into());
+                        }
+                        self.clear_stop_status();
                         if self.step.status == Status::Paused {
                             self.step.status = Status::Active;
                             self.step.manager.look_at = Some(self.view.now);
@@ -239,9 +284,9 @@ impl Work<'_> {
                     }
                     BoundReply::EndFailed | BoundReply::Expired => {
                         let why = if ans == BoundReply::Expired {
-                            "Ended as failed after no answer before the deadline."
+                            FAILED_EXPIRED
                         } else {
-                            "Ended as failed after reaching the auto-stop limit."
+                            FAILED_LIMIT
                         };
                         self.step.status = Status::Paused;
                         self.step.done = false;
@@ -261,19 +306,12 @@ impl Work<'_> {
             }
         }
 
-        if self.step.status == Status::Archived {
-            if self.step.manager.stop.asked.take().is_some() {
-                self.step.withdraw.push(STOP_LIMIT.into());
-            }
-            self.step.clear_notices.push(LIFECYCLE.into());
-            return;
-        }
-
         // If the person manually resumed a paused mission that had stopped or asked at a bound,
         // clear the previous outcome and relax any reached bound so work can proceed.
         if self.step.status == Status::Active {
             if let Some(outcome) = self.step.manager.stop.outcome.take() {
                 self.step.clear_notices.push(LIFECYCLE.into());
+                self.clear_stop_status();
                 if outcome == StopOutcome::Finished && self.step.done {
                     self.step.done = false;
                 }
@@ -290,14 +328,15 @@ impl Work<'_> {
                     let mut extended = policy;
                     extended.until = Some(self.view.now.saturating_add(add_secs));
                     policy = extended;
-                    self.step.auto_stop = Some(AutoStop::WhenDone(extended));
+                    self.step.auto_stop = Some(AutoStop::when_done(extended));
                 }
             }
             if let Some(hit) = self.step.manager.stop.asked.take() {
                 self.step.withdraw.push(STOP_LIMIT.into());
+                self.clear_stop_status();
                 let extended = hit.extend(policy, self.view.now, self.step.manager.stop.checks);
                 policy = extended;
-                self.step.auto_stop = Some(AutoStop::WhenDone(extended));
+                self.step.auto_stop = Some(AutoStop::when_done(extended));
             }
         }
 
@@ -305,8 +344,9 @@ impl Work<'_> {
             return;
         }
 
-        // Clean auto-stop: once the manager marks `done: true` and no workers are running or
-        // queued, stop checking and notify the person with the final status line.
+        // Auto-stop on completion: once the manager marks `done: true`, no workers are running or
+        // queued, and no unread worker result or problem awaits manager review, stop checking and
+        // notify the person with the final status line.
         let workers_busy = self.step.manager.workers.iter().any(|w| {
             let seen = w
                 .session
@@ -314,7 +354,15 @@ impl Work<'_> {
                 .and_then(|id| self.view.seen.sessions.get(id));
             worker_busy(w, seen)
         });
-        if self.step.done && !workers_busy {
+        let pending_news = self.step.lines.iter().any(|line| {
+            line.author != Author::Manager
+                && matches!(line.kind, EntryKind::Result | EntryKind::Problem)
+        }) || self.view.unread.iter().any(|entry| {
+            entry.seq > self.step.read_to
+                && !self.step.manager.read_ahead.contains(&entry.seq)
+                && self.wakes(entry)
+        });
+        if self.step.done && !workers_busy && !pending_news {
             self.step.status = Status::Paused;
             self.step.manager.stop.outcome = Some(StopOutcome::Finished);
             if self.step.manager.stop.asked.take().is_some() {
@@ -353,7 +401,7 @@ impl Work<'_> {
                          Defaults to ending as failed if unanswered.",
                         if limit == 1 { "check" } else { "checks" }
                     ),
-                    "Paused at check limit; waiting for your answer.",
+                    PAUSED_CHECKS,
                 ))
             } else if let Some(until) = policy.until
                 && self.view.now >= until
@@ -364,7 +412,7 @@ impl Work<'_> {
                     "Reached the deadline without finishing. Extend or end as failed? \
                      Defaults to ending as failed if unanswered."
                         .into(),
-                    "Paused at deadline; waiting for your answer.",
+                    PAUSED_DEADLINE,
                 ))
             } else {
                 None
@@ -395,11 +443,12 @@ impl Work<'_> {
 
     /// Clamps the next wake to an active auto-stop deadline so Vapor pauses promptly on time.
     pub(super) fn stop_deadline(&self) -> Option<Secs> {
-        let policy = match self.step.auto_stop {
-            Some(AutoStop::Off) => None,
-            Some(AutoStop::WhenDone(policy)) => Some(policy),
-            None => self.view.mission.auto_stop,
-        };
+        let policy = self
+            .step
+            .auto_stop
+            .map_or(self.view.mission.auto_stop, |a| {
+                a.apply(self.view.mission.auto_stop)
+            });
         policy.and_then(|p| p.until)
     }
 }

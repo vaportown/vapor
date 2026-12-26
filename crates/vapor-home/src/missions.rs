@@ -112,11 +112,15 @@ impl Action {
                 Self::Set(MissionAct::Resume),
                 Self::Set(MissionAct::Archive),
             ],
-            MissionState::Done if mission.auto_stop.is_some() && mission.next_check.is_none() => &[
-                Self::Open,
-                Self::Set(MissionAct::Resume),
-                Self::Set(MissionAct::Archive),
-            ],
+            MissionState::Done | MissionState::NeedsYou
+                if mission.auto_stop.is_some() && mission.next_check.is_none() =>
+            {
+                &[
+                    Self::Open,
+                    Self::Set(MissionAct::Resume),
+                    Self::Set(MissionAct::Archive),
+                ]
+            }
             _ => &[
                 Self::Open,
                 Self::Set(MissionAct::Pause),
@@ -162,7 +166,7 @@ fn in_order(home: &Home, archived: bool) -> Vec<&Mission> {
 
 const fn active(mission: &Mission) -> bool {
     !matches!(mission.state, MissionState::Paused | MissionState::Archived)
-        && !(matches!(mission.state, MissionState::Done)
+        && !(matches!(mission.state, MissionState::Done | MissionState::NeedsYou)
             && mission.auto_stop.is_some()
             && mission.next_check.is_none())
 }
@@ -463,11 +467,7 @@ fn auto_stop(mission: &Mission, cx: &Cx) -> Option<String> {
         parts.push(format!("max {max} {word}"));
     }
     if let Some(at) = policy.until {
-        let words = match at.saturating_sub(cx.now) {
-            86_400.. => clock(at, cx.now, cx.utc_offset),
-            _ => when(at, cx.now, cx.utc_offset),
-        };
-        parts.push(format!("until {words}"));
+        parts.push(format!("until {}", clock(at, cx.now, cx.utc_offset)));
     }
     Some(parts.join(", "))
 }

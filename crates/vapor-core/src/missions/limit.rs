@@ -207,6 +207,9 @@ pub fn unclear(question: &str, answer: &str) -> Option<&'static str> {
     if question.rsplit('/').next() == Some(COUNT) {
         return Some("Choose one of the three answers.");
     }
+    if question.rsplit('/').next() == Some(super::stop::STOP_LIMIT) {
+        return Some("Choose one of the two answers.");
+    }
     let typed = amount(answer);
     let is_number = typed.contains(|c: char| c.is_ascii_digit())
         && !typed.contains(|c: char| c.is_alphabetic());

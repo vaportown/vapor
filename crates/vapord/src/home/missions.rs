@@ -787,13 +787,11 @@ async fn answer(
             // command namespace separate from the screen's random request IDs.
             let author = caller.author();
             // A brief piped from a file often ends in a newline. Keep the original
-            // text on the mission, but match a retry typed at the prompt.
-            let trimmed = brief.trim_end_matches(['\r', '\n']);
-            let input = match auto_stop {
-                Some(policy) => serde_json::to_vec(&(&author, &folder, trimmed, key, policy)),
-                None => serde_json::to_vec(&(&author, &folder, trimmed, key)),
-            }
-            .map_err(|e| No::new(Refusal::Failed, e.to_string()))?;
+            // text on the mission, but match a retry typed at the prompt. Relative
+            // `--until` deadlines change every second, so they stay out of the key.
+            let input =
+                serde_json::to_vec(&(&author, &folder, brief.trim_end_matches(['\r', '\n']), key))
+                    .map_err(|e| No::new(Refusal::Failed, e.to_string()))?;
             let key = format!("cli/{:x}", Sha256::digest(input));
             let id = create(state, key, brief, folder, author, auto_stop).await?;
             show(state, caller, id, 0).await
@@ -853,13 +851,39 @@ async fn answer(
             show(state, caller, id, 0).await
         }
         Request::Set { mission, act } => {
-            let id = find(state, caller, mission, NAME).await?.id;
+            let mission = find(state, caller, mission, NAME).await?;
+            let id = mission.id;
             caller.may_change(&id)?;
             if act == MissionAct::CheckNow && *caller != Caller::Person {
                 return Err(No::new(
                     Refusal::Failed,
                     "Only the person can ask for a check.",
                 ));
+            }
+            if *caller != Caller::Person
+                && matches!(act, MissionAct::Resume | MissionAct::Reopen)
+                && let Some(policy) = mission.auto_stop
+            {
+                let check_id = id.clone();
+                let blocked = db(state, move |db, now| {
+                    let Some(managed) = db.managed_mission(&check_id)? else {
+                        return Ok(false);
+                    };
+                    let manager = Manager::decode(&managed.manager)?;
+                    Ok(manager.stop.asked.is_some()
+                        || manager.stop.outcome == Some(StopOutcome::Failed)
+                        || policy
+                            .max_checks
+                            .is_some_and(|max| manager.stop.checks >= max)
+                        || policy.until.is_some_and(|until| now >= until))
+                })
+                .await?;
+                if blocked {
+                    return Err(No::new(
+                        Refusal::Failed,
+                        "Only the person can resume a mission that reached its auto-stop bound.",
+                    ));
+                }
             }
             set(state, id.clone(), act).await?;
             show(state, caller, id, 0).await

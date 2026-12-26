@@ -1344,13 +1344,13 @@ async fn a_worker_that_isnt_open_says_what_it_waits_for() {
 
 #[tokio::test]
 async fn auto_stop_create_edit_and_lifecycle_notices_work_end_to_end() {
-    use vapor_proto::home::Given;
-    use vapor_proto::missions::{AutoStop, StopPolicy};
+    use vapor_proto::home::{Given, Reply as NeedReply};
+    use vapor_proto::missions::{AutoStop, Bound, StopPolicy};
 
     let (_home, state) = state();
     let policy = StopPolicy {
         max_checks: Some(2),
-        until: None,
+        until: Some(DaemonState::now_secs() + 3_600),
     };
     let req = Request::Create {
         brief: "Watch DNS propagation until verified, then stop.".into(),
@@ -1364,7 +1364,23 @@ async fn auto_stop_create_edit_and_lifecycle_notices_work_end_to_end() {
     let id = created.mission.id.clone();
     assert_eq!(created.mission.auto_stop, Some(policy));
 
-    // Mission chat cannot turn auto-stop off or loosen its bounds, but can tighten.
+    // Retrying with a relative `--until` timestamp shifted by a few seconds returns the same ID.
+    let retry_req = Request::Create {
+        brief: "Watch DNS propagation until verified, then stop.".into(),
+        folder: folder(&state),
+        key: Some("auto-stop-e2e".into()),
+        auto_stop: Some(StopPolicy {
+            until: Some(DaemonState::now_secs() + 3_610),
+            ..policy
+        }),
+    };
+    let Said::Mission { mission: retried } = ask(&state, "person", &retry_req).await else {
+        panic!("expected retry to succeed");
+    };
+    assert_eq!(retried.mission.id, id);
+
+    // Mission chat cannot turn auto-stop off or loosen its bounds, but can tighten max_checks
+    // without losing the existing `until` deadline.
     let (_, chat_token) = session(&state, "m-chat", Some((&id, Role::Chat))).await;
     let loosen = Request::Edit {
         mission: Some(id.clone()),
@@ -1377,14 +1393,23 @@ async fn auto_stop_create_edit_and_lifecycle_notices_work_end_to_end() {
     let tighten = Request::Edit {
         mission: Some(id.clone()),
         edit: Edit {
-            auto_stop: Some(AutoStop::WhenDone(StopPolicy {
-                max_checks: Some(1),
+            auto_stop: Some(AutoStop::WhenDone {
+                max_checks: Some(Bound::Set(1)),
                 until: None,
-            })),
+            }),
             ..Edit::default()
         },
     };
-    assert!(!refused(&ask(&state, &chat_token, &tighten).await));
+    let Said::Mission { mission: tightened } = ask(&state, &chat_token, &tighten).await else {
+        panic!("expected chat tightening to succeed");
+    };
+    assert_eq!(
+        tightened.mission.auto_stop,
+        Some(StopPolicy {
+            max_checks: Some(1),
+            until: policy.until,
+        })
+    );
 
     // Clean completion via manager turn shuts off the mission and opens a Review notice.
     let db = state.vapor_store().unwrap();
@@ -1529,6 +1554,20 @@ async fn auto_stop_create_edit_and_lifecycle_notices_work_end_to_end() {
         .expect("expected bound question");
     assert_eq!(ask_item.kind, NeedKind::Question);
     let deadline = ask_item.until.expect("expected question expiry");
+    // Bound prompt offers only the two explicit choices (no Other… or Dismiss).
+    let NeedReply::One { answers } = &ask_item.reply else {
+        panic!("expected fixed choice reply: {:?}", ask_item.reply);
+    };
+    let labels: Vec<&str> = answers.iter().map(|a| a.label.as_str()).collect();
+    assert_eq!(labels, ["Allow 1 more check", "End as failed"]);
+
+    // Mission chat cannot bypass the bound by calling `vapor mission resume`.
+    let (_, chat2_token) = session(&state, "m2-chat", Some((&id2, Role::Chat))).await;
+    let chat_resume = Request::Set {
+        mission: Some(id2.clone()),
+        act: MissionAct::Resume,
+    };
+    assert!(refused(&ask(&state, &chat2_token, &chat_resume).await));
 
     // Advance notification clock past deadline.
     crate::notifications_v2::tick(&state, vapor_events::Timestamp::from_secs(deadline + 1))
@@ -1547,4 +1586,6 @@ async fn auto_stop_create_edit_and_lifecycle_notices_work_end_to_end() {
     let row2 = shown.iter().find(|m| m.id == id2).unwrap();
     assert_eq!(row2.state, MissionState::Paused);
     assert!(row2.failed);
+    // Chat still cannot resume after a failed auto-stop.
+    assert!(refused(&ask(&state, &chat2_token, &chat_resume).await));
 }

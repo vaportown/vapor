@@ -111,7 +111,7 @@ impl Bed {
         self.mission.run_at = step.run_at;
         self.mission.read_to = step.read_to;
         if let Some(auto_stop) = step.auto_stop {
-            self.mission.auto_stop = auto_stop.policy();
+            self.mission.auto_stop = auto_stop.apply(self.mission.auto_stop);
         }
         for line in step.lines {
             let seq = self.mission.last_line + 1;
@@ -453,45 +453,192 @@ fn manager_cannot_use_reserved_stop_limit_key() {
 
 #[test]
 fn auto_stop_loosens_enforces_person_only_relaxation() {
+    use vapor_proto::missions::Bound;
+
     let capped = Some(StopPolicy {
         max_checks: Some(5),
         until: Some(T0 + HOUR),
     });
     assert!(AutoStop::Off.loosens(capped));
     assert!(
-        AutoStop::WhenDone(StopPolicy {
-            max_checks: Some(6),
-            until: Some(T0 + HOUR)
-        })
+        AutoStop::WhenDone {
+            max_checks: Some(Bound::Set(6)),
+            until: None,
+        }
         .loosens(capped)
     );
     assert!(
-        AutoStop::WhenDone(StopPolicy {
+        AutoStop::WhenDone {
+            max_checks: Some(Bound::Off),
+            until: None,
+        }
+        .loosens(capped)
+    );
+    assert!(
+        AutoStop::WhenDone {
             max_checks: None,
-            until: Some(T0 + HOUR)
-        })
+            until: Some(Bound::Set(T0 + 2 * HOUR)),
+        }
+        .loosens(capped)
+    );
+    // Partial tightening preserves untouched bounds and does not loosen.
+    assert!(
+        !AutoStop::WhenDone {
+            max_checks: Some(Bound::Set(3)),
+            until: None,
+        }
         .loosens(capped)
     );
     assert!(
-        AutoStop::WhenDone(StopPolicy {
-            max_checks: Some(5),
-            until: Some(T0 + 2 * HOUR)
-        })
+        !AutoStop::WhenDone {
+            max_checks: None,
+            until: Some(Bound::Set(T0 + 30 * MINUTE)),
+        }
         .loosens(capped)
     );
     assert!(
-        !AutoStop::WhenDone(StopPolicy {
-            max_checks: Some(5),
-            until: Some(T0 + HOUR)
-        })
+        !AutoStop::WhenDone {
+            max_checks: Some(Bound::Set(5)),
+            until: Some(Bound::Set(T0 + HOUR)),
+        }
         .loosens(capped)
     );
-    assert!(
-        !AutoStop::WhenDone(StopPolicy {
-            max_checks: Some(3),
-            until: Some(T0 + 30 * MINUTE)
-        })
-        .loosens(capped)
+    assert!(!AutoStop::when_done(StopPolicy::default()).loosens(None));
+}
+
+#[test]
+fn archiving_auto_stop_mission_comes_to_rest_clears_outcome_and_ignores_stale_expiry() {
+    let mut bed = Bed::new(StopPolicy {
+        max_checks: Some(1),
+        until: None,
+    });
+    bed.wait(120);
+    bed.answer_turn("Still waiting.", false, 15 * MINUTE, vec![]);
+    assert_eq!(bed.mission.status, Status::Paused);
+    assert!(bed.manager.stop.asked.is_some());
+
+    // Simulate an expiry arriving just before the mission is archived.
+    bed.now += ASK_EXPIRY;
+    bed.push_entry(
+        Author::Vapor,
+        EntryKind::Problem,
+        "Nobody answered this question in time.",
+        Some(serde_json::json!({"expired": STOP_LIMIT}).to_string()),
     );
-    assert!(!AutoStop::WhenDone(StopPolicy::default()).loosens(None));
+    bed.mission.status = Status::Archived;
+    bed.mission.check_at = None;
+
+    // First look settles archive state without un-archiving or opening a failed notice.
+    let first = bed.view().look();
+    assert!(first.is_some());
+    bed.apply_step(first);
+    assert_eq!(bed.mission.status, Status::Archived);
+    assert_eq!(bed.manager.stop.asked, None);
+    assert_eq!(bed.manager.stop.outcome, None);
+    assert!(bed.notices.is_empty());
+
+    // Any follow-up settle (such as chat.dealt) emits no repeated clear_notices, and the
+    // mission comes to rest immediately instead of looping through ROUNDS=32.
+    if let Some(second) = bed.view().look() {
+        assert!(second.clear_notices.is_empty());
+        assert!(second.withdraw.is_empty());
+        bed.apply_step(Some(second));
+    }
+    assert_eq!(bed.view().look(), None);
+}
+
+#[test]
+fn chat_brief_and_tightening_edits_do_not_reset_check_counter() {
+    let mut bed = Bed::new(StopPolicy {
+        max_checks: Some(2),
+        until: None,
+    });
+    bed.wait(120);
+    bed.answer_turn("Check 1 pending.", false, 15 * MINUTE, vec![]);
+    assert_eq!(bed.manager.stop.checks, 1);
+
+    // Chat edits the brief and logs an auto-stop tightening: checks must NOT reset.
+    bed.push_entry(Author::Chat, EntryKind::Brief, "Clarified brief.", None);
+    bed.push_entry(
+        Author::Chat,
+        EntryKind::Decision,
+        &AutoStop::logged_policy(Some(StopPolicy {
+            max_checks: Some(2),
+            until: Some(T0 + 2 * HOUR),
+        })),
+        None,
+    );
+    bed.look();
+    assert_eq!(bed.manager.stop.checks, 1);
+
+    // Person rewriting the brief DOES reset the check counter.
+    bed.push_entry(Author::Person, EntryKind::Brief, "New scope.", None);
+    bed.look();
+    assert_eq!(bed.manager.stop.checks, 0);
+}
+
+#[test]
+fn auto_stop_waits_for_restarting_worker_and_unread_result() {
+    let mut bed = Bed::new(StopPolicy::default());
+    bed.wait(120);
+    bed.answer_turn(
+        "Finishing with worker.",
+        true,
+        15 * MINUTE,
+        vec![Act::Start {
+            client: Client::Claude,
+            model: Family::Opus,
+            effort: None,
+            brief: "Verify release.".into(),
+        }],
+    );
+
+    // Worker restarting (`Why::Again`) must keep the mission active.
+    bed.manager.workers[0].stage = Stage::Ended {
+        why: Why::Again,
+        closing: true,
+    };
+    bed.look();
+    assert_eq!(bed.mission.status, Status::Active);
+    assert!(bed.notices.is_empty());
+
+    // Worker finishes and writes an unread Result before manager sees it: still waits for manager!
+    bed.manager.workers[0].stage = Stage::Ended {
+        why: Why::Finished,
+        closing: false,
+    };
+    bed.push_entry(
+        Author::Worker,
+        EntryKind::Result,
+        "Verification failed!",
+        None,
+    );
+    bed.look();
+    assert_eq!(bed.mission.status, Status::Active);
+    assert!(bed.notices.is_empty());
+    assert!(bed.manager.turn.is_some());
+}
+
+#[test]
+fn extending_or_resuming_clears_auto_stop_status_line() {
+    let mut bed = Bed::new(StopPolicy {
+        max_checks: Some(1),
+        until: None,
+    });
+    bed.wait(120);
+    bed.answer_turn("Still waiting.", false, 15 * MINUTE, vec![]);
+    assert_eq!(
+        bed.mission.status_line,
+        "Paused at check limit; waiting for your answer."
+    );
+
+    bed.push_entry(
+        Author::Person,
+        EntryKind::Answer,
+        "Answer: Allow 1 more check",
+        Some(serde_json::json!([STOP_LIMIT, "Allow 1 more check"]).to_string()),
+    );
+    bed.look();
+    assert_eq!(bed.mission.status, Status::Active);
+    assert_eq!(bed.mission.status_line, "");
 }

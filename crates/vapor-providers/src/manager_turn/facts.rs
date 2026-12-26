@@ -187,13 +187,20 @@ impl Facts<'_> {
             String::new()
         };
         let schedule = match (mission.every_secs, mission.run_at) {
-            (Some(every), Some(run_at)) => format!(
-                "- This mission runs on a schedule. Vapor starts a worker with the brief every \
-                 {}, next at {}, and logs its result. You look after what the schedule can't: \
-                 failures, answers, and messages. Leave `done` false.\n",
-                span(every),
-                at(run_at)
-            ),
+            (Some(every), Some(run_at)) => {
+                let leave = if mission.auto_stop.is_some() {
+                    ""
+                } else {
+                    " Leave `done` false."
+                };
+                format!(
+                    "- This mission runs on a schedule. Vapor starts a worker with the brief every \
+                     {}, next at {}, and logs its result. You look after what the schedule can't: \
+                     failures, answers, and messages.{leave}\n",
+                    span(every),
+                    at(run_at)
+                )
+            }
             _ => String::new(),
         };
         let auto_stop = match mission.auto_stop {

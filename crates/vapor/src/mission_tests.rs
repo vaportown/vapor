@@ -453,7 +453,7 @@ Log
 
 #[test]
 fn auto_stop_create_edit_validation_and_show_output() {
-    use vapor_proto::missions::{AutoStop, StopPolicy};
+    use vapor_proto::missions::{AutoStop, Bound, StopPolicy};
 
     let cwd = std::env::current_dir()
         .unwrap()
@@ -505,17 +505,34 @@ fn auto_stop_create_edit_validation_and_show_output() {
     };
     assert_eq!(
         edit(&["--until-done", "--max-checks", "3", "--until", "2d"]).auto_stop,
-        Some(AutoStop::WhenDone(StopPolicy {
-            max_checks: Some(3),
-            until: Some(NOW + 2 * 86_400),
-        }))
+        Some(AutoStop::WhenDone {
+            max_checks: Some(Bound::Set(3)),
+            until: Some(Bound::Set(NOW + 2 * 86_400)),
+        })
+    );
+    // Partial edit leaves the omitted bound as `None` so storage preserves it.
+    assert_eq!(
+        edit(&["--max-checks", "3"]).auto_stop,
+        Some(AutoStop::WhenDone {
+            max_checks: Some(Bound::Set(3)),
+            until: None,
+        })
+    );
+    assert_eq!(
+        edit(&["--max-checks", "off", "--until", "off"]).auto_stop,
+        Some(AutoStop::WhenDone {
+            max_checks: Some(Bound::Off),
+            until: Some(Bound::Off),
+        })
     );
     assert_eq!(edit(&["--keep-going"]).auto_stop, Some(AutoStop::Off));
 
     for bad in [
         &["create", "-", "--max-checks", "0"][..],
+        &["create", "-", "--max-checks", "off"],
         &["create", "-", "--max-checks", "many"],
         &["create", "-", "--until", "0m"],
+        &["create", "-", "--until", "off"],
         &["create", "-", "--until", "2020-01-01T00:00:00Z"],
         &["create", "-", "--until", "tomorrow"],
         &["create", "-", "--until", "--json"],
@@ -548,7 +565,7 @@ fn auto_stop_create_edit_validation_and_show_output() {
             limit: None,
             auto_stop: Some(StopPolicy {
                 max_checks: Some(3),
-                until: Some(NOW + 6 * 3_600),
+                until: Some(NOW + 1_800),
             }),
             read_to: 1,
             last_line: 1,
@@ -564,7 +581,7 @@ fn auto_stop_create_edit_validation_and_show_output() {
     };
     let output = show(&shown, NOW, 0);
     assert!(
-        output.contains("Stops automatically when done, at most 3 checks, deadline "),
+        output.contains("Stops automatically when done, at most 3 checks, deadline 6:30pm"),
         "{output}"
     );
 }

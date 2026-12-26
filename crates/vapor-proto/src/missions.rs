@@ -357,28 +357,71 @@ pub struct StopPolicy {
     pub until: Option<Secs>,
 }
 
-/// Whether a mission stops automatically when its brief is met.
+/// A change to an optional auto-stop bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Bound<T> {
+    Set(T),
+    Off,
+}
+
+/// Whether a mission stops automatically when its brief is met, or a partial update to its bounds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AutoStop {
     Off,
-    WhenDone(StopPolicy),
+    WhenDone {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_checks: Option<Bound<u32>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<Bound<Secs>>,
+    },
 }
 
 impl AutoStop {
-    pub const fn policy(self) -> Option<StopPolicy> {
-        match self {
-            Self::Off => None,
-            Self::WhenDone(policy) => Some(policy),
+    /// Builds a full replacement for `policy`, clearing any bound left `None`.
+    pub const fn when_done(policy: StopPolicy) -> Self {
+        Self::WhenDone {
+            max_checks: Some(match policy.max_checks {
+                Some(n) => Bound::Set(n),
+                None => Bound::Off,
+            }),
+            until: Some(match policy.until {
+                Some(at) => Bound::Set(at),
+                None => Bound::Off,
+            }),
         }
     }
 
-    /// Whether changing from `old` to `self` turns auto-stop off or relaxes an active bound.
+    /// Applies this update to `current`, preserving bounds that were left unspecified.
+    pub fn apply(self, current: Option<StopPolicy>) -> Option<StopPolicy> {
+        match self {
+            Self::Off => None,
+            Self::WhenDone { max_checks, until } => {
+                let mut next = current.unwrap_or_default();
+                if let Some(bound) = max_checks {
+                    next.max_checks = match bound {
+                        Bound::Set(n) => Some(n),
+                        Bound::Off => None,
+                    };
+                }
+                if let Some(bound) = until {
+                    next.until = match bound {
+                        Bound::Set(at) => Some(at),
+                        Bound::Off => None,
+                    };
+                }
+                Some(next)
+            }
+        }
+    }
+
+    /// Whether applying `self` to `old` turns auto-stop off or relaxes an active bound.
     pub fn loosens(self, old: Option<StopPolicy>) -> bool {
         let Some(old) = old else {
             return false;
         };
-        let Some(new) = self.policy() else {
+        let Some(new) = self.apply(Some(old)) else {
             return true;
         };
         let more_checks = old
@@ -390,11 +433,11 @@ impl AutoStop {
         more_checks || later_deadline
     }
 
-    /// What a mission's log says when somebody changes auto-stop.
-    pub fn logged(self) -> String {
-        match self {
-            Self::Off => Self::TOOK_AWAY.into(),
-            Self::WhenDone(policy) => {
+    /// What a mission's log says when somebody changes auto-stop to `policy`.
+    pub fn logged_policy(policy: Option<StopPolicy>) -> String {
+        match policy {
+            None => Self::TOOK_AWAY.into(),
+            Some(policy) => {
                 let mut parts = Vec::new();
                 if let Some(max) = policy.max_checks {
                     let word = if max == 1 { "check" } else { "checks" };

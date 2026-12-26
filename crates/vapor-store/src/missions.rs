@@ -18,8 +18,8 @@ use vapor_notify::{
 use vapor_proto::TaskRecord;
 use vapor_proto::home::{MissionAct, Secs};
 use vapor_proto::missions::{
-    ANSWER, Author, AutoStop, Edit, Entry, EntryKind, Limit, MissionRecord, NO_ANSWER, Schedule,
-    Status, StopPolicy,
+    ANSWER, Author, AutoStop, Bound, Edit, Entry, EntryKind, Limit, MissionRecord, NO_ANSWER,
+    Schedule, Status, StopPolicy,
 };
 
 /// The chat can improve the brief before the manager looks at it for the first time.
@@ -655,13 +655,20 @@ impl NewQuestion {
         } else {
             line
         };
-        // The person may always answer in their own words.
-        let mut actions = vec![("reply", "Reply"), ("dismiss", "Dismiss")];
-        let kind = if self.choices.is_empty() {
-            AnswerKind::Text
+        // The person may answer open questions in their own words. Fixed-choice bound prompts
+        // (`auto-stop-limit`) only offer explicit choices so free text cannot wedge the mission.
+        let fixed_choice = self.key == "auto-stop-limit" && !self.choices.is_empty();
+        let (kind, actions) = if fixed_choice {
+            (AnswerKind::Choice, vec![("choose", "Choose")])
         } else {
-            actions.insert(0, ("choose", "Choose"));
-            AnswerKind::Choice
+            let mut actions = vec![("reply", "Reply"), ("dismiss", "Dismiss")];
+            let kind = if self.choices.is_empty() {
+                AnswerKind::Text
+            } else {
+                actions.insert(0, ("choose", "Choose"));
+                AnswerKind::Choice
+            };
+            (kind, actions)
         };
         Content {
             need: Need::Question,
@@ -1154,8 +1161,13 @@ impl VaporStore {
                 "A schedule repeats every minute to every year, from a time to come.".into(),
             );
         }
-        if let Some(AutoStop::WhenDone(policy)) = edit.auto_stop {
-            check_stop_policy(policy, now)?;
+        if let Some(AutoStop::WhenDone { max_checks, until }) = edit.auto_stop {
+            if max_checks == Some(Bound::Set(0)) {
+                return Err("An auto-stop check limit must be at least 1.".into());
+            }
+            if matches!(until, Some(Bound::Set(at)) if at <= now) {
+                return Err("An auto-stop deadline must be in the future.".into());
+            }
         }
         self.write_missions(|conn| {
             let old = get(conn, id)?;
@@ -1164,15 +1176,15 @@ impl VaporStore {
             let max_workers = edit.max_workers.unwrap_or(old.max_workers);
             let models = edit.models.as_ref().unwrap_or(&old.models);
             let limit = edit.limit.map_or(old.limit, Limit::fuel);
-            let auto_stop = edit.auto_stop.map_or(old.auto_stop, AutoStop::policy);
+            let auto_stop = edit
+                .auto_stop
+                .map_or(old.auto_stop, |change| change.apply(old.auto_stop));
             if by != Author::Person && edit.limit.is_some_and(|new| new.raises(old.limit)) {
                 return Err("Only the person can raise a mission's limit or take it away.".into());
             }
             if by != Author::Person && edit.auto_stop.is_some_and(|new| new.loosens(old.auto_stop))
             {
-                return Err(
-                    "Only the person can turn auto-stop off or relax its bounds.".into(),
-                );
+                return Err("Only the person can turn auto-stop off or relax its bounds.".into());
             }
             let brief = edit.brief.as_ref().filter(|b| **b != old.brief);
             let (every, run_at) = match edit.schedule {
@@ -1207,7 +1219,7 @@ impl VaporStore {
             }
             let stop_words;
             if auto_stop != old.auto_stop {
-                stop_words = auto_stop.map_or(AutoStop::Off, AutoStop::WhenDone).logged();
+                stop_words = AutoStop::logged_policy(auto_stop);
                 changes.push(&stop_words);
                 set_auto_stop(conn, id, auto_stop)?;
             }
@@ -1612,7 +1624,7 @@ impl VaporStore {
                 set_limit(conn, &step.id, limit.fuel())?;
             }
             if let Some(auto_stop) = step.auto_stop {
-                set_auto_stop(conn, &step.id, auto_stop.policy())?;
+                set_auto_stop(conn, &step.id, auto_stop.apply(old.auto_stop))?;
             }
             Ok(true)
         })

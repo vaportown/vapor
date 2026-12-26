@@ -11,12 +11,12 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::time::Duration;
 use vapor_core::missions::grouped;
-use vapor_core::usage_outlook::when;
+use vapor_core::usage_outlook::{clock, when};
 use vapor_home::missions::doing;
 use vapor_home::view::age;
 use vapor_proto::home::{Effort, Family, MissionAct, MissionFuel, Secs, SessionState};
 use vapor_proto::missions::{
-    AutoStop, Edit, Entry, EntryKind, Limit, ROUTE, Reply, Request, Schedule, Shown, StopPolicy,
+    AutoStop, Bound, Edit, Entry, EntryKind, Limit, ROUTE, Reply, Request, Schedule, Shown,
     check_start_key,
 };
 use vapor_providers::antigravity::parse_rfc3339_to_unix_secs;
@@ -39,7 +39,7 @@ mission until its brief is met.
 
   vapor mission edit [MISSION] [--title TEXT] [--brief-stdin] [--folder PATH]
                      [--every 1d [--next 2026-12-24T09:00:00-04:00] | --every off]
-                     [--until-done [--max-checks N] [--until 6h] | --keep-going]
+                     [--until-done [--max-checks N|off] [--until 6h|off] | --keep-going]
                      [--workers N] [--models opus,sol | --models all]
                      [--limit 500 | --limit off]
   vapor mission pause|resume|archive|reopen [MISSION]
@@ -162,7 +162,7 @@ fn parse(
                 check_start_key(key)?;
             }
             let folder = start_folder(args.get("--folder"))?;
-            let auto_stop = stop_policy(&args, now, false)?.and_then(AutoStop::policy);
+            let auto_stop = stop_policy(&args, now, false)?.and_then(|a| a.apply(None));
             let brief = text(&args.words, "the mission brief")?;
             check_brief(&brief)?;
             json = args.has("--json");
@@ -347,12 +347,8 @@ fn edit(args: &Args<'_>, brief: Option<String>, now: Secs) -> Result<Edit, Strin
     })
 }
 
-fn stop_policy(
-    args: &Args<'_>,
-    now: Secs,
-    allow_keep_going: bool,
-) -> Result<Option<AutoStop>, String> {
-    let keep_going = allow_keep_going && args.has("--keep-going");
+fn stop_policy(args: &Args<'_>, now: Secs, allow_edit: bool) -> Result<Option<AutoStop>, String> {
+    let keep_going = allow_edit && args.has("--keep-going");
     let until_done = args.has("--until-done");
     let max_checks = args.get("--max-checks");
     let until = args.get("--until");
@@ -367,12 +363,20 @@ fn stop_policy(
     if !until_done && max_checks.is_none() && until.is_none() {
         return Ok(None);
     }
-    let max_checks = number(max_checks, "--max-checks")?;
-    if max_checks == Some(0) {
-        return Err("Write a whole number of at least 1 after --max-checks.".into());
-    }
+    let max_checks = match max_checks {
+        None => None,
+        Some("off") if allow_edit => Some(Bound::Off),
+        Some(text) => {
+            let n = number(Some(text), "--max-checks")?.unwrap_or(0);
+            if n == 0 {
+                return Err("Write a whole number of at least 1 after --max-checks.".into());
+            }
+            Some(Bound::Set(n))
+        }
+    };
     let until = match until {
         None => None,
+        Some("off") if allow_edit => Some(Bound::Off),
         Some(text) if text.trim().is_empty() || text.starts_with("--") => {
             return Err("Write a value after --until.".into());
         }
@@ -383,12 +387,12 @@ fn stop_policy(
                         "Write a positive span after --until, such as 30m, 6h, or 2d.".into(),
                     );
                 }
-                Some(now.saturating_add(secs))
+                Some(Bound::Set(now.saturating_add(secs)))
             } else if let Some(at) = parse_rfc3339_to_unix_secs(text) {
                 if at <= now {
                     return Err("Write a future time after --until.".into());
                 }
-                Some(at)
+                Some(Bound::Set(at))
             } else {
                 return Err(
                     "Write --until as a span such as 30m, 6h, or 2d, or a timestamp such as \
@@ -398,7 +402,7 @@ fn stop_policy(
             }
         }
     };
-    Ok(Some(AutoStop::WhenDone(StopPolicy { max_checks, until })))
+    Ok(Some(AutoStop::WhenDone { max_checks, until }))
 }
 
 fn number(text: Option<&str>, option: &str) -> Result<Option<u32>, String> {
@@ -590,7 +594,7 @@ fn show(shown: &Shown, now: Secs, offset: i32) -> String {
             parts.push(format!("at most {max} {word}"));
         }
         if let Some(until) = policy.until {
-            parts.push(format!("deadline {}", when(until, now, offset)));
+            parts.push(format!("deadline {}", clock(until, now, offset)));
         }
         lines.push(parts.join(", "));
     }

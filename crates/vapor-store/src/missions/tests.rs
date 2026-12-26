@@ -1304,7 +1304,8 @@ fn auto_stop_policy_persists_validates_and_enforces_author_rules() {
     assert_eq!(mission.auto_stop, new.auto_stop);
     assert_eq!(mission.check_at, Some(NOW + 60));
 
-    // Chat cannot turn auto-stop off or loosen its bounds, but can tighten them.
+    // Chat cannot turn auto-stop off or loosen its bounds, but can tighten one bound
+    // while preserving untouched bounds.
     let loosen = Edit {
         auto_stop: Some(AutoStop::Off),
         ..Edit::default()
@@ -1313,28 +1314,57 @@ fn auto_stop_policy_persists_validates_and_enforces_author_rules() {
         db.edit_mission(&mission.id, &loosen, Author::Chat, Some("c1"), NOW + 1)
             .is_err()
     );
-    let tighten = Edit {
-        auto_stop: Some(AutoStop::WhenDone(StopPolicy {
-            max_checks: Some(2),
-            until: Some(NOW + 50),
-        })),
+    let tighten_checks_only = Edit {
+        auto_stop: Some(AutoStop::WhenDone {
+            max_checks: Some(Bound::Set(2)),
+            until: None,
+        }),
         ..Edit::default()
     };
     let updated = db
-        .edit_mission(&mission.id, &tighten, Author::Chat, Some("c1"), NOW + 1)
+        .edit_mission(
+            &mission.id,
+            &tighten_checks_only,
+            Author::Chat,
+            Some("c1"),
+            NOW + 1,
+        )
         .unwrap();
     assert_eq!(
         updated.auto_stop,
         Some(StopPolicy {
             max_checks: Some(2),
-            until: Some(NOW + 50),
+            until: Some(NOW + 60),
         })
     );
-    assert_eq!(updated.check_at, Some(NOW + 50));
+    assert_eq!(updated.check_at, Some(NOW + 60));
+
+    // Chat cannot remove an active bound (`Bound::Off`), but the person can.
+    let drop_until = Edit {
+        auto_stop: Some(AutoStop::WhenDone {
+            max_checks: None,
+            until: Some(Bound::Off),
+        }),
+        ..Edit::default()
+    };
+    assert!(
+        db.edit_mission(&mission.id, &drop_until, Author::Chat, Some("c1"), NOW + 2)
+            .is_err()
+    );
+    let kept_checks = db
+        .edit_mission(&mission.id, &drop_until, Author::Person, None, NOW + 2)
+        .unwrap();
+    assert_eq!(
+        kept_checks.auto_stop,
+        Some(StopPolicy {
+            max_checks: Some(2),
+            until: None,
+        })
+    );
 
     // The person can turn auto-stop off.
     let cleared = db
-        .edit_mission(&mission.id, &loosen, Author::Person, None, NOW + 2)
+        .edit_mission(&mission.id, &loosen, Author::Person, None, NOW + 3)
         .unwrap();
     assert_eq!(cleared.auto_stop, None);
 }
@@ -1356,9 +1386,24 @@ fn timed_auto_stop_question_expiry_and_dismiss_reach_unread_with_structured_keys
     assert_eq!(questions.len(), 1);
     assert_eq!(questions[0].expires, Some(NOW + 600));
 
-    // Expire the question via Step::Due.
+    // Free-text reply and dismiss are refused on fixed-choice auto-stop-limit prompts.
     let row = open_questions(&db).pop().unwrap();
     assert!(row.has_question_deadline());
+    let bad_reply = Step::Answer {
+        given: Given {
+            action: "reply".into(),
+            value: None,
+            text: Some("maybe later".into()),
+        },
+        seen: None,
+    };
+    assert!(
+        db.notification_step(by_vapor(HOST, NOW + 10), &row.id, &bad_reply)
+            .unwrap()
+            .is_err()
+    );
+
+    // Expire the question via Step::Due.
     db.notification_step(by_vapor(HOST, NOW + 600), &row.id, &Step::Due)
         .unwrap()
         .unwrap();
@@ -1370,12 +1415,12 @@ fn timed_auto_stop_question_expiry_and_dismiss_reach_unread_with_structured_keys
         Some(r#"{"expired":"auto-stop-limit"}"#)
     );
 
-    // Dismissing a timed question also surfaces a structured key in unread.
+    // Dismissing an open manager question surfaces a structured key in unread.
     let mut s2 = step(&seen.mission);
     s2.asks.push(NewQuestion {
-        key: "auto-stop-limit".into(),
-        question: "Reached deadline. Extend or end as failed?".into(),
-        choices: vec!["Extend 1 hour".into(), "End as failed".into()],
+        key: "custom-check".into(),
+        question: "Continue checking?".into(),
+        choices: vec!["Yes".into(), "No".into()],
         expires: Some(NOW + 1200),
     });
     assert!(db.step_mission(HOST, &s2, NOW + 601).unwrap());
@@ -1386,7 +1431,7 @@ fn timed_auto_stop_question_expiry_and_dismiss_reach_unread_with_structured_keys
     assert_eq!(dismissed.kind, EntryKind::Answer);
     assert_eq!(
         dismissed.key.as_deref(),
-        Some(r#"{"dismissed":"auto-stop-limit"}"#)
+        Some(r#"{"dismissed":"custom-check"}"#)
     );
 }
 
