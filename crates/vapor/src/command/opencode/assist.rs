@@ -117,6 +117,7 @@ pub(super) fn status(json: bool) -> Result<i32, String> {
              Ollama · local models checked at launch\n\
              No OpenRouter sign-in needed. Run one from your project.\n\
              In a personal terminal  vapor opencode --local\n\
+             If installed            vapor opencode --local muse-glimmer-1.5:30b\n\
              Through an agent        vapor opencode setup local\n\n\
              OpenRouter · {sign_in} · billed per request",
             install::VERSION
