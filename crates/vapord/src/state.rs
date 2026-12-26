@@ -1145,6 +1145,15 @@ impl DaemonState {
             let ended = matches!(task.state, TaskState::Exited | TaskState::Failed);
             // The session's need is a record before any reader hears of the change.
             crate::notifications_v2::session_changed(self, &task);
+            if ended
+                && task
+                    .host_id
+                    .as_ref()
+                    .is_none_or(|host| host == self.host_id())
+                && let Some(wrapper) = task.session_id.as_ref()
+            {
+                crate::monitors::session_ended(self, &wrapper.0);
+            }
             self.before_session_publish(&task.id);
             if ended && crate::tasks::leaves_nothing(&task) {
                 if let Ok(mut store) = self.inner.tasks.write() {
@@ -4729,6 +4738,7 @@ impl DaemonState {
                 .collect()
         };
         for session in &ended_sessions {
+            crate::monitors::session_ended(self, session);
             let _order = self.approval_order();
             let closed = self.inner.runtime.approvals.settle_open(
                 session,

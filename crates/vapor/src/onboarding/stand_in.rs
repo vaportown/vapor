@@ -258,6 +258,7 @@ impl Home {
 pub(crate) struct Asked {
     /// The method and the path, such as `GET /v1/health`.
     pub(crate) what: String,
+    #[allow(dead_code)]
     pub(crate) auth: Option<String>,
     pub(crate) body: Vec<u8>,
     socket: TcpStream,

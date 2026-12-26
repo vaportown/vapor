@@ -383,6 +383,48 @@ impl VaporStore {
         })
     }
 
+    /// Marks all active monitors owned by `session_id` on this host as `session_closed`
+    /// and retires any still-queued wakes for them. Returns the number closed.
+    pub fn monitor_close_session(
+        &self,
+        session_id: &str,
+        detail: &str,
+        now: u64,
+    ) -> Result<usize, String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let host = guard.clock.device_hex16().to_owned();
+        guard.conn.with_tx(|conn| {
+            conn.execute(
+                "UPDATE session_inbox SET state = 'failed', outcome = ?3, settled_at = ?4 \
+                 WHERE state = 'queued' AND id IN ( \
+                     SELECT pending_message_id FROM session_monitors \
+                     WHERE host = ?1 AND session_id = ?2 AND phase = 'active' \
+                       AND pending_message_id IS NOT NULL \
+                 )",
+                &[
+                    host.as_str().into(),
+                    session_id.into(),
+                    INBOX_STALE.into(),
+                    now.into(),
+                ],
+            )?;
+            conn.execute(
+                "UPDATE session_monitors SET \
+                    phase = 'session_closed', \
+                    updated_at_secs = ?3, \
+                    next_check_at_secs = NULL, \
+                    detail = COALESCE(?4, detail) \
+                 WHERE host = ?1 AND session_id = ?2 AND phase = 'active'",
+                &[
+                    host.as_str().into(),
+                    session_id.into(),
+                    now.into(),
+                    detail.into(),
+                ],
+            )
+        })
+    }
+
     /// Returns whether `message_id` is still waiting (`queued` or `claimed`) in `session_inbox`.
     pub fn monitor_inbox_waiting(&self, message_id: &str) -> Result<bool, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -559,31 +601,57 @@ mod tests {
 
     #[test]
     fn paused_mission_withholds_queued_monitor_wakes() {
-        use vapor_proto::missions::{Mission, MissionStatus, Worker, WorkerStatus};
+        use crate::missions::{MissionStep, NewMission};
+        use vapor_proto::home::{MissionAct, Role};
+        use vapor_proto::missions::{Author, FACET, facet};
+        use vapor_proto::{HostId, TaskState};
 
         let store = VaporStore::open_in_memory("host-1").unwrap();
-        let mission = Mission {
-            id: "m-1".into(),
-            title: "Watch".into(),
-            brief: "Check status".into(),
-            status: MissionStatus::Paused,
-            folder: "/work".into(),
-            created_at: 100,
-            updated_at: 100,
-            ..Mission::default()
+        let (mission, _) = store
+            .create_mission(
+                &NewMission {
+                    key: "m-watch".into(),
+                    title: "Watch".into(),
+                    brief: "Check status.".into(),
+                    folder: "/work".into(),
+                    by: Author::Person,
+                    auto_stop: None,
+                },
+                100,
+            )
+            .unwrap();
+        let mut worker = crate::tests::sample_task("task-worker", "Worker", 100);
+        worker
+            .facets
+            .insert(FACET.into(), facet(&mission.id, Role::Worker));
+        worker.host_id = Some(HostId("host-1".into()));
+        worker.state = TaskState::Launching;
+        store.upsert_task(&worker).unwrap();
+
+        let step = MissionStep {
+            id: mission.id.clone(),
+            revision: mission.revision,
+            manager: r#"{"workers":[{"session":"task-worker","stage":"open"}]}"#.into(),
+            busy: true,
+            status: mission.status,
+            status_line: "Working.".into(),
+            done: false,
+            check_at: mission.check_at,
+            run_at: None,
+            read_to: mission.last_line,
+            lines: Vec::new(),
+            messages: Vec::new(),
+            asks: Vec::new(),
+            withdraw: Vec::new(),
+            notices: Vec::new(),
+            clear_notices: Vec::new(),
+            limit: None,
+            auto_stop: None,
         };
-        store.save_mission(&mission).unwrap();
-        let worker = Worker {
-            id: "w-m1".into(),
-            mission: "m-1".into(),
-            session: Some("task-worker".into()),
-            brief: "Do check".into(),
-            status: WorkerStatus::Running,
-            created_at: 100,
-            updated_at: 100,
-            ..Worker::default()
-        };
-        store.save_worker(&worker).unwrap();
+        assert!(store.step_mission("host-1", &step, 105).unwrap());
+        store
+            .set_mission("host-1", &mission.id, MissionAct::Pause, 110)
+            .unwrap();
 
         let mut mon = sample("mon-m", "wrap-worker", None, 500);
         store.monitor_insert(&mon, 16).unwrap();
@@ -606,6 +674,7 @@ mod tests {
                     claim: waiting.first().map(|r| InboxClaim {
                         id: r.id.clone(),
                         text: r.text.clone(),
+                        carries: Vec::new(),
                     }),
                     drop: Vec::new(),
                 })
@@ -615,20 +684,58 @@ mod tests {
         assert!(store.monitor_inbox_waiting("monitor/mon-m/1").unwrap());
 
         // Resuming the mission allows the queued monitor wake through.
-        let mut active = mission;
-        active.status = MissionStatus::Active;
-        store.save_mission(&active).unwrap();
+        store
+            .set_mission("host-1", &mission.id, MissionAct::Resume, 515)
+            .unwrap();
         let claimed = store
             .inbox_claim_message("wrap-worker", 520, |waiting, _| {
                 Ok(InboxPlan {
                     claim: waiting.first().map(|r| InboxClaim {
                         id: r.id.clone(),
                         text: r.text.clone(),
+                        carries: Vec::new(),
                     }),
                     drop: Vec::new(),
                 })
             })
             .unwrap();
         assert_eq!(claimed.unwrap().id, "monitor/mon-m/1");
+    }
+
+    #[test]
+    fn monitor_close_session_closes_only_ended_session_and_retires_queued_wakes() {
+        let store = VaporStore::open_in_memory("host-1").unwrap();
+        let mut a = sample("mon-end-a", "w-end", None, 500);
+        let b = sample("mon-keep-b", "w-keep", None, 500);
+        store.monitor_insert(&a, 16).unwrap();
+        store.monitor_insert(&b, 16).unwrap();
+        a.checks_fired = 1;
+        a.pending_message_id = Some("monitor/mon-end-a/1".into());
+        a.next_check_at_secs = Some(800);
+        let wake = MonitorWakePut {
+            id: "monitor/mon-end-a/1".into(),
+            session_record: "task-end".into(),
+            wrapper_session: "w-end".into(),
+            text: "Monitor mon-end-a: check".into(),
+            source: "monitor".into(),
+        };
+        store.monitor_commit_step(&a, &[wake], 500).unwrap();
+        assert!(store.monitor_inbox_waiting("monitor/mon-end-a/1").unwrap());
+
+        assert_eq!(
+            store
+                .monitor_close_session("w-end", "owning session ended", 600)
+                .unwrap(),
+            1
+        );
+        assert!(!store.monitor_inbox_waiting("monitor/mon-end-a/1").unwrap());
+        let after_a = store.monitor_get("mon-end-a").unwrap().unwrap();
+        assert_eq!(after_a.phase, MonitorPhase::SessionClosed);
+        assert_eq!(after_a.next_check_at_secs, None);
+        assert_eq!(after_a.detail.as_deref(), Some("owning session ended"));
+        assert_eq!(
+            store.monitor_get("mon-keep-b").unwrap().unwrap().phase,
+            MonitorPhase::Active
+        );
     }
 }

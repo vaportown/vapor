@@ -249,7 +249,7 @@ fn monitor_reads_authenticate_with_local_token_or_session_token_without_auth_env
     });
 
     // Person outside a session (VAPOR_AUTH_TOKEN unset) authenticates with local-token file.
-    for args in [["monitor", "ls"], ["monitor", "show", "mon-1"]] {
+    for args in [&["monitor", "ls"][..], &["monitor", "show", "mon-1"][..]] {
         let out = Command::new(env!("CARGO_BIN_EXE_vapor"))
             .args(args)
             .env_clear()
@@ -265,7 +265,7 @@ fn monitor_reads_authenticate_with_local_token_or_session_token_without_auth_env
     }
 
     // Wrapped session (VAPOR_AUTH_TOKEN unset) authenticates with its session token.
-    for args in [["monitor", "ls"], ["monitor", "show", "mon-1"]] {
+    for args in [&["monitor", "ls"][..], &["monitor", "show", "mon-1"][..]] {
         let out = Command::new(env!("CARGO_BIN_EXE_vapor"))
             .args(args)
             .env_clear()

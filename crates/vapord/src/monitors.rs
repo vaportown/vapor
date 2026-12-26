@@ -285,8 +285,8 @@ impl DaemonState {
         let mut iter = due.into_iter();
         let mut count = 0usize;
 
-        let mut spawn_next = |set: &mut tokio::task::JoinSet<Result<bool, String>>,
-                              mon: MonitorRecord| {
+        let spawn_next = |set: &mut tokio::task::JoinSet<Result<bool, String>>,
+                          mon: MonitorRecord| {
             let state = self.clone();
             let poller = poller.clone();
             set.spawn(async move { state.process_due_monitor(mon, now, poller).await });
@@ -441,6 +441,25 @@ impl DaemonState {
                 }
                 Ok(true)
             }
+        }
+    }
+}
+
+/// Closes active monitors belonging to a session that has exited or been lost.
+pub(crate) fn session_ended(state: &DaemonState, wrapper_session: &str) {
+    let Some(db) = state.vapor_store_if_open() else {
+        return;
+    };
+    let now = DaemonState::now_secs();
+    match db.monitor_close_session(wrapper_session, "owning session ended", now) {
+        Ok(closed) if closed > 0 => {
+            state.monitor_notes().wake.notify_one();
+        }
+        Ok(_) => {}
+        Err(err) => {
+            eprintln!(
+                "vapord: failed to close monitors for ended session {wrapper_session}: {err}"
+            );
         }
     }
 }
@@ -1178,10 +1197,18 @@ mod tests {
         assert_eq!(status, StatusCode::CREATED, "{body}");
         let mon: MonitorRecord = serde_json::from_str(&body).unwrap();
         let due = mon.next_check_at_secs.unwrap();
+        assert!(
+            state
+                .vapor_store()
+                .unwrap()
+                .remove_task("session-vapor-grace", due)
+                .unwrap()
+        );
         drop(router);
         drop(state);
 
-        // Restart daemon without re-adopting the session yet. Even though `due - created == 600 > 120`,
+        // Restart daemon with the owning session absent from the persisted task store
+        // (e.g., before re-adoption or after a task sweep). Even though `due - created == 600 > 120`,
         // the monitor gets a full `SESSION_MISSING_GRACE_SECS` grace window starting from `due`.
         let restarted =
             DaemonState::load_or_new(vapor_core::RoutingPolicy::default(), Some(state_path), None)
@@ -1289,8 +1316,6 @@ mod tests {
             duration_secs: 5,
         });
 
-        let due = loaded.next_check_at_secs.unwrap();
-        assert_eq!(restarted.run_monitor_tick(due).await.unwrap(), 1);
         let closed = restarted
             .vapor_store()
             .unwrap()
@@ -1298,6 +1323,10 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(closed.phase, MonitorPhase::SessionClosed);
+        assert_eq!(closed.next_check_at_secs, None);
+
+        let due = loaded.next_check_at_secs.unwrap();
+        assert_eq!(restarted.run_monitor_tick(due).await.unwrap(), 0);
     }
 
     #[test]
@@ -1324,5 +1353,96 @@ mod tests {
             parse_github_run_json(r#"{"conclusion":"success"}"#),
             GithubRunObservation::Error(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn completing_monitor_during_inflight_poll_leaves_zero_stale_wakes() {
+        struct GatePoller {
+            entered: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+        }
+        impl MonitorPoller for GatePoller {
+            fn poll_github_run<'a>(
+                &'a self,
+                _host: &'a str,
+                _repo: &'a str,
+                _run_id: u64,
+            ) -> PollFuture<'a> {
+                let entered = Arc::clone(&self.entered);
+                let release = Arc::clone(&self.release);
+                Box::pin(async move {
+                    entered.notify_one();
+                    release.notified().await;
+                    GithubRunObservation::Poll {
+                        status: "completed".into(),
+                        conclusion: Some("success".into()),
+                    }
+                })
+            }
+        }
+
+        let state = DaemonState::new(Default::default(), None, None);
+        state.set_local_token("person-token".into());
+        let tok = setup_session(&state, "vapor-race", "claude:a", ProviderKind::Claude).await;
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        state.set_monitor_poller(Arc::new(GatePoller {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        }));
+        let router = crate::http::router(state.clone());
+
+        let create = serde_json::json!({
+            "target": {
+                "kind": "github_run",
+                "host": "",
+                "repo": "vaportown/vapor",
+                "run_id": 42u64,
+                "url": "https://github.com/vaportown/vapor/actions/runs/42"
+            },
+            "interval_secs": 60,
+            "label": "Race check",
+            "prompt": "Should not wake after done."
+        })
+        .to_string();
+        let (status, body) = call(&router, post_json("/v1/monitors", &create, &tok)).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let mon: MonitorRecord = serde_json::from_str(&body).unwrap();
+        let due = mon.next_check_at_secs.unwrap();
+
+        let entered_fut = entered.notified();
+        let tick_state = state.clone();
+        let tick_handle = tokio::spawn(async move { tick_state.run_monitor_tick(due).await });
+        entered_fut.await;
+
+        let (status, done_body) = call(
+            &router,
+            post_json(
+                &format!("/v1/monitors/{}/done", mon.id),
+                r#"{"note":"Finished manually"}"#,
+                &tok,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{done_body}");
+
+        release.notify_one();
+        tick_handle.await.unwrap().unwrap();
+
+        let stored = state
+            .vapor_store()
+            .unwrap()
+            .monitor_get(&mon.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.phase, MonitorPhase::Completed);
+        assert_eq!(stored.detail.as_deref(), Some("Finished manually"));
+        assert!(
+            state
+                .claim_session_message("vapor-race", SessionDeliveryState::IdlePrompt, true)
+                .unwrap()
+                .is_none(),
+            "stale poll completion must not enqueue a wake after monitor was completed"
+        );
     }
 }
