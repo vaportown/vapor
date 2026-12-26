@@ -24,6 +24,7 @@ pub(crate) mod usage;
 pub(crate) mod used;
 
 pub(crate) use live::sight;
+pub(crate) use recent::screen_pids;
 
 use crate::events_v2::Guard;
 use crate::state::DaemonState;
@@ -41,6 +42,7 @@ use vapor_proto::home::{self as wire, Home, HomeReply, HomeRequest, Refusal, Tar
 #[derive(Debug, Default)]
 pub(crate) struct Signal {
     wake: tokio::sync::watch::Sender<u64>,
+    screen_opened: tokio::sync::Notify,
     looks: recent::Looks,
     sights: live::Sights,
     disk: disk::Monitor,
