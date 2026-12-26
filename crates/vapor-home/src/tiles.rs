@@ -67,11 +67,7 @@ pub(crate) fn in_group(
         true => doing::above(session, home, cx.width.saturating_sub(2)),
         false => None,
     };
-    let needs = session.turn_end.is_some()
-        || matches!(
-            session.state,
-            SessionState::NeedsYou | SessionState::WaitingForUsage { .. }
-        );
+    let needs = current_subtitle(session);
     let name = Marked::default().plain(&session.title);
     let wrap = room > usize::from(launch.is_some()) + usize::from(needs);
     let mut rows = label(session, name, home, cx, group, tone, wrap);
@@ -239,6 +235,15 @@ pub(crate) fn found(
     about(name.collect(), session, recent, chapters, home, cx, mark)
 }
 
+/// A current wait or turn decision takes precedence over the session history.
+fn current_subtitle(session: &Session) -> bool {
+    match session.state {
+        SessionState::NeedsYou | SessionState::WaitingForUsage { .. } => true,
+        SessionState::Done => session.turn_end.is_some(),
+        _ => false,
+    }
+}
+
 /// Adds everything that stands under the title.
 fn about(
     mut rows: Vec<Line>,
@@ -262,9 +267,10 @@ fn about(
     let subtitle = subtitle(session, home, cx, 3, Tone::Text).into_iter();
     let subtitle: Vec<_> = subtitle.map(row).collect();
     // What it waits for goes on now. Its summary is about what it did.
-    let (asks, did) = match session.state {
-        SessionState::NeedsYou | SessionState::WaitingForUsage { .. } => (subtitle, Vec::new()),
-        _ => (Vec::new(), subtitle),
+    let (asks, did) = if current_subtitle(session) {
+        (subtitle, Vec::new())
+    } else {
+        (Vec::new(), subtitle)
     };
     let now = now(session, home, cx, asks, !chapters.is_empty());
     let moments = past(session, recent);

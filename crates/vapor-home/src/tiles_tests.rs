@@ -1282,3 +1282,26 @@ fn a_large_window_shows_sessions_side_by_side_and_reads_only_those() {
         assert!(shown.contains(&start), "{start}");
     }
 }
+
+// [sessions.live] [sessions.search]
+#[test]
+fn review_and_input_stay_above_the_chapters_of_the_selected_session() {
+    let mut home = busy();
+    home.live.clear();
+    let chapters: Vec<_> = home
+        .chapters
+        .iter()
+        .rev()
+        .filter(|c| c.session == "s0")
+        .collect();
+    let mut task = session(SessionState::Done);
+    for end in [TurnEnd::Checking, TurnEnd::Input] {
+        task.turn_end = Some(end);
+        let rows = text(&preview(&task, None, &chapters, &home, &cx(81, 20)));
+        let at = rows
+            .iter()
+            .position(|row| row.starts_with("Chapters"))
+            .unwrap();
+        assert!(rows[..at].iter().any(|row| row == end.label()), "{rows:?}");
+    }
+}
