@@ -271,6 +271,8 @@ struct RuntimeNotes {
     hook_judge_standby: StdMutex<vapor_providers::judge::JudgeStandby>,
     /// The forge landings read and the supervisor's wake.
     landing: crate::landing::LandingNotes,
+    /// The session monitors poller and supervisor wake.
+    monitors: crate::monitors::MonitorNotes,
     /// The usage pass `POST /v1/probe` starts or joins.
     usage_pass: crate::shared_pass::SharedPass,
     /// Held while one session is shown in Rex, with the last one shown.
@@ -329,6 +331,7 @@ impl Default for RuntimeNotes {
             approval_controls: crate::session_approval::Sessions::default(),
             hook_judge_standby: StdMutex::new(vapor_providers::judge::JudgeStandby::default()),
             landing: crate::landing::LandingNotes::default(),
+            monitors: crate::monitors::MonitorNotes::default(),
             usage_pass: crate::shared_pass::SharedPass::default(),
             focus_turn: Mutex::default(),
             focus_requests: AtomicU64::new(0),
@@ -816,6 +819,11 @@ impl DaemonState {
     /// The landing supervisor's in-memory notes.
     pub(crate) fn landing_notes(&self) -> &crate::landing::LandingNotes {
         &self.inner.runtime.landing
+    }
+
+    /// The session monitor supervisor's in-memory notes.
+    pub(crate) fn monitor_notes(&self) -> &crate::monitors::MonitorNotes {
+        &self.inner.runtime.monitors
     }
 
     /// A recovered session can have a new wrapper on the same record. Capture

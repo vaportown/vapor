@@ -2150,6 +2150,78 @@ impl VaporClient {
         .await
     }
 
+    /// Registers a cross-harness session monitor (`POST /v1/monitors`).
+    pub async fn create_monitor(
+        &self,
+        request: &vapor_proto::monitors::CreateMonitorRequest,
+    ) -> Result<vapor_proto::monitors::MonitorRecord, String> {
+        let body = serde_json::to_vec(request)
+            .map_err(|e| format!("failed to serialize monitor request: {e}"))?;
+        self.guarded_local_json(
+            "POST",
+            "/v1/monitors",
+            Some(&body),
+            IO_TIMEOUT,
+            "create monitor",
+        )
+        .await
+    }
+
+    /// Lists session monitors on this host (`GET /v1/monitors`).
+    pub async fn list_monitors(
+        &self,
+        session_id: Option<&str>,
+        all: bool,
+    ) -> Result<Vec<vapor_proto::monitors::MonitorRecord>, String> {
+        let mut params = Vec::new();
+        if let Some(session) = session_id {
+            params.push(format!("session_id={}", encode_path_segment(session)));
+        }
+        if all {
+            params.push("all=true".to_owned());
+        }
+        let path = if params.is_empty() {
+            "/v1/monitors".to_owned()
+        } else {
+            format!("/v1/monitors?{}", params.join("&"))
+        };
+        self.guarded_local_json("GET", &path, None, IO_TIMEOUT, "list monitors")
+            .await
+    }
+
+    /// Reads one session monitor by ID (`GET /v1/monitors/{id}`).
+    pub async fn get_monitor(
+        &self,
+        id: &str,
+    ) -> Result<vapor_proto::monitors::MonitorRecord, String> {
+        let path = format!("/v1/monitors/{}", encode_path_segment(id));
+        self.guarded_local_json("GET", &path, None, IO_TIMEOUT, "get monitor")
+            .await
+    }
+
+    /// Marks an active session monitor completed (`POST /v1/monitors/{id}/done`).
+    pub async fn complete_monitor(
+        &self,
+        id: &str,
+        request: &vapor_proto::monitors::CompleteMonitorRequest,
+    ) -> Result<vapor_proto::monitors::MonitorRecord, String> {
+        let body = serde_json::to_vec(request)
+            .map_err(|e| format!("failed to serialize monitor completion: {e}"))?;
+        let path = format!("/v1/monitors/{}/done", encode_path_segment(id));
+        self.guarded_local_json("POST", &path, Some(&body), IO_TIMEOUT, "complete monitor")
+            .await
+    }
+
+    /// Cancels an active session monitor (`DELETE /v1/monitors/{id}`).
+    pub async fn cancel_monitor(
+        &self,
+        id: &str,
+    ) -> Result<vapor_proto::monitors::MonitorRecord, String> {
+        let path = format!("/v1/monitors/{}", encode_path_segment(id));
+        self.guarded_local_json("DELETE", &path, None, IO_TIMEOUT, "cancel monitor")
+            .await
+    }
+
     /// Reports what became of a claimed message
     /// (`POST /v1/sessions/{id}/inbox/{message}`).
     pub async fn settle_inbox(

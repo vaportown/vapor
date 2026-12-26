@@ -29,6 +29,7 @@ pub mod http;
 pub mod inbox;
 pub mod landing;
 mod missions;
+pub mod monitors;
 mod presence;
 mod prompt_history;
 mod session_approval;

@@ -316,6 +316,12 @@ fn scoped_router(
                 state.clone(),
                 rule,
                 auth_token.clone(),
+            ))
+            .merge(crate::events_v2::guarded_read(
+                crate::monitors::routes(),
+                state.clone(),
+                rule,
+                auth_token.clone(),
             ));
     }
     let mut protected = protected

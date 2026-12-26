@@ -378,6 +378,7 @@ async fn run(mut cfg: CliConfig) -> Result<bool, String> {
     }
     let mission_supervisor = state.spawn_mission_supervisor();
     let landing_supervisor = state.spawn_landing_supervisor();
+    let monitor_supervisor = state.spawn_monitor_supervisor();
     let shepherd_supervisor = state.spawn_pr_shepherd_supervisor();
     let reaper = state.spawn_reaper(DEFAULT_REAPER_INTERVAL);
     let panes = state.spawn_pane_sync();
@@ -451,6 +452,7 @@ async fn run(mut cfg: CliConfig) -> Result<bool, String> {
     summaries.abort();
     mission_supervisor.abort();
     landing_supervisor.abort();
+    monitor_supervisor.abort();
     shepherd_supervisor.abort();
     retention.abort();
     if let Some(sender) = telemetry_sender {

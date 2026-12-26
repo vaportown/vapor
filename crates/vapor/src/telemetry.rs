@@ -113,6 +113,7 @@ const AGENT_COMMANDS: &[&str] = &[
     "attention",
     "ask",
     "land",
+    "monitor",
 ];
 
 const HARNESS: &[(&str, &str)] = &[
@@ -162,6 +163,7 @@ pub(crate) fn command_name(args: &[String]) -> &'static str {
         "attention" => "attention",
         "ask" => "ask",
         "land" => "land",
+        "monitor" | "monitors" => "monitor",
         "mission" | "missions" => "mission",
         "claude" => "claude",
         "codex" => "codex",

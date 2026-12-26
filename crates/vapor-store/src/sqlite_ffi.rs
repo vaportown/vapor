@@ -94,6 +94,10 @@ impl SqlRow {
         self.0.get(idx).and_then(SqlVal::as_i64).unwrap_or(0)
     }
 
+    pub fn get_opt_i64(&self, idx: usize) -> Option<i64> {
+        self.0.get(idx).and_then(SqlVal::as_i64)
+    }
+
     pub fn get_u64(&self, idx: usize) -> u64 {
         self.get_i64(idx).max(0) as u64
     }

@@ -1485,6 +1485,12 @@ impl VaporStore {
                  WHERE wrapper_session = ?1 OR (?2 IS NOT NULL AND session = ?2)",
                 &[wrapper_session.into(), opt_text(session_record)],
             )?;
+            conn.execute(
+                "UPDATE session_monitors SET phase = 'cancelled', next_check_at_secs = NULL, \
+                 updated_at_secs = ?2, detail = 'conversation reset' \
+                 WHERE session_id = ?1 AND phase = 'active'",
+                &[wrapper_session.into(), now.into()],
+            )?;
             Ok(retired)
         })?;
         // The same lock covers the join and the successful reset. Match
