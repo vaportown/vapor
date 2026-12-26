@@ -670,6 +670,68 @@ async fn each_screen_gets_what_it_looks_at() {
     assert_eq!(bed.state.home_signal().looks.0.lock().unwrap().len(), 1);
 }
 
+// [screen.restart] Rex needs the processes with a live feed to recognize a
+// screen whose pane ID was lost. A second open uses the recovered ID.
+#[tokio::test]
+async fn rex_can_recover_only_a_connected_screen() {
+    use crate::rex_link::{
+        show,
+        tests::{FakeRex, groups, list, runs, tab, until, willing},
+    };
+    use vapor_proto::home::Rex;
+
+    let fake = FakeRex::new();
+    let state = fake.daemon();
+    let _unknown = Eyes::new(&state, Some(Peer::Unknown));
+    let _other = Eyes::new(&state, Some(Peer::Process(3)));
+    drop(Eyes::new(&state, Some(Peer::Process(6))));
+    let (reconnect, when) = tokio::sync::oneshot::channel();
+    let mut reconnect = Some(reconnect);
+    let rex = fake.serve(groups(), move |ask| {
+        let mut reply = willing(ask)?;
+        if ask["run"] == "open" {
+            if let Some(reconnect) = reconnect.take() {
+                reconnect.send(()).unwrap();
+                return Some(json!({"done": {"waiting": [5]}}));
+            }
+            reply["done"]["block"] = "old".into();
+            reply["layout"] = json!({"groups": [
+                {"id": "made-Vapor", "name": "Vapor", "tabs": [tab("tab", "old")]}
+            ]});
+        }
+        Some(reply)
+    });
+    until(&state, Rex::Connected).await;
+    let (shown, _screen) = tokio::join!(show(&state, None, false), async {
+        when.await.unwrap();
+        Eyes::new(&state, Some(Peer::Process(5)))
+    });
+    shown.unwrap();
+    show(&state, None, false).await.unwrap();
+    let asked = list(&rex);
+    assert_eq!(runs(&asked), ["group", "open", "open", "focus", "focus"]);
+    assert_eq!(asked[1]["screens"], json!([3]));
+    assert_eq!(asked[2]["screens"], json!([3, 5]));
+    assert_eq!(asked[2]["recheck"], true);
+    assert_eq!(asked[1]["key"], asked[2]["key"]);
+    assert_eq!(asked[4]["block"], "old");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_screen_can_reconnect_while_rex_waits_but_another_command_cannot_block_open() {
+    let state = DaemonState::new(Default::default(), None, None);
+    let grace = Duration::from_secs(3);
+    let start = Instant::now();
+    let (pids, _open) = tokio::join!(screen_pids(&state, &[5], grace), async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        Eyes::new(&state, Some(Peer::Process(5)))
+    });
+    assert_eq!(pids, [5]);
+    assert!(start.elapsed() < grace);
+    assert_eq!(screen_pids(&state, &[9], grace).await, [5]);
+    assert!(start.elapsed() >= grace);
+}
+
 // ---- Live lines ----
 
 #[tokio::test(start_paused = true)]

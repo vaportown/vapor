@@ -2,36 +2,20 @@
 
 Run Claude Code, Codex, Antigravity, and OpenCode from one prompt. Vapor starts each agent in its own [Rex](https://www.superlogical.com/rex) pane, shows which ones need an answer, and says when your usage will run out.
 
-[Install Vapor](#install) with one coding client. If you use Vapor 0.7, [read the migration steps](https://vapor.town/docs/mac-app) before upgrading.
+[Install Vapor](#install) with one coding client. [Try a first session](#start-a-session) or [build from source](#build-from-source).
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="docs/images/screen-light.png">
   <img alt="Vapor in a wide Rex pane. At the left, the prompt, four requests, the sessions, missions, and the usage of nine logins. One session is highlighted. At the right, its chapters and last steps, with the lines of code it changed." src="docs/images/screen.png">
 </picture>
 
-Run `vapor` in any terminal on macOS or Linux to open the screen in its own Rex group. If it's already open, Vapor brings it forward. Use `vapor --here` to open the screen in the current terminal.
-
-- **The prompt.** Type what you want and press Enter. The session starts in the background, and you stay at the prompt. Tab opens the list of models, Shift+Tab raises the effort, and Up brings back earlier prompts.
-- **What needs you.** Permission requests and questions wait under the prompt. Vapor checks that the pane still shows the same request before it sends your answer.
-- **Sessions.** Press Ctrl+F to search titles and [chapter summaries](docs/prompt-history.md), including those of closed sessions. Press Enter on a session to open it. After a restart of Rex, Vapor offers to reopen the sessions that ended with it. Each one keeps its own model, also in Antigravity, where `/model` sets one for all sessions.
-- **Missions.** A [mission](docs/missions.md) goes on until you stop it. Its manager starts sessions, checks their work, and tries another way when one fails.
-- **Usage.** The heading says for each client when you'll run out, such as `Codex ~Sat 11am`, or how much is left. Where the pane has room, a curve shows the days ahead, and a line beside it says if a part of your weekly allowance will expire unused. For example, `21% expires Thu 3pm` means 21% of the full week across your logins. Each row shows what's left, how long that lasts, and when it resets. It names a login by three letters, and the last row of the screen shows the whole address and the speeds behind the estimate, such as `4%/h for 5h, then 2%/h`.
-
-At 92 columns, a preview opens on the right for the row you point at. For a session, it shows what the agent is doing, its chapters, and its last steps. For a login, it shows the curves of its limits and the sessions that use it. At 219 columns, two sessions fit side by side, and taller panes also show their recent activity.
-
-### Preview a layout before applying it
-
-In a [source build](#build-from-source), run `vapor desktop` on macOS or Linux, or use `vapor --here`. On a Mac, move the running screen between the [menu bar and a full window](docs/mac-app.md) with Command+Return.
-
-Press Ctrl+O to [preview session rows](docs/session-layout.md). See where a count such as `2/7` fits, which model names it would hide, and whether the same keys, taps, and answers keep their targets. Press M to keep model names. Tab compares the two views. Tap a session in either view to see its target without opening it. From the review, Enter applies and Esc cancels. An agent can compare sample rows without opening your sessions.
-
-```sh
-vapor layout preview checks --size 60x30 --size 144x40 --json
-```
+Claude Code can keep working while you answer Codex. [Open the same Rex pane](https://www.superlogical.com/rex/docs/linux/remote-access) on another Mac, iPhone, or iPad. The agents run on the computer where you started them.
 
 ## Install
 
 You need a Mac with Apple silicon, or Linux on x86-64 or ARM64. Install [Rex](https://www.superlogical.com/rex/docs/installation) and a coding client there. One Claude Code, Codex, or Antigravity login is enough. OpenCode can use a local model.
+
+If you use Vapor 0.7, [read the migration steps](https://vapor.town/docs/mac-app) before upgrading.
 
 ### Ask your agent
 
@@ -39,45 +23,31 @@ You need a Mac with Apple silicon, or Linux on x86-64 or ARM64. Install [Rex](ht
 
 ### Install by hand
 
-The installer fetches a [published release](https://github.com/vaportown/vapor/releases). To run this checkout instead, [build from source](#build-from-source).
+For Claude Code, Codex, or Antigravity, run this in your project to install the [published release](https://github.com/vaportown/vapor/releases) and open setup.
+
+```sh
+curl -fsS https://vapor.town/setup | sh
+```
+
+For OpenCode or to install without opening setup, use this command instead.
 
 ```sh
 (setup=$(curl -fsSL https://vapor.town/install.sh) && sh -c "${setup:?}" sh)
 ```
 
-The installer checks the release against the withdrawal list from vapor.town. If it can't read the list, try again later. It downloads the archive and its SHA-256 checksum over HTTPS and checks that they match. The first install relies on those checks. Later, `vapor update` verifies the release manifest's signature.
+Both commands use the same installer. It checks the release against the withdrawal list from vapor.town. If it can't read the list, try again later. It downloads the archive and its SHA-256 checksum over HTTPS and checks that they match. The first install relies on those checks. Later, `vapor update` verifies the release manifest's signature.
 
 The default install directory is `~/.local/bin`. If your shell cannot find Vapor, run `export PATH="$HOME/.local/bin:$PATH"` and try `vapor --version`.
 
-For [OpenCode](docs/opencode.md), run `vapor opencode` to set up Ollama or OpenRouter. If the installer printed a path to Vapor, add `opencode` after that path. Skip the login steps below.
+For [OpenCode](docs/opencode.md), run `vapor opencode` to set up Ollama or OpenRouter. If the installer printed a path to Vapor, add `opencode` after that path. Then run `vapor`, press Tab to choose your OpenCode model, and [start a session](#start-a-session).
 
 ## Add your logins
 
-Run `vapor` in your project folder, or use the command the installer printed if your shell finds another copy. Press Enter to add the logins Vapor found. To add one, press Down to choose a client, then Enter. Adding a login starts a service that runs while you are logged in to the computer.
+If setup did not open, run `vapor` in your project folder. Use the command the installer printed if your shell finds another copy. Press Enter to add the logins Vapor found. To add one, press Down to choose a client, then Enter. Adding a login starts a service that runs while you are logged in to the computer.
 
 After you add a login, review [what Vapor does by itself](docs/settings.md). If the choices are out of view, Enter shows them. Press Enter on **Keep these** to save them. To change them later, open **Settings** under **Usage** or run `vapor settings` outside an agent session.
 
-A login is one subscription set up on this machine. Commands call it a harness. Two logins of the same subscription share its limits. See [Claude Code sign-in](docs/harness-sign-in.md) if a login is about to expire.
-
-A login that you add uses the instructions, permission rules, tools, and memory of your first login of that client, so a session keeps them when it moves. You can [keep a work login separate](docs/logins.md).
-
-To set up Vapor without the screen, run these commands. If the client needs you to sign in, it handles that step itself.
-
-```sh
-vapor daemon install
-vapor harness login claude
-vapor doctor
-```
-
-`vapor doctor` names the fix for each problem it finds. On Linux without a systemd user session, run `vapord --state ~/.config/vapor/pool.json` in a second terminal in place of `vapor daemon install`, and leave it running.
-
-To allow switches between logins of the same client while keeping a session from moving to another client, run `vapor settings other-clients off` before starting a session. [Summaries](docs/settings.md) have their own switch.
-
-### Report a problem
-
-Press `?` at an empty prompt, then Ctrl+B. In the source build, you can read the draft offline. Press Esc to cancel or Enter to edit it on GitHub. Vapor 0.8.7 opens GitHub directly. If the shortcut is missing, [open an issue on GitHub](https://github.com/vaportown/vapor/issues/new).
-
-In builds with the shortcut, `vapor bug` prints the draft link even if the service won’t start. An agent can read the same draft with `vapor bug --json`. It includes the Vapor version, operating system, and architecture. Review the public text before you submit it. [Report security problems privately](https://github.com/vaportown/vapor/security/policy).
+Before you send a prompt, check [which requests Vapor can approve](#permission-requests). Routine approvals can include a push or deployment.
 
 ## Start a session
 
@@ -88,6 +58,17 @@ How do I run one test here? Show me the command without running it or editing fi
 ```
 
 The agent starts in its own pane. Press Enter on “Started” to see the answer. To find it later, press Ctrl+F and search for a word in its title or a chapter. Press `?` at an empty prompt to see the keys.
+
+Run `vapor` to return to the screen in Rex. Use `vapor --here` for the current terminal.
+
+- **Answer an agent.** Vapor checks that the pane shows the same request before sending your answer.
+- **Find a session.** Search titles and [chapter summaries](docs/prompt-history.md), including those of closed sessions. After a Rex restart, Vapor offers to reopen sessions that ended with it.
+- **Check usage.** A forecast such as `Codex ~Sat 11am` estimates when you’ll run out. [At a limit](#at-a-usage-limit), Vapor can switch logins or wait in the same pane.
+- **Keep a job running.** Give a [mission](docs/missions.md) a brief. Its manager starts agents, checks their work, and tries another approach when a worker fails.
+
+### Choose a model and folder
+
+Press Tab for models, Shift+Tab for effort, and Up for earlier prompts. Each session keeps its own model, including in Antigravity.
 
 Run `vapor` in your project folder. An empty prompt takes that folder. From your home folder, the prompt keeps the last one you used. The heading above the prompt names the client, model, and effort that Enter will use, and the login that takes the session with what it has left. While your default has no room, the heading names an equal model that has, and the prompt says why.
 
@@ -117,6 +98,24 @@ Your login pays for a Claude Code session, even if your shell has `ANTHROPIC_API
 
 Use `vapor codex` for Codex or `vapor agy` for Antigravity. [OpenCode](docs/opencode.md) uses Ollama or OpenRouter in place of a subscription. `vapor harness status` shows which logins have room.
 
+### Logins and setup without the screen
+
+A login is one subscription set up on this machine. Commands call it a harness. Two logins of the same subscription share its limits. See [Claude Code sign-in](docs/harness-sign-in.md) if a login is about to expire.
+
+A login that you add uses the instructions, permission rules, tools, and memory of your first login of that client, so a session keeps them when it moves. You can [keep a work login separate](docs/logins.md).
+
+To set up Vapor without the screen, run these commands. If the client needs you to sign in, it handles that step itself.
+
+```sh
+vapor daemon install
+vapor harness login claude
+vapor doctor
+```
+
+`vapor doctor` names the fix for each problem it finds. On Linux without a systemd user session, run `vapord --state ~/.config/vapor/pool.json` in a second terminal in place of `vapor daemon install`, and leave it running.
+
+To allow switches between logins of the same client while keeping a session from moving to another client, run `vapor settings other-clients off` before starting a session. [Summaries](docs/settings.md) have their own switch.
+
 ### Permission requests
 
 With **Approve routine permissions** on, the client's own review, a fixed rule, or a model on one of your logins can allow a request once. Requests involving money, secrets, or large deletions stay with you. Other requests that Vapor can't approve wait on the screen too. If Vapor can't read a request in full and with certainty, open the pane to answer it. For questions an agent sends with `vapor ask`, you can [answer from another terminal](docs/notifications.md).
@@ -128,6 +127,12 @@ Run `vapor codex --approvals off` to review requests yourself in one session. To
 ### Finish a step in Browser
 
 On a Mac with [Vapor Browser](https://vapor.town/browser#example), choose **Open browser** under **Needs you**. This brings the window forward on the Mac running Browser. Check the profile and site before you type. Choose **Return to agent** after signing in, or **Send selection** after picking an element. The request stays in Vapor until you finish or cancel.
+
+### Read the screen
+
+At 92 columns, a preview opens on the right for the row you point at. For a session, it shows what the agent is doing, its chapters, and its last steps. For a login, it shows the curves of its limits and the sessions that use it. At 219 columns, two sessions fit side by side, and taller panes also show their recent activity.
+
+The [usage guide](https://vapor.town/docs#usage) explains the forecast, reset times, and how much of a weekly allowance may expire unused. [Vapor Trail](https://vapor.town/trail) shows what past sessions used at reference API prices.
 
 ### At a usage limit
 
@@ -142,6 +147,12 @@ In a new conversation, the client goes on with the work that was cut off. After 
 A login can ask a question when it starts, such as whether to trust its hooks. Vapor leaves the answer to you and tries the next login. If none takes over, the session names the question and the command that opens that login.
 
 Reviews of requests, mission managers, and the summaries that you allow run on your own logins and count against their limits.
+
+### Report a problem
+
+Press `?` at an empty prompt, then Ctrl+B. In the source build, you can read the draft offline. Press Esc to cancel or Enter to edit it on GitHub. Vapor 0.8.7 opens GitHub directly. If the shortcut is missing, [open an issue on GitHub](https://github.com/vaportown/vapor/issues/new).
+
+In builds with the shortcut, `vapor bug` prints the draft link even if the service won’t start. An agent can read the same draft with `vapor bug --json`. It includes the Vapor version, operating system, and architecture. Review the public text before you submit it. [Report security problems privately](https://github.com/vaportown/vapor/security/policy).
 
 ## Work with an agent
 
@@ -195,6 +206,18 @@ cargo build --locked --bin vapor --bin vapord
 ```
 
 With a daemon of the same version running, `./target/debug/vapor --here` opens the screen in the Rex pane you are in.
+
+### Preview a layout before applying it
+
+For a desktop window, install the matching [Mac app](docs/mac-app.md#build-and-install) or set up [GTK and VTE on Linux](docs/session-layout.md). Then run `./target/debug/vapor desktop`. On a Mac, press Command+Return to move the running screen between the menu bar and a full window.
+
+Press Ctrl+O to [preview session rows](docs/session-layout.md). You can also compare sample rows without opening your sessions or changing your settings.
+
+```sh
+./target/debug/vapor layout preview checks --size 60x30 --size 80x30 --json
+```
+
+At 60 columns, the count replaces the model name. At 80, both fit. Press M in the preview to keep the model name, even if the count has to disappear.
 
 Read [the product spec](SPEC.md) for the behavior under test and [the contributor guide](AGENTS.md) for crate ownership, verification, and landing.
 

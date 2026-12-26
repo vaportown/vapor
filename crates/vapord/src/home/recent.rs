@@ -63,6 +63,33 @@ struct Look {
 #[derive(Debug, Default)]
 pub(super) struct Looks(Mutex<Vec<Look>>);
 
+/// A screen can reconnect after Rex reports its process. Give it time to
+/// open a feed, but don't wait indefinitely for a different Vapor command.
+pub(crate) async fn screen_pids(state: &DaemonState, waiting: &[u32], grace: Duration) -> Vec<u32> {
+    let signal = state.home_signal();
+    let until = Instant::now() + grace;
+    loop {
+        let opened = signal.screen_opened.notified();
+        let pids: Vec<_> = signal
+            .looks
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter_map(|look| match look.screen {
+                Some(Peer::Process(pid)) => Some(pid),
+                _ => None,
+            })
+            .collect();
+        if waiting.is_empty()
+            || pids.iter().any(|pid| waiting.contains(pid))
+            || tokio::time::timeout_at(until, opened).await.is_err()
+        {
+            return pids;
+        }
+    }
+}
+
 impl Looks {
     fn open(&self, screen: Option<Peer>, feed: String) -> watch::Receiver<View> {
         let (view, eyes) = watch::channel(View::default());
@@ -153,9 +180,11 @@ impl Drop for Eyes {
 impl Eyes {
     pub(super) fn new(state: &DaemonState, screen: Option<Peer>) -> Self {
         let feed = crate::rex_link::random();
+        let look = state.home_signal().looks.open(screen, feed.clone());
+        state.home_signal().screen_opened.notify_waiters();
         Self {
             state: state.clone(),
-            look: state.home_signal().looks.open(screen, feed.clone()),
+            look,
             feed,
             lines: Lines::default(),
             visible: HashMap::new(),

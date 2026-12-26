@@ -1463,7 +1463,9 @@ fn interpreter(name: &str) -> bool {
 fn open_quoting(text: &str) -> bool {
     // Only a quote, backquote, $(...) or here-document can remain open.
     // Most joined readings have none of their opening characters.
-    text.contains(['\'', '"', '`', '$', '<']) && scan_open_quoting(text)
+    text.bytes()
+        .any(|b| matches!(b, b'\'' | b'"' | b'`' | b'$' | b'<'))
+        && scan_open_quoting(text)
 }
 
 fn scan_open_quoting(text: &str) -> bool {
@@ -1571,7 +1573,7 @@ fn command_forms(
     {
         return Some(reason);
     }
-    if line.contains(['\'', '"']) {
+    if line.contains('\'') || line.contains('"') {
         let blind = line.replace(['\'', '"'], " ");
         if let Some(reason) = check(&blind) {
             return Some(reason);
@@ -2649,7 +2651,8 @@ fn command_separator(ch: char) -> bool {
 fn segments(command: &str) -> Vec<Cow<'_, str>> {
     // A long wrapped command can have 1,024 joined readings. Without a
     // separator, the scanner only copies the text, including quotes and escapes.
-    if !command.contains(command_separator) {
+    // All separators are ASCII. None can occur inside a multibyte character.
+    if !command.bytes().any(|b| command_separator(char::from(b))) {
         return if command.trim().is_empty() {
             Vec::new()
         } else {
@@ -2717,7 +2720,10 @@ fn scan_segments(command: &str) -> Vec<Cow<'_, str>> {
 
 /// Words of one command, with quotes removed and redirects on their own.
 fn words(segment: &str) -> Vec<String> {
-    if !segment.contains(['\'', '"', '\\', '<', '>']) {
+    if !segment
+        .bytes()
+        .any(|b| matches!(b, b'\'' | b'"' | b'\\' | b'<' | b'>'))
+    {
         return segment.split_whitespace().map(str::to_owned).collect();
     }
     scan_words(segment)
@@ -3387,9 +3393,12 @@ pub(crate) fn carries_credential(kind: ApprovalActionKind, request: &str) -> boo
     if keyed {
         return true;
     }
-    if kind != ApprovalActionKind::Command {
-        return false;
-    }
+    // Each option below starts with a literal hyphen. Removing quotes,
+    // escapes, or continuations can join bytes but cannot add a hyphen.
+    kind == ApprovalActionKind::Command && request.contains('-') && scan_credential_options(request)
+}
+
+fn scan_credential_options(request: &str) -> bool {
     let line = join_continuations(request);
     segments(&line).iter().any(|segment| {
         let words = words(segment);
@@ -3517,6 +3526,27 @@ mod tests {
         }
     }
 
+    // [approvals.person] A key can appear without any command options.
+    #[test]
+    fn credential_prefixes_and_command_options_are_independent() {
+        for prefix in KEY_PREFIXES {
+            let request = format!("print {prefix}{}", "x".repeat(9));
+            for kind in [Command, Edit, Fetch, Tool] {
+                assert!(carries_credential(kind, &request));
+            }
+        }
+        for request in [
+            "client '-H' 'Cookie: example'",
+            "client --hea\\\nder=Authorization",
+            "client --oauth2-bearer",
+            "client -u name:value",
+        ] {
+            assert!(carries_credential(Command, request));
+            assert!(!carries_credential(Edit, request));
+        }
+        assert!(!carries_credential(Command, "cat example.txt"));
+    }
+
     #[test]
     fn single_line_commands_check_each_distinct_form_once() {
         for (text, expected) in [
@@ -3535,6 +3565,14 @@ mod tests {
     }
 
     proptest::proptest! {
+        #[test]
+        fn command_option_scan_requires_a_literal_hyphen(
+            text in proptest::collection::vec(proptest::prelude::any::<char>(), 0..96)
+        ) {
+            let request: String = text.into_iter().filter(|c| *c != '-').collect();
+            proptest::prop_assert!(!scan_credential_options(&request));
+        }
+
         #[test]
         fn command_and_tool_paths_keep_their_own_separators(
             chars in proptest::collection::vec(proptest::prelude::any::<char>(), 0..64)
