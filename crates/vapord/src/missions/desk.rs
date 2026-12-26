@@ -822,6 +822,7 @@ impl Desk {
             None => (mission.folder.clone(), None),
         };
         self.hands.begin(NewSession {
+            openrouter_model: None,
             key: worker.key.clone(),
             prompt,
             title: Some(format!("{}: {title}", worker.name)),

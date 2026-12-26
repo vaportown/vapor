@@ -378,6 +378,7 @@ pub fn quiet() -> Home {
     ]
     .into_iter()
     .map(|(family, effort)| Choice {
+        openrouter_model: None,
         target: Target::Model(family),
         effort: Some(effort),
         ultra: false,

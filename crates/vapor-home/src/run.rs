@@ -76,6 +76,8 @@ pub struct Options {
     pub feed: Option<FeedLimit>,
     /// Read the last 30 days only when someone opens usage details.
     pub usage_history: Option<fn() -> Option<HarnessQuotaHistory>>,
+    /// Fetch only when the person opens Search OpenRouter.
+    pub openrouter: Option<crate::openrouter::Load>,
     /// Somebody may speak where they can type. The microphone opens only at their key.
     pub voice: bool,
 }
@@ -94,6 +96,7 @@ impl Default for Options {
             folder: None,
             feed: None,
             usage_history: None,
+            openrouter: None,
             voice: false,
         }
     }
@@ -125,6 +128,7 @@ impl Options {
             folder: None,
             feed: None,
             usage_history: None,
+            openrouter: None,
             voice: true,
         }
     }
@@ -458,6 +462,7 @@ fn drive_loop<'a>(
         None => Prompt::default(),
     };
     prompt.reader = Some(FolderReader::new(into.clone()));
+    prompt.openrouter.source = options.openrouter.map(|load| (load, into.clone()));
     // Each field has a voice of its own, because a voice gives every word only once.
     let voice = || {
         let into = into.clone();

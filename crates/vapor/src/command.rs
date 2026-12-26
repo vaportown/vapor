@@ -30,6 +30,7 @@ mod agent;
 mod harness_login;
 mod opencode;
 pub use opencode::SummaryRoute;
+pub(crate) use opencode::openrouter_models;
 mod settings;
 mod shepherd;
 mod to_daemon;

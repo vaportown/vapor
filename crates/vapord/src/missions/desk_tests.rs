@@ -307,6 +307,7 @@ fn closed(task: &mut TaskRecord) {
 
 fn chat(mission: &str, key: &str) -> NewSession {
     NewSession {
+        openrouter_model: None,
         key: key.into(),
         prompt: "Hello.".into(),
         title: None,
@@ -2662,6 +2663,7 @@ fn a_worker_without_a_level_runs_at_the_persons_level() {
 
     let bed = Bed::new();
     let best = Choice {
+        openrouter_model: None,
         target: Target::Model(Family::Opus),
         effort: Some(Effort::Max),
         ultra: false,
@@ -2685,6 +2687,7 @@ fn a_worker_inherits_ultra_only_from_the_mission() {
     for on in [false, true] {
         let bed = Bed::new();
         let saved = Choice {
+            openrouter_model: None,
             target: Target::Model(Family::Opus),
             effort: Some(Effort::Max),
             ultra: !on,

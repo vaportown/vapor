@@ -44,6 +44,7 @@ pub mod ends;
 pub mod files;
 pub mod history;
 pub mod names;
+pub mod openrouter;
 pub mod picker;
 pub mod prompt;
 pub mod voice;

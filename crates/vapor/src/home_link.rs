@@ -86,6 +86,7 @@ pub(crate) async fn run(here: bool) -> Result<(), String> {
         restart: std::env::var(RESTARTED).ok(),
         setup: crate::onboarding::computer::this_computer(daemon.start.is_some()),
         feed: Some(daemon.feed_limit.clone()),
+        openrouter: Some(|| runtime()?.block_on(crate::command::openrouter_models())),
         usage_history: Some(|| {
             let daemon = Daemon::local().ok()?;
             runtime()

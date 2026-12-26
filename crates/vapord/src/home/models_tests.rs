@@ -107,6 +107,7 @@ impl Place {
 
 fn choice(family: Family, effort: Effort, folder: &str) -> Choice {
     Choice {
+        openrouter_model: None,
         target: Target::Model(family),
         effort: Some(effort),
         ultra: false,
@@ -951,6 +952,7 @@ async fn a_prompt_for_a_mission_becomes_its_brief() {
         key: "one".into(),
         prompt: prompt.into(),
         choice: Choice {
+            openrouter_model: None,
             target: Target::Mission,
             effort: None,
             ultra: false,
