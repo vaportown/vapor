@@ -315,7 +315,7 @@ impl Screen {
         } else if session.is_some_and(|s| s.state == SessionState::NeedsYou) {
             "Reply after the request."
         } else if timing.is_none() {
-            if reader.query.is_some() {
+            if !reader.checked && reader.query.is_some() {
                 "Checking session…"
             } else {
                 "Reply unavailable. Open the pane."

@@ -544,7 +544,14 @@ fn drive_loop<'a>(
     let mut keep_due: Option<u64> = None;
     let mut ended = 'ended: loop {
         let changes = clock.begins(screen.changes_at());
-        let due = [screen.wake_at(), parser_due, keep_due, restart_due].into_iter();
+        let due = [
+            screen.wake_at(),
+            screen.reply_due(),
+            parser_due,
+            keep_due,
+            restart_due,
+        ]
+        .into_iter();
         let due = due.flatten().fold(changes, u64::min);
         // Until then, only the signs of what works go on.
         let mut event = loop {
@@ -587,8 +594,12 @@ fn drive_loop<'a>(
                         starting = None;
                         keep_due = Some(ms);
                     }
+                    let transient =
+                        matches!(&from, FromDaemon::Reply(n, _) if screen.ephemeral(*n));
                     screen.daemon(from, ms);
-                    keep_due = keep_due.or(Some(ms + KEEP));
+                    if !transient {
+                        keep_due = keep_due.or(Some(ms + KEEP));
+                    }
                 }
                 Event::BugFailed => screen.bug_failed(),
                 Event::LayoutStored(ok) => screen.layout_stored(ok),
@@ -1179,6 +1190,33 @@ mod tests {
             feed.drawn(&link, &screen);
         }
         assert!(feeds.try_recv().is_err());
+    }
+
+    // [sessions.open] Polling a pinned question has no bearing on how
+    // many feed events the terminal has consumed.
+    #[test]
+    fn session_detail_keeps_up_with_the_feed_while_waiting_for_a_question() {
+        let (into, _) = channel();
+        let (opened, _feeds) = channel();
+        let link = Feeds::new(opened);
+        let mut feed = Feed::new(into, FeedLimit::default());
+        feed.open(&link);
+        let mut reader = feed.limit.reader();
+        let mut screen = Screen::new(screen::parts(), None, None);
+        let home = sample::busy();
+        screen.daemon(FromDaemon::Event(HomeEvent::All(Box::new(home))), 0);
+        screen.resize(80, 30);
+        screen.frame();
+        screen.read_session("s1".into());
+        screen.frame();
+        for n in 1..=2 * BACKLOG {
+            assert!(reader.admit(), "stopped on event {n}");
+            assert!(feed.accept(1));
+            screen.settle(n * 1_000);
+            screen.effects();
+            screen.frame();
+            feed.drawn(&link, &screen);
+        }
     }
 
     // One simulated minute at the daemon's 50 ms pace. Every session changes every time.

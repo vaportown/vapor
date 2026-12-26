@@ -462,7 +462,6 @@ impl Screen {
         let all = [
             daemon,
             self.idle.wake_at(),
-            self.replies.wake_at(),
             self.words_due,
             self.look.due,
             self.letters.wake_at(),
@@ -2354,6 +2353,12 @@ impl Screen {
         }
         self.go_on(was_starting);
         self.welcome();
+    }
+
+    pub(crate) fn ephemeral(&self, number: u64) -> bool {
+        self.asked
+            .get(&number)
+            .is_some_and(|a| matches!(a.request, HomeRequest::Input { .. }))
     }
 
     fn reply(&mut self, number: u64, reply: HomeReply) {

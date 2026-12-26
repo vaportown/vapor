@@ -289,6 +289,11 @@ fn session_detail_voice_finishes_in_the_editor() {
     voice.say(r#"{"is":"words","text":"Try this."}"#);
     voice.say(r#"{"is":"over"}"#);
     screen.learned(2100);
+    // A second Enter arrives in the same batch as the final words.
+    screen.input_at(Input::Key(Key::plain(Code::Enter)), 2101, 2101);
+    assert!(actions(screen.effects()).is_empty());
+    screen.frame();
+    assert!(actions(press(&mut screen, Code::Enter, 2200)).is_empty());
     let shown = text(&mut screen);
     assert!(shown.contains("Try this."), "{shown}");
     assert!(actions(screen.effects()).is_empty());
@@ -330,7 +335,7 @@ fn session_detail_takes_a_question_to_its_own_editor_without_answering() {
             .home
             .needs
             .iter()
-            .any(|n| n.id == need && n.session.as_ref() == Some(&id))
+            .any(|n| need.starts_with(&queue::key(n)) && n.session.as_ref() == Some(&id))
     );
     screen.read_session(id);
     assert!(text(&mut screen).contains("Follow up later"));

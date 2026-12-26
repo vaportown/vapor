@@ -44,6 +44,7 @@ struct Reader {
     offer: Option<Box<Availability>>,
     changed: Option<Since>,
     query: Option<u64>,
+    checked: bool,
     next: Option<u64>,
     cache: draw::Cache,
 }
@@ -113,6 +114,7 @@ impl Replies {
             reader.offer = None;
             reader.cache = draw::Cache::default();
             reader.query = None;
+            reader.checked = false;
             reader.next = Some(0);
         }
     }
@@ -150,16 +152,21 @@ impl Replies {
     }
 
     pub(super) fn hear(&mut self) {
-        let Some(reader) = &self.reader else { return };
+        let Some(reader) = &mut self.reader else {
+            return;
+        };
         let draft = self.drafts.get_mut(&reader.id).unwrap();
-        match self.voice.hear(&mut draft.field) {
-            Some(End::Failed(words)) => draft.note = words,
-            Some(End::Over) => draft.note = "Review your reply before sending.".into(),
-            Some(End::Full(later) | End::Send(later)) => {
+        let Some(end) = self.voice.hear(&mut draft.field) else {
+            return;
+        };
+        reader.changed = Some(Since::Pending);
+        match end {
+            End::Failed(words) => draft.note = words,
+            End::Over => draft.note = "Review your reply before sending.".into(),
+            End::Full(later) | End::Send(later) => {
                 dictation::write(&mut draft.field, later);
                 draft.note = "Review your reply before sending.".into();
             }
-            _ => {}
         }
     }
 
@@ -170,6 +177,7 @@ impl Replies {
             reader.query = None;
             reader.next = Some(ms + 2_000);
             if let SessionInput::Read { session } = &action {
+                reader.checked = true;
                 let next = match reply {
                     HomeReply::Input { offer }
                         if offer.target.subject.task_id == *session && *session == reader.id =>
@@ -255,7 +263,7 @@ impl Screen {
         self.replies.voice = Dictation::new(voice, motion);
     }
 
-    pub(super) fn read_session(&mut self, id: String) {
+    pub(crate) fn read_session(&mut self, id: String) {
         if self.is_busy() || self.paste_notice.is_some() || self.home.session(&id).is_none() {
             return;
         }
@@ -293,6 +301,10 @@ impl Screen {
         let reader = self.replies.reader.as_mut().unwrap();
         reader.query = Some(self.asked_so_far);
         reader.next = None;
+    }
+
+    pub(crate) fn reply_due(&self) -> Option<u64> {
+        self.replies.wake_at()
     }
 
     pub(super) fn poll_detail(&mut self) {
