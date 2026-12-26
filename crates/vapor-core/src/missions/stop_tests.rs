@@ -32,6 +32,7 @@ impl Bed {
             run_at: None,
             chat: Some("m-dns-chat".into()),
             max_workers: 2,
+            effort: None,
             models: Vec::new(),
             limit: None,
             auto_stop: Some(policy),

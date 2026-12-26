@@ -26,9 +26,7 @@ use vapor_proto::{
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-mod desktop;
 mod harness_login;
-mod layout;
 mod opencode;
 pub use opencode::SummaryRoute;
 mod settings;
@@ -39,6 +37,10 @@ use crate::shared::{account_room, label, session_row, session_table_header, term
 use to_daemon::{Registration, ToDaemon};
 pub(crate) use usage::asks_for_help;
 use vapor_providers::session_options::Saved;
+
+// Screen commands can launch a window or inspect a sample before connecting to vapord.
+mod desktop;
+mod layout;
 
 #[derive(Debug)]
 struct FileLock(fs::File);

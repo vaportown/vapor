@@ -762,6 +762,59 @@ fn opencode_retries_after_a_crash_and_reports_only_a_successful_exit() {
     assert_eq!(bed.log(&id, EntryKind::Result).len(), 1);
 }
 
+// [missions.start-once] A restart must keep the choice even if the chat
+// has not opened yet. A successful run needs no extra manager turn.
+#[test]
+fn shepherd_mission_starts_once_at_low_effort_and_keeps_time_over_a_restart() {
+    let mut bed = Bed::new();
+    let plan = vapor_proto::missions::Shepherd::default();
+    let new = NewMission {
+        key: "shepherd/one".into(),
+        title: "Shepherd".into(),
+        brief: "Check this project.".into(),
+        folder: bed.home.path().to_string_lossy().into(),
+        by: Author::Person,
+        auto_stop: None,
+    };
+    let id = bed
+        .db()
+        .create_mission_with_schedule(&new, T0, Some(plan))
+        .unwrap()
+        .0
+        .id;
+    bed.restart();
+    bed.stand.world().models = vec![ready(Family::Sol, Effort::Low)];
+    bed.run();
+    let first = bed.worker(&id);
+    assert!(first.scheduled);
+    assert_eq!(first.model, Family::Sol);
+    assert_eq!(first.effort, Some(Effort::Low));
+    assert_eq!(bed.panes().len(), 1);
+    assert!(bed.turns().is_empty());
+    let session = first.session.unwrap();
+    let start = Started::of(&bed.stand.state.get_task(&session).unwrap()).unwrap();
+    assert_eq!(start, Started::new(plan.model, Some(Effort::Low)));
+    bed.finish(&session, "No problems.");
+    bed.wait(60);
+    assert_eq!(bed.log(&id, EntryKind::Result).len(), 1);
+    assert!(bed.turns().is_empty());
+    bed.restart();
+    bed.stand.world().models = vec![ready(Family::Sol, Effort::High)];
+    bed.wait(3 * plan.every_secs);
+    assert_eq!(bed.mission(&id).1.hired, 2);
+    assert_eq!(bed.mission(&id).0.run_at, Some(T0 + 4 * plan.every_secs));
+    assert!(
+        bed.worker(&id).session.is_none(),
+        "wait instead of raising effort"
+    );
+    bed.stand.world().models = vec![ready(Family::Sol, Effort::Low)];
+    bed.wait(60);
+    assert_eq!(bed.worker(&id).effort, Some(Effort::Low));
+    assert!(bed.worker(&id).session.is_some());
+    bed.wait(plan.every_secs);
+    assert_eq!(bed.mission(&id).1.hired, 2, "skip while busy");
+}
+
 #[test]
 fn a_manager_uses_the_level_of_the_mission_chat_before_the_default() {
     let bed = Bed::new();

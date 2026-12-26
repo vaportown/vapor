@@ -26,6 +26,18 @@ pub(crate) fn help() -> Result<String, String> {
     generated_text!("help")
 }
 
+pub(crate) fn mission_help() -> Result<String, String> {
+    generated_text!("mission_help")
+}
+
+pub(crate) fn shepherd_help() -> Result<String, String> {
+    generated_text!("shepherd_help")
+}
+
+pub(crate) fn shepherd() -> Result<String, String> {
+    generated_text!("shepherd")
+}
+
 pub(crate) fn session_sample() -> Result<vapor_proto::home::Home, String> {
     serde_json::from_slice(generated_text!("sessions")?.as_bytes())
         .map_err(|_| "Cannot read the sample sessions. Reinstall Vapor.".into())
@@ -64,8 +76,11 @@ mod tests {
     }
 
     #[test]
-    fn the_embedded_guide_matches_its_source_byte_for_byte() {
+    fn embedded_text_matches_its_source_byte_for_byte() {
         assert_eq!(guide().unwrap(), include_str!("guide.md"));
+        assert_eq!(mission_help().unwrap(), include_str!("mission_help.txt"));
+        assert_eq!(shepherd_help().unwrap(), include_str!("shepherd_help.txt"));
+        assert_eq!(shepherd().unwrap(), include_str!("shepherd.txt"));
     }
 
     #[test]

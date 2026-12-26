@@ -55,6 +55,9 @@ pub struct MissionRecord {
     /// The models that the manager may choose. Empty means all of them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<Family>,
+    /// A mission's own starting effort, independent of the default for new sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<Effort>,
     /// The most fuel that it may use in seven days.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
@@ -504,11 +507,53 @@ pub fn check_start_key(key: &str) -> Result<(), String> {
     }
 }
 
+/// The initial settings of a Shepherd mission. A retry keeps any later edits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Shepherd {
+    pub model: Family,
+    pub every_secs: u64,
+}
+
+impl Default for Shepherd {
+    fn default() -> Self {
+        Self {
+            model: Family::Sol,
+            every_secs: 2 * 3600,
+        }
+    }
+}
+
+impl Shepherd {
+    pub const EFFORT: Effort = Effort::Low;
+    pub const WORKERS: u32 = 1;
+
+    pub fn check(self) -> Result<(), &'static str> {
+        if !matches!(
+            self.model,
+            Family::Sol | Family::Sonnet | Family::Opus | Family::Neon
+        ) {
+            return Err("Choose sol, sonnet, opus, or neon for Shepherd.");
+        }
+        if !(60..=366 * 86_400).contains(&self.every_secs) {
+            return Err("Choose an interval between one minute and one year.");
+        }
+        Ok(())
+    }
+}
+
 /// What a `vapor mission` command asks for. `mission` is an ID, or a title that only one
 /// mission has. Absent, it is the mission of the session that asks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "do", rename_all = "snake_case")]
 pub enum Request {
+    /// A separate verb makes older daemons refuse the whole start. They could
+    /// otherwise ignore the schedule and start at the person's default effort.
+    Shepherd {
+        folder: String,
+        brief: String,
+        schedule: Shepherd,
+    },
     Create {
         brief: String,
         folder: String,

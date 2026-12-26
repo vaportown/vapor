@@ -31,10 +31,19 @@ fn main() {
         ("bash", generate(Shell::Bash)),
         ("zsh", generate(Shell::Zsh)),
         ("fish", generate(Shell::Fish)),
+        ("mission_help", include_str!("src/mission_help.txt").into()),
+        (
+            "shepherd_help",
+            include_str!("src/shepherd_help.txt").into(),
+        ),
+        ("shepherd", include_str!("src/shepherd.txt").into()),
     ] {
         pack(&format!("{name}.z"), &text);
         fs::write(out.join(format!("{name}.len")), text.len().to_string()).unwrap();
     }
+    println!("cargo:rerun-if-changed=src/mission_help.txt");
+    println!("cargo:rerun-if-changed=src/shepherd_help.txt");
+    println!("cargo:rerun-if-changed=src/shepherd.txt");
     println!("cargo:rerun-if-changed=src/guide.md");
     pack("guide.z", &fs::read_to_string("src/guide.md").unwrap());
 }

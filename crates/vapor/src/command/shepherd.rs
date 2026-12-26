@@ -1,7 +1,7 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! The check works offline. The person can also opt into a local daemon watch.
+//! Disk checks and a mission preview work offline. Watching or starting work takes an explicit command.
 
 use crate::client::{self, VaporClient};
 use crate::shared::label;
@@ -12,42 +12,10 @@ use vapor_core::capacity::{Decision, Reason, Request, bytes};
 use vapor_os::disk::{self, Space};
 use vapor_proto::home::{self as wire, DiskAction, DiskReport, HomeReply, HomeRequest};
 
-const HELP: &str = "\
-Check whether a job would leave enough disk space.
-
-  vapor shepherd check --scratch <size|unknown> --reserve <size> [--pending <size>] [--dir <folder>] [--json]
-  vapor shepherd watch --reserve <size> --recover <size> [--dir <folder>] [--json]
-  vapor shepherd status [--json]
-  vapor shepherd pause [--json]
-
-  vapor shepherd check --scratch 2GiB --reserve 10GiB --dir target
-
-Use whole numbers with B, KiB, MiB, GiB, or TiB. Give --scratch the
-additional space the job needs at its peak. Use unknown if you lack
-an estimate. Set --reserve to the space you want to leave free.
-Use --pending only for other writes that have yet to use disk space.
-
-The default folder is the current directory. For a missing folder,
-Shepherd checks its nearest existing parent. Use the folder
-where the job will write, including any redirected build cache.
-The check creates nothing, reserves no space, and starts no job.
-
-To watch one folder, run watch in your own terminal outside a session.
-Choose a folder that exists, a positive reserve, and a larger recovery
-threshold. The daemon samples once a minute. Needs you shows one item
-below the reserve. Two readings at or above --recover close it. Dismiss
-hides it for this incident. Run pause to stop and forget the watch.
-Vapor never deletes files to make room.
-
-Check exit codes
-  0   Fits
-  1   Short of space
-  2   Invalid arguments
-  3   Unknown estimate or unavailable volume";
-
 #[derive(Debug, Eq, PartialEq)]
 pub(super) enum Action {
     Help,
+    Mission(Vec<String>),
     Monitor {
         action: DiskAction,
         json: bool,
@@ -63,8 +31,16 @@ pub(super) fn parse(mut args: impl Iterator<Item = String>) -> Result<Action, St
     let command = args.next();
     let command = match command.as_deref() {
         None | Some("-h" | "--help") => return Ok(Action::Help),
+        Some("mission") => {
+            let rest: Vec<_> = args.collect();
+            return Ok(if rest.iter().any(|a| a == "--help" || a == "-h") {
+                Action::Help
+            } else {
+                Action::Mission(rest)
+            });
+        }
         Some(cmd @ ("check" | "watch" | "status" | "pause")) => cmd,
-        _ => return Err("Run `vapor shepherd --help` for the disk commands.".into()),
+        _ => return Err("Run `vapor shepherd --help` for the commands.".into()),
     };
     let mut recover = None;
     let mut scratch = None;
@@ -307,6 +283,9 @@ async fn monitor(action: DiskAction, json: bool) -> Result<i32, String> {
 }
 
 pub(super) async fn run(action: Action) -> Result<i32, String> {
+    if let Action::Mission(args) = action {
+        return crate::mission::shepherd(&args).await;
+    }
     if let Action::Monitor { action, json } = action {
         return monitor(action, json).await;
     }
@@ -316,7 +295,7 @@ pub(super) async fn run(action: Action) -> Result<i32, String> {
         json,
     } = action
     else {
-        println!("{HELP}");
+        print!("{}", crate::embedded_text::shepherd_help()?);
         return Ok(0);
     };
     let report = Report::read(&directory, request);

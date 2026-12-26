@@ -65,6 +65,7 @@ impl Bench {
             run_at: None,
             chat: None,
             max_workers: 4,
+            effort: None,
             models: Vec::new(),
             limit: None,
             auto_stop: None,

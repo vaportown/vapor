@@ -142,6 +142,64 @@ async fn a_mission_start_requires_the_callers_own_identity() {
     ));
 }
 
+// [missions.start-once]
+#[tokio::test]
+async fn shepherd_mission_retries_keep_the_first_schedule_and_the_persons_pause() {
+    let (_home, state) = state();
+    let (task, agent) = session(&state, "build", None).await;
+    let request = |brief: &str, model: Family, every_secs| Request::Shepherd {
+        folder: folder(&state),
+        brief: brief.into(),
+        schedule: wire::Shepherd { model, every_secs },
+    };
+    let start = request("Check the project.", Family::Sol, 7200);
+    let (_, member) = session(&state, "worker", Some(("other", Role::Worker))).await;
+    assert!(refused(&ask(&state, &member, &start).await));
+    for bad in [
+        request("", Family::Sol, 7200),
+        request("Check.", Family::Local, 7200),
+        request("Check.", Family::Sol, u64::MAX),
+    ] {
+        assert!(refused(&ask(&state, &agent, &bad).await));
+    }
+    assert!(read(&state, &[], &[]).is_empty());
+    let (lost, retry) = tokio::join!(send(&state, &agent, &start), ask(&state, &agent, &start));
+    assert_eq!(lost.status(), StatusCode::OK);
+    let Said::Mission { mission } = retry else {
+        panic!("{retry:?}")
+    };
+    let m = mission.mission;
+    assert_eq!(log(&state, &m.id)[0].author, Author::Agent(task));
+    assert_eq!(m.status, Status::Active);
+    assert_eq!(m.title, "Shepherd");
+    assert_eq!(m.max_workers, 1);
+    assert_eq!(m.run_at, Some(m.created));
+    assert_eq!(m.check_at, m.run_at);
+    assert_eq!(m.every_secs, Some(7200));
+    assert_eq!(m.models, [Family::Sol]);
+    assert_eq!(m.effort, Some(vapor_proto::home::Effort::Low));
+    assert_eq!(
+        mission_choice(&state, &m),
+        Started::new(Family::Sol, m.effort)
+    );
+    let pause = Request::Set {
+        mission: Some(m.id.clone()),
+        act: MissionAct::Pause,
+    };
+    assert!(refused(&ask(&state, &agent, &pause).await));
+    assert!(!refused(&ask(&state, "person", &pause).await));
+    let second = request("A different check.", Family::Neon, 3600);
+    let Said::Mission { mission } = ask(&state, "person", &second).await else {
+        panic!()
+    };
+    assert_eq!(mission.mission.id, m.id);
+    assert_eq!(mission.mission.brief, m.brief);
+    assert_eq!(mission.mission.models, m.models);
+    assert_eq!(mission.mission.every_secs, m.every_secs);
+    assert_eq!(mission.mission.status, Status::Paused);
+    assert_eq!(read(&state, &[], &[]).len(), 1);
+}
+
 // [missions.start-once] Losing the first response must not start more work, including
 // after the person has paused the mission or changed the brief.
 #[tokio::test]
@@ -937,6 +995,7 @@ fn the_screen_gets_the_start_of_each_line_and_a_name_for_who_wrote_it() {
         run_at: None,
         chat: None,
         max_workers: 4,
+        effort: None,
         models: Vec::new(),
         limit: None,
         auto_stop: None,

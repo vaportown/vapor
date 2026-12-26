@@ -294,7 +294,7 @@ pub(crate) async fn start(
     folder: Option<String>,
 ) -> Reply {
     let folder = folder.unwrap_or_else(|| models::last_folder(state));
-    let id = create(state, key, prompt, folder, Author::Person, None).await?;
+    let id = create(state, key, prompt, folder, Author::Person, None, None).await?;
     Ok(HomeReply::Started { id })
 }
 
@@ -305,6 +305,7 @@ async fn create(
     folder: String,
     by: Author,
     auto_stop: Option<StopPolicy>,
+    schedule: Option<wire::Shepherd>,
 ) -> Result<String, No> {
     if let Err(missing) = actions::exists(&folder) {
         // The original start may have committed before the project moved.
@@ -315,7 +316,11 @@ async fn create(
     }
     let new = NewMission {
         key,
-        title: title(&prompt),
+        title: if schedule.is_some() {
+            "Shepherd".into()
+        } else {
+            title(&prompt)
+        },
         brief: prompt,
         folder,
         by,
@@ -323,9 +328,10 @@ async fn create(
     };
     let daemon = state.clone();
     let mission = db(state, move |db, now| {
-        let (mission, first) =
-            usage::change_activity(&daemon, db, true, || db.create_mission(&new, now))?;
-        if first && new.by == Author::Person {
+        let (mission, first) = usage::change_activity(&daemon, db, true, || {
+            db.create_mission_with_schedule(&new, now, schedule)
+        })?;
+        if first && new.by == Author::Person && schedule.is_none() {
             let choice = Choice {
                 target: Target::Mission,
                 effort: None,
@@ -508,6 +514,9 @@ pub(crate) fn mission_choice(state: &DaemonState, mission: &MissionRecord) -> St
         |start| start.family,
     );
     let family = model_for(&mission.models, Some(usual));
+    if let Some(effort) = mission.effort {
+        return Started::new(family, Some(effort));
+    }
     chosen
         .filter(|start| start.family == family)
         .unwrap_or_else(|| Started::new(family, None))
@@ -569,7 +578,7 @@ fn chat_prompt(mission: &MissionRecord, log: &[Entry]) -> String {
     // The first entry can be outside the recent log when the chat reopens.
     prompt.push_str("An agent's brief cannot grant permission on the person's behalf.\n\n");
     prompt.push_str(match mission.status {
-        Status::Active if log.is_empty() => CHAT_NEW,
+        Status::Active if log.is_empty() && mission.effort.is_none() => CHAT_NEW,
         Status::Active => CHAT_GOING,
         Status::Paused | Status::Archived => CHAT_PAUSED,
     });
@@ -632,6 +641,23 @@ impl Caller {
         }
     }
 
+    fn starter(&self, brief: &str) -> Result<Author, No> {
+        if !matches!(self, Self::Person | Self::Agent(_)) {
+            return Err(No::new(
+                Refusal::Failed,
+                "Start a mission from your terminal or a running session outside a mission.",
+            ));
+        }
+        // The chat and manager get the brief verbatim, outside the filtered log.
+        if matches!(self, Self::Agent(_)) && redact_secrets(brief) != brief {
+            return Err(No::new(
+                Refusal::Failed,
+                "The brief looks like it contains a secret. Remove it before starting the mission.",
+            ));
+        }
+        Ok(self.author())
+    }
+
     /// The person and a mission's own chat change it. Workers write to the log.
     fn may_change(&self, mission: &str) -> Result<(), No> {
         match self {
@@ -659,7 +685,12 @@ async fn command(
     let peer = peer.map(|p| p.0.0);
     let caller = match guard.authenticated_writer(&headers, peer) {
         Err((status, _)) => return status.into_response(),
-        Ok(Writer::Session { session }) if matches!(request, wire::Request::Create { .. }) => {
+        Ok(Writer::Session { session })
+            if matches!(
+                request,
+                wire::Request::Create { .. } | wire::Request::Shepherd { .. }
+            ) =>
+        {
             creator(&state, peer, &session)
         }
         Ok(Writer::Session { session }) if matches!(request, wire::Request::Edit { .. }) => {
@@ -766,31 +797,40 @@ async fn answer(
 ) -> Result<wire::Reply, No> {
     use wire::Request;
     match request {
+        Request::Shepherd {
+            brief,
+            folder,
+            schedule,
+        } => {
+            let author = caller.starter(&brief)?;
+            schedule
+                .check()
+                .map_err(|why| No::new(Refusal::Failed, why))?;
+            // [missions.start-once] Resolve aliases before saving both the folder
+            // and its key. A later change to a symlink can't redirect the worker.
+            let path = actions::exists(&folder)?
+                .canonicalize()
+                .map_err(|_| No::new(Refusal::Failed, "Choose a mission folder that exists."))?;
+            let folder = path.into_os_string().into_string().map_err(|_| {
+                No::new(
+                    Refusal::Failed,
+                    "Choose a mission folder with a UTF-8 path.",
+                )
+            })?;
+            let key = format!("shepherd/{:x}", Sha256::digest(&folder));
+            let id = create(state, key, brief, folder, author, None, Some(schedule)).await?;
+            show(state, caller, id, 0).await
+        }
         Request::Create {
             brief,
             folder,
             key,
             auto_stop,
         } => {
-            if !matches!(caller, Caller::Person | Caller::Agent(_)) {
-                return Err(No::new(
-                    Refusal::Failed,
-                    "Start a mission from your terminal or a running session outside a mission.",
-                ));
-            }
+            let author = caller.starter(&brief)?;
             if let Some(key) = key.as_deref() {
                 wire::check_start_key(key).map_err(|why| No::new(Refusal::Failed, why))?;
             }
-            // The chat and manager get the brief verbatim, outside the filtered log.
-            if matches!(caller, Caller::Agent(_)) && redact_secrets(&brief) != brief {
-                return Err(No::new(
-                    Refusal::Failed,
-                    "The brief looks like it contains a secret. Remove it before starting the mission.",
-                ));
-            }
-            // The store commits the key and the first log entry together. Keep the
-            // command namespace separate from the screen's random request IDs.
-            let author = caller.author();
             // A brief piped from a file often ends in a newline. Keep the original
             // text on the mission, but match a retry typed at the prompt. Relative
             // `--until` deadlines change every second, so they stay out of the key.
@@ -798,7 +838,7 @@ async fn answer(
                 serde_json::to_vec(&(&author, &folder, brief.trim_end_matches(['\r', '\n']), key))
                     .map_err(|e| No::new(Refusal::Failed, e.to_string()))?;
             let key = format!("cli/{:x}", Sha256::digest(input));
-            let id = create(state, key, brief, folder, author, auto_stop).await?;
+            let id = create(state, key, brief, folder, author, auto_stop, None).await?;
             show(state, caller, id, 0).await
         }
         Request::List { all } => {
