@@ -41,7 +41,7 @@ mission until its brief is met.
                      [--every 1d [--next 2026-12-24T09:00:00-04:00] | --every off]
                      [--until-done [--max-checks N|off] [--until 6h|off] | --keep-going]
                      [--workers N] [--models opus,sol | --models all]
-                     [--limit 500 | --limit off]
+                     [--limit 500 | --limit off] [--json]
   vapor mission pause|resume|archive|reopen [MISSION]
 
 You or an agent in a regular Vapor session can start a mission. A mission's own chat and
@@ -210,7 +210,7 @@ fn parse(
         "edit" => {
             let args = Args::read(
                 rest,
-                &["--brief-stdin", "--until-done", "--keep-going"],
+                &["--brief-stdin", "--until-done", "--keep-going", "--json"],
                 &[
                     "--title",
                     "--folder",
@@ -223,6 +223,7 @@ fn parse(
                     "--until",
                 ],
             )?;
+            json = args.has("--json");
             let brief = args.has("--brief-stdin").then(&read).transpose()?;
             Request::Edit {
                 mission: args.mission(),

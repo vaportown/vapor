@@ -204,6 +204,13 @@ fn every_log_entry_has_its_own_key() {
 #[test]
 fn a_mission_edit_receipt_names_the_request_and_its_status_command() {
     let edit = request(&["edit", "docs", "--workers", "1"]);
+    assert_eq!(
+        plan(&["edit", "docs", "--workers", "1", "--json"], ""),
+        Ok(Plan::Send {
+            request: edit.clone(),
+            json: true,
+        })
+    );
     let receipt = Reply::Proposed {
         mission: "docs".into(),
         notification: "request-id".into(),
