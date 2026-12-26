@@ -2,7 +2,7 @@
 
 The [release page](https://github.com/vaportown/vapor/releases) describes the versions before 0.8.0.
 
-## 0.8.6
+## 0.8.7
 
 - **Review mission edits in Needs you.** A session outside a mission can propose changes to its title, brief, schedule, or worker count. Check the changed lines and choose Allow once or Reject. An approval covers that edit alone.
 - **Return to a waiting question in Rex.** On macOS, Vapor can bring its open screen forward after six seconds without input in the session that asked. It highlights the request without choosing an answer. Turn this off with `vapor settings focus-needs off`.
