@@ -11,6 +11,7 @@
 //! record, so each feed looks for itself, and only at the sessions in view.
 
 pub(crate) mod actions;
+pub(crate) mod disk;
 mod feed;
 mod live;
 pub(crate) mod missions;
@@ -41,6 +42,7 @@ pub(crate) struct Signal {
     wake: tokio::sync::watch::Sender<u64>,
     looks: recent::Looks,
     sights: live::Sights,
+    disk: disk::Monitor,
 }
 
 impl Signal {
@@ -132,6 +134,7 @@ async fn act(
 
 pub(crate) async fn carry_out(state: &DaemonState, request: HomeRequest) -> HomeReply {
     let result = match request {
+        HomeRequest::DiskWatch { action } => disk::act(state, action).await,
         HomeRequest::Start {
             key,
             prompt,

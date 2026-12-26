@@ -1403,7 +1403,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
         Command::Trail(args) => crate::trail::run(args).await,
         Command::Event(args) => crate::event_cli::run(&args).await,
         Command::Notification(args) => crate::notification_cli::run(&args).await,
-        Command::Shepherd(action) => shepherd::run(action),
+        Command::Shepherd(action) => shepherd::run(action).await,
         Command::Presence(args) => Ok(crate::presence_cli::run("presence", &args)),
         Command::Attention(args) => Ok(crate::presence_cli::run("attention", &args)),
         Command::Ask(args) => crate::notification_cli::run_ask(&args).await,

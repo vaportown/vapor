@@ -6,6 +6,7 @@
 //! computer.
 
 mod chapter_segments;
+pub mod disk_watch;
 pub mod events;
 pub mod harness_health;
 pub mod harness_quota_history;

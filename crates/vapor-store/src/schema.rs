@@ -9,13 +9,14 @@ use sha2::{Digest, Sha256};
 use std::sync::OnceLock;
 
 /// In the order they run. Each one can run again on a database that has its tables.
-const SCRIPTS: [&str; 16] = [
+const SCRIPTS: [&str; 17] = [
     include_str!("schema.sql"),
     include_str!("session_input.sql"),
     include_str!("missions.sql"),
     include_str!("events.sql"),
     include_str!("landings.sql"),
     include_str!("notifications.sql"),
+    include_str!("disk_watch.sql"),
     include_str!("definitions.sql"),
     include_str!("harness_health.sql"),
     include_str!("harness_quota_history.sql"),

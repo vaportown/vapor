@@ -161,6 +161,10 @@ USAGE:
       Revoke saved recoveries and stop recording new ones.
   vapor shepherd check --scratch <size|unknown> --reserve <size> [--pending <size>] [--dir <folder>] [--json]
       Check disk space before a job. Use sizes such as 512MiB or 2GiB.
+  vapor shepherd watch --reserve <size> --recover <size> [--dir <folder>] [--json]
+      Watch one folder for low disk space. Choose a recovery threshold above the reserve.
+  vapor shepherd status [--json]          See your watch and its last reading
+  vapor shepherd pause [--json]           Stop and forget the watch
   vapor bug [--json]                      Print a link to a GitHub issue draft
   vapor doctor [--json]                   Check services, logins, and settings files
   vapor doctor codex [--json]              Check for the Codex helper without running it

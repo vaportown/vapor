@@ -352,11 +352,12 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "shepherd",
-        description: "Check disk space before a job",
-        subcommands: &["check"],
+        description: "Check disk space or watch one folder",
+        subcommands: &["check", "watch", "status", "pause"],
         flags: &[
             "--scratch",
             "--reserve",
+            "--recover",
             "--pending",
             "--dir",
             "--json",
