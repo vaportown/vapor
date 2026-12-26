@@ -457,7 +457,7 @@ async fn vapor_makes_one_group_and_finds_it_again_by_its_id() {
 async fn a_group_whose_answer_was_lost_is_found_and_not_made_again() {
     let fake = FakeRex::new();
     let state = fake.daemon();
-    let mine = json!({"id": "s-9", "name": "Sessions"});
+    let mine = json!({"id": "s-9", "name": "◎ Sessions"});
     let first = fake.serve(json!([mine]), |_| None);
     until(&state, Rex::Connected).await;
     let no = open(&state, new_pane("one")).await.unwrap_err();
@@ -465,12 +465,57 @@ async fn a_group_whose_answer_was_lost_is_found_and_not_made_again() {
     assert_eq!(runs(&list(&first)), ["group"]);
     until(&state, Rex::Connecting).await;
     // Rex did make it. The person's own group of that name was there before.
-    let rex = fake.serve(json!([mine, {"id": "s-10", "name": "Sessions"}]), willing);
+    let rex = fake.serve(
+        json!([
+            mine, {"id": "s-11", "name": "Sessions"}, {"id": "s-10", "name": "◎ Sessions"}
+        ]),
+        willing,
+    );
     until(&state, Rex::Connected).await;
     open(&state, new_pane("one")).await.unwrap();
     let asked = list(&rex);
     assert_eq!(runs(&asked), ["open"]);
     assert_eq!(asked[0]["group"], "s-10");
+}
+
+// [sessions.rex-untouched]
+#[tokio::test]
+async fn a_restart_recovers_a_pending_group_from_before_icons_and_tidies_only_its_own() {
+    let fake = FakeRex::new();
+    let file = marks_file(fake.home.path());
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(
+        &file,
+        r#"{"sessions":{"asked":{"key":"old","before":["mine"]}}}"#,
+    )
+    .unwrap();
+    let state = fake.daemon();
+    let rex = fake.serve(
+        json!([
+            {"id": "mine", "name": "◎ Sessions", "tabs": [tab("w-1", "b-1")]},
+            {"id": "ours", "name": "Sessions"}
+        ]),
+        |ask| {
+            let mut reply = willing(ask)?;
+            if ask["run"] == "open" {
+                reply["layout"] = json!({"groups": [
+                    {"id":"ours", "name":"◎ Sessions", "tabs":[tab("w-2", "b-2")]},
+                    {"id":"mine", "name":"◎ Sessions", "tabs":[tab("w-1", "b-1")]}
+                ]});
+            }
+            Some(reply)
+        },
+    );
+    until(&state, Rex::Connected).await;
+    open(&state, new_pane("one")).await.unwrap();
+    reported(&state, || layout(&state).unwrap().pane("b-2").is_some()).await;
+    close(&state, "b-1").await.unwrap();
+    close(&state, "b-2").await.unwrap();
+    let asked = list(&rex);
+    assert_eq!(runs(&asked), ["open", "close", "close"]);
+    assert_eq!(asked[0]["group"], "ours");
+    assert_eq!(asked[1]["tidy"], false);
+    assert_eq!(asked[2]["tidy"], true);
 }
 
 #[tokio::test]

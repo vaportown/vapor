@@ -232,6 +232,8 @@ def another_terminal(home):
 
     types(home, elsewhere)
     wrong.tries("Rex shows the screen", home.front, "Describe the work", vapor=True)
+    names = [name for _, name, _ in app.tree()]
+    home.check(names[:2] == ["≋ Vapor", "◎ Sessions"], f"Rex lists the groups as {names}")
     app.show(*place)
     wrong.tries("its shell is back again", ready, app)
 
@@ -263,7 +265,7 @@ def rex_is_closed(home):
     began = time.monotonic()
     shell.stdin.write(b"vapor claude 'Sort the shelves'\n")
     shell.stdin.flush()
-    until(lambda: 'in the group "Sessions". Open Rex to see it.' in home.log("terminal"), lambda: f"the terminal says {home.log('terminal')!r}", 40)
+    until(lambda: 'in the group "◎ Sessions". Open Rex to see it.' in home.log("terminal"), lambda: f"the terminal says {home.log('terminal')!r}", 40)
     home.say(f"its line comes after {time.monotonic() - began:.1f} s")
     home.picture("terminal", shown.read_text(errors="replace"))
     home.app = window(home, *home.window[:2])

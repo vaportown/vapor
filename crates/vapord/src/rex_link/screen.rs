@@ -154,6 +154,7 @@ async fn open(state: &DaemonState, instead: Option<String>) -> Result<String, No
         now.marks.pane.asked.clone().unwrap_or_else(|| Asked {
             key: random(),
             before: panes.map(|pane| pane.block.clone()).collect(),
+            label: None,
         })
     };
     let pane = NewPane {
