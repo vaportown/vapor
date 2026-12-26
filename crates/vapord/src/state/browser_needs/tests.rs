@@ -237,6 +237,14 @@ async fn ordering_and_poll_failure_never_hide_an_open_terminal_request() {
     assert_eq!(displayed["kind"], "handoff");
     assert_eq!(displayed["request_id"], "b".repeat(64));
     assert_eq!(displayed["count"], 3);
+    assert_eq!(
+        state.browser_step(&task),
+        Some((
+            "b".repeat(64),
+            "Continue in Vapor Browser. 3 steps pending.".into(),
+            3
+        ))
+    );
     assert_eq!(rows(&state, false).len(), 1);
 
     let ask = TaskAttention {

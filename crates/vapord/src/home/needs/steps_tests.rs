@@ -10,7 +10,9 @@ use std::sync::{Arc, Mutex};
 use vapor_proto::home::Rex;
 
 /// A program that answers for Vapor Browser, and what it was asked.
-async fn browser(answer: fn(&Value) -> Value) -> (u16, Arc<Mutex<Vec<Value>>>) {
+async fn browser(
+    answer: impl Fn(&Value) -> Value + Clone + Send + Sync + 'static,
+) -> (u16, Arc<Mutex<Vec<Value>>>) {
     let asked = Arc::<Mutex<Vec<Value>>>::default();
     let heard = asked.clone();
     let rpc = async move |Json(ask): Json<Value>| {
@@ -99,6 +101,26 @@ async fn a_step_in_the_browser_opens_for_its_own_item_and_the_item_stays_until_i
 
     state.browser_fixture(false).await;
     assert!(read(&state).is_empty());
+}
+
+// [queue.changed]
+#[tokio::test]
+async fn the_browser_must_confirm_that_it_showed_the_page() {
+    for reply in [json!({"ok":true}), json!({"ok":true, "data":false})] {
+        let state = daemon();
+        state.browser_fixture(true).await;
+        let (item, _) = only(&state);
+        let (port, _) = browser(move |ask| {
+            if ask.get("sessionNeeds").is_some() {
+                json!({"ok":true, "data":[]})
+            } else {
+                reply.clone()
+            }
+        })
+        .await;
+        state.browser_stand_in(port);
+        assert_eq!(press(&state, &item, OPEN).await, Err(changed()));
+    }
 }
 
 // [queue.changed]

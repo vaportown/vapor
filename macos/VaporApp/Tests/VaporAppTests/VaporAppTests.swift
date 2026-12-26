@@ -208,6 +208,32 @@ final class VaporAppTests: XCTestCase {
 
     // MARK: Notification Coordinator
 
+    // [queue.next] [queue.changed]
+    func testBrowserStepReplacesAnEarlierBannerEvenWhileRexIsVisible() {
+        let deliverer = RecordingDeliverer()
+        let coordinator = NotificationCoordinator(deliverer: deliverer)
+        func show(_ items: [Need], inRex: Bool = false) {
+            _ = coordinator.process(needs: items, connection: .connected(rex: .connected),
+                                    isPopoverVisible: false, isRexFrontmost: inRex)
+        }
+        func step(_ revision: String) -> Need {
+            Need(id: "garden", kind: .signIn, from: "Read the report", session: "tab",
+                 text: "Select an element in Vapor Browser.",
+                 reply: .one([Answer(id: "open", label: "Open browser", opens: true)]), seen: revision)
+        }
+        show([])
+        show([step("a")])
+        XCTAssertEqual(deliverer.delivered.first?.subtitle, "Needs you in Vapor Browser")
+        show([step("b")], inRex: true)
+        XCTAssertEqual(deliverer.removed, [["vapor.need.garden"]])
+        show([step("b")])
+        XCTAssertEqual(deliverer.delivered.count, 1)
+        show([step("c")])
+        XCTAssertEqual(deliverer.delivered.count, 2)
+        let login = Need(id: "login", kind: .signIn, from: "Work", text: "Sign in again.")
+        XCTAssertEqual(NotificationCoordinator.makePayload(for: login).subtitle, "Needs sign-in")
+    }
+
     func testNotificationsDeduplicateSuppressAndClearResolved() {
         let deliverer = RecordingDeliverer()
         let coordinator = NotificationCoordinator(deliverer: deliverer)

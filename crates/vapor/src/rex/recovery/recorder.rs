@@ -332,11 +332,7 @@ fn checkpoint(owner: &Owner, client: &Client, state: Activity) -> Option<Checkpo
     };
     let mut options = client.options.clone();
     if !state.approved {
-        options.permissions = "off".into();
-        options.native_review = false;
-        options.launch_questions = false;
-        options.retries = false;
-        options.followup = false;
+        options.turn_off_approvals();
     }
     let item = Checkpoint {
         generation: owner.settings.generation.clone(),
@@ -409,7 +405,10 @@ mod tests {
                 account: AccountId("claude:a".into()),
                 provider: ProviderKind::Claude,
                 profile,
-                options: Options::default(),
+                options: Options {
+                    permissions: "no-copy:fixed-auto".into(),
+                    ..Options::default()
+                },
                 claude: Some(ID.into()),
             };
             let (tx, rx) = mpsc::channel();
@@ -419,7 +418,7 @@ mod tests {
             tx.send(Change::Client(1, Some(Box::new(client)))).unwrap();
             assert_eq!(ready.recv(), Ok((1, child.id(), ID.to_owned())));
             let mut saved = store.get(&reference(&session));
-            assert!(saved.is_some());
+            assert_eq!(saved.as_ref().unwrap().options.permissions, "no-copy:off");
             let earlier = |task_id: &str| {
                 let subject = vapor_proto::session_approval::Subject {
                     host_id: "here".into(),

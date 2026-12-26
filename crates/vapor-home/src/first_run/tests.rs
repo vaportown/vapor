@@ -213,6 +213,26 @@ fn on_a_phone_everything_to_press_has_space_under_it() {
     }
 }
 
+// [screen.foot]
+#[test]
+fn the_first_login_points_to_individual_choices_and_help() {
+    let home = sample::first_run();
+    let mut part = FirstRun::showing(here(SignedIn, SignedIn, NotInstalled));
+    for width in [30, 40, 80] {
+        let words = foot(&part, &home, width);
+        assert!(
+            words.contains("↑↓") && words.contains("? keys") && words.ends_with("add"),
+            "{words}"
+        );
+    }
+    assert_eq!(
+        part.tap(&Tap("help".into()), &home, &WIDE),
+        Did::And(Then::Keys)
+    );
+    assert_eq!(part.key(Key::plain(Code::Down), &home, &WIDE), Did::Done);
+    assert!(foot(&part, &home, 40).ends_with("add"));
+}
+
 #[test]
 fn tab_goes_around_and_leaves_a_single_button_to_the_prompt() {
     let home = sample::first_run();

@@ -454,24 +454,23 @@ pub(crate) const fn stops(need: &Need) -> bool {
     matches!(need.kind, Permission | Question | SignIn)
 }
 
-/// The same in words, and in fewer letters.
-const fn name(kind: NeedKind) -> (&'static str, &'static str) {
-    match kind {
-        NeedKind::Permission => ("permission", "perm"),
-        NeedKind::Question => ("question", "ask"),
-        NeedKind::SignIn => ("sign-in", "sign-in"),
-        NeedKind::Usage => ("usage", "usage"),
-        NeedKind::Review => ("to look at", "to look at"),
-    }
+/// Browser steps share the sign-in wire kind with older screens.
+/// The session's open action distinguishes them, even if its label changes.
+fn browser(need: &Need) -> bool {
+    need.kind == NeedKind::SignIn
+        && need.session.is_some()
+        && matches!(&need.reply, Reply::One { answers }
+            if answers.iter().any(|answer| answer.opens && answer.id == "open"))
 }
 
 /// The same for the foot, which has more room.
-pub(crate) const fn called(need: &Need) -> &'static str {
+pub(crate) fn called(need: &Need) -> &'static str {
     match need.kind {
         _ if need.failed => "Problem",
         NeedKind::Permission if need.care => "High-risk permission",
         NeedKind::Permission => "Permission",
         NeedKind::Question => "Question",
+        NeedKind::SignIn if browser(need) => "Browser",
         NeedKind::SignIn => "Sign-in",
         NeedKind::Usage => "Usage",
         NeedKind::Review => "To look at",
@@ -482,16 +481,20 @@ pub(crate) const fn called(need: &Need) -> &'static str {
 /// kinds, the others count together, such as `3 more`.
 fn kinds(items: &[&Need], short: bool, most: usize) -> String {
     let all = [
-        NeedKind::Permission,
-        NeedKind::Question,
-        NeedKind::SignIn,
-        NeedKind::Usage,
-        NeedKind::Review,
+        (NeedKind::Permission, false, "permission", "perm"),
+        (NeedKind::Question, false, "question", "ask"),
+        (NeedKind::SignIn, false, "sign-in", "sign-in"),
+        (NeedKind::SignIn, true, "browser step", "step"),
+        (NeedKind::Usage, false, "usage", "usage"),
+        (NeedKind::Review, false, "to look at", "to look at"),
     ];
     let mut rest = items.len();
-    let counts = all.into_iter().filter_map(|kind| {
-        let count = items.iter().filter(|need| need.kind == kind).count();
-        let word = if short { name(kind).1 } else { name(kind).0 };
+    let counts = all.into_iter().filter_map(|(kind, step, full, brief)| {
+        let count = items
+            .iter()
+            .filter(|need| need.kind == kind && browser(need) == step)
+            .count();
+        let word = if short { brief } else { full };
         let many = count > 1 && !matches!(kind, NeedKind::Usage | NeedKind::Review);
         (count > 0).then(|| {
             (

@@ -23,7 +23,7 @@ const EVERYWHERE: &[Does] = &[
     ("← →", "← →", "choose, open, close"),
     ("↵", "Enter", "do what the row says"),
     ("Esc", "Esc", "go one step back"),
-    ("/", "/", "search the sessions"),
+    ("^F", "Ctrl+F", "search the sessions"),
     ("?", "?", "show these keys"),
 ];
 
@@ -266,6 +266,19 @@ mod tests {
         let frame = page(main.width, rows, rows >= 38, true).place_in(main, rows, scroll);
         let text = Canvas::new(&frame, rows, &Theme::default()).grid.text();
         (text, frame.thumbs.is_empty())
+    }
+
+    // [sessions.search]
+    #[test]
+    fn the_search_shortcut_works_from_the_prompt_too() {
+        for (cols, shortcut) in [(30, "^F"), (80, "Ctrl+F")] {
+            let (text, _) = drawn(cols, 25, &mut Scroll::default());
+            let row = text
+                .lines()
+                .find(|row| row.contains("search the sessions"))
+                .unwrap();
+            assert!(row.contains(shortcut), "{row}");
+        }
     }
 
     #[test]

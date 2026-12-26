@@ -73,7 +73,7 @@ public final class NotificationCoordinator {
     private let deliverer: NotificationDelivering
     private var seeded = false
     private var seenKeys: Set<SeenKey> = []
-    private var deliveredByNeedID: [String: String] = [:]
+    private var delivered: [SeenKey: String] = [:]
 
     public init(deliverer: NotificationDelivering) {
         self.deliverer = deliverer
@@ -120,43 +120,26 @@ public final class NotificationCoordinator {
             )
         }
 
-        let activeIDs = Set(needs.map(\.id))
-        let resolvedIdentifiers = deliveredByNeedID.compactMap { needID, identifier in
-            activeIDs.contains(needID) ? nil : identifier
+        // [queue.changed] A new question can reuse the same session and notification ID.
+        // A visible replacement overwrites the banner. A suppressed one must retire it.
+        let active = Set(needs.map { SeenKey(id: $0.id, seen: $0.seen) })
+        var fresh = seeded && !isPopoverVisible && !isRexFrontmost ? active.subtracting(seenKeys) : []
+        let replacing = Set(fresh.map(\.id))
+        let stale = delivered.keys.filter { !active.contains($0) }
+        let removed = stale.compactMap { key -> String? in
+            let identifier = delivered.removeValue(forKey: key)
+            return replacing.contains(key.id) ? nil : identifier
         }
-        if !resolvedIdentifiers.isEmpty {
-            for needID in deliveredByNeedID.keys where !activeIDs.contains(needID) {
-                deliveredByNeedID.removeValue(forKey: needID)
-            }
-            deliverer.removeDelivered(identifiers: resolvedIdentifiers)
+        if !removed.isEmpty {
+            deliverer.removeDelivered(identifiers: removed)
         }
-
-        if !seeded {
-            seeded = true
-            for need in needs {
-                seenKeys.insert(SeenKey(id: need.id, seen: need.seen))
-            }
-            return BadgeState(
-                blockingCount: blockingCount,
-                reviewCount: reviewCount,
-                failedCount: failedCount,
-                connection: connection
-            )
-        }
-
-        // Prune keys for items that disappeared so a future update with the same ID can notify again.
-        seenKeys = seenKeys.filter { activeIDs.contains($0.id) }
-
-        let suppressBanners = isPopoverVisible || isRexFrontmost
+        seenKeys = active
+        seeded = true
         for need in needs {
             let key = SeenKey(id: need.id, seen: need.seen)
-            guard !seenKeys.contains(key) else { continue }
-            seenKeys.insert(key)
-            if suppressBanners {
-                continue
-            }
+            guard fresh.remove(key) != nil else { continue }
             let payload = Self.makePayload(for: need)
-            deliveredByNeedID[need.id] = payload.identifier
+            delivered[key] = payload.identifier
             deliverer.deliver(payload)
         }
 
@@ -176,7 +159,12 @@ public final class NotificationCoordinator {
         case .question:
             subtitle = "Needs an answer"
         case .signIn:
-            subtitle = "Needs sign-in"
+            if need.session != nil, case .one(let answers) = need.reply,
+               answers.contains(where: { $0.opens && $0.id == "open" }) {
+                subtitle = "Needs you in Vapor Browser"
+            } else {
+                subtitle = "Needs sign-in"
+            }
         case .usage:
             subtitle = "Usage limit reached"
         case .review:

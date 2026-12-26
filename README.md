@@ -43,7 +43,7 @@ For [OpenCode](docs/opencode.md), run `vapor opencode` to set up Ollama or OpenR
 
 ## Add your logins
 
-Run `vapor` in your project folder, or use the command the installer printed if your shell finds another copy. Vapor shows which clients are signed in. Press Enter to add those logins or sign in to a client. Adding a login starts a service that runs while you are logged in to the computer.
+Run `vapor` in your project folder, or use the command the installer printed if your shell finds another copy. Press Enter to add the logins Vapor found. To add one, press Down to choose a client, then Enter. Adding a login starts a service that runs while you are logged in to the computer.
 
 After you add a login, review [what Vapor does by itself](docs/settings.md). If the choices are out of view, Enter shows them. Press Enter on **Keep these** to save them. To change them later, open **Settings** under **Usage** or run `vapor settings` outside an agent session.
 
@@ -68,6 +68,14 @@ To allow switches between logins of the same client while keeping a session from
 In a [source build](#build-from-source), press `?` at an empty prompt, then Ctrl+B to open a GitHub issue draft. From a shell, `vapor bug` prints the link even if the service won’t start. The link includes the Vapor version, operating system, and architecture. On 0.8.5, [open an issue on GitHub](https://github.com/vaportown/vapor/issues/new). Review the public text before you submit it. [Report security problems privately](https://github.com/vaportown/vapor/security/policy).
 
 ## Start a session
+
+Try a question about the project you’re in. Type this at the Vapor prompt and press Enter.
+
+```text
+How do I run one test here? Show me the command without running it or editing files.
+```
+
+The agent starts in its own pane. Press Enter on “Started” to see the answer. To find it later, press Ctrl+F and search for a word in its title or a chapter. Press `?` at an empty prompt to see the keys.
 
 Run `vapor` in your project folder. An empty prompt takes that folder. From your home folder, the prompt keeps the last one you used. The heading above the prompt names the client, model, and effort that Enter will use, and the login that takes the session with what it has left. While your default has no room, the heading names an equal model that has, and the prompt says why.
 
@@ -104,6 +112,10 @@ With **Approve routine permissions** on, the client's own review, a fixed rule, 
 A session in plan mode or a read-only sandbox stays there on every login and client. Vapor leaves its requests to you until you switch the mode.
 
 Run `vapor codex --approvals off` to review requests yourself in one session. To [turn off automatic approvals](docs/settings.md) across sessions, run `vapor settings approve-permissions off`.
+
+### Finish a step in Browser
+
+On a Mac with [Vapor Browser](https://vapor.town/browser#example), choose **Open browser** under **Needs you**. This brings the window forward on the Mac running Browser. Check the profile and site before you type. Choose **Return to agent** after signing in, or **Send selection** after picking an element. The request stays in Vapor until you finish or cancel.
 
 ### At a usage limit
 

@@ -545,6 +545,8 @@ enum Miss {
 pub(crate) struct Link {
     rex: watch::Sender<Rex>,
     now: Mutex<Now>,
+    /// Only starting and stopping the helper wait for a process launch.
+    starting: Mutex<()>,
     /// Held while Vapor looks for its screen or opens it.
     screen_turn: tokio::sync::Mutex<()>,
 }
@@ -588,6 +590,7 @@ impl Default for Link {
         Self {
             rex: watch::Sender::new(Rex::Connecting),
             now: Mutex::default(),
+            starting: Mutex::default(),
             screen_turn: tokio::sync::Mutex::default(),
         }
     }
@@ -626,6 +629,22 @@ fn locked<T>(it: &Mutex<T>) -> MutexGuard<'_, T> {
 impl Link {
     fn now(&self) -> MutexGuard<'_, Now> {
         locked(&self.now)
+    }
+
+    /// Stop only the daemon's `rex do` child. A replacement daemon must be
+    /// able to open its pipe even if this child never read the script.
+    pub(crate) fn close(&self) {
+        let program = {
+            let _start = locked(&self.starting);
+            let mut now = self.now();
+            now.hurry = None;
+            now.commands = None;
+            now.waiting.clear();
+            now.program.take()
+        };
+        if let Some(program) = program {
+            stop(&program);
+        }
     }
 
     async fn ask(&self, limit: Duration, run: &str, ask: Value) -> Result<Value, Miss> {
@@ -978,6 +997,9 @@ pub(crate) fn keep_open(state: &DaemonState) {
                 let link = state.rex_link();
                 {
                     let mut now = link.now();
+                    if now.hurry.is_none() {
+                        return;
+                    }
                     now.commands = None;
                     now.program = None;
                     now.waiting.clear();
@@ -1054,20 +1076,16 @@ impl Pause {
     }
 }
 
+fn stop(program: &Mutex<Child>) {
+    let mut rex = locked(program);
+    let _ = rex.kill();
+    let _ = rex.wait();
+}
+
 /// Runs the script once and reads what it prints until it ends.
 fn connect(state: DaemonState, find: &impl Fn() -> Option<DaemonState>) -> io::Result<Ended> {
     let program = state.rex_client().program();
     let program = program.ok_or(io::ErrorKind::NotFound)?;
-    let (tell, _) = oneshot::channel();
-    let until = time::Instant::now() + OPEN;
-    state.rex_link().now().waiting.insert(
-        0,
-        Waiting {
-            until,
-            optional: false,
-            tell,
-        },
-    );
     let pipe = named_pipe(&state.effective_home_dir())?;
     let commands = private_file::open_pipe(&pipe)?;
     let (lines, out) = io::pipe()?;
@@ -1077,6 +1095,11 @@ fn connect(state: DaemonState, find: &impl Fn() -> Option<DaemonState>) -> io::R
         json!({"id": group.id, "name": kind.name(), "label": kind.label(), "previous": previous})
     });
     // As an argument, the script would fill every list of processes.
+    let link = state.rex_link();
+    let start = locked(&link.starting);
+    if link.now().hurry.is_none() {
+        return Ok(Ended::default());
+    }
     let mut rex = Command::new(program)
         .args(["--autostart=false", "do", "-", "--all", "--args"])
         .arg(json!({"pipe": pipe, "oldest": OLDEST, "groups": groups}).to_string())
@@ -1088,15 +1111,26 @@ fn connect(state: DaemonState, find: &impl Fn() -> Option<DaemonState>) -> io::R
         .stdout(out.try_clone()?)
         .stderr(out)
         .spawn()?;
-    if let Some(mut script) = rex.stdin.take() {
-        // A Rex that doesn't take it says why, below.
-        let _ = script.write_all(SCRIPT.as_bytes());
-    }
+    let script = rex.stdin.take();
     let rex = Arc::new(Mutex::new(rex));
     {
-        let mut now = state.rex_link().now();
+        let mut now = link.now();
+        let (tell, _) = oneshot::channel();
+        now.waiting.insert(
+            0,
+            Waiting {
+                until: time::Instant::now() + OPEN,
+                optional: false,
+                tell,
+            },
+        );
         now.commands = Some(commands);
         now.program = Some(Arc::clone(&rex));
+    }
+    drop(start);
+    // The write can block. Shutdown can already kill and reap the reader.
+    if let Some(mut script) = script {
+        let _ = script.write_all(SCRIPT.as_bytes());
     }
     // The daemon has to be free to end while this waits for a line.
     drop(state);
@@ -1110,9 +1144,7 @@ fn connect(state: DaemonState, find: &impl Fn() -> Option<DaemonState>) -> io::R
             Err(_) => ended.words = line,
         }
     }
-    let mut rex = locked(&rex);
-    let _ = rex.kill();
-    let _ = rex.wait();
+    stop(&rex);
     if ended.socket.is_none() {
         ended.socket = socket_in(&ended.words);
     }
