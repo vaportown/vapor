@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! A request to the system not to sleep only because nobody touches the computer. The display
-//! may turn off, and closing a laptop's lid puts it to sleep as always. The system drops the
+//! may turn off unless requested separately. Closing a laptop's lid puts it to sleep as always. The system drops the
 //! request when the program that made it ends in any way.
 
 use std::io;
@@ -31,9 +31,22 @@ impl Power {
     }
 }
 
+#[derive(Debug)]
 pub struct IdleInhibitor(platform::Guard);
 
 impl IdleInhibitor {
+    pub const SUPPORTED: bool = cfg!(any(target_os = "linux", target_os = "macos", windows));
+    pub const DISPLAY: bool = cfg!(target_os = "macos");
+
+    /// Prevent idle sleep of the system and display. Never simulate input or
+    /// change the person's lock settings.
+    pub fn with_display() -> io::Result<Self> {
+        #[cfg(target_os = "macos")]
+        return platform::Guard::with_display().map(Self);
+        #[cfg(not(target_os = "macos"))]
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
     /// Returns only after the OS or its broker has accepted this request.
     pub fn acquire() -> io::Result<Self> {
         Self::acquire_on(Power::Any)
@@ -69,6 +82,7 @@ mod logind {
             .is_ok_and(|entries| entries.flatten().any(|entry| on_battery_at(&entry.path())))
     }
 
+    #[derive(Debug)]
     pub struct Guard {
         control: UnixStream,
         helper: Child,
@@ -171,6 +185,7 @@ mod platform {
         Threading::{POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT, REASON_CONTEXT_0},
     };
 
+    #[derive(Debug)]
     pub struct Guard(OwnedHandle);
 
     impl Guard {
@@ -214,26 +229,36 @@ mod platform {
     use std::io;
     use std::process::{Child, Command, Stdio};
 
+    const DISPLAY: &str = "-di";
+
     // Only -s is limited to AC power. -w ties either request to the daemon's lifetime.
-    fn command(power: Power, pid: u32) -> Command {
-        let flag = match power {
+    fn flag(power: Power) -> &'static str {
+        match power {
             Power::Any => "-i",
             Power::External => "-s",
-        };
+        }
+    }
+
+    fn command(flag: &str, pid: u32) -> Command {
         let mut command = Command::new("/usr/bin/caffeinate");
         command.args([flag, "-w", &pid.to_string()]);
         command
     }
 
+    #[derive(Debug)]
     pub struct Guard(Child);
 
     impl Guard {
         pub fn acquire(power: Power) -> io::Result<Self> {
-            Self::for_process(power, std::process::id())
+            Self::for_process(flag(power), std::process::id())
         }
 
-        fn for_process(power: Power, pid: u32) -> io::Result<Self> {
-            command(power, pid)
+        pub fn with_display() -> io::Result<Self> {
+            Self::for_process(DISPLAY, std::process::id())
+        }
+
+        fn for_process(flag: &str, pid: u32) -> io::Result<Self> {
+            command(flag, pid)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -260,11 +285,18 @@ mod platform {
 
         #[test]
         fn only_work_keeps_a_mac_awake_on_battery() {
-            for (power, flag) in [(Power::Any, "-i"), (Power::External, "-s")] {
-                let command = command(power, 42);
+            for (power, expected) in [(Power::Any, "-i"), (Power::External, "-s")] {
+                let command = command(flag(power), 42);
                 let args: Vec<_> = command.get_args().collect();
-                assert_eq!(args, [flag, "-w", "42"]);
+                assert_eq!(args, [expected, "-w", "42"]);
             }
+        }
+
+        #[test]
+        fn only_a_display_request_inhibits_display_sleep() {
+            let display = command(DISPLAY, 42);
+            let args: Vec<_> = display.get_args().collect();
+            assert_eq!(args, ["-di", "-w", "42"]);
         }
 
         #[test]
@@ -276,7 +308,7 @@ mod platform {
             assert_eq!(crate::process::is_alive(pid), Some(false));
 
             let mut program = Command::new("/bin/sleep").arg("600").spawn().unwrap();
-            let mut guard = Guard::for_process(Power::External, program.id()).unwrap();
+            let mut guard = Guard::for_process(flag(Power::External), program.id()).unwrap();
             assert!(guard.is_held());
             program.kill().unwrap();
             program.wait().unwrap();
@@ -290,6 +322,7 @@ mod platform {
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 mod platform {
     use std::io;
+    #[derive(Debug)]
     pub struct Guard;
     impl Guard {
         pub fn acquire(_power: super::Power) -> io::Result<Self> {

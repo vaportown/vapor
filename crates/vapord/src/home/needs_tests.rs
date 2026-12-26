@@ -872,3 +872,47 @@ async fn disk_watch_settings_belong_to_the_local_person() {
         assert_eq!(watch.is_some(), action != DiskAction::Pause);
     }
 }
+
+// [screen.person-only] [screen.foot]
+#[tokio::test]
+async fn sessions_cannot_change_the_computers_idle_behavior() {
+    use vapor_proto::home::WakeMode;
+    let state = state();
+    session(&state, "s1").await;
+    let request = HomeRequest::SetWake {
+        from: WakeMode::Automatic,
+        to: WakeMode::Unlocked,
+    };
+    for peer in [wrapper(), Peer::Unknown] {
+        let (status, _) = post(&state, peer, "person", ACT, &request).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+    // Even the person needs to turn on Keep awake first.
+    let (status, reply) = post(&state, OUTSIDE, "person", ACT, &request).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(matches!(
+        serde_json::from_slice::<HomeReply>(&reply).unwrap(),
+        HomeReply::Refused { .. }
+    ));
+    assert_eq!(crate::home::read(&state).wake.mode, WakeMode::Automatic);
+}
+
+// [screen.foot] [screen.person-only]
+#[tokio::test]
+async fn the_local_person_can_turn_both_idle_requests_on_and_off() {
+    use vapor_proto::home::WakeMode::{Automatic, Awake, Unlocked};
+    let state = state();
+    if !vapor_os::keep_awake::IdleInhibitor::DISPLAY {
+        return;
+    }
+    for (from, to) in [(Automatic, Awake), (Awake, Unlocked), (Unlocked, Automatic)] {
+        let request = HomeRequest::SetWake { from, to };
+        let (status, reply) = post(&state, OUTSIDE, "person", ACT, &request).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<HomeReply>(&reply).unwrap(),
+            HomeReply::Done
+        );
+        assert_eq!(crate::home::read(&state).wake.mode, to);
+    }
+}
