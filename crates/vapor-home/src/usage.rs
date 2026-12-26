@@ -1632,7 +1632,8 @@ impl Part for Usage {
 
     fn enter(&mut self, from: From, home: &Home, cx: &Cx) {
         match from {
-            From::Above => self.go(home, cx, 0),
+            From::Tab if self.at != Row::Last => self.find(home, cx),
+            From::Above | From::Tab => self.go(home, cx, 0),
             From::Below => self.go(home, cx, usize::MAX),
         }
     }

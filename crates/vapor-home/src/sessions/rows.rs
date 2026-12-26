@@ -9,7 +9,7 @@
 //! goes on in each session, from the first one down. With less room some titles are out of view
 //! until the highlight comes to them. Live updates leave these rows in place.
 
-use super::{GONE, Item, NONE, OUTSIDE, Row, Section, Sessions, Show, group_name};
+use super::{GONE, Item, NONE, OUTSIDE, Row, Section, Sessions, Show};
 use crate::find::{Chapters, Marked};
 use crate::fit::{self, Token};
 use crate::view::{CellWidth, Cx, Line, Piece, Stick, Tap, Tone, cut, wrap};
@@ -124,7 +124,12 @@ impl Sessions {
         // folded.
         let several = groups.len() > 1;
         let folded = |section: &Section| several && self.folded(&section.head);
-        let named = groups.iter().any(|group| !group.head.is_empty());
+        let named = groups.iter().any(|group| !group.head.is_empty())
+            && (several
+                || groups[0]
+                    .sessions
+                    .first()
+                    .is_some_and(|s| label(home, s).is_some()));
         let shown = groups.iter().filter(|group| !folded(group));
         let shown: Vec<_> = shown.flat_map(|group| &group.sessions).copied().collect();
 
@@ -198,7 +203,7 @@ impl Sessions {
         if extras.names && layout != Layout::Stops {
             draw.projects = groups
                 .iter()
-                .filter(|g| project_tone(g).is_some())
+                .filter(|g| project_tone(g, self, home).is_some())
                 .map(|g| super::group(g.sessions[0]))
                 .collect();
         }
@@ -221,7 +226,7 @@ impl Sessions {
         for group in &groups {
             let folded = folded(group);
             if named && (extras.names || folded) {
-                rows.push(self.name(group, several, cx));
+                rows.push(self.name(group, several, cx, home));
             }
             for session in group.sessions.iter().filter(|_| !folded) {
                 let line = titles.next().unwrap_or_default();
@@ -234,7 +239,7 @@ impl Sessions {
         for section in &rest {
             let folded = self.folded(&section.head);
             if !folded || extras.rest {
-                rows.push(self.name(section, true, cx));
+                rows.push(self.name(section, true, cx, home));
             }
             if !folded {
                 let mut spare = if self.open { usize::MAX } else { 0 };
@@ -286,7 +291,7 @@ impl Sessions {
 
     /// The name of a group, as Rex has it. The highlight stops there only while the group is
     /// folded, because it has nothing else to stop at then.
-    fn name(&self, section: &Section, folds: bool, cx: &Cx) -> Row {
+    fn name(&self, section: &Section, folds: bool, cx: &Cx, home: &Home) -> Row {
         let folds = folds && self.can_fold();
         let folded = folds && self.folded(&section.head);
         let count = section.sessions.len();
@@ -296,7 +301,11 @@ impl Sessions {
         } else {
             format!("{count} {word}")
         };
-        let name = Token::title(project_tone(section).unwrap_or(Tone::Dim), section.name, 8);
+        let name = Token::title(
+            project_tone(section, self, home).unwrap_or(Tone::Dim),
+            section.name,
+            8,
+        );
         let right = Token::new(Tone::Dim, right).or(1, count.to_string());
         let key = format!("head {}", section.head);
         let line = Line {
@@ -394,13 +403,22 @@ impl Sessions {
         let sign = sign.tap(format!("chapters {}", session.id));
         // A short title leaves the cells that it doesn't need to the other words.
         let group = self.whereabouts(home, session).unwrap_or_default();
+        // Reserve the sign, the age, their gaps, and at least eight title cells.
+        let phone = can_wrap && cx.narrow();
+        let limit = if phone {
+            usize::from(cx.width.saturating_sub(17)).clamp(4, 12)
+        } else {
+            12
+        };
         let mut badge = if draw.projects.contains(super::group(session)) {
             None
         } else {
-            tiles::project(session)
+            self.projects
+                .name(session, home)
+                .map(|name| tiles::project(name, limit))
         };
-        let keep = if badge.is_some() && can_wrap && cx.width < 40 {
-            18
+        let keep = if badge.is_some() && phone {
+            usize::from(cx.width.saturating_sub(22)).clamp(8, 24)
         } else {
             self.keeps(cx)
         };
@@ -442,7 +460,7 @@ impl Sessions {
     pub(super) fn whereabouts(&self, home: &Home, session: &Session) -> Option<String> {
         match session.place {
             Place::Rex { .. } if self.by_time || self.searches() => {
-                Some(cut(group_name(home, session), 12))
+                label(home, session).map(|name| cut(name, 12))
             }
             Place::Elsewhere if self.searches() => Some("Outside Rex".into()),
             _ => None,
@@ -604,9 +622,21 @@ impl Sessions {
     }
 }
 
+/// The Sessions heading already names Vapor's own group. Keep any custom name.
+fn label<'a>(home: &'a Home, session: &Session) -> Option<&'a str> {
+    let Some(group) = home.groups.iter().find(|g| g.id == super::group(session)) else {
+        return Some("Rex");
+    };
+    let default = vapor_proto::home::OurGroup::Sessions;
+    if group.ours && (group.name == default.name() || group.name == default.label()) {
+        return None;
+    }
+    Some(&group.name)
+}
+
 /// A matching group heading can carry a single badge for all its rows.
-fn project_tone(section: &Section) -> Option<Tone> {
-    let name = tiles::project_name(section.sessions.first()?)?;
+fn project_tone(section: &Section, part: &Sessions, home: &Home) -> Option<Tone> {
+    let name = part.projects.name(section.sessions.first()?, home)?;
     if !name.eq_ignore_ascii_case(section.name) {
         return None;
     }
@@ -614,7 +644,11 @@ fn project_tone(section: &Section) -> Option<Tone> {
         .sessions
         .iter()
         .skip(1)
-        .all(|s| tiles::project_name(s).is_some_and(|n| name.eq_ignore_ascii_case(n)))
+        .all(|s| {
+            part.projects
+                .name(s, home)
+                .is_some_and(|n| name.eq_ignore_ascii_case(n))
+        })
         .then(|| tiles::project_color(name))
 }
 

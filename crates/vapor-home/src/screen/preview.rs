@@ -338,7 +338,7 @@ fn footer(frame: &mut Frame, rows: u16, pieces: Vec<Piece>) {
         return;
     }
     let y = rows - 1;
-    frame.rows.retain(|r| r.y < y);
+    frame.rows.retain(|r| r.y < y && r.key != super::tabs::KEY);
     let line = Line {
         form: Form::Foot,
         ..Line::new("layout.foot", pieces)

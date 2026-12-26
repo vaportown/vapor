@@ -283,7 +283,7 @@ fn a_group_folds_from_any_of_its_sessions_and_unfolds_again() {
 #[test]
 fn one_group_alone_has_its_name_where_nothing_else_needs_the_row() {
     let mut home = busy();
-    let of_api = |session: &Session| group_name(&busy(), session) == "api";
+    let of_api = |session: &Session| super::super::group_name(&busy(), session) == "api";
     home.sessions.retain(of_api);
     home.recently_closed = 0;
     let mut part = Sessions::default();

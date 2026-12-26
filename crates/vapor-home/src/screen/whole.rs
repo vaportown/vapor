@@ -688,7 +688,12 @@ fn the_list_has_the_screen_until_somebody_keeps_it() {
             for ms in [1_020, 2_000] {
                 let (parts, _) = view(&mut screen);
                 assert_eq!(screen.focus, Which::Prompt);
-                assert!(!parts.contains(&Which::Setup) && parts.contains(&Which::Usage));
+                let visible = if cols == 40 && !home.sessions.is_empty() {
+                    Which::Sessions
+                } else {
+                    Which::Usage
+                };
+                assert!(!parts.contains(&Which::Setup) && parts.contains(&visible));
                 let mut kept = home.clone();
                 kept.version += ms;
                 kept.settings.confirmed = true;
@@ -733,6 +738,10 @@ fn the_shade_in_the_list_is_behind_one_item() {
 fn the_last_row_is_about_a_dim_switch_and_not_its_mark() {
     for (cols, key) in [(40, "↵ off"), (54, "↵ off"), (80, "Enter turn off")] {
         let mut screen = opened(sample::careful(), true, cols, 90);
+        screen.frame();
+        if cols == 40 {
+            screen.input(Input::Tap { col: 34, row: 89 }, 500);
+        }
         let shown = text(&mut screen);
         let pills = shown.lines().enumerate().filter_map(|(row, words)| {
             let before = words.split_once("Settings")?.0;
@@ -746,7 +755,8 @@ fn the_last_row_is_about_a_dim_switch_and_not_its_mark() {
                 press(&mut screen, Code::Down, ms + down);
             }
             let shown = text(&mut screen);
-            let row = shown.lines().nth(89).unwrap().split_whitespace();
+            let last = if cols == 40 { 87 } else { 89 };
+            let row = shown.lines().nth(last).unwrap().split_whitespace();
             row.collect::<Vec<_>>().join(" ")
         };
         // The service holds this one, and the other waits for the switch above it.
@@ -1447,7 +1457,8 @@ fn a_few_sessions_stay_in_view_in_every_low_pane() {
         let text = text(&mut screen);
         assert!(shown >= 4, "{shown} at {cols}x{rows}\n{text}");
         assert_eq!(text.contains("Allow once"), asked, "{cols}x{rows}\n{text}");
-        assert!(text.contains("USAGE"), "{cols}x{rows}\n{text}");
+        let usage = if cols == 36 { "Usage" } else { "USAGE" };
+        assert!(text.contains(usage), "{cols}x{rows}\n{text}");
     }
 }
 
@@ -2480,4 +2491,132 @@ fn a_command_leads_from_the_prompt_to_the_closed_sessions() {
         }
         assert_eq!(screen.focus, Which::Prompt, "{cols}");
     }
+}
+
+// [screen.rows] [screen.tap] [screen.guard]
+#[test]
+fn bottom_tabs_change_the_list_without_opening_a_pane_or_sending_the_draft() {
+    let mut screen = on_a_day(sample::busy(), 40, 30);
+    screen.input(Input::Paste("Unsent work".into()), 500);
+    for (ms, col, which, name) in [
+        (1_000, 19, Which::Missions, "MISSIONS"),
+        (2_000, 39, Which::Usage, "USAGE"),
+        (3_000, 0, Which::Sessions, "SESSIONS"),
+    ] {
+        let before = text(&mut screen);
+        let tabs = before.lines().last().unwrap();
+        assert!(
+            ["Sessions", "Missions", "Usage"]
+                .iter()
+                .all(|n| tabs.contains(n)),
+            "{before}"
+        );
+        screen.input(Input::Tap { col, row: 29 }, ms);
+        let after = text(&mut screen);
+        assert_eq!(screen.focus, which, "{after}");
+        assert!(after.contains(name), "{after}");
+        assert_eq!(draft(&screen), "Unsent work");
+        assert!(!screen.effects().iter().any(|e| matches!(
+            e,
+            Effect::Ask(
+                _,
+                HomeRequest::Open { .. } | HomeRequest::Answer { .. } | HomeRequest::Start { .. }
+            )
+        )));
+        for other in [Which::Sessions, Which::Missions, Which::Usage] {
+            let visible = screen
+                .frame()
+                .rows
+                .iter()
+                .any(|r| r.which == other && r.form == Form::Rule);
+            assert_eq!(visible, other == which, "{after}");
+        }
+    }
+    screen.resize(60, 30);
+    let wide = text(&mut screen);
+    for name in ["SESSIONS", "MISSIONS", "USAGE"] {
+        assert!(wide.contains(name), "{wide}");
+    }
+    assert!(!wide.lines().last().unwrap().contains("Sessions"));
+}
+
+// [screen.guard] [screen.tap] [screen.rows]
+#[test]
+fn tabs_cover_the_bottom_edge_and_a_resize_restarts_the_wait() {
+    for (cols, rows, height) in [(27, 12, 1), (30, 18, 2), (40, 24, 2), (50, 30, 2)] {
+        let mut screen = on_a_day(sample::busy(), cols, rows);
+        for row in rows - height..rows {
+            for col in 0..cols {
+                let hit = targets::hit(screen.frame(), col, row).unwrap();
+                let which = if col < (cols + 3) / 3 {
+                    Which::Sessions
+                } else if col < 2 * ((cols + 3) / 3) {
+                    Which::Missions
+                } else {
+                    Which::Usage
+                };
+                assert_eq!(
+                    hit.tap.0, NAMES[which as usize],
+                    "{cols}x{rows} ({col}, {row})"
+                );
+            }
+        }
+        let tap = Input::Tap {
+            col: cols / 2,
+            row: rows - height,
+        };
+        screen.input(tap.clone(), 399);
+        assert_eq!(screen.focus, Which::Prompt);
+        screen.input(tap, 1000);
+        assert_eq!(screen.focus, Which::Missions);
+        screen.resize(cols, rows + 1);
+        screen.frame();
+        screen.input(Input::Tap { col: 0, row: rows }, 1200);
+        assert_eq!(screen.focus, Which::Missions);
+        screen.input(Input::Tap { col: 0, row: rows }, 2000);
+        assert_eq!(screen.focus, Which::Sessions);
+    }
+}
+
+// [screen.tap] [missions.list] [screen.rows]
+#[test]
+fn a_mission_can_be_read_and_found_again_without_opening_the_chat() {
+    let mut screen = on_a_day(sample::busy(), 36, 24);
+    screen.frame();
+    screen.input(Input::Tap { col: 16, row: 23 }, 1000);
+    let more = screen
+        .frame()
+        .rows
+        .iter()
+        .filter_map(|r| {
+            let spot = r.spots.iter().find(|s| {
+                matches!(&s.what, What::Words(text, _) if text.as_str().contains("More"))
+                    && s.tap.is_some()
+            })?;
+            Some((
+                r.key.clone(),
+                Input::Tap {
+                    col: spot.x + 2,
+                    row: r.y,
+                },
+            ))
+        })
+        .nth(1)
+        .expect("a second mission");
+    screen.input(more.1, 2000);
+    let shown = text(&mut screen);
+    assert!(
+        shown.contains("Less ▴") && shown.contains("4 need you"),
+        "{shown}"
+    );
+    screen.input(Input::Tap { col: 0, row: 22 }, 3000);
+    assert!(text(&mut screen).contains("SESSIONS"));
+    screen.input(Input::Tap { col: 16, row: 22 }, 4000);
+    let frame = screen.frame();
+    assert_eq!(frame.rows[frame.target().unwrap()].key, more.0);
+    assert!(text(&mut screen).contains("Less ▴"));
+    assert!(!screen.effects().iter().any(|e| matches!(
+        e,
+        Effect::Ask(_, HomeRequest::Open { .. } | HomeRequest::Answer { .. })
+    )));
 }

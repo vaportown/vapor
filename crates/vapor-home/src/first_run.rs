@@ -1157,7 +1157,7 @@ impl Part for FirstRun {
     fn enter(&mut self, from: From, _home: &Home, _cx: &Cx) {
         self.on = None;
         self.at = match from {
-            From::Above => 0,
+            From::Above | From::Tab => 0,
             From::Below => usize::MAX,
         };
         // Whoever comes back may have signed in or installed something meanwhile.

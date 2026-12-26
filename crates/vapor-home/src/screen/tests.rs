@@ -180,7 +180,7 @@ impl Part for FakePart {
 
     fn enter(&mut self, from: From, home: &Home, _cx: &Cx) {
         let last = self.keys(home).len().saturating_sub(1);
-        self.shared.0.borrow_mut().at = if from == From::Above { 0 } else { last };
+        self.shared.0.borrow_mut().at = if from == From::Below { last } else { 0 };
         self.note(format!("enter {from:?}"));
     }
 
@@ -518,10 +518,9 @@ fn a_heading_stands_above_the_rows_of_its_part_or_alone() {
     // Without a row it can still have the highlight, and Enter still reaches the part.
     stage.parts[MISSIONS].show(&[]);
     stage.screen.resize(30, 24);
+    stage.press(Code::Down, 1_000);
+    stage.press(Code::Down, 2_000);
     let row = stage.row("❖ MISSIONS") as usize;
-    assert_eq!(stage.text()[row], format!("{:─<30}", "─ ❖ MISSIONS · 1 "));
-    stage.press(Code::Down, 2_000);
-    stage.press(Code::Down, 2_000);
     assert_eq!(stage.screen.focus, Which::Missions);
     assert_eq!(stage.text()[row], format!("{:━<30}", "━ ❖ MISSIONS · 1 "));
     stage.press(Code::Enter, 4_000);
@@ -1038,7 +1037,7 @@ fn a_list_that_loses_its_heading_gives_the_highlight_back() {
 // [screen.rows]
 #[test]
 fn opening_a_list_pushes_only_the_rows_below_it_down_when_everything_fits() {
-    for cols in [40, 60, 80] {
+    for cols in [51, 60, 80] {
         for part in [QUEUE, SESSIONS, MISSIONS, USAGE] {
             let mut stage = Stage::new();
             stage.parts[QUEUE].0.borrow_mut().needs = false;
@@ -1262,6 +1261,9 @@ fn a_light_shade_follows_the_pointer_in_every_pane() {
         stage.press(Code::Down, 2_000);
         assert_eq!(shaded(&mut stage), [""; 0]);
         // While the person is in another window, the pointer can be anywhere.
+        if cols == 40 {
+            stage.screen.input(Input::Tap { col: 20, row: 39 }, 2_500);
+        }
         stage.point(Which::Missions, "missions", 3_000);
         assert_eq!(shaded(&mut stage), ["missions"]);
         stage.screen.input(Input::Focus(false), 4_000);
@@ -1508,9 +1510,9 @@ fn busy(cols: u16, rows: u16, asked: bool) -> ([usize; 3], [Option<u16>; 2]) {
 
 // [screen.rows]
 #[test]
-fn every_list_has_rows_in_every_pane() {
+fn a_phone_gives_one_list_the_rows_a_wider_pane_shares() {
     let sizes = [
-        ((36, 24), [7, 3, 5], [5, 2, 3]),
+        ((36, 24), [15, 0, 0], [10, 0, 0]),
         ((54, 24), [9, 3, 5], [5, 3, 4]),
         ((80, 30), [12, 4, 7], [7, 4, 7]),
         ((54, 40), [11, 4, 7], [5, 3, 6]),

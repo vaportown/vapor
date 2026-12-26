@@ -45,7 +45,17 @@ pub(crate) type Mark<'a> = dyn Fn(&str, Text, Tone) -> Vec<Piece> + 'a;
 
 /// A session among the others, in at most `cx.rows` rows.
 pub fn tile(session: &Session, recent: Option<&Recent>, home: &Home, cx: &Cx) -> Vec<Line> {
-    in_group(session, recent, home, cx, None)
+    let projects = crate::sessions::projects::Projects::default();
+    let labels = Labels {
+        group: None,
+        project: projects.name(session, home),
+    };
+    in_group(session, recent, home, cx, labels)
+}
+
+pub(crate) struct Labels<'a> {
+    pub group: Option<&'a str>,
+    pub project: Option<&'a str>,
 }
 
 pub(crate) fn in_group(
@@ -53,7 +63,7 @@ pub(crate) fn in_group(
     recent: Option<&Recent>,
     home: &Home,
     cx: &Cx,
-    group: Option<&str>,
+    labels: Labels,
 ) -> Vec<Line> {
     let height = usize::from(cx.rows);
     // The closed ones stand in a list, and none of them waits for anyone.
@@ -70,7 +80,7 @@ pub(crate) fn in_group(
     let needs = current_subtitle(session);
     let name = Marked::default().plain(&session.title);
     let wrap = room > usize::from(launch.is_some()) + usize::from(needs);
-    let mut rows = label(session, name, home, cx, group, tone, wrap);
+    let mut rows = label(session, name, home, cx, labels, tone, wrap);
     let room = room.saturating_sub(rows.len() - 1);
     let room = room.saturating_sub(usize::from(launch.is_some()));
     let now = now.filter(|_| room > usize::from(needs));
@@ -96,14 +106,14 @@ pub(crate) fn label(
     name: Marked,
     home: &Home,
     cx: &Cx,
-    group: Option<&str>,
+    labels: Labels,
     tone: Tone,
     wrap: bool,
 ) -> Vec<Line> {
     let mut top = title(session, Vec::new(), home, cx);
     let mut width = under(cx).saturating_sub(top.right[0].width() + 2);
-    let mut badge = project(session);
-    if let Some(group) = group.filter(|name| !name.is_empty()) {
+    let mut badge = labels.project.map(|name| project(name, 12));
+    if let Some(group) = labels.group.filter(|name| !name.is_empty()) {
         let tone = badge
             .take_if(|(_, name)| name.eq_ignore_ascii_case(group))
             .map_or(Tone::Dim, |(tone, _)| tone);
@@ -532,8 +542,7 @@ pub(crate) fn project_name(session: &Session) -> Option<&str> {
     (!name.is_empty() && name != "~").then_some(name)
 }
 
-/// A badge uses the same folder name as a new session. Hash the entire name
-/// before shortening it so a resize or a change of parent keeps its color.
+/// Hash the full name so a resize or a change of parent keeps its color.
 pub(crate) fn project_color(name: &str) -> Tone {
     let hash = name.to_lowercase().bytes().fold(2166136261_u32, |h, byte| {
         (h ^ u32::from(byte)).wrapping_mul(16777619)
@@ -541,16 +550,15 @@ pub(crate) fn project_color(name: &str) -> Tone {
     Tone::Project((hash ^ (hash >> 16)) as u8)
 }
 
-pub(crate) fn project(session: &Session) -> Option<(Tone, String)> {
-    let name = project_name(session)?;
+pub(crate) fn project(name: &str, limit: usize) -> (Tone, String) {
     let tone = project_color(name);
-    let label = if name.width() > 12 {
-        let (head, tail) = find::ends(name, 12);
+    let label = if name.width() > limit {
+        let (head, tail) = find::ends(name, limit);
         format!("{}…{}", &name[..head], &name[tail..])
     } else {
         name.to_owned()
     };
-    Some((tone, label))
+    (tone, label)
 }
 
 /// Activity advances the visible age without moving a row, even in time
