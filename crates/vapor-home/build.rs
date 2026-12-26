@@ -19,7 +19,14 @@ fn embed(env_name: &str, out_name: &str, cfg_name: &str) {
             let program = std::fs::read(&path)
                 .unwrap_or_else(|e| panic!("{env_name} names a readable file: {e}"));
             assert!(!program.is_empty(), "{env_name} names an empty file");
-            program
+            // The archive check finds each program by name and length,
+            // then compares all the decompressed bytes to the signed file.
+            let mut packed = out_name.as_bytes().to_vec();
+            packed.push(0);
+            let size = u32::try_from(program.len()).expect("macOS helper fits a u32");
+            packed.extend_from_slice(&size.to_le_bytes());
+            packed.extend(miniz_oxide::deflate::compress_to_vec_zlib(&program, 9));
+            packed
         }
         None => Vec::new(),
     };

@@ -643,8 +643,7 @@ impl Caller {
             } if own == mission => Ok(()),
             _ => Err(No::new(
                 Refusal::Failed,
-                "Only the person and the mission's own chat can change a mission. To tell them \
-                 something, run vapor mission log \"TEXT\".",
+                "Only the person and the mission's own chat can change a mission directly.",
             )),
         }
     }
@@ -662,6 +661,12 @@ async fn command(
         Err((status, _)) => return status.into_response(),
         Ok(Writer::Session { session }) if matches!(request, wire::Request::Create { .. }) => {
             creator(&state, peer, &session)
+        }
+        Ok(Writer::Session { session }) if matches!(request, wire::Request::Edit { .. }) => {
+            match member(&state, &session) {
+                Caller::Other => creator(&state, peer, &session),
+                bound => bound,
+            }
         }
         Ok(Writer::Wrapper { session } | Writer::Session { session }) => member(&state, &session),
         // A session without its own token must not pass for the person.
@@ -823,7 +828,50 @@ async fn answer(
         }
         Request::Edit { mission, edit } => {
             let mission = find(state, caller, mission, NAME).await?;
-            let id = mission.id;
+            let id = mission.id.clone();
+            // [missions.chat] Use the caller's live binding. An edit never
+            // names its own author or supplies the actions shown to the person.
+            if let Caller::Agent(session) = caller {
+                if edit
+                    .brief
+                    .iter()
+                    .chain(&edit.title)
+                    .chain([&mission.title])
+                    .chain(edit.brief.as_ref().map(|_| &mission.brief))
+                    .any(|s| redact_secrets(s) != *s)
+                {
+                    return Err(No::new(
+                        Refusal::Failed,
+                        "Remove possible secrets before asking for a mission edit.",
+                    ));
+                }
+                let guard = state.clone();
+                let session = session.clone();
+                let notification = db(state, move |db, now| {
+                    guard
+                        .admit_question(Some(&session), || {
+                            db.propose_mission_edit(
+                                &guard.host_id().0,
+                                &mission,
+                                &session,
+                                &edit,
+                                now,
+                            )
+                        })
+                        .map_err(|e| match e {
+                            crate::state::TaskControlError::Conflict(say) => say,
+                            _ => "Could not check whether the session is closing.".to_owned(),
+                        })?
+                })
+                .await?;
+                if let Ok(store) = state.vapor_store() {
+                    crate::notifications_v2::wake_readers(state, &store);
+                }
+                return Ok(wire::Reply::Proposed {
+                    mission: id,
+                    notification,
+                });
+            }
             caller.may_change(&id)?;
             if let Some(limit) = edit.limit
                 && limit.raises(mission.limit)
@@ -939,7 +987,7 @@ async fn ask_for_more(state: &DaemonState, mission: String, limit: Limit) -> No 
 }
 
 /// The chat's tab in Rex has the title of its mission, unless the person named the tab.
-async fn name_chat(state: &DaemonState, mission: &MissionRecord) {
+pub(crate) async fn name_chat(state: &DaemonState, mission: &MissionRecord) {
     let chat = mission.chat.as_ref().and_then(|id| state.get_task(id));
     if let Some(chat) = chat.filter(|chat| chat.title != mission.title) {
         let title = mission.title.clone();

@@ -103,6 +103,21 @@ async fn act(
     if let Some(refused) = crate::http::local_person_refusal(&state, &guard, &headers, peer) {
         return refused;
     }
+    if let HomeRequest::ShowNeed {
+        group,
+        block,
+        need,
+        seen,
+    } = &request
+    {
+        // [queue.first] Rex checks that this connection belongs to the
+        // foreground process of the destination pane.
+        let Some(crate::http::Peer::Process(pid)) = peer.map(|p| p.named_by(&headers)) else {
+            return Json(HomeReply::Done).into_response();
+        };
+        let reply = crate::rex_link::show_need(&state, group, block, need, seen, pid).await;
+        return Json(reply.unwrap_or(HomeReply::Done)).into_response();
+    }
     if let HomeRequest::Look { sessions, rows } = &request {
         // The words go only to the screen that asks.
         let screen = peer.map(|peer| peer.named_by(&headers));
@@ -149,7 +164,7 @@ pub(crate) async fn carry_out(state: &DaemonState, request: HomeRequest) -> Home
             confirm,
         } => crate::settings::set_choices(state, to, quality, confirm).await,
         // [`act`] knows which screen asks, so it has done this.
-        HomeRequest::Look { .. } => Ok(HomeReply::Done),
+        HomeRequest::Look { .. } | HomeRequest::ShowNeed { .. } => Ok(HomeReply::Done),
         HomeRequest::Show {
             from,
             folder,

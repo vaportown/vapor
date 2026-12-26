@@ -41,7 +41,7 @@ mission until its brief is met.
                      [--every 1d [--next 2026-12-24T09:00:00-04:00] | --every off]
                      [--until-done [--max-checks N|off] [--until 6h|off] | --keep-going]
                      [--workers N] [--models opus,sol | --models all]
-                     [--limit 500 | --limit off]
+                     [--limit 500 | --limit off] [--json]
   vapor mission pause|resume|archive|reopen [MISSION]
 
 You or an agent in a regular Vapor session can start a mission. A mission's own chat and
@@ -56,6 +56,8 @@ whether to extend or end the mission as failed, defaulting to ending as failed i
 
 MISSION is an ID or a title. Without it, a command acts on the mission of the session that
 runs it. You and a mission's own chat can change it. Its workers write to its log.
+From a session outside a mission, edit asks you in Needs you before changing a title,
+brief, schedule, or worker count. Each approval applies once.
 A limit is the most fuel that a mission may use in seven days. One fuel is one US cent at the
 price of the API. A mission's chat can lower the limit, and Vapor asks you before it goes up.
 Write - in place of TEXT or BRIEF to read it from standard input.";
@@ -206,9 +208,9 @@ fn parse(
             }
         }
         "edit" => {
-            let args = Args::read(
+            let mut args = Args::read(
                 rest,
-                &["--brief-stdin", "--until-done", "--keep-going"],
+                &["--brief-stdin", "--until-done", "--keep-going", "--json"],
                 &[
                     "--title",
                     "--folder",
@@ -221,6 +223,7 @@ fn parse(
                     "--until",
                 ],
             )?;
+            json = args.options.remove("--json").is_some();
             let brief = args.has("--brief-stdin").then(&read).transpose()?;
             Request::Edit {
                 mission: args.mission(),
@@ -556,6 +559,15 @@ fn words(request: &Request, reply: &Reply, now: Secs, offset: i32) -> String {
         (_, Reply::Mission { mission }) => {
             format!("{}: {}", mission.mission.title, state(mission, now, offset))
         }
+        (
+            _,
+            Reply::Proposed {
+                mission,
+                notification,
+            },
+        ) => format!(
+            "The edit to {mission} is waiting in Needs you. Check the answer with vapor notification show {notification}."
+        ),
         (_, Reply::Logged { seq }) => format!("Entry {seq}."),
         (Request::TellWorker { .. }, Reply::Worker { name }) => format!("Told {name}."),
         (Request::StopWorker { .. }, Reply::Worker { name }) => format!("Stopping {name}."),

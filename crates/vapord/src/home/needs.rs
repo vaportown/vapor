@@ -464,6 +464,43 @@ pub(crate) async fn answer(
     })
 }
 
+/// [queue.first] Check the live record, including Later on another screen. A
+/// permission menu may have a newer version than the notification itself.
+pub(crate) fn idle_source(
+    state: &DaemonState,
+    id: &str,
+    seen: &str,
+    at: Timestamp,
+) -> Option<String> {
+    let db = state.vapor_store().ok()?;
+    let row = db.notification(id).ok()??;
+    let age = at.millis().checked_sub(row.life.opened.millis())?;
+    if row.life.state != vapor_notify::State::Open
+        || row.life.snoozed_until.is_some()
+        || row
+            .content
+            .request
+            .as_ref()
+            .and_then(|r| r.expires)
+            .is_some_and(|t| t <= at)
+        || !(wire::IDLE_MS..=wire::IDLE_MS + 3_000).contains(&age)
+    {
+        return None;
+    }
+    let n = need(state, &db, &row, None)?;
+    if n.seen != seen
+        || !matches!(n.kind, NeedKind::Permission | NeedKind::Question)
+        || n.reply == wire::Reply::Pane
+    {
+        return None;
+    }
+    let task = state.get_task(n.session.as_deref()?)?;
+    if task.host_id.as_ref() != Some(state.host_id()) || actions::ended(&task).is_some() {
+        return None;
+    }
+    task.rex_block
+}
+
 /// Puts an item last. The time only says in which order, so it comes after every other one, also
 /// when the clock stands still or goes back.
 pub(crate) async fn later(state: &DaemonState, need: String) -> Reply {
@@ -525,6 +562,9 @@ fn failed() -> No {
 fn ended(state: &DaemonState, resolution: &Resolution, content: &Content) -> No {
     let words = match resolution.reason {
         Reason::Answered => "Already answered.",
+        Reason::Cleared if content.origin.signal == "mission_edit" => {
+            "The mission changed. This edit was canceled."
+        }
         Reason::Cleared if content.refs.session.is_some() => "Answered in the session.",
         Reason::Cleared => "Already done.",
         Reason::Expired => "The time to answer is over.",

@@ -306,6 +306,30 @@ async fn reopening_a_legacy_mission_worktree_worker_backfills_its_missions_folde
     .unwrap();
 
     let mission_folder = repo.to_string_lossy().into_owned();
+    // [approvals.judge] The mission can have a linked worktree of its own.
+    let sibling = dir.path().join("mission");
+    let entry = repo.join(".git/worktrees/mission");
+    fs::create_dir_all(sibling.join("sub")).unwrap();
+    fs::create_dir_all(&entry).unwrap();
+    fs::write(
+        sibling.join(".git"),
+        format!("gitdir: {}\n", entry.display()),
+    )
+    .unwrap();
+    fs::write(entry.join("commondir"), "../..\n").unwrap();
+    fs::write(
+        entry.join("gitdir"),
+        format!("{}\n", sibling.join(".git").display()),
+    )
+    .unwrap();
+    let cwd = &worktree.to_string_lossy();
+    assert!(is_linked_worktree_of(cwd, &sibling.to_string_lossy()));
+    assert!(!is_linked_worktree_of(
+        cwd,
+        &sibling.join("sub").to_string_lossy()
+    ));
+    assert!(!is_linked_worktree_of(cwd, &spoofed.to_string_lossy()));
+    assert!(!is_linked_worktree_of(cwd, cwd));
     let db = state.vapor_store().unwrap();
     let (mission, _) = db
         .create_mission(

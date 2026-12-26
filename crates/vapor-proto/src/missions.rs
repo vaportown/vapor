@@ -569,6 +569,11 @@ pub enum Reply {
     Mission {
         mission: Box<Shown>,
     },
+    /// [missions.chat] Nothing has changed until the person approves.
+    Proposed {
+        mission: String,
+        notification: String,
+    },
     /// The number of the new log entry.
     Logged {
         seq: u64,

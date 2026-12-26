@@ -512,6 +512,15 @@ impl Link for Daemon {
         }
         let daemon = self.worker();
         std::thread::spawn(move || {
+            // [queue.first] Read Rex's current session from the screen's own
+            // process. A LaunchAgent need not have Automation access to Rex.
+            if let HomeRequest::ShowNeed { group, .. } = &request
+                && vapor_os::host::idle_rex(Some(group), Duration::from_millis(wire::IDLE_MS))
+                    .is_none()
+            {
+                let _ = into.send(FromDaemon::Reply(number, HomeReply::Done));
+                return;
+            }
             let reply = runtime()
                 .and_then(|runtime| runtime.block_on(daemon.act(&request)))
                 .unwrap_or_else(|say| HomeReply::Refused {

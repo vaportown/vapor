@@ -7090,10 +7090,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         }
         let transport = Arc::clone(&self.transport);
         let needs_one = own.moved && own.roots.is_empty();
-        // Check `own.roots` too so a Codex `untrusted` entry on a mission repository or a
-        // starting repository stops auto-approval even when the session works in a worktree.
+        // Codex can record a refusal on either checkout or on their shared repository.
         let mut checked = own.folders.clone();
-        for root in &own.roots {
+        for root in own.roots.iter().chain(&own.mission_folders) {
             if !checked.contains(root) {
                 checked.push(root.clone());
             }
@@ -9635,8 +9634,11 @@ fn folder_request(question: &FolderQuestion) -> String {
 struct SessionFolders {
     /// The folder in every spelling a client may print: as given and resolved.
     folders: Vec<String>,
-    /// The folder once more, for a client that calls it a repository.
+    /// The roots a launch question may cover, including the folder itself.
     roots: Vec<String>,
+    /// A refusal on the mission checkout counts even when the worker uses another
+    /// worktree. The client may name only the worker and their shared repository.
+    mission_folders: Vec<String>,
     /// Repositories around it. An answer needs a login that trusts the root, see
     /// `trusted_elsewhere`. Work in the folder is no reason: a client also works after a
     /// person's no.
@@ -9661,25 +9663,6 @@ impl SessionFolders {
                 .iter()
                 .any(|known| Path::new(known) == Path::new(folder))
         })
-    }
-
-    /// Promotes any repository root around this folder that matches `mission`'s own roots
-    /// (such as a mission's repository when Vapor started a worker in a linked worktree of it).
-    /// Roots wider than `mission`, or `too_wide` folders omitted from `mission.roots`, stay in
-    /// `other_roots`.
-    fn allow_roots_from(&mut self, mission: &Self) {
-        let (allowed, other_roots) = std::mem::take(&mut self.other_roots)
-            .into_iter()
-            .partition(|root| mission.has_root(root));
-        self.other_roots = other_roots;
-        if allowed.is_empty() {
-            return;
-        }
-        for root in allowed.into_iter().chain(mission.roots.iter().cloned()) {
-            if !self.roots.contains(&root) {
-                self.roots.push(root);
-            }
-        }
     }
 
     /// The same for a session that the person started in the folder of `first`.
@@ -9715,10 +9698,10 @@ impl SessionFolders {
             }
         }
         Self {
-            folders: self.folders,
             roots,
             other_roots,
             moved: true,
+            ..self
         }
     }
 }
@@ -9745,11 +9728,30 @@ fn session_folders_for(
     home: Option<&Path>,
 ) -> SessionFolders {
     let mut origin = session_folders_in(first, home);
-    if let Some(folder) = mission_folder {
+    let mut current = session_folders_in(cwd, home);
+    if let Some(folder) = mission_folder
+        && let Some(repo) = vapor_providers::folder_trust::mission_worktree_repository(
+            Path::new(first),
+            Path::new(folder),
+        )
+        // Only promote a root that passed the home and filesystem checks.
+        && let Some(index) = origin.other_roots.iter().position(|r| Path::new(r) == repo)
+        && !origin.roots.is_empty()
+    {
         let mission = session_folders_in(folder, home);
-        origin.allow_roots_from(&mission);
+        if !mission.roots.is_empty() {
+            let root = origin.other_roots.remove(index);
+            if mission.has_root(&root) {
+                origin.roots.extend(mission.roots);
+            } else if current.has_root(&root) || current.other_roots.contains(&root) {
+                // A sibling worktree is a separate checkout. Only the shared root
+                // belongs on the worker's list of repositories.
+                origin.roots.push(root);
+                current.mission_folders = mission.folders;
+            }
+        }
     }
-    session_folders_in(cwd, home).since(&origin)
+    current.since(&origin)
 }
 
 /// The session's folder, and the repositories it belongs to. In a subfolder and in a
@@ -14093,8 +14095,9 @@ mod tests {
         fs::create_dir_all(&tree_below).unwrap();
         // A second sibling worktree of the same repository.
         let sibling = top.join("sibling");
+        let sibling_below = sibling.join("crates");
         let sibling_entry = repo.join(".git/worktrees/sibling");
-        fs::create_dir_all(&sibling).unwrap();
+        fs::create_dir_all(&sibling_below).unwrap();
         fs::create_dir_all(&sibling_entry).unwrap();
         fs::write(sibling_entry.join("commondir"), "../..\n").unwrap();
         fs::write(sibling_entry.join("gitdir"), text(&sibling.join(".git"))).unwrap();
@@ -14233,6 +14236,39 @@ mod tests {
                     ));
                 }
             }
+        }
+        // The mission itself starts at the root of another linked worktree.
+        for moves in [false, true] {
+            let answers =
+                |client, mission: &Path, root: &Path, said: &[(ProviderKind, &Path, bool)]| {
+                    answers_for_with_mission(
+                        moves,
+                        client,
+                        [&tree, &tree],
+                        Some(mission),
+                        Some(root),
+                        said,
+                    )
+                    .0
+                };
+            for client in [Codex, Claude] {
+                assert!(answers(client, &sibling, &repo, &[]));
+                assert!(!answers(client, &sibling_below, &repo, &[]));
+                assert!(!answers(client, &sibling, &sibling, &[]));
+            }
+            for refused in [&repo, &sibling, &tree] {
+                assert!(!answers(Codex, &sibling, &repo, &[(Codex, refused, no)]));
+            }
+            // A move outside this repository uses the new folder's own trust record.
+            let outside = answers_for_with_mission(
+                moves,
+                Codex,
+                [&tree, &other],
+                Some(&sibling),
+                None,
+                &[(Codex, &sibling, no), (Codex, &other, yes)],
+            );
+            assert!(outside.0);
         }
         // On rotation from Claude to Codex, a Codex `untrusted` beats a Claude `trusted`.
         let rotated_declined = answers_for_with_mission(

@@ -154,6 +154,29 @@ mod cf {
     }
 }
 
+/// [queue.first] Check foreground Rex and the time since keyboard or pointer
+/// input. The screen also names its expected local group. Only that check uses
+/// Automation, and missing permission means unknown.
+pub fn idle_rex(group: Option<&str>, quiet: std::time::Duration) -> Option<u32> {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn vapor_idle_rex(group: *const std::ffi::c_char, seconds: f64) -> i32;
+        }
+        let group = group.map(std::ffi::CString::new).transpose().ok()?;
+        let ptr = group.as_ref().map_or(std::ptr::null(), |s| s.as_ptr());
+        // SAFETY: null asks only for the app, otherwise the string lives
+        // through the synchronous call. The helper retains neither.
+        let pid = unsafe { vapor_idle_rex(ptr, quiet.as_secs_f64()) };
+        (pid > 0).then_some(pid as u32)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (group, quiet);
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -170,6 +193,14 @@ mod tests {
         } else {
             assert!(version.is_none());
         }
+    }
+
+    #[test]
+    fn an_invalid_rex_group_never_counts_as_present() {
+        assert_eq!(
+            idle_rex(Some("session:\0"), std::time::Duration::ZERO),
+            None
+        );
     }
 
     #[test]

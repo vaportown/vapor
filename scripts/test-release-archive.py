@@ -15,6 +15,7 @@ import tarfile
 import tempfile
 import threading
 import tomllib
+import zlib
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument(
@@ -72,12 +73,14 @@ with tempfile.TemporaryDirectory(prefix="vapor-release-", dir="/tmp") as tempora
         # The job that built `vapor` still has the helpers that it put inside.
         if args.package_only:
             vapor_bytes = (extracted / "vapor").read_bytes()
-            voice = Path(os.environ["VAPOR_VOICE"]).read_bytes()
-            assert voice and voice in vapor_bytes, "vapor lacks the program that listens"
-            print(f"vapor carries the program that listens: {len(voice)} bytes, SHA-256 {hashlib.sha256(voice).hexdigest()}")
-            guide = Path(os.environ["VAPOR_GUIDE"]).read_bytes()
-            assert guide and guide in vapor_bytes, "vapor lacks the setup guide helper"
-            print(f"vapor carries the setup guide helper: {len(guide)} bytes, SHA-256 {hashlib.sha256(guide).hexdigest()}")
+            for name, env in (("vapor-voice", "VAPOR_VOICE"), ("vapor-guide", "VAPOR_GUIDE")):
+                original = Path(os.environ[env]).read_bytes()
+                header = name.encode() + b"\0" + len(original).to_bytes(4, "little")
+                start = vapor_bytes.index(header) + len(header)
+                stream = zlib.decompressobj()
+                restored = stream.decompress(memoryview(vapor_bytes)[start:], len(original) + 1)
+                assert original and stream.eof and restored == original, f"vapor lacks the exact signed {name}"
+                print(f"vapor carries {name}: {len(restored)} bytes, SHA-256 {hashlib.sha256(restored).hexdigest()}")
     executables = [str(extracted / name) for name in ("vapor", "vapor-plugin-host", trail)]
     expected_help = Path("crates/vapor/tests/golden/help.txt").read_text().replace("{VERSION}", tag[1:], 1)
     actual_help = subprocess.check_output([executables[0], "--help"], text=True, timeout=10)

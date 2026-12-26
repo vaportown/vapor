@@ -27,6 +27,7 @@ use vapor_proto::home::{
 };
 
 mod help;
+mod idle;
 mod letters;
 
 /// The parts from top to bottom. Each stands at the number of its [`Which`].
@@ -290,6 +291,7 @@ pub struct Screen {
     words_due: Option<u64>,
     /// The terminal lost the focus, and nothing that the person did has come since.
     elsewhere: bool,
+    idle: idle::Idle,
 }
 
 #[derive(Debug)]
@@ -376,6 +378,7 @@ impl Screen {
             words_at: 0,
             words_due: None,
             elsewhere: false,
+            idle: idle::Idle::default(),
         };
         if screen.known && focus == Which::Queue {
             // Check the version before the first key, even before a fresh feed arrives.
@@ -445,6 +448,7 @@ impl Screen {
         let daemon = held.or(away).map(|at| at.max(self.still_until));
         let all = [
             daemon,
+            self.idle.wake_at(),
             self.words_due,
             self.look.due,
             self.letters.wake_at(),
@@ -1570,6 +1574,7 @@ impl Screen {
         if matches!(input, Input::Key(_) | Input::Paste(_) | Input::Tap { .. }) {
             self.last_key = arrived;
         }
+        self.idle.input(&input);
         self.tell_in_view(arrived);
         // Keys that arrive together each act on what the one before them did.
         self.catch_up();
@@ -2095,6 +2100,7 @@ impl Screen {
         if ms >= self.still_until {
             self.take_in(ms);
         }
+        self.try_show_need();
         if self.words_due.is_some_and(|due| ms >= due) {
             (self.by_daemon, self.stale) = (true, true);
         }
@@ -2120,6 +2126,7 @@ impl Screen {
     fn receive(&mut self, event: FromDaemon, ms: u64) {
         match event {
             FromDaemon::Offline { words, stuck } => {
+                self.idle.cancel();
                 let waits = match self.away.take() {
                     Some(away) => away.say_at,
                     None => Some(ms + PATIENCE),
@@ -2201,6 +2208,7 @@ impl Screen {
         let was_starting = self.starting();
         match event {
             HomeEvent::All(home) => {
+                self.idle.cancel();
                 self.home = *home;
                 self.known = true;
                 self.missed = false;
@@ -2208,7 +2216,11 @@ impl Screen {
             }
             HomeEvent::Change(_) if self.missed => return,
             HomeEvent::Change(change) => {
+                if let Some(needs) = &change.needs {
+                    self.idle.observe(self.ms, &self.home.needs, needs);
+                }
                 if self.home.apply(*change).is_err() {
+                    self.idle.cancel();
                     self.missed = true;
                     self.effects.push(Effect::Reopen);
                     return;
@@ -2227,6 +2239,10 @@ impl Screen {
         let Some(Asked { part, request }) = self.asked.remove(&number) else {
             return;
         };
+        if let HomeRequest::ShowNeed { need, seen, .. } = &request {
+            self.need_shown(number, need, seen, reply);
+            return;
+        }
         if let HomeRequest::Start { key, .. } = &request
             && self.side.start.as_ref() == Some(key)
         {
