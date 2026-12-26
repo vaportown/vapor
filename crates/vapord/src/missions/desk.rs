@@ -194,6 +194,16 @@ impl Desk {
         if !super::keep::imported(&self.state, &db, clock)? {
             return Ok(Vec::new());
         }
+        let disabled_shepherds: HashSet<String> =
+            if crate::settings::is_disabled_by_env(vapor_proto::settings::Setting::Shepherd) {
+                db.shepherd_missions()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|m| m.id)
+                    .collect()
+            } else {
+                HashSet::new()
+            };
         let mut all = usage::managed(&self.state, &db)?;
         // Whoever waits longest for usage goes first when some comes back.
         all.sort_by_cached_key(|m| {
@@ -202,6 +212,9 @@ impl Desk {
         });
         for managed in all {
             let id = &managed.mission.id;
+            if disabled_shepherds.contains(id) {
+                continue;
+            }
             let rests = |_| !self.changes(id, clock, false, |view| view.plan());
             if !(0..ROUNDS).any(rests) {
                 eprintln!("vapord: mission {id} doesn't come to rest");
@@ -212,6 +225,9 @@ impl Desk {
         let mut sessions = Vec::new();
         let mut problems = BTreeMap::new();
         for managed in db.managed_with_problems(&mut problems)? {
+            if disabled_shepherds.contains(&managed.mission.id) {
+                continue;
+            }
             let mut known = match self.try_know(managed, clock) {
                 Ok(known) => known,
                 Err((id, why)) => {

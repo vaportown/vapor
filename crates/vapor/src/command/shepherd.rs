@@ -11,11 +11,18 @@ use std::time::{Duration, Instant};
 use vapor_core::capacity::{Decision, Reason, Request, bytes};
 use vapor_os::disk::{self, Space};
 use vapor_proto::home::{self as wire, DiskAction, DiskReport, HomeReply, HomeRequest};
+use vapor_proto::shepherd_sweep::{
+    SWEEP_ROUTE, SessionSweepReport, SessionSweepRequest, SweepFinding, SweepReason, SweepRexStatus,
+};
 
 #[derive(Debug, Eq, PartialEq)]
 pub(super) enum Action {
     Help,
     Mission(Vec<String>),
+    Sweep {
+        request: SessionSweepRequest,
+        json: bool,
+    },
     Monitor {
         action: DiskAction,
         json: bool,
@@ -25,6 +32,80 @@ pub(super) enum Action {
         request: Request,
         json: bool,
     },
+}
+
+fn parse_span_secs(raw: &str, allow_all: bool) -> Option<u64> {
+    if allow_all && (raw == "0" || raw.eq_ignore_ascii_case("all")) {
+        return Some(0);
+    }
+    let split = raw.find(|c: char| !c.is_ascii_digit())?;
+    let (digits, unit) = raw.split_at(split);
+    if digits.is_empty() {
+        return None;
+    }
+    let count: u64 = digits.parse().ok()?;
+    if count == 0 {
+        return None;
+    }
+    let factor = match unit {
+        "s" => 1,
+        "m" => 60,
+        "h" => 3600,
+        "d" => 86_400,
+        "w" => 7 * 86_400,
+        _ => return None,
+    };
+    count.checked_mul(factor)
+}
+
+fn parse_sweep(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
+    let mut request = SessionSweepRequest::default();
+    let mut seen_since = false;
+    let mut seen_stale = false;
+    let mut seen_dir = false;
+    let mut seen_no_missions = false;
+    let mut json = false;
+    while let Some(flag) = args.next() {
+        let mut value = || {
+            args.next()
+                .filter(|s| !s.is_empty() && !s.starts_with('-'))
+                .ok_or_else(|| format!("Give `{flag}` a value."))
+        };
+        match flag.as_str() {
+            "-h" | "--help" => return Ok(Action::Help),
+            "--json" if !json => json = true,
+            "--no-missions" if !seen_no_missions => {
+                seen_no_missions = true;
+                request.include_missions = false;
+            }
+            "--since" if !seen_since => {
+                seen_since = true;
+                let raw = value()?;
+                request.since_secs = parse_span_secs(&raw, true)
+                    .ok_or("Write --since as 30m, 24h, 7d, 2w, or all.")?;
+            }
+            "--stale" if !seen_stale => {
+                seen_stale = true;
+                let raw = value()?;
+                request.stale_after_secs =
+                    parse_span_secs(&raw, false).ok_or("Write --stale as 5m, 30m, 2h, or 1d.")?;
+            }
+            "--dir" if !seen_dir => {
+                seen_dir = true;
+                let raw = value()?;
+                let abs = std::path::absolute(Path::new(&raw))
+                    .ok()
+                    .and_then(|p| p.into_os_string().into_string().ok())
+                    .filter(|s| !s.chars().any(char::is_control))
+                    .ok_or("Choose a folder with a readable path.")?;
+                request.folder = Some(abs);
+            }
+            _ => {
+                return Err("Unexpected or repeated argument for `vapor shepherd sweep`.".into());
+            }
+        }
+    }
+    Ok(Action::Sweep { request, json })
 }
 
 pub(super) fn parse(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
@@ -39,6 +120,7 @@ pub(super) fn parse(mut args: impl Iterator<Item = String>) -> Result<Action, St
                 Action::Mission(rest)
             });
         }
+        Some("sweep") => return parse_sweep(args),
         Some(cmd @ ("check" | "watch" | "status" | "pause")) => cmd,
         _ => return Err("Run `vapor shepherd --help` for the commands.".into()),
     };
@@ -282,9 +364,167 @@ async fn monitor(action: DiskAction, json: bool) -> Result<i32, String> {
     Ok(0)
 }
 
+fn format_reason(reason: &SweepReason) -> String {
+    match reason {
+        SweepReason::ProcessDead { pid } => format!("process {pid} is dead"),
+        SweepReason::PidReused { pid } => format!("pid {pid} was reused"),
+        SweepReason::PaneMissingFromRex { block } => format!("Rex pane {block} is gone"),
+        SweepReason::StuckInLaunching { age_secs } => format!("stuck launching for {age_secs}s"),
+        SweepReason::PaneClosedInRex => "pane closed in Rex".into(),
+        SweepReason::GroupClosedInRex => "Rex group closed".into(),
+        SweepReason::CutOffMidTurn => "cut off mid-turn".into(),
+        SweepReason::SessionFailed { exit_code: Some(c) } => format!("exited with status {c}"),
+        SweepReason::SessionFailed { exit_code: None } => "session failed".into(),
+        SweepReason::LostWithoutRecovery => "lost without recovery".into(),
+        SweepReason::RecoveryExhausted => "automatic recovery exhausted".into(),
+        SweepReason::UncommittedChanges { count } => format!("{count} uncommitted change(s)"),
+        SweepReason::UntrackedFiles { count } => format!("{count} untracked file(s)"),
+        SweepReason::UnpushedCommits { count } => format!("{count} unpushed commit(s)"),
+        SweepReason::UnmergedCommits {
+            branch,
+            base,
+            count,
+        } => format!("{count} unmerged commit(s) on {branch} vs {base}"),
+        SweepReason::DetachedHeadUnmerged { base, count } => {
+            format!("{count} unmerged detached-HEAD commit(s) vs {base}")
+        }
+        SweepReason::KeptIgnoredFiles { sample } => format!("kept ignored file ({sample})"),
+        SweepReason::BrokenWorktree { detail } => format!("broken worktree ({detail})"),
+        SweepReason::FolderMissing => "folder missing".into(),
+        SweepReason::OpenPr {
+            repo,
+            pr,
+            draft,
+            conflicting,
+            checks_failed,
+        } => {
+            let mut flags = Vec::new();
+            if *draft {
+                flags.push("draft");
+            }
+            if *conflicting {
+                flags.push("conflicting");
+            }
+            if *checks_failed {
+                flags.push("checks failed");
+            }
+            if flags.is_empty() {
+                format!("open PR {repo}#{pr}")
+            } else {
+                format!("open PR {repo}#{pr} ({})", flags.join(", "))
+            }
+        }
+        SweepReason::UnackedRevival { repo, pr, .. } => {
+            format!("unacknowledged revival for {repo}#{pr}")
+        }
+        SweepReason::StalledLanding { repo, pr, phase } => {
+            format!("landing {repo}#{pr} in {phase}")
+        }
+        SweepReason::MissingNeedsNotification => "waiting without Needs you item".into(),
+        SweepReason::WaitingTooLong { age_secs } => format!("waiting for {age_secs}s"),
+        SweepReason::WorkingWithoutUpdate { age_secs } => format!("no update for {age_secs}s"),
+        SweepReason::MissionWorkerNoReport => "worker ended without mission log entry".into(),
+        SweepReason::MissionNotActive { status } => format!("mission is {status}"),
+    }
+}
+
+fn describe_finding(f: &SweepFinding) -> String {
+    let mut head = format!("[{}] {}", f.severity.as_str(), f.kind.as_str());
+    if let Some(id) = &f.session_id {
+        head.push_str(&format!("  {}", label(id)));
+    }
+    if let Some(title) = &f.title {
+        head.push_str(&format!("  {}", label(title)));
+    }
+    let reasons: Vec<String> = f.reasons.iter().map(format_reason).collect();
+    let mut lines = vec![head];
+    if let Some(folder) = &f.folder {
+        lines.push(format!("  folder: {}", label(folder)));
+    }
+    if !reasons.is_empty() {
+        lines.push(format!("  signals: {}", label(&reasons.join("; "))));
+    }
+    lines.push(format!("  next: {}", label(&f.next_step)));
+    lines.join("\n")
+}
+
+fn describe_sweep(report: &SessionSweepReport) -> String {
+    let rex = match report.rex_status {
+        SweepRexStatus::Connected { panes } => format!("Rex connected ({panes} panes)"),
+        SweepRexStatus::Disconnected => "Rex disconnected".into(),
+        SweepRexStatus::Unknown => "Rex unknown".into(),
+    };
+    let s = &report.summary;
+    let mut out = vec![format!(
+        "Session sweep: {} finding(s) ({} high, {} medium, {} low) across {} session(s), {} worktree(s), {} PR(s), {} landing(s). {}.",
+        s.findings_total,
+        s.high,
+        s.medium,
+        s.low,
+        s.sessions_scanned,
+        s.worktrees_scanned,
+        s.prs_scanned,
+        s.landings_scanned,
+        rex
+    )];
+    for f in &report.findings {
+        out.push(describe_finding(f));
+    }
+    for u in &report.unknowns {
+        out.push(format!(
+            "Unknown ({}): {}",
+            label(&u.scope),
+            label(&u.reason)
+        ));
+    }
+    out.join("\n")
+}
+
+async fn sweep(mut request: SessionSweepRequest, json: bool) -> Result<i32, String> {
+    if request.exclude_session.is_none()
+        && let Ok(id) = std::env::var(crate::swap::SESSION_ID_ENV)
+        && !id.trim().is_empty()
+    {
+        request.exclude_session = Some(id);
+    }
+    let daemon = VaporClient::local_from_env()?;
+    let body = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
+    let (status, reply) = crate::shared::send(
+        &daemon,
+        "POST",
+        SWEEP_ROUTE,
+        Some(&body),
+        Duration::from_secs(25),
+    )
+    .await?;
+    if matches!(status, 404 | 422 | 426) {
+        return Err(
+            "This daemon doesn't support session sweeps. Update Vapor and restart the daemon."
+                .into(),
+        );
+    }
+    if status != 200 {
+        return Err(format!(
+            "The daemon refused the session sweep (HTTP {status})."
+        ));
+    }
+    let report: SessionSweepReport = serde_json::from_slice(&reply)
+        .map_err(|_| "Vapor couldn't read the session sweep reply.".to_owned())?;
+    let text = if json {
+        serde_json::to_string(&report).map_err(|e| e.to_string())?
+    } else {
+        describe_sweep(&report)
+    };
+    writeln!(std::io::stdout().lock(), "{text}").map_err(|e| e.to_string())?;
+    Ok(0)
+}
+
 pub(super) async fn run(action: Action) -> Result<i32, String> {
     if let Action::Mission(args) = action {
         return crate::mission::shepherd(&args).await;
+    }
+    if let Action::Sweep { request, json } = action {
+        return sweep(request, json).await;
     }
     if let Action::Monitor { action, json } = action {
         return monitor(action, json).await;
@@ -344,6 +584,45 @@ mod tests {
         assert_ne!(closing, opening);
         assert!(closing.contains("1 B available"));
         assert!(closing.contains("recovery") && closing.contains("try again"));
+    }
+
+    #[test]
+    fn sweep_parser_accepts_valid_options_and_rejects_bad_ones() {
+        let parse = |args: &str| parse(args.split_whitespace().map(str::to_owned));
+        assert_eq!(
+            parse("sweep --since 24h --stale 15m --no-missions --json"),
+            Ok(Action::Sweep {
+                request: SessionSweepRequest {
+                    since_secs: 24 * 3600,
+                    stale_after_secs: 15 * 60,
+                    folder: None,
+                    exclude_session: None,
+                    include_missions: false,
+                },
+                json: true,
+            })
+        );
+        assert_eq!(
+            parse("sweep --since all"),
+            Ok(Action::Sweep {
+                request: SessionSweepRequest {
+                    since_secs: 0,
+                    ..SessionSweepRequest::default()
+                },
+                json: false,
+            })
+        );
+        for invalid in [
+            "sweep --since 0m",
+            "sweep --stale 0",
+            "sweep --stale all",
+            "sweep --since 1d --since 2d",
+            "sweep --json --json",
+            "sweep --unknown",
+            "sweep extra",
+        ] {
+            assert!(parse(invalid).is_err(), "{invalid}");
+        }
     }
 
     #[test]

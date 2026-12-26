@@ -297,6 +297,80 @@ fn by(entry: &Entry, mission: &str, title: impl Fn(&str) -> String) -> String {
 
 // ---- What the person does on the screen ----
 
+/// One stable start key per canonical Shepherd folder.
+pub(crate) fn shepherd_key(folder: &str) -> String {
+    format!("shepherd/{:x}", Sha256::digest(folder))
+}
+
+/// Chooses a low-effort model supported by a local login on this host, preferring Sol.
+async fn default_shepherd_model(state: &DaemonState) -> Family {
+    use vapor_proto::ProviderKind;
+    let accounts = state.accounts().await;
+    let has = |provider: ProviderKind| {
+        accounts.iter().any(|row| {
+            row.provider == provider
+                && crate::trail::local_enrollment(row, state.host_id())
+                && !vapor_providers::onboarding::is_retired_managed_codex(row)
+        })
+    };
+    if has(ProviderKind::Codex) {
+        Family::Sol
+    } else if has(ProviderKind::Claude) {
+        Family::Sonnet
+    } else if has(ProviderKind::Antigravity) {
+        Family::Neon
+    } else {
+        Family::Sol
+    }
+}
+
+/// Turns the default Shepherd mission on or off from Settings or first-run onboarding.
+/// Never pops open a chat pane during onboarding; the scheduler starts scheduled runs
+/// and opening Shepherd on the screen opens its chat on demand.
+pub(crate) async fn set_shepherd(state: &DaemonState, on: bool) -> Result<(), No> {
+    if !on {
+        let daemon = state.clone();
+        db(state, move |db, now| {
+            usage::change_activity(&daemon, db, false, || {
+                db.pause_shepherd_missions(&daemon.host_id().0, now)
+            })
+            .map(drop)
+        })
+        .await?;
+        changed(state);
+        return Ok(());
+    }
+    let home = state.effective_home_dir();
+    let folder = home
+        .canonicalize()
+        .unwrap_or(home)
+        .into_os_string()
+        .into_string()
+        .map_err(|_| No::new(Refusal::Failed, "Choose a home folder with a UTF-8 path."))?;
+    let key = shepherd_key(&folder);
+    let schedule = wire::Shepherd {
+        model: default_shepherd_model(state).await,
+        ..wire::Shepherd::default()
+    };
+    let daemon = state.clone();
+    db(state, move |db, now| {
+        usage::change_activity(&daemon, db, true, || {
+            db.enable_default_shepherd(
+                &daemon.host_id().0,
+                &key,
+                &folder,
+                wire::SHEPHERD_BRIEF,
+                schedule,
+                now,
+            )
+        })
+        .map(drop)
+    })
+    .await?;
+    changed(state);
+    Ok(())
+}
+
 /// Starts a mission with `prompt` as its brief. The same `key` never starts two.
 pub(crate) async fn start(
     state: &DaemonState,
@@ -915,7 +989,7 @@ async fn answer(
                     "Choose a mission folder with a UTF-8 path.",
                 )
             })?;
-            let key = format!("shepherd/{:x}", Sha256::digest(&folder));
+            let key = shepherd_key(&folder);
             let id = create(
                 state,
                 key,

@@ -130,6 +130,7 @@ const SETTING_NAMES: &[&str] = &[
     "other-clients",
     "renew-sign-ins",
     "focus-needs",
+    "shepherd",
 ];
 
 pub(super) fn switches() -> &'static [&'static str] {
@@ -420,14 +421,22 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "shepherd",
-        description: "Check disk space or watch one folder",
-        subcommands: &["check", "watch", "status", "pause"],
+        description: "Check disk space, sweep orphaned sessions, or run Shepherd",
+        subcommands: &["check", "watch", "status", "pause", "mission", "sweep"],
         flags: &[
             "--scratch",
             "--reserve",
             "--recover",
             "--pending",
             "--dir",
+            "--since",
+            "--stale",
+            "--no-missions",
+            "--enable",
+            "--folder",
+            "--every",
+            "--model",
+            "--instructions-stdin",
             "--json",
             "-h",
             "--help",

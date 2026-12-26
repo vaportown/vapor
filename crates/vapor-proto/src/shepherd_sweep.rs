@@ -1,0 +1,347 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! Wire types for `vapor shepherd sweep`: a read-only audit of sessions, Rex panes,
+//! Git worktrees, pull requests, and landings to surface orphaned or unfinished work.
+
+use serde::{Deserialize, Serialize};
+
+use crate::{ProviderKind, TrackedPrAction};
+
+/// Local daemon route for the read-only session sweep.
+pub const SWEEP_ROUTE: &str = "/v1/shepherd/sweep";
+
+/// Default lookback window for ended sessions (7 days).
+pub const DEFAULT_SWEEP_SINCE_SECS: u64 = 7 * 24 * 60 * 60;
+
+/// Default stall threshold for waiting or launching sessions (30 minutes).
+pub const DEFAULT_SWEEP_STALE_SECS: u64 = 30 * 60;
+
+/// Parameters for a read-only session sweep request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SessionSweepRequest {
+    /// Inspect ended sessions updated within this window in seconds. Zero checks all retained rows.
+    pub since_secs: u64,
+    /// Stall threshold in seconds for waiting, launching, or stuck sessions.
+    pub stale_after_secs: u64,
+    /// Optional canonical folder prefix to narrow the sweep to one project or checkout.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    /// Session or task ID to exclude (typically the caller so Shepherd never flags itself).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exclude_session: Option<String>,
+    /// Whether to include mission workers and Vapor-managed mission worktrees.
+    pub include_missions: bool,
+}
+
+impl Default for SessionSweepRequest {
+    fn default() -> Self {
+        Self {
+            since_secs: DEFAULT_SWEEP_SINCE_SECS,
+            stale_after_secs: DEFAULT_SWEEP_STALE_SECS,
+            folder: None,
+            exclude_session: None,
+            include_missions: true,
+        }
+    }
+}
+
+/// Whether live Rex pane state could be verified during the sweep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum SweepRexStatus {
+    Connected { panes: usize },
+    Disconnected,
+    Unknown,
+}
+
+/// Relative urgency of a sweep finding. Higher variants sort first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SweepSeverity {
+    Low,
+    Medium,
+    High,
+}
+
+impl SweepSeverity {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::High => "high",
+            Self::Medium => "medium",
+            Self::Low => "low",
+        }
+    }
+}
+
+/// Classification of an orphaned session, worktree, pull request, or landing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SweepKind {
+    OrphanedLiveProcess,
+    OrphanedRexPane,
+    StuckLaunching,
+    ClosedInRexWithWork,
+    InterruptedOrLost,
+    IdleWithUnmergedWork,
+    StalledWaiting,
+    StalledWorking,
+    OrphanedWorktree,
+    OrphanedPr,
+    StalledLanding,
+    MissionWorkerOrphan,
+}
+
+impl SweepKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OrphanedLiveProcess => "orphaned_live_process",
+            Self::OrphanedRexPane => "orphaned_rex_pane",
+            Self::StuckLaunching => "stuck_launching",
+            Self::ClosedInRexWithWork => "closed_in_rex_with_work",
+            Self::InterruptedOrLost => "interrupted_or_lost",
+            Self::IdleWithUnmergedWork => "idle_with_unmerged_work",
+            Self::StalledWaiting => "stalled_waiting",
+            Self::StalledWorking => "stalled_working",
+            Self::OrphanedWorktree => "orphaned_worktree",
+            Self::OrphanedPr => "orphaned_pr",
+            Self::StalledLanding => "stalled_landing",
+            Self::MissionWorkerOrphan => "mission_worker_orphan",
+        }
+    }
+}
+
+/// Concrete observable signal supporting a [`SweepFinding`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum SweepReason {
+    ProcessDead {
+        pid: u32,
+    },
+    PidReused {
+        pid: u32,
+    },
+    PaneMissingFromRex {
+        block: String,
+    },
+    StuckInLaunching {
+        age_secs: u64,
+    },
+    PaneClosedInRex,
+    GroupClosedInRex,
+    CutOffMidTurn,
+    SessionFailed {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+    },
+    LostWithoutRecovery,
+    RecoveryExhausted,
+    UncommittedChanges {
+        count: usize,
+    },
+    UntrackedFiles {
+        count: usize,
+    },
+    UnpushedCommits {
+        count: usize,
+    },
+    UnmergedCommits {
+        branch: String,
+        base: String,
+        count: usize,
+    },
+    DetachedHeadUnmerged {
+        base: String,
+        count: usize,
+    },
+    KeptIgnoredFiles {
+        sample: String,
+    },
+    BrokenWorktree {
+        detail: String,
+    },
+    FolderMissing,
+    OpenPr {
+        repo: String,
+        pr: u64,
+        draft: bool,
+        conflicting: bool,
+        checks_failed: bool,
+    },
+    UnackedRevival {
+        repo: String,
+        pr: u64,
+        action: TrackedPrAction,
+    },
+    StalledLanding {
+        repo: String,
+        pr: u64,
+        phase: String,
+    },
+    MissingNeedsNotification,
+    WaitingTooLong {
+        age_secs: u64,
+    },
+    WorkingWithoutUpdate {
+        age_secs: u64,
+    },
+    MissionWorkerNoReport,
+    MissionNotActive {
+        status: String,
+    },
+}
+
+/// Read-only Git inspection summary for one canonical worktree root.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeEvidence {
+    pub root: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    pub detached: bool,
+    pub unborn_head: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_ref: Option<String>,
+    pub dirty_tracked: usize,
+    pub untracked: usize,
+    pub has_upstream: bool,
+    pub has_remote: bool,
+    pub ahead_of_upstream: usize,
+    pub ahead_of_base: usize,
+    pub merged_by_record: bool,
+    pub merged_by_patch_id: bool,
+    pub active_sessions_in_checkout: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_ignored: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// One actionable finding produced by the read-only sweep.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SweepFinding {
+    /// Deterministic key across consecutive sweeps so repeats can be recognized.
+    pub id: String,
+    pub severity: SweepSeverity,
+    pub kind: SweepKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<ProviderKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mission_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rex_block: Option<String>,
+    pub age_secs: u64,
+    pub resumable: bool,
+    pub reasons: Vec<SweepReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git: Option<WorktreeEvidence>,
+    pub next_step: String,
+}
+
+/// Signal that could not be verified during the sweep (reported explicitly as unknown).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SweepUnknown {
+    pub scope: String,
+    pub reason: String,
+}
+
+/// Aggregate counts for a sweep pass.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SweepSummary {
+    pub sessions_scanned: usize,
+    pub active_healthy: usize,
+    pub superseded_skipped: usize,
+    pub findings_total: usize,
+    pub high: usize,
+    pub medium: usize,
+    pub low: usize,
+    pub worktrees_scanned: usize,
+    pub worktrees_unreadable: usize,
+    pub prs_scanned: usize,
+    pub landings_scanned: usize,
+    pub truncated: bool,
+}
+
+/// Complete structured report returned by `vapor shepherd sweep --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSweepReport {
+    pub checked_at_secs: u64,
+    pub since_secs: u64,
+    pub stale_after_secs: u64,
+    pub rex_status: SweepRexStatus,
+    pub summary: SweepSummary,
+    pub findings: Vec<SweepFinding>,
+    pub unknowns: Vec<SweepUnknown>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_defaults_and_rejects_unknown_fields() {
+        let req: SessionSweepRequest = serde_json::from_str("{}").unwrap();
+        assert_eq!(req, SessionSweepRequest::default());
+        assert_eq!(req.since_secs, DEFAULT_SWEEP_SINCE_SECS);
+        assert_eq!(req.stale_after_secs, DEFAULT_SWEEP_STALE_SECS);
+        assert!(req.include_missions);
+        assert!(serde_json::from_str::<SessionSweepRequest>(r#"{"unknown":1}"#).is_err());
+    }
+
+    #[test]
+    fn report_round_trips_through_json() {
+        let report = SessionSweepReport {
+            checked_at_secs: 1_700_000_000,
+            since_secs: DEFAULT_SWEEP_SINCE_SECS,
+            stale_after_secs: DEFAULT_SWEEP_STALE_SECS,
+            rex_status: SweepRexStatus::Connected { panes: 3 },
+            summary: SweepSummary {
+                sessions_scanned: 4,
+                active_healthy: 2,
+                superseded_skipped: 1,
+                findings_total: 1,
+                high: 1,
+                ..SweepSummary::default()
+            },
+            findings: vec![SweepFinding {
+                id: "session:task-1".into(),
+                severity: SweepSeverity::High,
+                kind: SweepKind::ClosedInRexWithWork,
+                session_id: Some("task-1".into()),
+                provider: Some(ProviderKind::Codex),
+                title: Some("Fix parser".into()),
+                mission_id: None,
+                folder: Some("/repo".into()),
+                rex_block: Some("block-1".into()),
+                age_secs: 600,
+                resumable: true,
+                reasons: vec![
+                    SweepReason::PaneClosedInRex,
+                    SweepReason::UncommittedChanges { count: 2 },
+                ],
+                git: Some(WorktreeEvidence {
+                    root: "/repo".into(),
+                    branch: Some("feat/fix".into()),
+                    dirty_tracked: 2,
+                    ..WorktreeEvidence::default()
+                }),
+                next_step: "Run `vapor sessions resume task-1`.".into(),
+            }],
+            unknowns: vec![SweepUnknown {
+                scope: "/slow-mount".into(),
+                reason: "git status timed out".into(),
+            }],
+        };
+        let encoded = serde_json::to_string(&report).unwrap();
+        let decoded: SessionSweepReport = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, report);
+    }
+}

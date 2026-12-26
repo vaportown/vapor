@@ -135,6 +135,7 @@ Vapor does these without asking.
                                    secrets, and big deletions need you.
 [ ] Continue incomplete turns      After errors, limits, or missed work.
 [✓] Switch logins at usage limits  The conversation can go to any client.
+[✓] Run Vapor Shepherd             Checks health and lost work every 2h.
 [✓] Summarize sessions             Session text goes to Claude, Codex, or
                                    Antigravity, at most 20 cents a day.";
     for room in [0, 11, TALL] {
@@ -157,10 +158,12 @@ Vapor does these without asking.
     After errors, limits, or missed work.
 [✓] Switch logins at usage limits
     The conversation can go to any client.
+[✓] Run Vapor Shepherd
+    Checks health and lost work every 2h.
 [✓] Summarize sessions
     Session text goes to Claude, Codex, or
     Antigravity, at most 20 cents a day.";
-    assert_eq!(text(&rows(&list, 50, 18).lines), under);
+    assert_eq!(text(&rows(&list, 50, 20).lines), under);
     // On a phone, everything to press has space under it.
     let phone = "\
 Model quality for new sessions
@@ -240,25 +243,25 @@ fn a_sentence_has_one_row_from_eighty_columns_on_and_none_ends_with_a_word_alone
 #[test]
 fn under_the_names_the_list_uses_the_room_there_is() {
     let settings = sample::quiet().settings;
-    let five = List::of(&Setting::FIRST_RUN, &settings, &Chosen::default());
+    let six = List::of(&Setting::FIRST_RUN, &settings, &Chosen::default());
     let list = all(&settings);
     let blanks = |rows: &Rows| rows.lines.iter().filter(|line| is_blank(line)).count();
     for (room, used, blank, short) in [
-        (60, 32, 9, false),
-        (32, 32, 9, false),
-        (31, 24, 1, false),
-        (24, 24, 1, false),
-        (23, 17, 1, true),
+        (60, 35, 10, false),
+        (35, 35, 10, false),
+        (34, 26, 1, false),
+        (26, 26, 1, false),
+        (25, 18, 1, true),
         // Fewer have to scroll.
-        (4, 17, 1, true),
+        (4, 18, 1, true),
     ] {
         let rows = rows(&list, 50, room);
         let shown = (rows.lines.len(), blanks(&rows), rows.short);
         assert_eq!(shown, (used, blank, short), "{room}");
     }
     // The button of the first run is a yes to all of the sentences, so none may go.
-    for (room, used) in [(23, 23), (22, 18), (18, 18), (4, 18)] {
-        let rows = five.rows(&cx(50), room, false);
+    for (room, used) in [(26, 26), (25, 20), (20, 20), (4, 20)] {
+        let rows = six.rows(&cx(50), room, false);
         assert_eq!((rows.lines.len(), rows.short), (used, false), "{room}");
     }
 
@@ -277,6 +280,7 @@ Vapor does these without asking.
 [✓] Switch logins at usage limits
   [✓] Also switch to another client
 [✓] Focus Needs you when idle
+[✓] Run Vapor Shepherd
 [✓] Summarize sessions
     Session text goes to Claude, Codex, or
     Antigravity, at most 20 cents a day.

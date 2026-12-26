@@ -554,6 +554,9 @@ pub fn check_start_key(key: &str) -> Result<(), String> {
     }
 }
 
+/// Canonical default brief for Vapor Shepherd missions.
+pub const SHEPHERD_BRIEF: &str = include_str!("shepherd.txt");
+
 /// The initial settings of a Shepherd mission. A retry keeps any later edits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

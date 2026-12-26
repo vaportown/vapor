@@ -34,6 +34,7 @@ fn disabled_by(setting: Setting, get: impl FnOnce(&str) -> Option<String>) -> Op
         Setting::SwitchLogins => "VAPOR_AUTO_SWITCH_SLOT",
         Setting::RenewSignIns => "VAPOR_AUTO_RENEW_SIGN_IN",
         Setting::ApprovePermissions => "VAPOR_APPROVALS",
+        Setting::Shepherd => "VAPOR_SHEPHERD",
         _ => return None,
     };
     let value = get(name)?;
@@ -205,6 +206,18 @@ impl<'a> Current<'a> {
                 });
                 return Ok((on, note));
             }
+            Setting::Shepherd => {
+                let unreadable = "Vapor couldn't read the Shepherd mission in vapor.db.";
+                let db = self.state.vapor_store().map_err(|_| unreadable)?;
+                let missions = db.shepherd_missions().map_err(|_| unreadable)?;
+                if missions.is_empty() {
+                    return Ok((None, None));
+                }
+                let active = missions
+                    .iter()
+                    .any(|m| m.status == vapor_proto::missions::Status::Active);
+                return Ok((Some(active), None));
+            }
             Setting::OtherClients if !self.state.policy().allow_cross_provider => {
                 return Err("The Vapor service only allows the same client.".into());
             }
@@ -277,6 +290,11 @@ fn summary_note(issue: &str) -> String {
 
 pub(crate) fn is_on(state: &DaemonState, setting: Setting) -> bool {
     matches!(Current::new(state).value(setting), Ok((Some(true), _)))
+}
+
+/// True when the daemon environment explicitly disables `setting`.
+pub(crate) fn is_disabled_by_env(setting: Setting) -> bool {
+    disabled_by(setting, |name| std::env::var(name).ok()).is_some()
 }
 
 pub(crate) fn report(state: &DaemonState) {
@@ -379,6 +397,7 @@ struct Changes {
     saved: Option<Saved>,
     summaries: Option<bool>,
     other_clients: Option<bool>,
+    shepherd: Option<bool>,
     approvals: bool,
 }
 
@@ -418,6 +437,7 @@ fn prepare(
         match setting {
             Setting::OtherClients => changes.other_clients = Some(on),
             Setting::SummarizeSessions => changes.summaries = Some(on),
+            Setting::Shepherd => changes.shepherd = Some(on),
             Setting::ApprovePermissions => changes.approvals = true,
             _ => {
                 let before = current.saved().map_err(failed)?;
@@ -512,6 +532,9 @@ async fn change(
     } else if let Some(on) = changes.summaries {
         sessions::set_summaries(state, on).await?;
     }
+    if let Some(on) = changes.shepherd {
+        crate::home::missions::set_shepherd(state, on).await?;
+    }
     // If anything failed, ask again on the next visit.
     if let Some(saved) = changes.saved {
         let path = state.effective_home_dir().join(Saved::FILE);
@@ -579,7 +602,10 @@ mod tests {
         for (row, setting) in first.rows.iter().zip(Setting::ALL) {
             assert_eq!(row.setting, setting);
             assert!(row.on && row.fixed.is_none());
-            assert_eq!(is_on(&state, setting), setting != SummarizeSessions);
+            assert_eq!(
+                is_on(&state, setting),
+                !matches!(setting, SummarizeSessions | Shepherd)
+            );
         }
 
         let keep = Setting::FIRST_RUN.map(|setting| (setting, true));
@@ -587,6 +613,7 @@ mod tests {
         let again = daemon(&dir);
         assert!(read(&again).confirmed);
         assert!(is_on(&again, SummarizeSessions));
+        assert!(is_on(&again, Shepherd));
         assert!(!ApprovalSettings::path(&dir).exists());
         let saved = fs::read_to_string(dir.join(Saved::FILE)).unwrap();
         assert!(Saved::read(Some(&saved)).unwrap().confirmed.is_some());
@@ -1475,6 +1502,7 @@ mod tests {
             (SwitchLogins, "VAPOR_AUTO_SWITCH_SLOT"),
             (RenewSignIns, "VAPOR_AUTO_RENEW_SIGN_IN"),
             (ApprovePermissions, "VAPOR_APPROVALS"),
+            (Shepherd, "VAPOR_SHEPHERD"),
         ];
         for (setting, name) in overrides {
             let row = settings.row(setting).unwrap();
@@ -1500,5 +1528,128 @@ mod tests {
             let row = restored.row(setting).unwrap();
             assert!(row.on && row.fixed.is_none());
         }
+    }
+
+    // [settings.first-run] [settings.on]
+    #[tokio::test]
+    async fn first_run_enables_shepherd_by_default_and_respects_opt_out_and_existing_mission() {
+        let dir = crate::TempDir::new("settings-shepherd");
+        let state = daemon(&dir);
+
+        // Before confirmation, Shepherd is suggested on, and no mission exists yet.
+        let before = read(&state);
+        assert!(!before.confirmed);
+        assert!(before.row(Shepherd).unwrap().on);
+        assert!(!is_on(&state, Shepherd));
+        assert!(
+            state
+                .vapor_store()
+                .unwrap()
+                .shepherd_missions()
+                .unwrap()
+                .is_empty()
+        );
+
+        // Confirming with Shepherd unchecked leaves it off and creates no mission.
+        let opt_out = Setting::FIRST_RUN.map(|s| (s, s != Shepherd));
+        set(&state, opt_out.into(), true).await.unwrap();
+        let after_opt_out = read(&state);
+        assert!(after_opt_out.confirmed);
+        assert!(!after_opt_out.row(Shepherd).unwrap().on);
+        assert!(
+            state
+                .vapor_store()
+                .unwrap()
+                .shepherd_missions()
+                .unwrap()
+                .is_empty()
+        );
+
+        // Turning Shepherd on creates one active default Shepherd mission in the home dir.
+        set(&state, [(Shepherd, true)].into(), false).await.unwrap();
+        assert!(is_on(&state, Shepherd));
+        let missions = state.vapor_store().unwrap().shepherd_missions().unwrap();
+        assert_eq!(missions.len(), 1);
+        assert_eq!(missions[0].status, vapor_proto::missions::Status::Active);
+        assert_eq!(
+            missions[0].effort,
+            Some(vapor_proto::missions::Shepherd::EFFORT)
+        );
+        assert!(missions[0].brief.contains("vapor shepherd sweep --json"));
+
+        // Turning Shepherd off pauses it; turning it back on resumes without duplicating.
+        set(&state, [(Shepherd, false)].into(), false)
+            .await
+            .unwrap();
+        assert!(!is_on(&state, Shepherd));
+        assert_eq!(
+            state.vapor_store().unwrap().shepherd_missions().unwrap()[0].status,
+            vapor_proto::missions::Status::Paused
+        );
+        set(&state, [(Shepherd, true)].into(), false).await.unwrap();
+        let after_resume = state.vapor_store().unwrap().shepherd_missions().unwrap();
+        assert_eq!(after_resume.len(), 1);
+        assert_eq!(after_resume[0].id, missions[0].id);
+        assert_eq!(
+            after_resume[0].status,
+            vapor_proto::missions::Status::Active
+        );
+
+        // A fresh profile with an existing project Shepherd mission keeps it on confirmation.
+        let dir2 = crate::TempDir::new("settings-shepherd-existing");
+        let project = dir2.join("project");
+        fs::create_dir_all(&project).unwrap();
+        let state2 = daemon(&dir2);
+        let db2 = state2.vapor_store().unwrap();
+        let existing_folder = project
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let existing_key = crate::home::missions::shepherd_key(&existing_folder);
+        let (existing, _) = db2
+            .enable_default_shepherd(
+                &state2.host_id().0,
+                &existing_key,
+                &existing_folder,
+                "Custom project Shepherd brief",
+                vapor_proto::missions::Shepherd::default(),
+                100,
+            )
+            .unwrap();
+        let keep_all = Setting::FIRST_RUN.map(|s| (s, true));
+        set(&state2, keep_all.into(), true).await.unwrap();
+        let all2 = db2.shepherd_missions().unwrap();
+        assert_eq!(all2.len(), 1);
+        assert_eq!(all2[0].id, existing.id);
+        assert_eq!(all2[0].folder, existing_folder);
+        assert_eq!(all2[0].brief, "Custom project Shepherd brief");
+    }
+
+    // [settings.first-run]
+    #[tokio::test]
+    async fn onboarding_shepherd_picks_available_client_model_when_codex_is_absent() {
+        let dir = crate::TempDir::new("settings-shepherd-claude-only");
+        let state = daemon(&dir);
+        let claude: vapor_proto::AccountRecord = serde_json::from_value(serde_json::json!({
+            "id": "claude:only",
+            "provider": "claude",
+            "label": "Only Claude",
+            "host_id": state.host_id().0,
+            "readiness": "ready",
+            "active_sessions": 0,
+            "active_frontier_sessions": 0,
+            "supports_images": true,
+            "usage": {"observed_at_secs": 100, "groups": [], "earned_reset_available": false}
+        }))
+        .unwrap();
+        state.upsert_account(claude).await.unwrap();
+
+        let keep_all = Setting::FIRST_RUN.map(|s| (s, true));
+        set(&state, keep_all.into(), true).await.unwrap();
+        let missions = state.vapor_store().unwrap().shepherd_missions().unwrap();
+        assert_eq!(missions.len(), 1);
+        assert_eq!(missions[0].models, vec![vapor_proto::home::Family::Sonnet]);
+        assert_eq!(missions[0].effort, Some(vapor_proto::home::Effort::Low));
     }
 }

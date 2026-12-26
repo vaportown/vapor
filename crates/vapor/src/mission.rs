@@ -508,7 +508,7 @@ fn shepherd_plan(
     }
     schedule.check()?;
     let folder = start_folder(args.get("--folder"))?;
-    let mut brief = crate::embedded_text::shepherd()?;
+    let mut brief = vapor_proto::missions::SHEPHERD_BRIEF.to_owned();
     if args.has("--instructions-stdin") {
         let instructions = read()?;
         let text = instructions.trim();

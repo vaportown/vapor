@@ -1,4 +1,4 @@
-Check space for a job or schedule a local health check.
+Check space for a job, sweep orphaned sessions, or schedule a local health check.
 
   vapor shepherd check --scratch <size|unknown> --reserve <size> [--pending <size>] [--dir <folder>] [--json]
   vapor shepherd watch --reserve <size> --recover <size> [--dir <folder>] [--json]
@@ -6,6 +6,7 @@ Check space for a job or schedule a local health check.
   vapor shepherd pause [--json]
   vapor shepherd mission [--enable] [--folder PATH] [--every 2h]
                          [--model sol|sonnet|opus|neon] [--instructions-stdin] [--json]
+  vapor shepherd sweep [--since 7d] [--stale 30m] [--dir <folder>] [--no-missions] [--json]
 
   vapor shepherd check --scratch 2GiB --reserve 10GiB --dir target
 
@@ -32,6 +33,14 @@ Add --enable to start the first check and keep using your logins.
 Repeating it for the same folder returns the mission with its edits and
 pause intact. Use vapor mission show ID to read the log and see the next run.
 Use vapor mission pause ID to stop new runs. The disk watch is separate.
+You can also turn the default Shepherd on or off with vapor settings shepherd on|off.
+
+Run sweep to inspect local sessions, Rex panes, Git worktrees, pull requests,
+and landings without changing files, processes, or branches. Use --since (for
+example 24h, 7d, or all) to bound ended sessions, --stale (default 30m) for
+waiting or launching stalls, --dir to narrow to one folder, and --no-missions
+to skip mission workers and worktrees. Sweep excludes the calling session and
+reports unavailable Rex or Git checks as unknown.
 
 Check exit codes
   0   Fits

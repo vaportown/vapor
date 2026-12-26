@@ -271,6 +271,7 @@ fn scoped_router(
                     )
                     .merge(crate::home::routes())
                     .merge(crate::home::missions::routes())
+                    .merge(crate::shepherd_sweep::routes())
                     .route("/v1/tasks/{id}/archive", post(archive_selected)),
                 state.clone(),
                 rule,
