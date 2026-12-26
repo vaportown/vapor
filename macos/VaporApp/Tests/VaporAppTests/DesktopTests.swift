@@ -20,7 +20,7 @@ final class DesktopTests: XCTestCase {
             owner.wake = state.wake
             return owner.buildContextMenu()
         }
-        let old = try show(#"{"all":{"version":1}}"#)
+        let old = try show(#"{"all":{"version":1,"needs":[]}}"#)
         XCTAssertNil(old.item(withTitle: "Keep awake"))
         let off = try show(#"{"change":{"version":2,"wake":{"support":"display","mode":"automatic"}}}"#)
         let start = try XCTUnwrap(off.item(withTitle: "Keep awake"))
@@ -40,7 +40,7 @@ final class DesktopTests: XCTestCase {
         XCTAssertEqual(both.item(withTitle: "Keep unlocked")?.representedObject as? HomeRequest,
                        .setWake(from: .unlocked, to: .awake))
         XCTAssertEqual(start.representedObject as? HomeRequest, .setWake(from: .automatic, to: .awake))
-        let reset = try show(#"{"all":{"version":1}}"#)
+        let reset = try show(#"{"all":{"version":1,"needs":[]}}"#)
         XCTAssertNil(reset.item(withTitle: "Keep awake"))
         XCTAssertFalse(owner.isTerminalRunning)
     }

@@ -11,6 +11,7 @@
 //! A screen may stay open while Vapor updates. When [`FORMAT`] differs, the daemon answers
 //! 426 and the screen restarts itself, so no type here needs to accept unknown values.
 
+use crate::session_input::{Availability, InputKey, Receipt, SendInput};
 use crate::settings::{Quality, Setting, Settings};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -1549,9 +1550,21 @@ pub struct DiskReport {
     pub available_bytes: Option<u64>,
 }
 
+/// The same person-only actions as the local session input API.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SessionInput {
+    Read { session: String },
+    Send { input: Box<SendInput> },
+    Check { key: InputKey, cancel: bool },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "do", rename_all = "snake_case")]
 pub enum HomeRequest {
+    Input {
+        action: SessionInput,
+    },
     /// Only the person on this host can set or inspect a disk watch.
     DiskWatch {
         action: DiskAction,
@@ -1625,6 +1638,9 @@ pub enum HomeRequest {
     /// The daemon forgets it with the feed, so a screen sends it again after each
     /// [`HomeEvent::All`]. An earlier daemon refuses it, which a screen needn't mention.
     Look {
+        /// Only one selected conversation gets the full text of its latest exchange.
+        #[serde(default, skip_serializing_if = "is_false")]
+        detail: bool,
         /// Their tile or preview is in view. The feed has a [`Recent`] and a [`Now`] for each.
         sessions: Vec<String>,
         /// Only their row is in view. The feed has a [`Now`] for each. An earlier daemon passes
@@ -1688,6 +1704,12 @@ pub enum Refusal {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum HomeReply {
+    Input {
+        offer: Box<Availability>,
+    },
+    Delivery {
+        receipt: Receipt,
+    },
     DiskWatch {
         watch: Option<DiskReport>,
     },
@@ -1988,7 +2010,14 @@ mod tests {
         let look: HomeRequest = serde_json::from_value(wire["look"].clone()).unwrap();
         let sessions = vec!["s0".into(), "s13".into()];
         let rows = vec!["s5".into()];
-        assert_eq!(look, HomeRequest::Look { sessions, rows });
+        assert_eq!(
+            look,
+            HomeRequest::Look {
+                sessions,
+                rows,
+                detail: false
+            }
+        );
         assert_eq!(serde_json::to_value(&look).unwrap(), wire["look"]);
         let event: HomeEvent = serde_json::from_value(wire["event"].clone()).unwrap();
         assert_eq!(serde_json::to_value(&event).unwrap(), wire["event"]);

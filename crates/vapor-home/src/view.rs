@@ -557,6 +557,8 @@ impl Which {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Then {
+    /// Pin this session and give its reply field the keyboard.
+    Detail(String),
     /// Send this. The reply comes back to the same part.
     Ask(HomeRequest),
     /// Move the highlight.

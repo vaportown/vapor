@@ -5,7 +5,7 @@
 //! This is a local status, never a response, an excerpt or an expense.
 use super::*;
 
-pub(super) const NO_CHAPTER: &str = "The first turn has no generated summary.";
+pub(crate) const NO_CHAPTER: &str = "The first turn has no generated summary.";
 const ABOVE_LIMIT: &str = "Summary unavailable. This turn exceeds the helper fuel limit.";
 
 pub(super) fn retained_chapter(

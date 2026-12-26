@@ -757,6 +757,11 @@ impl Lane {
             if turns.peek().is_some_and(|next| !next.starts_chapter) {
                 continue;
             }
+            // [sessions.chapters] The writer needs its placeholder for continuity,
+            // but it is neither a chapter to read nor a search result.
+            if turn.chapter_so_far == crate::summary_writer::NO_CHAPTER {
+                continue;
+            }
             let source = crate::field::chapter_source(conversation, &turn);
             let title = turn.chapter_title;
             lane.chapters.push(Written {
@@ -927,7 +932,7 @@ pub(crate) fn any_waits(state: &DaemonState) -> bool {
 }
 
 /// The table may hold records of another machine.
-fn is_here(state: &DaemonState, task: &TaskRecord) -> bool {
+pub(super) fn is_here(state: &DaemonState, task: &TaskRecord) -> bool {
     task.host_id
         .as_ref()
         .is_none_or(|host| host == state.host_id())

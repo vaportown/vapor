@@ -297,8 +297,8 @@ public struct HomeSnapshot: Equatable, Sendable, Decodable {
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         version = try container.decode(UInt64.self, forKey: .version)
-        rex = try container.decodeIfPresent(RexState.self, forKey: .rex) ?? .unknown
         wake = try container.decodeIfPresent(WakeState.self, forKey: .wake)
+        rex = try container.decodeIfPresent(RexState.self, forKey: .rex) ?? .unknown
         needs = try container.decodeIfPresent([Need].self, forKey: .needs) ?? []
         missions = try container.decodeIfPresent([MissionSummary].self, forKey: .missions) ?? []
     }

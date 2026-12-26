@@ -934,6 +934,7 @@ mod tests {
     #[test]
     fn enter_reveals_a_hidden_tile_and_waits_for_it_to_stand_still() {
         let mut home = sample::many(40);
+        home.recently_closed = 0;
         home.sessions
             .retain(|s| matches!(s.place, Place::Rex { .. }));
         let mut screen = Screen::new(parts(), None, None);
@@ -986,13 +987,7 @@ mod tests {
         assert!(screen.effects().is_empty());
         screen.frame();
         screen.input(enter(), 3_099);
-        let expected = HomeRequest::Open {
-            session: key,
-            from: None,
-        };
-        assert!(
-            matches!(screen.effects().as_slice(), [Effect::Ask(_, request)] if *request == expected)
-        );
+        assert_eq!(screen.reading_session(), Some(key.as_str()));
     }
 
     // [queue.show-all]
