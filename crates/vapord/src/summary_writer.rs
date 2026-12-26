@@ -40,6 +40,7 @@ use vapor_store::{
 mod fallback;
 #[path = "summary_limit.rs"]
 mod limit;
+pub(crate) use limit::NO_CHAPTER;
 #[path = "summary_price.rs"]
 mod pricing;
 

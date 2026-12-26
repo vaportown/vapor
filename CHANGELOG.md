@@ -2,12 +2,14 @@
 
 The [release page](https://github.com/vaportown/vapor/releases) describes the versions before 0.8.0.
 
-## 0.8.8 (prerelease)
+## 0.8.10 (prerelease)
 
 - **Pass a decision to another session.** Use `vapor field ask "When should uploads retry?"` to find related decisions across worktrees. Check the writer and source. Use `vapor field find --file src/upload.rs` to see reservations, notes, and chapters. [Try the handoff](docs/field.md).
-- **Find the right project.** Project badges distinguish sessions in one folder. On narrow screens, switch lists with the tabs at the bottom.
-- **Review an issue before filing.** Preview a report offline before sending it to GitHub.
-- **Watch disk space.** Use Vapor Shepherd to check space before starting a job.
+
+## 0.8.9 (prerelease)
+
+- **Reply from the session list.** Click a session or press Enter to read the latest response, review earlier turns, and type or dictate a reply. Press Ctrl+R to open the session in Rex.
+- **Reply from your iPhone.** Pair your phone in Vapor for Mac settings. In Nearby sessions on iPhone, open a session, review a draft, and send it to the Mac on the same network.
 
 ## 0.8.7
 
