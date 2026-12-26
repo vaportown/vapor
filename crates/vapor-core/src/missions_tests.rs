@@ -96,6 +96,7 @@ impl Bed {
                 run_at: None,
                 chat: Some(CHAT.into()),
                 max_workers: 4,
+                effort: None,
                 models: Vec::new(),
                 limit: None,
                 auto_stop: None,
@@ -1965,6 +1966,55 @@ fn a_follow_up_uses_the_workers_folder_after_a_move() {
     bed.session(W1).elsewhere = Some(("/work/docs".into(), false));
     bed.look();
     assert!(matches!(bed.todo()[..], [Do::Type { .. }]));
+}
+
+// [missions.start-once]
+#[test]
+fn shepherd_mission_leaves_healthy_checks_to_the_schedule() {
+    let mut bed = Bed::new();
+    bed.mission.effort = Some(Effort::Low);
+    bed.mission.models = vec![Family::Sol];
+    bed.mission.max_workers = 1;
+    bed.mission.every_secs = Some(2 * HOUR);
+    bed.mission.check_at = Some(T0);
+    bed.mission.run_at = Some(T0);
+    bed.look();
+    assert_eq!(bed.mission.check_at, Some(T0 + 2 * HOUR));
+    // Retire enough workers to evict a scheduled result's author. Each step
+    // reloads the manager from its stored representation.
+    let mut session = String::new();
+    for n in 1..=REMEMBERED + 4 {
+        if n > 1 {
+            bed.wait(bed.mission.run_at.unwrap() - bed.now);
+            bed.does(&session, Doing::Closed(How::Person));
+            bed.look();
+        }
+        let name = format!("w{n}");
+        session = format!("m-1-{name}");
+        assert_eq!(bed.worker(&name).effort, Some(Effort::Low));
+        bed.open(&name);
+        bed.finishes(&session, "t1", "No change.");
+        bed.wait(60);
+        assert_eq!(bed.manager.turns, 0, "after run {n}");
+    }
+    assert!(bed.log.iter().any(|e| e.text.starts_with("Queued w1 ")));
+    let first = bed
+        .log
+        .iter()
+        .find(|e| e.kind == EntryKind::Result)
+        .unwrap()
+        .seq;
+    bed.write_about(
+        Author::Worker,
+        EntryKind::Problem,
+        "The check failed.",
+        Some(session),
+    );
+    bed.wait(60);
+    assert_eq!(bed.manager.turns, 1);
+    assert!(bed.turn().shown.contains(&first));
+    bed.answer(bed.now + DAY, false, Vec::new());
+    assert!(bed.manager.scheduled_results.is_empty());
 }
 
 #[test]

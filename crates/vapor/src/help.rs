@@ -167,6 +167,7 @@ USAGE:
       Watch one folder for low disk space. Choose a recovery threshold above the reserve.
   vapor shepherd status [--json]          See your watch and its last reading
   vapor shepherd pause [--json]           Stop and forget the watch
+  vapor shepherd mission [--enable]       Preview a health check or start it every two hours
   vapor bug [--json]                      Print a link to a GitHub issue draft
   vapor doctor [--json]                   Check services, logins, and settings files
   vapor doctor codex [--json]              Check for the Codex helper without running it

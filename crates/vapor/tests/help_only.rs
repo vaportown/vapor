@@ -344,6 +344,33 @@ async fn a_word_that_a_command_does_not_know_is_an_error_that_says_what_it_takes
     assert!(ignored.is_empty(), "{}", ignored.join("\n"));
 }
 
+/// [missions.start-once] Looking at the template never starts the daemon or a worker.
+#[tokio::test]
+async fn shepherd_mission_previews_the_schedule_without_starting_work() {
+    let programs = programs();
+    let preview = run(programs.path(), "shepherd mission --json".into()).await;
+    assert_eq!(preview.exit(), Some(0), "{:?}", preview.output);
+    assert!(preview.touched_nothing());
+    let plan: serde_json::Value = serde_json::from_str(&preview.said()).unwrap();
+    assert_eq!(plan["model"], "sol");
+    assert_eq!(plan["effort"], "low");
+    assert_eq!(plan["every_secs"], 7200);
+    assert_eq!(plan["max_workers"], 1);
+    let brief = plan["brief"].as_str().unwrap();
+    assert!(brief.contains("vapor doctor"));
+    assert!(brief.contains("vapor mission log --result"));
+    for bad in [
+        "--enable --every 0h",
+        "--enable --enable",
+        "--enable --model local",
+        "--enable extra",
+    ] {
+        let failed = run(programs.path(), format!("shepherd mission {bad}")).await;
+        assert_ne!(failed.exit(), Some(0));
+        assert!(failed.touched_nothing());
+    }
+}
+
 /// [shepherd.disk] A decision is local even on first use, on a mistake, and
 /// when a requested folder does not exist. Nothing creates the scratch tree.
 #[tokio::test]

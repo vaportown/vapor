@@ -27,6 +27,39 @@ fn start(db: &VaporStore, key: &str) -> MissionRecord {
     db.create_mission(&new, NOW).unwrap().0
 }
 
+// [missions.start-once] Fail between the schedule and the first log entry.
+#[test]
+fn shepherd_mission_rolls_back_the_whole_start_if_the_effort_cannot_be_saved() {
+    let db = store();
+    let new = NewMission {
+        key: "shepherd/work".into(),
+        title: "Shepherd".into(),
+        brief: "Check the volume.".into(),
+        folder: "/work".into(),
+        by: Author::Person,
+        auto_stop: None,
+    };
+    db.write_missions(|c| {
+        c.exec_batch(
+            "CREATE TEMP TRIGGER interrupt BEFORE INSERT ON mission_efforts
+         BEGIN SELECT RAISE(ABORT, 'interrupted'); END;",
+        )
+    })
+    .unwrap();
+    let create = |now| db.create_mission_with_schedule(&new, now, Some(Shepherd::default()));
+    assert!(create(NOW).is_err());
+    assert!(db.list_missions(None, 1).unwrap().is_empty());
+    assert!(db.mission_started_by(&new.key).unwrap().is_none());
+    db.write_missions(|c| c.exec_batch("DROP TRIGGER interrupt"))
+        .unwrap();
+    let (first, created) = create(NOW + 10).unwrap();
+    assert!(created);
+    assert_eq!(first.run_at, Some(NOW + 10));
+    assert_eq!(first.effort, Some(Shepherd::EFFORT));
+    assert_eq!(create(NOW + 60).unwrap(), (first, false));
+    assert_eq!(start(&db, "ordinary").effort, None);
+}
+
 fn line(author: Author, kind: EntryKind, text: &str) -> NewEntry {
     NewEntry {
         author,

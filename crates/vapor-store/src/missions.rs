@@ -21,7 +21,7 @@ use vapor_proto::TaskRecord;
 use vapor_proto::home::{MissionAct, Secs};
 use vapor_proto::missions::{
     ANSWER, Author, AutoStop, Bound, Edit, Entry, EntryKind, Limit, MissionRecord, NO_ANSWER,
-    Schedule, Status, StopPolicy,
+    Schedule, Shepherd, Status, StopPolicy,
 };
 
 /// The chat can improve the brief before the manager looks at it for the first time.
@@ -62,7 +62,8 @@ const COLUMNS: &str = concat!(
      (SELECT coalesce(max(l.seq),0) FROM mission_log l WHERE l.mission_id=missions.id),
      CAST(manager AS BLOB),
      (SELECT fuel FROM mission_limits WHERE mission_id=missions.id),
-     (SELECT json_object('max_checks',max_checks,'until',until_secs) FROM mission_auto_stop WHERE mission_id=missions.id)"
+     (SELECT json_object('max_checks',max_checks,'until',until_secs) FROM mission_auto_stop WHERE mission_id=missions.id),
+     (SELECT effort FROM mission_efforts WHERE mission_id=missions.id)"
 );
 
 // Read bytes so that even invalid UTF-8 only stops its own mission. An empty
@@ -219,7 +220,11 @@ fn mission(row: &SqlRow) -> Result<MissionRecord, String> {
     if !matches!((number(row, 13), number(row, 18)), (Some(read), Some(last)) if read <= last) {
         return Err("Vapor can't tell how much of this mission's log was read.".into());
     }
-    Ok(record(row, status))
+    let mission = record(row, status);
+    if row.get_opt_string(22).is_some() && mission.effort.is_none() {
+        return Err("Vapor can't read this mission's effort.".into());
+    }
+    Ok(mission)
 }
 
 fn record(row: &SqlRow, status: Status) -> MissionRecord {
@@ -243,6 +248,7 @@ fn record(row: &SqlRow, status: Status) -> MissionRecord {
             .into_iter()
             .filter_map(|m| serde_json::from_value(m).ok())
             .collect(),
+        effort: row.get_opt_string(22).and_then(|value| parse(&value).ok()),
         limit: number(row, 20).map(|fuel| u32::try_from(fuel).unwrap_or(u32::MAX)),
         auto_stop: row
             .get_opt_string(21)
@@ -966,6 +972,20 @@ impl VaporStore {
         new: &NewMission,
         now: Secs,
     ) -> Result<(MissionRecord, bool), String> {
+        self.create_mission_with_schedule(new, now, None)
+    }
+
+    /// Commit the schedule with the brief. A crash or a competing start must
+    /// never let a worker run with the defaults of an unscheduled mission.
+    pub fn create_mission_with_schedule(
+        &self,
+        new: &NewMission,
+        now: Secs,
+        schedule: Option<Shepherd>,
+    ) -> Result<(MissionRecord, bool), String> {
+        if let Some(plan) = schedule {
+            plan.check()?;
+        }
         check_title(&new.title)?;
         check_brief(&new.brief)?;
         check_folder(&new.folder)?;
@@ -998,6 +1018,22 @@ impl VaporStore {
                 .first()
                 .ok_or("The mission wasn't stored.")?
                 .get_string(0);
+            if let Some(plan) = schedule {
+                conn.execute_cached(
+                    "UPDATE missions SET check_at=?2,run_at=?2,every_secs=?3,max_workers=?4,models=?5 WHERE id=?1",
+                    &[
+                        id.as_str().into(),
+                        now.into(),
+                        plan.every_secs.into(),
+                        u64::from(Shepherd::WORKERS).into(),
+                        serde_json::to_string(&[plan.model]).map_err(|e| e.to_string())?.into(),
+                    ],
+                )?;
+                conn.execute_cached(
+                    "INSERT INTO mission_efforts(mission_id,effort) VALUES(?1,?2)",
+                    &[id.as_str().into(), Shepherd::EFFORT.name().into()],
+                )?;
+            }
             if new.auto_stop.is_some() {
                 set_auto_stop(conn, &id, new.auto_stop)?;
             }
@@ -1540,7 +1576,7 @@ impl VaporStore {
                 let unread = unread(conn, &mission, mission.last_line)?;
                 all.push(Managed {
                     manager: manager_text(row, 19).to_owned(),
-                    busy: row.get_u64(22) != 0,
+                    busy: row.get_u64(23) != 0,
                     mission,
                     unread,
                 });

@@ -265,6 +265,7 @@ impl Week {
             run_at: every.map(|every| T0 + every / 2),
             chat: Some(chat.clone()),
             max_workers: 3,
+            effort: None,
             models: Vec::new(),
             limit,
             auto_stop: None,
