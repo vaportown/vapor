@@ -24,6 +24,7 @@ exceptions = [
     { allow = ["FSL-1.1-MIT"], crate = "vapor" },
     { allow = ["FSL-1.1-MIT"], crate = "vapor-core" },
     { allow = ["FSL-1.1-MIT"], crate = "vapor-events" },
+    { allow = ["FSL-1.1-MIT"], crate = "vapor-field" },
     { allow = ["FSL-1.1-MIT"], crate = "vapor-home" },
     { allow = ["FSL-1.1-MIT"], crate = "vapor-notify" },
     { allow = ["FSL-1.1-MIT"], crate = "vapor-os" },

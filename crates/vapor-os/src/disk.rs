@@ -10,6 +10,8 @@ use std::path::Path;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Space {
     pub available_bytes: u64,
+    /// Identity of the directory whose descriptor supplied this reading.
+    pub identity: (u64, u64),
     /// At least one component of the requested directory was missing.
     pub ancestor: bool,
 }
@@ -56,7 +58,9 @@ pub fn space(path: &Path) -> Option<Space> {
         {
             return None;
         }
+        let metadata = std::fs::File::from(fd).metadata().ok()?;
         return Some(Space {
+            identity: crate::private_file::directory_identity(&metadata)?,
             available_bytes: stat.f_bavail.checked_mul(stat.f_frsize)?,
             ancestor: depth != 0,
         });

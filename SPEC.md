@@ -99,7 +99,7 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 
 ## Before a job
 
-- `vapor shepherd check` tells you whether a job's scratch space and pending writes leave the reserve you chose on the output volume. It reports unknown if the estimate or reading is missing. It starts no job, creates no folder, and reserves no space. `[shepherd.disk]`
+- `vapor shepherd check` tells you whether a job's scratch space and pending writes leave the reserve you chose on the output volume. It reports unknown if the estimate or reading is missing. It starts no job, creates no folder, and reserves no space. You can turn on a local disk watch. A drop below your reserve opens one item in Needs you until you dismiss it, pause the watch, or the disk reaches your recovery threshold twice in a row. `[shepherd.disk]`
 
 ## On another machine
 
