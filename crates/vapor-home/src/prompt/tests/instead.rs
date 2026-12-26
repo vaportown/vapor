@@ -162,6 +162,29 @@ fn the_heading_uses_the_login_that_would_take_the_fallback() {
 
 // [prompt.choice]
 #[test]
+fn a_changed_switch_never_guesses_a_login_from_the_model_list() {
+    for withdrawn in [true, false] {
+        let mut t = full(Family::Astra, Effort::Max);
+        t.home.usage.logins = crate::sample::busy().usage.logins;
+        t.home.choices.instead.as_mut().unwrap().choice.login = Some("codex-b".into());
+        if withdrawn {
+            t.home.choices.instead = None;
+            t.prompt.changed(&t.home, &t.cx);
+        } else {
+            t.press("shift+tab");
+        }
+        let head = t.head();
+        assert!(head.contains("Astra"), "{head}");
+        assert!(!head.contains("coa") && !head.contains("cob"), "{head}");
+        t.press("tab");
+        assert!(!t.beside(60).contains("Uses Codex"), "{}", t.beside(60));
+        t.press("enter");
+        assert_eq!(t.starts().len(), 1);
+    }
+}
+
+// [prompt.choice]
+#[test]
 fn a_missing_model_is_not_a_sign_out() {
     let mut t = full(Family::Astra, Effort::Max);
     t.press("shift+tab");
@@ -284,6 +307,11 @@ fn a_model_that_somebody_names_starts_or_says_why_not() {
 fn opus_can_stand_in_for_another_model_of_its_client() {
     let mut t = full(Family::Opus, Effort::Max);
     t.press("ctrl+c");
+    t.home.usage.logins = crate::sample::busy().usage.logins;
+    // On the same client a session starts in model order, even if the first
+    // login to reset is different.
+    t.home.models[0].models[1].order = vec!["claude-a".into(), "claude-b".into()];
+    t.home.choices.instead.as_mut().unwrap().choice.login = Some("claude-b".into());
     t.home.models[0].models[1].room = Room::Ready;
     t.home.choices.default.target = Target::Model(Family::Fable);
     t.paste(TEXT);
@@ -292,6 +320,7 @@ fn opus_can_stand_in_for_another_model_of_its_client() {
         "{}",
         t.head()
     );
+    assert!(t.head().contains("cla"), "{}", t.head());
     t.press("shift+tab enter");
     assert_eq!(starts(&t), [instead("Opus max Ultra", "Fable max Ultra")]);
 }

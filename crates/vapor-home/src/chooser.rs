@@ -268,7 +268,7 @@ impl Grid {
 impl Chooser {
     /// The rows of the list. `text` says whether there is a prompt to start.
     pub(crate) fn lines(&self, pick: &Pick, home: &Home, cx: &Cx, text: bool) -> Vec<Line> {
-        let choice = pick.shown(home);
+        let choice = pick.choice(home);
         let mut lines = vec![heading(pick, home, cx, text)];
         lines.extend(self.models(pick, &choice, home, cx));
         lines.extend(self.levels(&choice, home, cx));
@@ -318,7 +318,7 @@ impl Chooser {
         // The end of a row is about its chosen model, or else about the first one with room.
         let about = |row: &Vec<&Model>| {
             if row.iter().any(|m| choice.target == Target::Model(m.family)) {
-                return Some(choice.clone());
+                return pick.shown(home);
             }
             let model = row
                 .iter()

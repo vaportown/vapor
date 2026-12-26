@@ -4197,13 +4197,24 @@ Claude A   1 session                    resets Mon 7pm   71%
                 match t.sent.pop() {
                     Some(HomeRequest::Start { prompt, choice, instead_of, .. }) => {
                         prop_assert!(!prompt.trim().is_empty());
+                        let mut home = t.home.clone();
                         if let Some(wanted) = &instead_of {
                             prop_assert_eq!(choice.target, Target::Model(Family::Astra));
                             prop_assert_eq!(wanted.target, t.home.choices.default.target);
+                            prop_assert!(choice.login.is_none());
+                            // Only the daemon's proposal for these levels predicts
+                            // a login. Editing the default can withdraw it.
+                            let proposed = home.choices.instead.as_ref().map(|i| &i.choice);
+                            let login = proposed.filter(|c| c.effort == choice.effort && c.ultra == choice.ultra)
+                                .and_then(|c| c.login.clone());
+                            let astra = home.models.iter_mut().flat_map(|r| &mut r.models)
+                                .find(|m| m.family == Family::Astra).unwrap();
+                            astra.order = login.into_iter().collect();
+                            astra.by_effort.clear();
                         }
                         let mut cx = t.cx;
                         cx.now -= READ;
-                        let started = ends::head(&Pick::of(&choice), &t.home, &cx);
+                        let started = ends::head(&Pick::of(&choice), &home, &cx);
                         let started = started.rows(t.cx.width, false, true).remove(0).text();
                         prop_assert_eq!(started.trim_start_matches("♨︎ "), &line);
                         let away = matches!(
