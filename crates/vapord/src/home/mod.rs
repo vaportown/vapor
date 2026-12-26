@@ -19,6 +19,7 @@ pub(crate) mod models;
 pub(crate) mod needs;
 mod recent;
 pub(crate) mod sessions;
+mod snapshot;
 pub(crate) mod usage;
 pub(crate) mod used;
 
@@ -84,11 +85,17 @@ pub(crate) fn read(state: &DaemonState) -> Home {
 
 /// Merge these behind `events_v2::guarded_read`, on the local listener only.
 pub(crate) fn routes() -> Router<DaemonState> {
-    Router::new().route(wire::FEED, get(feed::open)).route(
-        wire::ACT,
-        // A prompt may hold a pasted file.
-        post(act).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
-    )
+    Router::new()
+        .route(
+            "/v1/home/sessions",
+            post(snapshot::read).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(wire::FEED, get(feed::open))
+        .route(
+            wire::ACT,
+            // A prompt may hold a pasted file.
+            post(act).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
+        )
 }
 
 async fn act(

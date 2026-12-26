@@ -373,6 +373,22 @@ impl Eyes {
     }
 }
 
+/// The local companion reads one bounded transcript without leaving a screen open.
+pub(super) fn conversation(
+    state: &DaemonState,
+    id: &str,
+) -> Option<Vec<vapor_proto::home::Moment>> {
+    let place = Place::at(state, id)?;
+    let mut record = place.find(state)?.for_detail();
+    for _ in 0..3 {
+        record.read(true).ok()?;
+        if !record.more() {
+            break;
+        }
+    }
+    place.current(state, id).then(|| record.moments())
+}
+
 /// The time in whole seconds, as the records have it.
 fn clock() -> Secs {
     crate::events_v2::now().millis() / 1000

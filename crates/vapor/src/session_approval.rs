@@ -252,7 +252,9 @@ pub(crate) async fn run(args: &[String]) -> Result<i32, String> {
     Ok(0)
 }
 
-const INPUT_HELP: &str = "vapor sessions input read|send|status|cancel --stdin
+const INPUT_HELP: &str = "vapor sessions input snapshot|read|send|status|cancel --stdin
+Snapshot takes {} for open sessions or {\"session\":\"ID\"} for one conversation
+and its available reply options. Only the person can read it, outside a session.
 Read takes host_id, task_id, created_at_secs, and session_id. It returns a target,
 prompt_revision, idle flag, and steer_turn when you can correct the running turn.
 Send takes that target and prompt_revision, a fresh 32-character lowercase hex
@@ -317,7 +319,10 @@ pub(crate) async fn input(args: &[String]) -> Result<i32, String> {
     let operation = match args {
         [op, flag]
             if flag == "--stdin"
-                && matches!(op.as_str(), "read" | "send" | "status" | "cancel") =>
+                && matches!(
+                    op.as_str(),
+                    "snapshot" | "read" | "send" | "status" | "cancel"
+                ) =>
         {
             op
         }
@@ -331,6 +336,12 @@ pub(crate) async fn input(args: &[String]) -> Result<i32, String> {
         .map_err(|_| "Cannot read the session request")?;
     if body.len() > 4096 {
         return Err("The session request exceeds 4096 bytes".into());
+    }
+    if operation == "snapshot" {
+        let reply = crate::shared::person_view_bytes("/v1/home/sessions", &body).await?;
+        let text = std::str::from_utf8(&reply).map_err(|_| "Cannot read the conversation")?;
+        println!("{text}");
+        return Ok(0);
     }
     let path = format!("/v2/session-input/{operation}");
     let reply = crate::shared::person_view_bytes(&path, &body).await?;

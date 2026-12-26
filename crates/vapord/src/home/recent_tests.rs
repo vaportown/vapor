@@ -1368,3 +1368,70 @@ async fn session_detail_reads_the_whole_answer_only_while_pinned() {
     assert!(screen.next().await);
     assert_eq!(screen.words("a"), ["One", preview.as_str()]);
 }
+
+// [sessions.open]
+#[tokio::test]
+async fn phone_snapshot_needs_a_local_person_and_only_reads_the_chosen_session() {
+    let bed = Bed::new().await;
+    bed.put(talks("b", "claude", OTHER));
+    bed.asks(OTHER, "Private second task");
+    bed.asks(TALK, &"large answer ".repeat(1500));
+    let app = crate::http::router_with_auth(bed.state.clone(), Some("fixture".into()));
+    let ask = |body: Value, local: bool, token: &str| {
+        let mut request = Request::post("/v1/home/sessions")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json");
+        if local {
+            request = request.extension(axum::extract::ConnectInfo(Peer::Process(
+                std::process::id(),
+            )));
+        }
+        app.clone()
+            .oneshot(request.body(Body::from(body.to_string())).unwrap())
+    };
+    assert_eq!(
+        ask(json!({}), false, "fixture").await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        ask(json!({}), true, "other").await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    for query in [
+        json!({"session":"missing"}),
+        json!({"session":""}),
+        json!({"command":"send"}),
+    ] {
+        assert!(
+            ask(query, true, "fixture")
+                .await
+                .unwrap()
+                .status()
+                .is_client_error()
+        );
+    }
+    for (query, count) in [(json!({}), 2), (json!({"session":"a"}), 1)] {
+        let reply = ask(query, true, "fixture").await.unwrap();
+        assert_eq!(reply.status(), StatusCode::OK);
+        assert_eq!(reply.headers()[header::CACHE_CONTROL], "no-store");
+        let body = axum::body::to_bytes(reply.into_body(), 100_000)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["sessions"].as_array().unwrap().len(), count);
+        assert!(value["sessions"][0].get("login").is_none());
+        assert!(!value.to_string().contains("Private second task"));
+        if count == 1 {
+            assert_eq!(value["sessions"][0]["id"], "a");
+            assert!(
+                value["moments"].as_array().unwrap().last().unwrap()["text"]
+                    .as_str()
+                    .unwrap()
+                    .len()
+                    > 16000
+            );
+        } else {
+            assert_eq!(value["moments"], json!([]));
+        }
+    }
+}
