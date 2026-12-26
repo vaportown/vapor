@@ -661,7 +661,7 @@ fn a_prompt_that_did_not_start_waits_until_nobody_speaks() {
 /// The level moves, but no word does, and none of them is cut.
 #[test]
 fn no_width_cuts_a_word_of_the_voice() {
-    let words = "● Voice ≋ · Space pause resume Esc cancel ↵ Enter start download paused listening \
+    let words = "● Voice ♨︎ · Space pause resume Esc cancel ↵ Enter start download paused listening \
                  claude-opus-5-6 Opus 5.6 max with Ultra Claude A cla 62% lasts";
     let whole: HashSet<&str> = words.split_whitespace().collect();
     for motion in [true, false] {

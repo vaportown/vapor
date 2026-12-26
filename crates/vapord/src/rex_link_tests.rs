@@ -430,7 +430,7 @@ async fn vapor_makes_one_group_and_finds_it_again_by_its_id() {
     assert_eq!(asked[0]["name"], "Sessions");
     assert_eq!(asked[0]["label"], "◎ Sessions");
     assert_eq!(asked[3]["name"], "Missions");
-    assert_eq!(asked[3]["label"], "△ Missions");
+    assert_eq!(asked[3]["label"], "❖ Missions");
     assert_eq!(asked[1]["key"], "one");
     assert_eq!(asked[1]["title"], "Fix the build");
 
@@ -728,4 +728,27 @@ async fn two_hundred_jumps_on_a_rex_server() {
     let [median, most, slowest] = [100, 189, 199].map(|n| took[n]);
     println!("200 jumps: median {median:?}, 95% within {most:?}, slowest {slowest:?}");
     assert!(median < Duration::from_millis(20));
+}
+
+// [queue.first] Optional switches never queue behind a command or make
+// the shared connection restart. A normal command keeps its watchdog.
+#[test]
+fn a_late_or_busy_review_leaves_the_rex_connection_alone() {
+    let link = Link::default();
+    link.now().commands = Some(tempfile::tempfile().unwrap());
+    let late = link.send(Duration::ZERO, "review", json!({})).unwrap();
+    link.now().check();
+    assert!(link.now().commands.is_some());
+    assert!(link.now().waiting.is_empty());
+    drop(late);
+    let other = link.send(JUMP, "focus", json!({})).unwrap();
+    assert!(matches!(
+        link.send(JUMP, "review", json!({})),
+        Err(Miss::Unsent)
+    ));
+    assert_eq!(link.now().waiting.len(), 1);
+    drop(other);
+    let _late = link.send(Duration::ZERO, "focus", json!({})).unwrap();
+    link.now().check();
+    assert!(link.now().commands.is_none());
 }

@@ -690,6 +690,11 @@ pub trait Part {
         false
     }
 
+    /// An unfinished draft or picker must keep the highlight.
+    fn has_draft(&self) -> bool {
+        false
+    }
+
     /// Vapor can't restart now without cutting the person off, such as while they speak.
     fn is_busy(&self) -> bool {
         false

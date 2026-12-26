@@ -27,7 +27,7 @@ Replace `Tutorial` with the title or ID from the list. Add `--json` to either co
 The Vapor screen lists your missions. First comes what needs you, then what works, then the rest in the order of their next check, and paused missions at the end.
 
 ```text
-△ MISSIONS · 3 active                        8 archived
+❖ MISSIONS · 3 active                        8 archived
   ● Tutorial                                    working
     gde ━━━━━━━━ 118f · The first example runs again.
   ○ New issues each day                          Thu 9a

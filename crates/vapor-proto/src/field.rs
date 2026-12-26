@@ -75,7 +75,8 @@ pub struct Query {
 pub struct Entry {
     pub id: u64,
     pub at: u64,
-    /// None for a terminal outside an agent session.
+    /// None for a terminal outside an agent session. A standalone writer
+    /// has a self-chosen `local:NAME` label, never a session identity.
     pub session: Option<String>,
     pub expires: Option<u64>,
     pub ended: Option<u64>,
@@ -106,18 +107,20 @@ fn line(value: &str, max: usize) -> bool {
         && !value.chars().any(char::is_control)
 }
 
+pub fn valid_topic(topic: &str) -> bool {
+    line(topic, 80)
+        && topic.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && topic
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
+}
+
 fn fields(
     topic: Option<&str>,
     file: Option<&str>,
     source: Option<&str>,
 ) -> Result<(), &'static str> {
-    if let Some(topic) = topic
-        && (!line(topic, 80)
-            || !topic.starts_with(|c: char| c.is_ascii_alphanumeric())
-            || !topic
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b)))
-    {
+    if topic.is_some_and(|t| !valid_topic(t)) {
         return Err(
             "Start a topic with a letter or digit. Use up to 80 lowercase letters, digits, dots, underscores, or hyphens.",
         );

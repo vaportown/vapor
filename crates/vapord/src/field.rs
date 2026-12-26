@@ -13,11 +13,11 @@ use axum::{
 };
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::{collections::HashMap, path::Path};
+use std::collections::HashMap;
+use vapor_field::project;
 use vapor_proto::{
     TaskState,
     field::{Action, Board, Citation, PAGE, Query, Request, chapter_id},
-    home::Chapter,
 };
 
 pub(crate) async fn handle(
@@ -91,17 +91,6 @@ fn caller(
     }
 }
 
-fn project(folder: &str) -> Option<String> {
-    let folder = Path::new(folder);
-    if !folder.is_absolute() || !folder.is_dir() {
-        return None;
-    }
-    match crate::missions::repository(folder) {
-        Some(repo) => Some(format!("git:{}", repo.to_str()?)),
-        None => Some(format!("dir:{}", folder.canonicalize().ok()?.to_str()?)),
-    }
-}
-
 fn answer(
     state: &DaemonState,
     project: &str,
@@ -143,24 +132,7 @@ fn answer(
             return Ok(board);
         }
         Action::Write(draft) => {
-            draft.check()?;
-            for value in [
-                Some(&draft.text),
-                Some(&draft.topic),
-                draft.file.as_ref(),
-                // A chapter fingerprint looks like a private value. Below we
-                // require the exact fingerprint of a visible chapter instead.
-                draft.source.as_ref().filter(|s| !chapter_id(s)),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                if vapor_core::secrets::redact_secrets(value) != *value
-                    || vapor_store::scrub_text_secrets(value).1 > 0
-                {
-                    return Err("Leave private values out of shared records.".into());
-                }
-            }
+            vapor_field::check_draft(&draft)?;
             if let Some(id) = draft.source.as_deref().filter(|s| chapter_id(s)) {
                 let q = Query {
                     source: Some(id.into()),
@@ -180,16 +152,24 @@ fn answer(
     })
 }
 
-// A growing chapter can change under the same number. Never attach its
-// replacement to an older decision or store a second copy of the summary.
-fn source(c: &Chapter) -> String {
+/// Sessions can resume and chapter numbers can move. Cite the original turn
+/// and the words it supplied. Keep the conversation ID inside the daemon.
+pub(crate) fn chapter_source(
+    conversation: &str,
+    turn: &vapor_search::history::DigestTurn,
+) -> String {
     let mut hash = Sha256::new();
-    for part in [&c.session, &c.title, &c.summary] {
+    for part in [
+        conversation,
+        &turn.exchange_id,
+        &turn.source_revision,
+        turn.chapter_title.as_deref().unwrap_or_default(),
+        &turn.chapter_so_far,
+    ] {
         hash.update((part.len() as u64).to_be_bytes());
         hash.update(part);
     }
-    hash.update(c.number.to_be_bytes());
-    hash.update(c.at.to_be_bytes());
+    hash.update(turn.started_at_secs.to_be_bytes());
     let digest = format!("{:x}", hash.finalize());
     format!("ch-{}", &digest[..32])
 }
@@ -208,34 +188,38 @@ fn chapters(
     };
     let mut hits = Vec::new();
     let words = q.words.to_ascii_lowercase();
-    crate::home::sessions::project_chapters(state, q.session.as_deref(), belongs, |chapter| {
-        if chapter.at < q.since
-            || q.until.is_some_and(|end| chapter.at >= end)
-            || (!words.is_empty()
-                && !chapter.title.to_ascii_lowercase().contains(&words)
-                && !chapter.summary.to_ascii_lowercase().contains(&words))
-        {
-            return;
-        }
-        let source = source(&chapter);
-        if q.source.as_ref().is_some_and(|id| *id != source) {
-            return;
-        }
-        let file_mention = !include(&source);
-        if file_mention
-            && (q.topic.is_some()
-                || !q.file.as_deref().is_some_and(|path| {
-                    mentions(&chapter.title, path) || mentions(&chapter.summary, path)
-                }))
-        {
-            return;
-        }
-        hits.push(Citation {
-            source,
-            chapter,
-            file_mention,
-        });
-    });
+    crate::home::sessions::project_chapters(
+        state,
+        q.session.as_deref(),
+        belongs,
+        |(source, chapter)| {
+            if chapter.at < q.since
+                || q.until.is_some_and(|end| chapter.at >= end)
+                || (!words.is_empty()
+                    && !chapter.title.to_ascii_lowercase().contains(&words)
+                    && !chapter.summary.to_ascii_lowercase().contains(&words))
+            {
+                return;
+            }
+            if q.source.as_deref().is_some_and(|id| id != source) {
+                return;
+            }
+            let file_mention = !include(source);
+            if file_mention
+                && (q.topic.is_some()
+                    || !q.file.as_deref().is_some_and(|path| {
+                        mentions(&chapter.title, path) || mentions(&chapter.summary, path)
+                    }))
+            {
+                return;
+            }
+            hits.push(Citation {
+                source: source.to_owned(),
+                chapter,
+                file_mention,
+            });
+        },
+    );
     hits
 }
 

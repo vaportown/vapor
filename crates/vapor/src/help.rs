@@ -89,6 +89,7 @@ USAGE:
   vapor prs list|track|untrack|sweep      Follow a review or request a reminder after it merges
   vapor mission --help                    Keep a piece of work going until it is done
   vapor field [--help]                    Read project decisions, notes, and work in progress
+  vapor board [--help]                    Another name for vapor field
   vapor search <query> [--project <name>]  Search session titles and summaries
   vapor event ls | show | tail | types    Read what happened on this host, in order
   vapor history auto-summaries (check|status|models|off|on --source claude|all --daily-fuel N --turn-fuel N [--model MODEL] [--effort LEVEL] [--if-host ID --if-revision N [--fallbacks LIST|none]])

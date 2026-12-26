@@ -200,6 +200,30 @@ fn every_log_entry_has_its_own_key() {
     assert_ne!(key, other);
 }
 
+// [missions.chat] Scripts can distinguish a request from a completed edit.
+#[test]
+fn a_mission_edit_receipt_names_the_request_and_its_status_command() {
+    let edit = request(&["edit", "docs", "--workers", "1"]);
+    assert_eq!(
+        plan(&["edit", "docs", "--workers", "1", "--json"], ""),
+        Ok(Plan::Send {
+            request: edit.clone(),
+            json: true,
+        })
+    );
+    let receipt = Reply::Proposed {
+        mission: "docs".into(),
+        notification: "request-id".into(),
+    };
+    let encoded = json_reply(&receipt).unwrap();
+    assert_eq!(answer(&edit, 200, encoded.as_bytes()).unwrap(), receipt);
+    let json: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+    assert_eq!(json["result"], "proposed");
+    let line = words(&edit, &receipt, NOW, 0);
+    assert!(line.contains("waiting in Needs you"));
+    assert!(line.contains("vapor notification show request-id"));
+}
+
 #[test]
 fn an_edit_changes_what_it_names() {
     let edit = |args: &[&str]| match request(&[&["edit"], args].concat()) {
@@ -246,6 +270,7 @@ fn a_wrong_command_says_what_to_write() {
         (&["worker", "start", "a", "--model", "gpt"], "called gpt"),
         (&["worker"], "worker start"),
         (&["edit"], "Say what to change"),
+        (&["edit", "docs", "--json"], "Say what to change"),
         (&["edit", "--every", "daily"], "30m, 12h, 1d"),
         (&["edit", "--limit", "$5"], "a whole number of fuel"),
         (&["edit", "--limit", "-5"], "a whole number of fuel"),

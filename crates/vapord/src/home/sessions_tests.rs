@@ -1343,6 +1343,27 @@ async fn field_links_a_file_to_one_chapter_and_never_follows_a_rewrite() {
     assert_eq!(hit["chapters"][0], *chapter);
     assert!(hit["entries"].as_array().unwrap().is_empty());
 
+    // The same conversation resumes in another session. An earlier conversation
+    // moves this chapter down by one, until the earlier one is withdrawn.
+    let mut resumed = task("resumed");
+    resumed.cwd = writer.cwd.clone();
+    resumed.updated_at_secs = 120;
+    book.talk(&mut resumed, 1);
+    lock(&state.home_kept().past).insert(resumed.id.clone(), vec![before.clone(), talk.clone()]);
+    let topic = json!({"read":{"topic":"retries","chapters":true}});
+    let (_, moved) = send("person", &folder, topic.clone()).await;
+    assert_eq!(moved["chapters"][0]["source"], chapter["source"]);
+    assert_eq!(moved["chapters"][0]["session"], "resumed");
+    assert_eq!(moved["chapters"][0]["number"], 2);
+    assert_eq!(moved["entries"][0]["session"], "writer");
+
+    book.index
+        .history_forget(&state.host_id().0, &before)
+        .unwrap();
+    let (_, renumbered) = send("person", &folder, topic).await;
+    assert_eq!(renumbered["chapters"][0]["number"], 1);
+    assert_eq!(renumbered["chapters"][0]["source"], chapter["source"]);
+
     book.write_at(&talk, 2, 102, "Use a delay only on overload", None);
     let (_, changed) = send("person", &folder, file).await;
     assert_eq!(changed["entries"], written["entries"]);
@@ -1386,7 +1407,7 @@ fn field_uses_the_same_visible_conversations_as_session_search() {
     book.write(&hidden, 1, "Upload in a mission", None);
 
     let mut result = Vec::new();
-    project_chapters(&book.state, None, |_| true, |c| result.push(c.session));
+    project_chapters(&book.state, None, |_| true, |(_, c)| result.push(c.session));
     assert_eq!(result, ["resumed"]);
     assert_eq!(search(&book.state, "Upload").0.len(), 1);
 }

@@ -94,6 +94,45 @@ fn two_sessions_cannot_take_the_same_file_or_close_a_later_claim() {
 
 // [field.project]
 #[test]
+fn an_earlier_clock_cannot_reopen_a_decision_or_finished_work() {
+    let db = VaporStore::open_in_memory("host").unwrap();
+    let save = |d: &Draft, at| db.field_write("app", None, d, || at).unwrap();
+    let mut choice = draft(Decision, "Try immediately.");
+    let first = save(&choice, 10);
+    choice.replaces = Some(first.id);
+    choice.text = "Wait for the lock.".into();
+    let second = save(&choice, 50);
+    let work = draft(Work, "Add a test.");
+    let job = save(&work, 50);
+    db.field_done("app", None, job.id, || 60).unwrap();
+    let current = |until| {
+        db.field_read(
+            "app",
+            &Query {
+                until,
+                ..Query::default()
+            },
+            25,
+        )
+        .unwrap()
+        .entries
+    };
+    // The system clock went back. Only an explicit cutoff can reveal the old rule.
+    assert_eq!(current(None), from_ref(&second));
+    assert_eq!(current(Some(50)), from_ref(&first));
+    assert_eq!(current(Some(60)), [job, second.clone()]);
+    choice.replaces = Some(second.id);
+    choice.text = "Cancel on contention.".into();
+    let third = save(&choice, 25);
+    let next = save(&work, 25);
+    assert_eq!((third.at, next.at), (60, 60));
+    assert_eq!(current(None), [next, third]);
+    let separate = db.field_write("other", None, &work, || 25).unwrap();
+    assert_eq!(separate.at, 25);
+}
+
+// [field.project]
+#[test]
 fn a_source_finds_both_uses_after_a_lost_reply_and_never_the_other_project() {
     let db = VaporStore::open_in_memory("host").unwrap();
     let mut note = draft(Note, "Wait the requested number of seconds.");
@@ -180,5 +219,172 @@ proptest::proptest! {
             let normalized = file.components().collect::<std::path::PathBuf>();
             proptest::prop_assert_eq!(normalized.to_str(), Some(path.as_str()));
         }
+    }
+}
+
+// [field.project]
+#[test]
+fn a_standalone_name_cannot_replace_a_verified_session_or_finish_its_work() {
+    let db = VaporStore::open_in_memory("host").unwrap();
+    let old = draft(Decision, "Limit uploads.");
+    let first = db.field_write("app", Some("worker"), &old, || 10).unwrap();
+    let claim = db
+        .field_write("app", Some("worker"), &draft(Work, "Test limits."), || 10)
+        .unwrap();
+    let mut change = draft(Decision, "Remove the limit.");
+    change.replaces = Some(first.id);
+    assert!(
+        db.field_write("app", Some("local:worker"), &change, || 11)
+            .is_err()
+    );
+    assert!(
+        db.field_done("app", Some("local:worker"), claim.id, || 11)
+            .is_err()
+    );
+    let first = db
+        .field_write("repo", Some("local:a"), &old, || 12)
+        .unwrap();
+    change.replaces = Some(first.id);
+    db.field_write("repo", Some("local:b"), &change, || 12)
+        .unwrap();
+}
+
+// [field.project]
+#[test]
+fn replay_uses_stable_board_and_event_ids_even_when_local_numbers_and_times_collide() {
+    let read = |db: &VaporStore, cursor: u64| {
+        // Reconstruct a change without exposing the absolute project path,
+        // depending on local entry numbers or copying a chapter's words.
+        db.lock()
+            .conn
+            .query(
+                "SELECT c.seq,b.board,c.event,c.op,c.author,c.at,p.event,e.body
+             FROM field_changes c JOIN field_entries e ON c.entry=e.id
+             JOIN field_boards b ON b.project=e.project
+             LEFT JOIN field_changes p ON p.op='write'
+                AND p.entry=CASE WHEN c.op='done' THEN e.id ELSE e.replaces END
+             WHERE c.seq>?1 AND b.project='app' ORDER BY c.seq",
+                &[cursor.into()],
+            )
+            .unwrap()
+    };
+    let db = VaporStore::open_in_memory("host").unwrap();
+    let save = |d: &Draft| db.field_write("app", Some("one"), d, || 20).unwrap();
+    let choice = draft(Decision, "Wait.");
+    let old = save(&choice);
+    let mut new = draft(Decision, "Retry.");
+    new.replaces = Some(old.id);
+    save(&new);
+    let work = save(&draft(Work, "Add a test."));
+    let note = draft(Note, "The lock was held.");
+    save(&note);
+    save(&note);
+    db.field_done("app", None, work.id, || 20).unwrap();
+    db.field_write("other", None, &choice, || 20).unwrap();
+    let rows = read(&db, 0);
+    assert_eq!(rows.len(), 5);
+    assert_eq!(rows[1].text(6), rows[0].text(2));
+    assert_eq!(rows[1].text(7), "Retry.");
+    assert_eq!(rows[4].text(3), "done");
+    assert_eq!(rows[4].text(6), rows[2].text(2));
+    assert_eq!(rows[4].get_opt_string(4), None);
+    let board = rows[0].text(1);
+    assert_eq!(board.len(), 32);
+    let mut applied = HashSet::new();
+    for row in rows.iter().chain(read(&db, rows[1].get_u64(0)).iter()) {
+        assert_eq!(row.text(1), board);
+        assert_eq!(row.text(2).len(), 32);
+        assert_eq!(row.get_u64(5), 20);
+        applied.insert(row.get_string(2));
+    }
+    assert_eq!(applied.len(), 5);
+    let other = VaporStore::open_in_memory("host").unwrap();
+    assert_eq!(
+        other.field_write("app", None, &choice, || 20).unwrap().id,
+        old.id
+    );
+    let separate = read(&other, 0);
+    assert_ne!(separate[0].text(1), board);
+    assert!(!applied.contains(separate[0].text(2)));
+}
+
+#[test]
+fn an_interrupted_journal_write_never_commits_an_unrecorded_change() {
+    let db = VaporStore::open_in_memory("host").unwrap();
+    let job = db
+        .field_write("app", None, &draft(Work, "Check."), || 10)
+        .unwrap();
+    db.lock()
+        .conn
+        .exec_batch(
+            "CREATE TRIGGER fail BEFORE INSERT ON field_changes
+         BEGIN SELECT RAISE(ABORT, 'interrupted'); END;",
+        )
+        .unwrap();
+    assert!(db.field_done("app", None, job.id, || 11).is_err());
+    assert!(
+        db.field_write("app", None, &draft(Note, "Wait."), || 11)
+            .is_err()
+    );
+    assert_eq!(
+        db.field_read("app", &Query::default(), 12).unwrap().entries,
+        [job]
+    );
+}
+
+// [field.project]
+#[test]
+fn opening_a_busy_board_preserves_priority_and_the_next_page() {
+    let db = VaporStore::open_in_memory("host").unwrap();
+    let add = |draft: &Draft| {
+        db.field_write("app", Some("worker"), draft, || 100)
+            .unwrap()
+    };
+    let work = add(&draft(Work, "Reserve."));
+    let decision = add(&draft(Decision, "Wait."));
+    let mut notes = Vec::new();
+    for i in 0..PAGE {
+        let mut d = draft(Note, &format!("Observation {i}"));
+        d.file = Some(format!("tests/{i}.rs"));
+        d.topic = format!("test.{i}");
+        d.source = Some(format!("https://example.org/#{i}"));
+        notes.push(add(&d));
+    }
+    let read = |q: Query| db.field_read("app", &q, 100).unwrap();
+    let page = read(Query::default());
+    assert!(page.more);
+    assert_eq!(page.entries[0], work);
+    assert_eq!(page.entries[1], decision);
+    assert_eq!(page.entries[2], notes[PAGE - 1]);
+    let next = read(Query {
+        page: 1,
+        ..Query::default()
+    });
+    assert!(!next.more);
+    assert_eq!(next.entries, [notes[1].clone(), notes[0].clone()]);
+    for (kind, count) in [(Work, 1), (Decision, 1), (Note, PAGE)] {
+        let filtered = read(Query {
+            kind: Some(kind),
+            ..Query::default()
+        });
+        assert_eq!(filtered.entries.len(), count);
+        assert!(filtered.entries.iter().all(|e| e.draft.kind == kind));
+    }
+    let exact = &notes[0].draft;
+    for q in [
+        Query {
+            file: exact.file.clone(),
+            ..Query::default()
+        },
+        Query {
+            topic: Some(exact.topic.clone()),
+            ..Query::default()
+        },
+        Query {
+            source: exact.source.clone(),
+            ..Query::default()
+        },
+    ] {
+        assert_eq!(read(q).entries, from_ref(&notes[0]));
     }
 }

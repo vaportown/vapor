@@ -25,12 +25,37 @@ const POINTER: u64 = 64 * 1024;
 /// The roots a client may name for a session in `folder`, the nearest first: the folder with
 /// a `.git` at or above it, and for a linked worktree the root of the main repository.
 pub fn repository_roots(folder: &Path) -> Vec<PathBuf> {
-    let Some(top) = folder.ancestors().find(|dir| dir.join(".git").exists()) else {
+    let Some(top) = repository_top(folder) else {
         return Vec::new();
     };
     std::iter::once(top.to_path_buf())
-        .chain(main_repository(top))
+        .chain(worktree_common_dir(top).and_then(main_repository))
         .collect()
+}
+
+fn repository_top(folder: &Path) -> Option<&Path> {
+    folder.ancestors().find(|dir| dir.join(".git").exists())
+}
+
+/// The main repository of a worker that Vapor started in a separate worktree.
+/// A mission can start at the main checkout or at the root of another linked
+/// worktree. A mission in a subfolder gives no permission for the whole project.
+pub fn mission_worktree_repository(worker: &Path, mission: &Path) -> Option<PathBuf> {
+    if !worker.is_absolute() || !mission.is_absolute() {
+        return None;
+    }
+    let worker = worker.canonicalize().ok()?;
+    let mission = mission.canonicalize().ok()?;
+    let top = repository_top(&worker)?;
+    if top == mission {
+        return None;
+    }
+    let shared = worktree_common_dir(top)?;
+    let main = main_repository(shared.clone())?;
+    if main == mission || (top == worker && worktree_common_dir(&mission)? == shared) {
+        return Some(main);
+    }
+    None
 }
 
 /// The folder that stands for a project in Claude Code: the main folder of its repository, so
@@ -42,9 +67,9 @@ pub(crate) fn project(cwd: &Path) -> Option<PathBuf> {
     Some(main.unwrap_or(cwd))
 }
 
-/// The root of the repository that the linked worktree `top` belongs to. The two name each
-/// other: a folder that only names a repository would borrow the trust in it.
-fn main_repository(top: &Path) -> Option<PathBuf> {
+/// Git must list the worktree and point back to it. A folder that only names
+/// a repository cannot borrow the trust in it.
+fn worktree_common_dir(top: &Path) -> Option<PathBuf> {
     let link = top.join(".git");
     let own = top.join(path_in(&link)?.strip_prefix("gitdir:")?.trim());
     // A submodule has no `commondir`. It is a repository of its own.
@@ -56,6 +81,10 @@ fn main_repository(top: &Path) -> Option<PathBuf> {
     if !listed || back.canonicalize().ok()? != top.canonicalize().ok()?.join(".git") {
         return None;
     }
+    Some(shared)
+}
+
+fn main_repository(shared: PathBuf) -> Option<PathBuf> {
     if shared.file_name()? == ".git" {
         shared.parent().map(Path::to_path_buf)
     } else {
@@ -299,7 +328,7 @@ mod tests {
     /// Links `tree` to the repository whose shared folder is `shared`, as `git worktree add`
     /// does.
     fn link(shared: &Path, tree: &Path) {
-        let entry = shared.join("worktrees/tree");
+        let entry = shared.join("worktrees").join(tree.file_name().unwrap());
         fs::create_dir_all(&entry).unwrap();
         fs::create_dir_all(tree).unwrap();
         fs::write(entry.join("commondir"), "../..\n").unwrap();
@@ -330,6 +359,28 @@ mod tests {
         let (bare, other) = (at.join("bare.git"), at.join("other"));
         link(&bare, &other);
         assert_eq!(repository_roots(&other), [other.clone(), bare]);
+    }
+
+    #[test]
+    // [approvals.judge]
+    fn mission_worktrees_must_share_the_git_directory_and_both_point_back() {
+        let (_dir, at) = place("mission");
+        let [repo, mission, worker, other] =
+            ["repo", "mission", "worker", "other"].map(|p| at.join(p));
+        let shared = repo.join(".git");
+        link(&shared, &mission);
+        link(&shared, &worker);
+        let root = |folder: &Path| mission_worktree_repository(&worker, folder);
+        assert_eq!(root(&mission).as_ref(), Some(&repo));
+        assert_eq!(root(&repo).as_ref(), Some(&repo));
+        assert_eq!(root(&worker), None);
+
+        // A bare repository can have the same display path but a different Git directory.
+        link(&repo, &other);
+        assert_eq!(root(&other), None);
+        fs::remove_file(shared.join("worktrees/mission/gitdir")).unwrap();
+        assert_eq!(root(&mission), None);
+        assert_eq!(mission_worktree_repository(&mission, &worker), None);
     }
 
     #[test]

@@ -253,7 +253,7 @@ where
         "prs" | "pr" => Ok(Command::Prs(iter.collect())),
         "approve-hook" => Ok(Command::ApproveHook(iter.collect())),
         "forum" => Err(FORUM_GONE.into()),
-        "field" => Ok(Command::Field(iter.collect())),
+        "field" | "board" => Ok(Command::Field(iter.collect())),
         "files" => Err(FILES_GONE.into()),
         "login" | "logout" => Err("Run `vapor harness login` to sign a login in.".into()),
         gone @ ("links" | "notes" | "panel" | "trigger" | "workflow" | "health" | "routing"
@@ -3599,6 +3599,16 @@ mod tests {
         }
         assert_eq!(tui(&["--no-graphics", "--help"]), Ok(Command::Help));
         assert!(tui(&["--unknown"]).is_err());
+    }
+
+    #[test]
+    fn board_uses_the_same_field_request() {
+        for name in ["board", "field"] {
+            assert_eq!(
+                parse_args(vec_s(&[name, "find", "--file", "src/upload.rs"])).unwrap(),
+                Command::Field(vec_s(&["find", "--file", "src/upload.rs"]))
+            );
+        }
     }
 
     #[test]

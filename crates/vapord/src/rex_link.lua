@@ -74,15 +74,15 @@ local tabs_of, fresh, placed, waiting, last = {}, {}, {}, false, nil
 -- group with the same name, or give one of ours a name of their own.
 local managed = rex.args.groups
 local function default_label(group, session)
-  if group.legacy then
-    if session.label == group.name then
+  if group.previous ~= group.label then
+    if session.label == group.previous then
       if not rex.call("session.set_label", { session_id = group.id, label = group.label }) then
         return false
       end
       session.label = group.label
     end
     -- Removing the icon counts as a rename too.
-    group.legacy = false
+    group.previous = group.label
     say({ labeled = group.id })
   end
   return session.label == group.label
@@ -192,11 +192,11 @@ local function apps(from)
 end
 
 -- Shows a tab in one of these apps, or tells why the first one didn't.
-local function show(tab, here)
+local function show(tab, here, timeout)
   local why
   for _, app in ipairs(here) do
     local shown, refused = rex.call("client.perform", {
-      client_id = app, action = "session.select", args = tab, timeout_ms = 1500,
+      client_id = app, action = "session.select", args = tab, timeout_ms = timeout or 1500,
     })
     if shown then return { shown = true } end
     why = why or refused
@@ -221,6 +221,47 @@ local function show_soon(tab, tries)
   return { shown = false }
 end
 
+-- [queue.first] Check the active pane again when the command reaches Rex.
+-- Never fall back to another app or change which pane is active in a group.
+local function active(group, block)
+  local view = rex.call("session.view", { session_id = group })
+  for _, window in ipairs(view and view.windows or {}) do
+    if window.window_id == view.active_window_id and window.focused_block_id == block then
+      for _, layer in ipairs(window.layers or {}) do
+        for _, pane in ipairs(layer.blocks or {}) do
+          if pane.block_id == block then return window.window_id, pane.owner end
+        end
+      end
+    end
+  end
+end
+
+local function process(group, block)
+  return rex.call("block.method", { session_id = group, block_id = block, method = "process" })
+end
+
+function run.review(ask)
+  -- Rex's clock counts elapsed seconds including time spent waiting for a call.
+  -- An optional jump has a short lifetime, including time queued in the pipe.
+  if ask.clock then return { at = os.clock() } end
+  local listed = rex.call("client.list", { kinds = { "app" } })
+  local clients = listed and listed.clients or {}
+  local client = clients[1]
+  if #clients ~= 1 or client.connection_state ~= "connected" or not client.principal or
+     client.principal.transport ~= "unix" or client.principal.pid ~= ask.pid then return {} end
+  -- The screen that made the request must itself be in front in its pane.
+  local pane = process(ask.screen, ask.block)
+  if not pane or not pane.child or not pane.foreground or not ask.screen_pid or
+     pane.child.name ~= "vapor" or pane.child.pid ~= ask.screen_pid or
+     pane.foreground.pid ~= ask.screen_pid then return {} end
+  local tab, owner = active(ask.screen, ask.block)
+  local source, here = active(ask.group, ask.from)
+  local elapsed = os.clock() - ask.at
+  if not tab or not source or owner ~= client.client_id or here ~= client.client_id or
+     elapsed < 0 or elapsed > 0.25 then return {} end
+  return show({ session_id = ask.screen, window_id = tab }, { client.client_id }, 250)
+end
+
 function run.focus(ask)
   local focused, why = rex.call("session.focus_block", { session_id = ask.group, block_id = ask.block })
   if not focused then return nil, why end
@@ -230,10 +271,6 @@ function run.focus(ask)
   local tab = { session_id = ask.group, window_id = view and view.active_window_id }
   if ask.from then return show(tab, apps(ask.from)) end
   return show_soon(tab, 40)
-end
-
-local function process(group, block)
-  return rex.call("block.method", { session_id = group, block_id = block, method = "process" })
 end
 
 -- The text that a pane shows.
@@ -291,7 +328,7 @@ function run.group(ask)
   local made, why = rex.call("session.create", { label = ask.label, idempotency_key = ask.key })
   if made then
     group.id = made.session_id
-    group.legacy = ask.label == group.name
+    group.previous = ask.label
   end
   return made and { group = made.session_id }, why
 end

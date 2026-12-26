@@ -11,6 +11,7 @@ description = "Pool coding agent subscriptions, shepherd PRs across forges, and 
 miniz_oxide = "0.9.1"
 
 [dependencies]
+vapor-field.workspace = true
 base64.workspace = true
 miniz_oxide = "0.9.1"
 vapor-notify = { workspace = true }

@@ -511,19 +511,19 @@ fn a_heading_stands_above_the_rows_of_its_part_or_alone() {
         .right(vec![words("8 archived", "")]);
     stage.parts[MISSIONS].0.borrow_mut().head = Some(head);
     stage.screen.resize(60, 24);
-    let row = stage.row("── △ MISSIONS · 1 active ──") as usize;
+    let row = stage.row("── ❖ MISSIONS · 1 active ──") as usize;
     assert!(stage.text()[row].ends_with("── 8 archived ──"));
     assert_eq!(stage.text()[row + 1].trim(), "missions");
 
     // Without a row it can still have the highlight, and Enter still reaches the part.
     stage.parts[MISSIONS].show(&[]);
     stage.screen.resize(30, 24);
-    let row = stage.row("△ MISSIONS") as usize;
-    assert_eq!(stage.text()[row], format!("{:─<30}", "─ △ MISSIONS · 1 "));
+    let row = stage.row("❖ MISSIONS") as usize;
+    assert_eq!(stage.text()[row], format!("{:─<30}", "─ ❖ MISSIONS · 1 "));
     stage.press(Code::Down, 2_000);
     stage.press(Code::Down, 2_000);
     assert_eq!(stage.screen.focus, Which::Missions);
-    assert_eq!(stage.text()[row], format!("{:━<30}", "━ △ MISSIONS · 1 "));
+    assert_eq!(stage.text()[row], format!("{:━<30}", "━ ❖ MISSIONS · 1 "));
     stage.press(Code::Enter, 4_000);
     assert_eq!(stage.parts[MISSIONS].heard(), ["enter Above", "Enter"]);
 }
@@ -1987,6 +1987,140 @@ proptest! {
             });
             prop_assert_eq!(without.0, with.0);
             prop_assert_eq!(without.1, with.1);
+        }
+    }
+}
+
+// [queue.first] Use the shipping prompt, queue, and renderer with a virtual clock.
+fn idle_screen(width: u16) -> (Stage, Need) {
+    use vapor_proto::settings::{Row, Setting};
+    let mut stage = Stage::empty();
+    stage.screen = Screen::new(parts(), None, Some("vapor".into()));
+    stage.screen.resize(width, 24);
+    let mut h = home();
+    h.settings.confirmed = true;
+    h.settings.rows.push(Row {
+        setting: Setting::FocusNeeds,
+        on: true,
+        note: None,
+        fixed: None,
+    });
+    let mut chat = crate::sample::busy().session("s0").unwrap().clone();
+    chat.id = "chat".into();
+    chat.place = vapor_proto::home::Place::Rex {
+        group: "work".into(),
+        tab: "tab".into(),
+        order: 0,
+    };
+    h.sessions.push(chat);
+    h.needs.push(need("older", "An older item"));
+    stage.event(HomeEvent::All(Box::new(h)), 0);
+    stage.screen.frame();
+    stage.screen.input(Input::Focus(false), 100);
+    let mut n = need("fresh", "Review this edit?");
+    n.session = Some("chat".into());
+    n.kind = NeedKind::Permission;
+    n.reply = Reply::One {
+        answers: ["Allow once", "Reject"]
+            .iter()
+            .map(|s| vapor_proto::home::Answer {
+                id: s.to_string(),
+                label: s.to_string(),
+                covers: None,
+                opens: false,
+            })
+            .collect(),
+    };
+    (stage, n)
+}
+
+fn jump(screen: &mut Screen) -> Option<u64> {
+    screen.effects().into_iter().find_map(|e| match e {
+        Effect::Ask(
+            number,
+            HomeRequest::ShowNeed {
+                need,
+                seen,
+                block,
+                group,
+            },
+        ) => {
+            assert_eq!(group, "work");
+            assert_eq!(
+                (need.as_str(), seen.as_str(), block.as_str()),
+                ("fresh", "1", "vapor")
+            );
+            Some(number)
+        }
+        Effect::Ask(_, HomeRequest::Answer { .. }) => panic!("an answer went out without a choice"),
+        _ => None,
+    })
+}
+
+#[test]
+fn idle_highlights_only_the_new_request_with_no_answer_selected() {
+    for width in [36, 40, 60, 80, 140] {
+        let (mut s, n) = idle_screen(width);
+        let items = vec![s.screen.home.needs[0].clone(), n];
+        s.needs(2, items.clone(), 1000);
+        s.screen.settle(6999);
+        assert_eq!(jump(&mut s.screen), None);
+        s.screen.settle(7000);
+        let number = jump(&mut s.screen).unwrap();
+        assert_ne!(s.screen.focus, Which::Queue);
+        s.screen.input(Input::Focus(true), 7001);
+        s.screen.daemon(
+            FromDaemon::Reply(
+                number,
+                HomeReply::Shown {
+                    group: "home".into(),
+                    say: None,
+                },
+            ),
+            7002,
+        );
+        let printed = s.text().join("\n");
+        assert!(printed.contains("Review this edit?"), "{printed}");
+        assert_eq!(s.screen.focus, Which::Queue);
+        for at in [7003, 8500] {
+            s.press(Code::Enter, at);
+            s.screen.frame();
+            assert_eq!(jump(&mut s.screen), None);
+        }
+        s.needs(3, items, 9500);
+        s.screen.settle(80000);
+        assert_eq!(jump(&mut s.screen), None);
+    }
+}
+
+#[test]
+fn idle_skips_a_draft_input_stale_version_reconnect_and_the_off_switch() {
+    for case in 0..9 {
+        let (mut s, mut n) = idle_screen(80);
+        if case == 0 {
+            s.screen.input(Input::Paste("draft".into()), 500);
+        }
+        if case == 1 {
+            s.screen.home.settings.rows.last_mut().unwrap().on = false;
+        }
+        s.needs(2, vec![n.clone()], 1000);
+        match case {
+            2 => s.press(Code::Down, 6999),
+            3 => s.screen.input(Input::Point { col: 1, row: 1 }, 6999),
+            4 => s.needs(3, vec![], 6999),
+            5 => {
+                n.seen = "2".into();
+                s.needs(3, vec![n], 6999);
+            }
+            6 => s.event(HomeEvent::All(Box::new(s.screen.home.clone())), 6999),
+            7 => s.screen.input(Input::Focus(true), 6999),
+            8 => s.screen.home.sessions.clear(),
+            _ => {}
+        }
+        s.screen.settle(7000);
+        assert_eq!(jump(&mut s.screen), None, "{case}");
+        if case == 0 {
+            assert!(s.text().join(" ").contains("draft"));
         }
     }
 }

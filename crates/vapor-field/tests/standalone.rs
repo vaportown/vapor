@@ -1,0 +1,80 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+use std::process::{Command, Output};
+use vapor_proto::field::{Board, Query};
+use vapor_store::{VaporStore, default_vapor_db_path};
+
+fn board(output: Output) -> Board {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+// [field.project]
+#[test]
+fn open_the_same_database_before_and_after_starting_vapor() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let repo = home.join("project");
+    std::fs::create_dir(&repo).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_vapor-field"))
+            .env_clear()
+            .env("HOME", home)
+            .current_dir(&repo)
+            .args(args)
+            .arg("--json")
+            .output()
+            .unwrap()
+    };
+    assert!(board(run(&[])).entries.is_empty());
+    let path = "src/upload.rs";
+    let task = ["work", "upload", "Test the limit.", "--file", path];
+    let managed = Command::new(env!("CARGO_BIN_EXE_vapor-field"))
+        .env_clear()
+        .env("HOME", home)
+        .env("VAPOR_SESSION_ID", "one")
+        .current_dir(&repo)
+        .args(["--as", "ada"])
+        .args(task)
+        .output()
+        .unwrap();
+    assert!(!managed.status.success());
+    assert!(String::from_utf8_lossy(&managed.stderr).contains("Use vapor field"));
+    assert!(board(run(&[])).entries.is_empty());
+    assert!(!run(&task).status.success());
+    let claim = |name| run(&[&["--as", name][..], &task].concat());
+    assert!(!claim("local:ada").status.success());
+    assert!(!claim("Ada").status.success());
+    let ada = board(claim("ada")).entries.remove(0);
+    assert_eq!(ada.session.as_deref(), Some("local:ada"));
+    assert!(!claim("ben").status.success());
+    let db = VaporStore::open(&default_vapor_db_path(home), "host").unwrap();
+    let key = vapor_field::project(repo.to_str().unwrap()).unwrap();
+    let read = || {
+        db.field_read(&key, &Query::default(), ada.at)
+            .unwrap()
+            .entries
+    };
+    assert_eq!(read(), std::slice::from_ref(&ada));
+    let id = ada.id.to_string();
+    assert!(!run(&["--as", "ben", "done", &id]).status.success());
+    let done = board(run(&["--as", "ada", "done", &id])).entries.remove(0);
+    assert!(done.ended.is_some());
+    assert!(
+        db.field_read(&key, &Query::default(), done.ended.unwrap())
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+    assert!(board(run(&["find", "--file", path])).entries.is_empty());
+    assert_eq!(board(run(&["--history"])).entries, [done]);
+    assert_eq!(
+        board(claim("ben")).entries[0].session.as_deref(),
+        Some("local:ben")
+    );
+}

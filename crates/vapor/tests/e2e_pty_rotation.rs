@@ -493,11 +493,18 @@ mod unix_e2e {
     /// below the root, and a worktree beside it.
     fn repository(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
         let dir = dir.canonicalize().unwrap();
-        let (root, tree) = (dir.join("project"), dir.join("tree"));
-        let (below, entry) = (root.join("crates"), root.join(".git/worktrees/tree"));
-        for folder in [&below, &entry, &tree] {
-            fs::create_dir_all(folder).unwrap();
-        }
+        let root = dir.join("project");
+        let below = root.join("crates");
+        fs::create_dir_all(&below).unwrap();
+        let tree = linked_worktree(&root, "tree");
+        (root, below, tree)
+    }
+
+    fn linked_worktree(root: &Path, name: &str) -> PathBuf {
+        let tree = root.with_file_name(name);
+        let entry = root.join(".git/worktrees").join(name);
+        fs::create_dir_all(&entry).unwrap();
+        fs::create_dir_all(&tree).unwrap();
         fs::write(entry.join("commondir"), "../..\n").unwrap();
         fs::write(
             entry.join("gitdir"),
@@ -505,7 +512,7 @@ mod unix_e2e {
         )
         .unwrap();
         fs::write(tree.join(".git"), format!("gitdir: {}\n", entry.display())).unwrap();
-        (root, below, tree)
+        tree
     }
 
     /// The person trusts the repository at `root` on the login with this profile, as Claude
@@ -6296,6 +6303,18 @@ perl -0777 -MIO::Select -e '
     fn real_pty_answers_codexs_launch_question_for_a_mission_worktree() {
         let dir = unique_temp_dir("launch-codex-mission-worktree");
         let (root, _, tree) = repository(&dir);
+        answers_codex_mission_question(&dir, &root, &tree, &root);
+    }
+
+    // [approvals.judge]
+    fn real_pty_answers_codex_when_the_mission_and_worker_are_sibling_worktrees() {
+        let dir = unique_temp_dir("launch-codex-siblings");
+        let (root, _, tree) = repository(&dir);
+        let mission = linked_worktree(&root, "mission");
+        answers_codex_mission_question(&dir, &root, &tree, &mission);
+    }
+
+    fn answers_codex_mission_question(dir: &Path, root: &Path, tree: &Path, mission: &Path) {
         let cfg = dir.join("cfg");
         fs::create_dir_all(&cfg).unwrap();
         let script = dir.join("mock_codex.sh");
@@ -6305,7 +6324,7 @@ perl -0777 -MIO::Select -e '
                 "#!/bin/sh\n{WATCHDOG}\nstty raw -echo\ncat '{}'\n\
                  key=$(dd bs=64 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\n\
                  printf \"\\033[2J\\033[HKEY=[%s]\\r\\n\" \"$key\"\nexit 0\n",
-                frame_file(&dir, "question", &codex_repository_question(&root, &tree))
+                frame_file(dir, "question", &codex_repository_question(root, tree))
             ),
         );
         let store = LocalPoolStore::in_memory();
@@ -6315,7 +6334,7 @@ perl -0777 -MIO::Select -e '
         let mut config = RunnerConfig::new(ProviderKind::Codex, tree.to_string_lossy());
         config.worker = true;
         config.mission = true;
-        config.mission_folder = Some(root.to_string_lossy().into_owned());
+        config.mission_folder = Some(mission.to_string_lossy().into_owned());
         config.cols = 200;
         config.primer = false;
         config.pace = fast_pace();
@@ -17291,6 +17310,7 @@ exit 8
         real_pty_answers_claudes_launch_question_for_a_mission_worktree,
         real_pty_answers_codexs_launch_question_for_its_own_folder,
         real_pty_answers_codexs_launch_question_for_a_mission_worktree,
+        real_pty_answers_codex_when_the_mission_and_worker_are_sibling_worktrees,
         real_pty_a_new_session_answers_for_a_repository_trusted_on_another_login,
         real_pty_a_server_outlives_the_session_that_started_it,
         real_pty_a_separate_login_opens_where_the_shell_names_its_folder,

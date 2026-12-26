@@ -256,7 +256,7 @@ pub(crate) fn project_chapters(
     state: &DaemonState,
     session: Option<&str>,
     mut belongs: impl FnMut(&str) -> bool,
-    mut visit: impl FnMut(Chapter),
+    mut visit: impl FnMut((&str, Chapter)),
 ) {
     let sources: Vec<_> = searchable(state, true, |task| task.cwd.clone())
         .into_iter()
@@ -266,7 +266,7 @@ pub(crate) fn project_chapters(
     for batch in sources.chunks(16) {
         let stories = state.home_kept().read_stories(state, batch, false);
         for (source, story) in batch.iter().zip(stories) {
-            story.numbered(&source.session).for_each(&mut visit);
+            story.citations(&source.session).for_each(&mut visit);
         }
     }
 }
@@ -716,7 +716,7 @@ impl Shelf {
             let Ok(turns) = index.digest_lane(host, id) else {
                 return known.lane.clone();
             };
-            known.lane = Arc::new(Lane::of(turns.unwrap_or_default()));
+            known.lane = Arc::new(Lane::of(id, turns.unwrap_or_default()));
         }
         known.tip = tip;
         known.checked = self.revision;
@@ -733,6 +733,7 @@ struct Lane {
 }
 
 struct Written {
+    source: String,
     title: String,
     summary: String,
     /// When its last turn started.
@@ -745,24 +746,27 @@ fn is_written(text: &str) -> bool {
 }
 
 impl Lane {
-    fn of(turns: Vec<DigestTurn>) -> Self {
+    fn of(conversation: &str, turns: Vec<DigestTurn>) -> Self {
         let mut lane = Self::default();
-        for turn in turns {
-            // The last turn of a chapter has its title and its summary.
-            if !turn.starts_chapter {
-                lane.chapters.pop();
+        let mut turns = turns.into_iter().peekable();
+        while let Some(mut turn) = turns.next() {
+            if is_written(&turn.short_turn) {
+                lane.newest = (turn.started_at_secs, std::mem::take(&mut turn.short_turn));
             }
+            // Only the last turn of a chapter has its title and summary.
+            if turns.peek().is_some_and(|next| !next.starts_chapter) {
+                continue;
+            }
+            let source = crate::field::chapter_source(conversation, &turn);
             let title = turn.chapter_title;
             lane.chapters.push(Written {
+                source,
                 title: title
                     .or_else(|| title_from_intent(&turn.chapter_so_far))
                     .unwrap_or_default(),
                 summary: turn.chapter_so_far,
                 at: turn.started_at_secs,
             });
-            if is_written(&turn.short_turn) {
-                lane.newest = (turn.started_at_secs, turn.short_turn);
-            }
         }
         lane
     }
@@ -796,14 +800,23 @@ impl Story {
         chapters.extend(self.numbered(&session.id));
     }
 
-    fn numbered(&self, session: &str) -> impl Iterator<Item = Chapter> {
+    fn numbered<'a>(&'a self, session: &'a str) -> impl Iterator<Item = Chapter> + 'a {
+        self.citations(session).map(|(_, chapter)| chapter)
+    }
+
+    fn citations<'a>(&'a self, session: &'a str) -> impl Iterator<Item = (&'a str, Chapter)> {
         let numbered = self.chapters().into_iter().zip(1..);
-        numbered.map(move |(chapter, number)| Chapter {
-            session: session.to_owned(),
-            number,
-            title: chapter.title.clone(),
-            summary: chapter.summary.clone(),
-            at: chapter.at,
+        numbered.map(move |(chapter, number)| {
+            (
+                chapter.source.as_str(),
+                Chapter {
+                    session: session.to_owned(),
+                    number,
+                    title: chapter.title.clone(),
+                    summary: chapter.summary.clone(),
+                    at: chapter.at,
+                },
+            )
         })
     }
 

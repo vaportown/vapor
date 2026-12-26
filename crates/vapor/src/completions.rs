@@ -77,6 +77,27 @@ pub struct CommandSpec {
     flags: &'static [&'static str],
 }
 
+const FIELD: CommandSpec = CommandSpec {
+    name: "field",
+    description: "Read project decisions, notes, and work in progress",
+    subcommands: &["find", "note", "decide", "work", "done"],
+    flags: &[
+        "--file",
+        "--source",
+        "--replaces",
+        "--topic",
+        "--session",
+        "--kind",
+        "--since",
+        "--until",
+        "--history",
+        "--page",
+        "--json",
+        "-h",
+        "--help",
+    ],
+};
+
 const PROVIDER_FLAGS: &[&str] = &[
     "--here",
     "--session",
@@ -108,6 +129,7 @@ const SETTING_NAMES: &[&str] = &[
     "summarize-sessions",
     "other-clients",
     "renew-sign-ins",
+    "focus-needs",
 ];
 
 pub(super) fn switches() -> &'static [&'static str] {
@@ -337,25 +359,10 @@ pub const COMMANDS: &[CommandSpec] = &[
         subcommands: &["status", "key", "open", "recovery"],
         flags: &["--continue", "-h", "--help"],
     },
+    FIELD,
     CommandSpec {
-        name: "field",
-        description: "Read project decisions, notes, and work in progress",
-        subcommands: &["find", "note", "decide", "work", "done"],
-        flags: &[
-            "--file",
-            "--source",
-            "--replaces",
-            "--topic",
-            "--session",
-            "--kind",
-            "--since",
-            "--until",
-            "--history",
-            "--page",
-            "--json",
-            "-h",
-            "--help",
-        ],
+        name: "board",
+        ..FIELD
     },
     CommandSpec {
         name: "search",

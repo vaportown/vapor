@@ -56,7 +56,8 @@ local function start(panes, groups, sessions)
     end
     error("moved before an absent group")
   end
-  answer["session.view"] = function()
+  answer["session.view"] = function(p)
+    if server.views then return server.views[p.session_id] end
     if server.silent then return nil, "code=timeout" end
     local windows = {}
     for block in pairs(server.panes) do
@@ -71,6 +72,7 @@ local function start(panes, groups, sessions)
     return {}
   end
   answer["client.list"] = function()
+    if server.apps then return { clients = server.apps } end
     return { clients = { not server.closed and { client_id = "app", principal = { transport = "unix" } } or nil } }
   end
   answer["client.perform"] = function()
@@ -239,9 +241,9 @@ rex_3.stop()
 -- [sessions.rex-untouched] Older groups, a lookalike, and a name the person chose.
 local function ours()
   return {
-    { name = "Vapor", label = "≋ Vapor", id = "v", legacy = true },
-    { name = "Sessions", label = "◎ Sessions", id = "s", legacy = true },
-    { name = "Missions", label = "△ Missions", id = "m", legacy = true },
+    { name = "Vapor", label = "♨︎ Vapor", id = "v", previous = "Vapor" },
+    { name = "Sessions", label = "◎ Sessions", id = "s", previous = "Sessions" },
+    { name = "Missions", label = "❖ Missions", id = "m", previous = "Missions" },
   }
 end
 local function group(id, name) return { session_id = id, label = name } end
@@ -253,7 +255,7 @@ end
 local old = start({}, ours(), {
   group("a", "vapor"), group("v", "Vapor"), group("m", "Missions"), group("b", "Sessions"), group("s", "Sessions"),
 })
-local wanted = "v:≋ Vapor, s:◎ Sessions, m:△ Missions, a:vapor, b:Sessions"
+local wanted = "v:♨︎ Vapor, s:◎ Sessions, m:❖ Missions, a:vapor, b:Sessions"
 assert(titles(old) == wanted, titles(old))
 assert(old.said[1].labeled == "v" and old.said[2].labeled == "s" and old.said[3].labeled == "m")
 old.calls = {}
@@ -262,17 +264,31 @@ assert(not old.did("session.set_label") and not old.did("session.move"), "a chan
 table.insert(old.sessions, 1, table.remove(old.sessions, 5))
 old.moved("b")
 old.pass()
-assert(titles(old) == "v:≋ Vapor, s:◎ Sessions, m:△ Missions, b:Sessions, a:vapor", titles(old))
+assert(titles(old) == "v:♨︎ Vapor, s:◎ Sessions, m:❖ Missions, b:Sessions, a:vapor", titles(old))
 -- Removing only the icon counts as a rename, even on a group that once needed it.
 local renamed = table.remove(old.sessions, 2)
 renamed.label = "Sessions"
 table.insert(old.sessions, renamed)
 old.moved("s")
 old.pass()
-assert(titles(old) == "v:≋ Vapor, m:△ Missions, b:Sessions, a:vapor, s:Sessions", titles(old))
+assert(titles(old) == "v:♨︎ Vapor, m:❖ Missions, b:Sessions, a:vapor, s:Sessions", titles(old))
 old.stop()
 
-local mine = start({}, ours(), { group("a", "Vapor"), group("s", "Agent work"), group("b", "△ Missions") })
+-- A previous build had icons of its own. Only its defaults get the new ones.
+local prior = ours()
+prior[1].previous, prior[2].previous, prior[3].previous = "≋ Vapor", "◎ Sessions", "△ Missions"
+local upgrade = start({}, prior, {
+  group("a", "≋ Vapor"), group("m", "△ Missions"), group("s", "Sessions"), group("v", "≋ Vapor"),
+})
+assert(titles(upgrade) == "v:♨︎ Vapor, m:❖ Missions, a:≋ Vapor, s:Sessions", titles(upgrade))
+upgrade.calls = {}
+upgrade.sessions[2].label = "△ Missions"
+upgrade.changed()
+upgrade.pass()
+assert(not upgrade.did("session.set_label"), "a rename back to a previous icon was undone")
+upgrade.stop()
+
+local mine = start({}, ours(), { group("a", "Vapor"), group("s", "Agent work"), group("b", "❖ Missions") })
 assert(not mine.did("session.set_label") and not mine.did("session.move"), titles(mine))
 assert(mine.ask({ run = "group", name = "Work" }).no and not mine.did("session.create"))
 mine.stop()
@@ -292,15 +308,71 @@ local function make(name, label)
   assert(done.group == "made-" .. name)
   new.pass()
 end
-make("Missions", "△ Missions")
-assert(titles(new) == "a:Work, made-Missions:△ Missions", titles(new))
+make("Missions", "❖ Missions")
+assert(titles(new) == "a:Work, made-Missions:❖ Missions", titles(new))
 assert(new.said[#new.said].layout.groups[1].id == "a", "it reported a move that Rex refused")
 new.refuses = nil
-make("Vapor", "≋ Vapor")
+make("Vapor", "♨︎ Vapor")
 make("Sessions", "◎ Sessions")
-assert(titles(new) == "made-Vapor:≋ Vapor, made-Sessions:◎ Sessions, made-Missions:△ Missions, a:Work", titles(new))
+assert(titles(new) == "made-Vapor:♨︎ Vapor, made-Sessions:◎ Sessions, made-Missions:❖ Missions, a:Work", titles(new))
 new.sessions[2].label = "Sessions"
 new.changed()
 new.pass()
-assert(titles(new) == "made-Vapor:≋ Vapor, made-Missions:△ Missions, made-Sessions:Sessions, a:Work", titles(new))
+assert(titles(new) == "made-Vapor:♨︎ Vapor, made-Missions:❖ Missions, made-Sessions:Sessions, a:Work", titles(new))
 new.stop()
+-- [queue.first] A switch is confined to the foreground client's active pane.
+local idle = start({screen=vapor})
+local function group(block, owner)
+  local pane = { block_id = block, owner = owner }
+  local win = { window_id = "tab", focused_block_id = block, layers = { { blocks = { pane } } } }
+  return { active_window_id = "tab", windows = { win } }
+end
+idle.views = { work = group("chat", "local"), home = group("screen", "local") }
+local app = { client_id = "local", connection_state = "connected", principal = { transport = "unix", pid = 42 } }
+idle.apps = { app }
+local clock = os.clock
+local elapsed = 10
+os.clock = function() return elapsed end
+local tick = idle.ask({run="review",clock=true})
+assert(tick.done.at == 10)
+local review = { run = "review", from = "chat", group = "work", block = "screen", screen = "home",
+                 pid = 42, screen_pid = 5, at = tick.done.at }
+local function check(expected)
+  idle.ask(review)
+  assert(not idle.did("session.focus_block"))
+  local jump = idle.did("client.perform")
+  assert((jump ~= nil) == expected)
+  if jump then assert(jump.client_id == "local" and jump.args.session_id == "home") end
+end
+check(true)
+review.screen_pid = 9
+check(false)
+review.screen_pid = 5
+idle.panes.screen = { child = vapor.child, foreground = { pid = 6 } }
+check(false)
+idle.panes.screen = nil
+check(false)
+idle.panes.screen = vapor
+app.connection_state = "lost"
+check(false)
+app.connection_state = "connected"
+app.principal.transport = "paired_device"
+check(false)
+app.principal.transport = "unix"
+idle.apps[2] = app
+check(false)
+idle.apps[2] = nil
+idle.views.work = group("chat", "another")
+check(false)
+idle.views.work = group("other", "local")
+check(false)
+idle.views.work = group("chat", "local")
+review.pid = 43
+check(false)
+review.pid = 42
+elapsed = 10.251
+check(false)
+elapsed = 9
+check(false)
+os.clock = clock
+idle.stop()

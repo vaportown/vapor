@@ -3,7 +3,7 @@
 
 //! What Vapor's one screen shows, and what a person can ask it to do.
 //!
-//! `GET /v1/home/feed?format=6` answers with one JSON object per line: [`HomeEvent::All`]
+//! `GET /v1/home/feed?format=7` answers with one JSON object per line: [`HomeEvent::All`]
 //! first, then a [`HomeEvent::Change`] whenever something changes. A quiet feed sends
 //! nothing. `POST /v1/home/act` takes one [`HomeRequest`] and answers with a [`HomeReply`].
 //! Only the person's own token may use either route. A session never can.
@@ -17,7 +17,10 @@ use std::collections::BTreeMap;
 
 /// Raise this for an incompatible feed and in each release that changes the screen.
 /// Older screens rely on a 426 response to start the installed program.
-pub const FORMAT: u32 = 6;
+pub const FORMAT: u32 = 7;
+
+/// [queue.first] Minimum age of a request and of the last local input.
+pub const IDLE_MS: u64 = 6_000;
 pub const FEED: &str = "/v1/home/feed";
 pub const ACT: &str = "/v1/home/act";
 /// A request may name the process that sends it, so that the daemon needn't search all of
@@ -375,9 +378,9 @@ pub enum OurGroup {
 impl OurGroup {
     pub const fn heading(self) -> (&'static str, &'static str) {
         match self {
-            Self::Screen => ("≋", "Vapor"),
+            Self::Screen => ("♨︎", "Vapor"),
             Self::Sessions => ("◎", "Sessions"),
-            Self::Missions => ("△", "Missions"),
+            Self::Missions => ("❖", "Missions"),
         }
     }
 
@@ -1478,6 +1481,14 @@ pub enum HomeRequest {
         /// over them.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         rows: Vec<String>,
+    },
+    /// Ask the foreground Rex app to return to this screen if the person is idle.
+    /// A refusal leaves the request in the queue.
+    ShowNeed {
+        group: String,
+        block: String,
+        need: String,
+        seen: String,
     },
     /// Makes sure that Vapor's own screen is open in Rex.
     Show {
