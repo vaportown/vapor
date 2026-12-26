@@ -1645,6 +1645,12 @@ impl Part for Prompt {
             return Did::Done;
         }
         self.let_voice(Dictation::stop);
+        if let Under::Folders(folders, _) = &mut self.under
+            && folders.tap(tap, cell, cx)
+        {
+            self.started = None;
+            return Did::Done;
+        }
         if self.field.tap(tap, cell, cx) {
             self.started = None;
             self.under = Under::Nothing;
@@ -1695,6 +1701,26 @@ impl Part for Prompt {
             | Hit::Login(_) => {}
         }
         Did::Done
+    }
+
+    fn has_input(&self, _home: &Home, _cx: &Cx) -> bool {
+        true
+    }
+
+    fn focus_input(&mut self, _home: &Home, _cx: &Cx) -> bool {
+        if self.voice.is_open() {
+            return true;
+        }
+        match &mut self.under {
+            Under::Folders(folders, _) => folders.focus_input(),
+            Under::OpenRouter(search, _) => search.field.move_to_end(),
+            Under::Models(_) | Under::Names { .. } | Under::Nothing => {
+                self.under = Under::Nothing;
+                self.started = None;
+                self.field.move_to_end();
+            }
+        }
+        true
     }
 
     fn flashes(&mut self, home: &Home) -> Option<Tap> {

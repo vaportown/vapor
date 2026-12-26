@@ -393,3 +393,37 @@ fn leaving_views_needs_a_fresh_enter_after_the_restored_draft_is_visible() {
         }
     }
 }
+
+// [sessions.open] [screen.tap]
+#[test]
+fn clicking_non_button_reply_area_moves_cursor_to_end_in_detail() {
+    let mut screen = pinned(true, 80);
+    screen.input(Input::Paste("hello world".into()), 1_000);
+    press(&mut screen, Code::Home, 1_100);
+    // Click on the non-button space of the bottom reply status row ("Reply").
+    let buttons = screen
+        .frame()
+        .rows
+        .iter()
+        .find(|r| r.key == "buttons")
+        .unwrap()
+        .clone();
+    let empty_col = (buttons.margins.left..buttons.margins.left + buttons.margins.width)
+        .find(|&c| targets::hit(screen.frame(), c, buttons.y).is_none())
+        .expect("non-button area on reply status row");
+    screen.effects();
+    screen.input(
+        Input::Tap {
+            col: empty_col,
+            row: buttons.y,
+        },
+        1_600,
+    );
+    assert!(actions(screen.effects()).is_empty(), "must not send reply");
+    screen.input(Input::Key(Key::plain(Code::Char('!'))), 1_700);
+    assert!(
+        text(&mut screen).contains("hello world!"),
+        "{}",
+        text(&mut screen)
+    );
+}

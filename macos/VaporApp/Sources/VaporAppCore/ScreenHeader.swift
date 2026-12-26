@@ -11,6 +11,7 @@ final class ScreenHeader: NSView {
     private let warning = NSImageView()
     let layoutButton = NSButton(title: "Layout", target: nil, action: nil)
     let menuButton = NSButton(title: "⋯", target: nil, action: nil)
+    var onBackgroundClick: (() -> Void)?
 
     private lazy var heading = NSStackView(views: [title, warning, status])
     private lazy var actions = NSStackView(views: [layoutButton, menuButton])
@@ -130,6 +131,11 @@ final class ScreenHeader: NSView {
         status.isHidden = message.isEmpty
         status.toolTip = message.isEmpty ? nil : message
         warning.isHidden = !problem
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        onBackgroundClick?()
+        super.mouseDown(with: event)
     }
 
     override func draw(_ dirtyRect: NSRect) {

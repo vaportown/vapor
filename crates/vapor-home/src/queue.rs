@@ -916,6 +916,24 @@ impl Queue {
         })
     }
 
+    /// The current open item when it shows an inline text field.
+    fn input_index(&self, home: &Home, cx: &Cx) -> Option<usize> {
+        let cx = &under(cx);
+        let items = self.items(home, cx);
+        let index = self.current(&items);
+        let need = items.get(index)?;
+        let shown = self.shown(need, home, cx);
+        let visible = self.can_choose(&shown, cx)
+            && shown.choices.contains(&Choice::Write)
+            && (self.writing
+                || need.reply == Reply::Text
+                || self
+                    .written
+                    .get(&version(need))
+                    .is_some_and(|field| !field.is_empty()));
+        visible.then_some(index)
+    }
+
     /// The highlight is on one of the choices.
     fn can_choose(&self, shown: &Shown<'_>, cx: &Cx) -> bool {
         self.reads(shown, cx)
@@ -1703,6 +1721,9 @@ impl Part for Queue {
         if let Some(index) = items.iter().position(|need| *tap == item(need)) {
             if !self.is_at(items[index]) {
                 self.stand(index, home, cx);
+            } else if items[index].reply == Reply::Text && self.page.is_none() {
+                self.on = Some(Choice::Write);
+                self.writing = true;
             }
             // The title of an item that stands by itself leads back.
             self.page = None;
@@ -1775,6 +1796,39 @@ impl Part for Queue {
             }
         }
         self.tap(tap, home, cx)
+    }
+
+    fn has_input(&self, home: &Home, cx: &Cx) -> bool {
+        self.waiting(home).is_some()
+            || self.finished().is_some()
+            || self.input_index(home, cx).is_some()
+    }
+
+    fn focus_input(&mut self, home: &Home, cx: &Cx) -> bool {
+        if self.voice.is_open() {
+            return true;
+        }
+        if let Some(field) = self.waiting_field(home) {
+            field.move_to_end();
+            return true;
+        }
+        if let Some(field) = self.finished_field() {
+            field.move_to_end();
+            return true;
+        }
+        let Some(index) = self.input_index(home, cx) else {
+            return false;
+        };
+        let cx = &under(cx);
+        let items = self.items(home, cx);
+        let need = items[index];
+        if !self.is_at(need) {
+            self.stand(index, home, cx);
+        }
+        self.on = Some(Choice::Write);
+        self.writing = true;
+        self.written.entry(version(need)).or_default().move_to_end();
+        true
     }
 
     fn paste(&mut self, text: &str, home: &Home, cx: &Cx) -> Did {

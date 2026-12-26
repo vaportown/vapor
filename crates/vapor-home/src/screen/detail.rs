@@ -521,6 +521,25 @@ impl Screen {
                     return true;
                 }
                 let Some(hit) = targets::hit(&self.frame, col, row) else {
+                    let (margin, _) = crate::columns::conversation(self.cols);
+                    let in_main = col >= margin.from && col < margin.end() && row < self.rows;
+                    if in_main && self.paste_notice.is_none() && !self.replies.voice.is_open() {
+                        let reader = self.replies.reader.as_ref().unwrap();
+                        let draft = self.replies.drafts.get_mut(&reader.id).unwrap();
+                        if draft.pending.is_none() {
+                            let non_empty = |r: &Row| !r.spots.is_empty() || r.tap.is_some();
+                            let on_composer = self
+                                .frame
+                                .at(col, row)
+                                .map(|i| &self.frame.rows[i])
+                                .is_none_or(|r| {
+                                    !non_empty(r) || matches!(r.key.as_str(), "reply" | "buttons")
+                                });
+                            if on_composer {
+                                draft.field.move_to_end();
+                            }
+                        }
+                    }
                     return true;
                 };
                 if !self.targets.settled(hit.row, arrived) {

@@ -2063,6 +2063,10 @@ impl Screen {
         let before = self.before.as_ref().filter(|_| unseen);
         let (frame, targets) = before.map_or((&self.frame, &self.targets), |(f, t)| (f, t));
         let hit = targets::hit(frame, col, row);
+        let empty = hit
+            .is_none()
+            .then(|| self.empty_tap_target(frame, col, row))
+            .flatten();
         let is = |check: fn(&Targets, usize, u64) -> bool| {
             hit.as_ref()
                 .is_some_and(|hit| check(targets, hit.row, arrived))
@@ -2095,6 +2099,9 @@ impl Screen {
             return;
         }
         let Some(hit) = hit else {
+            if let Some(target) = empty {
+                self.focus_empty_target(target);
+            }
             return;
         };
         // A tap on Enter follows the same rule as the key. A double tap on
@@ -2179,6 +2186,88 @@ impl Screen {
         let cx = self.cx(hit.which);
         let did = self.parts[hit.which as usize].tap_at(&tap, hit.cell, &self.home, &cx);
         self.done(hit.which, did);
+    }
+
+    /// Which part's text field owns a tap that missed every row and button.
+    fn empty_tap_target(&self, frame: &Frame, col: u16, row: u16) -> Option<Which> {
+        if row >= self.high() || self.starting() || self.open == Some(Which::Setup) {
+            return None;
+        }
+        match self.columns.region(col) {
+            Region::Side => None,
+            Region::Tiles => (row >= self.head_rows()
+                && self.parts[Which::Sessions as usize]
+                    .has_input(&self.home, &self.cx(Which::Sessions)))
+            .then_some(Which::Sessions),
+            Region::Main => {
+                let non_empty =
+                    |r: &Row| !r.spots.is_empty() || r.tap.is_some() || r.form != Form::Row;
+                match frame.at(col, row).map(|i| &frame.rows[i]) {
+                    Some(r) if non_empty(r) && r.which == Which::Prompt && r.key != LIST => {
+                        Some(Which::Prompt)
+                    }
+                    Some(r) if non_empty(r) && r.key == "empty" => Some(Which::Prompt),
+                    Some(r) if non_empty(r) => None,
+                    _ => {
+                        let body = |r: &&Row| {
+                            r.region == Region::Main && r.y < self.high() && non_empty(r)
+                        };
+                        let above = frame
+                            .rows
+                            .iter()
+                            .filter(body)
+                            .filter(|r| r.y < row)
+                            .max_by_key(|r| r.y);
+                        let below = frame
+                            .rows
+                            .iter()
+                            .filter(body)
+                            .filter(|r| r.y > row)
+                            .min_by_key(|r| r.y);
+                        match above.map(|r| (r.which, r.key.as_str(), r.y)) {
+                            None | Some((Which::Prompt, _, _)) | Some((_, "empty", _)) => {
+                                Some(Which::Prompt)
+                            }
+                            Some((which @ (Which::Sessions | Which::Queue), _, _))
+                                if self.parts[which as usize]
+                                    .has_input(&self.home, &self.cx(which)) =>
+                            {
+                                Some(which)
+                            }
+                            Some((_, _, above_y)) => {
+                                let gap = below
+                                    .map_or(self.high(), |b| b.y)
+                                    .saturating_sub(above_y + 1);
+                                (gap >= 2 && self.open.is_none()).then_some(Which::Prompt)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn focus_empty_target(&mut self, target: Which) {
+        let cx = self.cx(target);
+        if !self.parts[target as usize].has_input(&self.home, &cx) {
+            return;
+        }
+        if target == Which::Sessions && self.has_tiles() {
+            self.tiles.scroll.follow();
+        } else {
+            self.scroll.follow();
+        }
+        self.side.pointed = None;
+        self.hush();
+        if self.focus != target {
+            if target == Which::Queue {
+                self.move_from(Which::Queue, From::Above);
+            } else {
+                self.move_to(target);
+            }
+        }
+        let cx = self.cx(target);
+        self.parts[target as usize].focus_input(&self.home, &cx);
     }
 
     /// The row of this frame that the tap is about. If it hit the frame `before` this one, the
