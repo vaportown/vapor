@@ -2735,3 +2735,35 @@ fn session_detail_opens_here_and_keeps_the_new_session_draft() {
 }
 
 mod replies;
+
+// [sessions.open] When the last tile disappears, focus stays on the reader
+// until Escape, including across a resize to a single column.
+#[test]
+fn session_detail_keeps_the_highlight_when_the_last_tile_disappears() {
+    let here = Here {
+        clients: vec![Client::Claude, Client::Codex, Client::Antigravity]
+            .into_iter()
+            .map(|client| (client, Found::NotInstalled))
+            .collect(),
+        ..computer(false)
+    };
+    let first = Day {
+        home: 0,
+        words: vec![(5, 1), (5, 15), (1, 5)],
+        counts: [2, 3, 4, 2],
+    };
+    let empty = Day {
+        home: 1,
+        words: vec![],
+        counts: [0; 4],
+    };
+    let acts = vec![
+        Act::Wait(400),
+        Act::Tap(0, 15),
+        Act::Day(empty),
+        Act::Wait(400),
+        Act::Resize(20, 8),
+        Act::Key(Key::plain(Code::Esc)),
+    ];
+    walk(1, Just((here, first, acts, false)));
+}

@@ -268,6 +268,7 @@ impl Screen {
             return;
         }
         self.idle.cancel();
+        self.move_to(Which::Sessions);
         self.replies.drafts.entry(id.clone()).or_default();
         self.replies.reader = Some(Reader {
             id,
@@ -291,6 +292,7 @@ impl Screen {
         if self.look.sent.as_ref().is_some_and(|look| look.detail) {
             self.home.recent.retain(|r| r.session != reader.id);
         }
+        self.keep_focus();
         self.prompt_returned = Some(Since::Pending);
         self.by_daemon = true;
         self.stale = true;

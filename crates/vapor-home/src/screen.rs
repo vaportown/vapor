@@ -2568,6 +2568,12 @@ impl Screen {
     /// A part that has nothing left to show can't keep the highlight.
     fn keep_focus(&mut self) {
         self.measure();
+        // The reader keeps the session draft visible after the last tile closes.
+        // Reconcile the list underneath only when the person goes back.
+        if self.replies.open() {
+            self.move_to(Which::Sessions);
+            return;
+        }
         if self.focus != Which::Prompt && !self.shows(self.focus) {
             self.return_to_prompt();
         }
