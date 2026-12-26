@@ -208,6 +208,40 @@ final class VaporAppTests: XCTestCase {
 
     // MARK: Notification Coordinator
 
+    // [shepherd.disk]
+    func testShepherdReviewKeepsTheBadgeWithoutInterruptingWorkInRex() {
+        let item = Need(
+            id: "disk",
+            kind: .review,
+            from: "Vapor",
+            text: "Disk space fell below your reserve.",
+            seen: "1"
+        )
+        for (popover, rex) in [(true, false), (false, true), (false, false)] {
+            let deliverer = RecordingDeliverer()
+            let coordinator = NotificationCoordinator(deliverer: deliverer)
+            func show(_ needs: [Need], popover: Bool = false, rex: Bool = false) -> BadgeState {
+                coordinator.process(
+                    needs: needs,
+                    connection: .connected(rex: .connected),
+                    isPopoverVisible: popover,
+                    isRexFrontmost: rex
+                )
+            }
+
+            _ = show([])
+            let badge = show([item], popover: popover, rex: rex)
+            XCTAssertEqual(badge.blockingCount, 0)
+            XCTAssertEqual(badge.reviewCount, 1)
+            _ = show([item])
+            let banners = popover || rex ? 0 : 1
+            XCTAssertEqual(deliverer.delivered.count, banners)
+            XCTAssertNil(deliverer.delivered.first?.target)
+            XCTAssertEqual(show([]).reviewCount, 0)
+            XCTAssertEqual(deliverer.removed.count, banners)
+        }
+    }
+
     func testNotificationsDeduplicateSuppressAndClearResolved() {
         let deliverer = RecordingDeliverer()
         let coordinator = NotificationCoordinator(deliverer: deliverer)

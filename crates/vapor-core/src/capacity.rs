@@ -91,6 +91,30 @@ pub enum Reason {
     Volume,
 }
 
+/// A missing sample leaves the incident alone and breaks the recovery streak.
+/// Only the incident survives restart. The caller supplies the previous sample
+/// only when it belongs to this watch and arrived on the preceding tick.
+#[derive(Debug, Eq, PartialEq)]
+pub enum Change {
+    Open,
+    Recover,
+    Keep,
+}
+
+pub fn observe(
+    low: bool,
+    reserve: u64,
+    recover: u64,
+    previous: Option<u64>,
+    current: Option<u64>,
+) -> Change {
+    match current {
+        Some(n) if !low && n < reserve => Change::Open,
+        Some(n) if low && n >= recover && previous.is_some_and(|p| p >= recover) => Change::Recover,
+        _ => Change::Keep,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -136,6 +160,19 @@ mod tests {
     }
 
     #[test]
+    fn recovery_needs_two_consecutive_readings() {
+        use Change::*;
+        let step = |low, last, reading| observe(low, 30, 40, last, reading);
+        assert_eq!(step(false, None, Some(30)), Keep);
+        assert_eq!(step(false, None, Some(29)), Open);
+        assert_eq!(step(true, Some(29), Some(29)), Keep);
+        assert_eq!(step(true, Some(41), Some(39)), Keep);
+        assert_eq!(step(true, Some(41), None), Keep);
+        assert_eq!(step(true, None, Some(40)), Keep);
+        assert_eq!(step(true, Some(40), Some(41)), Recover);
+    }
+
+    #[test]
     fn sizes_need_a_unit_and_must_fit_in_bytes() {
         for (size, value) in [
             ("0B", 0),
@@ -162,6 +199,24 @@ mod tests {
     }
 
     proptest! {
+        #[test]
+        fn a_gap_never_recovers_or_repeats_a_warning(readings in prop::collection::vec(prop::option::of(0u64..60), 1..32)) {
+            let (mut low, mut highs, mut previous) = (false, 0, None);
+            for sample in readings {
+                let change = observe(low, 30, 40, previous, sample);
+                highs = if sample >= Some(40) { highs + 1 } else { 0 };
+                let next = match sample {
+                    Some(0..30) => true,
+                    _ if highs >= 2 => false,
+                    _ => low,
+                };
+                prop_assert_eq!(change == Change::Open, !low && next);
+                prop_assert_eq!(change == Change::Recover, low && !next);
+                low = next;
+                previous = sample;
+            }
+        }
+
         #[test]
         fn size_never_wraps(n: u64, text in ".{0,36}") {
             prop_assert_eq!(bytes(&format!("{n}GiB")), n.checked_mul(1 << 30));

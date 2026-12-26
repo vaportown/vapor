@@ -367,6 +367,7 @@ async fn run(mut cfg: CliConfig) -> Result<bool, String> {
         crate::spawn_background(crate::prompt_history::automatic::worker(state.clone()));
     let retention = crate::events_v2::spawn_retention(state.clone());
     let notification_clock = state.start_notifications();
+    let disk_watch = crate::spawn_background(crate::home::disk::run(state.clone()));
     // Sessions that ended with a machine restart left tasks whose process ids now belong
     // to other programs; settle those before anything reads the task list.
     if let Err(err) = state.reap_reused_pids().await {
@@ -455,6 +456,7 @@ async fn run(mut cfg: CliConfig) -> Result<bool, String> {
     if let Some(sender) = telemetry_sender {
         sender.abort();
     }
+    disk_watch.abort();
     notification_clock.abort();
     reaper.abort();
     panes.abort();

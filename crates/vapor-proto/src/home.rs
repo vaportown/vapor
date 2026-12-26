@@ -1406,8 +1406,36 @@ pub enum LoginAct {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DiskAction {
+    Watch {
+        directory: String,
+        reserve_bytes: u64,
+        recover_bytes: u64,
+    },
+    Pause,
+    Status,
+}
+
+/// A watch is local to one machine. Its directory never enters a notification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskReport {
+    pub directory: String,
+    pub reserve_bytes: u64,
+    pub recover_bytes: u64,
+    pub low_since_ms: Option<u64>,
+    pub sampled_at_ms: Option<u64>,
+    pub update_pending: bool,
+    pub available_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "do", rename_all = "snake_case")]
 pub enum HomeRequest {
+    /// Only the person on this host can set or inspect a disk watch.
+    DiskWatch {
+        action: DiskAction,
+    },
     /// Starts a session or a mission. The same `key` never starts two.
     Start {
         key: String,
@@ -1527,6 +1555,9 @@ pub enum Refusal {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum HomeReply {
+    DiskWatch {
+        watch: Option<DiskReport>,
+    },
     Done,
     /// The old request may already have run. Only a fresh Enter can send it again.
     Draft {

@@ -295,3 +295,89 @@ fn a_lost_reply_never_repeats_a_change_or_reports_success() {
         vec![format!("POST {}", wire::ACT)]
     );
 }
+
+// [shepherd.disk]
+#[test]
+fn shepherd_sends_a_local_absolute_folder_and_accepts_only_a_watch_reply() {
+    use wire::{DiskAction, DiskReport};
+    let dir = tempfile::tempdir().unwrap();
+    let path = std::fs::canonicalize(dir.path()).unwrap();
+    let folder = path.display().to_string();
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let writes = observed.clone();
+    let at = stand_in::serve(move |asked| {
+        assert_eq!(asked.what, format!("POST {}", wire::ACT));
+        let HomeRequest::DiskWatch { action } = serde_json::from_slice(&asked.body).unwrap() else {
+            panic!()
+        };
+        writes.lock().unwrap().push(action.clone());
+        let reply = match action {
+            DiskAction::Watch {
+                directory,
+                reserve_bytes,
+                recover_bytes,
+            } => HomeReply::DiskWatch {
+                watch: Some(DiskReport {
+                    directory,
+                    reserve_bytes,
+                    recover_bytes,
+                    low_since_ms: Some(1),
+                    sampled_at_ms: Some(2),
+                    available_bytes: Some(512),
+                    update_pending: false,
+                }),
+            },
+            DiskAction::Status => HomeReply::Done,
+            DiskAction::Pause => HomeReply::DiskWatch { watch: None },
+        };
+        asked.answer(200, &serde_json::to_string(&reply).unwrap());
+    });
+    let run = |args: &str, session: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_vapor"));
+        cmd.env_clear()
+            .env("HOME", &path)
+            .env("VAPOR_DAEMON_URL", format!("http://{at}"))
+            .env("VAPOR_AUTH_TOKEN", "fixture")
+            .current_dir(&path)
+            .arg("shepherd")
+            .args(args.split_whitespace());
+        if session {
+            cmd.env("VAPOR_SESSION_ID", "fixture");
+        }
+        cmd.output().unwrap()
+    };
+    assert!(run("watch --help", false).status.success());
+    assert!(!run("pause", true).status.success());
+    let out = run("watch --dir . --reserve 1GiB --recover 2GiB --json", false);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(value["watch"]["available_bytes"], 512);
+    assert!(!run("status", false).status.success());
+    let out = run("pause", false);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "Disk watch is off."
+    );
+    let actions = observed.lock().unwrap();
+    let [
+        DiskAction::Watch {
+            directory,
+            reserve_bytes: 1073741824,
+            recover_bytes: 2147483648,
+        },
+        DiskAction::Status,
+        DiskAction::Pause,
+    ] = actions.as_slice()
+    else {
+        panic!("{actions:?}")
+    };
+    assert_eq!(
+        std::path::Path::new(directory),
+        std::path::Path::new(&folder)
+    );
+}

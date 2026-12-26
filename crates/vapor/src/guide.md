@@ -74,6 +74,8 @@ Run `vapor shepherd check --scratch 2GiB --reserve 10GiB --dir target --json` on
 
 Read `status` and the exit code. `fits` exits 0, `short` exits 1, and `unknown` exits 3 for an unreadable volume or `--scratch unknown`. Invalid arguments exit 2. A reading reserves nothing. Check again before starting. A shortfall gives no permission to delete files or send work elsewhere.
 
+The person can run `vapor shepherd watch --dir . --reserve 10GiB --recover 15GiB` in a terminal outside a session. The daemon checks that folder once a minute. A drop below the reserve opens one item in Needs you. Dismiss hides it for that incident. Two consecutive readings at or above the recovery threshold end the incident. Losing the folder interrupts recovery. Only the person can run `vapor shepherd status` to inspect the watch or `vapor shepherd pause` to stop and forget it. The watch starts off.
+
 ## Find earlier work
 
 `vapor search "<words>" [--project <name>]` searches session titles and summaries on this host and prints JSON. Search before you ask the person something Vapor may know. `vapor event ls` lists what happened on this host, in order, and `vapor event tail` follows it.

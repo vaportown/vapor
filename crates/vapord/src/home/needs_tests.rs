@@ -840,3 +840,35 @@ async fn what_stops_an_agent_comes_first_and_what_was_put_off_comes_last() {
     let gone = later(&state, "ntf_none".into()).await.unwrap_err();
     assert_eq!(gone.0, Refusal::Gone);
 }
+
+// [shepherd.disk]
+#[tokio::test]
+async fn disk_watch_settings_belong_to_the_local_person() {
+    use vapor_proto::home::DiskAction;
+    let state = state();
+    session(&state, "s1").await;
+    let dir = tempfile::tempdir().unwrap();
+    for action in [
+        DiskAction::Watch {
+            directory: dir.path().display().to_string(),
+            reserve_bytes: 1,
+            recover_bytes: 2,
+        },
+        DiskAction::Status,
+        DiskAction::Pause,
+    ] {
+        let body = HomeRequest::DiskWatch {
+            action: action.clone(),
+        };
+        for peer in [wrapper(), Peer::Unknown] {
+            let (status, _) = post(&state, peer, "person", ACT, &body).await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+        }
+        let (status, reply) = post(&state, OUTSIDE, "person", ACT, &body).await;
+        assert_eq!(status, StatusCode::OK);
+        let HomeReply::DiskWatch { watch } = serde_json::from_slice(&reply).unwrap() else {
+            panic!("expected disk status")
+        };
+        assert_eq!(watch.is_some(), action != DiskAction::Pause);
+    }
+}
