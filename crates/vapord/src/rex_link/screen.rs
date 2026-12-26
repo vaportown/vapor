@@ -14,6 +14,23 @@ use crate::state::DaemonState;
 use std::path::{Path, PathBuf};
 use vapor_proto::home::{HomeReply, Refusal};
 
+fn idle_target(now: &super::Now, block: &str) -> bool {
+    if let Some(known) = &now.screen {
+        return known == block;
+    }
+    // A screen can survive an upgrade without a saved pane ID. Accept only
+    // the sole pane of our recorded group, without taking ownership of it.
+    // Rex verifies the requesting process in that pane before switching.
+    let (Some(layout), Some(group)) = (&now.layout, &now.marks.screen.id) else {
+        return false;
+    };
+    let mut panes = layout.panes.iter().filter(|p| p.group == *group);
+    now.marks.pane.id.is_none()
+        && now.marks.pane.asked.is_none()
+        && panes.next().is_some_and(|p| p.block == block)
+        && panes.next().is_none()
+}
+
 /// [queue.first] A missing screen, an unknown foreground app, or an unanswered
 /// check leaves the item for the person. Never open a pane or retry this jump.
 pub(crate) async fn show_need(
@@ -22,6 +39,7 @@ pub(crate) async fn show_need(
     block: &str,
     id: &str,
     seen: &str,
+    screen_pid: u32,
 ) -> Option<HomeReply> {
     use crate::home::needs::idle_source;
     use std::time::Duration;
@@ -30,7 +48,7 @@ pub(crate) async fn show_need(
 
     let link = state.rex_link();
     let _turn = link.screen_turn.try_lock().ok()?;
-    if link.now().screen.as_deref() != Some(block) {
+    if !idle_target(&link.now(), block) {
         return None;
     }
     // Measure the last check and dispatch on Rex's own clock. A busy
@@ -58,15 +76,12 @@ pub(crate) async fn show_need(
     let layout = layout(state)?;
     let target = layout.pane(block)?;
     let source = layout.pane(&from)?;
-    if source.group != group
-        || source.group == target.group
-        || link.now().screen.as_deref() != Some(block)
-    {
+    if source.group != group || source.group == target.group || !idle_target(&link.now(), block) {
         return None;
     }
     let ask = serde_json::json!({
         "group": group, "from": from, "block": block, "screen": target.group,
-        "pid": pid, "at": start,
+        "pid": pid, "screen_pid": screen_pid, "at": start,
     });
     let done = link.ask(Duration::from_secs(1), "review", ask).await.ok()?;
     (done["shown"] == true).then(|| HomeReply::Shown {
@@ -269,6 +284,34 @@ mod tests {
         let screen = json!({"id": "made-Vapor", "name": "Vapor", "tabs": tabs});
         groups.as_array_mut().unwrap().push(screen);
         groups
+    }
+
+    // [queue.first] A screen that outlives its pane record can identify itself
+    // in Vapor's own group. No other pane can claim the jump.
+    #[test]
+    fn the_only_screen_in_vapors_group_can_return_after_an_upgrade() {
+        use crate::rex_link::{Now, arrange};
+        let panes = |blocks: &[&str]| {
+            let seen = serde_json::from_value(json!({"groups": with_screen(blocks)})).unwrap();
+            Some(arrange(&seen, |_| false, |_| None).into())
+        };
+        let mut now = Now {
+            layout: panes(&["screen"]),
+            ..Now::default()
+        };
+        assert!(!idle_target(&now, "screen"));
+        now.marks.screen = Made::is("made-Vapor");
+        assert!(idle_target(&now, "screen"));
+        assert!(!idle_target(&now, "b-1"));
+        assert!(!idle_target(&now, "absent"));
+        now.marks.pane = Made::is("other");
+        assert!(!idle_target(&now, "screen"));
+        now.marks.pane = Made::default();
+        now.layout = panes(&["screen", "another"]);
+        assert!(!idle_target(&now, "screen"));
+        now.screen = Some("screen".into());
+        assert!(idle_target(&now, "screen"));
+        assert!(!idle_target(&now, "another"));
     }
 
     /// Opens the screen in the pane `b-new`, and ends the connection when `b-3` is asked for.

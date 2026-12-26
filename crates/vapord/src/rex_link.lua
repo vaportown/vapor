@@ -236,6 +236,10 @@ local function active(group, block)
   end
 end
 
+local function process(group, block)
+  return rex.call("block.method", { session_id = group, block_id = block, method = "process" })
+end
+
 function run.review(ask)
   -- Rex's clock counts elapsed seconds including time spent waiting for a call.
   -- An optional jump has a short lifetime, including time queued in the pipe.
@@ -245,6 +249,11 @@ function run.review(ask)
   local client = clients[1]
   if #clients ~= 1 or client.connection_state ~= "connected" or not client.principal or
      client.principal.transport ~= "unix" or client.principal.pid ~= ask.pid then return {} end
+  -- The screen that made the request must itself be in front in its pane.
+  local pane = process(ask.screen, ask.block)
+  if not pane or not pane.child or not pane.foreground or not ask.screen_pid or
+     pane.child.name ~= "vapor" or pane.child.pid ~= ask.screen_pid or
+     pane.foreground.pid ~= ask.screen_pid then return {} end
   local tab, owner = active(ask.screen, ask.block)
   local source, here = active(ask.group, ask.from)
   local elapsed = os.clock() - ask.at
@@ -262,10 +271,6 @@ function run.focus(ask)
   local tab = { session_id = ask.group, window_id = view and view.active_window_id }
   if ask.from then return show(tab, apps(ask.from)) end
   return show_soon(tab, 40)
-end
-
-local function process(group, block)
-  return rex.call("block.method", { session_id = group, block_id = block, method = "process" })
 end
 
 -- The text that a pane shows.

@@ -208,7 +208,7 @@ fn parse(
             }
         }
         "edit" => {
-            let args = Args::read(
+            let mut args = Args::read(
                 rest,
                 &["--brief-stdin", "--until-done", "--keep-going", "--json"],
                 &[
@@ -223,7 +223,7 @@ fn parse(
                     "--until",
                 ],
             )?;
-            json = args.has("--json");
+            json = args.options.remove("--json").is_some();
             let brief = args.has("--brief-stdin").then(&read).transpose()?;
             Request::Edit {
                 mission: args.mission(),

@@ -270,6 +270,7 @@ fn a_wrong_command_says_what_to_write() {
         (&["worker", "start", "a", "--model", "gpt"], "called gpt"),
         (&["worker"], "worker start"),
         (&["edit"], "Say what to change"),
+        (&["edit", "docs", "--json"], "Say what to change"),
         (&["edit", "--every", "daily"], "30m, 12h, 1d"),
         (&["edit", "--limit", "$5"], "a whole number of fuel"),
         (&["edit", "--limit", "-5"], "a whole number of fuel"),

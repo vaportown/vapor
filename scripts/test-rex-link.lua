@@ -307,7 +307,7 @@ new.pass()
 assert(titles(new) == "made-Vapor:≋ Vapor, made-Missions:△ Missions, made-Sessions:Sessions, a:Work", titles(new))
 new.stop()
 -- [queue.first] A switch is confined to the foreground client's active pane.
-local idle = start({})
+local idle = start({screen=vapor})
 local function group(block, owner)
   local pane = { block_id = block, owner = owner }
   local win = { window_id = "tab", focused_block_id = block, layers = { { blocks = { pane } } } }
@@ -322,7 +322,7 @@ os.clock = function() return elapsed end
 local tick = idle.ask({run="review",clock=true})
 assert(tick.done.at == 10)
 local review = { run = "review", from = "chat", group = "work", block = "screen", screen = "home",
-                 pid = 42, at = tick.done.at }
+                 pid = 42, screen_pid = 5, at = tick.done.at }
 local function check(expected)
   idle.ask(review)
   assert(not idle.did("session.focus_block"))
@@ -331,6 +331,14 @@ local function check(expected)
   if jump then assert(jump.client_id == "local" and jump.args.session_id == "home") end
 end
 check(true)
+review.screen_pid = 9
+check(false)
+review.screen_pid = 5
+idle.panes.screen = { child = vapor.child, foreground = { pid = 6 } }
+check(false)
+idle.panes.screen = nil
+check(false)
+idle.panes.screen = vapor
 app.connection_state = "lost"
 check(false)
 app.connection_state = "connected"
