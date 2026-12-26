@@ -2,23 +2,27 @@
 # Copyright 2026 XTE Industries LLC
 # SPDX-License-Identifier: FSL-1.1-MIT
 
-# Build and sign the thin macOS Vapor.app bundle.
+# Build and sign the macOS Vapor.app bundle.
 # Usage:
-#   bash scripts/build-mac-app.sh [output-app-path] [--install]
+#   bash scripts/build-mac-app.sh [output-app-path] [--install] [--app-only]
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 package_dir="$repo_root/macos/VaporApp"
 out_app="$repo_root/target/Vapor.app"
 install_app=0
+app_only=0
 
 for arg in "$@"; do
   case "$arg" in
+    --app-only)
+      app_only=1
+      ;;
     --install)
       install_app=1
       ;;
     --help|-h)
-      echo "Usage: bash scripts/build-mac-app.sh [output-app-path] [--install]"
+      echo "Usage: bash scripts/build-mac-app.sh [output-app-path] [--install] [--app-only]"
       exit 0
       ;;
     -*)
@@ -49,8 +53,8 @@ print(match.group(1) if match else "0.0.0")
 PY
 )"
 
-swift build -c release --package-path "$package_dir"
-bin_dir="$(swift build -c release --package-path "$package_dir" --show-bin-path)"
+swift build --disable-keychain -c release --package-path "$package_dir"
+bin_dir="$(swift build --disable-keychain -c release --package-path "$package_dir" --show-bin-path)"
 binary="$bin_dir/VaporApp"
 if [[ ! -x "$binary" ]]; then
   echo "Expected compiled binary at $binary" >&2
@@ -60,11 +64,56 @@ fi
 stage_dir="$(mktemp -d "${TMPDIR:-/tmp}/vapor-mac-app.XXXXXXXX")"
 trap 'rm -rf "$stage_dir"' EXIT
 
+# A release includes the exact programs tested by the archive build. Developers can
+# keep using their own binary with --app-only and VAPOR_BIN.
+runtime="${VAPOR_MAC_RUNTIME:-}"
+build_number="${VAPOR_MAC_BUILD:-$version}"
+[[ -z "${VAPOR_MAC_BUILD:-}" || "$build_number" =~ ^[1-9][0-9]*$ ]] || { echo "Invalid Mac build number." >&2; exit 1; }
+if [[ $app_only == 0 && -z "$runtime" ]]; then
+  runtime="$stage_dir/runtime"
+  (
+    cd "$repo_root"
+    sh scripts/build-voice.sh "$stage_dir/vapor-voice"
+    sh scripts/build-guide.sh "$stage_dir/vapor-guide"
+    VAPOR_VOICE="$stage_dir/vapor-voice" VAPOR_GUIDE="$stage_dir/vapor-guide" \
+      cargo build --locked --release --target aarch64-apple-darwin --bin vapor-runtime --bin vapor-plugin-host
+    sh scripts/stage-runtime.sh "${CARGO_TARGET_DIR:-target}/aarch64-apple-darwin/release" "$runtime"
+    sh scripts/stage-trail.sh "$runtime" aarch64-apple-darwin
+  )
+fi
+
 app_stage="$stage_dir/Vapor.app"
 mkdir -p "$app_stage/Contents/MacOS" "$app_stage/Contents/Resources"
 cp "$binary" "$app_stage/Contents/MacOS/Vapor"
 chmod 755 "$app_stage/Contents/MacOS/Vapor"
-strip -x "$app_stage/Contents/MacOS/Vapor"
+main="$app_stage/Contents/MacOS/Vapor"
+strip -x "$main"
+frameworks="$app_stage/Contents/Frameworks"
+mkdir -p "$frameworks"
+ditto "$bin_dir/Sparkle.framework" "$frameworks/Sparkle.framework"
+cp "$package_dir"/.build/artifacts/*/Sparkle/LICENSE "$app_stage/Contents/Resources/Sparkle-LICENSE"
+cp "$repo_root/LICENSE" "$app_stage/Contents/Resources/LICENSE"
+# Never load a framework from the build tree or next to the executable.
+while IFS= read -r path; do
+  case "$path" in
+    @loader_path|@executable_path|/*/.build/*|/*.xctoolchain/*)
+      install_name_tool -delete_rpath "$path" "$main" ;;
+  esac
+done < <(otool -l "$main" | awk '$1 == "cmd" { r = ($2 == "LC_RPATH") } r && $1 == "path" { print $2 }')
+install_name_tool -add_rpath '@executable_path/../Frameworks' "$main"
+
+if [[ $app_only == 0 ]]; then
+  helpers="$app_stage/Contents/Helpers"
+  mkdir "$helpers"
+  trail=("$runtime"/vapor-trail-*)
+  [[ ${#trail[@]} == 1 && "${trail[0]##*/}" =~ ^vapor-trail-[0-9]+[.][0-9]+[.][0-9]+$ ]] || exit 1
+  for name in vapor vapord vapor-plugin-host "${trail[0]##*/}"; do
+    [[ -f "$runtime/$name" && ! -L "$runtime/$name" && -x "$runtime/$name" ]] || exit 1
+    cp "$runtime/$name" "$helpers/$name"
+  done
+  [[ "$("$helpers/vapor" --version)" == "vapor $version" ]] || { echo "The CLI version differs from the app." >&2; exit 1; }
+  cmp "$helpers/vapor" "$helpers/vapord"
+fi
 
 # Generate AppIcon.icns using crisp resolution-independent Vapor wisp curves on a dark squircle tile.
 iconset="$stage_dir/AppIcon.iconset"
@@ -225,7 +274,9 @@ cat > "$app_stage/Contents/Info.plist" <<PLIST
     <key>CFBundleShortVersionString</key>
     <string>${version}</string>
     <key>CFBundleVersion</key>
-    <string>${version}</string>
+    <string>${build_number}</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Turn speech into a prompt on this Mac when you press F2.</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>LSUIElement</key>
@@ -239,11 +290,34 @@ cat > "$app_stage/Contents/Info.plist" <<PLIST
 PLIST
 
 sign_identity="${VAPOR_SIGN_IDENTITY:--}"
-if [[ "$sign_identity" == "-" ]]; then
-  codesign --force --deep --sign - "$app_stage"
-else
-  codesign --force --deep --options runtime --timestamp --sign "$sign_identity" "$app_stage"
+if [[ "$sign_identity" != "-" || -n "${VAPOR_MAC_BUILD:-}" ]]; then
+  [[ $app_only == 0 && -n "${VAPOR_MAC_BUILD:-}" ]] || { echo "Distribution needs a build number and runtime." >&2; exit 1; }
+  plist="$app_stage/Contents/Info.plist"
+  plutil -insert SUFeedURL -string "https://vapor.town/mac/appcast.xml" "$plist"
+  plutil -insert SUPublicEDKey -string 'q3Sn8WkrC5wZWxnaTYiCt/EMw2ioJXjHJ+vm21jgf2Q=' "$plist"
+  for key in SUEnableAutomaticChecks SUAutomaticallyUpdate SUVerifyUpdateBeforeExtraction SURequireSignedFeed SURequireFeedBundleIdentifier; do
+    plutil -insert "$key" -bool true "$plist"
+  done
 fi
+
+# Sign nested code from the inside out. Keep the downloader's sandbox entitlements.
+sign() {
+  local target="$1"
+  shift
+  local flags=(--force --sign "$sign_identity")
+  if [[ "$sign_identity" != "-" ]]; then flags+=(--options runtime --timestamp); fi
+  codesign "${flags[@]}" "$@" "$target"
+}
+fw="$frameworks/Sparkle.framework/Versions/B"
+sign "$fw/XPCServices/Installer.xpc"
+sign "$fw/XPCServices/Downloader.xpc" --preserve-metadata=entitlements
+sign "$fw/Autoupdate"
+sign "$fw/Updater.app"
+sign "$frameworks/Sparkle.framework"
+if [[ $app_only == 0 ]]; then
+  for helper in "$helpers"/*; do sign "$helper"; done
+fi
+sign "$app_stage"
 codesign --verify --deep --strict "$app_stage"
 
 mkdir -p "$(dirname "$out_app")"
