@@ -173,6 +173,7 @@ enum Step {
 /// What a pill does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Act {
+    Views,
     Show(Step),
     Do(LoginAct),
     Hold(Until),
@@ -1044,7 +1045,11 @@ impl Usage {
         // An earlier daemon doesn't know these settings.
         let known = !home.settings.rows.is_empty();
         let settings = known.then_some(Act::Show(Step::Settings));
-        [Act::Show(Step::Add)].into_iter().chain(settings).collect()
+        [Act::Show(Step::Add)]
+            .into_iter()
+            .chain(settings)
+            .chain((!home.views.is_empty()).then_some(Act::Views))
+            .collect()
     }
 
     /// The pills of the highlighted row.
@@ -1090,6 +1095,7 @@ impl Usage {
     fn label(&self, act: &Act, login: &str, cx: &Cx) -> String {
         let waits = self.is_waiting(act, login);
         let words = match act {
+            Act::Views => "Views",
             Act::Add(_) | Act::Do(LoginAct::SignIn | LoginAct::MakeActive) if waits => "Opening…",
             Act::Do(LoginAct::ReadAgain) if waits => "Reading…",
             Act::Do(LoginAct::ClaimReset) if waits => "Claiming…",
@@ -1344,6 +1350,7 @@ impl Usage {
 
     fn carry_out(&mut self, act: Act, home: &Home, cx: &Cx) -> Did {
         let act = match act {
+            Act::Views => return Did::And(Then::Views),
             Act::Show(step) => {
                 self.whole |= step == Step::Add && self.is_short(home, cx);
                 self.show(Some(step));
@@ -1385,7 +1392,23 @@ impl Part for Usage {
         if home.usage.outlook == Outlook::NotSetUp {
             return None;
         }
-        let head = Head::of(Which::Usage).right(head::clients(&home.usage, cx));
+        let mut head = Head::of(Which::Usage).right(head::clients(&home.usage, cx));
+        if !home.views.is_empty() {
+            let title = home.views.iter().find(|c| c.pinned).map_or_else(
+                || format!("Views {}", home.views.len()),
+                |c| format!("{} · {}", c.title, c.finding),
+            );
+            // At phone widths the tab is the way in without a keyboard.
+            // Leave the individual forecasts in the login rows.
+            let views = Token::new(Tone::Changed, title)
+                .or(1, "Views")
+                .tap("views.list");
+            head = if cx.width < 38 {
+                head.right(vec![views])
+            } else {
+                head.left(vec![views])
+            };
+        }
         let opened = self.whole || self.spread.is_some();
         Some(match opened {
             true => head.tap("close"),
