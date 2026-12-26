@@ -248,8 +248,10 @@ fn describe(watch: Option<&DiskReport>) -> String {
         (None, None) => "No recent reading. The daemon checks once a minute.".into(),
         (Some(_), None) => "Space unknown. Check the mount and folder permissions. If you replaced the folder, pause and start a new watch.".into(),
     };
-    let condition = if w.update_pending {
-        " Vapor couldn't save the warning change. It will try again."
+    let condition = if w.update_pending && w.low_since_ms.is_some() {
+        " Vapor couldn't save the low-space warning. It will try again."
+    } else if w.update_pending {
+        " Vapor couldn't save the recovery. It will try again."
     } else if w.low_since_ms.is_some() {
         " Waiting for two recovery readings."
     } else {
@@ -350,10 +352,19 @@ mod tests {
         w.sampled_at_ms = Some(10);
         assert!(describe(Some(&w)).contains("Check the mount"));
         w.available_bytes = Some(0);
+        assert!(describe(Some(&w)).contains("0 B available"));
+        // The same free space can follow either a drop or a recovery.
+        w.available_bytes = Some(1);
         w.update_pending = true;
-        let status = describe(Some(&w));
-        assert!(status.contains("0 B available"));
-        assert!(status.contains("try again"));
+        w.low_since_ms = Some(9);
+        let opening = describe(Some(&w));
+        assert!(opening.contains("1 B available"));
+        assert!(opening.contains("low-space warning") && opening.contains("try again"));
+        w.low_since_ms = None;
+        let closing = describe(Some(&w));
+        assert_ne!(closing, opening);
+        assert!(closing.contains("1 B available"));
+        assert!(closing.contains("recovery") && closing.contains("try again"));
     }
 
     #[test]
