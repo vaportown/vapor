@@ -5,10 +5,11 @@
 
 Use a private Rex socket, a temporary home, and three synthetic clients. The
 test never sends input to, interrupts, or restarts the person's Rex server.
-Pass a second bin directory with the 0.7.35 CLI and service to test an upgrade
-while Rex is closed.
+Pass a second bin directory for the 0.7.35 service, or --from-stable DIR
+to replace both programs of a recent release while Rex is closed.
 """
 
+import argparse
 import ast
 from contextlib import closing
 import json
@@ -25,8 +26,15 @@ import tempfile
 import time
 import uuid
 
-BIN = Path(sys.argv[1]).resolve()
-PREVIOUS = Path(sys.argv[2]).resolve() if len(sys.argv) == 3 else None
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("candidate", type=Path)
+earlier = parser.add_mutually_exclusive_group()
+earlier.add_argument("legacy", nargs="?", type=Path)
+earlier.add_argument("--from-stable", type=Path)
+args = parser.parse_args()
+BIN = args.candidate.resolve()
+PREVIOUS = args.legacy.resolve() if args.legacy else None
+STABLE = args.from_stable.resolve() if args.from_stable else None
 REX = shutil.which("rex")
 SAMPLES = (Path(__file__).resolve().parents[1] / "crates/vapor-vt/src/samples.rs").read_text()
 CLIENTS = ("codex", "agy", "claude")
@@ -93,7 +101,7 @@ if not resume:
             (logs / transcript).write_text(json.dumps(row) + "\n")
 visit = dict(name=name, id=conversation, pid=os.getpid(), wrapper=os.getppid(), resume=resume,
              block=os.environ["REX_BLOCK"], session=os.environ["VAPOR_SESSION_ID"],
-             prompts=sum("Continue the interrupted turn" in a for a in args),
+             prompts=sum(a.count("Continue the interrupted turn") for a in args),
              replayed=any("Original prompt" in a for a in args))
 with (root / "visits").open("a") as log:
     print(json.dumps(visit), file=log)
@@ -149,11 +157,14 @@ def exercise(root, scenario):
     work, tools = root / "project", root / "bin"
     work.mkdir()
     tools.mkdir()
+    # Rex saves the command, so keep its path when changing the release underneath it.
+    installed = root / "installed"
+    installed.symlink_to(STABLE or BIN, target_is_directory=True)
     sock = root / "v.sock"
     server = "unix://" + str(root / "rex.sock")
     init = root / "init.lua"
     env = dict(HOME=str(root), USER="fixture", SHELL="/bin/sh", TMPDIR=str(root) + "/",
-               PATH=f"{tools}:{BIN}:/usr/bin:/bin:/usr/sbin:/sbin", TERM="xterm",
+               PATH=f"{tools}:{installed}:/usr/bin:/bin:/usr/sbin:/sbin", TERM="xterm",
                VAPOR_DAEMON_URL="unix://" + str(sock), REX_CONFIG=str(init), REX_SERVER=server,
                VAPOR_AGY_BIN=str(tools / "agy"), VAPOR_CLAUDE_BIN=str(tools / "claude"),
                DO_NOT_TRACK="1", VAPOR_DISABLE_UPDATES="1")
@@ -171,7 +182,7 @@ exec """
     (tools / "rex").chmod(0o700)
     profiles = dict(agy=".gemini/antigravity-cli", codex=".codex", claude=".claude")
 
-    def cli(*args, directory=BIN):
+    def cli(*args, directory=installed):
         return subprocess.check_output([directory / "vapor", *args], env=env, cwd=work, timeout=15, text=True)
 
     def rex(*args, optional=False):
@@ -304,7 +315,7 @@ exec """
     def launch(name):
         args = ["-m", "fixture", "-c", "model_reasoning_effort=persistent", "--", "Original prompt"]
         rex("new", name, "--json", "--cwd", str(work), "--shell=none", "--keep-open",
-            "--", "/usr/bin/env", "PATH=" + env["PATH"], BIN / "vapor", name,
+            "--", "/usr/bin/env", "PATH=" + env["PATH"], installed / "vapor", name,
             "--approvals", "auto" if PREVIOUS else "off",
             *(args if name == "codex" else []))
 
@@ -320,7 +331,7 @@ exec """
 
     host = terminal = None
     try:
-        start_host(PREVIOUS or BIN)
+        start_host(PREVIOUS or installed)
         setup = cli("rex", "recovery", "on", "--continue")
         rule, = [line for line in setup.splitlines() if line.startswith("rex.set(")]
         init.write_text(rule + "\n")
@@ -345,7 +356,7 @@ exec """
             (root / (name + ".state")).write_text("IDLE" if name == "claude" else "WORKING")
             # The old service predates the login API used by the new CLI.
             cli("harness", "add", "--id", name + ":fixture", "--provider", name,
-                "--label", name, "--config-dir", profile, directory=PREVIOUS or BIN)
+                "--label", name, "--config-dir", profile, directory=PREVIOUS or installed)
             launch(name)
 
         first = ready(3)
@@ -410,6 +421,9 @@ exec """
                  "missing activity or pending approval")
         if scenario == "late service":
             crash()
+            if STABLE:
+                installed.unlink()
+                installed.symlink_to(BIN, target_is_directory=True)
             start_rex()
             def restoring():
                 return all((rex("block", "call", "-b", v["block"], "process", optional=True) or {})
@@ -540,7 +554,7 @@ if __name__ == "__main__":
     os.umask(0o077)
     # A fourth automatic reopen in ten minutes stops. Give each sequence
     # its own conversations and server, keeping the limit in effect.
-    scenarios = ["upgrade"] if PREVIOUS else ["late service", "lost layout"]
+    scenarios = ["upgrade"] if PREVIOUS else ["late service"] if STABLE else ["late service", "lost layout"]
     for scenario in scenarios:
         with tempfile.TemporaryDirectory(prefix="vapor-rex-", dir="/tmp") as temp:
             exercise(Path(temp).resolve(), scenario)

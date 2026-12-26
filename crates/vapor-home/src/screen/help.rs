@@ -3,9 +3,9 @@
 
 //! The page behind `?`: every key on one screen.
 //!
-//! The next key or tap closes it. Whatever is not about the page then does its own work, so a
-//! letter goes to the prompt and Tab opens the models. In a pane that is too small for all of
-//! it, the arrows and the wheel move it.
+//! A letter closes the keys and goes to the prompt. Tab opens the models.
+//! The issue preview keeps input here until Esc or an explicit open.
+//! The arrows and the wheel scroll either page.
 
 use super::Screen;
 use crate::fit::Token;
@@ -13,6 +13,48 @@ use crate::keys::Input;
 use crate::layout::{Frame, Scroll, Stack};
 use crate::targets::HOLD;
 use crate::view::{Code, Foot, Head, Key, Line, Piece, Stick, Tone, Which};
+
+#[derive(Default)]
+pub(super) struct Help {
+    keys: Scroll,
+    pub(super) preview: Option<Scroll>,
+}
+
+fn draft(width: u16, tall: bool) -> Stack {
+    let head = Head::about(
+        Piece::new(Tone::Title, "?"),
+        vec![Token::new(Tone::Name, "Issue preview")],
+    )
+    .rows(width, tall, true);
+    let mut board = Vec::new();
+    let mut add = |tone, text: &str| {
+        for row in crate::view::wrap(text, usize::from(width), 0) {
+            board.push(Line::new("issue", vec![Piece::new(tone, row)]));
+        }
+    };
+    add(Tone::Dim, "Edit and post on GitHub. Esc cancels.\n\n");
+    add(Tone::Text, &crate::bug::body());
+    add(Tone::Dim, "Report security problems privately");
+    add(Tone::Text, crate::bug::SECURITY_URL);
+    Stack {
+        head,
+        board,
+        open: true,
+        tall,
+        ..Stack::default()
+    }
+}
+
+pub(super) fn draft_foot() -> Foot {
+    Foot {
+        left: vec![Token::new(Tone::Dim, "Esc back").or(1, "Esc").tap("back")],
+        right: vec![
+            Token::new(Tone::Name, "Enter open GitHub")
+                .or(2, "↵ GitHub")
+                .tap("open-bug"),
+        ],
+    }
+}
 
 /// A key as a sign and by its name, and what it does.
 type Does = (&'static str, &'static str, &'static str);
@@ -170,17 +212,20 @@ impl Screen {
     /// Lays out the page, if it is open.
     pub(super) fn prepare_help(&mut self) -> Option<Frame> {
         let high = self.high();
-        let scroll = self.help.as_mut()?;
+        let help = self.help.as_mut()?;
         let main = self.columns.main;
         let hears = self.parts[Which::Prompt as usize].hears();
-        let mut page = page(main.width, high, self.tall, hears).place_in(main, high, scroll);
+        let mut page = match &mut help.preview {
+            Some(scroll) => draft(main.width, self.tall).place_in(main, high, scroll),
+            None => page(main.width, high, self.tall, hears).place_in(main, high, &mut help.keys),
+        };
         page.cols = self.cols;
         Some(std::mem::replace(&mut self.frame, page))
     }
 
     /// `?` on a row or on an empty prompt. It can also begin a sentence, as any letter can.
     pub(super) fn show_help(&mut self, key: Key, arrived: u64) {
-        self.help = Some(Scroll::default());
+        self.help = Some(Help::default());
         self.letter_acted(None, key, None, arrived);
     }
 
@@ -197,9 +242,37 @@ impl Screen {
     /// whether there is nothing left to do.
     pub(super) fn on_help(&mut self, input: &Input, arrived: u64) -> bool {
         let page = self.high().saturating_sub(4).max(1).cast_signed();
-        let Some(scroll) = &mut self.help else {
+        let Some(help) = &mut self.help else {
             return false;
         };
+        let tap = match input {
+            Input::Tap { col, row } => crate::targets::hit(&self.frame, *col, *row)
+                .filter(|hit| self.targets.settled(hit.row, arrived)),
+            _ => None,
+        };
+        let action = tap.as_ref().map(|hit| hit.tap.0.as_str());
+        if help.preview.is_some() {
+            if action == Some("back") || *input == Input::Key(Key::plain(Code::Esc)) {
+                help.preview = None;
+                return true;
+            }
+            // Only the displayed action can open a URL. Other keys and pastes stay
+            // here, even when a request arrives behind the preview.
+            let enter = *input == Input::Key(Key::plain(Code::Enter));
+            if action == Some("open-bug")
+                || (enter
+                    && self.frame.rows.iter().enumerate().any(|(i, row)| {
+                        row.spots
+                            .iter()
+                            .any(|s| s.tap.as_ref().is_some_and(|t| t.0 == "open-bug"))
+                            && self.targets.settled(i, arrived)
+                    }))
+            {
+                self.close_help(input, arrived);
+                self.effects.push(super::Effect::Bug);
+                return true;
+            }
+        }
         let bug = match input {
             Input::Key(key) => {
                 *key == (Key {
@@ -207,13 +280,11 @@ impl Screen {
                     ..Key::plain(Code::Char('b'))
                 })
             }
-            Input::Tap { col, row } => crate::targets::hit(&self.frame, *col, *row)
-                .is_some_and(|hit| hit.tap.0 == "bug" && self.targets.settled(hit.row, arrived)),
+            Input::Tap { .. } => action == Some("bug"),
             _ => false,
         };
         if bug {
-            self.close_help(input, arrived);
-            self.effects.push(super::Effect::Bug);
+            help.preview.get_or_insert_with(Scroll::default);
             return true;
         }
         let by = match input {
@@ -224,10 +295,13 @@ impl Screen {
                 Code::Down => 1,
                 Code::PageUp => -page,
                 Code::PageDown => page,
+                _ if help.preview.is_some() => return true,
                 _ => return self.close_help(input, arrived),
             },
+            _ if help.preview.is_some() => return true,
             _ => return self.close_help(input, arrived),
         };
+        let scroll = help.preview.as_mut().unwrap_or(&mut help.keys);
         scroll.offset = scroll.offset.saturating_add_signed(by.into());
         true
     }

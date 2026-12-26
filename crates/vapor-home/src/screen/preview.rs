@@ -467,7 +467,6 @@ impl Screen {
             {
                 return true;
             }
-            self.hide_help();
             let choice = if self.layout.style == Style::Default {
                 Style::Checks
             } else {

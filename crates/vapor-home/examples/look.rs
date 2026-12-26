@@ -135,6 +135,7 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         ("activity", "activity", "", "", ""),
         ("quiet", "quiet", "", "", ""),
         ("keys", "busy", "", "down ?", ""),
+        ("issue", "quiet", "", "? ctrl+b", ""),
         ("first-run", "first-run", "", "", ""),
         ("sign-in", "sign-in", "", "", ""),
         ("no-rex", "no-rex", "", "", ""),

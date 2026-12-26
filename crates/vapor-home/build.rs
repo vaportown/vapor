@@ -33,8 +33,27 @@ fn embed(env_name: &str, out_name: &str, cfg_name: &str) {
     std::fs::write(inside, program).expect("the build folder takes the file");
 }
 
+/// The terminal supplies the color. Keep one byte of coverage per pixel.
+fn marks() {
+    println!("cargo:rerun-if-changed=src/marks");
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    for name in ["vapor", "claude", "codex", "antigravity", "opencode"] {
+        let file = std::fs::File::open(format!("src/marks/{name}.png")).unwrap();
+        let mut reader = png::Decoder::new(file).read_info().unwrap();
+        let mut pixels = vec![0; reader.output_buffer_size()];
+        let info = reader.next_frame(&mut pixels).unwrap();
+        assert_eq!(info.width, info.height, "{name} must be square");
+        assert_eq!(info.color_type, png::ColorType::Rgba);
+        assert_eq!(info.bit_depth, png::BitDepth::Eight);
+        let (rgba, _) = pixels.as_chunks::<4>();
+        let alpha: Vec<_> = rgba.iter().map(|pixel| pixel[3]).collect();
+        std::fs::write(out.join(format!("{name}.alpha")), alpha).unwrap();
+    }
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    marks();
     embed("VAPOR_VOICE", "vapor-voice", "voice_inside");
     embed("VAPOR_GUIDE", "vapor-guide", "guide_inside");
 }

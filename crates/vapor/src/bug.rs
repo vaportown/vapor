@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! The link can appear in browser history. Only compile-time facts belong here.
-use std::env::consts::{ARCH, OS};
+use vapor_home::bug;
 
 #[derive(serde::Serialize)]
 pub(crate) struct Draft {
@@ -12,18 +12,14 @@ pub(crate) struct Draft {
 }
 
 pub(crate) fn draft() -> Draft {
-    let version = env!("CARGO_PKG_VERSION");
-    let body_md = format!(
-        "<!-- Public issue. Leave out private text, paths, logs, and credentials. -->\n\
-         Vapor {version} on {OS} ({ARCH})\n\n## Steps to reproduce\n\n1. \n\n## Expected\n\n\n## Actual\n\n"
-    );
+    let body_md = bug::body();
     let query = form_urlencoded::Serializer::new(String::new())
         .append_pair("body", &body_md)
         .finish();
     Draft {
         issue_url: format!("https://github.com/vaportown/vapor/issues/new?{query}"),
         body_md,
-        security_url: "https://github.com/vaportown/vapor/security/policy",
+        security_url: bug::SECURITY_URL,
     }
 }
 

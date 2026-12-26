@@ -407,3 +407,23 @@ fn a_count_waiting_for_the_next_refresh_must_be_seen_before_acceptance() {
         }
     }
 }
+
+// [screen.guard] [screen.letters]
+#[test]
+fn the_visible_preview_keeps_its_own_shortcuts() {
+    for cols in [40, 60, 144] {
+        let mut s = busy(cols, 30);
+        step(&mut s, key(Code::Char('?')), 1000);
+        let issue = step(&mut s, ctrl('b'), 2000);
+        assert!(issue.contains("Steps to reproduce"), "{issue}");
+        assert_eq!(step(&mut s, ctrl('o'), 3000), issue);
+        assert!(!s.reviewing());
+        step(&mut s, key(Code::Esc), 4000);
+        let review = step(&mut s, ctrl('o'), 5000);
+        assert!(s.reviewing());
+        assert_eq!(step(&mut s, ctrl('b'), 6000), review);
+        step(&mut s, key(Code::Esc), 7000);
+        assert!(!s.reviewing() && s.help.is_none());
+        assert!(s.take_layout().is_none());
+    }
+}
