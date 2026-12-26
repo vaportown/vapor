@@ -3,16 +3,16 @@
 
 //! Session monitors owned by `vapord`: periodic wake timers and GitHub Actions
 //! workflow run watchers that persist in SQLite and deliver `Vapor:` prompts
-//! through `session_inbox` across login switches, cross-client harness switches,
-//! wrapper upgrades, and daemon restarts.
+//! through `session_inbox` across in-place login switches, cross-client harness
+//! switches, wrapper upgrades, and daemon restarts.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::{
     Extension, Json, Router,
@@ -20,11 +20,11 @@ use axum::{
     http::{HeaderMap, StatusCode},
     routing::{get, post},
 };
-use futures_util::{StreamExt, stream};
+use ring::rand::{SecureRandom, SystemRandom};
 use serde::Deserialize;
 use serde_json::Value;
 use vapor_core::monitors::{
-    GithubRunObservation, MAX_ACTIVE_PER_SESSION, MAX_NOTE_CHARS, MonitorEffect,
+    GithubRunObservation, MAX_ACTIVE_PER_SESSION, MAX_NOTE_CHARS, MESSAGE_SOURCE, MonitorEffect,
     SESSION_MISSING_GRACE_SECS, step_github_run, step_timer, valid_monitor_id,
     validate_create_request, validate_text,
 };
@@ -33,13 +33,12 @@ use vapor_proto::monitors::{
     CompleteMonitorRequest, CreateMonitorRequest, MonitorPhase, MonitorRecord, MonitorTarget,
 };
 use vapor_store::locks::Mutex as StdMutex;
-use vapor_store::monitors::MonitorInsert;
-use vapor_store::shepherd::InboxMessageMeta;
+use vapor_store::monitors::{MonitorCommit, MonitorInsert, MonitorWakePut};
 
 use crate::DaemonState;
 use crate::child::{Keep, ProcessOutput, Stopped, collect_output};
 use crate::events_v2::Guard;
-use crate::inbox::Queued;
+use crate::inbox::validate_exact_inline_line;
 use crate::tokens::Writer;
 
 const GH_SECS: u64 = 20;
@@ -51,11 +50,14 @@ const IDLE_SECS: u64 = 300;
 const KEEP_SECS: u64 = vapor_store::landings::INBOX_KEEP_SECS;
 const SWEEP_SECS: u64 = 3600;
 
-static MONITOR_SEQ: AtomicU64 = AtomicU64::new(1);
-
 fn next_monitor_id(now_secs: u64) -> String {
-    let seq = MONITOR_SEQ.fetch_add(1, Ordering::Relaxed);
-    format!("mon-{now_secs:x}-{seq}")
+    let mut bytes = [0u8; 4];
+    if SystemRandom::new().fill(&mut bytes).is_err() {
+        let fallback = (std::process::id() as u64) ^ now_secs.rotate_left(13);
+        bytes = (fallback as u32).to_be_bytes();
+    }
+    let suffix = u32::from_be_bytes(bytes);
+    format!("mon-{now_secs:x}-{suffix:08x}")
 }
 
 /// Asynchronous result of polling one GitHub Actions workflow run.
@@ -72,6 +74,8 @@ pub trait MonitorPoller: Send + Sync {
 pub(crate) struct MonitorNotes {
     pub(crate) wake: tokio::sync::Notify,
     pub(crate) poller: StdMutex<Option<Arc<dyn MonitorPoller>>>,
+    /// First time (Unix seconds) a monitor's owning session was observed absent on this daemon.
+    pub(crate) missing_since: StdMutex<HashMap<String, u64>>,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -151,13 +155,20 @@ pub(crate) fn parse_github_run_json(raw: &str) -> GithubRunObservation {
 impl MonitorPoller for GhRunPoller {
     fn poll_github_run<'a>(&'a self, host: &'a str, repo: &'a str, run_id: u64) -> PollFuture<'a> {
         let host = host.to_owned();
-        let endpoint = format!("repos/{repo}/actions/runs/{run_id}");
+        let repo = repo.to_owned();
         Box::pin(async move {
+            if (!host.is_empty() && !vapor_core::forge::valid_forge_host(&host))
+                || !vapor_core::landing::valid_repo(&repo)
+                || run_id == 0
+            {
+                return GithubRunObservation::Error("stored GitHub run target is invalid".into());
+            }
             let Some(bin) = find_gh() else {
                 return GithubRunObservation::Error(
                     "the gh command is not installed where vapord can find it".into(),
                 );
             };
+            let endpoint = format!("repos/{repo}/actions/runs/{run_id}");
             let mut child = match gh_command(&bin, &host, &["api", &endpoint]).spawn() {
                 Ok(child) => child,
                 Err(err) => {
@@ -270,22 +281,31 @@ impl DaemonState {
         }
 
         let poller = self.monitor_poller();
-        let processed = stream::iter(due)
-            .map(|mon| {
-                let state = self.clone();
-                let poller = poller.clone();
-                async move { state.process_due_monitor(mon, now, poller).await }
-            })
-            .buffer_unordered(MAX_POLLS)
-            .collect::<Vec<_>>()
-            .await;
-
+        let mut set = tokio::task::JoinSet::new();
+        let mut iter = due.into_iter();
         let mut count = 0usize;
-        for outcome in processed {
-            match outcome {
-                Ok(true) => count += 1,
-                Ok(false) => {}
-                Err(err) => eprintln!("vapord: failed to step monitor: {err}"),
+
+        let mut spawn_next = |set: &mut tokio::task::JoinSet<Result<bool, String>>,
+                              mon: MonitorRecord| {
+            let state = self.clone();
+            let poller = poller.clone();
+            set.spawn(async move { state.process_due_monitor(mon, now, poller).await });
+        };
+
+        for _ in 0..MAX_POLLS {
+            if let Some(mon) = iter.next() {
+                spawn_next(&mut set, mon);
+            }
+        }
+        while let Some(joined) = set.join_next().await {
+            match joined {
+                Ok(Ok(true)) => count += 1,
+                Ok(Ok(false)) => {}
+                Ok(Err(err)) => eprintln!("vapord: failed to step monitor: {err}"),
+                Err(err) => eprintln!("vapord: monitor task panicked: {err}"),
+            }
+            if let Some(mon) = iter.next() {
+                spawn_next(&mut set, mon);
             }
         }
         Ok(count)
@@ -298,7 +318,7 @@ impl DaemonState {
         poller: Arc<dyn MonitorPoller>,
     ) -> Result<bool, String> {
         // Check whether the owning wrapper session is live before doing any work.
-        if self.resolve_live_session(&mon.session_id).is_none() {
+        let Some((mut record_id, mut wrapper)) = self.resolve_live_session(&mon.session_id) else {
             let closed = self
                 .newest_wrapper_task(&mon.session_id, |_| true)
                 .is_some_and(|t| {
@@ -307,38 +327,61 @@ impl DaemonState {
                         vapor_proto::TaskState::Exited | vapor_proto::TaskState::Failed
                     )
                 });
-            let last_active = mon.updated_at_secs.max(mon.created_at_secs);
-            if closed || now.saturating_sub(last_active) >= SESSION_MISSING_GRACE_SECS {
-                let detail = if closed {
-                    "owning session ended"
+            let first_missing = {
+                let mut missing = self
+                    .monitor_notes()
+                    .missing_since
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                *missing.entry(mon.id.clone()).or_insert(now)
+            };
+            if closed
+                || now >= mon.expires_at_secs
+                || now.saturating_sub(first_missing) >= SESSION_MISSING_GRACE_SECS
+            {
+                let (phase, detail) = if closed {
+                    (MonitorPhase::SessionClosed, "owning session ended")
+                } else if now >= mon.expires_at_secs {
+                    (MonitorPhase::Expired, "expired while session was absent")
                 } else {
-                    "owning session unavailable"
+                    (MonitorPhase::SessionClosed, "owning session unavailable")
                 };
+                self.monitor_notes()
+                    .missing_since
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&mon.id);
                 let state = self.clone();
                 let id = mon.id.clone();
                 crate::blocking::run(move || {
                     let db = state.vapor_store().map_err(|e| e.to_string())?;
-                    db.monitor_finish(&id, MonitorPhase::SessionClosed, Some(detail), now)
-                        .map(|_| ())
+                    db.monitor_finish(&id, phase, Some(detail), now).map(|_| ())
                 })
                 .await
                 .map_err(|e| e.to_string())??;
                 return Ok(true);
             }
             // Grace period right after a daemon restart while wrappers re-adopt.
+            // Keep `updated_at_secs` unchanged and guarantee `next_check_at_secs > now`.
             mon.next_check_at_secs = Some(now.saturating_add(15).min(mon.expires_at_secs));
-            mon.updated_at_secs = now;
             let state = self.clone();
-            crate::blocking::run(move || {
+            let committed = crate::blocking::run(move || {
                 let db = state.vapor_store().map_err(|e| e.to_string())?;
-                db.monitor_update(&mon)
+                db.monitor_commit_step(&mon, &[], now)
             })
             .await
             .map_err(|e| e.to_string())??;
-            return Ok(false);
-        }
+            return Ok(matches!(committed, MonitorCommit::Committed { .. }));
+        };
 
-        let effects = match &mon.target {
+        self.monitor_notes()
+            .missing_since
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&mon.id);
+
+        let poll_started = Instant::now();
+        let (step_now, effects) = match &mon.target {
             MonitorTarget::Timer => {
                 let pending_id = mon.pending_message_id.clone();
                 let state = self.clone();
@@ -352,60 +395,53 @@ impl DaemonState {
                 } else {
                     false
                 };
-                step_timer(&mut mon, now, pending_waiting)
+                (now, step_timer(&mut mon, now, pending_waiting))
             }
             MonitorTarget::GithubRun {
                 host, repo, run_id, ..
             } => {
                 let obs = poller.poll_github_run(host, repo, *run_id).await;
-                step_github_run(&mut mon, now, obs)
+                let step_now = now.saturating_add(poll_started.elapsed().as_secs());
+                // Re-resolve live task in case the session switched harnesses while polling.
+                if let Some((latest_rec, latest_wrap)) = self.resolve_live_session(&mon.session_id)
+                {
+                    record_id = latest_rec;
+                    wrapper = latest_wrap;
+                }
+                (step_now, step_github_run(&mut mon, step_now, obs))
             }
         };
 
-        let session_id = mon.session_id.clone();
+        let mut wakes = Vec::with_capacity(effects.len());
+        for MonitorEffect::QueueWake { message_id, text } in effects {
+            let checked = validate_exact_inline_line(&text, MessageDeliveryMode::MainTurn)
+                .map_err(|e| e.to_string())?;
+            wakes.push(MonitorWakePut {
+                id: message_id,
+                session_record: record_id.clone(),
+                wrapper_session: wrapper.clone(),
+                text: checked,
+                source: MESSAGE_SOURCE.to_owned(),
+            });
+        }
+
         let state = self.clone();
-        let updated = crate::blocking::run(move || {
+        let commit = crate::blocking::run(move || {
             let db = state.vapor_store().map_err(|e| e.to_string())?;
-            db.monitor_update(&mon)
+            db.monitor_commit_step(&mon, &wakes, step_now)
         })
         .await
         .map_err(|e| e.to_string())??;
 
-        if !updated {
-            // Monitor was completed or cancelled while this tick ran; never emit a stale wake.
-            return Ok(false);
-        }
-
-        for effect in effects {
-            let MonitorEffect::QueueWake { message_id, text } = effect;
-            let state = self.clone();
-            let session = session_id.clone();
-            crate::blocking::run(move || {
-                let Some((record_id, wrapper)) = state.resolve_live_session(&session) else {
-                    return Ok::<(), String>(());
-                };
-                let meta = InboxMessageMeta {
-                    message_id: message_id.clone(),
-                    from_session: None,
-                    correlation_id: None,
-                    delivery_mode: MessageDeliveryMode::MainTurn,
-                    expects_reply: false,
-                    reply_to_id: None,
-                    created: now,
-                };
-                match state.queue_session_message_with_meta(&wrapper, &message_id, &text, meta) {
-                    Ok(Queued::Queued) => {
-                        state.approval_controls().wake_inbox(&record_id, &wrapper);
-                        Ok(())
-                    }
-                    Ok(Queued::AlreadyQueued | Queued::NoSession) => Ok(()),
-                    Err(err) => Err(err.to_string()),
+        match commit {
+            MonitorCommit::Stale => Ok(false),
+            MonitorCommit::Committed { queued_any } => {
+                if queued_any {
+                    self.approval_controls().wake_inbox(&record_id, &wrapper);
                 }
-            })
-            .await
-            .map_err(|e| e.to_string())??;
+                Ok(true)
+            }
         }
-        Ok(true)
     }
 }
 
@@ -500,15 +536,17 @@ fn ensure_can_access(writer: &Writer, record: &MonitorRecord) -> Result<(), (Sta
 async fn create_monitor(
     State(state): State<DaemonState>,
     Extension(writer): Extension<Writer>,
+    headers: HeaderMap,
     peer: crate::prompt_history::Origin,
     Json(req): Json<CreateMonitorRequest>,
 ) -> Result<(StatusCode, Json<MonitorRecord>), (StatusCode, String)> {
     let validated = validate_create_request(&req).map_err(|err| (StatusCode::BAD_REQUEST, err))?;
-    let peer_pid = peer.map(|p| p.0.0);
+    let raw_peer = peer.map(|p| p.0.0);
     let requested_session = req.session_id.clone();
 
     let (status, record) = crate::blocking::run(move || {
-        check_person_origin(&state, &writer, peer_pid)?;
+        let peer = raw_peer.map(|p| p.named_by(&headers));
+        check_person_origin(&state, &writer, peer)?;
         let wrapper = resolve_owner_session(&state, &writer, requested_session.as_deref())?;
         let now = DaemonState::now_secs();
         let next_check = match validated.target {
@@ -571,12 +609,13 @@ async fn list_monitors(
     peer: crate::prompt_history::Origin,
     Query(query): Query<ListMonitorsQuery>,
 ) -> Result<Json<Vec<MonitorRecord>>, (StatusCode, String)> {
-    let peer_pid = peer.map(|p| p.0.0.named_by(&headers));
+    let raw_peer = peer.map(|p| p.0.0);
     let records = crate::blocking::run(move || {
+        let peer = raw_peer.map(|p| p.named_by(&headers));
         let writer = guard
-            .authenticated_writer(&headers, peer_pid)
+            .authenticated_writer(&headers, peer)
             .map_err(|(status, msg)| (status, msg.to_owned()))?;
-        check_person_origin(&state, &writer, peer_pid)?;
+        check_person_origin(&state, &writer, peer)?;
         let filter_session = match &writer {
             Writer::Session { session } | Writer::Wrapper { session } => {
                 let requested = query
@@ -607,7 +646,13 @@ async fn list_monitors(
                 .map(|raw| {
                     state
                         .resolve_live_session(raw)
-                        .map_or_else(|| raw.to_owned(), |(_, wrapper)| wrapper)
+                        .map(|(_, wrapper)| wrapper)
+                        .or_else(|| {
+                            state
+                                .get_task(raw)
+                                .and_then(|task| task.session_id.map(|id| id.0))
+                        })
+                        .unwrap_or_else(|| raw.to_owned())
                 }),
         };
         let db = state
@@ -631,12 +676,13 @@ async fn get_monitor(
     if !valid_monitor_id(&id) {
         return Err((StatusCode::BAD_REQUEST, "invalid monitor id".to_owned()));
     }
-    let peer_pid = peer.map(|p| p.0.0.named_by(&headers));
+    let raw_peer = peer.map(|p| p.0.0);
     let record = crate::blocking::run(move || {
+        let peer = raw_peer.map(|p| p.named_by(&headers));
         let writer = guard
-            .authenticated_writer(&headers, peer_pid)
+            .authenticated_writer(&headers, peer)
             .map_err(|(status, msg)| (status, msg.to_owned()))?;
-        check_person_origin(&state, &writer, peer_pid)?;
+        check_person_origin(&state, &writer, peer)?;
         let db = state
             .vapor_store()
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -657,6 +703,7 @@ async fn get_monitor(
 async fn complete_monitor(
     State(state): State<DaemonState>,
     Extension(writer): Extension<Writer>,
+    headers: HeaderMap,
     peer: crate::prompt_history::Origin,
     UrlPath(id): UrlPath<String>,
     Json(req): Json<CompleteMonitorRequest>,
@@ -672,9 +719,10 @@ async fn complete_monitor(
         }
         None => None,
     };
-    let peer_pid = peer.map(|p| p.0.0);
+    let raw_peer = peer.map(|p| p.0.0);
     let updated = crate::blocking::run(move || {
-        check_person_origin(&state, &writer, peer_pid)?;
+        let peer = raw_peer.map(|p| p.named_by(&headers));
+        check_person_origin(&state, &writer, peer)?;
         let db = state
             .vapor_store()
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -695,6 +743,12 @@ async fn complete_monitor(
             )
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?
             .ok_or_else(|| (StatusCode::NOT_FOUND, format!("monitor `{id}` not found")))?;
+        state
+            .monitor_notes()
+            .missing_since
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id);
         state.monitor_notes().wake.notify_one();
         Ok(finished)
     })
@@ -706,15 +760,17 @@ async fn complete_monitor(
 async fn cancel_monitor(
     State(state): State<DaemonState>,
     Extension(writer): Extension<Writer>,
+    headers: HeaderMap,
     peer: crate::prompt_history::Origin,
     UrlPath(id): UrlPath<String>,
 ) -> Result<Json<MonitorRecord>, (StatusCode, String)> {
     if !valid_monitor_id(&id) {
         return Err((StatusCode::BAD_REQUEST, "invalid monitor id".to_owned()));
     }
-    let peer_pid = peer.map(|p| p.0.0);
+    let raw_peer = peer.map(|p| p.0.0);
     let updated = crate::blocking::run(move || {
-        check_person_origin(&state, &writer, peer_pid)?;
+        let peer = raw_peer.map(|p| p.named_by(&headers));
+        check_person_origin(&state, &writer, peer)?;
         let db = state
             .vapor_store()
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -734,6 +790,12 @@ async fn cancel_monitor(
             )
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?
             .ok_or_else(|| (StatusCode::NOT_FOUND, format!("monitor `{id}` not found")))?;
+        state
+            .monitor_notes()
+            .missing_since
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id);
         state.monitor_notes().wake.notify_one();
         Ok(finished)
     })
@@ -864,9 +926,9 @@ mod tests {
             "target": {"kind": "timer"},
             "interval_secs": 300,
             "max_checks": 5,
-            "label": "TestFlight 158",
-            "prompt": "Check Vapor beta build 158 status.",
-            "key": "tf-158"
+            "label": "Release review",
+            "prompt": "Check release status.",
+            "key": "rel-1"
         })
         .to_string();
         let (status, body) = call(
@@ -916,7 +978,7 @@ mod tests {
             .unwrap()
             .expect("replacement harness receives monitor wake");
         assert_eq!(claimed.id, format!("monitor/{}/1", created.id));
-        assert!(claimed.text.contains("TestFlight 158"));
+        assert!(claimed.text.contains("Release review"));
         assert!(claimed.text.contains("check 1/5"));
         assert!(
             claimed
@@ -1002,8 +1064,8 @@ mod tests {
                 "url": "https://github.com/vaportown/vapor-mac/actions/runs/52010677056"
             },
             "interval_secs": 60,
-            "label": "TestFlight upload",
-            "prompt": "Submit build 158 to Vapor beta."
+            "label": "Release upload",
+            "prompt": "Submit build to beta."
         })
         .to_string();
         let (status, body) = call(&router, post_json("/v1/monitors", &create, &tok_a)).await;
@@ -1076,7 +1138,7 @@ mod tests {
             msg.text
                 .contains("vaportown/vapor-mac#52010677056 completed (success)")
         );
-        assert!(msg.text.contains("Submit build 158 to Vapor beta."));
+        assert!(msg.text.contains("Submit build to beta."));
 
         // Monitor is now completed.
         let done = state
@@ -1087,6 +1149,87 @@ mod tests {
             .unwrap();
         assert_eq!(done.phase, MonitorPhase::Completed);
         assert_eq!(done.last_conclusion.as_deref(), Some("success"));
+    }
+
+    #[tokio::test]
+    async fn missing_session_gets_full_restart_grace_and_eventually_closes_without_looping() {
+        let dir = crate::TempDir::new("vapord-monitors-grace");
+        let state_path = dir.join("pool.json");
+        let state = DaemonState::load_or_new(
+            vapor_core::RoutingPolicy::default(),
+            Some(state_path.clone()),
+            None,
+        )
+        .unwrap();
+        state.set_local_token("person-token".into());
+        let tok = setup_session(&state, "vapor-grace", "claude:a", ProviderKind::Claude).await;
+        let router = crate::http::router(state.clone());
+
+        // Create a monitor with a 10-minute interval (> 120s grace window).
+        let create = serde_json::json!({
+            "target": {"kind": "timer"},
+            "interval_secs": 600,
+            "max_checks": 2,
+            "label": "Long wait",
+            "prompt": "Check after restart."
+        })
+        .to_string();
+        let (status, body) = call(&router, post_json("/v1/monitors", &create, &tok)).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let mon: MonitorRecord = serde_json::from_str(&body).unwrap();
+        let due = mon.next_check_at_secs.unwrap();
+        drop(router);
+        drop(state);
+
+        // Restart daemon without re-adopting the session yet. Even though `due - created == 600 > 120`,
+        // the monitor gets a full `SESSION_MISSING_GRACE_SECS` grace window starting from `due`.
+        let restarted =
+            DaemonState::load_or_new(vapor_core::RoutingPolicy::default(), Some(state_path), None)
+                .unwrap();
+        assert_eq!(restarted.run_monitor_tick(due).await.unwrap(), 1);
+        let mid = restarted
+            .vapor_store()
+            .unwrap()
+            .monitor_get(&mon.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(mid.phase, MonitorPhase::Active);
+        assert_eq!(mid.next_check_at_secs, Some(due + 15));
+
+        // Still within grace 60s later: stays Active, never resets updated_at_secs.
+        assert_eq!(restarted.run_monitor_tick(due + 60).await.unwrap(), 1);
+        let mid2 = restarted
+            .vapor_store()
+            .unwrap()
+            .monitor_get(&mon.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(mid2.phase, MonitorPhase::Active);
+        assert_eq!(mid2.updated_at_secs, mon.updated_at_secs);
+
+        // Once grace elapses without re-adoption, closes cleanly as SessionClosed (never loops).
+        assert_eq!(
+            restarted
+                .run_monitor_tick(due + SESSION_MISSING_GRACE_SECS)
+                .await
+                .unwrap(),
+            1
+        );
+        let closed = restarted
+            .vapor_store()
+            .unwrap()
+            .monitor_get(&mon.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(closed.phase, MonitorPhase::SessionClosed);
+        assert_eq!(closed.next_check_at_secs, None);
+        assert_eq!(
+            restarted
+                .run_monitor_tick(due + SESSION_MISSING_GRACE_SECS + 15)
+                .await
+                .unwrap(),
+            0
+        );
     }
 
     #[tokio::test]

@@ -4,8 +4,8 @@
 //! Pure validation, parsing, formatting, and state transitions for session monitors.
 //!
 //! Monitors belong to a Vapor session (`VAPOR_SESSION_ID`), persist in `vapord`,
-//! and survive login switches, cross-client harness switches, wrapper upgrades,
-//! and daemon restarts.
+//! and survive in-place login switches, cross-client harness switches, wrapper
+//! upgrades, and daemon restarts.
 
 use vapor_proto::MessageDeliveryMode;
 use vapor_proto::monitors::{CreateMonitorRequest, MonitorPhase, MonitorRecord, MonitorTarget};
@@ -42,6 +42,8 @@ pub const MAX_KEY_CHARS: usize = 64;
 pub const MAX_POLL_BACKOFF_SECS: u64 = 300;
 /// Grace period before closing a monitor whose session has not yet re-adopted after a restart.
 pub const SESSION_MISSING_GRACE_SECS: u64 = 120;
+/// Upper-bound sample ID matching `mon-{u64_hex}-{8_hex}` (29 chars).
+const MAX_ID_SAMPLE: &str = "mon-ffffffffffffffff-ffffffff";
 
 /// Validated, canonical fields ready for storage by `vapord`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,6 +71,16 @@ pub enum GithubRunObservation {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MonitorEffect {
     QueueWake { message_id: String, text: String },
+}
+
+/// Formats `n` with singular/plural agreement (`1 check`, `2 checks`).
+#[must_use]
+pub fn format_checks(n: u32) -> String {
+    if n == 1 {
+        "1 check".to_owned()
+    } else {
+        format!("{n} checks")
+    }
 }
 
 /// Parses a positive duration string composed of integer segments with `s`, `m`, `h`, or `d`
@@ -170,6 +182,16 @@ pub fn valid_monitor_id(raw: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
+fn normalize_github_host(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    let stripped = lower.strip_suffix(":443").unwrap_or(&lower);
+    if stripped.is_empty() || stripped == "github.com" {
+        String::new()
+    } else {
+        stripped.to_owned()
+    }
+}
+
 /// Parses a GitHub Actions workflow run target:
 /// - `https://github.com/<owner>/<repo>/actions/runs/<run_id>` (or a validated GitHub Enterprise host)
 /// - `<owner>/<repo>#<run_id>` (defaults to `github.com`)
@@ -218,14 +240,14 @@ pub fn parse_github_run_target(raw: &str) -> Result<MonitorTarget, String> {
             .ok()
             .filter(|id| *id > 0)
             .ok_or_else(|| format!("invalid GitHub run ID `{run_str}`"))?;
-        let host_lower = host.to_ascii_lowercase();
-        let repo_lower = repo.to_ascii_lowercase();
-        let stored_host = if host_lower == "github.com" {
-            String::new()
+        let stored_host = normalize_github_host(host);
+        let display_host = if stored_host.is_empty() {
+            "github.com"
         } else {
-            host_lower.clone()
+            stored_host.as_str()
         };
-        let url = format!("https://{host_lower}/{repo_lower}/actions/runs/{run_id}");
+        let repo_lower = repo.to_ascii_lowercase();
+        let url = format!("https://{display_host}/{repo_lower}/actions/runs/{run_id}");
         return Ok(MonitorTarget::GithubRun {
             host: stored_host,
             repo: repo_lower,
@@ -261,40 +283,33 @@ pub fn parse_github_run_target(raw: &str) -> Result<MonitorTarget, String> {
     ))
 }
 
-/// Sanitizes external status, conclusion, or error text into a single safe line.
+/// Sanitizes external status, conclusion, or error text into a single safe line
+/// free of every character rejected by [`crate::typed_input::typed_line`].
 #[must_use]
 pub fn sanitize_token(raw: &str, max_chars: usize) -> String {
     let mut out = String::new();
+    let mut written = 0usize;
     let mut prev_space = true;
     for ch in raw.chars() {
-        if ch.is_control()
+        let forbidden = ch.is_control()
+            || crate::typed_input::refusal(ch).is_some()
             || matches!(
                 ch,
-                '\u{2028}'
-                    | '\u{2029}'
-                    | '\u{202A}'..='\u{202E}'
-                    | '\u{2066}'..='\u{2069}'
-                    | '\u{200E}'
-                    | '\u{200F}'
-            )
-        {
-            if !prev_space && out.chars().count() < max_chars {
+                '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{2060}'..='\u{2064}' | '\u{FEFF}'
+            );
+        if forbidden || ch.is_whitespace() {
+            if !prev_space && written < max_chars {
                 out.push(' ');
+                written += 1;
                 prev_space = true;
             }
             continue;
         }
-        if ch.is_whitespace() {
-            if !prev_space && out.chars().count() < max_chars {
-                out.push(' ');
-                prev_space = true;
-            }
-            continue;
-        }
-        if out.chars().count() >= max_chars {
+        if written >= max_chars {
             break;
         }
         out.push(ch);
+        written += 1;
         prev_space = false;
     }
     out.trim().to_owned()
@@ -339,12 +354,7 @@ pub fn validate_create_request(req: &CreateMonitorRequest) -> Result<ValidatedCr
             if *run_id == 0 {
                 return Err("GitHub run ID must be greater than zero".to_owned());
             }
-            let host_lower = host.trim().to_ascii_lowercase();
-            let stored_host = if host_lower.is_empty() || host_lower == "github.com" {
-                String::new()
-            } else {
-                host_lower
-            };
+            let stored_host = normalize_github_host(host);
             let display_host = if stored_host.is_empty() {
                 "github.com"
             } else {
@@ -381,10 +391,16 @@ pub fn validate_create_request(req: &CreateMonitorRequest) -> Result<ValidatedCr
             .clamp(DEFAULT_TTL_SECS, MAX_TTL_SECS),
         _ => req
             .interval_secs
-            .saturating_add(60)
+            .saturating_mul(2)
             .clamp(DEFAULT_TTL_SECS, MAX_TTL_SECS),
     };
     let ttl_secs = req.ttl_secs.unwrap_or(default_ttl);
+    if matches!(target, MonitorTarget::Timer) && max_checks > 1 && ttl_secs <= req.interval_secs {
+        return Err(
+            "ttl must be longer than the check interval for recurring monitors (use --in for a single wake)"
+                .to_owned(),
+        );
+    }
     if ttl_secs < req.interval_secs {
         return Err("ttl must be at least as long as the check interval".to_owned());
     }
@@ -413,19 +429,46 @@ pub fn validate_create_request(req: &CreateMonitorRequest) -> Result<ValidatedCr
         None => None,
     };
 
-    // Ensure the worst-case wake line fits the main-turn inbox budget before storing.
+    // Ensure every worst-case wake line (non-final, final, completion, and expiry) fits
+    // the main-turn inline inbox budget before storing the monitor.
     let limit = crate::messaging::max_inbox_text_chars(MessageDeliveryMode::MainTurn);
-    let sample_id = "mon-ffffffffffffffff-9999";
-    let worst_line = match &target {
-        MonitorTarget::Timer => timer_wake_line(sample_id, &label, max_checks, max_checks, &prompt),
-        MonitorTarget::GithubRun { repo, run_id, .. } => {
-            github_run_completed_line(sample_id, &label, repo, *run_id, "action_required", &prompt)
+    let mut worst_lines = vec![expired_line(MAX_ID_SAMPLE, &label, &"x".repeat(180))];
+    match &target {
+        MonitorTarget::Timer => {
+            worst_lines.push(timer_wake_line(
+                MAX_ID_SAMPLE,
+                &label,
+                max_checks,
+                max_checks,
+                &prompt,
+            ));
+            if max_checks > 1 {
+                worst_lines.push(timer_wake_line(
+                    MAX_ID_SAMPLE,
+                    &label,
+                    max_checks - 1,
+                    max_checks,
+                    &prompt,
+                ));
+            }
         }
-    };
-    if inbox_line_exact(&worst_line, limit).is_err() {
-        return Err(format!(
-            "monitor label and prompt exceed the {limit}-character session message limit; shorten them"
-        ));
+        MonitorTarget::GithubRun { repo, run_id, .. } => {
+            worst_lines.push(github_run_completed_line(
+                MAX_ID_SAMPLE,
+                &label,
+                repo,
+                *run_id,
+                &"x".repeat(32),
+                &prompt,
+            ));
+        }
+    }
+    for line in &worst_lines {
+        if inbox_line_exact(line, limit).is_err() {
+            return Err(format!(
+                "monitor label and prompt exceed the {limit}-character session message limit; shorten them"
+            ));
+        }
     }
 
     Ok(ValidatedCreate {
@@ -538,14 +581,19 @@ pub fn step_timer(
     }
 
     record.pending_message_id = None;
-    if now >= record.expires_at_secs && record.checks_fired > 0 {
+    if now > record.expires_at_secs || (now == record.expires_at_secs && record.checks_fired > 0) {
         record.phase = MonitorPhase::Expired;
         record.next_check_at_secs = None;
         record.updated_at_secs = now;
-        let detail = format!(
-            "reached expiry after {} of {} check(s)",
-            record.checks_fired, record.max_checks
-        );
+        let detail = if record.checks_fired == 0 {
+            "reached expiry before first check".to_owned()
+        } else {
+            format!(
+                "reached expiry after {} of {}",
+                record.checks_fired,
+                format_checks(record.max_checks)
+            )
+        };
         record.detail = Some(detail.clone());
         let message_id = format!("{MESSAGE_SOURCE}/{}/expired", record.id);
         record.pending_message_id = Some(message_id.clone());
@@ -558,19 +606,27 @@ pub fn step_timer(
     record.updated_at_secs = now;
     let message_id = format!("{MESSAGE_SOURCE}/{}/{}", record.id, record.checks_fired);
     record.pending_message_id = Some(message_id.clone());
+    // Complete immediately if this is the final check or the monitor reaches expiry at `now`.
+    let finishes_now = record.checks_fired >= record.max_checks || now >= record.expires_at_secs;
+    let effective_max = if finishes_now && record.checks_fired < record.max_checks {
+        record.checks_fired
+    } else {
+        record.max_checks
+    };
     let text = timer_wake_line(
         &record.id,
         &record.label,
         record.checks_fired,
-        record.max_checks,
+        effective_max,
         &record.prompt,
     );
-    if record.checks_fired >= record.max_checks {
+    if finishes_now {
         record.phase = MonitorPhase::Completed;
         record.next_check_at_secs = None;
         record.detail = Some(format!(
-            "delivered {} of {} check(s)",
-            record.checks_fired, record.max_checks
+            "delivered {} of {}",
+            record.checks_fired,
+            format_checks(record.max_checks)
         ));
     } else {
         let next = now.saturating_add(record.interval_secs);
@@ -688,8 +744,8 @@ mod tests {
             session_id: "vapor-1-100".into(),
             target: MonitorTarget::Timer,
             phase: MonitorPhase::Active,
-            label: "TestFlight 158".into(),
-            prompt: "Check Vapor beta build 158 status.".into(),
+            label: "Release review".into(),
+            prompt: "Check release status.".into(),
             key: None,
             interval_secs,
             checks_fired: 0,
@@ -719,8 +775,8 @@ mod tests {
                 url: "https://github.com/vaportown/vapor-mac/actions/runs/52010677056".into(),
             },
             phase: MonitorPhase::Active,
-            label: "TestFlight upload".into(),
-            prompt: "Submit build 158 to Vapor beta.".into(),
+            label: "Release build".into(),
+            prompt: "Verify published release.".into(),
             key: None,
             interval_secs,
             checks_fired: 0,
@@ -756,10 +812,10 @@ mod tests {
     }
 
     #[test]
-    fn github_run_target_parses_urls_and_shorthand_and_rejects_bad_input() {
+    fn github_run_target_parses_urls_strips_443_and_rejects_bad_input() {
         assert_eq!(
             parse_github_run_target(
-                "https://github.com/Vaportown/Vapor-Mac/actions/runs/52010677056"
+                "https://github.com:443/Vaportown/Vapor-Mac/actions/runs/52010677056"
             )
             .unwrap(),
             MonitorTarget::GithubRun {
@@ -771,7 +827,7 @@ mod tests {
         );
         assert_eq!(
             parse_github_run_target(
-                "https://ghe.example.com/team/app/actions/runs/42/attempts/2?check=1"
+                "https://ghe.example.com:443/team/app/actions/runs/42/attempts/2?check=1"
             )
             .unwrap(),
             MonitorTarget::GithubRun {
@@ -832,6 +888,29 @@ mod tests {
 
         // Terminal monitor produces no further effects.
         assert!(step_timer(&mut mon, 2000, false).is_empty());
+    }
+
+    #[test]
+    fn timer_expires_past_deadline_and_never_schedules_past_next_check_at_expiry() {
+        // Past expiry with zero checks fired (e.g., machine asleep overnight): expires immediately.
+        let mut late = sample_timer(1, 600, 1000);
+        let eff = step_timer(&mut late, 5000, false);
+        assert_eq!(eff.len(), 1);
+        assert_eq!(late.phase, MonitorPhase::Expired);
+        assert_eq!(late.checks_fired, 0);
+        assert_eq!(late.next_check_at_secs, None);
+        let MonitorEffect::QueueWake { text, .. } = &eff[0];
+        assert!(text.contains("reached expiry before first check"), "{text}");
+
+        // Evaluated exactly at expiry with zero checks fired: fires once and completes cleanly.
+        let mut at_edge = sample_timer(3, 600, 700);
+        let eff = step_timer(&mut at_edge, 700, false);
+        assert_eq!(eff.len(), 1);
+        assert_eq!(at_edge.phase, MonitorPhase::Completed);
+        assert_eq!(at_edge.checks_fired, 1);
+        assert_eq!(at_edge.next_check_at_secs, None);
+        let MonitorEffect::QueueWake { text, .. } = &eff[0];
+        assert!(!text.contains("vapor monitor done"), "{text}");
     }
 
     #[test]
@@ -897,29 +976,63 @@ mod tests {
     }
 
     #[test]
-    fn validation_rejects_control_characters_and_oversized_prompts() {
+    fn validation_enforces_true_worst_case_inbox_length_and_recurring_ttl() {
         let mut req = CreateMonitorRequest {
             target: MonitorTarget::Timer,
             interval_secs: 60,
             max_checks: Some(5),
             ttl_secs: None,
-            label: "TestFlight".into(),
-            prompt: "Check build 158.".into(),
-            key: Some("tf-158".into()),
+            label: "Release".into(),
+            prompt: "Check build.".into(),
+            key: Some("rel-1".into()),
             session_id: None,
         };
         assert!(validate_create_request(&req).is_ok());
 
+        // Recurring monitor with ttl == interval is rejected.
+        req.ttl_secs = Some(60);
+        assert!(validate_create_request(&req).is_err());
+        req.ttl_secs = None;
+
+        // Control chars and bad intervals rejected.
         req.prompt = "bad\x1b[31mseq".into();
         assert!(validate_create_request(&req).is_err());
 
-        req.prompt = "Check build 158.".into();
+        req.prompt = "Check build.".into();
         req.interval_secs = 5;
         assert!(validate_create_request(&req).is_err());
 
         req.interval_secs = 60;
         req.key = Some("bad key with spaces".into());
         assert!(validate_create_request(&req).is_err());
+
+        // Long GitHub repo + label + prompt that would overflow with a 32-char conclusion is rejected.
+        let long_repo = format!("{}/{}", "a".repeat(30), "b".repeat(50));
+        let overflow_gh = CreateMonitorRequest {
+            target: MonitorTarget::GithubRun {
+                host: String::new(),
+                repo: long_repo.clone(),
+                run_id: 99_999_999_999,
+                url: format!("https://github.com/{long_repo}/actions/runs/99999999999"),
+            },
+            interval_secs: 60,
+            max_checks: Some(1),
+            ttl_secs: None,
+            label: "L".repeat(MAX_LABEL_CHARS),
+            prompt: "P".repeat(MAX_PROMPT_CHARS),
+            key: None,
+            session_id: None,
+        };
+        assert!(validate_create_request(&overflow_gh).is_err());
+    }
+
+    #[test]
+    fn sanitize_token_strips_all_typed_input_refusal_codepoints() {
+        let hazardous =
+            "ok\u{206A}\u{206F}\u{FFF9}\u{FFFB}\u{E0001}\u{E007F}\u{202E}\u{061C}\u{FEFF}end";
+        let clean = sanitize_token(hazardous, 64);
+        assert_eq!(clean, "ok end");
+        assert!(crate::typed_input::typed_line(&clean, false).is_ok());
     }
 
     proptest! {
@@ -930,12 +1043,21 @@ mod tests {
         }
 
         #[test]
-        fn arbitrary_inputs_never_panic_duration_or_github_run_parsers(raw in ".*") {
+        fn arbitrary_external_text_always_produces_valid_inline_monitor_lines(raw in ".*") {
             let _ = parse_duration_secs(&raw);
             let _ = parse_github_run_target(&raw);
             let sanitized = sanitize_token(&raw, 64);
             prop_assert!(sanitized.chars().count() <= 64);
-            prop_assert!(!sanitized.chars().any(char::is_control));
+            prop_assert!(crate::typed_input::typed_line(&sanitized, false).is_ok());
+
+            let limit = crate::messaging::max_inbox_text_chars(MessageDeliveryMode::MainTurn);
+            let gh_line = github_run_completed_line(MAX_ID_SAMPLE, "Release", "owner/repo", 42, &raw, "Next.");
+            prop_assert!(crate::typed_input::typed_line(&gh_line, false).is_ok());
+            prop_assert!(inbox_line_exact(&gh_line, limit).is_ok());
+
+            let exp_line = expired_line(MAX_ID_SAMPLE, "Release", &raw);
+            prop_assert!(crate::typed_input::typed_line(&exp_line, false).is_ok());
+            prop_assert!(inbox_line_exact(&exp_line, limit).is_ok());
         }
     }
 }

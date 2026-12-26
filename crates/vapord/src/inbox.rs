@@ -83,7 +83,10 @@ fn sender(key: &str) -> &str {
 }
 
 /// Refuse the whole line if it cannot be typed with its prefix.
-fn validate_exact_inline_line(raw: &str, mode: MessageDeliveryMode) -> Result<String, io::Error> {
+pub(crate) fn validate_exact_inline_line(
+    raw: &str,
+    mode: MessageDeliveryMode,
+) -> Result<String, io::Error> {
     let checked = vapor_core::typed_input::typed_line(raw, false)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.reason()))?;
     let limit = max_inbox_text_chars(mode);

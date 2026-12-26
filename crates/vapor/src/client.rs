@@ -2030,14 +2030,35 @@ impl VaporClient {
         label: &str,
     ) -> Result<T, String> {
         let (status, resp_body) = crate::shared::send(self, method, path, body, timeout).await?;
+        Self::parse_local_json(status, &resp_body, label)
+    }
+
+    async fn guarded_local_auth_json<T: serde::de::DeserializeOwned>(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
+        timeout: Duration,
+        label: &str,
+    ) -> Result<T, String> {
+        let (status, resp_body) =
+            crate::shared::send_authenticated(self, method, path, body, timeout).await?;
+        Self::parse_local_json(status, &resp_body, label)
+    }
+
+    fn parse_local_json<T: serde::de::DeserializeOwned>(
+        status: u16,
+        resp_body: &[u8],
+        label: &str,
+    ) -> Result<T, String> {
         if !(200..300).contains(&status) {
-            let detail = String::from_utf8_lossy(&resp_body);
+            let detail = String::from_utf8_lossy(resp_body);
             return Err(format!(
                 "vapord {label} returned HTTP {status}: {}",
                 detail.trim()
             ));
         }
-        serde_json::from_slice(&resp_body)
+        serde_json::from_slice(resp_body)
             .map_err(|e| format!("invalid {label} response from vapord: {e}"))
     }
 
@@ -2185,7 +2206,7 @@ impl VaporClient {
         } else {
             format!("/v1/monitors?{}", params.join("&"))
         };
-        self.guarded_local_json("GET", &path, None, IO_TIMEOUT, "list monitors")
+        self.guarded_local_auth_json("GET", &path, None, IO_TIMEOUT, "list monitors")
             .await
     }
 
@@ -2195,7 +2216,7 @@ impl VaporClient {
         id: &str,
     ) -> Result<vapor_proto::monitors::MonitorRecord, String> {
         let path = format!("/v1/monitors/{}", encode_path_segment(id));
-        self.guarded_local_json("GET", &path, None, IO_TIMEOUT, "get monitor")
+        self.guarded_local_auth_json("GET", &path, None, IO_TIMEOUT, "get monitor")
             .await
     }
 

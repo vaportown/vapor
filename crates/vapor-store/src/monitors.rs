@@ -3,9 +3,11 @@
 
 //! SQLite persistence for cross-harness session monitors (`session_monitors`).
 
+use vapor_proto::MessageDeliveryMode;
 use vapor_proto::monitors::{MonitorPhase, MonitorRecord, MonitorTarget};
 
 use super::VaporStore;
+use crate::landings::INBOX_STALE;
 use crate::sqlite_ffi::{SqlRow, SqlVal, SqliteConn};
 
 const COLS: &str = "id, session_id, target_json, phase, label, prompt, dedup_key, \
@@ -19,6 +21,25 @@ pub enum MonitorInsert {
     Created(MonitorRecord),
     Existing(MonitorRecord),
     LimitReached,
+}
+
+/// One validated inbox wake line to enqueue atomically with a monitor step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MonitorWakePut {
+    pub id: String,
+    pub session_record: String,
+    pub wrapper_session: String,
+    pub text: String,
+    pub source: String,
+}
+
+/// Outcome of atomically committing a monitor step and its inbox wakes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MonitorCommit {
+    /// Monitor was completed, cancelled, or reset concurrently; nothing was written.
+    Stale,
+    /// Monitor step committed; `queued_any` reports whether any wake row was newly inserted.
+    Committed { queued_any: bool },
 }
 
 fn opt_text(value: Option<&str>) -> SqlVal {
@@ -69,6 +90,39 @@ fn read_by_id(conn: &SqliteConn, host: &str, id: &str) -> Result<Option<MonitorR
     let sql = format!("SELECT {COLS} FROM session_monitors WHERE host = ?1 AND id = ?2");
     let rows = conn.query(&sql, &[host.into(), id.into()])?;
     rows.first().map(parse_row).transpose()
+}
+
+fn update_active(conn: &SqliteConn, host: &str, rec: &MonitorRecord) -> Result<usize, String> {
+    conn.execute(
+        "UPDATE session_monitors SET
+            phase = ?3,
+            checks_fired = ?4,
+            updated_at_secs = ?5,
+            next_check_at_secs = ?6,
+            last_checked_at_secs = ?7,
+            last_status = ?8,
+            last_conclusion = ?9,
+            last_error = ?10,
+            consecutive_errors = ?11,
+            pending_message_id = ?12,
+            detail = ?13
+         WHERE host = ?1 AND id = ?2 AND phase = 'active'",
+        &[
+            host.into(),
+            rec.id.as_str().into(),
+            rec.phase.as_str().into(),
+            u64::from(rec.checks_fired).into(),
+            rec.updated_at_secs.into(),
+            opt_u64(rec.next_check_at_secs),
+            opt_u64(rec.last_checked_at_secs),
+            opt_text(rec.last_status.as_deref()),
+            opt_text(rec.last_conclusion.as_deref()),
+            opt_text(rec.last_error.as_deref()),
+            u64::from(rec.consecutive_errors).into(),
+            opt_text(rec.pending_message_id.as_deref()),
+            opt_text(rec.detail.as_deref()),
+        ],
+    )
 }
 
 impl VaporStore {
@@ -232,46 +286,59 @@ impl VaporStore {
             .and_then(|v| u64::try_from(v).ok()))
     }
 
-    /// Persists a supervisor step for a monitor that is still `active` in SQLite.
-    /// Returns `false` if the monitor was completed or cancelled concurrently.
-    pub fn monitor_update(&self, rec: &MonitorRecord) -> Result<bool, String> {
+    /// Atomically persists a monitor step (only while still `active`) together with any
+    /// wake messages for `session_inbox`. A crash cannot lose a wake after advancing the
+    /// monitor, and a concurrent `done`, `rm`, or `/new` reset prevents stale wakes.
+    pub fn monitor_commit_step(
+        &self,
+        rec: &MonitorRecord,
+        wakes: &[MonitorWakePut],
+        now: u64,
+    ) -> Result<MonitorCommit, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let host = guard.clock.device_hex16().to_owned();
-        let changed = guard.conn.execute(
-            "UPDATE session_monitors SET
-                phase = ?3,
-                checks_fired = ?4,
-                updated_at_secs = ?5,
-                next_check_at_secs = ?6,
-                last_checked_at_secs = ?7,
-                last_status = ?8,
-                last_conclusion = ?9,
-                last_error = ?10,
-                consecutive_errors = ?11,
-                pending_message_id = ?12,
-                detail = ?13
-             WHERE host = ?1 AND id = ?2 AND phase = 'active'",
-            &[
-                host.into(),
-                rec.id.as_str().into(),
-                rec.phase.as_str().into(),
-                u64::from(rec.checks_fired).into(),
-                rec.updated_at_secs.into(),
-                opt_u64(rec.next_check_at_secs),
-                opt_u64(rec.last_checked_at_secs),
-                opt_text(rec.last_status.as_deref()),
-                opt_text(rec.last_conclusion.as_deref()),
-                opt_text(rec.last_error.as_deref()),
-                u64::from(rec.consecutive_errors).into(),
-                opt_text(rec.pending_message_id.as_deref()),
-                opt_text(rec.detail.as_deref()),
-            ],
-        )?;
-        Ok(changed > 0)
+        guard.conn.with_tx(|conn| {
+            let changed = update_active(conn, &host, rec)?;
+            if changed == 0 {
+                return Ok(MonitorCommit::Stale);
+            }
+            let mut queued_any = false;
+            for wake in wakes {
+                let added = conn.execute(
+                    "INSERT OR IGNORE INTO session_inbox \
+                     (id, session, wrapper_session, text, source, state, created) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, 'queued', ?6)",
+                    &[
+                        wake.id.as_str().into(),
+                        wake.session_record.as_str().into(),
+                        wake.wrapper_session.as_str().into(),
+                        wake.text.as_str().into(),
+                        wake.source.as_str().into(),
+                        now.into(),
+                    ],
+                )?;
+                if added > 0 {
+                    queued_any = true;
+                    conn.execute(
+                        "INSERT OR IGNORE INTO session_inbox_meta \
+                         (message_id, from_session, correlation_id, delivery_mode, \
+                          expects_reply, reply_to_id, created) \
+                         VALUES (?1, NULL, NULL, ?2, 0, NULL, ?3)",
+                        &[
+                            wake.id.as_str().into(),
+                            MessageDeliveryMode::MainTurn.as_str().into(),
+                            now.into(),
+                        ],
+                    )?;
+                }
+            }
+            Ok(MonitorCommit::Committed { queued_any })
+        })
     }
 
     /// Transitions an active monitor to a terminal phase (`completed`, `cancelled`, or
-    /// `session_closed`). If already terminal, leaves it untouched and returns the row.
+    /// `session_closed`) and retires any still-queued wake for it. If already terminal,
+    /// leaves it untouched and returns the row.
     pub fn monitor_finish(
         &self,
         id: &str,
@@ -283,6 +350,13 @@ impl VaporStore {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let host = guard.clock.device_hex16().to_owned();
         guard.conn.with_tx(|conn| {
+            let existing = read_by_id(conn, &host, id)?;
+            let Some(current) = existing else {
+                return Ok(None);
+            };
+            if current.phase.is_terminal() {
+                return Ok(Some(current));
+            }
             conn.execute(
                 "UPDATE session_monitors SET
                     phase = ?3,
@@ -298,6 +372,13 @@ impl VaporStore {
                     opt_text(detail),
                 ],
             )?;
+            if let Some(msg_id) = current.pending_message_id.as_deref() {
+                conn.execute(
+                    "UPDATE session_inbox SET state = 'failed', outcome = ?2, settled_at = ?3 \
+                     WHERE id = ?1 AND state = 'queued'",
+                    &[msg_id.into(), INBOX_STALE.into(), now.into()],
+                )?;
+            }
             read_by_id(conn, &host, id)
         })
     }
@@ -326,7 +407,7 @@ impl VaporStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::landings::InboxPut;
+    use crate::landings::{InboxClaim, InboxPlan};
 
     fn sample(id: &str, session: &str, key: Option<&str>, next: u64) -> MonitorRecord {
         MonitorRecord {
@@ -334,8 +415,8 @@ mod tests {
             session_id: session.into(),
             target: MonitorTarget::Timer,
             phase: MonitorPhase::Active,
-            label: "TestFlight 158".into(),
-            prompt: "Check build 158 status.".into(),
+            label: "Release watch".into(),
+            prompt: "Check release status.".into(),
             key: key.map(str::to_owned),
             interval_secs: 600,
             checks_fired: 0,
@@ -355,15 +436,15 @@ mod tests {
     }
 
     #[test]
-    fn insert_deduplicates_active_key_enforces_limit_and_allows_reuse_after_finish() {
+    fn insert_deduplicates_active_key_enforces_limit_and_retires_queued_wake_on_finish() {
         let store = VaporStore::open_in_memory("host-1").unwrap();
-        let first = sample("mon-1", "s-1", Some("tf-158"), 700);
+        let first = sample("mon-1", "s-1", Some("rel-1"), 700);
         assert_eq!(
             store.monitor_insert(&first, 2).unwrap(),
             MonitorInsert::Created(first.clone())
         );
 
-        let dup = sample("mon-2", "s-1", Some("tf-158"), 800);
+        let dup = sample("mon-2", "s-1", Some("rel-1"), 800);
         assert_eq!(
             store.monitor_insert(&dup, 2).unwrap(),
             MonitorInsert::Existing(first.clone())
@@ -381,6 +462,27 @@ mod tests {
             MonitorInsert::LimitReached
         );
 
+        // Atomically advance mon-1 and enqueue its wake.
+        let mut stepped = first.clone();
+        stepped.checks_fired = 1;
+        stepped.pending_message_id = Some("monitor/mon-1/1".into());
+        stepped.next_check_at_secs = Some(1300);
+        let wake = MonitorWakePut {
+            id: "monitor/mon-1/1".into(),
+            session_record: "task-1".into(),
+            wrapper_session: "s-1".into(),
+            text: "Monitor mon-1 (check 1/10): Check release status.".into(),
+            source: "monitor".into(),
+        };
+        assert_eq!(
+            store
+                .monitor_commit_step(&stepped, std::slice::from_ref(&wake), 700)
+                .unwrap(),
+            MonitorCommit::Committed { queued_any: true }
+        );
+        assert!(store.monitor_inbox_waiting("monitor/mon-1/1").unwrap());
+
+        // Finishing mon-1 retires its still-queued wake so the session gets no stale reminder.
         let done = store
             .monitor_finish("mon-1", MonitorPhase::Completed, Some("approved"), 750)
             .unwrap()
@@ -388,14 +490,25 @@ mod tests {
         assert_eq!(done.phase, MonitorPhase::Completed);
         assert_eq!(done.next_check_at_secs, None);
         assert_eq!(done.detail.as_deref(), Some("approved"));
+        assert!(!store.monitor_inbox_waiting("monitor/mon-1/1").unwrap());
 
-        // Stale update from an in-flight poll cannot overwrite a finished monitor.
-        let mut stale = first.clone();
-        stale.checks_fired = 1;
-        assert!(!store.monitor_update(&stale).unwrap());
+        // Stale step from an in-flight poll cannot overwrite a finished monitor or queue a wake.
+        let mut stale = stepped;
+        stale.checks_fired = 2;
+        let stale_wake = MonitorWakePut {
+            id: "monitor/mon-1/2".into(),
+            ..wake
+        };
+        assert_eq!(
+            store
+                .monitor_commit_step(&stale, &[stale_wake], 760)
+                .unwrap(),
+            MonitorCommit::Stale
+        );
+        assert!(!store.monitor_inbox_waiting("monitor/mon-1/2").unwrap());
 
         // Same key can be registered again after the earlier monitor finished.
-        let reused = sample("mon-4", "s-1", Some("tf-158"), 1200);
+        let reused = sample("mon-4", "s-1", Some("rel-1"), 1200);
         assert!(matches!(
             store.monitor_insert(&reused, 2).unwrap(),
             MonitorInsert::Created(_)
@@ -403,7 +516,7 @@ mod tests {
     }
 
     #[test]
-    fn due_queries_inbox_waiting_and_inbox_reset_work_together() {
+    fn due_queries_atomic_step_and_inbox_reset_work_together() {
         let store = VaporStore::open_in_memory("host-1").unwrap();
         let mut a = sample("mon-a", "w-1", None, 500);
         let b = sample("mon-b", "w-2", None, 900);
@@ -416,22 +529,23 @@ mod tests {
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].id, "mon-a");
 
-        // Record a queued inbox message and verify monitor_inbox_waiting sees it.
-        let put = InboxPut {
-            id: "monitor/mon-a/1",
-            session: "task-1",
-            wrapper_session: "w-1",
-            text: "Monitor mon-a: check",
-            source: "monitor",
-        };
-        store.inbox_put_checked(&put, None, None, 500).unwrap();
-        assert!(store.monitor_inbox_waiting("monitor/mon-a/1").unwrap());
         a.pending_message_id = Some("monitor/mon-a/1".into());
         a.checks_fired = 1;
         a.next_check_at_secs = Some(1100);
-        assert!(store.monitor_update(&a).unwrap());
+        let wake = MonitorWakePut {
+            id: "monitor/mon-a/1".into(),
+            session_record: "task-1".into(),
+            wrapper_session: "w-1".into(),
+            text: "Monitor mon-a: check".into(),
+            source: "monitor".into(),
+        };
+        assert_eq!(
+            store.monitor_commit_step(&a, &[wake], 500).unwrap(),
+            MonitorCommit::Committed { queued_any: true }
+        );
+        assert!(store.monitor_inbox_waiting("monitor/mon-a/1").unwrap());
 
-        // Resetting w-1's inbox (/new or /clear) cancels w-1's active monitor but leaves w-2 active.
+        // Resetting w-1's inbox (/new or /clear) cancels w-1's active monitor and leaves w-2 active.
         store.inbox_reset("w-1", Some("task-1"), 600).unwrap();
         assert!(!store.monitor_inbox_waiting("monitor/mon-a/1").unwrap());
         let a_after = store.monitor_get("mon-a").unwrap().unwrap();
@@ -441,5 +555,80 @@ mod tests {
             store.monitor_get("mon-b").unwrap().unwrap().phase,
             MonitorPhase::Active
         );
+    }
+
+    #[test]
+    fn paused_mission_withholds_queued_monitor_wakes() {
+        use vapor_proto::missions::{Mission, MissionStatus, Worker, WorkerStatus};
+
+        let store = VaporStore::open_in_memory("host-1").unwrap();
+        let mission = Mission {
+            id: "m-1".into(),
+            title: "Watch".into(),
+            brief: "Check status".into(),
+            status: MissionStatus::Paused,
+            folder: "/work".into(),
+            created_at: 100,
+            updated_at: 100,
+            ..Mission::default()
+        };
+        store.save_mission(&mission).unwrap();
+        let worker = Worker {
+            id: "w-m1".into(),
+            mission: "m-1".into(),
+            session: Some("task-worker".into()),
+            brief: "Do check".into(),
+            status: WorkerStatus::Running,
+            created_at: 100,
+            updated_at: 100,
+            ..Worker::default()
+        };
+        store.save_worker(&worker).unwrap();
+
+        let mut mon = sample("mon-m", "wrap-worker", None, 500);
+        store.monitor_insert(&mon, 16).unwrap();
+        mon.checks_fired = 1;
+        mon.pending_message_id = Some("monitor/mon-m/1".into());
+        mon.next_check_at_secs = Some(1100);
+        let wake = MonitorWakePut {
+            id: "monitor/mon-m/1".into(),
+            session_record: "task-worker".into(),
+            wrapper_session: "wrap-worker".into(),
+            text: "Monitor mon-m: check".into(),
+            source: "monitor".into(),
+        };
+        store.monitor_commit_step(&mon, &[wake], 500).unwrap();
+
+        // While the mission is paused, inbox_claim_message withholds the monitor wake.
+        let claimed = store
+            .inbox_claim_message("wrap-worker", 510, |waiting, _| {
+                Ok(InboxPlan {
+                    claim: waiting.first().map(|r| InboxClaim {
+                        id: r.id.clone(),
+                        text: r.text.clone(),
+                    }),
+                    drop: Vec::new(),
+                })
+            })
+            .unwrap();
+        assert!(claimed.is_none());
+        assert!(store.monitor_inbox_waiting("monitor/mon-m/1").unwrap());
+
+        // Resuming the mission allows the queued monitor wake through.
+        let mut active = mission;
+        active.status = MissionStatus::Active;
+        store.save_mission(&active).unwrap();
+        let claimed = store
+            .inbox_claim_message("wrap-worker", 520, |waiting, _| {
+                Ok(InboxPlan {
+                    claim: waiting.first().map(|r| InboxClaim {
+                        id: r.id.clone(),
+                        text: r.text.clone(),
+                    }),
+                    drop: Vec::new(),
+                })
+            })
+            .unwrap();
+        assert_eq!(claimed.unwrap().id, "monitor/mon-m/1");
     }
 }

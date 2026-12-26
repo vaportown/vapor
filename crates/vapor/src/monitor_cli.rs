@@ -8,7 +8,7 @@ use std::env;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use vapor_core::monitors::{
-    DEFAULT_GITHUB_RUN_INTERVAL_SECS, format_duration_secs, parse_duration_secs,
+    DEFAULT_GITHUB_RUN_INTERVAL_SECS, format_checks, format_duration_secs, parse_duration_secs,
     parse_github_run_target, valid_monitor_id, valid_monitor_key, validate_create_request,
 };
 use vapor_proto::monitors::{
@@ -396,10 +396,18 @@ fn print_detail(rec: &MonitorRecord) {
         println!("Prompt:   {}", label(&rec.prompt));
     }
     println!(
-        "Cadence:  every {} ({}/{} checks)",
-        format_duration_secs(rec.interval_secs),
+        "Cadence:  {} ({} of {})",
+        match rec.target {
+            MonitorTarget::Timer if rec.max_checks == 1 => {
+                format!("once after {}", format_duration_secs(rec.interval_secs))
+            }
+            MonitorTarget::Timer => format!("every {}", format_duration_secs(rec.interval_secs)),
+            MonitorTarget::GithubRun { .. } => {
+                format!("poll every {}", format_duration_secs(rec.interval_secs))
+            }
+        },
         rec.checks_fired,
-        rec.max_checks
+        format_checks(rec.max_checks)
     );
     println!("Status:   {}", label(&format_next(rec, now)));
     if let Some(err) = &rec.last_error {
@@ -492,14 +500,31 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
                 } else {
                     rec.label.clone()
                 };
-                let summary = format!(
-                    "Monitoring {} ({}, every {}, session {}). Run `vapor monitor done {}` when finished.",
-                    name,
-                    rec.id,
-                    format_duration_secs(rec.interval_secs),
-                    rec.session_id,
-                    rec.id
-                );
+                let summary = match &rec.target {
+                    MonitorTarget::Timer if rec.max_checks == 1 => format!(
+                        "Scheduled {} ({}, in {}, session {}).",
+                        name,
+                        rec.id,
+                        format_duration_secs(rec.interval_secs),
+                        rec.session_id,
+                    ),
+                    MonitorTarget::Timer => format!(
+                        "Monitoring {} ({}, every {}, up to {}, session {}). Run `vapor monitor done {}` when finished.",
+                        name,
+                        rec.id,
+                        format_duration_secs(rec.interval_secs),
+                        format_checks(rec.max_checks),
+                        rec.session_id,
+                        rec.id,
+                    ),
+                    MonitorTarget::GithubRun { .. } => format!(
+                        "Watching {} ({}, polling every {}, session {}).",
+                        name,
+                        rec.id,
+                        format_duration_secs(rec.interval_secs),
+                        rec.session_id,
+                    ),
+                };
                 println!("{}", label(&summary));
             }
             Ok(0)
@@ -514,8 +539,17 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
                     "{}",
                     serde_json::to_string_pretty(&rec).map_err(|e| e.to_string())?
                 );
-            } else {
+            } else if rec.phase == MonitorPhase::Completed {
                 println!("{}", label(&format!("Completed monitor {}.", rec.id)));
+            } else {
+                println!(
+                    "{}",
+                    label(&format!(
+                        "Monitor {} is already {}.",
+                        rec.id,
+                        rec.phase.as_str()
+                    ))
+                );
             }
             Ok(0)
         }
@@ -527,8 +561,17 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
                     "{}",
                     serde_json::to_string_pretty(&rec).map_err(|e| e.to_string())?
                 );
-            } else {
+            } else if rec.phase == MonitorPhase::Cancelled {
                 println!("{}", label(&format!("Removed monitor {}.", rec.id)));
+            } else {
+                println!(
+                    "{}",
+                    label(&format!(
+                        "Monitor {} is already {}.",
+                        rec.id,
+                        rec.phase.as_str()
+                    ))
+                );
             }
             Ok(0)
         }
