@@ -350,6 +350,20 @@ pub const COMMANDS: &[CommandSpec] = &[
         flags: &["--json", "-h", "--help"],
     },
     CommandSpec {
+        name: "shepherd",
+        description: "Check disk space before a job",
+        subcommands: &["check"],
+        flags: &[
+            "--scratch",
+            "--reserve",
+            "--pending",
+            "--dir",
+            "--json",
+            "-h",
+            "--help",
+        ],
+    },
+    CommandSpec {
         name: "bug",
         description: "Print a link to a GitHub issue draft",
         subcommands: &[],
@@ -727,6 +741,7 @@ mod tests {
         "msg",
         "event",
         "notification",
+        "shepherd",
         "bug",
         "doctor",
         "settings",

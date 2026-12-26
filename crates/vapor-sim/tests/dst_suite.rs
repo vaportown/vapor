@@ -324,3 +324,43 @@ fn dst_landing_same_seed_identical_trace() {
     assert!(a.steps > 1);
     assert_eq!(a, b);
 }
+
+// [shepherd.disk]
+#[test]
+fn scratch_already_written_never_counts_twice_on_a_shared_volume() {
+    use rand::{Rng, SeedableRng};
+    use rand_chacha::ChaCha8Rng;
+    use vapor_core::capacity::{Decision, Request};
+
+    // Two runners can read the same free space before either writes a byte.
+    // The second runner supplies the outstanding part of the first job.
+    let ask = |free, pending| {
+        Request::new(Some(16), 60, pending)
+            .unwrap()
+            .check(Some(free))
+    };
+    assert!(matches!(ask(80, 0), Decision::Fits { .. }));
+    assert!(matches!(
+        ask(80, 16),
+        Decision::Short {
+            short_by_bytes: 12,
+            ..
+        }
+    ));
+    for seed in 0..32 {
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        let mut pending = 16;
+        let mut free = 80;
+        let mut other = 0;
+        while pending > 0 {
+            let written = rng.random_range(1..=pending);
+            pending -= written;
+            free -= written;
+            // An unrelated job can free or consume some of the same volume.
+            free += other;
+            other = rng.random_range(0..20);
+            free -= other;
+            assert_eq!(ask(free, pending), ask(64 - other, 0), "seed {seed}");
+        }
+    }
+}

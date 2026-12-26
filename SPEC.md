@@ -23,8 +23,7 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 
 - Unless you turn them off, Vapor claims free usage resets, approves routine permissions, continues incomplete turns, switches logins at usage limits, and summarizes sessions. An update keeps what you turned off. `[settings.on]`
 - Under the prompt, the first run shows one step at a time, such as getting Rex or adding a login. Then a list shows Model quality and these five choices once. Enter keeps them, and Vapor writes no summary before that. `[settings.first-run]`
-- Vapor saves a change on the screen or with `vapor settings` and applies it at once, including in open sessions. `[settings.now]`
-- With “Continue incomplete turns” off, Vapor types nothing on its own to continue a session you started. `[settings.quiet]`
+- Vapor saves a change on the screen or with `vapor settings` and applies it at once, including in open sessions. With “Continue incomplete turns” off, Vapor types nothing on its own to continue a session you started. `[settings.now]`
 
 ## Prompt
 
@@ -97,6 +96,10 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 - Output from an agent can't crash the terminal reader or make it read outside its memory. `[terminal.safe]`
 - `vapor land` merges a pull request only at the commit whose checks passed. `[land.commit]`
 - The installer checks the release checksum over HTTPS, `vapor update` verifies the signed manifest, and both refuse known withdrawals. `[update.signed]`
+
+## Before a job
+
+- `vapor shepherd check` tells you whether a job's scratch space and pending writes leave the reserve you chose on the output volume. It reports unknown if the estimate or reading is missing. It starts no job, creates no folder, and reserves no space. `[shepherd.disk]`
 
 ## On another machine
 

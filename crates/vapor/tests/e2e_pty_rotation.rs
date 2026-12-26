@@ -6489,7 +6489,7 @@ perl -0777 -MIO::Select -e '
         })
     }
 
-    // [settings.now] [settings.quiet]
+    // [settings.now]
     fn real_pty_turning_off_continue_turns_cancels_a_retry_in_wait() {
         let dir = unique_temp_dir("live-retry");
         let project = dir

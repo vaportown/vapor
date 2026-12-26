@@ -146,6 +146,8 @@ USAGE:
       With --continue, ask the client to finish an interrupted turn if retries are on.
   vapor rex recovery off
       Revoke saved recoveries and stop recording new ones.
+  vapor shepherd check --scratch <size|unknown> --reserve <size> [--pending <size>] [--dir <folder>] [--json]
+      Check disk space before a job. Use sizes such as 512MiB or 2GiB.
   vapor bug [--json]                      Print a link to a GitHub issue draft
   vapor doctor [--json]                   Check services, logins, and settings files
   vapor doctor codex [--json]              Check for the Codex helper without running it
