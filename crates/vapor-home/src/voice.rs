@@ -1293,7 +1293,7 @@ mod tests {
             .current_dir(folder)
             .status();
         assert!(said.unwrap().success());
-        program::place(folder, program::PROGRAM).unwrap();
+        program::embedded(folder).unwrap();
         let listen = "echo $$ >number; exec env -i ./vapor-voice --sound prompt.wav";
         stand_in(&format!("cd '{}'; {listen}", folder.display()), patient())
     }

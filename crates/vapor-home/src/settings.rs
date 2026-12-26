@@ -20,12 +20,13 @@ use vapor_proto::home::HomeRequest;
 use vapor_proto::settings::{Quality, QualityRow, Setting, Settings};
 
 /// All of them. What belongs to another one stands under it.
-pub const ALL: [Setting; 7] = [
+pub const ALL: [Setting; 8] = [
     Setting::ClaimResets,
     Setting::ApprovePermissions,
     Setting::ContinueTurns,
     Setting::SwitchLogins,
     Setting::OtherClients,
+    Setting::FocusNeeds,
     Setting::SummarizeSessions,
     Setting::RenewSignIns,
 ];

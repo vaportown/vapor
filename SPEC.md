@@ -37,7 +37,7 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 
 ## Needs you
 
-- The highlighted item shows who asks, the request, and its answers. The others have a row each where there is room, and the heading counts them all. `[queue.first]`
+- The highlighted item shows who asks, the request, and its answers. The others have a row each where there is room, and the heading counts them all. On macOS, after six seconds without input in the foreground Rex session that asked, Vapor can return to its open screen and highlight the request without choosing an answer. Turn this off with `vapor settings focus-needs off`. `[queue.first]`
 - After an answer, the next item opens, but a sign-in or a step in the browser stays an item until it is done. After the last one, the heading says “All clear” for a moment. `L` puts an item behind the others, and a tap on the heading shows the whole list. `[queue.next]`
 - Only Enter or a tap sends an answer, and a new item never takes the text cursor. A request for permission has no answer chosen beforehand when it is about money, secrets, or a large deletion, or when an agent wrote it itself. `[queue.person-answers]`
 - An answer reaches the prompt it was given for, and reaches it once. A spoken one waits for its last words first. `[queue.answer-once]`
@@ -67,7 +67,7 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 - The heading counts active and paused missions and leads to the archived ones. The list shows what needs you first, then what works, the soonest next check, and what is paused. Enter opens a mission's chat, and → shows its brief, sessions, and log in place. `[missions.list]`
 - A bar compares what the active missions used in the last seven days. Vapor counts each answer of a mission's chat, its manager, and its workers once, including the agents that they start, on every login and client. The details say “at least” where Vapor can't read or price a part of it. A mission without any counted use has neither a bar nor a number. `[missions.fuel]`
 - A mission has no limit until you set one, such as 500 fuel in seven days, in its chat or with `vapor mission edit "Docs" --limit 500`. One fuel is one US cent at the API's price. At the limit, workers finish their turn, and none starts or gets more work until you raise it or enough of the seven days is over. Only you can raise it. `[missions.limit]`
-- You can pause, resume, check, archive, or reopen a mission from the list, and edit its brief in the chat or with `vapor mission edit`. `[missions.chat]`
+- You can pause, resume, check, archive, or reopen a mission from the list, and edit its brief in the chat or with `vapor mission edit`. A local session outside a mission can propose a title, brief, schedule, or worker count in Needs you. Only your approval applies that edit, once, while the settings match. The log names the session. `[missions.chat]`
 - When a session of a mission fails or goes silent, the manager tries again or tries another way without you. `[missions.recover]`
 - A manager's turn takes effect whole or not at all, and never when you changed the brief, answered, or decided something meanwhile. `[missions.turn]`
 - A manager's turn has no way to run a command, change a file, or open a web page, whatever the files it reads ask for. It reads nothing outside the mission's folders. `[missions.reads-only]`

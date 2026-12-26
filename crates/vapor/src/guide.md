@@ -44,12 +44,15 @@ In a spawned subagent or outside a wrapped session, run `vapor land --no-merge -
 
 `vapor prs track <url>` follows a longer review. `vapor prs list` shows tracked changes and `vapor prs sweep` refreshes them.
 
+On macOS, Vapor can show a new question or permission in Needs you after six seconds without input in the foreground Rex session that asked. The screen must already be open. Only the person can choose an answer. The person can turn the switch off with `vapor settings focus-needs off`.
+
 ## Missions
 
 A mission is a piece of work that goes on until it is done. It has a brief, a log, a chat with the person, and workers. Vapor starts the workers and checks on the mission until its brief is met.
 
 - `vapor mission list` and `vapor mission show [<mission>]` read missions. In a mission's own session, leave the mission out. `[redacted]` in a log stands for a password, key, or token that Vapor left out.
 - When the person asks for ongoing work, a session outside a mission can run `vapor mission create "BRIEF" --json`. This starts work in the current folder and can use subscription capacity after the session ends. Use `--folder PATH` for another folder or `-` for a brief on standard input. Check the returned ID with `vapor mission show <id>`. If the reply is lost, repeat the same command in the same session. Use a different `--key` only for an intentional second mission with the same brief and folder.
+- When the person requests an edit from outside a mission, run `vapor mission edit <id> --workers 1 --json` with the requested settings. You can propose a title, brief, schedule, or worker count. A `proposed` reply means it awaits approval in Needs you. Read the decision with `vapor notification show <notification>` and verify the result with `vapor mission show <id>`. An edit expires after a day, at its proposed start, or when the mission settings change, whichever comes first.
 - In a mission, write results to the log with `vapor mission log --result "<text>"`, and what went wrong with `--problem`. Put a long report in a file, name the file in the entry, and say there what matters in it, because not every manager can open files. `vapor mission log "<text>"` adds a note.
 - Ask the person with `vapor ask --no-wait "<question>"` and carry on with other work. The answer goes into the mission's log.
 - For a worker, use the mission's model or a stronger one. On another client, use its first model. Omit `--effort` to inherit the mission's level. Only the person can turn on Ultra in the mission chat. OpenCode requires an explicit entry in the mission's model list.

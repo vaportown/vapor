@@ -56,7 +56,8 @@ local function start(panes, groups, sessions)
     end
     error("moved before an absent group")
   end
-  answer["session.view"] = function()
+  answer["session.view"] = function(p)
+    if server.views then return server.views[p.session_id] end
     if server.silent then return nil, "code=timeout" end
     local windows = {}
     for block in pairs(server.panes) do
@@ -71,6 +72,7 @@ local function start(panes, groups, sessions)
     return {}
   end
   answer["client.list"] = function()
+    if server.apps then return { clients = server.apps } end
     return { clients = { not server.closed and { client_id = "app", principal = { transport = "unix" } } or nil } }
   end
   answer["client.perform"] = function()
@@ -304,3 +306,59 @@ new.changed()
 new.pass()
 assert(titles(new) == "made-Vapor:≋ Vapor, made-Missions:△ Missions, made-Sessions:Sessions, a:Work", titles(new))
 new.stop()
+-- [queue.first] A switch is confined to the foreground client's active pane.
+local idle = start({screen=vapor})
+local function group(block, owner)
+  local pane = { block_id = block, owner = owner }
+  local win = { window_id = "tab", focused_block_id = block, layers = { { blocks = { pane } } } }
+  return { active_window_id = "tab", windows = { win } }
+end
+idle.views = { work = group("chat", "local"), home = group("screen", "local") }
+local app = { client_id = "local", connection_state = "connected", principal = { transport = "unix", pid = 42 } }
+idle.apps = { app }
+local clock = os.clock
+local elapsed = 10
+os.clock = function() return elapsed end
+local tick = idle.ask({run="review",clock=true})
+assert(tick.done.at == 10)
+local review = { run = "review", from = "chat", group = "work", block = "screen", screen = "home",
+                 pid = 42, screen_pid = 5, at = tick.done.at }
+local function check(expected)
+  idle.ask(review)
+  assert(not idle.did("session.focus_block"))
+  local jump = idle.did("client.perform")
+  assert((jump ~= nil) == expected)
+  if jump then assert(jump.client_id == "local" and jump.args.session_id == "home") end
+end
+check(true)
+review.screen_pid = 9
+check(false)
+review.screen_pid = 5
+idle.panes.screen = { child = vapor.child, foreground = { pid = 6 } }
+check(false)
+idle.panes.screen = nil
+check(false)
+idle.panes.screen = vapor
+app.connection_state = "lost"
+check(false)
+app.connection_state = "connected"
+app.principal.transport = "paired_device"
+check(false)
+app.principal.transport = "unix"
+idle.apps[2] = app
+check(false)
+idle.apps[2] = nil
+idle.views.work = group("chat", "another")
+check(false)
+idle.views.work = group("other", "local")
+check(false)
+idle.views.work = group("chat", "local")
+review.pid = 43
+check(false)
+review.pid = 42
+elapsed = 10.251
+check(false)
+elapsed = 9
+check(false)
+os.clock = clock
+idle.stop()

@@ -13,7 +13,7 @@ use vapor_os::{paths, private_file};
 /// Empty in a build without it. `build.rs` puts it there. The linker keeps it even while nothing
 /// starts it, so that a release can always compare the bytes.
 #[used]
-pub(super) static PROGRAM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vapor-guide"));
+static PROGRAM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vapor-guide"));
 
 /// Whether the floating guide helper can run on this machine.
 pub(super) fn available() -> bool {
@@ -34,13 +34,17 @@ pub(super) fn command(topic: &str) -> Result<Command, String> {
     }
     let path = folder()
         .ok_or_else(|| io::Error::other("no private folder"))
-        .and_then(|folder| place(&folder, PROGRAM))
+        .and_then(|folder| embedded(&folder))
         .map_err(|e| format!("Vapor couldn't write the setup guide helper: {e}."))?;
     let mut command = Command::new(path);
     // Vapor's environment can hold secrets, and this helper needs none of them.
     command.env_clear();
     command.args(["--topic", topic]);
     Ok(command)
+}
+
+pub(super) fn embedded(folder: &Path) -> io::Result<PathBuf> {
+    place(folder, &crate::helper::unpack("vapor-guide", PROGRAM)?)
 }
 
 fn folder() -> Option<PathBuf> {
@@ -141,7 +145,7 @@ mod tests {
     #[test]
     fn embedded_guide_helper_passes_self_test() {
         let home = tempfile::tempdir().unwrap();
-        let path = place(home.path(), PROGRAM).unwrap();
+        let path = embedded(home.path()).unwrap();
         let out = Command::new(path)
             .env_clear()
             .arg("--self-test")

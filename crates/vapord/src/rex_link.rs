@@ -30,7 +30,7 @@ use vapor_store::locks::{Mutex, MutexGuard};
 mod screen;
 mod shell;
 mod typed;
-pub(crate) use screen::show;
+pub(crate) use screen::{show, show_need};
 pub(crate) use shell::clear as clear_shell;
 pub(crate) use typed::run;
 pub(crate) use vapor_proto::home::OurGroup;
@@ -555,6 +555,12 @@ struct Due {
     answer: oneshot::Receiver<Result<Value, String>>,
 }
 
+struct Waiting {
+    until: time::Instant,
+    optional: bool,
+    tell: oneshot::Sender<Result<Value, String>>,
+}
+
 #[derive(Default)]
 struct Now {
     layout: Option<Arc<Layout>>,
@@ -565,7 +571,7 @@ struct Now {
     program: Option<Arc<Mutex<Child>>>,
     asked: u64,
     /// Zero stands for the first report.
-    waiting: HashMap<u64, (time::Instant, oneshot::Sender<Result<Value, String>>)>,
+    waiting: HashMap<u64, Waiting>,
     marks: Marks,
     /// When this Rex started, in seconds since 1970.
     started: Option<u64>,
@@ -591,7 +597,10 @@ impl Now {
     /// Ends a script that has kept somebody waiting for too long.
     fn check(&mut self) {
         let now = time::Instant::now();
-        if self.waiting.values().any(|(until, _)| *until <= now) {
+        // A slow automatic switch never interrupts the shared connection.
+        self.waiting
+            .retain(|_, w| !w.optional || (w.until > now && !w.tell.is_closed()));
+        if self.waiting.values().any(|w| w.until <= now) {
             self.give_up();
         }
     }
@@ -629,6 +638,10 @@ impl Link {
         let now = &mut *self.now();
         // Whoever asked last may have stopped waiting.
         now.check();
+        let optional = run == "review";
+        if optional && !now.waiting.is_empty() {
+            return Err(Miss::Unsent);
+        }
         let commands = now.commands.as_mut().ok_or(Miss::Unsent)?;
         now.asked += 1;
         ask["id"] = now.asked.into();
@@ -646,7 +659,14 @@ impl Link {
         }
         let until = time::Instant::now() + limit;
         let (tell, answer) = oneshot::channel();
-        now.waiting.insert(now.asked, (until, tell));
+        now.waiting.insert(
+            now.asked,
+            Waiting {
+                until,
+                optional,
+                tell,
+            },
+        );
         Ok(Due { until, answer })
     }
 
@@ -1040,7 +1060,14 @@ fn connect(state: DaemonState, find: &impl Fn() -> Option<DaemonState>) -> io::R
     let program = program.ok_or(io::ErrorKind::NotFound)?;
     let (tell, _) = oneshot::channel();
     let until = time::Instant::now() + OPEN;
-    state.rex_link().now().waiting.insert(0, (until, tell));
+    state.rex_link().now().waiting.insert(
+        0,
+        Waiting {
+            until,
+            optional: false,
+            tell,
+        },
+    );
     let pipe = named_pipe(&state.effective_home_dir())?;
     let commands = private_file::open_pipe(&pipe)?;
     let (lines, out) = io::pipe()?;
@@ -1095,9 +1122,9 @@ fn heard(state: &DaemonState, said: Said, ended: &mut Ended) {
     let link = state.rex_link();
     if let Some(id) = said.to {
         let waiting = link.now().waiting.remove(&id);
-        if let Some((_, waiting)) = waiting {
+        if let Some(waiting) = waiting {
             // Whoever asked may have stopped waiting.
-            let _ = waiting.send(match said.no {
+            let _ = waiting.tell.send(match said.no {
                 Some(why) => Err(why),
                 None => Ok(said.done.unwrap_or_default()),
             });
