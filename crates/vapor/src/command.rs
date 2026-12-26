@@ -26,6 +26,7 @@ use vapor_proto::{
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+mod agent;
 mod harness_login;
 mod opencode;
 pub use opencode::SummaryRoute;
@@ -55,6 +56,8 @@ impl Drop for FileLock {
 
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
+    Agent(ProviderKind),
+    AgentSetup,
     OpenCode(opencode::Action),
     Trail(Vec<String>),
     History(Vec<String>),
@@ -216,6 +219,7 @@ where
         | "--here"
         | "home"
         | "search"
+        | "agent"
         | "approve-hook"
         | "native-resume-wrapper"
             if iter.as_slice() == ["--help"] =>
@@ -227,6 +231,13 @@ where
         "--here" | "home" => match iter.next() {
             None => Ok(Command::Home { here: true }),
             Some(_) => Err("Usage: vapor --here".into()),
+        },
+        "agent" => match (iter.next().as_deref(), iter.next().as_deref(), iter.next()) {
+            (Some("setup"), None, None) => Ok(Command::AgentSetup),
+            (Some(name @ ("claude" | "codex" | "agy")), Some("--stdio"), None) => {
+                Ok(Command::Agent(parse_provider(name)?))
+            }
+            _ => Err("usage: vapor agent setup | vapor agent <claude|codex|agy> --stdio".into()),
         },
         "opencode" => opencode::parse(iter.collect()).map(Command::OpenCode),
         "history" => Ok(Command::History(iter.collect())),
@@ -263,8 +274,8 @@ where
         "files" => Err(FILES_GONE.into()),
         "login" | "logout" => Err("Run `vapor harness login` to sign a login in.".into()),
         gone @ ("links" | "notes" | "panel" | "trigger" | "workflow" | "health" | "routing"
-        | "sync" | "backup" | "agent" | "facts" | "describe" | "cloud" | "plugin"
-        | "fuel" | "host" | "connection" | "index-media") => Err(format!(
+        | "sync" | "backup" | "facts" | "describe" | "cloud" | "plugin" | "fuel"
+        | "host" | "connection" | "index-media") => Err(format!(
             "`vapor {gone}` left Vapor with 0.8. `vapor --help` shows what there is."
         )),
         "guide" => match iter.next().as_deref() {
@@ -1152,7 +1163,9 @@ pub async fn run_from_env() -> ExitCode {
         && handed.is_none()
         && !matches!(
             cmd,
-            Command::OpenCode(_)
+            Command::Agent(_)
+                | Command::AgentSetup
+                | Command::OpenCode(_)
                 | Command::Update(_)
                 | Command::Version
                 | Command::Help
@@ -1406,6 +1419,8 @@ fn harness_health_row(row: &vapor_proto::HarnessHealthSummary) -> String {
 
 async fn run_command(cmd: Command) -> Result<i32, String> {
     match cmd {
+        Command::AgentSetup => crate::home_link::setup_for_app().await.map(|()| 0),
+        Command::Agent(provider) => agent::run(provider).await,
         Command::OpenCode(action) => opencode::run(action).await,
         Command::History(args) => crate::history_cli::run(&args).await,
         Command::SessionApproval(args) => crate::session_approval::run(&args).await,

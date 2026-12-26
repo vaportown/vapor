@@ -104,6 +104,19 @@ pub(crate) async fn run(here: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// Open the normal first-run screen from a desktop app without passing the
+/// app's working directory or creating a terminal session for its prompts.
+pub(crate) async fn setup_for_app() -> Result<(), String> {
+    let home = crate::client::local_history_home("App setup")?;
+    crate::onboarding::computer::setup_service(home).await?;
+    let request = HomeRequest::Show {
+        from: None,
+        folder: None,
+        front: true,
+    };
+    Daemon::local()?.open_elsewhere(&request).await.map(|_| ())
+}
+
 /// `vapor rex open`, for a key in Rex: makes sure that the screen is open in Rex, and prints
 /// the ID of its group. The key itself goes there.
 pub(crate) async fn open_in_rex() -> Result<(), String> {

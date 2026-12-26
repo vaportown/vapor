@@ -35,8 +35,6 @@ pub(crate) use shell::clear as clear_shell;
 pub(crate) use typed::run;
 pub(crate) use vapor_proto::home::OurGroup;
 
-const SCRIPT: &str = include_str!("rex_link.lua");
-
 /// The API revision of the oldest Rex that has everything the script calls.
 const OLDEST: u32 = 26;
 
@@ -1086,6 +1084,7 @@ fn stop(program: &Mutex<Child>) {
 fn connect(state: DaemonState, find: &impl Fn() -> Option<DaemonState>) -> io::Result<Ended> {
     let program = state.rex_client().program();
     let program = program.ok_or(io::ErrorKind::NotFound)?;
+    let source = crate::rex_scripts::LINK.text()?;
     let pipe = named_pipe(&state.effective_home_dir())?;
     let commands = private_file::open_pipe(&pipe)?;
     let (lines, out) = io::pipe()?;
@@ -1130,7 +1129,7 @@ fn connect(state: DaemonState, find: &impl Fn() -> Option<DaemonState>) -> io::R
     drop(start);
     // The write can block. Shutdown can already kill and reap the reader.
     if let Some(mut script) = script {
-        let _ = script.write_all(SCRIPT.as_bytes());
+        let _ = script.write_all(source.as_bytes());
     }
     // The daemon has to be free to end while this waits for a line.
     drop(state);
