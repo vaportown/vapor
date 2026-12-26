@@ -204,15 +204,16 @@ opt-level = 2
 opt-level = 2
 
 [profile.release]
-# Use the size setting that keeps vectorization for the routing core and
-# terminal parser. The release checks time approvals and parser throughput.
+# Keep the I/O code small. Optimize routing and approval checks for speed.
+# Size optimization in the terminal parser keeps the shared image within
+# the package limits. The throughput check covers that tradeoff.
 opt-level = "z"
 lto = "fat"
 codegen-units = 1
 strip = "symbols"
 
 [profile.release.package.vapor-core]
-opt-level = "s"
+opt-level = 2
 
 [profile.release.package.vapor-vt]
 opt-level = "s"
