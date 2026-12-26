@@ -10,6 +10,7 @@ mod agy_opus;
 mod answered;
 mod at_limit;
 mod availability;
+mod codex_start;
 mod context;
 pub(crate) mod handover;
 use context::ConversationContext;
@@ -711,6 +712,7 @@ struct LivePty {
     /// A read held between the OS and the channel also invalidates a swap.
     reads: Arc<AtomicU64>,
     absorbed_reads: u64,
+    codex_start: codex_start::Startup,
     /// Set once the PTY reader thread has delivered `PtyEvent::Eof` (for instance inside
     /// `pump()` or `CheckOriginalBeforeStop`), because `wake_tx` keeps the channel
     /// connected after the reader thread exits.
@@ -1239,6 +1241,7 @@ impl LivePty {
             wake_tx,
             reads,
             absorbed_reads: 0,
+            codex_start: codex_start::Startup::default(),
             eof_seen: false,
             screen: VtScreen::new(
                 usize::from(rows.max(1)),
@@ -1677,6 +1680,7 @@ impl LivePty {
         observe: &mut dyn FnMut(&Self),
     ) -> bool {
         self.absorbed_reads = self.absorbed_reads.wrapping_add(1);
+        self.codex_start.feed(chunk);
         self.last_output = Instant::now();
         self.modes.feed(chunk);
         let mut reported = false;
@@ -3777,6 +3781,15 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     ) -> Result<SessionOutcome, String> {
         self.keep_conversation_files();
 
+        // [missions.recover] A replacement or a restored wrapper may already
+        // have done work in this turn. Only watch the original client.
+        if self.config.mission
+            && handover.is_none()
+            && self.restore.is_none()
+            && active.provider == ProviderKind::Codex
+        {
+            active.codex_start = codex_start::Startup::watch();
+        }
         active.show_launch_notice(&mut host_out);
         let mut recovery = self
             .rex_recovery
@@ -7001,6 +7014,20 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             let _ = self.transport.release_lease(token);
         }
 
+        if exit_code == 1
+            && output_ended
+            && active.codex_start.timed_out()
+            && router.input_current(0)
+            && active.enters_written.get() == 0
+            && let Some(home) = self.lists_folder()
+        {
+            // The daemon can act on SessionEnded as soon as we report it.
+            let _ = vapor_providers::mission_receipts::record_workspace_timeout(
+                &home,
+                &self.config.session_id,
+                std::process::id(),
+            );
+        }
         let final_status = if exit_code == 0 {
             ProgramStatus::Done
         } else {
@@ -14991,6 +15018,7 @@ mod tests {
             wake_tx,
             reads: Arc::clone(&reads),
             absorbed_reads: 0,
+            codex_start: codex_start::Startup::default(),
             eof_seen: false,
             screen: VtScreen::new(24, 100, SCREEN_SCROLLBACK),
             account,
