@@ -2,7 +2,10 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 use super::*;
+use crate::columns::conversation as columns;
 use crate::dictation::Taps;
+use crate::screen::panels::OPEN;
+use crate::view::Tap;
 use vapor_proto::home::{Moment, MomentKind};
 
 /// Wrap once per width and update. Each keystroke visits only the visible rows.
@@ -167,19 +170,6 @@ fn words(tone: Tone, text: impl Into<String>) -> Line {
     Line::new("content", vec![Piece::new(tone, text)])
 }
 
-fn columns(cols: u16) -> (Margins, Option<Margins>) {
-    if cols < 110 {
-        return (Margins::of(cols), None);
-    }
-    let total = cols.min(164);
-    let left = total * 5 / 8;
-    let from = (cols - total) / 2;
-    (
-        Margins::around(from, left - 4),
-        Some(Margins::around(from + left, total - left - 4)),
-    )
-}
-
 fn sidebar(frame: &mut Frame, margin: Margins, session: &Session, home: &Home, rows: u16) {
     let width = usize::from(margin.width).saturating_sub(2);
     let mut lines = vec![Line::heading("details", "Session")];
@@ -246,7 +236,22 @@ impl Screen {
             if narrow { " ‹ Back " } else { " Esc Back " },
             "back",
         )];
+        let attachment = session.and_then(|s| crate::sessions::attachment(&self.home, &s.id));
         let mut rex = Vec::new();
+        if let Some(card) = attachment {
+            let label = if narrow {
+                " View "
+            } else if card.offer {
+                " Ctrl+T Proposal "
+            } else {
+                " Ctrl+T View "
+            };
+            rex.push(Piece::tap(
+                Tone::Changed,
+                label,
+                format!("{OPEN}{}", card.subject.key()),
+            ));
+        }
         let mut head = vec![];
         if let Some(s) = session {
             header.push(Piece::new(Tone::Title, format!("  {}", s.title)));
@@ -480,6 +485,22 @@ impl Screen {
         }
         for (y, (tone, text)) in (top..bottom).zip(reader.cache.rows.iter().skip(reader.offset)) {
             add(y, words(*tone, text));
+        }
+        // The reply field stays mounted. Only use rows left after the conversation.
+        if let Some(card) = attachment {
+            let visible = reader
+                .lines
+                .saturating_sub(reader.offset)
+                .min(reader.height);
+            let free = reader.height - visible;
+            let room = crate::views::conversation_room(free);
+            let rows = crate::views::compact(card, margin.width.into(), room);
+            let start = bottom.saturating_sub(rows.len() as u16);
+            for (y, mut line) in (start..bottom).zip(rows) {
+                line.tap = Some(Tap(format!("{OPEN}{}", card.subject.key())));
+                line.key = format!("{OPEN}{}/{}", card.subject.key(), line.key);
+                add(y, line);
+            }
         }
         for (y, line) in (bottom..self.rows).zip(input) {
             add(y, line);

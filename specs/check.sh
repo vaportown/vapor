@@ -47,6 +47,7 @@ passes InPlaceRotation InPlaceRotationProgress
 passes PoolLease PoolLease
 passes PoolLease PoolLeaseHandoff
 passes NotificationRecord NotificationRecord
+passes QuestionRecovery QuestionRecovery
 
 fails InPlaceRotation InPlaceRotationMutantRetire KeepTypedReplacement \
   '<ReplacementUserTyped.*last_replacement_disposition = "retired"'
@@ -56,3 +57,7 @@ fails PoolLease PoolLeaseMutantExpiry NoExpiredHoldings '<AcquireLease.*<TickAnd
 fails PoolLease PoolLeaseWitnessExtend NeverExtended '<AcquireLease.*<TickAndExpire.*<RenewLease'
 fails PoolLease PoolLeaseWitnessPromote NeverPromoted '<AcquireLease.*<AcquireLease.*<Promote'
 fails NotificationRecord NotificationRecordMutant RequestIdIsOneWriters '<(Report|Resend)\(.*<(Report|Resend)\('
+fails QuestionRecovery QuestionRecoveryLostWrite WriteAccountedFor '<Storage.*<Report'
+fails QuestionRecovery QuestionRecoveryLostRead ReadAccountedFor '<Report.*<Read'
+fails QuestionRecovery QuestionRecoveryStale NeverRewind '<Report.*<Claim.*<Report.*<Commit'
+fails QuestionRecovery QuestionRecoveryQuiet CatchesUp '<Read.*<Storage'

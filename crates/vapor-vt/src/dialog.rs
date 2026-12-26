@@ -18,32 +18,55 @@ pub enum ClientDialog {
     Other,
 }
 
-/// Inspect both panes, even if the other pane still shows a focused editor.
+/// A question can wait while the client keeps working in its editor.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ClientPrompts {
+    pub dialog: Option<ClientDialog>,
+    pub working_question: bool,
+}
+
 #[must_use]
 pub fn client_dialog_lines(provider: ProviderKind, lines: &[String]) -> Option<ClientDialog> {
+    client_prompts(provider, lines).dialog
+}
+
+/// Inspect both panes once. A dialog takes priority over a queued question.
+#[must_use]
+pub fn client_prompts(provider: ProviderKind, lines: &[String]) -> ClientPrompts {
+    use codex_screen::QueuedQuestion;
+    let inspect = |rows: &[String]| {
+        let codex = provider == ProviderKind::Codex;
+        let queued = if codex {
+            codex_screen::queued_question(rows)
+        } else {
+            None
+        };
+        let dialog = if answer_panel(provider, rows) || queued == Some(QueuedQuestion::Idle) {
+            Some(ClientDialog::Question)
+        } else if codex && codex_screen::pane_has_dialog(rows) {
+            Some(ClientDialog::Other)
+        } else {
+            None
+        };
+        ClientPrompts {
+            dialog,
+            working_question: dialog.is_none() && queued == Some(QueuedQuestion::Working),
+        }
+    };
     if provider == ProviderKind::Codex
         && let Some((left, right, _)) = codex_screen::split_side_panes(lines)
     {
-        let a = pane_dialog(provider, &left);
-        let b = pane_dialog(provider, &right);
-        if b == Some(ClientDialog::Question) {
+        let a = inspect(&left);
+        let b = inspect(&right);
+        if b.dialog == Some(ClientDialog::Question) || a.dialog.is_none() && b.dialog.is_some() {
             return b;
         }
-        return a.or(b);
+        if a.dialog.is_some() || a.working_question {
+            return a;
+        }
+        return b;
     }
-    pane_dialog(provider, lines)
-}
-
-fn pane_dialog(provider: ProviderKind, lines: &[String]) -> Option<ClientDialog> {
-    if answer_panel(provider, lines)
-        || (provider == ProviderKind::Codex && codex_screen::queued_question(lines))
-    {
-        Some(ClientDialog::Question)
-    } else if provider == ProviderKind::Codex && codex_screen::pane_has_dialog(lines) {
-        Some(ClientDialog::Other)
-    } else {
-        None
-    }
+    inspect(lines)
 }
 
 // The counter can wrap mid-word in a narrow pane. Only combine adjacent
@@ -285,6 +308,53 @@ mod tests {
                 client_dialog_lines(ProviderKind::Codex, &screen(&text)),
                 None,
                 "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_working_question_is_visible_without_becoming_a_dialog() {
+        let queue = "• Queued follow-up inputs\n  ? 1 question\n    ⇧← to answer";
+        let text = |rows: &str| {
+            format!(
+                "• Working (4s · esc to interrupt)\n{rows}\n\n› Ask Codex to do anything\n\n  GPT-6.3-Astra persistent · ~"
+            )
+        };
+        for count in [
+            queue.to_owned(),
+            queue.replace("1 question", "12 questions"),
+        ] {
+            let bytes = text(&count).replace('\n', "\r\n");
+            for width in [40, 60, 80, 120] {
+                for size in [1, 7, 251] {
+                    let mut screen = crate::VtScreen::new(24, width, 0);
+                    for chunk in bytes.as_bytes().chunks(size) {
+                        screen.feed(chunk);
+                    }
+                    let lines = screen.visible_lines();
+                    let prompts = client_prompts(ProviderKind::Codex, &lines);
+                    assert!(prompts.working_question, "width {width}, chunk {size}");
+                    assert_eq!(prompts.dialog, None);
+                    assert_eq!(
+                        crate::classify_codex_lines(&lines),
+                        crate::CodexState::Working
+                    );
+                }
+            }
+        }
+        for body in [
+            format!("{queue}\n• Finished."),
+            format!("{queue}\n› More work"),
+            queue.replace("1 question", "0 questions"),
+            queue.replace("1 question", "2 question"),
+            queue.replace("to answer", "to edit"),
+            queue.replace("    ⇧", " ⇧"),
+            queue.replace("• Queued", "  • Queued"),
+        ] {
+            let lines = text(&body).lines().map(str::to_owned).collect::<Vec<_>>();
+            assert!(
+                !client_prompts(ProviderKind::Codex, &lines).working_question,
+                "{body}"
             );
         }
     }

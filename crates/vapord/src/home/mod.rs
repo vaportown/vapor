@@ -22,6 +22,7 @@ pub(crate) mod sessions;
 mod snapshot;
 pub(crate) mod usage;
 pub(crate) mod used;
+pub(crate) mod views;
 
 pub(crate) use live::sight;
 pub(crate) use recent::screen_pids;
@@ -64,8 +65,8 @@ pub(crate) fn read(state: &DaemonState) -> Home {
     let needs = needs::read(state);
     let (groups, sessions, chapters, closed, recently_closed) = sessions::read(state, &needs);
     let missions = missions::read(state, &sessions, &needs);
-    let usage = usage::read(state);
-    let (models, choices) = models::board(state);
+    let now = DaemonState::now_secs();
+    let (usage, models, choices) = usage::screen(state, now, state.logins_now(now));
     Home {
         version: 0,
         rex: crate::rex_link::status(state),
@@ -76,6 +77,7 @@ pub(crate) fn read(state: &DaemonState) -> Home {
         recently_closed,
         settings: crate::settings::for_models(state, &models),
         needs,
+        views: views::cards(state),
         missions,
         usage,
         choices,
@@ -165,6 +167,7 @@ pub(crate) async fn carry_out(state: &DaemonState, request: HomeRequest) -> Home
     let result = match request {
         // Input also requires the originating process, checked in act.
         HomeRequest::Input { .. } => Err(No::new(Refusal::Failed, "Open this session from Vapor.")),
+        HomeRequest::View { subject, edit } => views::act(state, subject, edit).await,
         HomeRequest::DiskWatch { action } => disk::act(state, action).await,
         HomeRequest::Start {
             key,

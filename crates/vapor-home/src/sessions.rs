@@ -43,6 +43,7 @@ enum Item {
     /// The name of a folded group, or the last row.
     Head(String),
     Session(String),
+    View(String),
     /// A chapter of a session, by its number.
     Chapter(String, u32),
 }
@@ -190,6 +191,16 @@ fn around(sections: &[Section], id: &str) -> Option<String> {
         .iter()
         .find(has)
         .map(|section| section.head.clone())
+}
+
+pub(crate) fn attachment<'a>(home: &'a Home, id: &str) -> Option<&'a vapor_proto::views::Card> {
+    home.views
+        .iter()
+        .find(|c| matches!(&c.subject,vapor_proto::views::Subject::Session(name) if name==id))
+}
+
+fn open_view(id: String) -> Did {
+    Did::And(Then::View(vapor_proto::views::Subject::Session(id)))
 }
 
 /// Read a live session in place. Closed sessions keep the recovery path.
@@ -476,7 +487,9 @@ impl Sessions {
             Item::Count => true,
             Item::Head(head) if head == GONE => self.can_fold() && home.recently_closed > 0,
             Item::Head(head) => sections.iter().any(|section| section.head == *head),
-            Item::Session(id) | Item::Chapter(id, _) => sessions.any(|session| session.id == *id),
+            Item::Session(id) | Item::View(id) | Item::Chapter(id, _) => {
+                sessions.any(|session| session.id == *id)
+            }
         }
     }
 
@@ -529,7 +542,7 @@ impl Sessions {
         self.told.clear();
         self.field.take();
         (self.query, self.found) = Default::default();
-        if let Item::Chapter(id, _) = &self.at {
+        if let Item::Chapter(id, _) | Item::View(id) = &self.at {
             self.at = Item::Session(id.clone());
         }
         self.settle(true, home, cx);
@@ -586,7 +599,7 @@ impl Sessions {
             self.typed(home, cx);
         } else if !self.told.is_empty() {
             self.told.clear();
-            if let Item::Chapter(id, _) = &self.at {
+            if let Item::Chapter(id, _) | Item::View(id) = &self.at {
                 self.at = Item::Session(id.clone());
             }
             self.settle(true, home, cx);
@@ -670,13 +683,17 @@ impl Sessions {
                 }
             }
             (Code::Enter, Item::Session(id) | Item::Chapter(id, _)) => return open(home, &id),
+            (Code::Enter, Item::View(id)) => return open_view(id),
             (Code::Enter | Code::Right, Item::Head(head)) => self.press_head(&head, home, cx),
             (Code::Enter, Item::Count) if self.show != Show::All => {
                 self.filter(Show::All, home, cx);
             }
             (Code::Enter, Item::Count) if !self.open => self.start(home, cx),
             (Code::Right, Item::Session(id)) => {
-                if !self.has_chapters(&id, home) && !self.inline(&id, home, cx) {
+                if !self.has_chapters(&id, home)
+                    && !self.inline(&id, home, cx)
+                    && attachment(home, &id).is_none()
+                {
                     return Did::And(Then::Say("This session has no chapters so far.".into()));
                 }
                 self.told.insert(id);
@@ -684,7 +701,7 @@ impl Sessions {
             (Code::Left, Item::Session(id)) if !self.told.contains(&id) => {
                 self.fold_around(&id, home, cx);
             }
-            (Code::Left, Item::Session(id) | Item::Chapter(id, _)) => {
+            (Code::Left, Item::Session(id) | Item::View(id) | Item::Chapter(id, _)) => {
                 self.told.remove(&id);
                 self.at = Item::Session(id);
                 self.settle(true, home, cx);
@@ -775,6 +792,13 @@ impl Part for Sessions {
                 }
                 (left, enter(does(session)))
             }
+            Item::View(id) => {
+                let left = attachment(home, id)
+                    .map(|c| whole(Tone::Dim, &c.finding))
+                    .into_iter()
+                    .collect();
+                (left, enter("open view"))
+            }
             Item::Chapter(id, number) => {
                 let chapters = home.chapters.iter().chain(&self.closed_chapters);
                 let mut chapters = chapters.filter(|c| c.session == *id && c.number == *number);
@@ -822,9 +846,14 @@ impl Part for Sessions {
             }
             ("sort", _) => self.reorder(home, cx),
             ("head", head) => self.press_head(head, home, cx),
-            ("chapters", id) if self.has_chapters(id, home) || self.inline(id, home, cx) => {
+            ("chapters", id)
+                if self.has_chapters(id, home)
+                    || self.inline(id, home, cx)
+                    || attachment(home, id).is_some() =>
+            {
                 self.turn_chapters(id, home)
             }
+            ("view", id) if attachment(home, id).is_some() => return open_view(id.into()),
             ("open" | "chapters", id) => {
                 self.at = Item::Session(id.into());
                 did = open(home, id);

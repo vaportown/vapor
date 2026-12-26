@@ -317,11 +317,13 @@ impl Chooser {
 
         // The end of a row is about its chosen model, or else about the first one with room.
         let about = |row: &Vec<&Model>| {
-            let chosen = row
+            if row.iter().any(|m| choice.target == Target::Model(m.family)) {
+                return pick.shown(home);
+            }
+            let model = row
                 .iter()
-                .find(|m| choice.target == Target::Model(m.family));
-            let ready = || row.iter().find(|m| m.room == Room::Ready);
-            let model = chosen.or_else(ready).or_else(|| row.first());
+                .find(|m| m.room == Room::Ready)
+                .or_else(|| row.first());
             model.map(|m| pick.with(Target::Model(m.family)).choice(home))
         };
         let ends = if cx.narrow() {

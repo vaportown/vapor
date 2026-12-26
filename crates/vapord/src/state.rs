@@ -1675,7 +1675,7 @@ impl DaemonState {
             });
             drop(store);
             if invalidated {
-                crate::notifications_v2::browser_changed(&state, &id);
+                crate::notifications_v2::refresh_session(&state, &id);
             }
             Ok(attached)
         })
@@ -1740,7 +1740,7 @@ impl DaemonState {
         if invalidated {
             let state = self.clone();
             let id = task.id.clone();
-            crate::blocking::run(move || crate::notifications_v2::browser_changed(&state, &id))
+            crate::blocking::run(move || crate::notifications_v2::refresh_session(&state, &id))
                 .await
                 .map_err(io::Error::other)?;
         }

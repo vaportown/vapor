@@ -16,6 +16,15 @@ Vapor started this session. A harness is one AI subscription set up on this mach
 
 Interrupt only for what blocks your work: a sign-in, a decision, or an approval. Keep working where you can while you wait, and ask your questions together.
 
+## Make a session or mission view
+
+Show a comparison or a list of choices beside the work that produced it. Try `vapor view sample | vapor view preview --json` or `vapor view sample choices | vapor view preview --size 40x24 --size 144x40`. Both commands work offline. `vapor view inspect` prints the authoring limits, examples, and update rules as JSON. The preview shows the most space the panel can take on the board. Run `vapor view preview --conversation < view.json` for the session reader. A full pane can leave only a link. The person can open every row in the reader.
+
+1. Copy the sample structure into `view.json`. Give each item a short label and a stable ID. Reuse an ID only for the same item. Choose one unit for the comparison, use whole numbers, and write `null` for an unknown reading. Zero is a reading. Put context in the note and identify the run in `result`. Keep private data out. Vapor draws the text and optional bars. It accepts no scripts, terminal escapes, or links to run.
+2. Run `vapor view preview < view.json`. Check the smallest pane and the side column at 92 columns. Keep the title and result short. Put the important words first. Compare missing values and long labels with a complete row.
+3. Run `vapor view propose < view.json` from the session. For the mission's view, use `--mission` from its chat on each request. Each session and mission has room for one view. Tell the person to press Ctrl+T or tap Views under Usage. They can review the proposal, edit the layout, and pin a widget. Only they can accept a proposal. In Edit layout, they can copy the settings of a pinned view with the same layout and unit. Their data and choices stay with the original work. Keeping a choice changes only their view.
+4. Read `vapor view status` before the next result. When the view is active and no proposal is pending, use `vapor view publish --revision N < view.json` with that revision and the same title and layout. To change either, use `propose --revision N`. If the revision changed, read the status again and check which result belongs there. Never retry an old result against a newer revision without that check.
+
 ## Preview session rows
 
 Run `vapor layout preview checks --json` to show how a count such as `2/7` fits beside a session. The command compares sample rows with the default. It reads no personal sessions and applies nothing. Use `pull` for PR numbers, `--search` for the session search, and repeat `--size 60x30 --size 144x40` to compare the same sample at two sizes. With `--keep-model`, a count or number needs unused space. Report what disappears, whether each `tap_session` matches its sample session, and whether `behavior_unchanged` is true in every sample. `vapor layout list --json` lists the choices and `vapor layout show --json` reads the saved choice.
@@ -105,7 +114,7 @@ Only the person can run `vapor history chapters --query-stdin` and `vapor histor
 
 ## Text Vapor types into this session
 
-Outside a session, the person can pipe `{}` to `vapor sessions input snapshot --stdin` to list open sessions. With `{"session":"ID"}`, the command returns that conversation and the available reply options. Keep the output private.
+Outside a session, the person can pipe `{}` to `vapor sessions input snapshot --stdin` to list open sessions. With `{"session":"ID"}`, the command returns that conversation, its available reply options, and any accepted session view. A mission chat also includes its accepted mission view. A paired iPhone can read these views. A proposal stays on the host until the person accepts it. Keep the output private.
 
 Only the person can run `vapor settings`, outside a session. They can check the default for new sessions with `vapor settings model-quality` and choose `best` or `balanced`. Best uses persistent on Codex models that offer it and the highest effort elsewhere. Balanced uses medium. A saved effort takes precedence. A fresh `vapor codex` with no options uses the same choice when the local service is available. With summaries on, `vapor settings summarize-sessions` names the clients that may read session text and their shared daily limit. If sessions wait an hour without a new summary, it explains why and when Vapor will try again.
 

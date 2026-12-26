@@ -550,6 +550,8 @@ impl Which {
 pub enum Then {
     /// Pin this session and give its reply field the keyboard.
     Detail(String),
+    Views,
+    View(vapor_proto::views::Subject),
     /// Send this. The reply comes back to the same part.
     Ask(HomeRequest),
     /// Move the highlight.
