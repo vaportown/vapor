@@ -13,6 +13,10 @@ TARGET = {"Darwin-arm64": "aarch64-apple-darwin", "Linux-x86_64": "x86_64-unknow
           "Linux-aarch64": "aarch64-unknown-linux-musl"}[f"{platform.system()}-{platform.machine()}"]
 # The digests that the release page names, of its list and of each file. A file that differs is never run.
 RELEASES = {
+    "0.7.35": {"SHA256SUMS": "efa3820e34b4192a8a8dd53d51c0decb27cf0f10fe00b9183ab353bb1a2696d9",
+               "aarch64-apple-darwin": "aafaa366d69c1be59686ecf83bbd251b206532fc1ccd38ccf6e0dd0a1128733a",
+               "x86_64-unknown-linux-gnu": "fa743513e1b3baf61e31f80737ddc9222f350e6e9588e18e708a85523fe69ca2",
+               "aarch64-unknown-linux-musl": "bf110665576dd9774548026e9f29d12a9982c00edc9123750be7810fd09fcf81"},
     "0.7.85": {"SHA256SUMS": "ddcfee2b1d777c22ae6e77cfd41dc57f9c12a9f8f88929a710fbd6c075ce1be6",
                "aarch64-apple-darwin": "b507d36fcb25f16af50af14c10b9fcd59ce6213b352f13cb6361feee9fca1b48",
                "x86_64-unknown-linux-gnu": "9673b421590b77d15c131d9c34aec210303d790c2532efcf396546f698981a16",
@@ -29,9 +33,15 @@ RELEASES = {
               "aarch64-apple-darwin": "72b18c00789d7e9e5d0c92c7b5276468039d09c5b7c1ab38535e1f5ffa739e6c",
               "x86_64-unknown-linux-gnu": "ecb210c5e6dbec0cd03d5be0d0e75a6bbdb4a6a323b4f99b9583f7f6cd251715",
               "aarch64-unknown-linux-musl": "780b36f8fff1da12028b0ed1f73bb6c20f08592985484deaa3150e6c2e139ea1"},
+    "0.8.7": {"SHA256SUMS": "fe099004aaae4f7b0ffd3d860393cd32afb3d190c80673544efa09ce92e33ce0",
+              "aarch64-apple-darwin": "96c2e44b2bd46b5fe3e25bbe9097dd82d4b40d04e992237374f5ace56835735a",
+              "x86_64-unknown-linux-gnu": "db88961ad116abc15a1779042f59350af1bbcaa7aba766c9dd7d90629c4e2831",
+              "aarch64-unknown-linux-musl": "c61eb369429e4148f245d0a65d3c7c24b72f7a46432a2d2317432497abbc05ca"},
 }
-# The one that most people have when the programs under test come out.
-LAST = list(RELEASES)[-1]
+# Rex can replace a release with a candidate of the same version. The updater
+# requires a version increase, so keep its journeys on the earlier 0.8 release.
+STABLE = next(reversed(RELEASES))
+LAST = "0.8.2"
 
 
 def digest(file):

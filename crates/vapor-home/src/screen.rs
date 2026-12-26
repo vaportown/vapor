@@ -280,8 +280,7 @@ pub struct Screen {
     shown_at: Option<u64>,
     /// Something changed since the last frame, and whether the daemon was the cause.
     stale: bool,
-    /// The page with all keys is open, and this is how far it is scrolled.
-    help: Option<Scroll>,
+    help: Option<help::Help>,
     by_daemon: bool,
     /// A new second has begun since the last frame, and that alone can move rows.
     ticked: bool,
@@ -1037,7 +1036,8 @@ impl Screen {
         let Foot {
             mut left,
             mut right,
-        } = match self.help {
+        } = match &self.help {
+            Some(help) if help.preview.is_some() => help::draft_foot(),
             Some(_) => help::foot(),
             // Enter first brings the highlighted choice and its terms into view.
             None if which == Which::Setup
@@ -1155,6 +1155,11 @@ impl Screen {
     /// The line above the last row says so, or the last row itself, with the sign of the
     /// heading that has no room.
     fn count_hidden(&self) -> Option<Line> {
+        // The issue preview handles its own taps. Keep the only row for
+        // opening or cancelling the draft, even when a request arrives.
+        if matches!(&self.help, Some(help) if help.preview.is_some()) {
+            return None;
+        }
         let asks = |row: &Row| row.which == Which::Queue && !row.spots.is_empty();
         if self.frame.rows.iter().any(asks) {
             return None;
@@ -2289,7 +2294,7 @@ impl Screen {
                 }
                 Then::Say(words) => self.say(words, None),
                 Then::Edit(text) => self.effects.push(Effect::Edit(part, text)),
-                Then::Keys => self.help = Some(Scroll::default()),
+                Then::Keys => self.help = Some(help::Help::default()),
                 Then::Quit => self.effects.push(Effect::End(Exit::Quit)),
             }
         }
