@@ -12,48 +12,6 @@ use vapor_core::capacity::{Decision, Reason, Request, bytes};
 use vapor_os::disk::{self, Space};
 use vapor_proto::home::{self as wire, DiskAction, DiskReport, HomeReply, HomeRequest};
 
-const HELP: &str = "\
-Check space for a job or schedule a local health check.
-
-  vapor shepherd check --scratch <size|unknown> --reserve <size> [--pending <size>] [--dir <folder>] [--json]
-  vapor shepherd watch --reserve <size> --recover <size> [--dir <folder>] [--json]
-  vapor shepherd status [--json]
-  vapor shepherd pause [--json]
-  vapor shepherd mission [--enable] [--folder PATH] [--every 2h]
-                         [--model sol|sonnet|opus|neon] [--instructions-stdin] [--json]
-
-  vapor shepherd check --scratch 2GiB --reserve 10GiB --dir target
-
-Use whole numbers with B, KiB, MiB, GiB, or TiB. Give --scratch the
-additional space the job needs at its peak. Use unknown if you lack
-an estimate. Set --reserve to the space you want to leave free.
-Use --pending only for other writes that have yet to use disk space.
-
-The default folder is the current directory. For a missing folder,
-Shepherd checks its nearest existing parent. Use the folder
-where the job will write, including any redirected build cache.
-The check creates nothing, reserves no space, and starts no job.
-
-To watch one folder, run watch in your own terminal outside a session.
-Choose a folder that exists, a positive reserve, and a larger recovery
-threshold. The daemon samples once a minute. Needs you shows one item
-below the reserve. Two readings at or above --recover close it. Dismiss
-hides it for this incident. Run pause to stop and forget the watch.
-Vapor never deletes files to make room.
-
-Run mission to preview one worker on Sol at low effort every two hours.
-Use --instructions-stdin to append project instructions to the brief.
-Add --enable to start the first check and keep using your logins.
-Repeating it for the same folder returns the mission with its edits and
-pause intact. Use vapor mission show ID to read the log and see the next run.
-Use vapor mission pause ID to stop new runs. The disk watch is separate.
-
-Check exit codes
-  0   Fits
-  1   Short of space
-  2   Invalid arguments
-  3   Unknown estimate or unavailable volume";
-
 #[derive(Debug, Eq, PartialEq)]
 pub(super) enum Action {
     Help,
@@ -337,7 +295,7 @@ pub(super) async fn run(action: Action) -> Result<i32, String> {
         json,
     } = action
     else {
-        println!("{HELP}");
+        print!("{}", crate::embedded_text::shepherd_help()?);
         return Ok(0);
     };
     let report = Report::read(&directory, request);

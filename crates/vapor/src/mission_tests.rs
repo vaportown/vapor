@@ -150,7 +150,11 @@ fn create_rejects_legacy_syntax_and_bad_options_before_reading_stdin() {
 
 #[test]
 fn create_points_to_the_command_and_reports_an_older_daemon() {
-    assert!(HELP.contains("vapor mission create"));
+    assert!(
+        crate::embedded_text::mission_help()
+            .unwrap()
+            .contains("vapor mission create")
+    );
     for old in ["setup", "start"] {
         assert!(
             plan(&[old], "")

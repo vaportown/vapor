@@ -83,6 +83,8 @@ const RESULT: usize = 2_000;
 const HEADLINE: usize = 240;
 /// Ended workers that stay in the record.
 const REMEMBERED: usize = 12;
+/// This many pending entries call for a review even if none asks for one.
+const BACKLOG: u64 = 100;
 
 /// The key of the question that says that the manager fails. Its answer starts another try.
 const FAILING: &str = "manager";
@@ -115,6 +117,10 @@ pub struct Manager {
     /// Entries a successful turn read beyond a gap in the log.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub read_ahead: BTreeSet<u64>,
+    /// Results of retired scheduled workers. Show them at the next review
+    /// without starting a review when the worker leaves the record.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub scheduled_results: Vec<u64>,
     /// The manager's status while the screen explains the hourly wait.
     pub before_hourly_wait: Option<String>,
     /// When a turn last used the reserve.
@@ -1899,7 +1905,7 @@ impl<'a> Work<'a> {
         let effort = mission
             .effort
             .map_or(String::new(), |e| format!(" at {} effort", e.name()));
-        let text = format!("{name} starts on schedule with {}{effort}.", model.name());
+        let text = format!("Queued {name} on schedule with {}{effort}.", model.name());
         self.line(Author::Vapor, EntryKind::Decision, text, None);
     }
 
@@ -2023,6 +2029,9 @@ impl<'a> Work<'a> {
             }
             // Wait until the worker has finished its turn. The schedule's workers need nobody.
             EntryKind::Result => {
+                if self.step.manager.scheduled_results.contains(&e.seq) {
+                    return false;
+                }
                 let workers = &self.step.manager.workers;
                 let its = workers
                     .iter()
@@ -2087,7 +2096,7 @@ impl<'a> Work<'a> {
             // All personal decisions are in the snapshot, even beyond the
             // first page. Permission receipts don't fill the backlog either.
             let permissions = unread.clone().filter(|e| permission(e)).count() as u64;
-            if pending.saturating_sub(permissions) < 100 {
+            if pending.saturating_sub(permissions) < BACKLOG {
                 return;
             }
         }
@@ -2464,12 +2473,31 @@ impl<'a> Work<'a> {
             self.step.manager.chat.closing = chat.is_some_and(|s| !closed(s));
             self.step.manager.chat.opening = None;
         }
-        let workers = &mut self.step.manager.workers;
-        let mut spare = workers.iter().filter(|w| w.ended()).count();
-        workers.retain(|w| {
-            let drop = spare > REMEMBERED && w.ended() && !w.holds_place();
-            spare -= usize::from(drop);
-            !drop
+        let manager = &mut self.step.manager;
+        let quiet = &mut manager.scheduled_results;
+        quiet.retain(|seq| *seq > self.step.read_to);
+        let mut spare = manager.workers.iter().filter(|w| w.ended()).count();
+        manager.workers.retain(|w| {
+            if spare <= REMEMBERED || !w.ended() || w.holds_place() {
+                return true;
+            }
+            spare -= 1;
+            if w.scheduled && w.session.is_some() {
+                for e in self.view.unread {
+                    // Bound the record even if there's no login for the review.
+                    if quiet.len() >= BACKLOG as usize {
+                        break;
+                    }
+                    if e.seq > self.step.read_to
+                        && e.kind == EntryKind::Result
+                        && e.author == Author::Worker
+                        && e.session == w.session
+                    {
+                        quiet.push(e.seq);
+                    }
+                }
+            }
+            false
         });
         let deadline = self
             .stop_deadline()

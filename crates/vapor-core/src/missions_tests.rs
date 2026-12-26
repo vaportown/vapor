@@ -1980,19 +1980,41 @@ fn shepherd_mission_leaves_healthy_checks_to_the_schedule() {
     bed.mission.run_at = Some(T0);
     bed.look();
     assert_eq!(bed.mission.check_at, Some(T0 + 2 * HOUR));
-    assert_eq!(bed.worker("w1").effort, Some(Effort::Low));
-    bed.open("w1");
-    bed.finishes(W1, "t1", "No change.");
-    bed.wait(60);
-    assert_eq!(bed.manager.turns, 0);
+    // Retire enough workers to evict a scheduled result's author. Each step
+    // reloads the manager from its stored representation.
+    let mut session = String::new();
+    for n in 1..=REMEMBERED + 4 {
+        if n > 1 {
+            bed.wait(bed.mission.run_at.unwrap() - bed.now);
+            bed.does(&session, Doing::Closed(How::Person));
+            bed.look();
+        }
+        let name = format!("w{n}");
+        session = format!("m-1-{name}");
+        assert_eq!(bed.worker(&name).effort, Some(Effort::Low));
+        bed.open(&name);
+        bed.finishes(&session, "t1", "No change.");
+        bed.wait(60);
+        assert_eq!(bed.manager.turns, 0, "after run {n}");
+    }
+    assert!(bed.log.iter().any(|e| e.text.starts_with("Queued w1 ")));
+    let first = bed
+        .log
+        .iter()
+        .find(|e| e.kind == EntryKind::Result)
+        .unwrap()
+        .seq;
     bed.write_about(
         Author::Worker,
         EntryKind::Problem,
         "The check failed.",
-        Some(W1.into()),
+        Some(session),
     );
     bed.wait(60);
     assert_eq!(bed.manager.turns, 1);
+    assert!(bed.turn().shown.contains(&first));
+    bed.answer(bed.now + DAY, false, Vec::new());
+    assert!(bed.manager.scheduled_results.is_empty());
 }
 
 #[test]
