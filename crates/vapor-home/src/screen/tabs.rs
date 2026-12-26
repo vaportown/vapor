@@ -50,16 +50,20 @@ impl Screen {
         self.rooms[Which::Sessions as usize] = Some(u16::MAX);
         self.rooms[Which::Missions as usize] = Some(u16::MAX);
         self.rooms[Which::Usage as usize] = Some(self.room);
-        let mut draw = |which| {
-            if !self.on_page(which)
-                || which == Which::Queue
-                    && self.focus != Which::Queue
-                    && (self.focus == page || self.room < 14)
-                    && !self.parts[Which::Queue as usize].open()
-            {
+        let draw = |which| {
+            if !self.on_page(which) {
                 return (which, Vec::new());
             }
             let mut lines = self.lines(which);
+            // An expanded queue keeps its place when focus leaves. Only an
+            // answer returned to its author can share the chosen list.
+            if which == Which::Queue && self.focus != Which::Queue {
+                let full = self.parts[which as usize].open();
+                let returned = full && lines.iter().any(|l| l.key == crate::queue::FINISHED);
+                if (self.focus == page || self.room < 14 && !full) && !returned {
+                    lines.clear();
+                }
+            }
             if which == page && lines.is_empty() {
                 let hint = match page {
                     Which::Sessions => "Type a prompt to start a session.",
@@ -74,7 +78,7 @@ impl Screen {
             }
             (which, lines)
         };
-        ALL[1..].iter().copied().map(&mut draw).collect()
+        ALL[1..].iter().copied().map(draw).collect()
     }
 
     /// Each label and the symbol above it have the same full-width hit area.

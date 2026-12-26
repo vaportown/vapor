@@ -878,7 +878,7 @@ impl Screen {
         let mut used = stack.measure(which, self.list_at);
         for i in (0..stack.parts.len()).rev() {
             let part = stack.parts[i].0;
-            if part == which {
+            if part == which || !self.on_page(part) {
                 continue;
             }
             let below = part as usize > which as usize;
@@ -1036,11 +1036,17 @@ impl Screen {
                 vec![list]
             }
         };
+        // Sticky headings belong to a list on its own. With a returned
+        // answer above it, the headings scroll with their respective rows.
+        let shared = self.tab == Some(self.focus)
+            && parts
+                .iter()
+                .any(|(w, rows)| *w == Which::Queue && !rows.is_empty());
         Stack {
             head,
             board,
             parts,
-            open: open.is_some(),
+            open: open.is_some() && !shared,
             tall,
             // The missions and the usage, with setup between them. They stay where they are
             // when a request or a session comes.

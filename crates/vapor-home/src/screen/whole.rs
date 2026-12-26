@@ -2620,3 +2620,45 @@ fn a_mission_can_be_read_and_found_again_without_opening_the_chat() {
         Effect::Ask(_, HomeRequest::Open { .. } | HomeRequest::Answer { .. })
     )));
 }
+
+// [screen.rows] [screen.tap] [screen.guard]
+#[test]
+fn an_expanded_queue_stays_separate_from_the_list_on_a_phone() {
+    for height in [24, 30] {
+        let mut screen = on_a_day(sample::busy(), 40, height);
+        screen.frame();
+        screen.input(Input::Tap { col: 7, row: 2 }, 1_000);
+        let queue = text(&mut screen);
+        assert_eq!(screen.focus, Which::Queue, "{queue}");
+        assert!(
+            queue.contains("Allow once") && !queue.contains("MISSIONS") && !queue.contains("USAGE"),
+            "{queue}"
+        );
+        screen.input(
+            Input::Tap {
+                col: 18,
+                row: height - 1,
+            },
+            2_000,
+        );
+        let shown = text(&mut screen);
+        assert_eq!(screen.focus, Which::Missions, "{shown}");
+        assert!(
+            shown.contains("MISSIONS")
+                && !shown.contains("Allow once")
+                && shown.contains("4 need you"),
+            "{shown}"
+        );
+        screen.input(
+            Input::Tap {
+                col: 32,
+                row: height - 4,
+            },
+            3_000,
+        );
+        let back = text(&mut screen);
+        assert_eq!(screen.focus, Which::Queue, "{back}");
+        assert!(back.contains("Allow once"), "{back}");
+        assert!(answered(&screen.effects()).is_empty());
+    }
+}
