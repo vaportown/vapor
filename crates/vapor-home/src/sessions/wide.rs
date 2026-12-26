@@ -89,29 +89,30 @@ impl Sessions {
         let Some(session) = self.all(home).find(|session| session.id == key) else {
             return Vec::new();
         };
-        let mut rows = if self.searches() {
-            self.result(session, home, cx)
-        } else {
-            tiles::tile(session, home.recent(key), home, cx)
-        };
-        let name = self.whereabouts(home, session);
-        if let Some((name, title)) = name.zip(rows.first_mut()) {
-            let name = Piece::new(Tone::Dim, format!("{name}   "));
-            title.right.insert(0, name);
+        let group = self.whereabouts(home, session);
+        if !self.searches() {
+            return tiles::in_group(session, home.recent(key), home, cx, group.as_deref());
         }
-        rows
-    }
-
-    /// A session with the line in which the search found it.
-    fn result(&self, session: &Session, home: &Home, cx: &Cx) -> Vec<Line> {
-        let title = self.marks(session, &session.title, Text::Title, Tone::Title);
+        let title = self.searched(Marked::default(), session, &session.title, Text::Title);
         let width = usize::from(cx.width).saturating_sub(2);
-        let about = match self.match_in(&self.chapters_of(session, home), session) {
-            Some(line) => line.rows(Tone::Dim, width, 2),
-            None => tiles::subtitle(session, home, cx, 2, Tone::Dim),
+        let found = self.match_in(&self.chapters_of(session, home), session);
+        let wrap = cx.rows > 1 + u16::from(found.is_some());
+        let mut rows = tiles::label(
+            session,
+            title,
+            home,
+            cx,
+            group.as_deref(),
+            Tone::Title,
+            wrap,
+        );
+        let room = usize::from(cx.rows).saturating_sub(rows.len()).min(2);
+        let about = match found {
+            Some(line) => line.rows(Tone::Dim, width, room),
+            None => tiles::subtitle(session, home, cx, room, Tone::Dim),
         };
-        let about = about.into_iter().map(tiles::row).collect();
-        tiles::low(session, title, about, home, cx)
+        rows.extend(about.into_iter().map(tiles::row));
+        tiles::low(session, rows, cx)
     }
 
     /// A text of a session, with the letters that the search found.

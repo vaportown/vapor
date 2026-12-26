@@ -432,6 +432,10 @@ impl Screen {
         self.stale = true;
     }
 
+    pub(crate) const fn connected(&self) -> bool {
+        self.away.is_none()
+    }
+
     /// The person works in another window or pane, as far as the terminal says.
     pub(crate) const fn elsewhere(&self) -> bool {
         self.elsewhere

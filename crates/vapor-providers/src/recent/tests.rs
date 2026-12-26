@@ -1483,3 +1483,54 @@ proptest! {
         prop_assert!(bench.read().len() <= MOMENTS);
     }
 }
+
+// [sessions.live] [screen.fast]
+#[test]
+fn only_recent_output_from_this_conversation_counts() {
+    let stamp = "2026-01-01T00:00:00Z";
+    let start = 1_767_225_600;
+    let usage = json!({"input_tokens": 10_000, "output_tokens": 40});
+    let rows = [
+        json!({"timestamp": stamp, "type": "assistant", "message": {"id": "first", "usage": usage}}),
+        json!({"timestamp": stamp, "type": "token_usage_record", "payload": {"thread_id": ID, "response_id": "first", "usage": usage}}),
+        json!({"created_at": stamp, "type": "PLANNER_RESPONSE", "step_index": 41, "output_tokens": 40}),
+    ];
+    for (client, row) in CLIENTS.into_iter().zip(rows) {
+        let mut bench = Bench::new(client);
+        bench.add(b"{bad}\n");
+        let bytes = lines(&[row.clone(), row]);
+        let (piece, rest) = bytes.split_at(13);
+        bench.add(piece);
+        bench.read();
+        assert_eq!(bench.record.output(start), 0);
+        bench.add(rest);
+        bench.read_far();
+        assert_eq!(bench.record.output(start - 1), 0);
+        assert_eq!(bench.record.output(start + 9), 40, "{client:?}");
+        assert_eq!(bench.record.output(start + 10), 0);
+        fs::write(&bench.path, b"{}\n").unwrap();
+        bench.read();
+        assert_eq!(bench.record.output(start), 0);
+    }
+}
+
+#[test]
+fn totals_foreign_answers_and_the_previous_turn_do_not_light_up_a_session() {
+    let mut bench = Bench::new(ProviderKind::Codex);
+    let stamp = "2026-01-01T00:00:00Z";
+    let row = |id| {
+        json!({"type": "token_usage_record", "timestamp": stamp,
+        "payload": {"thread_id":id, "response_id":"a", "usage":{"output_tokens":81}}})
+    };
+    let total = json!({"type":"event_msg","timestamp":stamp,"payload":{"type":"token_count",
+        "info":{"last_token_usage":{"output_tokens": 88}}}});
+    bench.add(&lines(&[row("other"), total]));
+    bench.read();
+    assert_eq!(bench.record.output(1_767_225_600), 0);
+    bench.add(&lines(&[row(ID)]));
+    bench.read();
+    assert_eq!(bench.record.output(1_767_225_600), 81);
+    bench.add(&lines(&[json!({"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"text","text":"Next"}]}}})]));
+    bench.read();
+    assert_eq!(bench.record.output(1_767_225_600), 0);
+}

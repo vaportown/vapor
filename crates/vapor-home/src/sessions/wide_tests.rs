@@ -3,7 +3,8 @@
 
 use super::*;
 use crate::sample::{NOW, busy, rough};
-use crate::view::{Head, Part, Then};
+use crate::sessions::{open_in_rex, tally};
+use crate::view::{CellWidth, Head, Part, Then};
 use proptest::prelude::*;
 use vapor_proto::home::{HomeReply, HomeRequest, Place, Refusal, SessionState};
 
@@ -151,7 +152,7 @@ fn a_search_shows_where_it_found_each_session() {
     assert_eq!(
         text(&part.tile("s13", &home, &cx(3))),
         [
-            "↺ Make uploads resumable  3 Dec",
+            "↺ Make uploads resumable  ops  3 Dec",
             "  Chapter 5 of 5, Locking. One writer for each",
             "  file.",
         ]
@@ -452,4 +453,161 @@ proptest! {
             }
         }
     }
+}
+
+// [screen.widths] [screen.tap] [sessions.search] [sessions.live]
+#[test]
+fn matching_prefixes_keep_their_endings_in_the_list_and_tiles() {
+    let mut home = busy();
+    home.sessions.truncate(2);
+    home.needs.clear();
+    home.recently_closed = 0;
+    for (session, end) in home.sessions.iter_mut().zip(["staging", "production"]) {
+        session.state = SessionState::Working;
+        session.title = format!("Check the upload worker after the retry on {end}");
+        session.summary = "Reading the queue".into();
+        session.folder = "/src/uploads".into();
+    }
+    let mut part = Sessions::default();
+    let small = Cx {
+        width: 37,
+        room: Some(6),
+        beside: None,
+        ..narrow()
+    };
+    let list = part.lines(&home, &small);
+    for (id, end) in [("s0", "staging"), ("s1", "production")] {
+        let tile = part.tile(id, &home, &cx(3));
+        for lines in [&list, &tile] {
+            let rows: Vec<_> = lines.iter().filter(|r| r.key == id).collect();
+            assert!(rows[0].text().contains("uploads"), "{:?}", text(lines));
+            assert!(rows[1].text().contains(end), "{:?}", text(lines));
+            assert_eq!(rows[1].tap, Some(Tap(format!("open {id}"))));
+            assert!(rows.iter().skip(1).all(|line| !line.marked));
+        }
+    }
+    assert_eq!(part.key(Key::plain(Code::Down), &home, &small), Did::Done);
+    assert_eq!(part.at, Item::Session("s1".into()));
+    let part = searching(&home, "production");
+    assert_eq!(bold(&part.tile("s1", &home, &cx(3))), ["production"]);
+    assert_eq!(bold(&part.lines(&home, &small)), ["production"]);
+}
+
+// [sessions.live] [sessions.filter] [sessions.count]
+#[test]
+fn activity_review_input_and_finish_agree_in_both_views() {
+    use vapor_proto::home::{Live, Now, TurnEnd};
+    let mut home = busy();
+    home.sessions.truncate(1);
+    home.needs.clear();
+    home.recently_closed = 0;
+    home.live = vec![Now {
+        id: "s0".into(),
+        live: vec![Live::Output {
+            at: NOW - 3,
+            count: 320,
+        }],
+    }];
+    let part = Sessions::default();
+    let wide = cx(3);
+    let small = Cx {
+        room: Some(5),
+        ..narrow()
+    };
+    for (state, end, mark, message, count) in [
+        (SessionState::Working, None, "●", "now", (1, 0)),
+        (
+            SessionState::Done,
+            Some(TurnEnd::Checking),
+            "◌",
+            "Checking whether to continue",
+            (1, 0),
+        ),
+        (
+            SessionState::Done,
+            Some(TurnEnd::Input),
+            "↵",
+            "Waiting for your input",
+            (0, 1),
+        ),
+        (SessionState::Done, None, "○", "2m", (0, 1)),
+    ] {
+        let session = &mut home.sessions[0];
+        session.state = state;
+        session.turn_end = end;
+        assert_eq!(tally(open_in_rex(&home)), count);
+        for (show, expected) in [(Show::Working, count.0), (Show::Done, count.1)] {
+            let filtered = Sessions {
+                show,
+                ..Sessions::default()
+            };
+            assert_eq!(filtered.shows(&home.sessions[0]), expected == 1);
+        }
+        for lines in [part.lines(&home, &small), part.tile("s0", &home, &wide)] {
+            let rows: Vec<_> = lines
+                .iter()
+                .filter(|row| row.key == "s0")
+                .map(Line::text)
+                .collect();
+            assert!(rows[0].starts_with(mark), "{rows:?}");
+            assert!(rows.join(" ").contains(message), "{rows:?}");
+            if state == SessionState::Working {
+                assert!(rows.join(" ").contains("/10s"), "{rows:?}");
+            } else {
+                assert!(!rows.join(" ").contains("/10s"), "{rows:?}");
+            }
+        }
+    }
+}
+
+// [screen.widths] [sessions.search]
+#[test]
+fn project_color_survives_resizing_search_and_different_parent_folders() {
+    let mut home = busy();
+    let s = &mut home.sessions[0];
+    s.folder = "/tmp/Lib-東京-render-worker".into();
+    let (color, name) = tiles::project(s).unwrap();
+    assert!(name.width() <= 12 && name.ends_with("orker") && name.starts_with("Lib-"));
+    s.folder = "/another/lib-東京-render-worker/".into();
+    assert_eq!(tiles::project(s).unwrap().0, color);
+    s.folder = "/".into();
+    assert!(tiles::project(s).is_none());
+    s.folder = "/src/api".into();
+    let (tone, _) = tiles::project(s).unwrap();
+    let part = searching(&home, "upload");
+    for lines in [part.lines(&home, &narrow()), part.tile("s0", &home, &cx(3))] {
+        assert!(
+            lines
+                .iter()
+                .flat_map(|line| &line.right)
+                .any(|piece| matches!(piece,
+            Piece::Text {text, tone: t, ..} if text == "api" && *t == tone)),
+            "{:?}",
+            text(&lines)
+        );
+    }
+}
+
+// [sessions.live] [screen.widths]
+#[test]
+fn the_last_detail_row_explains_who_should_act() {
+    let mut home = busy();
+    home.sessions.truncate(2);
+    home.recently_closed = 0;
+    home.needs.clear();
+    home.sessions[0].title = "Start the build".into();
+    home.sessions[1].title = "Package the app".into();
+    home.sessions[1].state = SessionState::Done;
+    home.sessions[1].turn_end = Some(vapor_proto::home::TurnEnd::Input);
+    let small = Cx {
+        width: 37,
+        room: Some(3),
+        ..narrow()
+    };
+    let rows = Sessions::default().lines(&home, &small);
+    assert_eq!(rows.len(), 3);
+    assert!(
+        rows[2].text().contains("Waiting for your input"),
+        "{rows:?}"
+    );
 }

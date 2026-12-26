@@ -39,6 +39,7 @@ pub(super) struct Facts {
     pub(super) runs: Option<Doing>,
     pub(super) doing: Option<Doing>,
     pub(super) beside: u32,
+    pub(super) output: Option<Live>,
 }
 
 /// The lines of what one screen shows.
@@ -151,6 +152,7 @@ impl Line {
         if working {
             let doing = self.calm.show(doing, now, clock);
             live.extend(doing.map(Live::Doing));
+            live.extend(facts.output.clone());
             live.extend((facts.beside > 0).then_some(Live::Beside(facts.beside)));
         } else {
             self.rest();
@@ -164,6 +166,7 @@ impl Line {
         self.calm = Calm::default();
         if let Some(facts) = &mut self.facts {
             (facts.runs, facts.doing) = (None, None);
+            facts.output = None;
         }
     }
 }

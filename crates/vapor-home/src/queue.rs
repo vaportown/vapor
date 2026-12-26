@@ -1347,7 +1347,12 @@ impl Part for Queue {
             let sign = Piece::new(Tone::Good, "✓");
             return Some(Head::about(sign, vec![clear, working.or(1, "")]));
         }
-        let count = Token::new(Tone::Name, items.len().to_string());
+        let tone = if home.needs.iter().any(stops) {
+            Tone::Pulse
+        } else {
+            Tone::Name
+        };
+        let count = Token::new(tone, items.len().to_string());
         let kinds = |short, most| kinds(&items, short, most);
         let all = usize::MAX;
         let kinds = Token::new(Tone::Dim, kinds(false, all))

@@ -197,11 +197,25 @@ impl Grid {
     }
 
     /// Puts another sign into this cell, which keeps its look.
-    pub fn turn(&mut self, at: (u16, u16), sign: char) {
+    pub fn turn(&mut self, at: (u16, u16), sign: char) -> bool {
         let at = self.place(at);
-        if let Some(cell) = self.cells.get_mut(at) {
-            cell.glyph = Glyph::One(sign);
-        }
+        let Some(cell) = self.cells.get_mut(at) else {
+            return false;
+        };
+        let next = Glyph::One(sign);
+        let changed = cell.glyph != next;
+        cell.glyph = next;
+        changed
+    }
+
+    pub(crate) fn light(&mut self, at: (u16, u16), look: Look) -> bool {
+        let at = self.place(at);
+        let Some(cell) = self.cells.get_mut(at) else {
+            return false;
+        };
+        let changed = cell.look != look;
+        cell.look = look;
+        changed
     }
 
     /// Adds the bytes for these cells, and for nothing else.

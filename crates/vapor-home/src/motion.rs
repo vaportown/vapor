@@ -7,6 +7,7 @@
 use crate::pictures::{Image, transmit};
 use crate::theme::Rgb;
 use std::fmt::Write;
+use vapor_proto::home::{Client, Family};
 
 /// Frames, each shown for this many milliseconds.
 pub struct Film {
@@ -44,6 +45,65 @@ pub const SLOW: u64 = 1_000;
 /// blinks as a whole.
 pub fn sign(step: usize, row: u16) -> char {
     SIGN[(step % SIGN.len() + usize::from(row)) % SIGN.len()]
+}
+
+/// A client's path through the eight dots is fixed. A model changes how
+/// many dots travel together. Recent output alone changes their speed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Spinner {
+    client: Client,
+    dots: u8,
+    every: usize,
+}
+
+impl Spinner {
+    pub fn new(client: Client, family: Option<Family>, output: u64) -> Self {
+        use Family::*;
+        let dots = match family {
+            None | Some(Local | OpenRouter) => 2,
+            Some(Sonnet | Terra | Helium | Mistral) => 3,
+            Some(Opus | Sol | Neon | Glm) => 4,
+            Some(Fable | Astra | Carbon | DeepSeek) => 5,
+            Some(Kimi) => 6,
+        };
+        // Output comes in batches. Never infer it from a tool's output,
+        // an input token count, or the time spent at the prompt.
+        let every = match output {
+            0 => 4,
+            1..=199 => 2,
+            _ => 1,
+        };
+        Self {
+            client,
+            dots,
+            every,
+        }
+    }
+
+    pub fn frame(self, step: usize, row: u16) -> char {
+        // Clockwise, rising, crossing, and back and forth across the rows.
+        let path = match self.client {
+            Client::Claude => [0, 3, 4, 5, 7, 6, 2, 1],
+            Client::Codex => [6, 2, 1, 0, 7, 5, 4, 3],
+            Client::Antigravity => [0, 4, 2, 7, 3, 1, 5, 6],
+            Client::OpenCode => [0, 3, 1, 4, 2, 5, 6, 7],
+        };
+        let at = (step / self.every).wrapping_add(usize::from(row));
+        let dots = (0..usize::from(self.dots))
+            .fold(0, |bits, n| bits | (1 << path[at.wrapping_add(n) % 8]));
+        char::from_u32(0x2800 + dots).unwrap_or('●')
+    }
+
+    pub(crate) fn has_output(self) -> bool {
+        self.every < 4
+    }
+
+    pub(crate) fn lit(self, step: usize, row: u16) -> bool {
+        self.has_output()
+            && (step / self.every)
+                .wrapping_add(usize::from(row))
+                .is_multiple_of(5)
+    }
 }
 
 /// How long the ripple of a new session takes, in milliseconds.
@@ -101,6 +161,31 @@ pub fn flash(color: Rgb, cells: u16) -> Film {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // [sessions.live] [screen.fast]
+    #[test]
+    fn paths_differ_and_only_reported_output_changes_the_pace() {
+        let mut paths = std::collections::HashSet::new();
+        for client in Client::ALL {
+            let draw = |count| Spinner::new(client, None, count);
+            let fast = draw(400);
+            let path = (0..8).map(|i| fast.frame(i, 0)).collect::<String>();
+            assert!(paths.insert(path));
+            assert_eq!(draw(0).frame(0, 0), draw(0).frame(3, 0));
+            assert_eq!(draw(0).frame(4, 0), fast.frame(1, 0));
+            assert_eq!(draw(50).frame(2, 0), fast.frame(1, 0));
+            assert_ne!(fast.frame(0, 0), fast.frame(1, 0));
+            assert!(!draw(0).lit(0, 0));
+            assert!(fast.lit(0, 0));
+        }
+        for family in Family::ALL {
+            let spin = Spinner::new(family.client(), Some(family), u64::MAX);
+            for step in [0, 1, 2, 8, usize::MAX] {
+                let dots = u32::from(spin.frame(step, 10)) - 0x2800;
+                assert_eq!(dots.count_ones(), u32::from(spin.dots));
+            }
+        }
+    }
 
     fn strongest(frame: &Image) -> f32 {
         let (width, height) = (i64::from(frame.size.0), i64::from(frame.size.1));

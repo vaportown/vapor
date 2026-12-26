@@ -214,6 +214,9 @@ pub(crate) struct AutoFollowup {
     evaluated: VecDeque<String>,
     last_followup_ms: Option<u64>,
     turn_seen: bool,
+    /// Only a verdict for the same turn can ask for input. The judge's words
+    /// stay private, and this flag gives no authority to type.
+    needs_input: bool,
     last_selection_generation: Option<u64>,
     human_typed_idle: bool,
     idle_since: Option<Instant>,
@@ -277,6 +280,7 @@ impl AutoFollowup {
             evaluated: VecDeque::new(),
             last_followup_ms: None,
             turn_seen: false,
+            needs_input: false,
             last_selection_generation: None,
             human_typed_idle: false,
             idle_since: None,
@@ -338,6 +342,25 @@ impl AutoFollowup {
         }
     }
 
+    /// What the screen can say while the client is at its prompt.
+    pub(crate) fn turn_end(&self, now: Instant) -> Option<vapor_proto::home::TurnEnd> {
+        use vapor_proto::home::TurnEnd;
+        // A new prompt has to settle before the review can start. Bound
+        // that indication too, in case no complete transcript ever arrives.
+        let settling = self.next_check.is_none()
+            && self.idle_since.is_some_and(|since| {
+                now.saturating_duration_since(since) < self.pace.idle_settle * 2
+            });
+        if self.judging() || self.retry.is_some() || self.typing() || settling && !self.needs_input
+        {
+            Some(TurnEnd::Checking)
+        } else if self.needs_input {
+            Some(TurnEnd::Input)
+        } else {
+            None
+        }
+    }
+
     /// True while a background follow-up judge is running for the current idle prompt.
     #[must_use]
     pub(crate) fn judging(&self) -> bool {
@@ -358,6 +381,7 @@ impl AutoFollowup {
         // The original prompt can fail before the next supervision tick. Anchor
         // intervention to the selection that actually admitted this replacement.
         self.last_selection_generation = Some(selection_generation);
+        self.needs_input = false;
         self.recap = None;
         self.review_evidence = None;
         self.retry = None;
@@ -406,6 +430,7 @@ impl AutoFollowup {
     /// and advance the client launch floor so turns finished while Approve was disabled are
     /// never evaluated retroactively when Approve is re-enabled.
     pub(crate) fn policy_changed(&mut self, now_ms: u64) {
+        self.needs_input = false;
         self.recap = None;
         self.review_evidence = None;
         self.retry = None;
@@ -582,6 +607,9 @@ impl AutoFollowup {
             return FollowupAction::Nothing;
         }
 
+        if person_intervened || seen.working {
+            self.needs_input = false;
+        }
         if person_intervened {
             self.clear_review();
             if self.human_typed_idle {
@@ -821,7 +849,9 @@ impl AutoFollowup {
             self.clear_review();
             self.next_check = Some(seen.now + self.pace.idle_recheck);
             let prompt = match verdict {
-                FollowupVerdict::Done { .. } | FollowupVerdict::NeedsPerson { .. } => {
+                FollowupVerdict::Done { .. } => return FollowupAction::Nothing,
+                FollowupVerdict::NeedsPerson { .. } => {
+                    self.needs_input = true;
                     return FollowupAction::Nothing;
                 }
                 FollowupVerdict::Followup { prompt, .. } => prompt,
@@ -1041,6 +1071,7 @@ impl AutoFollowup {
             self.remember_evaluated(turn.id);
             return FollowupAction::Nothing;
         };
+        self.needs_input = false;
         self.review_evidence = Some(evidence);
         FollowupAction::StartJudge {
             turn_id: turn.id,
@@ -1142,6 +1173,109 @@ mod tests {
             from_screen_tail: false,
             has_active_background: false,
             has_pending_question: false,
+        }
+    }
+
+    // [sessions.live] [settings.now]
+    #[test]
+    fn only_a_verified_request_waits_for_the_person_and_never_types() {
+        use crate::autopilot::{Status, StatusTracker};
+        use vapor_proto::home::TurnEnd;
+        for case in [
+            "done",
+            "input",
+            "busy",
+            "changed",
+            "replaced",
+            "setting",
+            "interrupted",
+        ] {
+            let mut af = AutoFollowup::new(true, 2, 10_000, fast_pace());
+            let mut frame = base_frame(Instant::now(), 12_000);
+            let mut tracker = StatusTracker::new(
+                vapor_proto::SessionId("s".into()),
+                frame.seen.now,
+                fast_pace(),
+            );
+            tracker.set_base(Status::idle());
+            let mut turn = sample_turn(
+                "t",
+                12_000,
+                Some("Check both builds."),
+                "Which build should I use?",
+            );
+            let tick = |af: &mut AutoFollowup, frame, turn: &TurnSnapshot| {
+                tick_turn(
+                    af,
+                    frame,
+                    &sample_facts(),
+                    &TermModes::default(),
+                    TurnRead::Ready(turn.clone()),
+                    &mut |_| false,
+                )
+            };
+            frame.seen.working = true;
+            assert_eq!(tick(&mut af, frame, &turn), FollowupAction::Nothing);
+            frame.seen.working = false;
+            assert_eq!(tick(&mut af, frame, &turn), FollowupAction::Nothing);
+            assert_eq!(af.turn_end(frame.seen.now), Some(TurnEnd::Checking));
+            frame.seen.now += Duration::from_millis(25);
+            let FollowupAction::StartJudge {
+                turn_id,
+                selection_generation,
+                policy,
+                ..
+            } = tick(&mut af, frame, &turn)
+            else {
+                panic!("expected a review")
+            };
+            let (tx, rx) = mpsc::channel();
+            af.set_pending_judge(turn_id, selection_generation, policy, rx);
+            assert_eq!(af.turn_end(frame.seen.now), Some(TurnEnd::Checking));
+            tracker.turn_end(af.turn_end(frame.seen.now));
+            assert!(matches!(tracker.poll(frame.seen.now, 12, false),
+               Some(vapor_proto::PoolEvent::SessionStatus { activity: vapor_proto::SessionActivity::Idle,
+                    attention: None, detail: Some(label), .. }) if label == TurnEnd::Checking.label()));
+            let verdict = if case == "done" {
+                FollowupVerdict::Done {
+                    rationale: "Tested".into(),
+                }
+            } else {
+                FollowupVerdict::NeedsPerson {
+                    rationale: "Private reasoning".into(),
+                }
+            };
+            tx.send(Ok((verdict, sample_judge()))).unwrap();
+            if case == "changed" {
+                turn.id = "later".into();
+            }
+            if case == "interrupted" {
+                frame.selection_generation += 1;
+            }
+            assert_eq!(tick(&mut af, frame, &turn), FollowupAction::Nothing);
+            if matches!(case, "done" | "changed" | "interrupted") {
+                assert_eq!(af.turn_end(frame.seen.now), None);
+                continue;
+            }
+            assert_eq!(af.turn_end(frame.seen.now), Some(TurnEnd::Input));
+            tracker.turn_end(af.turn_end(frame.seen.now));
+            assert!(matches!(tracker.poll(frame.seen.now, 13, false),
+               Some(vapor_proto::PoolEvent::SessionStatus { activity: vapor_proto::SessionActivity::Idle,
+                    attention: None, detail: Some(label), .. }) if label == TurnEnd::Input.label()));
+            match case {
+                "busy" => frame.seen.working = true,
+                "setting" => frame.policy.enabled = false,
+                "replaced" => af.client_replaced(14_000, 0),
+                _ => frame.selection_generation += 1,
+            }
+            assert_eq!(tick(&mut af, frame, &turn), FollowupAction::Nothing);
+            assert_eq!(af.turn_end(frame.seen.now), None, "{case}");
+            tracker.turn_end(af.turn_end(frame.seen.now));
+            assert!(matches!(
+                tracker.poll(frame.seen.now, 14, false),
+                Some(vapor_proto::PoolEvent::SessionStatus { detail: None, .. })
+            ));
+            assert!(!af.typing());
         }
     }
 

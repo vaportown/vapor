@@ -224,6 +224,7 @@ impl Bench {
             login: None,
             launch: None,
             cut_off: false,
+            turn_end: None,
             uses_current_settings: false,
             ultra: false,
             branch: None,
