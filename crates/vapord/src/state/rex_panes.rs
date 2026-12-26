@@ -4,12 +4,12 @@
 //! What the daemon's records and the panes in Rex say about each other: a pane shows its
 //! session's title, and a session knows when its pane was closed.
 
-use super::{DaemonState, TaskState};
-use crate::home::actions::ended;
+use super::{DaemonState, PaneControl, TaskState};
+use crate::home::actions::{ended, opened_here};
 use crate::home::needs::lost;
 use crate::rex_link::{self, Layout, Shown};
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use tokio::sync::Notify;
 use vapor_core::naming::tidy_title;
@@ -300,17 +300,89 @@ impl DaemonState {
         }
     }
 
+    /// [sessions.rex-untouched] [missions.recover] Failures stay readable for
+    /// five minutes. No amount of time turns a live session into a candidate.
+    pub(crate) async fn sweep_panes(&self, now: u64) {
+        crate::home::actions::reap_starts(self, now).await;
+        let Some((layout, mut receipts)) = rex_link::session_panes(self, now) else {
+            return;
+        };
+        let ready = |task: &TaskRecord| {
+            task.host_id.as_ref() == Some(self.host_id())
+                && !lost::pending(task)
+                && !lost::marked(task)
+                && (task.state == TaskState::Exited
+                    || (task.state == TaskState::Failed
+                        && now.saturating_sub(task.updated_at_secs) >= rex_link::KEEP_ERROR_SECS))
+        };
+        // A block can outlive its task. A task can also predate the separate
+        // opening receipt. Either identifies an exact block in its original group.
+        let visible: HashSet<_> = layout.panes.iter().map(|p| &p.block).collect();
+        let mut busy = HashSet::new();
+        let Some(()) = self.with_tasks(|tasks| {
+            for task in tasks.records() {
+                let Some(block) = task.rex_block.as_ref().filter(|b| visible.contains(*b)) else {
+                    continue;
+                };
+                if !ready(task) {
+                    busy.insert(block.clone());
+                } else if opened_here(task) {
+                    receipts
+                        .entry(block.clone())
+                        .or_insert_with(|| task.rex_session.clone());
+                }
+            }
+        }) else {
+            return;
+        };
+        for pane in &layout.panes {
+            if busy.contains(&pane.block) || receipts.get(&pane.block) != Some(&pane.group) {
+                continue;
+            }
+            // Recheck all claimants after each await. A concurrent reopen
+            // takes the session lock, and a registration honors PaneControl.
+            let _turn = self.session_turn().lock().await;
+            let _guard = {
+                let Ok(mut tasks) = self.inner.tasks.write() else {
+                    return;
+                };
+                if tasks
+                    .records()
+                    .any(|task| task.rex_block.as_ref() == Some(&pane.block) && !ready(task))
+                    || !tasks.controlling_panes.insert(pane.block.clone())
+                {
+                    continue;
+                }
+                PaneControl {
+                    store: self.inner.tasks.clone(),
+                    block: Some(pane.block.clone()),
+                    archive_task: None,
+                }
+            };
+            rex_link::close_ended(self, pane).await;
+        }
+    }
+
     /// Keeps the connection to Rex open, and the panes' titles right.
     pub fn spawn_pane_sync(&self) -> tokio::task::JoinHandle<()> {
         rex_link::keep_open(self);
         let state = self.clone();
         crate::spawn_background(async move {
-            loop {
-                state.present_rex_panes().await;
-                // Rex reports each step while the person drags a divider.
-                tokio::time::sleep(Duration::from_millis(250)).await;
-                state.inner.runtime.panes.wake.notified().await;
-            }
+            let titles = async {
+                loop {
+                    state.present_rex_panes().await;
+                    // Rex reports each step while the person drags a divider.
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    state.inner.runtime.panes.wake.notified().await;
+                }
+            };
+            let sweep = async {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    state.sweep_panes(Self::now_secs()).await;
+                }
+            };
+            tokio::join!(titles, sweep);
         })
     }
 
@@ -346,6 +418,93 @@ mod tests {
             ]})
         });
         json!([{"id": "s-1", "name": "Work", "tabs": tabs.collect::<Vec<_>>()}])
+    }
+
+    // [sessions.rex-untouched] [sessions.reopen] [missions.recover]
+    #[tokio::test]
+    async fn sweep_panes_retries_only_finished_local_openings_and_preserves_history() {
+        use crate::rex_link::tests::{list, willing};
+        let fake = FakeRex::new();
+        let state = fake.daemon();
+        let panes = [
+            "done", "worker", "idle", "starting", "recover", "away", "manual", "shared",
+        ];
+        for block in panes {
+            let mut row = task(&state, block);
+            row.rex_session = "s-1".into();
+            row.state = match block {
+                "idle" => TaskState::Idle,
+                "starting" => TaskState::Launching,
+                "worker" | "recover" => TaskState::Failed,
+                _ => TaskState::Exited,
+            };
+            if block != "manual" {
+                row.facets.insert("vapor.opening".into(), json!(block));
+            }
+            match block {
+                "away" => row.host_id = Some(vapor_proto::HostId("other".into())),
+                "recover" => {
+                    row.facets
+                        .insert(vapor_proto::LOST_FACET.into(), json!({"rex_recovery":true}));
+                }
+                "worker" => {
+                    row.facets.insert(
+                        vapor_proto::missions::FACET.into(),
+                        vapor_proto::missions::facet_in("m", vapor_proto::home::Role::Worker, None),
+                    );
+                }
+                _ => {}
+            }
+            state.hold_tasks().upsert(row);
+        }
+        let mut replacement = task(&state, "next");
+        replacement.rex_block = Some("shared".into());
+        state.hold_tasks().upsert(replacement);
+        let before = state.hold_tasks().list();
+        let groups = group(&panes.map(|block| [block, "shell", "main"]));
+        let mut first = true;
+        let rex = fake.serve(groups, move |ask| {
+            if std::mem::take(&mut first) {
+                return Some(json!({"no": "code=timeout"}));
+            }
+            willing(ask)
+        });
+        until(&state, Rex::Connected).await;
+        state.sweep_panes(10).await;
+        let asked = list(&rex);
+        assert_eq!(
+            asked.len(),
+            1,
+            "keep the error readable, collect the success"
+        );
+        assert_eq!(asked[0]["block"], "done");
+        state.sweep_panes(601).await;
+        let asked = list(&rex);
+        assert!(
+            asked
+                .iter()
+                .all(|q| q["run"] == "close" && q["ended_only"] == true)
+        );
+        let mut targets: Vec<_> = asked.iter().map(|a| a["block"].as_str().unwrap()).collect();
+        targets.sort_unstable();
+        assert_eq!(targets, ["done", "done", "worker"]);
+        assert_eq!(state.hold_tasks().list(), before);
+
+        // A wrapper takes the pane after the snapshot but before the close.
+        let turn = state.session_turn().lock().await;
+        let sweep = state.sweep_panes(10);
+        tokio::pin!(sweep);
+        tokio::select! {
+            biased;
+            () = &mut sweep => panic!("cleanup skipped the opening lock"),
+            () = std::future::ready(()) => {}
+        }
+        let mut other = task(&state, "replacement");
+        other.rex_block = Some("done".into());
+        state.hold_tasks().upsert(other);
+        drop(turn);
+        sweep.await;
+        assert_eq!(list(&rex), asked);
     }
 
     #[tokio::test]

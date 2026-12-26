@@ -39,7 +39,7 @@ use vapor_store::missions::{Managed, MissionStep, NewEntry, NewNotice, NewQuesti
 const LOG: usize = 40;
 /// How many managers think at the same time.
 const THINKERS: usize = 3;
-/// How often Vapor looks for worktrees that nobody needs.
+/// How often Vapor looks for expired start records and unused worktrees.
 const TIDY: Duration = Duration::from_secs(600);
 /// A program that still runs this long after its client ended won't end by itself.
 const ENDING: Secs = 120;
@@ -137,8 +137,8 @@ pub(super) struct Desk {
     /// When Vapor last looked for worktrees to remove.
     tidied: Mutex<Option<Duration>>,
     copying: Mutex<()>,
-    /// The panes of lost workers that Vapor has cleared. The person uses one that stayed.
-    cleared: Mutex<HashSet<String>>,
+    /// The last shell cleanup attempted for each worker the manager remembers.
+    cleared: Mutex<BTreeMap<String, String>>,
     /// The sessions of missions that were just archived. One whose client ended by itself left
     /// its pane.
     leavings: Mutex<Vec<String>>,
@@ -172,7 +172,6 @@ impl Desk {
     pub(super) fn new(state: DaemonState, hands: Arc<dyn Hands>) -> Self {
         // A daemon that stopped in the middle of a turn left its folder.
         let _ = std::fs::remove_dir_all(folder_of(&state).join("turns"));
-        let _ = mission_receipts::sweep(&state.effective_home_dir(), STARTS);
         Self {
             state,
             hands,
@@ -248,6 +247,7 @@ impl Desk {
         }
         tasks.extend(lock(&self.leavings).drain(..).map(Task::Clear));
         lock(&self.eyes).keep(&sessions);
+        lock(&self.cleared).retain(|session, _| sessions.contains(session));
         let mut turns = lock(&self.turns);
         let mut thinkers = turns.iter().filter(|r| r.begun).count();
         let most = if self.state.mission_memory().held() {
@@ -286,7 +286,11 @@ impl Desk {
         over.filter_map(|worker| {
             let session = worker.session.clone()?;
             let pane = self.hands.left(&session)?;
-            cleared.insert(pane).then_some(Task::Clear(session))
+            if cleared.get(&session) == Some(&pane) {
+                return None;
+            }
+            cleared.insert(session.clone(), pane);
+            Some(Task::Clear(session))
         })
         .collect()
     }
@@ -625,6 +629,7 @@ impl Desk {
                 News::Nothing
             }
             Task::Tidy => {
+                let _ = mission_receipts::sweep(&self.state.effective_home_dir(), STARTS);
                 self.tidy(clock.now);
                 News::Nothing
             }
