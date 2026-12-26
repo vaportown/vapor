@@ -16,6 +16,90 @@ const KEEP_SECS: u64 = 90 * 24 * 3_600;
 const SAME_RESET_SECS: u64 = 10 * 60;
 const FIVE_HOURS: u64 = 5 * 3_600;
 
+/// Suffix key for Antigravity's third-party (`3p`) quota group readings.
+pub const THIRD_PARTY_GROUP: &str = "3p";
+
+/// Composite key used in `usage_readings` for a login's independent quota group.
+pub fn group_reading_key(id: &AccountId, group: &str) -> AccountId {
+    AccountId(format!("{}::{group}", id.0))
+}
+
+fn is_third_party_group_name(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "3p" | "claude and gpt models"
+    )
+}
+
+fn keep_window_reading(
+    conn: &SqliteConn,
+    key: &str,
+    at: u64,
+    weekly: &QuotaWindow,
+    five_hour: Option<&QuotaWindow>,
+    latest: u64,
+) -> Result<(), String> {
+    let newest = || {
+        conn.query(
+            &format!(
+                "SELECT {COLUMNS} FROM usage_readings WHERE account_id = ?1
+                 ORDER BY from_secs DESC LIMIT 1"
+            ),
+            &[SqlVal::from(key)],
+        )
+        .map(|rows| rows.first().and_then(reading))
+    };
+    let mut last = newest()?;
+    if last.as_ref().is_some_and(|r| r.to_secs > latest) {
+        discard_future(conn, latest)?;
+        last = newest()?;
+    }
+    let optional = |value: Option<u64>| value.map_or(SqlVal::Null, SqlVal::from);
+    let five_used = optional(five_hour.map(|w| u64::from(w.used.0)));
+    let five_resets = optional(five_hour.and_then(|w| w.resets_at_secs));
+    if let Some(last) = last {
+        if at <= last.to_secs {
+            return Ok(());
+        }
+        let same_five = match (&last.five_hour, five_hour) {
+            (Some(old), Some(new)) => same(old, new),
+            (old, new) => old.is_none() && new.is_none(),
+        };
+        if same(&last.weekly, weekly) && same_five {
+            conn.execute(
+                "UPDATE usage_readings
+                 SET to_secs = ?3, week_resets_secs = ?4, five_resets_secs = ?5
+                 WHERE account_id = ?1 AND from_secs = ?2",
+                &[
+                    SqlVal::from(key),
+                    SqlVal::from(last.from_secs),
+                    SqlVal::from(at),
+                    optional(weekly.resets_at_secs),
+                    five_resets,
+                ],
+            )?;
+            return Ok(());
+        }
+    }
+    conn.execute(
+        &format!("INSERT INTO usage_readings ({COLUMNS}) VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6, ?7)"),
+        &[
+            SqlVal::from(key),
+            SqlVal::from(at),
+            SqlVal::from(u64::from(weekly.used.0)),
+            optional(weekly.resets_at_secs),
+            SqlVal::from(weekly.window_secs),
+            five_used,
+            five_resets,
+        ],
+    )?;
+    conn.execute(
+        "DELETE FROM usage_readings WHERE to_secs < ?1",
+        &[SqlVal::from(at.saturating_sub(KEEP_SECS))],
+    )?;
+    Ok(())
+}
+
 const COLUMNS: &str = "account_id, from_secs, to_secs, week_used_bp, week_resets_secs, \
      week_secs, five_used_bp, five_resets_secs";
 
@@ -77,9 +161,14 @@ impl VaporStore {
         usage: &UsageSnapshot,
         now: u64,
     ) -> Result<(), String> {
-        let Some(weekly) = &usage.weekly else {
+        let third_party = usage
+            .groups
+            .iter()
+            .find(|g| is_third_party_group_name(&g.name))
+            .and_then(|g| g.weekly.as_ref().map(|w| (w, g.five_hour.as_ref())));
+        if usage.weekly.is_none() && third_party.is_none() {
             return Ok(());
-        };
+        }
         let latest = latest_reading_time(now);
         let at = usage.observed_at_secs;
         if at > latest {
@@ -87,66 +176,13 @@ impl VaporStore {
         }
         let five_hour = usage.five_hour.as_ref();
         self.lock().conn.with_tx(|conn| {
-            let newest = || {
-                conn.query(
-                    &format!(
-                        "SELECT {COLUMNS} FROM usage_readings WHERE account_id = ?1
-                     ORDER BY from_secs DESC LIMIT 1"
-                    ),
-                    &[SqlVal::from(id.0.as_str())],
-                )
-                .map(|rows| rows.first().and_then(reading))
-            };
-            let mut last = newest()?;
-            if last.as_ref().is_some_and(|r| r.to_secs > latest) {
-                discard_future(conn, latest)?;
-                last = newest()?;
+            if let Some(weekly) = &usage.weekly {
+                keep_window_reading(conn, id.0.as_str(), at, weekly, five_hour, latest)?;
             }
-            let optional = |value: Option<u64>| value.map_or(SqlVal::Null, SqlVal::from);
-            let five_used = optional(five_hour.map(|w| u64::from(w.used.0)));
-            let five_resets = optional(five_hour.and_then(|w| w.resets_at_secs));
-            if let Some(last) = last {
-                if at <= last.to_secs {
-                    return Ok(());
-                }
-                let same_five = match (&last.five_hour, five_hour) {
-                    (Some(old), Some(new)) => same(old, new),
-                    (old, new) => old.is_none() && new.is_none(),
-                };
-                if same(&last.weekly, weekly) && same_five {
-                    conn.execute(
-                        "UPDATE usage_readings
-                     SET to_secs = ?3, week_resets_secs = ?4, five_resets_secs = ?5
-                     WHERE account_id = ?1 AND from_secs = ?2",
-                        &[
-                            SqlVal::from(id.0.as_str()),
-                            SqlVal::from(last.from_secs),
-                            SqlVal::from(at),
-                            optional(weekly.resets_at_secs),
-                            five_resets,
-                        ],
-                    )?;
-                    return Ok(());
-                }
+            if let Some((tp_weekly, tp_five)) = third_party {
+                let tp_key = group_reading_key(id, THIRD_PARTY_GROUP);
+                keep_window_reading(conn, tp_key.0.as_str(), at, tp_weekly, tp_five, latest)?;
             }
-            conn.execute(
-                &format!(
-                    "INSERT INTO usage_readings ({COLUMNS}) VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6, ?7)"
-                ),
-                &[
-                    SqlVal::from(id.0.as_str()),
-                    SqlVal::from(at),
-                    SqlVal::from(u64::from(weekly.used.0)),
-                    optional(weekly.resets_at_secs),
-                    SqlVal::from(weekly.window_secs),
-                    five_used,
-                    five_resets,
-                ],
-            )?;
-            conn.execute(
-                "DELETE FROM usage_readings WHERE to_secs < ?1",
-                &[SqlVal::from(at.saturating_sub(KEEP_SECS))],
-            )?;
             Ok(())
         })
     }
@@ -331,6 +367,49 @@ mod tests {
         let history = kept.0.usage_readings(0, NOW).unwrap();
         assert_eq!(history[&kept.1].len(), 2);
         assert_eq!(kept.runs(0), [(0, 0, 98), (120, 120, 99)]);
+    }
+
+    #[test]
+    fn third_party_group_readings_are_persisted_independently() {
+        use vapor_proto::QuotaGroup;
+        let store = VaporStore::open_in_memory("test-host").expect("open store");
+        let id = AccountId("antigravity:a".into());
+        let tp_id = group_reading_key(&id, THIRD_PARTY_GROUP);
+        let snap = |at: u64, gem_used: u8, tp_used: u8| UsageSnapshot {
+            observed_at_secs: at,
+            weekly: percent(gem_used, RESET, 604_800),
+            five_hour: percent(gem_used, NOW + 18_000, 18_000),
+            groups: vec![
+                QuotaGroup {
+                    name: "gemini".into(),
+                    models: vec!["Gemini Neon".into()],
+                    weekly: percent(gem_used, RESET, 604_800),
+                    five_hour: percent(gem_used, NOW + 18_000, 18_000),
+                },
+                QuotaGroup {
+                    name: "3p".into(),
+                    models: vec!["Claude Opus 5.5".into()],
+                    weekly: percent(tp_used, RESET + 86_400, 604_800),
+                    five_hour: percent(tp_used, NOW + 18_000, 18_000),
+                },
+            ],
+            earned_reset_available: false,
+        };
+        store
+            .keep_usage_reading(&id, &snap(NOW, 30, 5), NOW)
+            .unwrap();
+        store
+            .keep_usage_reading(&id, &snap(NOW + 180, 30, 12), NOW + 180)
+            .unwrap();
+        let history = store.usage_readings(0, NOW + 3_600).unwrap();
+        assert_eq!(history[&id].len(), 1);
+        assert_eq!(history[&id][0].to_secs, NOW + 180);
+        assert_eq!(history[&tp_id].len(), 2);
+        assert_eq!(history[&tp_id][0].weekly.used, BasisPoints::from_percent(5));
+        assert_eq!(
+            history[&tp_id][1].weekly.used,
+            BasisPoints::from_percent(12)
+        );
     }
 
     #[test]

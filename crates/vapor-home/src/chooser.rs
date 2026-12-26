@@ -257,8 +257,9 @@ impl Grid {
     fn fit(&self, words: &[Vec<Piece>], flow: bool, end: usize) -> usize {
         let end = if end > 0 { end + 2 } else { 0 };
         let fits = |n: &usize| {
-            // The space after the last name may hang over the end of the row.
-            let over = usize::from(words[n - 1].len() == 1);
+            // The space after the last name may hang over the end of the row only when nothing
+            // stands at the right end.
+            let over = usize::from(words[n - 1].len() == 1 && end == 0);
             width(&self.row("", None, &words[..*n], flow).left) + end <= self.width + over
         };
         (1..=words.len()).take_while(fits).last().unwrap_or(1)

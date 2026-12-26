@@ -73,6 +73,8 @@ pub enum Family {
     Carbon,
     Neon,
     Helium,
+    AntigravityOpus,
+    AntigravitySonnet,
     Kimi,
     DeepSeek,
     Glm,
@@ -84,7 +86,7 @@ pub enum Family {
 }
 
 impl Family {
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 17] = [
         Self::Fable,
         Self::Opus,
         Self::Sonnet,
@@ -94,6 +96,8 @@ impl Family {
         Self::Carbon,
         Self::Neon,
         Self::Helium,
+        Self::AntigravityOpus,
+        Self::AntigravitySonnet,
         Self::Kimi,
         Self::DeepSeek,
         Self::Glm,
@@ -106,7 +110,11 @@ impl Family {
         match self {
             Self::Fable | Self::Opus | Self::Sonnet => Client::Claude,
             Self::Astra | Self::Sol | Self::Terra => Client::Codex,
-            Self::Carbon | Self::Neon | Self::Helium => Client::Antigravity,
+            Self::Carbon
+            | Self::Neon
+            | Self::Helium
+            | Self::AntigravityOpus
+            | Self::AntigravitySonnet => Client::Antigravity,
             Self::Kimi
             | Self::DeepSeek
             | Self::Glm
@@ -114,6 +122,11 @@ impl Family {
             | Self::OpenRouter
             | Self::Local => Client::OpenCode,
         }
+    }
+
+    /// Whether this family uses Antigravity's separate third-party (`3p`) quota pool.
+    pub const fn is_antigravity_third_party(self) -> bool {
+        matches!(self, Self::AntigravityOpus | Self::AntigravitySonnet)
     }
 
     pub const fn name(self) -> &'static str {
@@ -127,6 +140,8 @@ impl Family {
             Self::Carbon => "Carbon",
             Self::Neon => "Neon",
             Self::Helium => "Helium",
+            Self::AntigravityOpus => "Claude Opus",
+            Self::AntigravitySonnet => "Claude Sonnet",
             Self::Kimi => "Kimi",
             Self::DeepSeek => "DeepSeek",
             Self::Glm => "GLM",
@@ -993,6 +1008,29 @@ pub struct Window {
     /// Limits one model, so it doesn't stop the others.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub only: Option<Family>,
+    /// Independent quota pool shared by these families (for example Antigravity's third-party
+    /// Claude models). When non-empty, those families use only these windows.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub families: Vec<Family>,
+    /// Whether this window is a short (five-hour) window for an independent quota pool.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub short: bool,
+    /// Tenths of a percent used each hour over the last three hours, for an independent pool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed: Option<u32>,
+    /// The same, over the last two days, for an independent pool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usual_speed: Option<u32>,
+    /// Past and forecast curve for an independent pool window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub curve: Option<Curve>,
+}
+
+impl Window {
+    /// Whether this window is a five-hour window.
+    pub fn is_five_hours(&self) -> bool {
+        self.short || self.name == FIVE_HOURS
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

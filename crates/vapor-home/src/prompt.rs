@@ -2258,11 +2258,11 @@ mod tests {
         let want = " ♨︎ Codex · Astra 6.3 · persistent                              coa 18% ~25h
  Fix the flaky upload test
  Models                               arrows · Enter start · Ctrl+S default
- Claude       Opus 5.6    Sonnet   Fable                        cla 62% lasts
- Codex       [Astra 6.3]  Sol      Terra                        coa 18% ~25h
- Antigravity  Neon        Carbon   Helium                         back at 6pm
- OpenCode     Kimi K3 $   DeepSeek V4.1 Flash $   GLM 5.4 $
-              Mistral 5 Flash $   Search OpenRouter $   Qwen4 35B local
+ Claude       Opus 5.6   Sonnet  Fable                          cla 62% lasts
+ Codex       [Astra 6.3] Sol     Terra                          coa 18% ~25h
+ Antigravity  Neon  Carbon  Helium  Claude Opus  Claude Sonnet    back at 6pm
+ OpenCode     Kimi K3 $  DeepSeek V4.1 Flash $  GLM 5.4 $  Mistral 5 Flash $
+              Search OpenRouter $  Qwen4 35B local
  Mission      a manager picks the models
  Effort                                                     Shift+Tab cycle
  low  medium  high  xhigh  max  persistent                       U  Ultra off
@@ -2277,12 +2277,13 @@ mod tests {
         let want = " ♨︎ Codex · Astra 6.3 · persistent    coa 18% ~25h
  Fix the flaky upload test
  Models             arrows · ↵ start · ⌃S default
- Claude  Opus 5.6    Sonnet   Fable   cla 62% lasts
- Codex  [Astra 6.3]  Sol      Terra   coa 18% ~25h
- Antgrv  Neon        Carbon   Helium    back at 6pm
- OpnCde  Kimi K3 $   DeepSeek V4.1 Flash $
-         GLM 5.4 $   Mistral 5 Flash $
-         Search OpenRouter $   Qwen4 35B local
+ Claude  Opus 5.6   Sonnet  Fable     cla 62% lasts
+ Codex  [Astra 6.3] Sol     Terra     coa 18% ~25h
+ Antgrv  Neon  Carbon  Helium           back at 6pm
+         Claude Opus  Claude Sonnet
+ OpnCde  Kimi K3 $  DeepSeek V4.1 Flash $
+         GLM 5.4 $  Mistral 5 Flash $
+         Search OpenRouter $  Qwen4 35B local
  Mission  a manager picks the models
  Effort                                  ⇧⇥ cycle
  low  med  high  xhigh  max
@@ -2298,11 +2299,15 @@ mod tests {
         let want = " ♨︎ Astra · persistent     coa 18%
  Fix the flaky upload test
  Models      ↵ start · ⌃S default
- Claude  Opus    Sonnet   Fable
+ Claude  Opus   Sonnet  Fable
 
- Codex  [Astra]  Sol      Terra
+ Codex  [Astra] Sol     Terra
 
- Antgrv  Neon    Carbon   Helium
+ Antgrv  Neon  Carbon  Helium
+
+         Claude Opus
+
+         Claude Sonnet
 
  OpnCde  Kimi K3 $
 

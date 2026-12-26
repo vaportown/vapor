@@ -8113,8 +8113,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             use vapor_proto::home::Family;
             req.tier = match started.family {
                 Family::Fable | Family::Astra | Family::Carbon => ModelTier::Frontier,
-                Family::Opus | Family::Sol | Family::Neon => ModelTier::Standard,
-                Family::Sonnet | Family::Terra | Family::Helium => ModelTier::Hydrogen,
+                Family::Opus | Family::Sol | Family::Neon | Family::AntigravityOpus => {
+                    ModelTier::Standard
+                }
+                Family::Sonnet | Family::Terra | Family::Helium | Family::AntigravitySonnet => {
+                    ModelTier::Hydrogen
+                }
                 // OpenCode runs outside the pool.
                 Family::Kimi
                 | Family::DeepSeek

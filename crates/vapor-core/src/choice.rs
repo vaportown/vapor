@@ -132,10 +132,63 @@ pub fn release(id: &str) -> Option<(Family, Vec<u32>)> {
         "gemini" => Client::Antigravity,
         _ => return None,
     };
-    Family::ALL
-        .into_iter()
-        .find(|f| f.client() == client && f.name().eq_ignore_ascii_case(name))
-        .map(|f| (f, version))
+    release_for_parts(client, maker, name, version)
+}
+
+/// The family that an exact model belongs to on `client`, and its version.
+///
+/// Antigravity serves third-party Claude models (`claude-opus-*`, `claude-sonnet-*`)
+/// alongside Gemini models. Passing the client disambiguates them from Claude Code's own
+/// families.
+pub fn release_for(client: Client, id: &str) -> Option<(Family, Vec<u32>)> {
+    let (maker, name, version) = release_parts(id)?;
+    release_for_parts(client, maker, name, version)
+}
+
+fn release_for_parts(
+    client: Client,
+    maker: &str,
+    name: &str,
+    version: Vec<u32>,
+) -> Option<(Family, Vec<u32>)> {
+    match (client, maker) {
+        (Client::Claude, "claude") | (Client::Codex, "gpt") | (Client::Antigravity, "gemini") => {
+            Family::ALL
+                .into_iter()
+                .find(|f| f.client() == client && f.name().eq_ignore_ascii_case(name))
+                .map(|f| (f, version))
+        }
+        (Client::Antigravity, "claude") => match name.to_ascii_lowercase().as_str() {
+            "opus" => Some((Family::AntigravityOpus, version)),
+            "sonnet" => Some((Family::AntigravitySonnet, version)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The family that a model identifier or display name refers to on `client`.
+pub fn family_for(client: Client, model: &str) -> Option<Family> {
+    if let Some((family, _)) = release_for(client, model) {
+        return Some(family);
+    }
+    let words: Vec<&str> = model
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    Family::ALL.into_iter().find(|family| {
+        if family.client() != client {
+            return false;
+        }
+        let target = family.name();
+        if let Some((first, second)) = target.split_once(' ') {
+            words.windows(2).any(|pair| {
+                pair[0].eq_ignore_ascii_case(first) && pair[1].eq_ignore_ascii_case(second)
+            }) || words.iter().any(|word| word.eq_ignore_ascii_case(second))
+        } else {
+            words.iter().any(|word| word.eq_ignore_ascii_case(target))
+        }
+    })
 }
 
 /// Whether a name says which release it means. `opus` means the newest one, and
@@ -353,6 +406,35 @@ mod tests {
         ] {
             assert_eq!(release(other), None, "{other}");
         }
+    }
+
+    #[test]
+    fn antigravity_third_party_claude_models_resolve_for_antigravity_only() {
+        assert_eq!(
+            release_for(Client::Antigravity, "claude-opus-5-5"),
+            Some((Family::AntigravityOpus, vec![5, 5, 0, 0]))
+        );
+        assert_eq!(
+            release_for(Client::Antigravity, "claude-sonnet-5-5"),
+            Some((Family::AntigravitySonnet, vec![5, 5, 0, 0]))
+        );
+        assert_eq!(
+            release_for(Client::Claude, "claude-opus-5-5"),
+            Some((Family::Opus, vec![5, 5, 0, 0]))
+        );
+        assert_eq!(release_for(Client::Antigravity, "claude-fable-5-5"), None);
+        assert_eq!(
+            family_for(Client::Antigravity, "claude-opus-5-5"),
+            Some(Family::AntigravityOpus)
+        );
+        assert_eq!(
+            family_for(Client::Antigravity, "Claude Sonnet 5.5"),
+            Some(Family::AntigravitySonnet)
+        );
+        assert_eq!(
+            family_for(Client::Claude, "claude-opus-5-5"),
+            Some(Family::Opus)
+        );
     }
 
     proptest! {

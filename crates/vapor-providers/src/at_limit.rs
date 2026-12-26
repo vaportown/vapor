@@ -64,10 +64,21 @@ pub fn describe(login: &AccountRecord, model: Option<&str>, now: Secs) -> Login 
             || limit.resets_at_secs.is_some()
             || usage.is_some_and(|usage| window_limited(limit, usage.observed_at_secs, now))
     };
+    let third_party = login.provider == ProviderKind::Antigravity
+        && model.is_some_and(|m| {
+            vapor_core::choice::family_for(vapor_proto::home::Client::Antigravity, m)
+                .is_some_and(|f| f.is_antigravity_third_party())
+        });
     let tightest = |limit: fn(&QuotaGroup) -> Option<&QuotaWindow>| {
         let groups = usage.into_iter().flat_map(|usage| &usage.groups);
-        let gemini = groups.filter(|group| antigravity::is_gemini_group(group));
-        gemini.filter_map(limit).max_by_key(|limit| limit.used)
+        let matching = groups.filter(|group| {
+            if third_party {
+                antigravity::is_third_party_group(group)
+            } else {
+                antigravity::is_gemini_group(group)
+            }
+        });
+        matching.filter_map(limit).max_by_key(|limit| limit.used)
     };
     let (five_hour, week) = match usage {
         // The first two meters are those of the fullest group, maybe of another maker's models.
