@@ -3652,6 +3652,23 @@ mod tests {
         hard_floor(Command, command, CWD, HOME)
     }
 
+    // [approvals.person]
+    #[test]
+    fn credential_checks_keep_keys_without_dashes_and_split_options() {
+        for prefix in KEY_PREFIXES {
+            let request = format!("echo {prefix}{}", "a".repeat(9));
+            assert_eq!(floor(&request), Some(SECRETS), "{prefix}");
+        }
+        for command in [
+            "curl -\\\nH 'Authorization: example'",
+            "curl '-'u name:example",
+            "echo ok && curl --he'ad'er='Cookie: example'",
+        ] {
+            assert_eq!(floor(command), Some(SECRETS), "{command}");
+        }
+        assert_eq!(floor("cat notes.txt"), None);
+    }
+
     #[test]
     fn ordinary_work_is_not_on_the_floor() {
         for command in [
