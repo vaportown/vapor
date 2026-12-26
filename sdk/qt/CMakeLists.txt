@@ -1,0 +1,25 @@
+# Copyright 2026 XTE Industries LLC
+# SPDX-License-Identifier: FSL-1.1-MIT
+cmake_minimum_required(VERSION 3.21)
+project(VaporPanel LANGUAGES CXX)
+find_package(Qt6 6.2 REQUIRED COMPONENTS Widgets)
+
+add_library(VaporPanel STATIC AgentPanel.cpp AgentPanel.h Bridge.cpp Bridge.h)
+add_library(Vapor::Panel ALIAS VaporPanel)
+set_target_properties(VaporPanel PROPERTIES AUTOMOC ON)
+target_compile_features(VaporPanel PUBLIC cxx_std_17)
+target_include_directories(VaporPanel PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(VaporPanel PUBLIC Qt6::Widgets)
+
+if(PROJECT_IS_TOP_LEVEL)
+    add_executable(vapor-panel example.cpp)
+    target_link_libraries(vapor-panel PRIVATE Vapor::Panel)
+    include(CTest)
+    if(BUILD_TESTING)
+        find_package(Qt6 REQUIRED COMPONENTS Test)
+        add_executable(panel-test tests/panel.cpp)
+        set_target_properties(panel-test PROPERTIES AUTOMOC ON)
+        target_link_libraries(panel-test PRIVATE Vapor::Panel Qt6::Test)
+        add_test(NAME panel COMMAND panel-test -platform offscreen)
+    endif()
+endif()

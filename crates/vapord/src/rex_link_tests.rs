@@ -249,7 +249,7 @@ async fn the_layout_is_in_memory_in_the_order_that_the_person_sees() {
     );
     until(&state, Rex::Connected).await;
     let script = fs::read_to_string(fake.home.path().join("script"));
-    assert_eq!(script.unwrap(), SCRIPT);
+    assert_eq!(script.unwrap(), include_str!("rex_link.lua"));
     let layout = layout(&state).unwrap();
     let names: Vec<_> = layout.groups.iter().map(|g| (&*g.name, g.ours)).collect();
     assert_eq!(names, [("Work", false), ("Empty", false)]);

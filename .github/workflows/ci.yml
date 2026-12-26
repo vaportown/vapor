@@ -123,6 +123,17 @@ jobs:
       - &long
         if: ${{ !cancelled() }}
         run: bash scripts/long-tests.sh
+      - name: Test the app protocol with disposable logins
+        if: ${{ !cancelled() }}
+        run: python3 scripts/test-agent.py
+      - name: Build and exercise the Qt panel offscreen
+        if: ${{ !cancelled() }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -qq -y --no-install-recommends qt6-base-dev qt6-qpa-plugins
+          cmake -S sdk/qt -B "$RUNNER_TEMP/panel"
+          cmake --build "$RUNNER_TEMP/panel" --parallel 2
+          ctest --test-dir "$RUNNER_TEMP/panel" --output-on-failure
       - name: Check idle inhibition and cleanup after process exit
         if: ${{ !cancelled() }}
         run: |
@@ -167,6 +178,9 @@ jobs:
         if: ${{ !cancelled() }}
       - run: bash scripts/ci.sh long ${{ matrix.part }}
         if: ${{ !cancelled() }}
+      - name: Test the app protocol with disposable logins
+        if: ${{ !cancelled() && matrix.part == 'programs' }}
+        run: python3 scripts/test-agent.py
       - name: Upgrade over a running daemon
         if: ${{ !cancelled() && matrix.part == 'programs' }}
         run: python3 scripts/test-install.py scripts/install.sh target/debug/vapord

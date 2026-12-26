@@ -141,11 +141,7 @@ fn rex_not_running_error(err: &str) -> bool {
     err.contains("no Rex server is running")
 }
 
-/// Shows a session in Rex in one `rex do` call: finds where its pane is now, focuses it,
-/// and asks the Rex app to show its session and tab. See the script for the steps.
-const FOCUS_SCRIPT: &str = include_str!("rex_focus.lua");
-
-/// What [`FOCUS_SCRIPT`] prints.
+/// What `rex_focus.lua` prints.
 #[derive(Debug, Default, serde::Deserialize)]
 struct FocusScriptAnswer {
     /// Marks the answer as the script's own, whatever else a `rex` prints.
@@ -277,7 +273,10 @@ impl CliRexClient {
             "block": rex_block.map(str::trim).unwrap_or_default(),
         });
         let args = args.to_string();
-        let answer = match self.query_rex(&["do", "-e", FOCUS_SCRIPT, "--args", &args]) {
+        let script = crate::rex_scripts::FOCUS
+            .text()
+            .map_err(|_| "Vapor can’t read its Rex script. Reinstall Vapor.")?;
+        let answer = match self.query_rex(&["do", "-e", script, "--args", &args]) {
             Ok(raw) => parse_focus_script_answer(&raw)
                 .ok_or("Rex answered with something that Vapor can't read. Update Rex.")?,
             Err(err) if rex_no_answer_error(&err) => {
@@ -784,7 +783,7 @@ esac
         );
         let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
         assert_eq!(read("calls"), "do -e\n");
-        assert_eq!(read("script"), FOCUS_SCRIPT);
+        assert_eq!(read("script"), include_str!("rex_focus.lua"));
         let args = read("args");
         let (flag_and_json, rest) = args.trim_end().split_at(args.find('}').unwrap() + 1);
         let json: Value = serde_json::from_str(flag_and_json.strip_prefix("--args ").unwrap())

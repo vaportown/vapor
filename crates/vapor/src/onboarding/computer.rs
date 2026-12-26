@@ -34,7 +34,19 @@ const OPENS_WITHIN: Duration = Duration::from_secs(30);
 /// The computer that this program runs on. `managed` says that its daemon is the one that
 /// the system's service starts, and not another one that the person started.
 pub(crate) fn this_computer(managed: bool) -> Option<Arc<dyn Computer>> {
-    let home = vapor_os::paths::local_client_home()?;
+    Some(Arc::new(local(
+        vapor_os::paths::local_client_home()?,
+        managed,
+    )))
+}
+
+/// Run the same service setup as the first-run screen, after a person
+/// chooses setup in an app. A readiness check never comes through here.
+pub(crate) async fn setup_service(home: PathBuf) -> Result<(), String> {
+    local(home, true).daemon().await.map(|_| ())
+}
+
+fn local(home: PathBuf, managed: bool) -> ThisComputer {
     // A container has no services. systemd itself looks for this folder to tell.
     let has_services = !crate::systemd::applies() || Path::new("/run/systemd/system").is_dir();
     let service = (managed && has_services).then(|| Service {
@@ -44,12 +56,12 @@ pub(crate) fn this_computer(managed: bool) -> Option<Arc<dyn Computer>> {
         // It answers within a second, unless the computer is very busy.
         starts_within: Duration::from_secs(15),
     });
-    Some(Arc::new(ThisComputer {
+    ThisComputer {
         home,
         service,
         found: Mutex::default(),
         pause: Duration::from_secs(5),
-    }))
+    }
 }
 
 #[derive(Debug)]
