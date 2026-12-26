@@ -19,6 +19,16 @@ Run `vapor` in any terminal on macOS or Linux to open the screen in its own Rex 
 
 At 92 columns, a preview opens on the right for the row you point at. For a session, it shows what the agent is doing, its chapters, and its last steps. For a login, it shows the curves of its limits and the sessions that use it. At 219 columns, two sessions fit side by side, and taller panes also show their recent activity.
 
+### Preview a layout before applying it
+
+In a [source build](#build-from-source), run `vapor desktop` on macOS or Linux, or use `vapor --here`. On a Mac, move the running screen between the [menu bar and a full window](docs/mac-app.md) with Command+Return.
+
+Press Ctrl+O to [preview session rows](docs/session-layout.md). See where a count such as `2/7` fits, which model names it would hide, and whether the same keys, taps, and answers keep their targets. Press M to keep model names. Tab compares the two views. Tap a session in either view to see its target without opening it. From the review, Enter applies and Esc cancels. An agent can compare sample rows without opening your sessions.
+
+```sh
+vapor layout preview checks --size 60x30 --size 144x40 --json
+```
+
 ## Install
 
 You need a Mac with Apple silicon, or Linux on x86-64 or ARM64. Install [Rex](https://www.superlogical.com/rex/docs/installation) and a coding client there. One Claude Code, Codex, or Antigravity login is enough. OpenCode can use a local model.

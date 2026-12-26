@@ -20,6 +20,10 @@ USAGE:
   vapor [--here]                          Open Vapor's screen
       Vapor opens its own group in Rex. Use --here to stay in this terminal,
       including over SSH.
+  vapor desktop                           Open a Mac or Linux window
+  vapor layout list|show [--json]         List choices or read the saved session layout
+  vapor layout preview <default|checks|pull> [--size COLSxROWS] [--search] [--keep-model] [--json]
+      Compare sample rows. Press Ctrl+O in Vapor to preview and apply a choice.
   vapor claude [--here] [--session <session-id>] [--no-auto-approve] [--no-auto-continue]
         [--no-auto-followup] [--no-primer] [--approvals <auto|review|off>] [args...]
   vapor codex [--here] [--session <session-id>] [--no-auto-approve] [--no-auto-continue]

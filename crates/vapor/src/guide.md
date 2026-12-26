@@ -16,6 +16,12 @@ Vapor started this session. A harness is one AI subscription set up on this mach
 
 Interrupt only for what blocks your work: a sign-in, a decision, or an approval. Keep working where you can while you wait, and ask your questions together.
 
+## Preview session rows
+
+Run `vapor layout preview checks --json` to show how a count such as `2/7` fits beside a session. The command compares sample rows with the default. It reads no personal sessions and applies nothing. Use `pull` for PR numbers, `--search` for the session search, and repeat `--size 60x30 --size 144x40` to compare the same sample at two sizes. With `--keep-model`, a count or number needs unused space. Report what disappears, whether each `tap_session` matches its sample session, and whether `behavior_unchanged` is true in every sample. `vapor layout list --json` lists the choices and `vapor layout show --json` reads the saved choice.
+
+The person opens `vapor desktop` or the terminal screen. Ctrl+O previews their rows. M protects visible model names. Tab compares the current and proposed views. Tapping a session in either view names the target without opening it. Only the person applies the change with Enter on the review page. Esc cancels there. Leave the choice to them.
+
 ## Report a problem with Vapor
 
 `vapor bug --json` prints a GitHub issue draft with the build version, operating system, and architecture. It sends nothing. Show the person the link and a short reproduction with invented data. Leave submission to them. For a security problem, give them the private reporting instructions in `security_url` instead.

@@ -235,6 +235,9 @@ public final class GhosttyTerminalEngine: @unchecked Sendable {
     private var mouseEvent: GhosttyMouseEvent?
 
     private var geometry: TerminalGeometry
+    // The PTY can change a button's meaning before AppKit paints the next frame.
+    private var revision: UInt64 = 0
+    private var renderedRevision: UInt64?
     private var isDark: Bool
     private var renderHeld = false
 
@@ -444,6 +447,7 @@ public final class GhosttyTerminalEngine: @unchecked Sendable {
 
         lock.lock()
         if !isClosed, let term = terminal {
+            revision &+= 1
             data.withUnsafeBytes { raw in
                 if let ptr = raw.bindMemory(to: UInt8.self).baseAddress {
                     ghostty_terminal_vt_write(term, ptr, raw.count)
@@ -479,6 +483,7 @@ public final class GhosttyTerminalEngine: @unchecked Sendable {
             lock.unlock()
             return
         }
+        revision &+= 1
         geometry = TerminalGeometry(
             cols: cols,
             rows: rows,
@@ -612,11 +617,12 @@ public final class GhosttyTerminalEngine: @unchecked Sendable {
         mods: GhosttyMods,
         positionPx: CGPoint,
         paddingPx: CGPoint = .zero,
-        anyButtonPressed: Bool
+        anyButtonPressed: Bool,
+        matchingFrame: UInt64? = nil
     ) -> Data {
         lock.lock()
         defer { lock.unlock() }
-        guard !isClosed,
+        guard !isClosed, matchingFrame == nil || matchingFrame == revision,
               let term = terminal,
               let encoder = mouseEncoder,
               let event = mouseEvent
@@ -722,6 +728,7 @@ public final class GhosttyTerminalEngine: @unchecked Sendable {
     /// Updates `renderState` and syncs Kitty graphics pixels under `lock`, then releases `lock`
     /// while holding `renderLock` so `body` can iterate rows and draw without blocking PTY VT writes
     /// and without racing against `close()`.
+    @discardableResult
     public func drawFrame(
         imageCache: inout [KittyImageCacheKey: CGImage],
         body: (
@@ -737,7 +744,7 @@ public final class GhosttyTerminalEngine: @unchecked Sendable {
             _ images: [KittyImageCacheKey: CGImage],
             _ colors: GhosttyRenderStateColors
         ) -> Void
-    ) {
+    ) -> UInt64? {
         renderLock.lock()
         defer { renderLock.unlock() }
 
@@ -747,6 +754,7 @@ public final class GhosttyTerminalEngine: @unchecked Sendable {
         var placements: [KittyPlacement] = []
 
         lock.lock()
+        let frame = revision
         if !isClosed,
            let term = terminal,
            let rstate = renderState,
@@ -774,7 +782,7 @@ public final class GhosttyTerminalEngine: @unchecked Sendable {
               let riter = riterRef,
               let rcells = rcellsRef
         else {
-            return
+            return nil
         }
 
         var cols: UInt16 = 0
@@ -822,6 +830,32 @@ public final class GhosttyTerminalEngine: @unchecked Sendable {
         )
 
         _ = ghostty_render_state_clean(rstate)
+        renderedRevision = frame
+        return frame
+    }
+
+    /// Read one row of the last rendered snapshot without copying the grid on every frame.
+    func displayedRow(_ row: Int, frame: UInt64) -> [String]? {
+        renderLock.lock()
+        defer { renderLock.unlock() }
+        guard frame == renderedRevision, let state = renderState,
+              var iterator = rowIterator, var cells = rowCells,
+              ghostty_render_state_get(state, GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR, &iterator) == GHOSTTY_SUCCESS
+        else { return nil }
+        var index = 0
+        while ghostty_render_state_row_iterator_next(iterator) {
+            defer { index += 1 }
+            guard index == row else { continue }
+            guard ghostty_render_state_row_get(iterator, GHOSTTY_RENDER_STATE_ROW_DATA_CELLS, &cells) == GHOSTTY_SUCCESS
+            else { return nil }
+            var result: [String] = []
+            var scratch = [UInt8](repeating: 0, count: 64)
+            while ghostty_render_state_row_cells_next(cells) {
+                result.append(readCellUTF8(cells, scratch: &scratch))
+            }
+            return result
+        }
+        return nil
     }
 
     // MARK: - Diagnostics & Testing Helpers

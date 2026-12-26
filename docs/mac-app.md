@@ -1,13 +1,29 @@
 # Vapor for macOS
 
-Vapor.app is a thin macOS companion app for the Vapor CLI and daemon. Opening it brings Rex forward with the Vapor screen open, delivers macOS Notification Center alerts for **Needs you** items, and keeps a menu bar popover running `vapor --here`.
+Move the running Vapor screen from the menu bar into a resizable window and back with Command+Return. Both views use one terminal, so you can start a draft in the small view and finish it in the window.
+
+```sh
+vapor desktop
+```
+
+Use this checkout’s app and CLI together. `vapor desktop` opens `/Applications/Vapor.app` at its window. Finder and Spotlight open the Vapor screen in Rex.
+
+## Ask your agent
+
+> Check whether Vapor.app and the CLI both support the desktop window and session layout preview. Tell me which version you found. Leave my running sessions and installed app alone. Show me how to build the matching pair and test the preview with sample data.
 
 ## Build and install
 
-Build a signed bundle on macOS 14 or later with Xcode Command Line Tools installed.
+On macOS 14 or later, [build the CLI and daemon](../README.md#build-from-source) and use Xcode Command Line Tools to build a signed bundle.
 
 ```sh
 bash scripts/build-mac-app.sh
+```
+
+Vapor.app looks for `vapor` on its path and in common install folders, including `~/.local/bin`. To try the bundle from this checkout with a matching daemon already running, start the app directly. Quit any other copy of the app first.
+
+```sh
+VAPOR_BIN="$PWD/target/debug/vapor" ./target/Vapor.app/Contents/MacOS/Vapor --window
 ```
 
 The script compiles `macos/VaporApp`, verifies the pinned `libghostty-vt` XCFramework checksum, generates the app icon, and writes a signed bundle to `target/Vapor.app`. Add `--install` to copy the bundle to `/Applications/Vapor.app`.
@@ -20,26 +36,34 @@ bash scripts/build-mac-app.sh --install
 
 Set `VAPOR_SIGN_IDENTITY` to sign with a Developer ID certificate instead of an ad-hoc signature.
 
-## What the app does
+## Use the window and menu bar
 
-- **Open in Rex:** Launching Vapor.app from Spotlight or Finder ensures the local daemon is running and asks it to open the Vapor screen in Rex. When Rex is unavailable, the app opens the menu bar popover instead.
-- **Notifications:** The app watches the local daemon feed (`GET /v1/home/feed`) and posts macOS banners for new permission prompts, questions, sign-in requests, usage limits, and finished or failed missions. Clicking a banner focuses that session or mission in Rex. Answered or archived items remove their banners automatically. Banners stay quiet while the popover or Rex is in front.
-- **Menu bar screen:** Left-click the menu bar icon to open an embedded terminal running `vapor --here`. It supports 24-bit color, Kitty graphics, mouse hover, trackpad scrolling, and automatic macOS light and dark appearance switching. Switch between narrow (`480x560`, `⌘1`) and wide (`880x640`, `⌘2`) layouts from the popover header. Right-click the menu bar icon for **Open Vapor in Rex**, **Restart menu bar screen**, **Narrow layout**, **Wide layout**, **Launch at login**, **Notification settings…**, and **Quit Vapor**.
+Click the menu bar icon to open the small view. Choose **Open window** or press Command+Return to move it into the full window. **Menu bar** moves it back. Command+1 chooses the narrow preset and Command+2 the wide one. Drag a window edge for another size. Command+W hides the screen.
+
+Click **Layout** or press Ctrl+O to [preview session rows](session-layout.md). Try a check count in both views before applying it. You can move the screen during the review. Finish composing text before opening the review.
+
+Choose **Open Vapor in Rex** to bring the Rex workspace forward. Right-click the menu bar icon for **Restart screen**, size presets, **Launch at login**, **Notification settings…**, and **Quit Vapor**.
+
+## Notifications
+
+The app follows the local service and posts macOS banners for permission prompts, questions, sign-in requests, usage limits, and finished or failed missions. Clicking a banner focuses that session or mission in Rex. Answered or archived items lose their banners. Banners stay quiet with the menu bar view open or the window or Rex in front.
 
 ## Memory and terminal lifecycle
 
-Vapor.app embeds `libghostty-vt` 1.1.0 directly with zero scrollback and native CoreGraphics and CoreText rendering. Closing the menu bar popover starts a 10-second idle timer, then terminates the embedded `vapor --here` process and frees all terminal buffers and decoded Kitty images. Memory pressure signals release idle terminal state immediately.
+Vapor.app embeds `libghostty-vt` with zero scrollback and draws text with Core Graphics and Core Text. Moving the screen preserves its `vapor --here` process and input focus. Hiding the screen starts a 10-second idle timer. When it expires, the app releases the terminal process, buffers, and decoded Kitty images. Memory pressure can release a hidden screen sooner.
 
 ## Tests
 
-Run the Swift package test suite on macOS with Xcode installed:
+Run the Swift tests with the same Rust screen as the Linux window tests. The fixture uses synthetic sessions and a stand-in for the daemon.
 
 ```sh
-swift test --package-path macos/VaporApp
+terminal=$(python3 -I scripts/desktop-fixture.py)
+VAPOR_MAC_TEST_TERMINAL="$terminal" swift test --package-path macos/VaporApp
 ```
 
-Run the bundle self-test (30 create, Kitty PNG decode, draw, and teardown cycles plus PTY resize and reap verification):
+Verify a disposable copy of the bundle and exercise graphics, resizing, and terminal cleanup.
 
 ```sh
+python3 -I scripts/test-mac-app-install.py target/Vapor.app
 ./target/Vapor.app/Contents/MacOS/Vapor --self-test
 ```

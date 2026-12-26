@@ -4,6 +4,13 @@
 import AppKit
 import Foundation
 
+private final class ScreenHeader: NSView {
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor.windowBackgroundColor.setFill()
+        bounds.fill()
+    }
+}
+
 public enum PopoverSizePreset: String, CaseIterable, Sendable {
     case narrow
     case wide
@@ -37,14 +44,12 @@ public enum PopoverSizePreset: String, CaseIterable, Sendable {
     }
 }
 
-/// Hosts the slim header bar and the embedded `vapor --here` terminal inside `NSPopover`.
-///
-/// Manages a lazy PTY lifecycle: starts `vapor --here` when opened and tears down both the
-/// child process and `GhosttyTerminalEngine` after `idleTeardownSeconds` once closed.
+/// One header, terminal, and child process move between the menu bar and the window.
 public final class VaporPopoverController: NSViewController {
     public var onRequestOpenInRex: (() -> Void)?
     public var onRequestShow: (() -> Void)?
     public var onRequestClose: (() -> Void)?
+    var onRequestMove: (() -> Void)?
     public var onRequestQuit: (() -> Void)?
     public var onRequestToggleLaunchAtLogin: (() -> Void)?
     public var isLaunchAtLoginEnabled: (() -> Bool)?
@@ -56,11 +61,13 @@ public final class VaporPopoverController: NSViewController {
     private let daemonClient: DaemonClient
     private let defaults: UserDefaults
 
-    private let headerView = NSView()
+    private let headerView = ScreenHeader()
     private let statusDot = NSView()
     private let titleLabel = NSTextField(labelWithString: "Vapor")
     private let statusLabel = NSTextField(labelWithString: "")
     private let widthButton = NSButton()
+    let moveButton = NSButton()
+    let layoutButton = NSButton()
     private let openRexButton = NSButton()
     private let menuButton = NSButton()
     private let separator = NSBox()
@@ -69,11 +76,13 @@ public final class VaporPopoverController: NSViewController {
     private let bannerLabel = NSTextField(labelWithString: "")
     private let restartButton = NSButton()
 
-    private var engine: GhosttyTerminalEngine?
-    private var pty: PTYSession?
+    private(set) var engine: GhosttyTerminalEngine?
+    private(set) var pty: PTYSession?
+    private var redraw: TerminalRedraw?
     private var sessionGeneration: UInt64 = 0
-    private var idleTeardownWorkItem: DispatchWorkItem?
+    private(set) var idleTeardownWorkItem: DispatchWorkItem?
     private var isOpen = false
+    private var inDesktopWindow = false
     private var currentBadge = BadgeState()
 
     public init(
@@ -148,7 +157,28 @@ public final class VaporPopoverController: NSViewController {
         widthButton.action = #selector(toggleWidthPreset)
         widthButton.translatesAutoresizingMaskIntoConstraints = false
 
+        for button in [layoutButton, moveButton] {
+            button.bezelStyle = .accessoryBarAction
+            button.isBordered = true
+            button.font = .systemFont(ofSize: 11.5, weight: .medium)
+            button.setContentCompressionResistancePriority(.required, for: .horizontal)
+            button.target = self
+            button.translatesAutoresizingMaskIntoConstraints = false
+        }
+        moveButton.action = #selector(moveClicked)
+        layoutButton.title = "Layout"
+        layoutButton.toolTip = "Preview the session layout (⌃O)"
+        layoutButton.setAccessibilityLabel("Preview the session layout")
+        layoutButton.action = #selector(layoutClicked)
+        layoutButton.isEnabled = false
+        updateMoveButton()
+
         openRexButton.title = "Open in Rex"
+        openRexButton.setAccessibilityLabel(openRexButton.title)
+        if let icon = NSImage(systemSymbolName: "terminal", accessibilityDescription: openRexButton.title) {
+            openRexButton.image = icon
+            openRexButton.imagePosition = .imageOnly
+        }
         openRexButton.bezelStyle = .accessoryBarAction
         openRexButton.isBordered = true
         openRexButton.font = .systemFont(ofSize: 11.5, weight: .medium)
@@ -163,6 +193,7 @@ public final class VaporPopoverController: NSViewController {
         menuButton.isBordered = true
         menuButton.font = .systemFont(ofSize: 12, weight: .semibold)
         menuButton.toolTip = "More options"
+        menuButton.setAccessibilityLabel("More options")
         menuButton.setContentCompressionResistancePriority(.required, for: .horizontal)
         menuButton.target = self
         menuButton.action = #selector(showOptionsMenu(_:))
@@ -171,6 +202,8 @@ public final class VaporPopoverController: NSViewController {
         headerView.addSubview(statusDot)
         headerView.addSubview(titleLabel)
         headerView.addSubview(statusLabel)
+        headerView.addSubview(moveButton)
+        headerView.addSubview(layoutButton)
         headerView.addSubview(widthButton)
         headerView.addSubview(openRexButton)
         headerView.addSubview(menuButton)
@@ -216,16 +249,22 @@ public final class VaporPopoverController: NSViewController {
 
             statusLabel.leadingAnchor.constraint(equalTo: titleLabel.trailingAnchor, constant: 8),
             statusLabel.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
-            statusLabel.trailingAnchor.constraint(lessThanOrEqualTo: widthButton.leadingAnchor, constant: -8),
+            statusLabel.trailingAnchor.constraint(lessThanOrEqualTo: layoutButton.leadingAnchor, constant: -8),
 
             menuButton.trailingAnchor.constraint(equalTo: headerView.trailingAnchor, constant: -10),
             menuButton.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
 
-            openRexButton.trailingAnchor.constraint(equalTo: menuButton.leadingAnchor, constant: -6),
+            moveButton.trailingAnchor.constraint(equalTo: menuButton.leadingAnchor, constant: -6),
+            moveButton.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
+
+            openRexButton.trailingAnchor.constraint(equalTo: moveButton.leadingAnchor, constant: -6),
             openRexButton.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
 
             widthButton.trailingAnchor.constraint(equalTo: openRexButton.leadingAnchor, constant: -6),
             widthButton.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
+
+            layoutButton.trailingAnchor.constraint(equalTo: widthButton.leadingAnchor, constant: -6),
+            layoutButton.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
 
             separator.topAnchor.constraint(equalTo: headerView.bottomAnchor),
             separator.leadingAnchor.constraint(equalTo: root.leadingAnchor),
@@ -263,6 +302,13 @@ public final class VaporPopoverController: NSViewController {
         terminalView.onRequestClosePopover = { [weak self] in
             self?.onRequestClose?()
         }
+        terminalView.onRequestMove = { [weak self] in
+            self?.onRequestMove?()
+        }
+        terminalView.onCompositionChange = { [weak self] composing in
+            guard let self else { return }
+            self.layoutButton.isEnabled = self.isTerminalRunning && !composing
+        }
         terminalView.onRequestSizePreset = { [weak self] index in
             self?.applySizePreset(index == 0 ? .narrow : .wide)
         }
@@ -271,13 +317,16 @@ public final class VaporPopoverController: NSViewController {
         }
     }
 
-    // MARK: - Popover Lifecycle
+    // MARK: - Screen Lifecycle
 
-    public func popoverDidOpen() {
+    func screenDidOpen(inWindow: Bool) {
+        inDesktopWindow = inWindow
         isOpen = true
         idleTeardownWorkItem?.cancel()
         idleTeardownWorkItem = nil
         ensureViewLoaded()
+        updateMoveButton()
+        updatePresetButton()
         view.layoutSubtreeIfNeeded()
         if !isTerminalRunning {
             startTerminal()
@@ -285,7 +334,9 @@ public final class VaporPopoverController: NSViewController {
         view.window?.makeFirstResponder(terminalView)
     }
 
-    public func popoverDidClose() {
+    func screenDidClose() {
+        guard isOpen else { return }
+        inDesktopWindow = false
         isOpen = false
         scheduleIdleTeardown()
     }
@@ -303,8 +354,7 @@ public final class VaporPopoverController: NSViewController {
         case .connected:
             if badge.blockingCount > 0 {
                 statusDot.layer?.backgroundColor = VaporIcons.accentOrange.cgColor
-                let noun = badge.blockingCount == 1 ? "item needs you" : "items need you"
-                statusLabel.stringValue = "\(badge.blockingCount) \(noun)"
+                statusLabel.stringValue = "Needs you · \(badge.blockingCount)"
             } else if badge.reviewCount > 0 {
                 statusDot.layer?.backgroundColor = VaporIcons.accentOrange.withAlphaComponent(0.7).cgColor
                 let noun = badge.reviewCount == 1 ? "review" : "reviews"
@@ -326,14 +376,17 @@ public final class VaporPopoverController: NSViewController {
             statusDot.layer?.backgroundColor = NSColor.systemRed.cgColor
             statusLabel.stringValue = "Daemon refused local token"
         }
+        statusLabel.toolTip = statusLabel.stringValue.isEmpty ? nil : statusLabel.stringValue
     }
 
     public func applySizePreset(_ preset: PopoverSizePreset) {
-        guard sizePreset != preset else { return }
-        sizePreset = preset
-        preset.save(to: defaults)
-        updatePresetButton()
+        if !inDesktopWindow {
+            guard sizePreset != preset else { return }
+            sizePreset = preset
+            preset.save(to: defaults)
+        }
         onPresetChanged?(preset)
+        updatePresetButton()
     }
 
     public func restartTerminal() {
@@ -348,6 +401,7 @@ public final class VaporPopoverController: NSViewController {
 
     public func teardownTerminalNow(waitForExit: Bool = false) {
         sessionGeneration &+= 1
+        redraw = nil
         idleTeardownWorkItem?.cancel()
         idleTeardownWorkItem = nil
         terminalView.detach()
@@ -355,6 +409,7 @@ public final class VaporPopoverController: NSViewController {
         pty = nil
         engine?.close()
         engine = nil
+        layoutButton.isEnabled = false
     }
 
     // MARK: - Terminal Startup
@@ -384,16 +439,16 @@ public final class VaporPopoverController: NSViewController {
             return
         }
 
-        newEngine.onWritePTY = { [weak self] reply in
-            self?.pty?.write(reply)
-        }
-
         let widthPx = UInt16(clamping: UInt32(grid.cols) * metrics.widthPx)
         let heightPx = UInt16(clamping: UInt32(grid.rows) * metrics.heightPx)
         sessionGeneration &+= 1
         let expectedGeneration = sessionGeneration
 
         let newPTY: PTYSession
+        let updates = TerminalRedraw(engine: newEngine) { [weak terminalView] in
+            terminalView?.needsDisplay = true
+        }
+        let signal = updates.signal
         do {
             newPTY = try PTYSession(
                 executablePath: vaporPath,
@@ -404,10 +459,10 @@ public final class VaporPopoverController: NSViewController {
                 widthPx: widthPx,
                 heightPx: heightPx,
                 autoStart: false,
-                onOutput: { [weak self, weak newEngine] data in
-                    guard let self, let eng = newEngine else { return }
-                    let shouldRedraw = eng.writeVT(data)
-                    self.terminalView.scheduleRedraw(renderHeld: !shouldRedraw)
+                onOutput: { [weak newEngine] data in
+                    guard let newEngine else { return }
+                    newEngine.writeVT(data)
+                    signal()
                 },
                 onExit: { [weak self] exitCode in
                     DispatchQueue.main.async {
@@ -423,7 +478,12 @@ public final class VaporPopoverController: NSViewController {
 
         engine = newEngine
         pty = newPTY
+        redraw = updates
+        newEngine.onWritePTY = { [weak newPTY] reply in
+            newPTY?.write(reply)
+        }
         terminalView.attach(engine: newEngine)
+        layoutButton.isEnabled = true
         newPTY.start()
     }
 
@@ -471,17 +531,50 @@ public final class VaporPopoverController: NSViewController {
         bannerContainer.layer?.borderColor = NSColor.separatorColor.cgColor
     }
 
-    private func updatePresetButton() {
-        widthButton.title = sizePreset == .narrow ? "Wide" : "Narrow"
-        widthButton.toolTip = sizePreset == .narrow
-            ? "Switch to wide layout (⌘2)"
-            : "Switch to narrow layout (⌘1)"
+    private var currentWidth: PopoverSizePreset {
+        guard inDesktopWindow else { return sizePreset }
+        return view.bounds.width >= PopoverSizePreset.wide.size.width ? .wide : .narrow
+    }
+
+    func updatePresetButton() {
+        let narrow = currentWidth == .narrow
+        let title = narrow ? "Wide" : "Narrow"
+        guard widthButton.title != title else { return }
+        widthButton.title = title
+        let icon = narrow ? "rectangle.split.2x1" : "rectangle"
+        let label = narrow ? "Switch to wide layout" : "Switch to narrow layout"
+        widthButton.setAccessibilityLabel(label)
+        if let image = NSImage(systemSymbolName: icon, accessibilityDescription: label) {
+            widthButton.image = image
+            widthButton.imagePosition = .imageOnly
+        }
+        widthButton.toolTip = label + (narrow ? " (⌘2)" : " (⌘1)")
     }
 
     // MARK: - Actions
 
+    private var moveTitle: String {
+        inDesktopWindow ? "Menu bar" : "Open window"
+    }
+
+    private func updateMoveButton() {
+        moveButton.title = moveTitle
+        let label = inDesktopWindow ? "Move Vapor to the menu bar" : "Open Vapor in a window"
+        moveButton.toolTip = "\(label) (⌘Return)"
+        moveButton.setAccessibilityLabel(label)
+    }
+
+    @objc private func moveClicked() {
+        onRequestMove?()
+    }
+
+    @objc private func layoutClicked() {
+        view.window?.makeFirstResponder(terminalView)
+        terminalView.previewLayout()
+    }
+
     @objc private func toggleWidthPreset() {
-        applySizePreset(sizePreset.toggled)
+        applySizePreset(currentWidth.toggled)
     }
 
     @objc private func openInRexClicked() {
@@ -500,11 +593,15 @@ public final class VaporPopoverController: NSViewController {
     public func buildContextMenu() -> NSMenu {
         let menu = NSMenu()
 
+        let move = NSMenuItem(title: moveTitle, action: #selector(moveClicked), keyEquivalent: "\r")
+        move.target = self
+        menu.addItem(move)
+
         let openRex = NSMenuItem(title: "Open Vapor in Rex", action: #selector(openInRexClicked), keyEquivalent: "o")
         openRex.target = self
         menu.addItem(openRex)
 
-        let restart = NSMenuItem(title: "Restart menu bar screen", action: #selector(restartTerminalClicked), keyEquivalent: "")
+        let restart = NSMenuItem(title: "Restart screen", action: #selector(restartTerminalClicked), keyEquivalent: "")
         restart.target = self
         menu.addItem(restart)
 
@@ -512,12 +609,12 @@ public final class VaporPopoverController: NSViewController {
 
         let narrowItem = NSMenuItem(title: "Narrow layout", action: #selector(selectNarrowPreset), keyEquivalent: "1")
         narrowItem.target = self
-        narrowItem.state = sizePreset == .narrow ? .on : .off
+        narrowItem.state = currentWidth == .narrow ? .on : .off
         menu.addItem(narrowItem)
 
         let wideItem = NSMenuItem(title: "Wide layout", action: #selector(selectWidePreset), keyEquivalent: "2")
         wideItem.target = self
-        wideItem.state = sizePreset == .wide ? .on : .off
+        wideItem.state = currentWidth == .wide ? .on : .off
         menu.addItem(wideItem)
 
         menu.addItem(.separator())

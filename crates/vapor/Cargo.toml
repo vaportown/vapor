@@ -9,6 +9,10 @@ description = "Pool coding agent subscriptions, shepherd PRs across forges, and 
 
 [build-dependencies]
 miniz_oxide = "0.9.1"
+# Generate the same sample the terminal tests use without shipping the builder.
+serde_json.workspace = true
+vapor-core.workspace = true
+vapor-proto.workspace = true
 
 [dependencies]
 vapor-field.workspace = true
@@ -47,6 +51,7 @@ libc = { workspace = true }
 signal-hook = "0.3"
 
 [dev-dependencies]
+proptest.workspace = true
 vapor-os = { workspace = true, features = ["test-store"] }
 vapor-test-support = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

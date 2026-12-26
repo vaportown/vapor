@@ -427,6 +427,12 @@ impl Sessions {
         } else {
             Token::none()
         };
+        // Ultra discloses the cost of the session and always keeps its place.
+        let model = if crate::ends::apart(session.effort, session.ultra).1 {
+            model
+        } else {
+            model.optional()
+        };
         let [client, login] = tiles::login(session, home, cx);
         let right = vec![place, badge, client, login, model, when];
         (left, right)

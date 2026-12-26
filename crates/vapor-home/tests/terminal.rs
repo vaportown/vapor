@@ -279,6 +279,32 @@ impl Left {
     }
 }
 
+// [screen.widths] [screen.guard]
+#[test]
+fn changing_views_in_a_terminal_never_submits_a_draft_or_writes_a_layout() {
+    let dir = tempfile::tempdir().unwrap();
+    let saved = dir.path().join("screen");
+    let mut window = Window::open("busy", 60, 30, Some(&saved));
+    window.until_shown("Allow once");
+    window.press(b"draft 123");
+    window.until_shown("draft 123");
+    window.press(b"\x0f");
+    window.until_shown("PR checks");
+    window.press(b"\t");
+    window.until_shown("Before  ");
+    window.press(b"\t");
+    window.until_shown("After  ");
+    window.press(b"\t");
+    window.until_shown("PR checks");
+    window.press(b"\x1b");
+    window.until_shown("draft 123");
+    window.press(b"\x03\x03");
+    window.until_shown(QUIT);
+    window.press(b"\x03");
+    window.end().is_as_before("Ok(Quit)");
+    assert!(!dir.path().join("session-layout").exists());
+}
+
 const QUIT: &str = "Press Ctrl+C again to quit.";
 
 #[test]

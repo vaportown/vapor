@@ -6,8 +6,26 @@ import Carbon
 import Foundation
 import ServiceManagement
 
+enum VaporLaunch {
+    case menuBar, window, rex
+
+    init(arguments: [String]) {
+        if arguments.contains("--menu-bar-only") {
+            self = .menuBar
+        } else {
+            self = arguments.contains("--window") ? .window : .rex
+        }
+    }
+
+    // Accept a single presentation request. Never forward URL data to the terminal.
+    static func opensWindow(_ urls: [URL]) -> Bool {
+        urls.count == 1 && urls[0].absoluteString == "vapor://window"
+    }
+}
+
 /// Application delegate wiring the menu bar popover, Rex launcher, daemon feed watcher,
 /// native macOS notifications, Launch at Login, and memory-pressure teardown.
+@MainActor
 public final class VaporAppDelegate: NSObject, NSApplicationDelegate {
     private let daemonClient = DaemonClient()
     private let actionQueue = DispatchQueue(label: "town.vapor.app.actions", qos: .userInitiated)
@@ -16,11 +34,25 @@ public final class VaporAppDelegate: NSObject, NSApplicationDelegate {
     private var notificationDeliverer: NotificationDelivering?
     private var feedWatcher: HomeFeedWatcher?
     private var memoryPressureSource: DispatchSourceMemoryPressure?
-    private let openRexOnLaunch: Bool
+    private var launch: VaporLaunch
 
-    public init(openRexOnLaunch: Bool = true) {
-        self.openRexOnLaunch = openRexOnLaunch
+    public convenience init(openRexOnLaunch: Bool = true) {
+        self.init(arguments: openRexOnLaunch ? [] : ["--menu-bar-only"])
+    }
+
+    public init(arguments: [String]) {
+        self.launch = VaporLaunch(arguments: arguments)
         super.init()
+    }
+
+    public func application(_ application: NSApplication, open urls: [URL]) {
+        let show = VaporLaunch.opensWindow(urls)
+        if let statusBarController {
+            if show { statusBarController.showWindow() }
+        } else {
+            // Launch Services can send the opening event before didFinishLaunching.
+            launch = show ? .window : .menuBar
+        }
     }
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
@@ -65,8 +97,13 @@ public final class VaporAppDelegate: NSObject, NSApplicationDelegate {
 
         installMemoryPressureMonitor()
 
-        if openRexOnLaunch && !launchedAsLoginItem() {
+        switch launch {
+        case .window:
+            statusBar.showWindow()
+        case .rex where !launchedAsLoginItem():
             openTargetInRex(nil, fallbackToPopoverOnFailure: true)
+        default:
+            break
         }
     }
 
@@ -97,7 +134,7 @@ public final class VaporAppDelegate: NSObject, NSApplicationDelegate {
             needs: feedState.needs,
             hasSnapshot: feedState.hasSnapshot,
             connection: connection,
-            isPopoverVisible: statusBar.isPopoverShown,
+            isPopoverVisible: statusBar.isScreenInFront,
             isRexFrontmost: isRexFront
         )
         statusBar.updateBadge(badge)

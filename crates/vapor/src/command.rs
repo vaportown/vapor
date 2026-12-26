@@ -39,6 +39,10 @@ use to_daemon::{Registration, ToDaemon};
 pub(crate) use usage::asks_for_help;
 use vapor_providers::session_options::Saved;
 
+// Screen commands can launch a window or inspect a sample before connecting to vapord.
+mod desktop;
+mod layout;
+
 #[derive(Debug)]
 struct FileLock(fs::File);
 
@@ -71,6 +75,8 @@ enum Command {
     ApproveHook(Vec<String>),
     /// `vapor guide`: the reference for an agent working in a Vapor session.
     Guide,
+    Layout(Vec<String>),
+    Desktop(Vec<String>),
     Bug {
         json: bool,
     },
@@ -277,6 +283,8 @@ where
             Some("-h" | "--help") => Ok(Command::Help),
             Some(flag) => Err(format!("unexpected argument `{flag}` for `vapor guide`")),
         },
+        "layout" => Ok(Command::Layout(iter.collect())),
+        "desktop" => Ok(Command::Desktop(iter.collect())),
         "settings" => Ok(Command::Settings(iter.collect())),
         "mission" | "missions" => Ok(Command::Mission(iter.collect())),
         "native-resume-wrapper" => match (iter.next(), iter.next()) {
@@ -1117,6 +1125,8 @@ pub async fn run_from_env() -> ExitCode {
         || matches!(
             parsed,
             Ok(Command::Help
+                | Command::Desktop(_)
+                | Command::Layout(_)
                 | Command::Bug { .. }
                 | Command::AskClient { .. }
                 | Command::OpenCode(opencode::Action::Version))
@@ -1434,6 +1444,8 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             crate::bug::print(json);
             Ok(0)
         }
+        Command::Layout(args) => layout::run(&args),
+        Command::Desktop(args) => desktop::run(&args),
         Command::Settings(args) => settings::run(&args).await,
         Command::Field(args) => crate::field::run(&args).await,
         Command::Mission(args) => crate::mission::run(&args).await,

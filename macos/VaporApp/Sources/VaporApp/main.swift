@@ -21,7 +21,8 @@ private func runSelfTest(cycles: Int = 30) -> Int32 {
     ) else {
         return 1
     }
-    pngRep.setColor(NSColor(srgbRed: 0.91, green: 0.365, blue: 0.165, alpha: 1.0), atX: 0, y: 0)
+    var pixel = [232, 93, 42, 255]
+    pngRep.setPixel(&pixel, atX: 0, y: 0)
     guard let pngBase64 = pngRep.representation(using: .png, properties: [:])?.base64EncodedString() else {
         return 2
     }
@@ -114,9 +115,9 @@ if args.contains("--self-test") {
     exit(runSelfTest(cycles: 30))
 }
 
-let openRexOnLaunch = !args.contains("--menu-bar-only")
-
-let app = NSApplication.shared
-let delegate = VaporAppDelegate(openRexOnLaunch: openRexOnLaunch)
-app.delegate = delegate
-app.run()
+MainActor.assumeIsolated {
+    let app = NSApplication.shared
+    let delegate = VaporAppDelegate(arguments: args)
+    app.delegate = delegate
+    withExtendedLifetime(delegate) { app.run() }
+}

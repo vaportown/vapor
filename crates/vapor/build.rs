@@ -7,6 +7,8 @@ use std::{env, fs, path::PathBuf};
 pub mod completions;
 #[path = "src/help.rs"]
 mod help;
+#[path = "../vapor-home/src/sample.rs"]
+pub mod sample;
 
 fn main() {
     use completions::{Shell, generate};
@@ -20,7 +22,11 @@ fn main() {
     };
     println!("cargo:rerun-if-changed=src/help.rs");
     println!("cargo:rerun-if-changed=src/completions.rs");
+    // The sample is data. Keep the day generator and all its constructors out
+    // of the installed binary, and keep the UI and the CLI on one fixture.
+    println!("cargo:rerun-if-changed=../vapor-home/src/sample.rs");
     for (name, text) in [
+        ("sessions", serde_json::to_string(&sample::busy()).unwrap()),
         ("help", help::help_text()),
         ("bash", generate(Shell::Bash)),
         ("zsh", generate(Shell::Zsh)),
