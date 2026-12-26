@@ -2529,6 +2529,25 @@ fn a_saved_instruction_waits_for_resume_and_uses_the_same_key() {
 
 // [missions.stop]
 #[test]
+fn archiving_an_opening_worker_keeps_its_follow_up() {
+    let mut bed = Bed::checked();
+    bed.act(Author::Chat, start("Fix it.")).unwrap();
+    bed.does(W1, Doing::Opening);
+    bed.opened(W1, Pane::Asked(W1.into()));
+    bed.act(Author::Chat, tell("w1", "Include tests.")).unwrap();
+    bed.set(Status::Archived);
+    assert_eq!(bed.todo(), [close(CHAT), close(W1)]);
+    bed.does(CHAT, Doing::Closed(How::Person));
+    bed.does(W1, Doing::Closed(How::Person));
+    bed.look();
+    bed.set(Status::Active);
+    assert!(bed.todo().contains(&open("m-1-w1-2", "w1", Some(W1))));
+    assert_eq!(bed.worker("w1").brief, "Fix it.\n\nInclude tests.");
+    assert!(bed.worker("w1").tell.is_none());
+}
+
+// [missions.stop]
+#[test]
 fn archiving_closes_the_pane_but_keeps_waiting_work_for_reopening() {
     let mut bed = Bed::checked();
     bed.hire();

@@ -1983,7 +1983,12 @@ impl<'a> Work<'a> {
     /// Ends a worker and closes its pane, if it has one.
     fn end(&mut self, i: usize, why: Why) {
         let worker = &mut self.step.manager.workers[i];
-        (worker.tell, worker.owes) = (None, false);
+        if why == Why::Again {
+            worker.keep_words();
+        } else {
+            worker.tell = None;
+        }
+        worker.owes = false;
         worker.stage = Stage::Ended {
             why,
             // The daemon may have asked for the pane of one that can't start, and stopped before
@@ -2499,7 +2504,6 @@ impl<'a> Work<'a> {
                     continue;
                 }
                 if worker.tell.is_some() {
-                    worker.keep_words();
                     self.end(i, Why::Again);
                 } else {
                     self.end(i, Why::Archived);
