@@ -72,6 +72,8 @@ pub struct Options {
     pub setup: Option<Arc<dyn Computer>>,
     /// The folder where the person typed `vapor`, for the next prompt.
     pub folder: Option<String>,
+    /// Local checkout names for session badges.
+    pub projects: Option<PathBuf>,
     /// Shared with the socket reader so a stopped terminal also stops the feed.
     pub feed: Option<FeedLimit>,
     /// Read the last 30 days only when someone opens usage details.
@@ -94,6 +96,7 @@ impl Default for Options {
             motion: false,
             setup: None,
             folder: None,
+            projects: None,
             feed: None,
             usage_history: None,
             openrouter: None,
@@ -126,6 +129,7 @@ impl Options {
             terminal: format!("{program} {term}"),
             setup: None,
             folder: None,
+            projects: vapor_os::paths::local_client_home().map(|home| home.join("src")),
             feed: None,
             usage_history: None,
             openrouter: None,
@@ -472,6 +476,12 @@ fn drive_loop<'a>(
         prompt = prompt.with_voice(voice(), options.motion);
     }
     let mut parts = screen::with_prompt(prompt);
+    if let Some(src) = &options.projects {
+        parts[Which::Sessions as usize] = Box::new(crate::sessions::Sessions::reading(
+            src.clone(),
+            into.clone(),
+        ));
+    }
     if options.voice {
         let queue = Queue::default().with_voice(voice(), options.motion);
         parts[Which::Queue as usize] = Box::new(queue);

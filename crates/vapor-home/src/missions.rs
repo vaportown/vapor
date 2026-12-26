@@ -422,11 +422,15 @@ fn titled(mission: &Mission, home: &Home, cx: &Cx) -> Line {
     let least = title.width().min(least);
     let title = Token::title(Tone::Title, title, least).gap(" ");
     let left = vec![Token::of(sign(mission, home)), title];
-    fit::line(left, vec![state(mission, cx)], cx.width)
+    let mut state = state(mission, cx);
+    if cx.narrow() {
+        state = state.tap(format!("details {}", mission.id));
+    }
+    fit::line(left, vec![state], cx.width)
 }
 
 /// The second row: where it works, what it used, and these words, as many as fit.
-fn below(mission: &Mission, scale: Scale, words: &str, cx: &Cx) -> Line {
+fn below(mission: &Mission, scale: Scale, words: &str, cx: &Cx, more: bool) -> Line {
     // In a narrow pane the words need the cells of the bar. Only the width decides, so nothing
     // moves when the manager says something else.
     let (cells, unit) = match cx.width {
@@ -452,9 +456,24 @@ fn below(mission: &Mission, scale: Scale, words: &str, cx: &Cx) -> Line {
         Token::title(Tone::Dim, words, 8),
     ];
     let width = cx.width.saturating_sub(2).min(LONGEST as u16);
+    // [missions.list] Keep the title for opening the chat. The second row
+    // also has a way to read the brief and log without an arrow key.
+    let mut right = Vec::new();
+    if cx.narrow() {
+        let (label, short) = if more {
+            ("Less ▴", "▴")
+        } else {
+            ("More ▾", "▾")
+        };
+        right.push(
+            Token::new(Tone::Title, label)
+                .or(1, short)
+                .tap(format!("details {}", mission.id)),
+        );
+    }
     Line {
         indent: 2,
-        ..fit::line(row, Vec::new(), width)
+        ..fit::line(row, right, width)
     }
 }
 
@@ -740,7 +759,7 @@ impl Missions {
         if let Some(scale) = scale {
             // The details begin with the same words, and there they are whole.
             let words = if more { String::new() } else { status(mission) };
-            let below = below(mission, scale, &words, cx);
+            let below = below(mission, scale, &words, cx, more);
             lines.extend(Some(below).filter(|row| !more || !row.left.is_empty()));
         }
         if more {
@@ -885,8 +904,16 @@ impl Part for Missions {
             ),
             _ => (table(&missions, scale, home, cx), None),
         };
+        // A blank row extends the tap area of the line above it on a phone.
+        let space = cx.narrow()
+            && cx
+                .room
+                .is_some_and(|room| usize::from(room.min(cx.rows)) >= 3 * missions.len());
         let mut lines = Vec::new();
         for nth in &shown {
+            if space && !lines.is_empty() {
+                lines.push(Line::blank());
+            }
             let row = std::mem::take(&mut rows[*nth]);
             lines.extend(self.item(missions[*nth], row, two, home, cx));
         }
@@ -1021,6 +1048,10 @@ impl Part for Missions {
                 self.archived = !self.archived;
                 self.go_to(Row::Archived, home, cx);
             }
+            ("details", id) if by_id(home, id).is_some() => {
+                self.go_to(Row::Mission(id.into()), home, cx);
+                self.more = !self.more;
+            }
             ("mission", id) => {
                 if self.chosen() != Some(id) {
                     self.go_to(Row::Mission(id.into()), home, cx);
@@ -1041,7 +1072,11 @@ impl Part for Missions {
 
     fn enter(&mut self, from: From, home: &Home, cx: &Cx) {
         match from {
-            From::Above => {
+            From::Tab if self.at != Row::Head => {
+                self.action = Action::Open;
+                self.find(home, cx);
+            }
+            From::Tab | From::Above => {
                 self.go(home, cx, 0);
                 // The way to the archived ones is one row up from here.
                 if self.at == Row::Head {

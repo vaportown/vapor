@@ -30,6 +30,7 @@ mod help;
 mod idle;
 mod letters;
 mod preview;
+mod tabs;
 
 /// The parts from top to bottom. Each stands at the number of its [`Which`].
 pub type Parts = [Box<dyn Part>; 6];
@@ -256,6 +257,7 @@ pub struct Screen {
     asked_so_far: u64,
     effects: Vec<Effect>,
 
+    tab: Option<Which>,
     columns: Columns,
     scroll: Scroll,
     side: Side,
@@ -356,6 +358,7 @@ impl Screen {
             asked: HashMap::new(),
             asked_so_far: 0,
             effects: Vec::new(),
+            tab: None,
             columns: Columns::one(80),
             scroll: Scroll::default(),
             side: Side::default(),
@@ -669,7 +672,7 @@ impl Screen {
         let beside = |which| which == Which::Sessions && self.has_tiles();
         let opens = |which: &Which| {
             let lists = *which != Which::Prompt && self.known;
-            lists && !beside(*which) && self.parts[*which as usize].open()
+            lists && self.on_page(*which) && !beside(*which) && self.parts[*which as usize].open()
         };
         if self.focus != Which::Prompt && !beside(self.focus) {
             return Some(self.focus).filter(opens);
@@ -691,7 +694,9 @@ impl Screen {
             Columns::of(self.cols)
         };
         self.foot_rows = FOOT.map(|rows| u16::from(self.rows >= rows)).iter().sum();
-        self.tall = self.has_tall_headings();
+        self.tab = self.tab_for_width();
+        self.foot_rows += self.tab_rows();
+        self.tall = self.tab.is_none() && self.has_tall_headings();
     }
 
     /// Headings take three rows where the sessions still have a few under them while something
@@ -813,6 +818,7 @@ impl Screen {
         self.alone = false;
         if let Some(which) = open
             && !returned
+            && self.tab != Some(self.focus)
             && (which == Which::Setup || !self.fits(&mut stack, which))
         {
             let list = stack.parts.swap_remove(which as usize - 1);
@@ -825,6 +831,7 @@ impl Screen {
         // The highlight may move on to another tile here, and the foot is about where it stands.
         self.wall();
         self.foot();
+        self.draw_tabs();
         self.beside();
         // Keep the live fields of the compared rows current while reviewing them.
         self.want();
@@ -871,7 +878,7 @@ impl Screen {
         let mut used = stack.measure(which, self.list_at);
         for i in (0..stack.parts.len()).rev() {
             let part = stack.parts[i].0;
-            if part == which {
+            if part == which || !self.on_page(part) {
                 continue;
             }
             let below = part as usize > which as usize;
@@ -935,6 +942,7 @@ impl Screen {
         let open = only
             .as_ref()
             .map(|(which, _)| *which)
+            .or(self.tab.filter(|page| *page == self.focus))
             .filter(|_| !has_board);
         if open.is_some() || self.first_run() {
             head.retain(|l| !layout::is_blank(l));
@@ -1004,6 +1012,7 @@ impl Screen {
         };
         let parts = match only {
             None if self.first_run() => all(self),
+            None if let Some(page) = self.tab => self.tab_parts(page),
             None => match self.closed.filter(|_| self.open.is_some()) {
                 Some(rooms) => {
                     self.rooms = rooms;
@@ -1027,15 +1036,21 @@ impl Screen {
                 vec![list]
             }
         };
+        // Sticky headings belong to a list on its own. With a returned
+        // answer above it, the headings scroll with their respective rows.
+        let shared = self.tab == Some(self.focus)
+            && parts
+                .iter()
+                .any(|(w, rows)| *w == Which::Queue && !rows.is_empty());
         Stack {
             head,
             board,
             parts,
-            open: open.is_some(),
+            open: open.is_some() && !shared,
             tall,
             // The missions and the usage, with setup between them. They stay where they are
             // when a request or a session comes.
-            low,
+            low: if self.tab.is_some() { 0 } else { low },
             space: None,
         }
     }
@@ -1095,7 +1110,7 @@ impl Screen {
                 *text = format!("↵ {does}");
             }
         }
-        let last = self.rows - 1;
+        let last = self.rows - 1 - self.tab_rows();
         let hidden = self.count_hidden();
         // A very low pane has no line above it. That something needs the person comes first.
         if self.foot_rows == 1
@@ -1177,16 +1192,18 @@ impl Screen {
         if self.frame.rows.iter().any(asks) {
             return None;
         }
-        let mut lines = self.lines(Which::Queue).into_iter();
-        let first = lines.find(|line| line.key != HEAD)?;
         let words = match self.home.needs.len() {
             0 => return None,
             1 => " 1 needs you".into(),
             count => format!(" {count} need you"),
         };
+        // Sent answers can be hidden before the next update removes them.
+        if self.lines(Which::Queue).iter().all(|line| line.key == HEAD) {
+            return None;
+        }
         let words = vec![Head::of(Which::Queue).sign, Piece::new(Tone::Text, words)];
         Some(Line {
-            tap: first.tap,
+            tap: Some(crate::view::Tap(HIDDEN_COUNT.into())),
             ..Line::new(HIDDEN_COUNT, Vec::new()).right(words)
         })
     }
@@ -2042,6 +2059,12 @@ impl Screen {
         let Some(row) = now.map(|at| &self.frame.rows[at]) else {
             return;
         };
+        if row.form == Form::Foot && row.key == tabs::KEY {
+            if settled && !again {
+                self.switch_tab(&hit.tap.0);
+            }
+            return;
+        }
         let (region, cut, whole) = (row.region, row.cut, row.tap.clone());
         let unread = row.is_unread();
         let count = hit.which == Which::Queue && row.key == HIDDEN_COUNT;
@@ -2083,6 +2106,13 @@ impl Screen {
             if self.parts[open as usize].open() {
                 self.offer(open, esc, arrived);
             }
+        }
+        if count {
+            // Reach the queue without activating its first row. That row can
+            // be the button that dismisses a returned answer.
+            self.scroll = Scroll::default();
+            self.move_from(Which::Queue, From::Above);
+            return;
         }
         self.move_to(hit.which);
         let cx = self.cx(hit.which);
@@ -2406,9 +2436,6 @@ impl Screen {
         if which == self.focus {
             return;
         }
-        // The queue can keep its place while the highlight is away, but nobody speaks into it.
-        self.parts[self.focus as usize].hush();
-        self.side.start = None;
         let order = self.order();
         let place = |which| order.iter().position(|w| *w == which);
         let from = if place(which) > place(self.focus) {
@@ -2416,6 +2443,13 @@ impl Screen {
         } else {
             From::Below
         };
+        self.move_from(which, from);
+    }
+
+    fn move_from(&mut self, which: Which, from: From) {
+        // The queue can keep its place while the highlight is away, but nobody speaks into it.
+        self.parts[self.focus as usize].hush();
+        self.side.start = None;
         if which == Which::Sessions && self.has_tiles() {
             // The part keeps its place, so that the highlight can go back there. Only what is
             // open under the prompt closes at once.
@@ -2430,6 +2464,10 @@ impl Screen {
             }
         }
         self.focus = which;
+        if !self.on_page(which) {
+            self.tab = Some(which);
+            self.scroll = Scroll::default();
+        }
         self.prompt_returned = None;
         let cx = self.cx(which);
         self.parts[which as usize].enter(from, &self.home, &cx);

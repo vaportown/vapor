@@ -90,22 +90,18 @@ impl Sessions {
             return Vec::new();
         };
         let group = self.whereabouts(home, session);
+        let labels = tiles::Labels {
+            group: group.as_deref(),
+            project: self.projects.name(session, home),
+        };
         if !self.searches() {
-            return tiles::in_group(session, home.recent(key), home, cx, group.as_deref());
+            return tiles::in_group(session, home.recent(key), home, cx, labels);
         }
         let title = self.searched(Marked::default(), session, &session.title, Text::Title);
         let width = usize::from(cx.width).saturating_sub(2);
         let found = self.match_in(&self.chapters_of(session, home), session);
         let wrap = cx.rows > 1 + u16::from(found.is_some());
-        let mut rows = tiles::label(
-            session,
-            title,
-            home,
-            cx,
-            group.as_deref(),
-            Tone::Title,
-            wrap,
-        );
+        let mut rows = tiles::label(session, title, home, cx, labels, Tone::Title, wrap);
         let room = usize::from(cx.rows).saturating_sub(rows.len()).min(2);
         let about = match found {
             Some(line) => line.rows(Tone::Dim, width, room),

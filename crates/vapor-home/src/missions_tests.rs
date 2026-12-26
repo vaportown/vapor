@@ -295,11 +295,11 @@ fn each_mission_has_two_rows_where_all_of_them_can_have_two() {
     // On a phone the words have the cells of the bar.
     let phone = shown(&home, &tall(33, 6));
     assert!(
-        phone.contains("\n   vap 118f · The parser is merge…\n"),
+        phone.contains("\n   vap 118f · The parser…  More ▾\n"),
         "{phone}"
     );
     assert!(
-        phone.contains("\n   hlp  46f · Ship the new versio…\n"),
+        phone.contains("\n   hlp  46f · Ship the ne…  More ▾\n"),
         "{phone}"
     );
 

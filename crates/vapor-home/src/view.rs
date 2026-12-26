@@ -618,6 +618,8 @@ pub struct Group {
 pub enum From {
     Above,
     Below,
+    /// A tap on a bottom tab returns to the highlighted item.
+    Tab,
 }
 
 /// One part of the screen.
