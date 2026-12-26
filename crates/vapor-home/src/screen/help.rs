@@ -24,6 +24,7 @@ const EVERYWHERE: &[Does] = &[
     ("↵", "Enter", "do what the row says"),
     ("Esc", "Esc", "go one step back"),
     ("^F", "Ctrl+F", "search the sessions"),
+    ("^O", "Ctrl+O", "preview session rows"),
     ("?", "?", "show these keys"),
 ];
 

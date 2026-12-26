@@ -7,7 +7,7 @@
 use crate::columns::Wall;
 use crate::curve::Slice;
 use crate::grid::Safe;
-use crate::view::{Form, Ground, Line, Mark, Piece, Stick, Tap, Tone, Which};
+use crate::view::{Form, Ground, Line, Mark, Metadata, Piece, Stick, Tap, Tone, Which};
 use std::iter::repeat_n;
 use std::ops::Range;
 
@@ -124,6 +124,7 @@ pub struct Row {
     pub which: Which,
     pub key: String,
     pub spots: Vec<Spot>,
+    pub metadata: Metadata,
     /// The column where the row's `left` starts.
     pub start: u16,
     /// The column of the text cursor.
@@ -565,6 +566,12 @@ fn fit(which: Which, line: Line, margins: Margins) -> Row {
             x += usize::from(spot.width);
         }
     }
+    let metadata = match line.metadata {
+        Metadata::Word(i) if i < skip => Metadata::Gap,
+        Metadata::Word(i) if i - skip < right.len() => Metadata::Word(left.len() + (i - skip)),
+        Metadata::Word(_) => Metadata::Fixed,
+        other => other,
+    };
     left.append(&mut right);
     let start = start as u16;
     // The text cursor can stand after the last letter.
@@ -576,6 +583,7 @@ fn fit(which: Which, line: Line, margins: Margins) -> Row {
         which,
         key: line.key,
         spots: left,
+        metadata,
         start,
         cursor: line.cursor.map(|c| start.saturating_add(c).min(last)),
         marked: line.marked,

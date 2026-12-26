@@ -144,6 +144,8 @@ pub enum Event {
     Learned,
     /// The system couldn't open GitHub. Offer the terminal command instead.
     BugFailed,
+    /// The local display preference has finished writing.
+    LayoutStored(bool),
 }
 
 /// One reader, started on the first Tab in a path. A slow mount must never
@@ -479,6 +481,11 @@ fn drive_loop<'a>(
         parts[Which::Setup as usize] = Box::new(FirstRun::new(computer, wake));
     }
     let mut screen = Screen::new(parts, saved, options.block.clone());
+    let layout_dir = options.saved.as_deref().and_then(|path| path.parent());
+    if let Some(dir) = layout_dir {
+        let (style, keep_model) = crate::appearance::Style::read(dir).unwrap_or_default();
+        screen.load_layout(style, keep_model);
+    }
     screen.show_pictures(painter.theme.draws());
     if options.restart.is_some() && options.restart == Exit::RestartWithoutDraft.restart_marker() {
         screen.draft_lost();
@@ -566,6 +573,7 @@ fn drive_loop<'a>(
                     keep_due = keep_due.or(Some(ms + KEEP));
                 }
                 Event::BugFailed => screen.bug_failed(),
+                Event::LayoutStored(ok) => screen.layout_stored(ok),
                 Event::Learned => {
                     if edits.learned(&mut screen, ms) {
                         keep_due = keep_due.or(Some(ms + KEEP));
@@ -628,6 +636,16 @@ fn drive_loop<'a>(
             }
         }
         screen.settle(ms);
+        if let Some((style, keep_model)) = screen.take_layout() {
+            if let Some(dir) = layout_dir.map(std::path::Path::to_owned) {
+                let notify = into.clone();
+                scope.spawn(move || {
+                    let _ = notify.send(Event::LayoutStored(style.store(&dir, keep_model).is_ok()));
+                });
+            } else {
+                screen.layout_stored(false);
+            }
+        }
         let (mut started, mut flash) = (false, None);
         loop {
             // What is on screen can call for something, too.

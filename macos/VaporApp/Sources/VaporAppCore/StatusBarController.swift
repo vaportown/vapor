@@ -4,12 +4,12 @@
 import AppKit
 import Foundation
 
-/// Owns the macOS menu bar `NSStatusItem`, live badge count, right-click menu, and `NSPopover`.
-public final class StatusBarController: NSObject, NSPopoverDelegate {
+/// Routes the menu bar item, live badge count, and right-click menu to the active screen.
+@MainActor
+public final class StatusBarController: NSObject {
     private let statusItem: NSStatusItem
-    private let popover: NSPopover
+    private let presentation: VaporPresentation
     public let popoverController: VaporPopoverController
-    private var globalClickMonitor: Any?
 
     public var onRequestOpenInRex: (() -> Void)? {
         didSet { popoverController.onRequestOpenInRex = onRequestOpenInRex }
@@ -25,38 +25,26 @@ public final class StatusBarController: NSObject, NSPopoverDelegate {
     }
 
     public init(daemonClient: DaemonClient) {
-        self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        self.popover = NSPopover()
-        self.popoverController = VaporPopoverController(daemonClient: daemonClient)
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        self.statusItem = item
+        let screen = VaporPopoverController(daemonClient: daemonClient)
+        self.popoverController = screen
+        self.presentation = VaporPresentation(screen: screen, presentPopover: { [weak item] panel in
+            guard let button = item?.button, button.window != nil else { return }
+            NSApp.activate()
+            panel.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        })
         super.init()
-
-        popover.contentViewController = popoverController
-        popover.contentSize = popoverController.sizePreset.size
-        popover.behavior = .transient
-        popover.animates = true
-        popover.delegate = self
-
-        popoverController.onRequestShow = { [weak self] in
-            self?.showPopover()
-        }
-        popoverController.onRequestClose = { [weak self] in
-            self?.closePopover()
-        }
-        popoverController.onPresetChanged = { [weak self] preset in
-            self?.popover.contentSize = preset.size
-        }
 
         configureStatusButton()
         updateBadge(BadgeState())
     }
 
-    deinit {
-        removeGlobalClickMonitor()
+    public var isPopoverShown: Bool {
+        presentation.popover?.isShown == true
     }
 
-    public var isPopoverShown: Bool {
-        popover.isShown
-    }
+    var isScreenInFront: Bool { presentation.isFrontmost }
 
     private func configureStatusButton() {
         guard let button = statusItem.button else { return }
@@ -88,29 +76,19 @@ public final class StatusBarController: NSObject, NSPopoverDelegate {
     }
 
     public func showPopover() {
-        guard let button = statusItem.button else { return }
-        if popover.isShown {
-            NSApp.activate(ignoringOtherApps: true)
-            popover.contentViewController?.view.window?.makeKey()
-            popoverController.popoverDidOpen()
-            return
-        }
-        popover.contentSize = popoverController.sizePreset.size
-        NSApp.activate(ignoringOtherApps: true)
-        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-        popover.contentViewController?.view.window?.makeKey()
-        popoverController.popoverDidOpen()
-        installGlobalClickMonitor()
+        presentation.showPopover()
+    }
+
+    public func showWindow() {
+        presentation.showWindow()
     }
 
     public func closePopover() {
-        if popover.isShown {
-            popover.performClose(nil)
-        }
+        presentation.popover?.close()
     }
 
     public func togglePopover() {
-        if popover.isShown {
+        if isPopoverShown {
             closePopover()
         } else {
             showPopover()
@@ -122,8 +100,7 @@ public final class StatusBarController: NSObject, NSPopoverDelegate {
     }
 
     public func shutdown() {
-        removeGlobalClickMonitor()
-        closePopover()
+        presentation.close()
         popoverController.teardownTerminalNow(waitForExit: true)
     }
 
@@ -142,27 +119,6 @@ public final class StatusBarController: NSObject, NSPopoverDelegate {
             statusItem.menu = nil
         } else {
             togglePopover()
-        }
-    }
-
-    // MARK: - NSPopoverDelegate
-
-    public func popoverDidClose(_ notification: Notification) {
-        removeGlobalClickMonitor()
-        popoverController.popoverDidClose()
-    }
-
-    private func installGlobalClickMonitor() {
-        removeGlobalClickMonitor()
-        globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-            self?.closePopover()
-        }
-    }
-
-    private func removeGlobalClickMonitor() {
-        if let monitor = globalClickMonitor {
-            NSEvent.removeMonitor(monitor)
-            globalClickMonitor = nil
         }
     }
 }

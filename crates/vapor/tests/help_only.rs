@@ -423,3 +423,61 @@ fn an_unreadable_scratch_argument_is_a_usage_error_without_the_argument() {
     assert!(!error.contains("private-target"));
     assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
 }
+
+// [screen.person-only] [screen.widths]
+#[tokio::test]
+async fn layout_inspection_works_offline_without_writing_a_preference() {
+    let commands = [
+        "layout list --json",
+        "layout show --json",
+        "layout preview checks --size 60x30 --size 92x30 --size 144x40 --json",
+        "layout preview checks --size 60x30 --keep-model --json",
+        "layout preview checks --size 92x30 --search --json",
+        "layout preview pull --json",
+        "layout preview checks --size 30000x90 --json",
+        "layout apply checks --json",
+    ];
+    for ran in run_all(commands.map(str::to_owned)).await {
+        assert!(ran.touched_nothing(), "{}", ran.typed);
+        let value: serde_json::Value = serde_json::from_str(&ran.said()).unwrap();
+        assert_eq!(value["version"], 1);
+        let which = commands.iter().position(|arg| *arg == ran.typed).unwrap();
+        if which >= 6 {
+            assert_eq!(ran.exit(), Some(2));
+            assert_eq!(value["ok"], false);
+            assert!(value["error"].is_string());
+            continue;
+        }
+        assert_eq!(ran.exit(), Some(0), "{}", ran.typed);
+        assert_eq!(value["ok"], true);
+        match which {
+            0 => assert_eq!(value["styles"].as_array().unwrap().len(), 3),
+            1 => assert_eq!(value["saved"], "default"),
+            _ => {
+                assert_eq!(value["source"], "sample");
+                assert_eq!(value["applied"], false);
+                let samples = value["samples"].as_array().unwrap();
+                for view in samples {
+                    assert_eq!(view["behavior_unchanged"], true, "{}", ran.typed);
+                }
+                let first = &samples[0];
+                match which {
+                    2 => {
+                        assert_eq!(first["changes"][0]["before"], "Opus");
+                        assert_eq!(samples[1]["hidden"], 1);
+                        assert!(samples[2]["changes"][0]["before"].is_null());
+                        assert_eq!(samples[2]["changes"][0]["after"], "2/7");
+                        assert_eq!(samples[2]["changes"][0]["tap_session"], "s2");
+                    }
+                    3 => {
+                        assert_eq!(value["keep_model"], true);
+                        assert_eq!(first["models_replaced"], 0);
+                        assert_eq!(first["hidden"], 1);
+                    }
+                    4 => assert_eq!(first["shown"], 1),
+                    _ => assert_eq!(samples[1]["changes"][0]["after"], "#418"),
+                }
+            }
+        }
+    }
+}

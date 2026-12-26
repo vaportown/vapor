@@ -127,6 +127,9 @@ pub(crate) fn label(
     let next = if wrap { under(cx) } else { 0 };
     let (first, rest) = name.title(tone, width, next);
     top.left.extend(first);
+    if !ends::apart(session.effort, session.ultra).1 {
+        top.metadata = view::Metadata::Gap;
+    }
     let mut rows = vec![top];
     rows.extend(rest.map(row));
     rows

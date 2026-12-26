@@ -1471,6 +1471,7 @@ dependencies = [
  "libc",
  "miniz_oxide 0.9.1",
  "portable-pty",
+ "proptest",
  "ring",
  "serde",
  "serde_json",

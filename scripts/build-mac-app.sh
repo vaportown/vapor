@@ -205,6 +205,17 @@ cat > "$app_stage/Contents/Info.plist" <<PLIST
     <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>town.vapor.app</string>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeRole</key>
+            <string>Viewer</string>
+            <key>CFBundleURLName</key>
+            <string>town.vapor.app</string>
+            <key>CFBundleURLSchemes</key>
+            <array><string>vapor</string></array>
+        </dict>
+    </array>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>

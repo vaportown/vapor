@@ -7,6 +7,60 @@ import CoreText
 import Foundation
 import GhosttyVt
 
+/// One signal per PTY. Dispatch merges bursts before the main queue sees them,
+/// then AppKit coalesces invalidations until its next display pass.
+@MainActor
+final class TerminalRedraw {
+    private let changes = DispatchSource.makeUserDataOrSource(queue: .main)
+    private let invalidate: () -> Void
+    private(set) var holdFallbackTimer: DispatchSourceTimer?
+
+    init(engine: GhosttyTerminalEngine, invalidate: @escaping () -> Void) {
+        self.invalidate = invalidate
+        changes.setEventHandler { [weak self, weak engine] in
+            // The reader may have started a synchronized update since the last signal.
+            guard let engine else { return }
+            self?.update(renderHeld: engine.isRenderHeld)
+        }
+        changes.activate()
+    }
+
+    deinit {
+        changes.cancel()
+        holdFallbackTimer?.cancel()
+    }
+
+    /// The reader keeps only the source. Dropping the owner cancels queued callbacks.
+    var signal: () -> Void {
+        { [changes] in changes.or(data: 1) }
+    }
+
+    func update(renderHeld: Bool) {
+        if !renderHeld {
+            holdFallbackTimer?.cancel()
+            holdFallbackTimer = nil
+            invalidate()
+            return
+        }
+        guard holdFallbackTimer == nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + 0.05)
+        timer.setEventHandler { [weak self, weak timer] in
+            guard let timer else { return }
+            self?.expireRenderHold(timer)
+        }
+        holdFallbackTimer = timer
+        timer.activate()
+    }
+
+    func expireRenderHold(_ timer: DispatchSourceTimer) {
+        guard holdFallbackTimer === timer else { return }
+        timer.cancel()
+        holdFallbackTimer = nil
+        invalidate()
+    }
+}
+
 /// Retina CoreGraphics + CoreText terminal view backed by `GhosttyTerminalEngine`.
 ///
 /// Renders 24-bit color, bold/italic/faint/underline/strikethrough styles, Kitty graphics
@@ -35,6 +89,9 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
     public var onResizeGrid: ((UInt16, UInt16, UInt32, UInt32) -> Void)?
     public var onWriteInput: ((Data) -> Void)?
     public var onRequestOpenInRex: (() -> Void)?
+    var onRequestMove: (() -> Void)?
+    var onCompositionChange: ((Bool) -> Void)?
+    var movingBetweenHosts = false
     public var onRequestClosePopover: (() -> Void)?
     public var onRequestSizePreset: ((Int) -> Void)?
     public var onRequestQuit: (() -> Void)?
@@ -50,14 +107,19 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
     private var boldItalicFont: CTFont
     private var trackingArea: NSTrackingArea?
 
-    private var redrawScheduled = false
-    private var holdFallbackTimer: DispatchSourceTimer?
     private var scrollAccumulatorY: CGFloat = 0
     private var pressedMouseButtons: Set<Int> = []
+    private var drawnFrame: UInt64?
+    private var pendingClick: (cell: CGPoint, row: [String], modifiers: NSEvent.ModifierFlags)?
     private var lastGridCols: UInt16 = 0
     private var lastGridRows: UInt16 = 0
     private var lastCursorCell: (x: UInt16, y: UInt16) = (0, 0)
-    private var markedTextStorage = NSMutableAttributedString()
+    private var markedTextStorage = NSMutableAttributedString() {
+        didSet {
+            if (oldValue.length > 0) != hasMarkedText() { onCompositionChange?(hasMarkedText()) }
+        }
+    }
+    private var markedSelection = NSRange(location: NSNotFound, length: 0)
     private var keyDownHandledByIME = false
     private var utf8Scratch = [UInt8](repeating: 0, count: 64)
 
@@ -69,6 +131,8 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
         self.boldItalicFont = fonts.boldItalic
         self.metrics = Self.measureMetrics(font: fonts.regular, scaleFactor: 2.0)
         super.init(frame: frameRect)
+        // AppKit can include the header in the dirty rect on macOS 14 and later.
+        clipsToBounds = true
         wantsLayer = true
     }
 
@@ -78,8 +142,6 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
     }
 
     deinit {
-        holdFallbackTimer?.cancel()
-        holdFallbackTimer = nil
         imageCache.removeAll(keepingCapacity: false)
     }
 
@@ -88,6 +150,7 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
     public override var isOpaque: Bool { true }
 
     public func attach(engine: GhosttyTerminalEngine) {
+        resetPointer()
         self.engine = engine
         imageCache.removeAll(keepingCapacity: false)
         let metricsChanged = refreshMetricsIfNeeded()
@@ -109,14 +172,10 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
     }
 
     public func detach() {
-        holdFallbackTimer?.cancel()
-        holdFallbackTimer = nil
-        redrawScheduled = false
         engine = nil
         imageCache.removeAll(keepingCapacity: false)
-        pressedMouseButtons.removeAll()
-        scrollAccumulatorY = 0
-        markedTextStorage = NSMutableAttributedString()
+        resetPointer()
+        unmarkText()
         needsDisplay = true
     }
 
@@ -128,46 +187,15 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
         return (cols, rows)
     }
 
-    /// Schedules a coalesced redraw (max ~60 fps) when new VT data arrives.
-    public func scheduleRedraw(renderHeld: Bool) {
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            if renderHeld {
-                self.armRenderHoldFallback()
-                return
-            }
-            self.holdFallbackTimer?.cancel()
-            self.holdFallbackTimer = nil
-            guard !self.redrawScheduled else { return }
-            self.redrawScheduled = true
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.012) { [weak self] in
-                guard let self else { return }
-                self.redrawScheduled = false
-                self.needsDisplay = true
-            }
-        }
-    }
-
-    private func armRenderHoldFallback() {
-        guard holdFallbackTimer == nil else { return }
-        let timer = DispatchSource.makeTimerSource(queue: .main)
-        timer.schedule(deadline: .now() + 0.05)
-        timer.setEventHandler { [weak self] in
-            guard let self else { return }
-            self.holdFallbackTimer?.cancel()
-            self.holdFallbackTimer = nil
-            self.needsDisplay = true
-        }
-        holdFallbackTimer = timer
-        timer.resume()
-    }
-
     // MARK: - View Lifecycle & Appearance
 
     public override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        resetPointer()
+        guard window != nil else { return }
         let changed = refreshMetricsIfNeeded()
         notifyGridSizeIfChanged(force: changed)
+        needsDisplay = true
     }
 
     public override func viewDidChangeBackingProperties() {
@@ -204,7 +232,8 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
 
     public override func becomeFirstResponder() -> Bool {
         let accepted = super.becomeFirstResponder()
-        if accepted, let bytes = engine?.encodeFocus(gained: true), !bytes.isEmpty {
+        if accepted && hasMarkedText() { inputContext?.invalidateCharacterCoordinates() }
+        if accepted, !movingBetweenHosts, let bytes = engine?.encodeFocus(gained: true), !bytes.isEmpty {
             onWriteInput?(bytes)
         }
         needsDisplay = true
@@ -212,8 +241,9 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
     }
 
     public override func resignFirstResponder() -> Bool {
+        pendingClick = nil
         let resigned = super.resignFirstResponder()
-        if resigned, let bytes = engine?.encodeFocus(gained: false), !bytes.isEmpty {
+        if resigned, !movingBetweenHosts, let bytes = engine?.encodeFocus(gained: false), !bytes.isEmpty {
             onWriteInput?(bytes)
         }
         needsDisplay = true
@@ -237,6 +267,7 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
     private func notifyGridSizeIfChanged(force: Bool = false) {
         let grid = computeGridSize(for: bounds.size)
         guard force || grid.cols != lastGridCols || grid.rows != lastGridRows else { return }
+        resetPointer()
         lastGridCols = grid.cols
         lastGridRows = grid.rows
         engine?.resize(
@@ -269,7 +300,7 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
         let scale = metrics.scaleFactor
         let hasFocus = (window?.firstResponder === self)
 
-        engine.drawFrame(imageCache: &imageCache) { rstate, riter, rcells, cols, rows, defaultBg, defaultFg, cursor, placements, images, colors in
+        drawnFrame = engine.drawFrame(imageCache: &imageCache) { rstate, riter, rcells, cols, rows, defaultBg, defaultFg, cursor, placements, images, colors in
             lastCursorCell = (cursor.x, cursor.y)
 
             // 1. Default terminal background fill.
@@ -308,6 +339,11 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
                                 defaultFg: defaultFg,
                                 colors: colors
                             )
+                            // Background animation can repaint other rows during a click.
+                            if let click = pendingClick, Int(click.cell.y) == rowIndex,
+                               !rowCellsArray.elementsEqual(click.row, by: { $0.text == $1 }) {
+                                pendingClick = nil
+                            }
                             rowDataList.append((rowY: rowIndex, cells: rowCellsArray))
                         }
                     }
@@ -448,6 +484,11 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
                 let preeditW = max(cellW, CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil)))
                 ctx.setFillColor(cgColor(defaultBg))
                 ctx.fill(CGRect(x: cx, y: cy, width: preeditW, height: cellH))
+                let start = CTLineGetOffsetForStringIndex(line, markedSelection.location, nil)
+                let end = CTLineGetOffsetForStringIndex(line, NSMaxRange(markedSelection), nil)
+                let opacity = markedSelection.length == 0 ? 1.0 : 0.3
+                ctx.setFillColor(cgColor(cursor.color ?? defaultFg, alpha: opacity))
+                ctx.fill(CGRect(x: cx + min(start, end), y: cy, width: max(1, abs(end - start)), height: cellH))
                 ctx.textPosition = CGPoint(x: cx, y: cy + metrics.baselineOffsetPt)
                 CTLineDraw(line, ctx)
                 ctx.setFillColor(cgColor(cursor.color ?? defaultFg))
@@ -469,7 +510,7 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
             )
 
             // 7. Cursor.
-            if cursor.visible {
+            if cursor.visible && !hasMarkedText() {
                 let cx = padX + CGFloat(cursor.x) * cellW
                 let cy = padY + CGFloat(cursor.y) * cellH
                 let cursorColor = cursor.color ?? defaultFg
@@ -689,7 +730,7 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
 
     public override func performKeyEquivalent(with event: NSEvent) -> Bool {
         guard window?.firstResponder === self else { return super.performKeyEquivalent(with: event) }
-        let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
         if mods == [.command] {
             switch event.charactersIgnoringModifiers?.lowercased() {
             case "v":
@@ -697,6 +738,9 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
                 return true
             case "o":
                 onRequestOpenInRex?()
+                return true
+            case "\r", "\u{3}":
+                if !event.isARepeat { onRequestMove?() }
                 return true
             case "w":
                 onRequestClosePopover?()
@@ -726,10 +770,25 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
         onWriteInput?(encoded)
     }
 
+    func previewLayout() {
+        guard engine != nil, !hasMarkedText() else { return }
+        pendingClick = nil
+        onWriteInput?(Data([0x0f]))
+    }
+
     public override func keyDown(with event: NSEvent) {
         guard let engine else { return }
 
         let flags = event.modifierFlags
+        if flags.intersection([.command, .control, .shift, .option]) == .control,
+           event.charactersIgnoringModifiers?.lowercased() == "o" {
+            if hasMarkedText() {
+                interpretKeyEvents([event])
+            } else if !event.isARepeat {
+                previewLayout()
+            }
+            return
+        }
         let ghosttyMods = ghosttyModsFrom(flags)
         let ghosttyKey = macOSKeyCodeToGhosttyKey(event.keyCode)
 
@@ -816,11 +875,7 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
     // MARK: - NSTextInputClient
 
     public func insertText(_ string: Any, replacementRange: NSRange) {
-        let hadMarked = markedTextStorage.length > 0
-        markedTextStorage = NSMutableAttributedString()
-        if hadMarked {
-            needsDisplay = true
-        }
+        unmarkText()
         let plain: String
         if let attributed = string as? NSAttributedString {
             plain = attributed.string
@@ -846,6 +901,9 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
         } else {
             markedTextStorage = NSMutableAttributedString()
         }
+        let length = markedTextStorage.length
+        let start = min(length, max(0, selectedRange.location))
+        markedSelection = NSRange(location: start, length: min(length - start, max(0, selectedRange.length)))
         keyDownHandledByIME = true
         needsDisplay = true
     }
@@ -859,7 +917,7 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
     }
 
     public func selectedRange() -> NSRange {
-        NSRange(location: NSNotFound, length: 0)
+        hasMarkedText() ? markedSelection : NSRange(location: NSNotFound, length: 0)
     }
 
     public func markedRange() -> NSRange {
@@ -873,7 +931,12 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
     }
 
     public func attributedSubstring(forProposedRange range: NSRange, actualRange: NSRangePointer?) -> NSAttributedString? {
-        nil
+        guard hasMarkedText(), range.location >= 0, range.location <= markedTextStorage.length,
+              range.length >= 0, range.length <= markedTextStorage.length - range.location,
+              Range(range, in: markedTextStorage.string) != nil
+        else { return nil }
+        actualRange?.pointee = range
+        return markedTextStorage.attributedSubstring(from: range)
     }
 
     public func validAttributesForMarkedText() -> [NSAttributedString.Key] {
@@ -898,19 +961,49 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
 
     // MARK: - Mouse & Scroll Input
 
+    private func resetPointer() {
+        pendingClick = nil
+        drawnFrame = nil
+        pressedMouseButtons.removeAll()
+        scrollAccumulatorY = 0
+    }
+
+    private func clickedCell(_ event: NSEvent) -> CGPoint? {
+        guard let window, event.windowNumber == window.windowNumber else { return nil }
+        let point = convert(event.locationInWindow, from: nil)
+        let x = floor((point.x - contentPadding.x) / metrics.widthPt)
+        let y = floor((point.y - contentPadding.y) / metrics.heightPt)
+        guard x >= 0, y >= 0, x < CGFloat(lastGridCols), y < CGFloat(lastGridRows) else { return nil }
+        return CGPoint(x: x, y: y)
+    }
+
     public override func mouseDown(with event: NSEvent) {
+        pendingClick = nil
+        guard let frame = drawnFrame, let cell = clickedCell(event),
+              let row = engine?.displayedRow(Int(cell.y), frame: frame) else { return }
         window?.makeFirstResponder(self)
-        pressedMouseButtons.insert(0)
-        sendMouseEvent(event, action: GHOSTTY_MOUSE_ACTION_PRESS, button: GHOSTTY_MOUSE_BUTTON_LEFT)
+        // vapor-home treats a press as a tap. Hold it until the click completes.
+        pendingClick = (cell, row, event.modifierFlags)
     }
 
     public override func mouseUp(with event: NSEvent) {
-        pressedMouseButtons.remove(0)
+        guard let click = pendingClick else { return }
+        pendingClick = nil
+        guard let engine, click.cell == clickedCell(event), let frame = drawnFrame,
+              engine.displayedRow(Int(click.cell.y), frame: frame) == click.row else { return }
+        let press = engine.encodeMouse(
+            action: GHOSTTY_MOUSE_ACTION_PRESS, button: GHOSTTY_MOUSE_BUTTON_LEFT,
+            mods: ghosttyModsFrom(click.modifiers), positionPx: pixelPosition(for: event),
+            paddingPx: CGPoint(x: contentPadding.x * metrics.scaleFactor, y: contentPadding.y * metrics.scaleFactor),
+            anyButtonPressed: true, matchingFrame: frame
+        )
+        guard !press.isEmpty else { return }
+        onWriteInput?(press)
         sendMouseEvent(event, action: GHOSTTY_MOUSE_ACTION_RELEASE, button: GHOSTTY_MOUSE_BUTTON_LEFT)
     }
 
     public override func mouseDragged(with event: NSEvent) {
-        sendMouseEvent(event, action: GHOSTTY_MOUSE_ACTION_MOTION, button: GHOSTTY_MOUSE_BUTTON_LEFT)
+        if pendingClick?.cell != clickedCell(event) { pendingClick = nil }
     }
 
     public override func mouseMoved(with event: NSEvent) {
@@ -929,6 +1022,7 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
     }
 
     public override func scrollWheel(with event: NSEvent) {
+        pendingClick = nil
         guard let engine else { return }
         let steps: Int
         if event.hasPreciseScrollingDeltas {

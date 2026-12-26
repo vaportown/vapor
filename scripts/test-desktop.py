@@ -1,0 +1,171 @@
+# Copyright 2026 XTE Industries LLC
+# SPDX-License-Identifier: FSL-1.1-MIT
+
+"""Exercise the Linux host on a private X server, with no service or account."""
+
+import os
+from pathlib import Path
+import runpy
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+host = runpy.run_path(str(ROOT / "crates/vapor/src/command/desktop.py"), run_name="desktop")
+GLib = host["GLib"]
+Desktop = host["Desktop"]
+
+
+def journey(command, steps):
+    app = Desktop(command)
+    result = []
+    last = [""]
+    ready = [0]
+    original = []
+
+    def poll():
+        try:
+            if app.failure:
+                raise AssertionError(app.failure)
+            if not app.pid:
+                return True
+            if not original:
+                original.append((app.pid, app.terminal))
+            assert original[0] == (app.pid, app.terminal), "The resize started a new terminal"
+            last[0] = app.terminal.get_text_format(host["Vte"].Format.TEXT) or ""
+            expected, step = steps[0][:2]
+            if callable(expected):
+                if not expected(app, last[0]):
+                    return True
+            elif expected not in last[0]:
+                return True
+            if len(steps[0]) == 3:
+                if not ready[0]:
+                    ready[0] = GLib.get_monotonic_time() + 1000 * steps[0][2]
+                if GLib.get_monotonic_time() < ready[0]:
+                    return True
+                ready[0] = 0
+            steps.pop(0)
+            step(app)
+            if not steps:
+                result.append("done")
+                return False
+            return True
+        except Exception as error:
+            result.append(str(error))
+            app.quit()
+            return False
+
+    def fail():
+        result.append("No response from the window")
+        app.quit()
+        return False
+
+    GLib.timeout_add(35, poll)
+    timer = GLib.timeout_add_seconds(20, fail)
+    status = app.run(["vapor"])
+    if result == ["done"]:
+        GLib.source_remove(timer)
+    assert not steps and result == ["done"] and status == 0 and not app.failure, (
+        result,
+        steps[0][0] if steps else "",
+        last[0][-220:],
+        app.failure,
+    )
+
+
+def check_host():
+    # Read the terminal's input after it has entered raw mode.
+    child = """
+import os, tty
+tty.setraw(0)
+print('ready', flush=True)
+for code, name in [(15, 'review'), (6, 'search'), (113, 'done')]:
+    if os.read(0, 1) != bytes([code]):
+        raise SystemExit(3)
+    print(name, flush=True)
+"""
+    journey(
+        [sys.executable, "-I", "-c", child],
+        [
+            ("ready", lambda app: app.preview.emit("clicked")),
+            ("review", lambda app: app.search.emit("clicked")),
+            ("search", lambda app: app.send(b"q")),
+        ],
+    )
+
+
+# [screen.widths] [screen.guard]
+def check_screen(binary):
+    os.environ["VAPOR_HOME_TEST_ROLE"] = "busy"
+    home = Path(os.environ["HOME"])
+    os.environ["VAPOR_HOME_TEST_SAVED"] = str(home / "screen")
+    saved = home / "session-layout"
+
+    def narrow(app, text):
+        return 40 <= app.terminal.get_column_count() < 92 and "PR checks" in text
+
+    def wide(app, text):
+        return app.terminal.get_column_count() >= 92 and "draft 123" in text
+
+    def applied(app, text):
+        return saved.exists() and saved.read_text() == "checks" and "draft 123" in text
+
+    def reopen(app):
+        assert not saved.exists(), "Cancel saved a preference"
+        app.preview.emit("clicked")
+
+    journey(
+        [binary, "--exact", "the_program_in_the_terminal", "--nocapture"],
+        [
+            ("Allow once", lambda app: app.send(b"draft 123")),
+            ("draft 123", lambda app: app.preview.emit("clicked")),
+            ("PR checks", lambda app: app.window.set_default_size(566, 595)),
+            (narrow, lambda app: app.send(b"\t")),
+            ("Before  ", lambda app: app.send(b"\x1b[B")),
+            (lambda app, text: "target · " in text.lower(), lambda app: app.send(b"\t")),
+            ("After  ", lambda app: app.send(b"\t")),
+            ("PR checks", lambda app: app.send(b"\x1b")),
+            ("draft 123", lambda app: app.window.set_default_size(1104, 740)),
+            (wide, reopen),
+            # Wait past the screen's 400 ms guard before accepting a new row.
+            ("Enter apply", lambda app: app.send(b"\r"), 600),
+            (applied, lambda app: app.send(b"\x03\x03")),
+            ("again to quit", lambda app: app.send(b"\x03")),
+        ],
+    )
+    # A fresh process must read the preference. Restore it through the same controls.
+    subprocess.run(
+        [sys.executable, "-I", __file__, "--restore", binary],
+        check=True,
+    )
+    assert saved.read_text() == "default"
+
+
+def restore(binary):
+    def restored(app, text):
+        saved = Path(os.environ["HOME"]) / "session-layout"
+        return saved.read_text() == "default" and "Allow once" in text
+
+    journey(
+        [binary, "--exact", "the_program_in_the_terminal", "--nocapture"],
+        [
+            ("Allow once", lambda app: app.preview.emit("clicked")),
+            ("In use   PR checks", lambda app: app.send(b"\r"), 600),
+            (restored, lambda app: app.send(b"\x03")),
+            ("again to quit", lambda app: app.send(b"\x03")),
+        ],
+    )
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--restore":
+        restore(sys.argv[2])
+        sys.exit(0)
+    with tempfile.TemporaryDirectory() as home:
+        os.environ["HOME"] = home
+        if len(sys.argv) > 1:
+            check_screen(str(Path(sys.argv[1]).resolve()))
+        else:
+            check_host()
+    print("Vapor desktop journey passed.")

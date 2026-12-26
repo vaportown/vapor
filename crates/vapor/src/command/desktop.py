@@ -1,0 +1,135 @@
+# Copyright 2026 XTE Industries LLC
+# SPDX-License-Identifier: FSL-1.1-MIT
+"""A Linux window for the Vapor screen. The binary embeds this file."""
+
+import os
+import sys
+
+try:
+    import gi
+
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Gdk", "4.0")
+    gi.require_version("Vte", "3.91")
+    from gi.repository import Gdk, GLib, Gtk, Pango, Vte
+except (ImportError, ValueError):
+    sys.exit(
+        "Vapor needs GTK 4, PyGObject, and VTE for GTK 4. "
+        "On Ubuntu, install python3-gi and gir1.2-vte-3.91. "
+        "You can open the screen in this terminal with vapor --here."
+    )
+
+
+class Desktop(Gtk.Application):
+    def __init__(self, command):
+        super().__init__(application_id="town.vapor.Desktop")
+        self.command = command
+        self.window = None
+        self.terminal = None
+        self.failure = None
+        self.pid = None
+
+    def do_activate(self):
+        if self.window:
+            self.window.present()
+            return
+        # Use the terminal's own background under the padding. Window controls
+        # and the header follow the platform theme.
+        self.window = Gtk.ApplicationWindow(application=self, title="Vapor")
+        self.window.add_css_class("vapor")
+        self.style = Gtk.CssProvider()
+        self.style.load_from_data(b"window.vapor { background-color: #16161a; }")
+        Gtk.StyleContext.add_provider_for_display(
+            self.window.get_display(), self.style, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+        self.window.set_default_size(1104, 740)
+        bar = Gtk.HeaderBar()
+        self.window.set_titlebar(bar)
+        self.preview = Gtk.Button(label="Session rows", sensitive=False)
+        self.preview.set_tooltip_text("Preview session rows (Ctrl+O)")
+        self.preview.connect("clicked", self.open_preview)
+        bar.pack_start(self.preview)
+        self.search = Gtk.Button(icon_name="system-search-symbolic", sensitive=False)
+        self.search.set_tooltip_text("Find a session (Ctrl+F)")
+        self.search.connect("clicked", lambda *_: self.send(b"\x06"))
+        bar.pack_end(self.search)
+        term = Vte.Terminal()
+        self.terminal = term
+        term.set_font(Pango.FontDescription.from_string("Monospace 12"))
+        ink, paper = Gdk.RGBA(), Gdk.RGBA()
+        ink.parse("#ececef")
+        paper.parse("#16161a")
+        term.set_color_foreground(ink)
+        term.set_color_background(paper)
+        term.set_scrollback_lines(0)
+        term.set_size(40, 20)
+        term.set_hexpand(True)
+        term.set_vexpand(True)
+        term.set_margin_top(8)
+        term.set_margin_bottom(8)
+        term.set_margin_start(10)
+        term.set_margin_end(10)
+        term.connect("child-exited", self.child_exited)
+        keys = Gtk.EventControllerKey()
+        keys.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        keys.connect("key-pressed", self.shortcut)
+        term.add_controller(keys)
+        self.window.set_child(term)
+        self.window.present()
+        term.grab_focus()
+        term.spawn_async(
+            Vte.PtyFlags.DEFAULT,
+            os.getcwd(),
+            self.command,
+            None,
+            GLib.SpawnFlags.DEFAULT,
+            None,
+            None,
+            -1,
+            None,
+            self.started,
+            None,
+        )
+
+    def started(self, term, pid, error, *_):
+        if error:
+            self.failure = "Couldn’t start Vapor. Run vapor --here to check your installation."
+            self.quit()
+            return
+        self.pid = pid
+        self.preview.set_sensitive(True)
+        self.search.set_sensitive(True)
+
+    def child_exited(self, term, status):
+        self.pid = None
+        if status:
+            self.failure = "The Vapor screen closed unexpectedly. Run vapor --here to see the error."
+        self.quit()
+
+    def send(self, data):
+        if self.pid:
+            self.terminal.grab_focus()
+            self.terminal.feed_child(data)
+
+    def open_preview(self, *_):
+        self.send(b"\x0f")
+
+    def shortcut(self, controller, key, code, state):
+        mods = state & Gtk.accelerator_get_default_mod_mask()
+        if mods != Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK:
+            return False
+        if key in (Gdk.KEY_C, Gdk.KEY_c):
+            self.terminal.copy_clipboard_format(Vte.Format.TEXT)
+        elif key in (Gdk.KEY_V, Gdk.KEY_v):
+            self.terminal.paste_clipboard()
+        else:
+            return False
+        return True
+
+
+if __name__ == "__main__":
+    if not os.environ.get("WAYLAND_DISPLAY") and not os.environ.get("DISPLAY"):
+        sys.exit("No graphical display. Run vapor --here in this terminal.")
+    app = Desktop([sys.argv[1], "--here"])
+    status = app.run(["vapor"])
+    sys.exit(app.failure or status)

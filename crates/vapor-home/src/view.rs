@@ -218,6 +218,18 @@ pub const LIST: &str = "list";
 /// none of its own rows is marked.
 pub const HEAD: &str = "head";
 
+/// Where an optional label may go without moving the other words.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Metadata {
+    #[default]
+    Fixed,
+    /// Only the gap between the two ends of a row.
+    Gap,
+    /// The gap, or this word. The index counts from the start of
+    /// `Line::right` before layout and of `Row::spots` after it.
+    Word(usize),
+}
+
 /// One row. The loop cuts `left` with an ellipsis before it touches `right`.
 ///
 /// A row that begins with a pill starts one cell early, and one that ends with a pill ends one
@@ -227,6 +239,7 @@ pub const HEAD: &str = "head";
 pub struct Line {
     pub left: Vec<Piece>,
     pub right: Vec<Piece>,
+    pub metadata: Metadata,
     /// Cells of space before `left`.
     pub indent: u16,
     /// This row has the highlight. The loop draws `▸` before it, and a shade behind every row

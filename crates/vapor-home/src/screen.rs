@@ -29,6 +29,7 @@ use vapor_proto::home::{
 mod help;
 mod idle;
 mod letters;
+mod preview;
 
 /// The parts from top to bottom. Each stands at the number of its [`Which`].
 pub type Parts = [Box<dyn Part>; 6];
@@ -282,6 +283,7 @@ pub struct Screen {
     stale: bool,
     /// The page with all keys is open, and this is how far it is scrolled.
     help: Option<Scroll>,
+    layout: preview::Layout,
     by_daemon: bool,
     /// A new second has begun since the last frame, and that alone can move rows.
     ticked: bool,
@@ -372,6 +374,7 @@ impl Screen {
             shown_at: None,
             stale: true,
             help: None,
+            layout: preview::Layout::default(),
             by_daemon: false,
             ticked: false,
             look: Look::default(),
@@ -722,6 +725,11 @@ impl Screen {
     /// The terminal has taken the complete frame.
     pub(crate) fn shown(&mut self, ms: u64) {
         self.targets.shown(ms);
+        if self.reviewing() {
+            self.preview_shown(ms);
+            self.shown_at.get_or_insert(ms);
+            return;
+        }
         self.shown_at.get_or_insert(ms);
         // A paste notice can cover the reply for as long as the paste takes.
         if !self.stale
@@ -819,8 +827,13 @@ impl Screen {
         self.wall();
         self.foot();
         self.beside();
-        self.replaced(last);
+        // Keep the live fields of the compared rows current while reviewing them.
         self.want();
+        self.render_layout(&last);
+        self.replaced(last);
+        if self.reviewing() {
+            return &self.frame;
+        }
         if let Some(tap) = self.parts[Which::Prompt as usize].flashes(&self.home) {
             let mut rows = self.frame.rows.iter();
             let spot = rows.find_map(|row| {
@@ -1579,7 +1592,9 @@ impl Screen {
             self.last_key = arrived;
         }
         self.idle.input(&input);
-        self.tell_in_view(arrived);
+        if !self.reviewing() {
+            self.tell_in_view(arrived);
+        }
         // Keys that arrive together each act on what the one before them did.
         self.catch_up();
         self.stale = !matches!(input, Input::Point { .. } | Input::Focus(_));
@@ -1588,7 +1603,7 @@ impl Screen {
             self.words_due = self.words_due.map(|_| self.words_at + WORDS);
         }
         self.after_letters(&input, arrived);
-        if self.on_help(&input, arrived) {
+        if self.layout_input(&input, arrived) || self.on_help(&input, arrived) {
             return;
         }
         if input == Input::Key(Key::plain(Code::Esc)) && self.paste_notice.take().is_some() {

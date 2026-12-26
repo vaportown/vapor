@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: FSL-1.1-MIT
 """Exercise the bundle copy in a disposable Applications folder."""
 from pathlib import Path
+import plistlib
 import subprocess
 import sys
 import tempfile
@@ -33,6 +34,10 @@ with tempfile.TemporaryDirectory() as tmp:
     copy(legacy, fresh, False)
     assert not fresh.exists()
     copy(source, fresh, True)
+    with (fresh / "Contents/Info.plist").open("rb") as f:
+        urls = plistlib.load(f)["CFBundleURLTypes"]
+    assert urls[0]["CFBundleTypeRole"] == "Viewer"
+    assert [scheme for item in urls for scheme in item["CFBundleURLSchemes"]] == ["vapor"]
     copy(source, fresh, False)
     subprocess.run(["codesign", "--verify", "--deep", "--strict", fresh], check=True)
     assert set(root.iterdir()) == {fresh, link, legacy}

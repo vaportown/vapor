@@ -1,6 +1,6 @@
 # What Vapor does
 
-Vapor is one terminal screen that runs in [Rex](https://www.superlogical.com/rex). You start coding agents from it, answer them, find them again, and see how much usage you have left.
+Vapor is one screen in [Rex](https://www.superlogical.com/rex), the terminal, and a desktop window on macOS and Linux. On a Mac, the menu bar and the full window share one running screen. You start coding agents from it, answer them, find them again, and see how much usage you have left.
 
 Each sentence below has a name. A test that proves one names it in a comment, such as `// [queue.answer-once]`, or starts its own name with it, such as `queue_answer_once_after_a_lost_reply`. `python3 scripts/spec.py` lists the sentences without a test. A change that makes a sentence false changes the sentence too.
 
@@ -13,11 +13,11 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 - Where the sessions have room to spare, their last row counts those closed in the last seven days and leads to them. It goes away when the count reaches zero. `[screen.way-back]`
 - Letters and pasted text go to the text cursor, which starts in the prompt. On a row or in an empty prompt, `?` shows every key on one page. On a row, `/` searches the sessions. A letter or digit that acts becomes text when you type on within 600 ms. `[screen.letters]`
 - A click or a tap can do everything that a key can do on a row. It counts for the row that stood there when you made it, wherever that row is by then, and does nothing if the row is gone. Pointing at a row only shades it and changes the preview. `[screen.tap]`
-- A row that is new or has moved ignores Enter and taps for 400 ms. `[screen.guard]`
-- The prompt, the choice above it, and the answers fit at 40, 60, and 80 columns. From 92 columns on, a preview stands beside them, and from 219 on, the sessions stand beside that, in as many columns as fit. `[screen.widths]`
+- A row that is new or has moved ignores Enter and taps for 400 ms. In a layout preview, only the review controls take input. Applying a choice preserves the draft, answers, and row actions. `[screen.guard]`
+- The prompt, the choice above it, and the answers fit at 40, 60, and 80 columns. From 92 columns on, a preview stands beside them, and from 219 on, the sessions stand beside that, in as many columns as fit. Ctrl+O compares the current and proposed session rows at this width, including which model names a PR count or number would hide. `[screen.widths]`
 - An unchanged screen writes nothing but the moving signs of what works, and Vapor reads what a session does only while its row is in view. At the 95th percentile, CI allows 20 ms for the first frame and 8 ms for a key press. `[screen.fast]`
 - When the local service switches to another installed build, the open screen reloads in the same pane, even if the version number matches. Every restart restores the unsent prompt and the choice. `[screen.restart]`
-- Only you can act through this screen. Vapor refuses an agent that tries to answer a request, change a setting, or open a session in Rex. `[screen.person-only]`
+- Only you can act through this screen. Vapor refuses an agent that tries to answer a request, change a setting, or open a session in Rex. An agent can compare layouts on sample sessions and read the saved choice. You apply a choice from the screen. `[screen.person-only]`
 
 ## What Vapor does by itself
 

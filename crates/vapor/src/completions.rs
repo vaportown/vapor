@@ -196,6 +196,25 @@ pub const COMMANDS: &[CommandSpec] = &[
         ],
     },
     CommandSpec {
+        name: "desktop",
+        description: "Open the Vapor screen in a desktop window",
+        subcommands: &[],
+        flags: &["-h", "--help"],
+    },
+    CommandSpec {
+        name: "layout",
+        description: "Preview session rows with sample pull requests",
+        subcommands: &["list", "show", "preview"],
+        flags: &[
+            "--size",
+            "--search",
+            "--keep-model",
+            "--json",
+            "-h",
+            "--help",
+        ],
+    },
+    CommandSpec {
         name: "guide",
         description: "Print the reference for agents in a Vapor session",
         subcommands: &[],
