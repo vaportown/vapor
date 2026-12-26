@@ -226,18 +226,34 @@ final class BannerSubmissions {
     typealias Submit = (@escaping (Result) -> Void) -> Void
 
     private var pending: [String: UUID] = [:]
+    private var ready: [String: Submit] = [:]
     private let schedule: (@escaping () -> Void) -> Void
+    var mayRetry: () -> Bool = { true }
+    var hasDeferredRetries: Bool { !ready.isEmpty }
 
     init(schedule: @escaping (@escaping () -> Void) -> Void) {
         self.schedule = schedule
     }
 
     func cancel(_ identifiers: [String]) {
-        for id in identifiers { pending.removeValue(forKey: id) }
+        for id in identifiers {
+            pending.removeValue(forKey: id)
+            ready.removeValue(forKey: id)
+        }
+    }
+
+    // The timer can fire after the feed disconnects or the person opens Rex.
+    // A new snapshot retires obsolete requests before it releases retries.
+    func resume() {
+        guard !ready.isEmpty, mayRetry() else { return }
+        let batch = ready
+        ready.removeAll()
+        for submit in batch.values { submit { _ in } }
     }
 
     func send(_ id: String, submit: @escaping Submit) {
         let version = UUID()
+        ready.removeValue(forKey: id)
         pending[id] = version
         submit { [weak self] result in
             guard let self, self.pending[id] == version else { return }
@@ -248,7 +264,8 @@ final class BannerSubmissions {
             self.schedule { [weak self] in
                 guard let self, self.pending[id] == version else { return }
                 self.pending.removeValue(forKey: id)
-                submit { _ in }
+                self.ready[id] = submit
+                self.resume()
             }
         }
     }
@@ -257,7 +274,7 @@ final class BannerSubmissions {
 /// Real `UNUserNotificationCenter` deliverer active when running inside `Vapor.app`.
 public final class MacUserNotificationDeliverer: NSObject, NotificationDelivering, UNUserNotificationCenterDelegate {
     private let center: UNUserNotificationCenter
-    private let submissions = BannerSubmissions { retry in
+    let submissions = BannerSubmissions { retry in
         DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: retry)
     }
     private let onActivateTarget: (String?) -> Void

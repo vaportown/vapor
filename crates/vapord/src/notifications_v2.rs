@@ -1325,13 +1325,17 @@ mod tests {
         )
         .unwrap();
         status(&state, "s1", Some((AttentionKind::Question, "Which file?")));
+        // Replay QuestionRecoveryStale. Claim before the replacement, commit after it.
+        let claimed = session_retries(&state);
+        assert_eq!(claimed.len(), 1);
         raw.execute_batch("DROP TRIGGER fail_write").unwrap();
         status(
             &state,
             "s1",
             Some((AttentionKind::Question, "Which folder?")),
         );
-        tick(&state, now()).unwrap();
+        refresh_session(&state, claimed.first().unwrap());
+        assert!(session_retries(&state).is_empty());
         assert_eq!(rows(&state, true).len(), 1);
         assert_eq!(needs::read(&state)[0].text, "Which folder?");
     }

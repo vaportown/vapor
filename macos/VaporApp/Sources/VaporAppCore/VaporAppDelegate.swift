@@ -31,7 +31,8 @@ public final class VaporAppDelegate: NSObject, NSApplicationDelegate {
     private let actionQueue = DispatchQueue(label: "town.vapor.app.actions", qos: .userInitiated)
     private var statusBarController: StatusBarController?
     private var notificationCoordinator: NotificationCoordinator?
-    private var notificationDeliverer: NotificationDelivering?
+    private var bannerSubmissions: BannerSubmissions?
+    private var feedIsLive = false
     private var feedWatcher: HomeFeedWatcher?
     private var deferredFeed: (HomeFeedState, DaemonConnectionState)?
     private var memoryPressureSource: DispatchSourceMemoryPressure?
@@ -63,11 +64,15 @@ public final class VaporAppDelegate: NSObject, NSApplicationDelegate {
         if let macDeliverer = MacUserNotificationDeliverer(onActivateTarget: { [weak self] target in
             self?.openTargetInRex(target, fallbackToPopoverOnFailure: true)
         }) {
+            macDeliverer.submissions.mayRetry = { [weak self] in
+                guard let self, self.feedIsLive, let bar = self.statusBarController else { return false }
+                return !bar.isScreenInFront && !Self.isRexFrontmostApp()
+            }
+            bannerSubmissions = macDeliverer.submissions
             deliverer = macDeliverer
         } else {
             deliverer = NoOpNotificationDeliverer()
         }
-        self.notificationDeliverer = deliverer
 
         let coordinator = NotificationCoordinator(deliverer: deliverer)
         coordinator.requestAuthorization()
@@ -126,6 +131,7 @@ public final class VaporAppDelegate: NSObject, NSApplicationDelegate {
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         NotificationCenter.default.removeObserver(self)
         deferredFeed = nil
+        feedIsLive = false
         feedWatcher?.stop()
         feedWatcher = nil
         statusBarController?.shutdown()
@@ -135,10 +141,14 @@ public final class VaporAppDelegate: NSObject, NSApplicationDelegate {
 
     // A quiet feed may send nothing after the person leaves the window or Rex.
     @objc private func visibilityChanged(_ notification: Notification) {
-        guard deferredFeed != nil else { return }
+        guard deferredFeed != nil || bannerSubmissions?.hasDeferredRetries == true else { return }
         DispatchQueue.main.async { [weak self] in
-            guard let self, let (feed, connection) = self.deferredFeed else { return }
-            self.handleFeedUpdate(feed, connection: connection)
+            guard let self else { return }
+            if let (feed, connection) = self.deferredFeed {
+                self.handleFeedUpdate(feed, connection: connection)
+            } else {
+                self.bannerSubmissions?.resume()
+            }
         }
     }
 
@@ -156,9 +166,12 @@ public final class VaporAppDelegate: NSObject, NSApplicationDelegate {
             isPopoverVisible: statusBar.isScreenInFront,
             isRexFrontmost: isRexFront
         )
-        if coordinator.hasDeferredQuestions, case .connected = connection {
-            deferredFeed = (feedState, connection)
+        if case .connected = connection, feedState.hasSnapshot {
+            feedIsLive = true
+            deferredFeed = coordinator.hasDeferredQuestions ? (feedState, connection) : nil
+            bannerSubmissions?.resume()
         } else {
+            feedIsLive = false
             deferredFeed = nil
         }
         statusBar.updateBadge(badge)

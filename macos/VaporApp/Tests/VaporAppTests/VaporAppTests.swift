@@ -463,6 +463,101 @@ final class VaporAppTests: XCTestCase {
         XCTAssertEqual(attempts, ["retry", "gone", "changed", "denied", "ok", "changed", "retry"])
     }
 
+    // [queue.changed] Enumerate every order consistent with two asynchronous failures,
+    // the two deadlines, a replacement, a withdrawal, a disconnect, and a visibility change.
+    // A deadline can pass even if a stale callback correctly scheduled nothing.
+    func testEveryBannerRetryInterleaving() {
+        enum Event: CaseIterable {
+            case failA, dueA, replace, failB, dueB, withdraw, hide, show, disconnect, reconnect
+
+            var after: Event? {
+                switch self {
+                case .dueA: return .failA
+                case .failB, .withdraw: return .replace
+                case .dueB: return .failB
+                case .show: return .hide
+                case .reconnect: return .disconnect
+                default: return nil
+                }
+            }
+        }
+
+        var schedule: [Event] = []
+        var count = 0
+        func replay() -> Bool {
+            var quiet = false, online = true
+            var current: Int? = 0
+            var due = [false, false], used = [false, false]
+            var timers: [Int: () -> Void] = [:]
+            var responses: [Int: (BannerSubmissions.Result) -> Void] = [:]
+            var attempts: [Int] = []
+            var responding = 0
+            let submissions = BannerSubmissions { timers[responding] = $0 }
+            submissions.mayRetry = { online && !quiet }
+            func send(_ revision: Int) {
+                var first = true
+                submissions.send("question") { completion in
+                    if first {
+                        first = false
+                        responses[revision] = completion
+                    } else {
+                        attempts.append(revision)
+                        completion(.failed)
+                    }
+                }
+            }
+            send(0)
+            for event in schedule {
+                switch event {
+                case .failA, .failB:
+                    responding = event == .failA ? 0 : 1
+                    responses.removeValue(forKey: responding)?(.failed)
+                case .dueA, .dueB:
+                    let index = event == .dueA ? 0 : 1
+                    due[index] = true
+                    timers.removeValue(forKey: index)?()
+                case .replace:
+                    current = 1
+                    send(1)
+                case .withdraw:
+                    current = nil
+                    submissions.cancel(["question"])
+                case .hide: quiet = true
+                case .show: quiet = false; submissions.resume()
+                case .disconnect: online = false
+                case .reconnect: online = true; submissions.resume()
+                }
+
+                // The reference rule has no timers, UUIDs, or pending submissions.
+                if let i = current, online && !quiet && due[i] && !used[i] {
+                    guard attempts == [i] else { return false }
+                    used[i] = true
+                } else if !attempts.isEmpty {
+                    return false
+                }
+                attempts.removeAll()
+            }
+            submissions.resume()
+            return attempts.isEmpty && timers.isEmpty
+        }
+
+        func explore() -> Bool {
+            if schedule.count == Event.allCases.count {
+                count += 1
+                return replay()
+            }
+            for event in Event.allCases where !schedule.contains(event) {
+                if let prior = event.after, !schedule.contains(prior) { continue }
+                schedule.append(event)
+                if !explore() { return false }
+                schedule.removeLast()
+            }
+            return true
+        }
+        guard explore() else { return XCTFail("Wrong retry in \(schedule)") }
+        XCTAssertEqual(count, 56_700)
+    }
+
     // MARK: Daemon HTTP/1.0 Client & Feed Watcher
 
     func testDaemonClientOpenInRexHandlesGoneFallbackAndAuthRetry() throws {
