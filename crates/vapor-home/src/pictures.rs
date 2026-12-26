@@ -121,19 +121,17 @@ impl Picture {
                     ]
                 })
             }
-            Self::Mark { mark, color } => match mask(mark) {
-                Some(mask) => {
-                    // About as high as a capital letter with its line.
-                    let side = (height * 0.72).min(width * 0.86);
-                    let (left, top) = ((width - side) / 2.0, (height - side) / 2.0);
-                    let scale = mask.size.0 as f32 / side;
-                    Image::paint(size, |x, y| {
-                        let (x, y) = ((x - left) * scale, (y - top) * scale);
-                        vec![(color, mask.around(x, y, scale))]
-                    })
-                }
-                None => Image::empty(size),
-            },
+            Self::Mark { mark, color } => {
+                let mask = mask(mark);
+                // About as high as a capital letter with its line.
+                let side = (height * 0.72).min(width * 0.86);
+                let (left, top) = ((width - side) / 2.0, (height - side) / 2.0);
+                let scale = MASK_SIDE as f32 / side;
+                Image::paint(size, |x, y| {
+                    let (x, y) = ((x - left) * scale, (y - top) * scale);
+                    vec![(color, mask.around(x, y, scale))]
+                })
+            }
             Self::Switch {
                 on,
                 track,
@@ -206,16 +204,44 @@ impl Picture {
     }
 }
 
-/// The pixels of a mark. Only how solid each one is counts.
-fn mask(mark: Mark) -> Option<Image> {
-    let png: &[u8] = match mark {
-        Mark::Vapor => include_bytes!("marks/vapor.png"),
-        Mark::Client(Client::Claude) => include_bytes!("marks/claude.png"),
-        Mark::Client(Client::Codex) => include_bytes!("marks/codex.png"),
-        Mark::Client(Client::Antigravity) => include_bytes!("marks/antigravity.png"),
-        Mark::Client(Client::OpenCode) => include_bytes!("marks/opencode.png"),
-    };
-    Image::read(png)
+/// The array length checks the dimensions of every mark at compile time.
+const MASK_SIDE: usize = 40;
+struct Mask(&'static [u8; MASK_SIDE * MASK_SIDE]);
+
+fn mask(mark: Mark) -> Mask {
+    Mask(match mark {
+        Mark::Vapor => include_bytes!(concat!(env!("OUT_DIR"), "/vapor.alpha")),
+        Mark::Client(Client::Claude) => include_bytes!(concat!(env!("OUT_DIR"), "/claude.alpha")),
+        Mark::Client(Client::Codex) => include_bytes!(concat!(env!("OUT_DIR"), "/codex.alpha")),
+        Mark::Client(Client::Antigravity) => {
+            include_bytes!(concat!(env!("OUT_DIR"), "/antigravity.alpha"))
+        }
+        Mark::Client(Client::OpenCode) => {
+            include_bytes!(concat!(env!("OUT_DIR"), "/opencode.alpha"))
+        }
+    })
+}
+
+impl Mask {
+    fn solid(&self, x: i64, y: i64) -> f32 {
+        if (0..MASK_SIDE as i64).contains(&x) && (0..MASK_SIDE as i64).contains(&y) {
+            f32::from(self.0[y as usize * MASK_SIDE + x as usize]) / 255.0
+        } else {
+            0.0
+        }
+    }
+
+    /// How solid the image is around a point, on average over a square with this side.
+    fn around(&self, x: f32, y: f32, side: f32) -> f32 {
+        const STEPS: u8 = 4;
+        let step = |n: u8| ((f32::from(n) + 0.5) / f32::from(STEPS) - 0.5) * side;
+        let mut sum = 0.0;
+        for i in 0..STEPS * STEPS {
+            let (x, y) = (x + step(i % STEPS), y + step(i / STEPS));
+            sum += self.solid(x.floor() as i64, y.floor() as i64);
+        }
+        sum / f32::from(STEPS * STEPS)
+    }
 }
 
 /// How much of a pixel is inside a shape, from its distance to the edge.
@@ -336,18 +362,7 @@ impl Image {
         }
     }
 
-    /// How solid the image is around a point, on average over a square with this side.
-    fn around(&self, x: f32, y: f32, side: f32) -> f32 {
-        const STEPS: u8 = 4;
-        let step = |n: u8| ((f32::from(n) + 0.5) / f32::from(STEPS) - 0.5) * side;
-        let mut sum = 0.0;
-        for i in 0..STEPS * STEPS {
-            let (x, y) = (x + step(i % STEPS), y + step(i / STEPS));
-            sum += self.solid(x.floor() as i64, y.floor() as i64);
-        }
-        sum / f32::from(STEPS * STEPS)
-    }
-
+    #[cfg(test)]
     fn read(png: &[u8]) -> Option<Self> {
         let mut reader = png::Decoder::new(png).read_info().ok()?;
         let mut bytes = vec![0; reader.output_buffer_size()];
@@ -560,6 +575,36 @@ pub(crate) mod tests {
             }
             assert!(left.solid(0, 0) < 0.1, "the corner is round");
         }
+    }
+
+    #[test]
+    fn every_embedded_mask_matches_all_the_pixels_of_its_source() {
+        fn check(mark: Mark, png: &[u8]) {
+            let source = Image::read(png).unwrap();
+            let mask = mask(mark);
+            for y in -1..=i64::from(source.size.1) {
+                for x in -1..=i64::from(source.size.0) {
+                    assert_eq!(mask.solid(x, y), source.solid(x, y), "{mark:?} at {x},{y}");
+                }
+            }
+        }
+        check(Mark::Vapor, include_bytes!("marks/vapor.png"));
+        check(
+            Mark::Client(Client::Claude),
+            include_bytes!("marks/claude.png"),
+        );
+        check(
+            Mark::Client(Client::Codex),
+            include_bytes!("marks/codex.png"),
+        );
+        check(
+            Mark::Client(Client::Antigravity),
+            include_bytes!("marks/antigravity.png"),
+        );
+        check(
+            Mark::Client(Client::OpenCode),
+            include_bytes!("marks/opencode.png"),
+        );
     }
 
     #[test]

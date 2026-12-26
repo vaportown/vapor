@@ -1219,9 +1219,9 @@ fn has_keys(screen: &mut Screen) -> bool {
 // [screen.tap] [screen.guard] [screen.letters]
 #[test]
 fn a_bug_draft_only_opens_from_the_visible_keys() {
-    for cols in [30, 40, 60, 80, 128] {
+    for (cols, rows) in [(30, 24), (40, 9), (40, 24), (60, 24), (80, 24), (128, 24)] {
         for click in [false, true] {
-            let mut screen = opened(sample::busy(), true, cols, 24);
+            let mut screen = opened(sample::busy(), true, cols, rows);
             let key = Input::Key(Key {
                 ctrl: true,
                 ..Key::plain(Code::Char('b'))
@@ -1255,8 +1255,12 @@ fn a_bug_draft_only_opens_from_the_visible_keys() {
             screen.input(if click { tap } else { key.clone() }, 4_000);
             assert!(!screen.effects().contains(&Effect::Bug), "{cols}");
             let preview = text(&mut screen);
-            for words in ["Steps to reproduce", "Expected", "Actual", "GitHub", "Esc"] {
-                assert!(preview.contains(words), "{cols}: {preview}");
+            let foot = preview.lines().last().unwrap();
+            assert!(foot.contains("Esc") && foot.contains("GITHUB"), "{preview}");
+            if rows >= 24 {
+                for words in ["Steps to reproduce", "Expected", "Actual"] {
+                    assert!(preview.contains(words), "{cols}: {preview}");
+                }
             }
             // A repeated shortcut or an Enter already on the way can't open a browser.
             screen.input(key, 4_100);
@@ -1264,6 +1268,8 @@ fn a_bug_draft_only_opens_from_the_visible_keys() {
             assert!(!press(&mut screen, Code::Enter, 4_180).contains(&Effect::Bug));
             // The requests behind the preview can change while a person reads it.
             screen.daemon(all(sample::quiet()), 4_800);
+            assert_eq!(text(&mut screen), preview);
+            screen.daemon(all(sample::busy()), 5_000);
             assert_eq!(text(&mut screen), preview);
             assert!(!screen.effects().contains(&Effect::Bug));
             let open = if click {
@@ -1299,13 +1305,16 @@ fn a_short_bug_preview_scrolls_and_cancels_without_typing_into_the_prompt() {
     let mut screen = opened(sample::busy(), true, 40, 9);
     let before = draft(&screen);
     press(&mut screen, ASKS, 1_000);
-    screen.input(
-        Input::Key(Key {
-            ctrl: true,
-            ..Key::plain(Code::Char('b'))
-        }),
-        1_500,
-    );
+    let shortcut = Input::Key(Key {
+        ctrl: true,
+        ..Key::plain(Code::Char('b'))
+    });
+    screen.input(shortcut.clone(), 1_500);
+    assert!(!screen.effects().contains(&Effect::Bug));
+    assert!(text(&mut screen).contains("Esc back"));
+    assert!(press(&mut screen, Code::Esc, 1_800).is_empty());
+    assert!(text(&mut screen).contains("4 need you"));
+    screen.input(shortcut, 1_900);
     assert!(!screen.effects().contains(&Effect::Bug));
     assert!(text(&mut screen).contains("Public issue"));
     screen.input(Input::Paste("PRIVATE_USER_TEXT".into()), 2_000);

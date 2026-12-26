@@ -1155,6 +1155,11 @@ impl Screen {
     /// The line above the last row says so, or the last row itself, with the sign of the
     /// heading that has no room.
     fn count_hidden(&self) -> Option<Line> {
+        // The issue preview handles its own taps. Keep the only row for
+        // opening or cancelling the draft, even when a request arrives.
+        if matches!(&self.help, Some(help) if help.preview.is_some()) {
+            return None;
+        }
         let asks = |row: &Row| row.which == Which::Queue && !row.spots.is_empty();
         if self.frame.rows.iter().any(asks) {
             return None;
