@@ -206,12 +206,24 @@ impl Targets {
             && asks(self, row) == asks(was, at)
     }
 
+    fn request_rows(&self) -> impl DoubleEndedIterator<Item = &Seen> {
+        self.rows
+            .iter()
+            .filter(|row| row.asks && row.region == Region::Main)
+    }
+
+    /// A tap or wheel can leave a keyboard page only partly visible. Give the
+    /// part the exact row numbers without counting those rows toward a review.
+    pub(crate) fn visible(&self, which: Which) -> impl DoubleEndedIterator<Item = (&str, usize)> {
+        self.request_rows()
+            .filter(move |row| row.which == which)
+            .map(|row| (row.key.as_str(), row.nth))
+    }
+
     /// The rows of the list that an answer is about and that have been in view for a moment,
     /// wherever they stood: the key of each, and its number among the rows with this key.
     pub fn in_view(&self, ms: u64) -> impl Iterator<Item = (Which, &str, usize)> {
-        let there = |s: &&Seen| s.asks && s.region == Region::Main;
-        let rows = self.rows.iter().filter(there);
-        let rows = rows.filter(move |s| s.since.held(ms));
+        let rows = self.request_rows().filter(move |s| s.since.held(ms));
         rows.map(|s| (s.which, s.key.as_str(), s.nth))
     }
 

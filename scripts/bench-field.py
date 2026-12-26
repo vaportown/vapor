@@ -161,12 +161,19 @@ def exercise(home, bins, rows, trials):
         for client in ("vapor-field", "field"):
             def lookup():
                 return read("find", *file, "--kind", "decision", client=client, cwd=peer)
+            def question():
+                return read("ask", "Which lock before retrying?", *file, client=client, cwd=peer)
+            check(not read("ask", "Try again immediately", client=client, cwd=peer),
+                  "A replaced decision or a note became the answer")
+            check(not read("ask", "Which lock before retrying?", client=client, cwd=other),
+                  "Question crossed project boundaries")
             def board():
                 return read(client=client, cwd=peer)
             page = board()
             check(page[0] == choice and len(page) == min(25, rows + 3),
                   "Opening the board lost the decision or the first page")
             report[client] = {
+                "question": measure(question, trials, [choice]),
                 "current_decision": measure(lookup, trials, [choice]),
                 "first_page": measure(board, trials, page),
             }
@@ -182,6 +189,8 @@ def exercise(home, bins, rows, trials):
         job = json.loads(wins[0].stdout)["entries"][0]
     with daemon(bins, home, service_env, lambda: call(client="board")):
         check(read(*file, client="field")[:2] == [job, choice], "Restart lost state")
+        check(read("ask", "Which lock before retrying?", client="field") == [choice],
+              "The decision or its source changed across restart")
         check(call(*ben, "done", job["id"]).returncode, "Wrong writer finished work")
         read("done", job["id"], client="field")
         check(not read("--kind", "work"), "Finished work appears active")

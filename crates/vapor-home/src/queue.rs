@@ -7,7 +7,7 @@
 //!
 //! Only Enter and a tap answer, and only what this screen shows. A request that is too long to
 //! stand above its answers stands beside them. Where that isn't possible, it is read by itself,
-//! page by page, with the answers after the last row. They count once every row was in view.
+//! page by page. The answers stay above the request and count once every row was in view.
 
 use crate::cursor::{Field, Typed};
 use crate::dictation::{Dictation, End, Taps};
@@ -197,6 +197,11 @@ pub fn key(need: &Need) -> String {
 /// Names the rows of a request at this width.
 fn rows(need: &Need, cx: &Cx) -> String {
     format!("{} {}", key(need), cx.width)
+}
+
+fn page_key(key: &str) -> Option<(&str, usize)> {
+    let (rows, first) = key.rsplit_once('/')?;
+    Some((rows, first.parse().ok()?))
 }
 
 /// Whether the rows with this name belong to the item. Each page of a long request has a name
@@ -421,16 +426,35 @@ fn spread(
 
 /// Puts an empty field on the row of the other choices. It gets rows of its own once there is
 /// something in it.
-fn hint(rows: &mut [Line], need: &Need) {
+fn hint(rows: &mut Vec<Line>, need: &Need, width: u16) {
     let hint = Piece::tap(Tone::Dim, format!("{HINT} "), target(Choice::Write, need));
     let gap = Piece::new(Tone::Text, "  ");
-    rows[0].left.splice(0..0, [hint, gap]);
+    let used = rows[0].left.iter().map(Piece::width).sum::<usize>();
+    if hint.width() + gap.width() + used <= usize::from(width) {
+        rows[0].left.splice(0..0, [hint, gap]);
+    } else {
+        rows.insert(0, Line::new("", vec![hint]));
+    }
 }
 
-/// How many rows of a long request to show at once. The loop keeps two rows in view above and
-/// under them, and the title stays.
-fn page(cx: &Cx) -> usize {
-    usize::from(cx.rows).saturating_sub(5).max(1)
+/// Keep the title and compact answers in view without crowding out the request.
+/// An unusually large set of choices scrolls with the text. Top returns to them.
+fn pin_answers(rows: usize, cx: &Cx) -> bool {
+    rows + 3 <= usize::from(cx.rows)
+}
+
+/// Keep two rows of context on either side of the keyboard highlight when they fit.
+fn page(answers: usize, cx: &Cx) -> usize {
+    let pinned = if pin_answers(answers, cx) { answers } else { 0 };
+    let room = usize::from(cx.rows).saturating_sub(1 + pinned);
+    if room >= 10 { room - 4 } else { room.max(1) }
+}
+
+fn reading(cx: &Cx) -> Cx {
+    Cx {
+        room: Some(cx.rows),
+        ..*cx
+    }
 }
 
 /// What an item is. Each sign says one thing, and its session has the same one.
@@ -1146,7 +1170,7 @@ impl Queue {
         let mut lines = pills(need, &shown.choices, on, self.ticks(need), cx);
         let takes = shown.choices.contains(&Choice::Write);
         if takes && text && field.is_empty() && !thumbs(cx) {
-            hint(&mut lines, need);
+            hint(&mut lines, need, cx.width);
             (lines[0].cursor, lines[0].marked) = (writes.then_some(0), writes);
             lines.splice(1..1, note);
         } else if takes && (text || writes || !field.is_empty()) {
@@ -1229,42 +1253,45 @@ impl Queue {
         lines
     }
 
-    /// An item by itself, with all of its request. The loop shows rows with the same key
-    /// together, so each page has a key of its own, which ends with the number of its first row.
-    /// The last row of the request belongs to the answers.
+    fn page_size(&self, shown: &Shown<'_>, cx: &Cx) -> usize {
+        let answers = self.answers(shown, "", self.can_choose(shown, cx), &reading(cx));
+        page(answers.len(), cx)
+    }
+
+    /// Only the request itself uses numbered keys. A pinned answer never
+    /// earns credit for the line of text that would otherwise stand there.
     fn alone(&self, need: &Need, home: &Home, cx: &Cx) -> Vec<Line> {
         let shown = self.shown(need, home, cx);
         let at = self.reads(&shown, cx).unwrap_or(0);
         let mut lines = open_title(need, home, cx, 1);
         lines[0].stick = Stick::Top;
         let name = rows(need, cx);
+        let here = cx.focused && at == shown.text.len();
+        let mut answers = self.answers(&shown, &format!("{name} choices"), here, &reading(cx));
+        if here {
+            let lit = |piece: &Piece| matches!(piece, Piece::Text { tone: Tone::On, .. });
+            let on = answers.iter().position(|line| line.left.iter().any(lit));
+            answers[on.unwrap_or(0)].marked = true;
+        }
+        let size = page(answers.len(), cx);
+        if pin_answers(answers.len(), cx) {
+            for line in &mut answers {
+                line.stick = Stick::Top;
+            }
+        }
+        lines.extend(answers);
         lines.extend(held(need, cx).into_iter().map(|line| Line {
             key: format!("{name} held"),
             ..line
         }));
-        let last = shown.text.len().saturating_sub(1);
-        let end = format!("{name}/{last}");
-        for (n, text) in shown.text.iter().enumerate() {
-            let key = match n == last {
-                true => end.clone(),
-                false => format!("{name}/{}", n / page(cx) * page(cx)),
-            };
+        for (n, text) in shown.text.into_iter().enumerate() {
             lines.push(Line {
-                key,
+                key: format!("{name}/{}", n / size * size),
                 marked: cx.focused && n == at,
                 tap: None,
-                ..row(need, text.clone())
+                ..row(need, text)
             });
         }
-        let here = cx.focused && at == shown.text.len();
-        let mut answers = self.answers(&shown, &end, here, cx);
-        if here {
-            let lit = |piece: &Piece| matches!(piece, Piece::Text { tone: Tone::On, .. });
-            let on = answers.iter().position(|line| line.left.iter().any(lit));
-            // Without a chosen answer, the last row still has to come into view.
-            answers[on.unwrap_or(0)].marked = true;
-        }
-        lines.extend(answers);
         lines
     }
 }
@@ -1408,14 +1435,21 @@ impl Part for Queue {
         };
         let shown = self.shown(need, home, cx);
         let all = shown.text.len();
+        // A wheel or a tap can be several pages away from the keyboard highlight.
+        // The pager reports the range that is actually on screen.
+        if !self.can_choose(&shown, cx) && !self.hears(need) {
+            return Foot {
+                left: vec![
+                    Token::new(Tone::Text, format!("Review all {all} lines"))
+                        .or(1, format!("{all} lines")),
+                ],
+                right: vec![
+                    dim("↑↓ page").or(2, ""),
+                    dim("Esc back").or(3, "Back").tap("Esc"),
+                ],
+            };
+        }
         let (does, enter) = match shown.choice() {
-            _ if !self.can_choose(&shown, cx) => {
-                let to = self.reads(&shown, cx).unwrap_or(0) + page(cx);
-                (
-                    format!("{} of {all} lines", to.min(all)),
-                    "↓ more · Esc back",
-                )
-            }
             Some(Choice::ShowAll(rows)) => (format!("{rows} lines"), "↵ show all"),
             Some(Choice::Answer(n)) => {
                 let answer = &answers(need)[n];
@@ -1498,7 +1532,7 @@ impl Part for Queue {
         choices.retain(|choice| !matches!(choice, Choice::ShowAll(_)));
         let mut answers = pills(need, &choices, None, self.ticks(need), &cx);
         if need.reply == Reply::Text && choices.contains(&Choice::Write) {
-            hint(&mut answers, need);
+            hint(&mut answers, need, cx.width);
         }
         for line in &mut answers {
             line.indent = INDENT;
@@ -1660,11 +1694,13 @@ impl Part for Queue {
             }
             (Code::Enter | Code::Tab | Code::Left | Code::Right, _) => {}
             (Code::Up | Code::PageUp, Some(row)) => {
-                let before = row.saturating_sub(1) / page(cx) * page(cx);
+                let page = self.page_size(&shown, cx);
+                let before = row.saturating_sub(1) / page * page;
                 self.page = Some((before, cx.width));
             }
             (Code::Down | Code::PageDown, Some(row)) => {
-                let next = ((row / page(cx) + 1) * page(cx)).min(shown.text.len());
+                let page = self.page_size(&shown, cx);
+                let next = ((row / page + 1) * page).min(shown.text.len());
                 self.page = Some((next, cx.width));
             }
             (Code::Esc, Some(_)) => (self.page, self.on) = (None, None),
@@ -1797,6 +1833,10 @@ impl Part for Queue {
                 if !self.is_at(need) {
                     self.stand(index, home, cx);
                 }
+                if self.page.is_some() {
+                    let cx = under(cx);
+                    self.page = Some((self.shown(need, home, &cx).text.len(), cx.width));
+                }
                 self.on = Some(Choice::Write);
                 self.writing = true;
                 return Did::Done;
@@ -1898,10 +1938,22 @@ impl Part for Queue {
         self.open || self.page.is_some() || self.finished().is_some()
     }
 
+    fn resume_page(&mut self, key: &str, nth: usize, down: bool, cx: &Cx) -> bool {
+        let (Some(page), Some((_, first))) = (&mut self.page, page_key(key)) else {
+            return false;
+        };
+        let edge = first + nth;
+        let next = if down {
+            edge + 1
+        } else {
+            edge.saturating_sub(1)
+        };
+        *page = (next, under(cx).width);
+        true
+    }
+
     fn was_in_view(&mut self, key: &str, nth: usize) {
-        if let Some((rows, first)) = key.rsplit_once('/')
-            && let Ok(first) = first.parse::<usize>()
-        {
+        if let Some((rows, first)) = page_key(key) {
             let read = self.read.entry(rows.to_owned()).or_default();
             read.insert(first + nth);
         }

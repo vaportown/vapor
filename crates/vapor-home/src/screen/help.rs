@@ -248,10 +248,20 @@ impl Screen {
             return false;
         };
         let tap = match input {
-            Input::Tap { col, row } => crate::targets::hit(&self.frame, *col, *row)
-                .filter(|hit| self.targets.settled(hit.row, arrived)),
+            Input::Tap { col, row } => crate::targets::hit(&self.frame, *col, *row),
             _ => None,
         };
+        if let Some(hit) = &tap
+            && hit.tap.0 != super::HIDDEN_COUNT
+            && self.frame.rows[hit.row].key == crate::controls::PAGES
+            && let Some(pages) = self.frame.pages
+        {
+            if self.targets.settled(hit.row, arrived) {
+                pages.go(help.preview.as_mut().unwrap_or(&mut help.keys), &hit.tap.0);
+            }
+            return true;
+        }
+        let tap = tap.filter(|hit| self.targets.settled(hit.row, arrived));
         let action = tap.as_ref().map(|hit| hit.tap.0.as_str());
         if help.preview.is_some() {
             if action == Some("back") || *input == Input::Key(Key::plain(Code::Esc)) {

@@ -158,6 +158,11 @@ public final class VaporAppDelegate: NSObject, NSApplicationDelegate {
         else {
             return
         }
+        if case .connected = connection, feedState.hasSnapshot {
+            statusBar.popoverController.wake = feedState.wake
+        } else {
+            statusBar.popoverController.wake = nil
+        }
         let isRexFront = Self.isRexFrontmostApp()
         let badge = coordinator.process(
             needs: feedState.needs,

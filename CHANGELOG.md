@@ -2,6 +2,10 @@
 
 The [release page](https://github.com/vaportown/vapor/releases) describes the versions before 0.8.0.
 
+## 0.8.10 (prerelease)
+
+- **Pass a decision to another session.** Use `vapor field ask "When should uploads retry?"` to find related decisions across worktrees. Check the writer and source. Use `vapor field find --file src/upload.rs` to see reservations, notes, and chapters. [Try the handoff](docs/field.md).
+
 ## 0.8.9 (prerelease)
 
 - **Reply from the session list.** Click a session or press Enter to read the latest response, review earlier turns, and type or dictate a reply. Press Ctrl+R to open the session in Rex.

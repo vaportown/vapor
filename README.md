@@ -163,10 +163,11 @@ Run `vapor guide` for [the instructions available inside a session](docs/agents.
 Look up a file before a second agent edits it. [Vapor Field](docs/field.md) shows the work in progress, the current decision, and any session chapters that explain it.
 
 ```sh
+vapor field ask "When should uploads retry?"
 vapor field find --file src/upload.rs
 ```
 
-Git worktrees share one board on this computer. For a board without Rex or a running Vapor service, [install the standalone command](docs/field.md#use-field-on-its-own).
+Git worktrees share one board on this computer. Check suggestions against your branch. Commit rules that other clones need. For a board without Rex or a running Vapor service, [install the standalone command](docs/field.md#use-field-on-its-own).
 
 ## Update
 

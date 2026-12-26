@@ -8,6 +8,43 @@ import XCTest
 
 @MainActor
 final class DesktopTests: XCTestCase {
+    // [screen.foot] The right-click menu works without starting a terminal.
+    func testWakeMenuTracksTheFeedAndSendsOnlyTheDisplayedChoice() throws {
+        _ = NSApplication.shared
+        let client = DaemonClient(endpoint: .tcp(host: "127.0.0.1", port: 1), tokenProvider: { nil })
+        let owner = VaporPopoverController(daemonClient: client)
+        var state = HomeFeedState()
+        func show(_ json: String) throws -> NSMenu {
+            let event = try JSONDecoder().decode(HomeEvent.self, from: Data(json.utf8))
+            XCTAssertTrue(state.apply(event))
+            owner.wake = state.wake
+            return owner.buildContextMenu()
+        }
+        let old = try show(#"{"all":{"version":1,"needs":[]}}"#)
+        XCTAssertNil(old.item(withTitle: "Keep awake"))
+        let off = try show(#"{"change":{"version":2,"wake":{"support":"display","mode":"automatic"}}}"#)
+        let start = try XCTUnwrap(off.item(withTitle: "Keep awake"))
+        XCTAssertEqual(start.state, .off)
+        XCTAssertNil(off.item(withTitle: "Keep unlocked"))
+        let menu = try show(#"{"change":{"version":3,"wake":{"support":"display","mode":"awake"}}}"#)
+        let awake = try XCTUnwrap(menu.item(withTitle: "Keep awake"))
+        XCTAssertEqual(awake.state, .on)
+        let display = try XCTUnwrap(menu.item(withTitle: "Keep unlocked"))
+        let request = try XCTUnwrap(display.representedObject as? HomeRequest)
+        let sent = try JSONSerialization.jsonObject(with: JSONEncoder().encode(request))
+        XCTAssertEqual(sent as? [String: String], ["do": "set_wake", "from": "awake", "to": "unlocked"])
+        let both = try show(#"{"change":{"version":4,"wake":{"support":"display","mode":"unlocked"}}}"#)
+        XCTAssertEqual(both.item(withTitle: "Keep unlocked")?.state, .on)
+        XCTAssertEqual(both.item(withTitle: "Keep awake")?.representedObject as? HomeRequest,
+                       .setWake(from: .unlocked, to: .automatic))
+        XCTAssertEqual(both.item(withTitle: "Keep unlocked")?.representedObject as? HomeRequest,
+                       .setWake(from: .unlocked, to: .awake))
+        XCTAssertEqual(start.representedObject as? HomeRequest, .setWake(from: .automatic, to: .awake))
+        let reset = try show(#"{"all":{"version":1,"needs":[]}}"#)
+        XCTAssertNil(reset.item(withTitle: "Keep awake"))
+        XCTAssertFalse(owner.isTerminalRunning)
+    }
+
     private func hiddenWindow() -> NSWindow {
         _ = NSApplication.shared
         return NSWindow(contentRect: NSRect(origin: .zero, size: PopoverSizePreset.narrow.size),
