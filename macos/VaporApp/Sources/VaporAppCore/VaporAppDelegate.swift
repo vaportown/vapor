@@ -33,6 +33,7 @@ public final class VaporAppDelegate: NSObject, NSApplicationDelegate {
     private var notificationCoordinator: NotificationCoordinator?
     private var notificationDeliverer: NotificationDelivering?
     private var feedWatcher: HomeFeedWatcher?
+    private var deferredFeed: (HomeFeedState, DaemonConnectionState)?
     private var memoryPressureSource: DispatchSourceMemoryPressure?
     private var launch: VaporLaunch
 
@@ -92,6 +93,12 @@ public final class VaporAppDelegate: NSObject, NSApplicationDelegate {
                 self?.handleFeedUpdate(feedState, connection: connection)
             }
         }
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(visibilityChanged), name: NSWorkspace.didActivateApplicationNotification, object: nil
+        )
+        for name in [NSWindow.didResignKeyNotification, NSPopover.didCloseNotification] {
+            NotificationCenter.default.addObserver(self, selector: #selector(visibilityChanged), name: name, object: nil)
+        }
         self.feedWatcher = watcher
         watcher.start()
 
@@ -116,12 +123,24 @@ public final class VaporAppDelegate: NSObject, NSApplicationDelegate {
     public func applicationWillTerminate(_ notification: Notification) {
         memoryPressureSource?.cancel()
         memoryPressureSource = nil
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
+        NotificationCenter.default.removeObserver(self)
+        deferredFeed = nil
         feedWatcher?.stop()
         feedWatcher = nil
         statusBarController?.shutdown()
     }
 
     // MARK: - Feed & Actions
+
+    // A quiet feed may send nothing after the person leaves the window or Rex.
+    @objc private func visibilityChanged(_ notification: Notification) {
+        guard deferredFeed != nil else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let (feed, connection) = self.deferredFeed else { return }
+            self.handleFeedUpdate(feed, connection: connection)
+        }
+    }
 
     private func handleFeedUpdate(_ feedState: HomeFeedState, connection: DaemonConnectionState) {
         guard let coordinator = notificationCoordinator,
@@ -137,6 +156,11 @@ public final class VaporAppDelegate: NSObject, NSApplicationDelegate {
             isPopoverVisible: statusBar.isScreenInFront,
             isRexFrontmost: isRexFront
         )
+        if coordinator.hasDeferredQuestions, case .connected = connection {
+            deferredFeed = (feedState, connection)
+        } else {
+            deferredFeed = nil
+        }
         statusBar.updateBadge(badge)
     }
 

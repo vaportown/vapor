@@ -37,7 +37,7 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 
 ## Needs you
 
-- The highlighted item shows who asks, the request, and its answers. The others have a row each where there is room, and the heading counts them all. On macOS, after six seconds without input in the foreground Rex session that asked, Vapor can return to its open screen and highlight the request without choosing an answer. Turn this off with `vapor settings focus-needs off`. `[queue.first]`
+- The highlighted item shows who asks, the request, and its answers. The others have a row each where there is room, and the heading counts them all. When Codex shows a queued question above the editor during a turn, Vapor lists it while work continues. On macOS, after six seconds without input in the foreground Rex session that asked, Vapor can return to its open screen and highlight the request without choosing an answer. Turn this off with `vapor settings focus-needs off`. `[queue.first]`
 - After an answer, the next item opens, but a sign-in or a step in the browser stays an item until it is done. After the last one, the heading says “All clear” for a moment. `L` puts an item behind the others, and a tap on the heading shows the whole list. `[queue.next]`
 - Only Enter or a tap sends an answer, and a new item never takes the text cursor. A request for permission has no answer chosen beforehand when it is about money, secrets, or a large deletion, or when an agent wrote it itself. `[queue.person-answers]`
 - An answer reaches the prompt it was given for, and reaches it once. A spoken one waits for its last words first. `[queue.answer-once]`

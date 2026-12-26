@@ -505,7 +505,7 @@ pub enum PoolEvent {
         task_id: String,
     },
     /// Live activity of a wrapped session, reported by the `vapor` wrapper as it changes.
-    /// `attention` is present exactly when the session is waiting on a person.
+    /// A working session can also have a queued question for the person.
     SessionStatus {
         session_id: SessionId,
         activity: SessionActivity,
@@ -804,7 +804,7 @@ pub struct TaskRecord {
     pub tier: Option<ModelTier>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    /// Set while the task is waiting on a person; absent otherwise.
+    /// A request for the person, including a question alongside a running turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attention: Option<TaskAttention>,
     #[serde(default, skip_serializing_if = "TaskOrigin::is_dispatch")]

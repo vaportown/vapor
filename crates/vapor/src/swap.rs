@@ -6322,6 +6322,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 };
                 tracker.set_base(status);
             }
+            if active.screen.frame_complete() && active.screen.drawn_since_resize() {
+                tracker.working_question(view.working_question);
+            }
             active.sync_permission(
                 &mut tracker,
                 active.pending_question(&view, answering),
@@ -9403,6 +9406,7 @@ struct ScreenView {
     folder_question: Option<FolderQuestion>,
     /// A choice panel can leave an editor visible beneath it or in another pane.
     dialog: Option<vapor_vt::ClientDialog>,
+    working_question: bool,
     /// Only the person can accept the proposed model.
     model_change: bool,
     /// Codex's yearly recap card. Escape closes it and changes nothing else.
@@ -9429,6 +9433,7 @@ impl Default for ScreenView {
             classification: ScreenClassification::ClaudeCode(ClaudeCodeState::Unknown),
             folder_question: None,
             dialog: None,
+            working_question: false,
             model_change: false,
             recap_card: false,
             approval: None,
@@ -9519,6 +9524,7 @@ impl ScreenView {
                 classification,
                 folder_question: None,
                 dialog: None,
+                working_question: false,
                 model_change: false,
                 recap_card: false,
                 approval: None,
@@ -9550,12 +9556,16 @@ impl ScreenView {
         if is_stop_screen(classification) {
             pty.refused.set(true);
         }
-        let dialog = vapor_vt::client_dialog_lines(provider, &lines);
+        let vapor_vt::ClientPrompts {
+            dialog,
+            working_question,
+        } = vapor_vt::client_prompts(provider, &lines);
         let approval = vapor_vt::approval::read_visible_approval(provider, &pty.screen, &lines);
         let whole = approval.as_ref().and_then(|menu| pty.looks.whole(menu));
         let view = Self {
             classification,
             dialog,
+            working_question,
             folder_question: read_folder_question_lines(provider, &lines, cols),
             model_change: pty.provider == ProviderKind::Codex
                 && vapor_vt::codex_model_change_lines(&lines),
