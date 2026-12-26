@@ -99,6 +99,12 @@ pub fn forget_start() {
     }
 }
 
+// Sparkle updates this whole directory. The service follows its command
+// through the same quiet restart as an installer-managed update.
+fn app_runtime(program: &Path) -> bool {
+    program.ends_with("vapord") && vapor_os::paths::app_helpers(program).is_some()
+}
+
 /// Remembers the command this daemon runs as, when it is an installed release: the
 /// installer's link or file, never a build folder. Returns whether it is one.
 fn remember_start(ctx: Option<&vapor_update::Context>) -> bool {
@@ -121,8 +127,9 @@ fn remember_start(ctx: Option<&vapor_update::Context>) -> bool {
     };
     let versions = std::fs::canonicalize(ctx.layout.versions_dir())
         .unwrap_or_else(|_| ctx.layout.versions_dir());
-    let installed =
-        program.starts_with(&versions) || command.parent() == Some(ctx.layout.bin_dir.as_path());
+    let installed = app_runtime(&program)
+        || program.starts_with(&versions)
+        || command.parent() == Some(ctx.layout.bin_dir.as_path());
     if !installed {
         return false;
     }
@@ -179,7 +186,7 @@ async fn detect_pending(versions_dir: &Path) -> Option<String> {
             Version::parse(text.split_whitespace().nth(1)?)?
         }
     };
-    (version.to_string() != VERSION).then(|| version.to_string())
+    (app_runtime(&program) || version.to_string() != VERSION).then(|| version.to_string())
 }
 
 /// Records a background check and any switch it made in usage telemetry.
@@ -224,6 +231,10 @@ pub fn spawn(
     crate::spawn_background(async move {
         let mut ctx = vapor_update::Context::discover(VERSION).ok();
         let installed = remember_start(ctx.as_ref());
+        let bundled = STARTED
+            .lock()
+            .ok()
+            .is_some_and(|s| s.as_ref().is_some_and(|s| app_runtime(&s.program)));
         let mut next_check = Instant::now() + Duration::from_secs(120) + jitter(480);
         let mut wait = Wait::default();
         let mut ticker = tokio::time::interval(TICK);
@@ -234,7 +245,8 @@ pub fn spawn(
             }
             // [update.signed] A service can outlive many changes to config.toml.
             // Check on a change of channel or mode, including a return from off.
-            if let Some(ctx) = ctx.as_mut()
+            if !bundled
+                && let Some(ctx) = ctx.as_mut()
                 && !ctx.settings.updates_disabled
                 && !ctx.settings.background_disabled
                 && let Ok(changed) = ctx.refresh_settings()
@@ -420,6 +432,17 @@ mod tests {
         // The release went away again, as after a rollback.
         assert!(!wait.over(&state, false) && !memory.held());
         assert!(!wait.over(&state, true));
+    }
+
+    // [screen.restart] Sparkle replaces the app in place, even for a rebuild
+    // of the same CLI version. Only the copy inside the app follows it.
+    #[test]
+    fn only_the_bundled_daemon_follows_the_app() {
+        let bundled = Path::new("/Applications/Vapor.app/Contents/Helpers/vapord");
+        assert!(app_runtime(bundled));
+        assert!(!app_runtime(Path::new("/opt/bin/vapord")));
+        assert!(!app_runtime(Path::new("/tmp/Contents/Helpers/vapord")));
+        assert!(!app_runtime(&bundled.with_file_name("vapor")));
     }
 
     #[test]
