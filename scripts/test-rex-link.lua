@@ -15,15 +15,47 @@ end
 local function decode(text) return load("return " .. text)() end
 
 -- One group with a tab for each pane. `rex` answers from this table.
-local function start(panes)
+local function start(panes, groups, sessions)
   local server = { panes = panes, calls = {}, said = {}, tabs = {} }
+  server.sessions = sessions or { { session_id = "g", label = "Work" } }
   local timers, heard, feed = {}, {}, nil
   for block in pairs(panes) do server.tabs[block] = "tab of " .. block end
   local answer = {}
   answer["server.status"] = function()
     return { api_revision = 31, started_at = "2001-09-09T01:46:40Z" }
   end
-  answer["session.list"] = function() return { sessions = { { session_id = "g", label = "Work" } } } end
+  answer["session.list"] = function() return { sessions = decode(encode(server.sessions)) } end
+  answer["session.create"] = function(p)
+    local id = "made-" .. p.idempotency_key
+    table.insert(server.sessions, { session_id = id, label = p.label })
+    heard.session_created(nil, { session_id = id })
+    return { session_id = id }
+  end
+  answer["session.set_label"] = function(p)
+    for _, s in ipairs(server.sessions) do
+      if s.session_id == p.session_id then
+        s.label = p.label
+        heard.session_view_changed(nil, p)
+        return {}
+      end
+    end
+    error("renamed an absent group")
+  end
+  answer["session.move"] = function(p)
+    if server.refuses then return nil, server.refuses end
+    local moved
+    for i, s in ipairs(server.sessions) do
+      if s.session_id == p.session_id then moved = table.remove(server.sessions, i) break end
+    end
+    for i, s in ipairs(server.sessions) do
+      if s.session_id == p.before_session_id then
+        table.insert(server.sessions, i, assert(moved))
+        heard.session_moved(nil, p)
+        return {}
+      end
+    end
+    error("moved before an absent group")
+  end
   answer["session.view"] = function()
     if server.silent then return nil, "code=timeout" end
     local windows = {}
@@ -54,7 +86,7 @@ local function start(panes)
   answer["session.new_window"] = function() return { block_ids = { "new tab" } } end
   answer["session.new_split"] = function() return { block_ids = { "in its place" } } end
   rex = {
-    args = { oldest = 26, pipe = "pipe" }, json = { encode = encode, decode = decode },
+    args = { oldest = 26, pipe = "pipe", groups = groups or {} }, json = { encode = encode, decode = decode },
     on = function(event, run) heard[event] = run end,
     after = function(_, run) timers[#timers + 1] = run end,
     exec = { start = function(_, to)
@@ -77,6 +109,7 @@ local function start(panes)
     for _, run in ipairs(due) do run() end
   end
   function server.changed() heard.session_view_changed(nil, { session_id = "g" }) end
+  function server.moved(id) heard.session_moved(nil, { session_id = id }) end
   function server.ask(ask)
     ask.id = 1
     server.calls = {}
@@ -202,3 +235,72 @@ rex_3.panes["new tab"] = shell("$ git commit ")
 local left = rex_3.ask({ run = "close", group = "g", block = "new tab" })
 assert(left.done.stays and not rex_3.did("block.close"), "somebody is typing in the tab of the sign-in")
 rex_3.stop()
+
+-- [sessions.rex-untouched] Older groups, a lookalike, and a name the person chose.
+local function ours()
+  return {
+    { name = "Vapor", label = "≋ Vapor", id = "v", legacy = true },
+    { name = "Sessions", label = "◎ Sessions", id = "s", legacy = true },
+    { name = "Missions", label = "△ Missions", id = "m", legacy = true },
+  }
+end
+local function group(id, name) return { session_id = id, label = name } end
+local function titles(server)
+  local rows = {}
+  for _, s in ipairs(server.sessions) do rows[#rows + 1] = s.session_id .. ":" .. s.label end
+  return table.concat(rows, ", ")
+end
+local old = start({}, ours(), {
+  group("a", "vapor"), group("v", "Vapor"), group("m", "Missions"), group("b", "Sessions"), group("s", "Sessions"),
+})
+local wanted = "v:≋ Vapor, s:◎ Sessions, m:△ Missions, a:vapor, b:Sessions"
+assert(titles(old) == wanted, titles(old))
+assert(old.said[1].labeled == "v" and old.said[2].labeled == "s" and old.said[3].labeled == "m")
+old.calls = {}
+old.pass()
+assert(not old.did("session.set_label") and not old.did("session.move"), "a change made itself again")
+table.insert(old.sessions, 1, table.remove(old.sessions, 5))
+old.moved("b")
+old.pass()
+assert(titles(old) == "v:≋ Vapor, s:◎ Sessions, m:△ Missions, b:Sessions, a:vapor", titles(old))
+-- Removing only the icon counts as a rename, even on a group that once needed it.
+local renamed = table.remove(old.sessions, 2)
+renamed.label = "Sessions"
+table.insert(old.sessions, renamed)
+old.moved("s")
+old.pass()
+assert(titles(old) == "v:≋ Vapor, m:△ Missions, b:Sessions, a:vapor, s:Sessions", titles(old))
+old.stop()
+
+local mine = start({}, ours(), { group("a", "Vapor"), group("s", "Agent work"), group("b", "△ Missions") })
+assert(not mine.did("session.set_label") and not mine.did("session.move"), titles(mine))
+assert(mine.ask({ run = "group", name = "Work" }).no and not mine.did("session.create"))
+mine.stop()
+
+-- The connection ended after Rex made the group. Only the daemon has recovered its ID.
+local recovered = start({}, ours(), { group("a", "Sessions"), group("late", "Sessions") })
+recovered.ask({ run = "open", kind = "Sessions", group = "late", title = "", closes = "never" })
+recovered.pass()
+assert(titles(recovered) == "late:◎ Sessions, a:Sessions", titles(recovered))
+recovered.stop()
+
+-- A mission can arrive first. A refused move must leave the group usable.
+local new = start({}, ours(), { group("a", "Work") })
+new.refuses = "code=conflict"
+local function make(name, label)
+  local done = new.ask({ run = "group", name = name, key = name, label = label }).done
+  assert(done.group == "made-" .. name)
+  new.pass()
+end
+make("Missions", "△ Missions")
+assert(titles(new) == "a:Work, made-Missions:△ Missions", titles(new))
+assert(new.said[#new.said].layout.groups[1].id == "a", "it reported a move that Rex refused")
+new.refuses = nil
+make("Vapor", "≋ Vapor")
+make("Sessions", "◎ Sessions")
+assert(titles(new) == "made-Vapor:≋ Vapor, made-Sessions:◎ Sessions, made-Missions:△ Missions, a:Work", titles(new))
+new.sessions[2].label = "Sessions"
+new.changed()
+new.pass()
+assert(titles(new) == "made-Vapor:≋ Vapor, made-Missions:△ Missions, made-Sessions:Sessions, a:Work", titles(new))
+new.stop()

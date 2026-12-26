@@ -364,6 +364,12 @@ pub const COMMANDS: &[CommandSpec] = &[
         ],
     },
     CommandSpec {
+        name: "bug",
+        description: "Print a link to a GitHub issue draft",
+        subcommands: &[],
+        flags: &["--json", "-h", "--help"],
+    },
+    CommandSpec {
         name: "doctor",
         description: "Check Vapor services or a local Codex package",
         subcommands: &["codex"],
@@ -736,6 +742,7 @@ mod tests {
         "event",
         "notification",
         "shepherd",
+        "bug",
         "doctor",
         "settings",
         "update",

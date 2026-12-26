@@ -236,15 +236,23 @@ fi
 codesign --verify --deep --strict "$app_stage"
 
 mkdir -p "$(dirname "$out_app")"
-rm -rf "$out_app"
-mv "$app_stage" "$out_app"
+# Only the compiler output in this checkout can be rebuilt in place. A path
+# supplied on the command line may name the older app with a Browser helper.
+if [[ "$out_app" == "$repo_root/target/Vapor.app" && ! -L "$repo_root/target" && ! -L "$out_app" &&
+      -d "$out_app" && "$(plutil -extract CFBundleIdentifier raw -o - "$out_app/Contents/Info.plist")" == town.vapor.app ]]; then
+  mv "$out_app" "$stage_dir/previous.app"
+fi
+if ! python3 "$repo_root/scripts/copy-mac-app.py" "$app_stage" "$out_app"; then
+  if [[ -d "$stage_dir/previous.app" && ! -e "$out_app" && ! -L "$out_app" ]]; then
+    mv "$stage_dir/previous.app" "$out_app"
+  fi
+  exit 1
+fi
 
 echo "Built $out_app (version $version)"
 du -sh "$out_app"
 
 if [[ "$install_app" -eq 1 ]]; then
-  rm -rf "/Applications/Vapor.app"
-  cp -R "$out_app" "/Applications/Vapor.app"
-  codesign --verify --deep --strict "/Applications/Vapor.app"
+  python3 "$repo_root/scripts/copy-mac-app.py" "$out_app" "/Applications/Vapor.app"
   echo "Installed /Applications/Vapor.app"
 fi

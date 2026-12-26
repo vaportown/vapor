@@ -364,6 +364,33 @@ pub struct TypedIn {
 
 // ---- Sessions ----
 
+/// The headings shared by Vapor's screen and the Rex groups it opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OurGroup {
+    Screen,
+    Sessions,
+    Missions,
+}
+
+impl OurGroup {
+    pub const fn heading(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Screen => ("≋", "Vapor"),
+            Self::Sessions => ("◎", "Sessions"),
+            Self::Missions => ("△", "Missions"),
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        self.heading().1
+    }
+
+    pub fn label(self) -> String {
+        let (sign, name) = self.heading();
+        format!("{sign} {name}")
+    }
+}
+
 /// A Rex session, which the person sees as a group in Rex's sidebar.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Group {

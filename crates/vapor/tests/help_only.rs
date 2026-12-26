@@ -159,6 +159,53 @@ fn commands() -> Vec<String> {
 }
 
 #[tokio::test]
+async fn a_bug_draft_uses_only_build_facts_and_cannot_submit() {
+    for ran in
+        run_all(["bug", "bug --json", "bug --send", "bug --json private"].map(String::from)).await
+    {
+        assert!(ran.touched_nothing(), "{}", ran.typed);
+        match ran.typed.as_str() {
+            "bug" => {
+                assert_eq!(ran.exit(), Some(0));
+                assert!(
+                    ran.said()
+                        .contains("https://github.com/vaportown/vapor/issues/new?")
+                );
+                assert!(
+                    ran.said()
+                        .contains("https://github.com/vaportown/vapor/security/policy")
+                );
+            }
+            "bug --json" => {
+                assert_eq!(ran.exit(), Some(0));
+                let draft: serde_json::Value = serde_json::from_str(&ran.said()).unwrap();
+                let body = format!(
+                    "<!-- Public issue. Leave out private text, paths, logs, and credentials. -->\n\
+                     Vapor {} on {} ({})\n\n## Steps to reproduce\n\n1. \n\n## Expected\n\n\n## Actual\n\n",
+                    env!("CARGO_PKG_VERSION"),
+                    std::env::consts::OS,
+                    std::env::consts::ARCH,
+                );
+                assert_eq!(draft["body_md"], body);
+                let query = draft["issue_url"]
+                    .as_str()
+                    .unwrap()
+                    .strip_prefix("https://github.com/vaportown/vapor/issues/new?")
+                    .unwrap();
+                let fields: Vec<_> = form_urlencoded::parse(query.as_bytes())
+                    .into_owned()
+                    .collect();
+                assert_eq!(fields, [("body".to_owned(), body)]);
+            }
+            _ => {
+                assert_eq!(ran.exit(), Some(2));
+                assert!(ran.said().is_empty() && !ran.complained().contains("private"));
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn every_command_prints_its_help_and_does_nothing_else() {
     let typed = commands().into_iter().map(|command| command + " --help");
     let typed = typed.chain(
@@ -347,4 +394,32 @@ async fn shepherd_checks_the_requested_volume_without_starting_work() {
             result.said()
         );
     }
+}
+
+#[test]
+fn an_unreadable_scratch_argument_is_a_usage_error_without_the_argument() {
+    use std::os::unix::ffi::OsStrExt;
+    let home = tempfile::tempdir().unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_vapor"))
+        .env_clear()
+        .env("HOME", home.path())
+        .current_dir(home.path())
+        .args([
+            "shepherd",
+            "check",
+            "--scratch",
+            "1B",
+            "--reserve",
+            "0B",
+            "--dir",
+        ])
+        .arg(std::ffi::OsStr::from_bytes(b"private-target-\xff"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(error.contains("UTF-8"));
+    assert!(!error.contains("private-target"));
+    assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
 }

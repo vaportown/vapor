@@ -70,12 +70,50 @@ end
 -- `fresh` marks the groups that haven't changed since they were read.
 local tabs_of, fresh, placed, waiting, last = {}, {}, {}, false, nil
 
+-- Only the IDs that Vapor saved or created here count. A person can have another
+-- group with the same name, or give one of ours a name of their own.
+local managed = rex.args.groups
+local function default_label(group, session)
+  if group.legacy then
+    if session.label == group.name then
+      if not rex.call("session.set_label", { session_id = group.id, label = group.label }) then
+        return false
+      end
+      session.label = group.label
+    end
+    -- Removing the icon counts as a rename too.
+    group.legacy = false
+    say({ labeled = group.id })
+  end
+  return session.label == group.label
+end
+
+local function place_groups(sessions)
+  local next_slot = 1
+  for _, group in ipairs(managed) do
+    for i, session in ipairs(sessions) do
+      if session.session_id == group.id and default_label(group, session) then
+        -- Use the order after each successful move as the starting point for the next one.
+        if i > next_slot and rex.call("session.move", {
+          session_id = group.id, before_session_id = sessions[next_slot].session_id,
+        }) then
+          table.insert(sessions, next_slot, table.remove(sessions, i))
+        end
+        next_slot = next_slot + 1
+        break
+      end
+    end
+  end
+end
+
 -- The whole layout, or nothing.
 local function read()
   local answer = rex.call("session.list")
   if not answer then return end
+  local sessions = answer.sessions or {}
+  place_groups(sessions)
   local groups, kept, now = {}, {}, {}
-  for _, session in ipairs(answer.sessions or {}) do
+  for _, session in ipairs(sessions) do
     local id = session.session_id
     if not fresh[id] then
       -- A change in the meantime clears this again.
@@ -238,10 +276,23 @@ function run.leave(ask)
   return {}
 end
 
+-- The name in a daemon request identifies a role, never a label read from Rex.
+local function by_name(name)
+  for _, group in ipairs(managed) do
+    if group.name == name then return group end
+  end
+end
+
 -- An empty group. Its tabs come one by one, so that a repeated key can't bring back a tab that
 -- belongs to another session.
 function run.group(ask)
-  local made, why = rex.call("session.create", { label = ask.name, idempotency_key = ask.key })
+  local group = by_name(ask.name)
+  if not group then return nil, "unknown group" end
+  local made, why = rex.call("session.create", { label = ask.label, idempotency_key = ask.key })
+  if made then
+    group.id = made.session_id
+    group.legacy = ask.label == group.name
+  end
   return made and { group = made.session_id }, why
 end
 
@@ -261,6 +312,12 @@ local exits = {
 }
 
 function run.open(ask)
+  -- The daemon can recover the ID after a lost reply to session.create.
+  local group = by_name(ask.kind)
+  if group and group.id ~= ask.group then
+    group.id = ask.group
+    changed(nil, { session_id = ask.group })
+  end
   -- What the person typed gets its title later, from Vapor. Until then Rex names the tab.
   local title = ask.title ~= "" and ask.title or nil
   local layout = { block = {

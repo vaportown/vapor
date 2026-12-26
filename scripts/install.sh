@@ -369,7 +369,9 @@ next_step() {
     run=vapor
     found="$(command -v vapor)" || found=""
     if ! [ "$found" -ef "$INSTALL_DIR/vapor" ]; then
-        run="${INSTALL_DIR}/vapor"
+        # Both lines are pasted into a shell. Keep the folder literal, including apostrophes.
+        quoted=$(printf '%s\n' "$INSTALL_DIR" | sed "s/'/'\\\\''/g")
+        run="'${quoted}/vapor'"
         log ""
         if [ -n "$found" ]; then
             log "Your shell finds another copy first, ${found}."
@@ -377,7 +379,7 @@ next_step() {
             log "Your shell doesn't look for programs in that folder."
         fi
         log "To run this one as \`vapor\`, add this line to your shell's profile:"
-        log "  export PATH=\"${INSTALL_DIR}:\$PATH\""
+        log "  export PATH='${quoted}':\"\$PATH\""
     fi
     [ "${1:-}" != --open ] || return 0
     log ""

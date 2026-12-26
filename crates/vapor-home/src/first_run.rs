@@ -56,11 +56,12 @@ pub enum Found {
     SignedIn,
 }
 
-/// Something that Vapor needs and that the person installs.
+/// A page the person can open from Vapor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Program {
     Rex,
     Client(Client),
+    BugReport,
 }
 
 /// What only a program on this computer can find out or do. Each call may take a while.
@@ -74,7 +75,7 @@ pub trait Computer: Debug + Send + Sync {
     fn add(&self, clients: &[Client]) -> Result<(), String>;
     /// Makes the service run, and opens this client's own sign-in in a pane.
     fn sign_in(&self, client: Client) -> Result<(), String>;
-    /// Opens the page that says how to install it.
+    /// Opens an installation guide or an issue draft in the person's browser.
     fn show_page(&self, program: Program) -> Result<(), String>;
     /// This screen runs in Rex, and Rex has no key that goes to it.
     fn lacks_key(&self) -> bool;
@@ -142,7 +143,7 @@ impl Act {
                 Some(format!("Sign in to {client} in the pane that opened."))
             }),
             Self::Install(program) => computer.show_page(*program).map(|()| match program {
-                Program::Rex => None,
+                Program::Rex | Program::BugReport => None,
                 Program::Client(client) => Some(format!(
                     "Install {} as its page says, then come back here.",
                     name(*client)
@@ -201,7 +202,7 @@ impl Act {
         };
         let later = Token::new(Tone::Dim, "Change them here, or later in Settings.")
             .or(20, "Change them later in Settings.")
-            .or(40, "");
+            .or(25, "");
         Foot {
             left: Vec::from_iter((*self == Self::Keep).then_some(later)),
             right: settings::enter(words, short, cx),

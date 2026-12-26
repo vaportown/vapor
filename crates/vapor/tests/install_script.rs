@@ -220,6 +220,27 @@ fn the_last_line_starts_this_copy_in_the_shell_that_ran_the_script() {
 }
 
 #[test]
+fn the_printed_command_and_profile_entry_treat_the_install_folder_as_text() {
+    let computer = Computer::new();
+    let dir = computer.home.path().join("Pat's tools [1] $HOME");
+    fs::rename(computer.installed(), &dir).unwrap();
+    let folders = [computer.other()];
+    let said = computer.script(
+        &folders,
+        "Darwin",
+        "",
+        "INSTALL_DIR=\"$HOME/Pat's tools [1] \\$HOME\"; next_step",
+    );
+    let run = said.lines().last().unwrap();
+    let export = said.lines().find(|s| s.starts_with("  export ")).unwrap();
+    assert_eq!(computer.shell(&folders, run), "this one\n");
+    assert_eq!(
+        computer.shell(&folders, &format!("{export}\nvapor")),
+        "this one\n"
+    );
+}
+
+#[test]
 fn the_installer_only_shows_a_single_release_version_from_the_health_reply() {
     let computer = Computer::new();
     let report = |version| computer.script(&[], "Linux", version, "report_daemon");

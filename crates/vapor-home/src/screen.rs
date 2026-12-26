@@ -110,6 +110,8 @@ pub enum Effect {
     Ask(u64, HomeRequest),
     /// Open this text in the person's editor for this part.
     Edit(Which, String),
+    /// Open a draft in the person's browser. Nothing is submitted.
+    Bug,
     /// A change of the daemon's state went missing, so the feed has to start again.
     Reopen,
     /// Something started from the prompt.
@@ -1029,6 +1031,19 @@ impl Screen {
             mut right,
         } = match self.help {
             Some(_) => help::foot(),
+            // Enter first brings the highlighted choice and its terms into view.
+            None if which == Which::Setup
+                && self.open == Some(Which::Setup)
+                && self.frame.target().is_none_or(|at| {
+                    let row = &self.frame.rows[at];
+                    row.is_unread() || (self.scroll.free && row.cut.hides())
+                }) =>
+            {
+                Foot {
+                    left: vec![Token::new(Tone::Dim, "Vapor defaults").or(10, "")],
+                    right: crate::settings::enter("review choices", "review", &self.cx(which)),
+                }
+            }
             None => self.parts[which as usize].foot(&self.home, &self.cx(which)),
         };
         if left.is_empty() || right.is_empty() {
@@ -2289,6 +2304,14 @@ impl Screen {
         };
         self.asked.insert(self.asked_so_far, asked);
         self.effects.push(Effect::Ask(self.asked_so_far, request));
+    }
+
+    pub(crate) fn bug_failed(&mut self) {
+        self.say(
+            "Run `vapor bug` in a terminal for the GitHub link.".into(),
+            Some(Since::Pending),
+        );
+        self.stale = true;
     }
 
     pub(crate) fn draft_lost(&mut self) {

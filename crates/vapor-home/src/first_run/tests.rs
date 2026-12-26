@@ -981,7 +981,7 @@ fn the_list_says_everything_and_one_enter_keeps_it() {
         ),
         (50, "Change them here, or later in Settings.  ↵ keep"),
         (37, "Change them later in Settings.  ↵ keep"),
-        (27, "↵"),
+        (27, "↵ keep"),
     ] {
         assert_eq!(foot(&part, &home, width), says);
     }
