@@ -94,6 +94,7 @@ USAGE:
       Subscription fuel limits are estimates.
   vapor history chapters --query-stdin    Read chapters for a local session
   vapor history session-summaries --query-stdin  Read the latest chapter and turn for local sessions
+  vapor grid [ARGS...]                    Queue builds with Vapor Grid (separate install on macOS)
   vapor trail [ARGS...]                   Run Vapor Trail on this machine
   vapor trail advise --provider <codex|claude|agy> --fuel <amount> [--model ID]
   vapor sessions                          List sessions
