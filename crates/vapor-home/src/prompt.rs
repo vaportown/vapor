@@ -278,7 +278,7 @@ impl Default for Prompt {
 }
 
 /// Two screens may start something in the same second, so the key is random.
-fn new_key() -> String {
+pub(crate) fn new_key() -> String {
     let random = || RandomState::new().build_hasher().finish();
     format!("{:016x}{:016x}", random(), random())
 }

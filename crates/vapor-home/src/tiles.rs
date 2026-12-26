@@ -657,7 +657,7 @@ pub(crate) fn subtitle(
 }
 
 /// The request that stops a session.
-fn need<'a>(session: &Session, home: &'a Home) -> Option<&'a Need> {
+pub(crate) fn need<'a>(session: &Session, home: &'a Home) -> Option<&'a Need> {
     let own = |need: &&Need| need.session.as_ref() == Some(&session.id) && queue::stops(need);
     home.needs.iter().find(own)
 }

@@ -371,7 +371,8 @@ fn key_and_tap_open_the_same_session_on_each_layout() {
             s.input(Input::Key(Key::plain(Code::Enter)), 3000);
             s.settle(3000);
         });
-        assert_eq!(opens(&sent), ["s2"]);
+        assert!(opens(&sent).is_empty());
+        assert!(screens.iter().all(|s| s.reading_session() == Some("s2")));
         let mut screens = pair(style);
         let (_, report) = compare(screens[0].frame(), &sample::busy(), style);
         let change = at(&report).unwrap();
@@ -385,7 +386,8 @@ fn key_and_tap_open_the_same_session_on_each_layout() {
             );
             s.settle(1000);
         });
-        assert_eq!(opens(&sent), ["s2"]);
+        assert!(opens(&sent).is_empty());
+        assert!(screens.iter().all(|s| s.reading_session() == Some("s2")));
     }
 }
 

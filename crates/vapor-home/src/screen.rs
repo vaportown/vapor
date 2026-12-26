@@ -26,6 +26,7 @@ use vapor_proto::home::{
     SessionState, Target,
 };
 
+mod detail;
 mod help;
 mod idle;
 mod letters;
@@ -179,6 +180,7 @@ struct Look {
 /// The sessions in view, each one in one of the lists.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct InView {
+    detail: bool,
     /// Those whose last words are in view, too, in a tile or in the preview.
     sessions: Vec<String>,
     rows: Vec<String>,
@@ -207,6 +209,7 @@ struct PasteNotice {
 }
 
 pub struct Screen {
+    replies: detail::Replies,
     parts: Parts,
     home: Home,
     /// `home` came from the daemon or from the last run. Before that, only setup knows
@@ -325,6 +328,7 @@ impl Screen {
             }
         }
         let mut screen = Self {
+            replies: detail::Replies::default(),
             parts,
             known: home.is_some(),
             home: home.unwrap_or_else(Home::empty),
@@ -501,7 +505,11 @@ impl Screen {
                 .any(|l| l.key == "folder" && l.cursor.is_some()),
             _ => false,
         };
-        if editing { self.last_key + 60_000 } else { 0 }
+        if editing || self.replies.editing() {
+            self.last_key + 60_000
+        } else {
+            0
+        }
     }
 
     pub fn save(&mut self, look: Option<SavedLook>) -> Saved {
@@ -729,6 +737,7 @@ impl Screen {
     /// The terminal has taken the complete frame.
     pub(crate) fn shown(&mut self, ms: u64) {
         self.targets.shown(ms);
+        self.replies.shown(ms);
         if self.reviewing() {
             self.preview_shown(ms);
             self.shown_at.get_or_insert(ms);
@@ -783,6 +792,10 @@ impl Screen {
         }
         if self.words_due.take().is_some() {
             self.words_at = self.ms;
+        }
+        if self.replies.open() {
+            self.draw_detail();
+            return &self.frame;
         }
         self.measure();
         if let Some(last) = self.prepare_help() {
@@ -1548,7 +1561,14 @@ impl Screen {
         });
         sessions.sort_unstable();
         sessions.dedup();
-        let wanted = InView { sessions, rows };
+        self.watch(InView {
+            sessions,
+            rows,
+            detail: false,
+        });
+    }
+
+    fn watch(&mut self, wanted: InView) {
         let same = match &self.look.sent {
             Some(sent) => *sent == wanted,
             // An earlier daemon doesn't know the request, so nobody sends it without a reason.
@@ -1571,7 +1591,11 @@ impl Screen {
         let look = self.look.wanted.clone();
         self.look.sent = Some(look.clone());
         self.look.reset = false;
-        let InView { sessions, rows } = look;
+        let InView {
+            sessions,
+            rows,
+            detail,
+        } = look;
         // What goes on is soon out of date. A row that comes back into view asks again.
         let seen = |id: &String| sessions.contains(id) || rows.contains(id);
         let shown = &self.frame.rows;
@@ -1583,7 +1607,11 @@ impl Screen {
         });
         // The words come with the feed, so nobody waits for this reply.
         self.asked_so_far += 1;
-        let look = HomeRequest::Look { sessions, rows };
+        let look = HomeRequest::Look {
+            sessions,
+            rows,
+            detail,
+        };
         self.effects.push(Effect::Ask(self.asked_so_far, look));
     }
 
@@ -1614,7 +1642,7 @@ impl Screen {
             self.last_key = arrived;
         }
         self.idle.input(&input);
-        if !self.reviewing() {
+        if !self.reviewing() && !self.replies.open() {
             self.tell_in_view(arrived);
         } else if self.words_due.is_some()
             && matches!(
@@ -1640,7 +1668,9 @@ impl Screen {
         self.after_letters(&input, arrived);
         // The issue draft keeps its keys until it closes. The shortcut list
         // can close and pass Ctrl+O on to the layout review.
-        if self.on_help(&input, arrived) || self.layout_input(&input, arrived) {
+        if !self.replies.open()
+            && (self.on_help(&input, arrived) || self.layout_input(&input, arrived))
+        {
             return;
         }
         if input == Input::Key(Key::plain(Code::Esc)) && self.paste_notice.take().is_some() {
@@ -1658,6 +1688,9 @@ impl Screen {
                 self.paste(&text);
                 return;
             }
+        }
+        if self.replies.open() && self.detail_input(&input, arrived) {
+            return;
         }
         match input {
             Input::Key(key) => {
@@ -1971,6 +2004,9 @@ impl Screen {
     }
 
     fn paste(&mut self, text: &str) {
+        if self.replies.paste(text) {
+            return;
+        }
         self.still_until = self.ms + HOLD;
         self.touched = true;
         self.pressed = None;
@@ -2179,6 +2215,7 @@ impl Screen {
         if ms >= self.still_until {
             self.take_in(ms);
         }
+        self.poll_detail();
         self.try_show_need();
         if self.words_due.is_some_and(|due| ms >= due) {
             (self.by_daemon, self.stale) = (true, true);
@@ -2205,6 +2242,7 @@ impl Screen {
     fn receive(&mut self, event: FromDaemon, ms: u64) {
         match event {
             FromDaemon::Offline { words, stuck } => {
+                self.replies.disconnected();
                 self.idle.cancel();
                 let waits = match self.away.take() {
                     Some(away) => away.say_at,
@@ -2236,12 +2274,12 @@ impl Screen {
 
     /// Somebody speaks into one of the parts.
     pub(crate) fn is_busy(&self) -> bool {
-        self.parts.iter().any(|part| part.is_busy())
+        self.replies.voice.is_open() || self.parts.iter().any(|part| part.is_busy())
     }
 
     /// Closes an open microphone, whichever part has it. What was said stays there.
     pub(crate) fn close_voice(&mut self) -> bool {
-        let mut open = false;
+        let mut open = self.replies.hush();
         for part in &mut self.parts {
             open |= part.hush();
         }
@@ -2250,6 +2288,7 @@ impl Screen {
 
     /// Setup or the folder picker learned something about this computer.
     pub fn learned(&mut self, ms: u64) {
+        self.replies.hear();
         self.ms = ms;
         // What somebody says is their own doing, like a key, so Enter needn't wait after it.
         self.by_daemon |= !self.is_busy();
@@ -2288,6 +2327,7 @@ impl Screen {
         match event {
             HomeEvent::All(home) => {
                 self.idle.cancel();
+                self.replies.disconnected();
                 self.home = *home;
                 self.known = true;
                 self.missed = false;
@@ -2300,6 +2340,7 @@ impl Screen {
                 }
                 if self.home.apply(*change).is_err() {
                     self.idle.cancel();
+                    self.replies.disconnected();
                     self.missed = true;
                     self.effects.push(Effect::Reopen);
                     return;
@@ -2314,10 +2355,30 @@ impl Screen {
         self.welcome();
     }
 
+    pub(crate) fn ephemeral(&self, number: u64) -> bool {
+        self.asked
+            .get(&number)
+            .is_some_and(|a| matches!(a.request, HomeRequest::Input { .. }))
+    }
+
     fn reply(&mut self, number: u64, reply: HomeReply) {
         let Some(Asked { part, request }) = self.asked.remove(&number) else {
             return;
         };
+        if let HomeRequest::Input { action } = request {
+            (self.by_daemon, self.stale) = (true, true);
+            self.replies.receive(number, action, reply, self.ms);
+            return;
+        }
+        if self.replies.open()
+            && part == Which::Sessions
+            && let HomeRequest::Open { session, .. } = &request
+            && let HomeReply::Refused { say, .. } = &reply
+        {
+            (self.by_daemon, self.stale) = (true, true);
+            self.replies.note(session, say.clone());
+            return;
+        }
         if let HomeRequest::ShowNeed { need, seen, .. } = &request {
             self.need_shown(number, need, seen, reply);
             return;
@@ -2354,6 +2415,7 @@ impl Screen {
     fn done(&mut self, part: Which, did: Did) {
         if let Did::And(then) | Did::Letter(Some(then)) = did {
             match then {
+                Then::Detail(id) => self.read_session(id),
                 Then::Ask(request) => self.ask(part, request),
                 Then::Focus(which) => self.move_to(which),
                 Then::Tap(which, tap) => {
@@ -2506,6 +2568,12 @@ impl Screen {
     /// A part that has nothing left to show can't keep the highlight.
     fn keep_focus(&mut self) {
         self.measure();
+        // The reader keeps the session draft visible after the last tile closes.
+        // Reconcile the list underneath only when the person goes back.
+        if self.replies.open() {
+            self.move_to(Which::Sessions);
+            return;
+        }
         if self.focus != Which::Prompt && !self.shows(self.focus) {
             self.return_to_prompt();
         }

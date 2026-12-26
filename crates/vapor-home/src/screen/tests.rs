@@ -1732,7 +1732,18 @@ fn in_view(stage: &mut Stage, ms: u64) -> Option<InView> {
         .effects()
         .into_iter()
         .map(|effect| match effect {
-            Effect::Ask(_, HomeRequest::Look { sessions, rows }) => InView { sessions, rows },
+            Effect::Ask(
+                _,
+                HomeRequest::Look {
+                    sessions,
+                    rows,
+                    detail,
+                },
+            ) => InView {
+                sessions,
+                rows,
+                detail,
+            },
             other => panic!("{other:?}"),
         });
     let first = asked.next();
@@ -1803,6 +1814,7 @@ fn a_row_asks_what_goes_on_and_the_preview_asks_for_the_words_too() {
     let look = |sessions: &[&str], rows: &[&str]| {
         let own = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect();
         Some(InView {
+            detail: false,
             sessions: own(sessions),
             rows: own(rows),
         })

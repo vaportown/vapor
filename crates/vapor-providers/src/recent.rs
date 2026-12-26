@@ -61,6 +61,13 @@ fn folder_changed(path: &Path) -> Option<SystemTime> {
 }
 
 impl Record {
+    /// [sessions.open] Only the selected conversation keeps the full exchange.
+    /// Set this before the first read, including after a rollout change.
+    pub fn for_detail(mut self) -> Self {
+        self.shelf.detail = true;
+        self
+    }
+
     /// Finds the conversation `id` that a login's client had in `cwd`.
     pub fn find(login: &AccountRecord, home: &Path, cwd: &str, id: &str) -> Option<Self> {
         let mut path = transcript(login, home, cwd, id)?;
@@ -245,6 +252,7 @@ impl Record {
 /// The moments of a conversation while its record is read.
 #[derive(Default)]
 struct Shelf {
+    detail: bool,
     source: Option<(Writer, String)>,
     /// The last answers by ID, time, and output. Keep no words for metering.
     output: VecDeque<(u64, Secs, u64)>,
@@ -298,13 +306,18 @@ pub fn mission_request(text: &str) -> Cow<'_, str> {
 impl Shelf {
     fn add(&mut self, call: &str, kind: MomentKind, text: &str) -> &mut Entry {
         self.changed = true;
+        let most = if self.detail && matches!(kind, MomentKind::Asked | MomentKind::Said) {
+            LINE as usize
+        } else {
+            TEXT
+        };
         self.entries.push_back(Entry {
             call: call.to_owned(),
             moment: Moment {
                 at: self.now,
                 kind,
                 open: matches!(kind, MomentKind::Ran | MomentKind::Edited) && !call.is_empty(),
-                text: clean(text, TEXT),
+                text: clean(text, most),
                 lines: Vec::new(),
                 added: None,
                 removed: None,
@@ -423,12 +436,19 @@ impl Shelf {
         let mut room = WORDS;
         let mut places = MOMENTS;
         let mut kept = vec![false; self.entries.len()];
-        let mut save = |(i, entry): (usize, &Entry)| {
+        // The latest request and answer are already bounded by the transcript
+        // line reader. Leave the regular preview budget for the other moments.
+        let full = self.detail;
+        let mut save = |(i, entry): (usize, &Entry), exchange: bool| {
             if kept[i] || places == 0 {
                 return;
             }
             let lines = entry.moment.lines.iter().map(|line| line.text.len());
-            let words = entry.moment.text.len() + lines.sum::<usize>();
+            let words = if full && exchange {
+                0
+            } else {
+                entry.moment.text.len() + lines.sum::<usize>()
+            };
             if words <= room {
                 kept[i] = true;
                 room -= words;
@@ -443,14 +463,14 @@ impl Shelf {
             MomentKind::Asked,
         ] {
             if let Some(found) = newest().find(|(_, entry)| entry.moment.kind == kind) {
-                save(found);
+                save(found, matches!(kind, MomentKind::Asked | MomentKind::Said));
             }
         }
         newest()
             .filter(|(_, entry)| entry.moment.kind == MomentKind::Agent)
             .take(8)
-            .for_each(&mut save);
-        newest().take(MOMENTS).for_each(save);
+            .for_each(|entry| save(entry, false));
+        newest().take(MOMENTS).for_each(|entry| save(entry, false));
         let mut kept = kept.into_iter();
         self.entries.retain(|_| kept.next().unwrap_or_default());
     }

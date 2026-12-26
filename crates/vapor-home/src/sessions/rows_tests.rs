@@ -6,7 +6,7 @@ use super::*;
 use crate::sample::{busy, rough};
 use crate::view::{Code, Did, From, Key, Part, Then};
 use proptest::prelude::*;
-use vapor_proto::home::{HomeRequest, Place, SessionState};
+use vapor_proto::home::{Place, SessionState};
 
 /// A pane in which the list may take this many rows.
 fn with(room: u16) -> Cx {
@@ -25,10 +25,7 @@ fn press(part: &mut Sessions, home: &Home, room: u16, code: Code) -> Did {
 }
 
 fn opens(id: &str) -> Did {
-    Did::And(Then::Ask(HomeRequest::Open {
-        session: id.into(),
-        from: None,
-    }))
+    Did::And(Then::Detail(id.into()))
 }
 
 // [screen.rows] [sessions.rex-order] [sessions.live]
