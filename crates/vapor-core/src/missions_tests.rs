@@ -2319,6 +2319,84 @@ fn sessions_that_went_away_with_rex_come_back() {
     assert_eq!(bed.worker("w1").failed, 0);
 }
 
+// [missions.recover]
+#[test]
+fn a_codex_workspace_timeout_on_a_manual_reopen_cannot_restart_finished_work() {
+    let mut bed = Bed::checked();
+    bed.hire();
+    bed.finishes(W1, "done", "Done.");
+    bed.wait(20);
+    bed.does(W1, Doing::Closed(How::Quit));
+    bed.look();
+    bed.does(W1, Doing::Working);
+    bed.look();
+    bed.does(
+        W1,
+        Doing::Closed(How::StartTimedOut {
+            why: "Workspace timeout".into(),
+            unsent: None,
+        }),
+    );
+    bed.wait(30);
+    bed.wait(30);
+    assert!(bed.todo().is_empty());
+    assert_eq!(bed.worker("w1").failed, 0);
+    assert!(bed.worker("w1").ended());
+}
+
+// [missions.recover]
+#[test]
+fn a_manual_reopen_after_a_codex_workspace_timeout_only_needs_the_follow_up() {
+    let mut bed = Bed::checked();
+    bed.hire();
+    bed.does(
+        W1,
+        Doing::Closed(How::StartTimedOut {
+            why: "Workspace timeout".into(),
+            unsent: None,
+        }),
+    );
+    bed.look();
+    bed.act(Author::Chat, tell("w1", "Include tests.")).unwrap();
+    // With no conversation, a manual reopen gives the worker its saved brief.
+    bed.does(W1, Doing::Working);
+    bed.look();
+    bed.finishes(W1, "done", "Fixed.");
+    bed.wait(30);
+    let actions = bed.todo();
+    let [Do::Type { text, .. }] = actions.as_slice() else {
+        panic!("expected only the follow-up");
+    };
+    assert_eq!(text, "Include tests.");
+}
+
+// [missions.recover]
+#[test]
+fn a_codex_workspace_timeout_before_the_first_turn_keeps_the_brief_through_a_pause() {
+    let mut bed = Bed::checked();
+    bed.hire();
+    bed.act(Author::Chat, tell("w1", "Include tests.")).unwrap();
+    bed.does(
+        W1,
+        Doing::Closed(How::StartTimedOut {
+            why: "Workspace timeout".into(),
+            unsent: None,
+        }),
+    );
+    bed.look();
+    bed.wait(29);
+    assert!(bed.todo().is_empty());
+    bed.set(Status::Paused);
+    bed.wait(60);
+    assert!(bed.todo().is_empty());
+    bed.set(Status::Active);
+    let worker = bed.worker("w1");
+    assert!(!worker.ran);
+    assert_eq!(worker.brief, "Fix it.\n\nInclude tests.");
+    assert_eq!(worker.say, None);
+    assert_eq!(bed.todo(), [open("m-1-w1-2", "w1", Some(W1))]);
+}
+
 #[test]
 fn a_failed_resume_cannot_finish_work_with_an_old_turn() {
     let mut bed = Bed::checked();
@@ -2447,6 +2525,25 @@ fn a_saved_instruction_waits_for_resume_and_uses_the_same_key() {
     bed.wait(20);
     bed.set(Status::Active);
     assert!(bed.todo().is_empty());
+    assert!(bed.worker("w1").tell.is_none());
+}
+
+// [missions.stop]
+#[test]
+fn archiving_an_opening_worker_keeps_its_follow_up() {
+    let mut bed = Bed::checked();
+    bed.act(Author::Chat, start("Fix it.")).unwrap();
+    bed.does(W1, Doing::Opening);
+    bed.opened(W1, Pane::Asked(W1.into()));
+    bed.act(Author::Chat, tell("w1", "Include tests.")).unwrap();
+    bed.set(Status::Archived);
+    assert_eq!(bed.todo(), [close(CHAT), close(W1)]);
+    bed.does(CHAT, Doing::Closed(How::Person));
+    bed.does(W1, Doing::Closed(How::Person));
+    bed.look();
+    bed.set(Status::Active);
+    assert!(bed.todo().contains(&open("m-1-w1-2", "w1", Some(W1))));
+    assert_eq!(bed.worker("w1").brief, "Fix it.\n\nInclude tests.");
     assert!(bed.worker("w1").tell.is_none());
 }
 

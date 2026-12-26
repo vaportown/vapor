@@ -79,6 +79,11 @@ impl Margins {
         self.from..self.end().min(self.left + self.width + 1)
     }
 
+    /// The footer divider has equal margins on both sides.
+    pub(crate) fn rule(&self) -> Range<u16> {
+        self.left..self.across().end.saturating_sub(self.left - self.from)
+    }
+
     fn holds(&self, col: u16) -> bool {
         (self.from..self.end()).contains(&col)
     }
@@ -212,6 +217,8 @@ impl Row {
 /// A frame is its rows, each at its own place. A pane with one column has them from the top.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
+    /// The part of the main list that scrolls under the fixed rows.
+    pub(crate) pages: Option<crate::controls::Pages>,
     pub cols: u16,
     pub rows: Vec<Row>,
     /// Where a line at the edge of a column shows which part of a longer list is in view: its
@@ -228,6 +235,7 @@ impl Frame {
             rows: Vec::new(),
             thumbs: Vec::new(),
             whole: false,
+            pages: None,
         }
     }
 
@@ -306,7 +314,7 @@ impl Frame {
         let asks = lines.iter().filter(|line| line.asks).count();
         let list = lines.into_iter().map(|l| (which, quiet(l))).collect();
         scroll.free = true;
-        let (list, thumb) = view(list, rows.len(), true, scroll);
+        let Viewport { list, thumb, .. } = view(list, rows.len(), true, scroll);
         let first = self.rows.len();
         self.fill(Region::Side, margins, rows.start, list, thumb);
         self.whole = self.rows[first..].iter().filter(|row| row.asks).count() == asks;
@@ -463,7 +471,7 @@ fn spots(pieces: Vec<Piece>) -> Vec<Spot> {
                     (What::Curve(slice), width, None)
                 }
                 Piece::Mark(mark) => (What::Mark(mark), mark.cells().into(), None),
-                Piece::Switch { on, tone } => (What::Switch { on, tone }, 4, None),
+                Piece::Switch { on, tone, tap } => (What::Switch { on, tone }, 4, tap),
                 Piece::Keycap(label) => {
                     let label = Safe::new(&label);
                     let width = label.width() + 2;
@@ -524,7 +532,7 @@ fn fit(which: Which, line: Line, margins: Margins) -> Row {
         let Range { start, end } = margins.across();
         let (from, edge) = match line.form {
             Form::Row => (margins.left, margins.left + margins.width),
-            Form::Rule => (margins.left, end.saturating_sub(margins.left - start)),
+            Form::Rule => (margins.left, margins.rule().end),
             Form::Title | Form::Foot => (start + 1, end.saturating_sub(1)),
         };
         (usize::from(from), usize::from(edge.max(from)))
@@ -776,9 +784,10 @@ impl Stack {
         let kept = highlight(&list).map_or(0, |_| list.len().min(4));
         top.truncate(rows.saturating_sub(kept).max(rows.min(2)));
         let above = top.len();
-        let (list, thumb) = view(list, rows - above, self.open, scroll);
+        let Viewport { list, thumb, pages } = view(list, rows - above, self.open, scroll);
         let whole = top.into_iter().map(|row| (row, Cut::default()));
         let mut frame = Frame::empty(margins.end());
+        frame.pages = pages;
         frame.fill(Region::Main, margins, 0, whole, 0..0);
         frame.fill(Region::Main, margins, above as u16, list, thumb);
         frame
@@ -786,12 +795,13 @@ impl Stack {
 }
 
 /// The rows of the list that are in view, and which of them have the line at the edge.
-fn view(
-    list: Vec<Placed>,
-    room: usize,
-    open: bool,
-    scroll: &mut Scroll,
-) -> (Vec<(Placed, Cut)>, Range<usize>) {
+struct Viewport {
+    list: Vec<(Placed, Cut)>,
+    thumb: Range<usize>,
+    pages: Option<crate::controls::Pages>,
+}
+
+fn view(list: Vec<Placed>, room: usize, open: bool, scroll: &mut Scroll) -> Viewport {
     let (top, list): (Vec<_>, Vec<_>) = list
         .into_iter()
         .partition(|(_, l)| open && l.stick == Stick::Top);
@@ -851,11 +861,16 @@ fn view(
         none if none.is_empty() => none,
         thumb => from + thumb.start..from + thumb.end,
     };
+    let pages = crate::controls::Pages::new(list.len(), room, at);
     shown.extend(list.into_iter().skip(at).zip(cuts));
     if let Some(heading) = heading {
         shown[from] = (heading, Cut::default());
     }
-    (shown, thumb)
+    Viewport {
+        list: shown,
+        thumb,
+        pages,
+    }
 }
 
 /// Which of `room` rows show, as a line, that they are only a part of `all`. There are none
@@ -1423,10 +1438,7 @@ mod tests {
             }),
             Just(Piece::Mark(Mark::Client(Client::Codex))),
             Just(Piece::Mark(Mark::Vapor)),
-            any::<bool>().prop_map(|on| Piece::Switch {
-                on,
-                tone: Tone::Good,
-            }),
+            any::<bool>().prop_map(|on| Piece::switch(on, Tone::Good)),
             Just(Piece::Keycap("⌘,".into())),
         ];
         let side = proptest::collection::vec(piece, 0..4);

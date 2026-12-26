@@ -1156,6 +1156,45 @@ pub struct ClientUse {
 
 // ---- The whole screen ----
 
+/// A manual request lasts until the local service exits. Automatic sleep
+/// prevention during work is independent of the person's choice.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WakeMode {
+    #[default]
+    Automatic,
+    Awake,
+    Unlocked,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WakeSupport {
+    #[default]
+    Unavailable,
+    System,
+    Display,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Wake {
+    pub support: WakeSupport,
+    pub mode: WakeMode,
+}
+
+impl Wake {
+    /// A display request needs a separate, explicit choice after Keep awake.
+    pub fn allows(self, to: WakeMode) -> bool {
+        use WakeMode::{Automatic, Awake, Unlocked};
+        self.support != WakeSupport::Unavailable
+            && match (self.mode, to) {
+                (Automatic | Unlocked, Awake) | (Awake | Unlocked, Automatic) => true,
+                (Awake, Unlocked) => self.support == WakeSupport::Display,
+                _ => false,
+            }
+    }
+}
+
 /// Whether Vapor can reach Rex.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1187,6 +1226,8 @@ pub struct Home {
     /// What Vapor does by itself.
     #[serde(default)]
     pub settings: Settings,
+    #[serde(default)]
+    pub wake: Wake,
     /// The queue, in the order to answer it.
     pub needs: Vec<Need>,
     /// Only a short preview travels with the screen.
@@ -1232,6 +1273,8 @@ pub struct HomeChange {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub settings: Option<Settings>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub wake: Option<Wake>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub needs: Option<Vec<Need>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub missions: Option<Vec<Mission>>,
@@ -1275,6 +1318,7 @@ impl Home {
             closed: 0,
             recently_closed: 0,
             settings: Settings::default(),
+            wake: Wake::default(),
             needs: Vec::new(),
             missions: Vec::new(),
             views: Vec::new(),
@@ -1355,6 +1399,7 @@ impl Home {
         put(&mut self.closed, change.closed);
         put(&mut self.recently_closed, change.recently_closed);
         put(&mut self.settings, change.settings);
+        put(&mut self.wake, change.wake);
         put(&mut self.needs, change.needs);
         put(&mut self.missions, change.missions);
         put(&mut self.views, change.views);
@@ -1404,6 +1449,7 @@ impl Home {
             closed: new(&self.closed, &next.closed),
             recently_closed: new(&self.recently_closed, &next.recently_closed),
             settings: new(&self.settings, &next.settings),
+            wake: new(&self.wake, &next.wake),
             needs: new(&self.needs, &next.needs),
             missions: new(&self.missions, &next.missions),
             views: new(&self.views, &next.views),
@@ -1567,6 +1613,11 @@ pub enum HomeRequest {
     /// Moves an item to the end of the queue.
     Later {
         need: String,
+    },
+    /// Change only the state the person saw on this screen.
+    SetWake {
+        from: WakeMode,
+        to: WakeMode,
     },
     SetDefault {
         choice: Choice,
@@ -1842,6 +1893,10 @@ mod tests {
         let mut next = old.clone();
         next.rex = Rex::Connected;
         next.closed = 7;
+        next.wake = Wake {
+            mode: WakeMode::Unlocked,
+            support: WakeSupport::Display,
+        };
         next.recently_closed = 3;
         next.settings.confirmed = false;
         next.sessions = vec![session("a", "Renamed"), session("c", "Three")];

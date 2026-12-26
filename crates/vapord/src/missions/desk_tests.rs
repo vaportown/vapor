@@ -646,6 +646,64 @@ impl Bed {
 
 // [missions.recover]
 #[test]
+fn a_codex_workspace_timeout_preserves_the_unread_assignment_and_explains_the_retry() {
+    use vapor_proto::RESUME_FACET;
+
+    let bed = Bed::new();
+    let id = bed.works("Uploads");
+    let worker = bed.worker(&id).session.unwrap();
+    bed.finish(&worker, "First page.");
+    bed.wait(30);
+    assert!(bed.stand.world().running.remove(&worker));
+    bed.stand
+        .change(&worker, |task| task.state = TaskState::Exited);
+    bed.run();
+    let assignment = "Check the second page.";
+    let tell = Act::Tell {
+        session: "w1".into(),
+        text: assignment.into(),
+    };
+    crate::missions::act(&bed.desk.state, &id, &Author::Chat, &tell).unwrap();
+    bed.run();
+    assert_eq!(bed.stand.world().said.last().unwrap().1, assignment);
+    assert!(bed.worker(&id).say.is_none(), "the wrapper registered");
+
+    for attempt in 1..=2 {
+        let session = SessionId(format!("wrapper-{attempt}"));
+        let pid = std::process::id();
+        bed.stand.change(&worker, |task| {
+            task.provider = ProviderKind::Codex;
+            task.session_id = Some(session.clone());
+            task.pid = Some(pid);
+            let mut resume = task.facets[NATIVE_SESSION_FACET].clone();
+            resume["prompt"] = json!(assignment);
+            task.facets.insert(RESUME_FACET.into(), resume);
+        });
+        mission_receipts::record_workspace_timeout(bed.home.path(), &session, pid).unwrap();
+        bed.desk
+            .state
+            .hold_tasks()
+            .session_ended(&worker, 1, bed.now())
+            .unwrap();
+        assert!(bed.stand.world().running.remove(&worker));
+        bed.run();
+        if attempt == 1 {
+            let before_retry = bed.panes().len();
+            bed.wait(30);
+            assert_eq!(bed.stand.world().said.last().unwrap().1, assignment);
+            assert_eq!(before_retry, 2, "wait before retrying");
+        }
+    }
+    assert_eq!(bed.panes().len(), 3);
+    let questions = bed.db().mission_questions(&id).unwrap();
+    assert_eq!(questions.len(), 1);
+    let why = &questions[0].question;
+    assert!(why.contains("Codex") && why.contains("workspace"), "{why}");
+    assert!(!why.contains(assignment));
+}
+
+// [missions.recover]
+#[test]
 fn a_worker_that_crashes_goes_on_with_its_conversation() {
     let bed = Bed::new();
     let id = bed.works("Uploads");

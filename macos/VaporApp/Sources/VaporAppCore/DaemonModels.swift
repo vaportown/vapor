@@ -274,31 +274,44 @@ public struct MissionSummary: Equatable, Sendable, Decodable {
     }
 }
 
+public enum WakeMode: String, Codable, Sendable {
+    case automatic, awake, unlocked
+}
+
+public struct WakeState: Equatable, Sendable, Decodable {
+    public let mode: WakeMode
+    public let support: String
+}
+
 public struct HomeSnapshot: Equatable, Sendable, Decodable {
     public let version: UInt64
     public let rex: RexState
+    public let wake: WakeState?
     public let needs: [Need]
     public let missions: [MissionSummary]
 
     public init(
         version: UInt64,
         rex: RexState = .connecting,
+        wake: WakeState? = nil,
         needs: [Need] = [],
         missions: [MissionSummary] = []
     ) {
         self.version = version
         self.rex = rex
+        self.wake = wake
         self.needs = needs
         self.missions = missions
     }
 
     enum CodingKeys: String, CodingKey {
-        case version, rex, needs, missions
+        case version, rex, wake, needs, missions
     }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         version = try container.decode(UInt64.self, forKey: .version)
+        wake = try container.decodeIfPresent(WakeState.self, forKey: .wake)
         rex = try container.decodeIfPresent(RexState.self, forKey: .rex) ?? .unknown
         needs = try container.decode([Need].self, forKey: .needs)
         missions = try container.decodeIfPresent([MissionSummary].self, forKey: .missions) ?? []
@@ -308,17 +321,20 @@ public struct HomeSnapshot: Equatable, Sendable, Decodable {
 public struct HomeChange: Equatable, Sendable, Decodable {
     public let version: UInt64
     public let rex: RexState?
+    public let wake: WakeState?
     public let needs: [Need]?
     public let missions: [MissionSummary]?
 
     public init(
         version: UInt64,
         rex: RexState? = nil,
+        wake: WakeState? = nil,
         needs: [Need]? = nil,
         missions: [MissionSummary]? = nil
     ) {
         self.version = version
         self.rex = rex
+        self.wake = wake
         self.needs = needs
         self.missions = missions
     }
@@ -358,6 +374,7 @@ public struct HomeFeedState: Equatable, Sendable {
     public var rex: RexState
     public var needs: [Need]
     public var missions: [MissionSummary]
+    public var wake: WakeState?
     public var hasSnapshot: Bool
 
     public init() {
@@ -375,6 +392,7 @@ public struct HomeFeedState: Equatable, Sendable {
         case .all(let snapshot):
             version = snapshot.version
             rex = snapshot.rex
+            wake = snapshot.wake
             needs = snapshot.needs
             missions = snapshot.missions
             hasSnapshot = true
@@ -387,6 +405,7 @@ public struct HomeFeedState: Equatable, Sendable {
             if let rex = delta.rex {
                 self.rex = rex
             }
+            if let wake = delta.wake { self.wake = wake }
             if let needs = delta.needs {
                 self.needs = needs
             }
@@ -401,9 +420,11 @@ public struct HomeFeedState: Equatable, Sendable {
 public enum HomeRequest: Encodable, Equatable, Sendable {
     case show(from: String? = nil, folder: String? = nil, front: Bool = true)
     case open(session: String, from: String? = nil)
+    case setWake(from: WakeMode, to: WakeMode)
 
     enum CodingKeys: String, CodingKey {
         case action = "do"
+        case to
         case from
         case folder
         case front
@@ -413,6 +434,10 @@ public enum HomeRequest: Encodable, Equatable, Sendable {
     public func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         switch self {
+        case .setWake(let from, let to):
+            try container.encode("set_wake", forKey: .action)
+            try container.encode(from, forKey: .from)
+            try container.encode(to, forKey: .to)
         case .show(let from, let folder, let front):
             try container.encode("show", forKey: .action)
             try container.encodeIfPresent(from, forKey: .from)

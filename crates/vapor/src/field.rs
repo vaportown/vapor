@@ -31,9 +31,9 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
         return Ok(i32::from(!verification::exit_ok(&opts.action, &report)));
     }
     let (action, json) = parse(args)?;
-    let page = match &action {
-        Action::Read(q) => q.page,
-        _ => 0,
+    let (page, suggest) = match &action {
+        Action::Read(q) => (q.page, q.suggest),
+        _ => (0, false),
     };
     let body = serde_json::to_vec(&Request { folder, action }).map_err(|e| e.to_string())?;
     let (status, bytes) =
@@ -49,7 +49,7 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
     } else {
         println!(
             "{}",
-            shared::terminal_safe(&render(&board, page, "vapor field"))
+            shared::terminal_safe(&render(&board, page, suggest, "vapor field"))
         );
     }
     Ok(0)

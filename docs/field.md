@@ -100,6 +100,23 @@ vapor-field find --file src/upload.rs --kind decision
 
 The correction keeps the previous path unless you give a different one. Give the new decision its own source. Repeating the correction with the old number fails, even if both happened in the same second. Read the current decision before trying again. After an interruption, look up the file before repeating a write. Resending the same writer's last identical note on a topic returns that note.
 
+## Look up a decision by question
+
+Start the decision with the question another session might ask. Include the reason and cite a source when you have one. In a separate terminal outside Vapor, try this in the same project.
+
+```sh
+vapor-field --as ada decide upload.resume "Where do uploads resume? Use the last byte the server confirmed. Sent bytes can be lost." --file src/upload.rs
+vapor-field ask "Where do uploads resume?" --file src/upload.rs
+```
+
+In a Vapor session, ask the same question with `vapor field ask "Where do uploads resume?" --json`. Read the suggestions in `entries`. Field searches on this computer. An agent can send questions and matches to its model.
+
+- `ask` suggests up to three current decisions. It compares words in the question with topics and decision text. Exact topics and opening questions rank first. Rare matches count more. Use `--file` to limit the search to one path.
+- Use up to 512 bytes and 64 distinct search words. Field ignores common English words. A question with several search words needs at least two in common with a decision.
+- If the results leave your question open, use `find` to check literal text, notes, and chapters. A record can mention an upload without specifying a retry limit.
+
+Check the source against your branch. A decision can change while you work in another worktree. Merging a branch never updates Field. Commit rules that should travel to another clone.
+
 ## Use the board in Vapor
 
 Use `vapor field` in a running session. Vapor takes the project and writer from the session. A separate terminal uses its working directory and appears as `local terminal`. With the default database and home folder, both commands see the decisions, notes, and reservations from `vapor-field`.
@@ -222,6 +239,20 @@ Without `find`, Vapor reads records alone. The default order puts active work fi
 The default file is `~/.local/share/vapor/vapor.db`. It contains local SQLite state for other parts of Vapor too. Keep it private. Field stores what you write, including references, and looks up chapters locally when you search. It does not copy raw conversations into the board or send records to a sync service. Agents can pass what they read to their model providers.
 
 Each write commits the record and a change ID together. A replacement and the end of its predecessor happen in the same transaction. Work expiry follows the saved deadline, even across restarts. Keep the database on a local disk. [SQLite's write-ahead log](https://sqlite.org/wal.html) requires processes on one computer.
+
+## Browse a private copy
+
+From a source checkout, build [the standalone command](#use-field-on-its-own). Use Python 3.11 or later in a terminal outside Vapor. Start in the folder whose records you want to read. Replace the script path with its location in your checkout.
+
+```sh
+folder=$(mktemp -d)
+python3 /path/to/vapor/scripts/field-lab/browse.py --binary "$(command -v vapor-field)" --output "$folder/field.html"
+echo "$folder/field.html"
+```
+
+Open the printed path in your browser. Search for a topic or phrase, choose a decision, and open **Previous decision** to inspect a replacement. The copy works offline and includes notes, active work, older decisions, and references. Keep it private. It omits chapter text and replaces session IDs with labels.
+
+The copy reflects the board at export time. To see later changes, save a new file. If the board changes during export, try again after the writers finish.
 
 ## Replay the handoff
 

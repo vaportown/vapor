@@ -6347,6 +6347,58 @@ perl -0777 -MIO::Select -e '
         leaves_the_question_to_the_person(&dir, ProviderKind::Codex, &folder, &question, &named);
     }
 
+    // [missions.recover]
+    fn real_pty_codex_workspace_timeout_reaches_the_mission_before_the_exit() {
+        use vapor_proto::{dispatch::Started, home::Family};
+        use vapor_providers::mission_receipts;
+
+        let dir = unique_temp_dir("codex-timeout");
+        let script = dir.join("mock_codex.sh");
+        write_executable_script(
+            &script,
+            "#!/bin/sh\n\
+             echo 'Warning: -c/--config is deprecated for model_reasoning_effort. Save defaults in config.toml.'\n\
+             echo 'Error: account/read failed: account/read failed: workspace routing discovery timed out (code -32603)'\n\
+             exit 1\n",
+        );
+        let store = LocalPoolStore::in_memory();
+        let mut login = make_claude_account("codex:a", "Account A", &dir);
+        login.provider = ProviderKind::Codex;
+        store.upsert_account(login).unwrap();
+        let mut config = RunnerConfig::new(ProviderKind::Codex, dir.to_string_lossy());
+        config.started = Some((dir.to_path_buf(), Started::new(Family::Astra, None)));
+        config.mission = true;
+        config.worker = true;
+        config.initial_prompt = Some("Check the second page.".into());
+        config.pace = fast_pace();
+        let home = dir.to_path_buf();
+        let (reported, exit) = mpsc::channel();
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |_, mut spec| {
+                spec.program = script.to_string_lossy().into_owned();
+                spec
+            })
+            .with_event_callback(move |event| {
+                if let PoolEvent::SessionEnded {
+                    session_id,
+                    exit_code,
+                    ..
+                } = event
+                {
+                    let timed_out = mission_receipts::workspace_timed_out(
+                        &home,
+                        &session_id,
+                        std::process::id(),
+                    );
+                    reported.send((exit_code, timed_out)).unwrap();
+                }
+            })
+            .run_with_writer(io::sink(), None)
+            .unwrap();
+        assert_eq!(outcome.exit_code, 1);
+        assert_eq!(exit.try_recv(), Ok((1, true)));
+    }
+
     /// The pointer opens on the accepting choice. A no to another folder changes nothing.
     fn real_pty_answers_codexs_launch_question_for_its_own_folder() {
         let dir = unique_temp_dir("launch-codex");
@@ -17398,6 +17450,7 @@ exit 8
         real_pty_a_release_takes_no_session_before_it_can_list_the_logins,
         real_pty_answers_the_launch_folder_question_for_its_own_folder,
         real_pty_answers_claudes_launch_question_for_a_mission_worktree,
+        real_pty_codex_workspace_timeout_reaches_the_mission_before_the_exit,
         real_pty_answers_codexs_launch_question_for_its_own_folder,
         real_pty_answers_codexs_launch_question_for_a_mission_worktree,
         real_pty_answers_codex_when_the_mission_and_worker_are_sibling_worktrees,
