@@ -21,7 +21,7 @@
 use crate::curve::Slice;
 use crate::fit::{self, Token};
 use unicode_segmentation::UnicodeSegmentation;
-use vapor_proto::home::{Client, Home, HomeReply, HomeRequest, Secs};
+use vapor_proto::home::{Client, Home, HomeReply, HomeRequest, OurGroup, Secs};
 
 /// What a piece of text means.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -139,7 +139,7 @@ pub enum Mark {
 
 impl Mark {
     /// Vapor's own where the terminal shows no pictures.
-    pub const SIGN: &str = "≋";
+    pub const SIGN: &str = OurGroup::Screen.heading().0;
 
     /// Cells that it takes in a row. Vapor's own stands in a heading, where every sign has one.
     pub const fn cells(self) -> u16 {
@@ -512,13 +512,13 @@ pub enum Which {
 }
 
 impl Which {
-    /// The sign and the name in the heading. No other place has them.
+    /// The sign and the name in the heading.
     fn heading(self) -> (Piece, &'static str) {
         let (sign, name) = match self {
             Self::Prompt | Self::Setup => return (Piece::Mark(Mark::Vapor), ""),
             Self::Queue => ("!", "Needs you"),
-            Self::Sessions => ("◎", "Sessions"),
-            Self::Missions => ("❖", "Missions"),
+            Self::Sessions => OurGroup::Sessions.heading(),
+            Self::Missions => OurGroup::Missions.heading(),
             Self::Usage => ("◔", "Usage"),
         };
         (Piece::new(Tone::Title, sign), name)

@@ -33,6 +33,7 @@ mod typed;
 pub(crate) use screen::show;
 pub(crate) use shell::clear as clear_shell;
 pub(crate) use typed::run;
+pub(crate) use vapor_proto::home::OurGroup;
 
 const SCRIPT: &str = include_str!("rex_link.lua");
 
@@ -103,27 +104,6 @@ pub(crate) enum Closes {
     AfterSuccess,
     /// Vapor's screen leaves nothing to read when it quits.
     Always,
-}
-
-/// Vapor makes at most three groups.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum OurGroup {
-    /// Vapor's own screen has a group to itself.
-    Screen,
-    Sessions,
-    Missions,
-}
-
-impl OurGroup {
-    const ALL: [Self; 3] = [Self::Screen, Self::Sessions, Self::Missions];
-
-    const fn name(self) -> &'static str {
-        match self {
-            Self::Screen => "Vapor",
-            Self::Sessions => "Sessions",
-            Self::Missions => "Missions",
-        }
-    }
 }
 
 /// What came of a new pane.
@@ -344,7 +324,8 @@ pub(crate) async fn open_if(
     for _ in 0..3 {
         let group = link.our_group(&file, pane.group).await.map_err(unopened)?;
         let mut ask = json!({
-            "group": group, "key": pane.key, "title": label(&title), "folder": pane.folder,
+            "group": group, "kind": pane.group.name(), "key": pane.key,
+            "title": label(&title), "folder": pane.folder,
             "command": pane.command, "closes": pane.closes,
         });
         if let Some(old) = &instead {
@@ -416,9 +397,13 @@ pub(crate) async fn close(state: &DaemonState, block: &str) -> Result<Closing, N
         return Ok(Closing::Unknown);
     };
     // A group that the person renamed is theirs.
-    let names = OurGroup::ALL.map(OurGroup::name);
-    let mut groups = layout.groups.iter();
-    let tidy = groups.any(|g| g.id == pane.group && g.ours && names.contains(&&*g.name));
+    let name = layout.name(&pane.group);
+    let tidy = state
+        .rex_link()
+        .now()
+        .marks
+        .kind(&pane.group)
+        .is_some_and(|kind| name == kind.label());
     let ask = json!({"group": pane.group, "block": block, "tidy": tidy});
     match state.rex_link().ask(JUMP, "close", ask).await {
         Ok(done) if done["stays"] == true => Ok(Closing::Shell),
@@ -679,7 +664,7 @@ impl Link {
 
     /// The group that Vapor opens in. It makes one when it has none.
     async fn our_group(&self, file: &Path, kind: OurGroup) -> Result<String, Miss> {
-        let (made, layout) = {
+        let (mut made, layout) = {
             let mut now = self.now();
             let made = now.marks.of(kind).clone();
             (made, now.layout.clone().unwrap_or_default())
@@ -687,25 +672,37 @@ impl Link {
         if let Some(id) = made.id {
             return Ok(id);
         }
-        let asked = made.asked.unwrap_or_else(|| Asked {
+        // A retry keeps the label that went with that key, even across an upgrade.
+        let fresh = made.asked.is_none();
+        if fresh {
+            made.label = Some(kind.label());
+        }
+        let asked = made.asked.get_or_insert_with(|| Asked {
             key: random(),
             before: layout.groups.iter().map(|g| g.id.clone()).collect(),
         });
         // Rex may have made it without Vapor hearing so, and it forgets a key within minutes.
-        let mut groups = layout.groups.iter();
-        let found = groups.find(|g| g.name == kind.name() && !asked.before.contains(&g.id));
-        let id = if let Some(group) = found {
+        let expected = made.label.as_deref().unwrap_or_else(|| kind.name());
+        let mut matches = layout
+            .groups
+            .iter()
+            .filter(|g| g.name == expected && !asked.before.contains(&g.id));
+        let id = if let (Some(group), None) = (matches.next(), matches.next()) {
             group.id.clone()
         } else {
-            let ask = json!({"name": kind.name(), "key": asked.key});
-            self.mark(file, |marks| *marks.of(kind) = Made::due(asked));
+            let ask = json!({"name": kind.name(), "key": asked.key, "label": expected});
+            if fresh {
+                self.mark(file, |marks| *marks.of(kind) = made.clone());
+            }
             let done = self.ask(OPEN, "group", ask).await;
-            if matches!(done, Err(Miss::No(_))) {
+            if matches!(done, Err(Miss::No(_))) || (fresh && done == Err(Miss::Unsent)) {
                 self.mark(file, |marks| *marks.of(kind) = Made::default());
             }
             done?["group"].as_str().ok_or(Miss::Lost)?.to_owned()
         };
-        self.mark(file, |marks| *marks.of(kind) = Made::is(&id));
+        made.id = Some(id.clone());
+        made.asked = None;
+        self.mark(file, |marks| *marks.of(kind) = made);
         Ok(id)
     }
 
@@ -745,6 +742,9 @@ struct Marks {
 #[serde(default)]
 struct Made {
     id: Option<String>,
+    /// The label Vapor asked for. Absent for panes and groups from before icons.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    label: Option<String>,
     /// Present while Rex's answer is due. If it is lost, a group with the right name that
     /// wasn't there `before` is the one.
     asked: Option<Asked>,
@@ -760,14 +760,14 @@ impl Made {
     fn is(id: &str) -> Self {
         Self {
             id: Some(id.into()),
-            asked: None,
+            ..Self::default()
         }
     }
 
     fn due(asked: Asked) -> Self {
         Self {
-            id: None,
             asked: Some(asked),
+            ..Self::default()
         }
     }
 }
@@ -790,9 +790,19 @@ impl Marks {
         }
     }
 
-    fn ours(&self, group: &str) -> bool {
-        let made = [&self.screen, &self.sessions, &self.missions];
-        made.iter().any(|made| made.id.as_deref() == Some(group))
+    /// The order in Rex, including places for groups that haven't opened yet.
+    fn groups(&self) -> [(OurGroup, &Made); 3] {
+        [
+            (OurGroup::Screen, &self.screen),
+            (OurGroup::Sessions, &self.sessions),
+            (OurGroup::Missions, &self.missions),
+        ]
+    }
+
+    fn kind(&self, id: &str) -> Option<OurGroup> {
+        self.groups()
+            .into_iter()
+            .find_map(|(kind, group)| (group.id.as_deref() == Some(id)).then_some(kind))
     }
 }
 
@@ -808,6 +818,8 @@ fn marks_file(home: &Path) -> PathBuf {
 struct Said {
     up: Option<Up>,
     too_old: bool,
+    /// Rex has finished the one-time label update for this group.
+    labeled: Option<String>,
     layout: Option<Seen>,
     /// The command that `done` or `no` answers.
     to: Option<u64>,
@@ -1032,10 +1044,14 @@ fn connect(state: DaemonState, find: &impl Fn() -> Option<DaemonState>) -> io::R
     let pipe = named_pipe(&state.effective_home_dir())?;
     let commands = private_file::open_pipe(&pipe)?;
     let (lines, out) = io::pipe()?;
+    let groups = state.rex_link().now().marks.groups().map(|(kind, group)| {
+        let legacy = group.label.is_none() && (group.id.is_some() || group.asked.is_some());
+        json!({"id": group.id, "name": kind.name(), "label": kind.label(), "legacy": legacy})
+    });
     // As an argument, the script would fill every list of processes.
     let mut rex = Command::new(program)
         .args(["--autostart=false", "do", "-", "--all", "--args"])
-        .arg(json!({"pipe": pipe, "oldest": OLDEST}).to_string())
+        .arg(json!({"pipe": pipe, "oldest": OLDEST, "groups": groups}).to_string())
         // A daemon that was started from a Rex pane must not act as that pane.
         .env_remove("REX_BLOCK")
         .env_remove("REX_SESSION")
@@ -1092,6 +1108,13 @@ fn heard(state: &DaemonState, said: Said, ended: &mut Ended) {
         link.now().started = up.started.as_deref().and_then(parse_rfc3339_to_unix_secs);
     }
     ended.too_old |= said.too_old;
+    if let Some(id) = said.labeled {
+        link.mark(&marks_file(&state.effective_home_dir()), |marks| {
+            if let Some(kind) = marks.kind(&id) {
+                marks.of(kind).label = Some(kind.label());
+            }
+        });
+    }
     if let Some(seen) = said.layout {
         let shown = labels(&seen);
         let given = state.pane_labels(&shown);
@@ -1101,7 +1124,7 @@ fn heard(state: &DaemonState, said: Said, ended: &mut Ended) {
         };
         let (before, layout) = {
             let now = link.now();
-            let layout = arrange(&seen, |group| now.marks.ours(group), named);
+            let layout = arrange(&seen, |group| now.marks.kind(group).is_some(), named);
             (now.layout.clone(), Arc::new(layout))
         };
         // The panes that are missing after a new connection may have gone with the server.

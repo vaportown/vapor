@@ -55,7 +55,7 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 - Where the list has room, a second row says what each session does: its steps, its pull request, or the file it edits. At rest, that row says what the session did last. `[sessions.live]`
 - The list shows Rex's groups, tabs, and panes in Rex's order, and follows when they move. `[sessions.rex-order]`
 - `vapor claude`, `vapor codex`, and `vapor agy` run in the Rex pane where you type them. In another terminal, they open a tab in Rex unless you add `--here`, which they need over SSH. What a script or an agent starts runs in place, and so does a command without a screen, such as `vapor claude -p`. `[sessions.by-hand]`
-- Vapor moves nothing in Rex. It makes at most three groups, one for its own screen, one for sessions, and one for missions, and renames only those. `[sessions.rex-untouched]`
+- Vapor creates up to three groups as needed and keeps them first in Rex, in the order `≋ Vapor`, `◎ Sessions`, and `△ Missions`. Groups you create or rename keep their names and relative order. Vapor never rearranges tabs or panes. `[sessions.rex-untouched]`
 - Each session has a title. Unless you turn off “Summarize sessions”, Vapor groups turns into chapters and summarizes each chapter. `[sessions.chapters]`
 - In the list, Tab shows all, working, done, or closed sessions, and Shift+Tab sorts them by last update or in Rex's order. `[sessions.filter]`
 - Search covers titles and every chapter, puts the best match first, and answers a letter within 8 ms over 1,500 chapters. `[sessions.search]`
