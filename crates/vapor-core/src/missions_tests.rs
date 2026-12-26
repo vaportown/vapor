@@ -2320,6 +2320,57 @@ fn sessions_that_went_away_with_rex_come_back() {
 
 // [missions.recover]
 #[test]
+fn a_codex_workspace_timeout_on_a_manual_reopen_cannot_restart_finished_work() {
+    let mut bed = Bed::checked();
+    bed.hire();
+    bed.finishes(W1, "done", "Done.");
+    bed.wait(20);
+    bed.does(W1, Doing::Closed(How::Quit));
+    bed.look();
+    bed.does(W1, Doing::Working);
+    bed.look();
+    bed.does(
+        W1,
+        Doing::Closed(How::StartTimedOut {
+            why: "Workspace timeout".into(),
+            unsent: None,
+        }),
+    );
+    bed.wait(30);
+    bed.wait(30);
+    assert!(bed.todo().is_empty());
+    assert_eq!(bed.worker("w1").failed, 0);
+    assert!(bed.worker("w1").ended());
+}
+
+// [missions.recover]
+#[test]
+fn a_manual_reopen_after_a_codex_workspace_timeout_only_needs_the_follow_up() {
+    let mut bed = Bed::checked();
+    bed.hire();
+    bed.does(
+        W1,
+        Doing::Closed(How::StartTimedOut {
+            why: "Workspace timeout".into(),
+            unsent: None,
+        }),
+    );
+    bed.look();
+    bed.act(Author::Chat, tell("w1", "Include tests.")).unwrap();
+    // With no conversation, a manual reopen gives the worker its saved brief.
+    bed.does(W1, Doing::Working);
+    bed.look();
+    bed.finishes(W1, "done", "Fixed.");
+    bed.wait(30);
+    let actions = bed.todo();
+    let [Do::Type { text, .. }] = actions.as_slice() else {
+        panic!("expected only the follow-up");
+    };
+    assert_eq!(text, "Include tests.");
+}
+
+// [missions.recover]
+#[test]
 fn a_codex_workspace_timeout_before_the_first_turn_keeps_the_brief_through_a_pause() {
     let mut bed = Bed::checked();
     bed.hire();

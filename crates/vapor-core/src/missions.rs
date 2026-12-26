@@ -651,18 +651,26 @@ impl Worker {
     }
 
     /// Keeps what it was told for its next pane.
+    /// A session with no conversation starts with its saved brief if the
+    /// person reopens it. Keep later instructions separate until we open it.
     fn keep_words(&mut self) {
-        // Resume a delivered instruction in its conversation without repeating it.
-        let told = self.tell.take().filter(|t| !t.delivered).map(|t| t.text);
         if self.ran {
+            // Resume a delivered instruction in its conversation without repeating it.
+            let told = self.tell.take().filter(|t| !t.delivered).map(|t| t.text);
             let words: Vec<String> = self.say.take().into_iter().chain(told).collect();
             self.say = Some(if words.is_empty() {
                 CARRY_ON.into()
             } else {
                 words.join("\n\n")
             });
-        } else if let Some(told) = told {
-            self.brief = format!("{}\n\n{told}", self.brief);
+        } else if self.session.is_none() {
+            self.add_to_brief();
+        }
+    }
+
+    fn add_to_brief(&mut self) {
+        if let Some(told) = self.tell.take().filter(|t| !t.delivered) {
+            self.brief = format!("{}\n\n{}", self.brief, told.text);
         }
     }
 }
@@ -1602,15 +1610,16 @@ impl<'a> Work<'a> {
         let doing = session.map(|s| &s.doing);
         match &mut worker.stage {
             Stage::Queued if session.is_some_and(SeenSession::open) => {
-                // The person reopened it during the wait. Asking Rex to reopen a live
-                // session returns its ID without delivering the start prompt.
-                worker.keep_words();
-                let text = worker.say.take().unwrap_or_else(|| worker.brief.clone());
-                worker.tell = Some(Tell {
-                    text,
-                    ..Tell::default()
-                });
-                worker.owes = false;
+                // A manual resume opens a conversation without a prompt. A
+                // first start already has the brief and needs only later words.
+                if worker.ran {
+                    worker.keep_words();
+                    worker.tell = worker.say.take().map(|text| Tell {
+                        text,
+                        ..Tell::default()
+                    });
+                }
+                worker.owes = !worker.ran;
                 worker.stage = Stage::Open;
             }
             Stage::Queued | Stage::Opening { asked: false, .. } => return,
@@ -1804,6 +1813,9 @@ impl<'a> Work<'a> {
             How::Person => Why::Closed,
             How::Group => Why::Group,
             How::LaunchFailed(why) => return self.failed(i, why),
+            How::Quit if owes && worker.tell.as_ref().is_none_or(|t| t.delivered) => Why::Finished,
+            // Nothing is lost when its work was done.
+            _ if !owes && worker.tell.is_none() => Why::Finished,
             How::StartTimedOut { why, unsent } => {
                 // Registration can precede the timeout by a minute. Restore the
                 // opening's prompt before keep_words adds any later instruction.
@@ -1819,9 +1831,6 @@ impl<'a> Work<'a> {
                 }
                 return;
             }
-            How::Quit if owes && worker.tell.as_ref().is_none_or(|t| t.delivered) => Why::Finished,
-            // Nothing is lost when its work was done.
-            _ if !owes && worker.tell.is_none() => Why::Finished,
             How::Crashed(why) => return self.failed(i, why),
             // It goes on where it was, or with what it was told.
             How::Quit | How::Lost => {
@@ -2010,6 +2019,9 @@ impl<'a> Work<'a> {
                 return self.make_room();
             }
             let worker = &mut self.step.manager.workers[i];
+            if !worker.ran {
+                worker.add_to_brief();
+            }
             worker.panes += 1;
             worker.key = format!("{}-{}", self.view.mission.id, worker.name);
             if worker.panes > 1 {
@@ -2553,7 +2565,7 @@ impl<'a> Work<'a> {
     }
 }
 
-/// A startup timeout also waits on the first retry.
+/// The first retry is immediate unless a worker timed out at startup.
 fn retry_at(now: Secs, failures: u32) -> Secs {
     if failures < 2 {
         return 0;
