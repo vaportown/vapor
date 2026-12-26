@@ -684,7 +684,7 @@ fn whole<'a>(need: &Need, home: &'a Home, cx: &Cx) -> (Vec<Line>, Cow<'a, [Momen
     (lines, before, free.is_some())
 }
 
-fn item(need: &Need) -> Tap {
+pub(crate) fn item(need: &Need) -> Tap {
     Tap(format!("item {}", need.id))
 }
 

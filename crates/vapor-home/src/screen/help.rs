@@ -105,6 +105,7 @@ const PARTS: [(Which, &[Does]); 5] = [
             ("⇥", "Tab", "show only some"),
             ("⇧⇥", "Shift+Tab", "change the order"),
             ("→", "→", "show the chapters"),
+            ("↵", "Enter", "read and reply"),
         ],
     ),
     (Which::Missions, &[("→", "→", "details and actions")]),

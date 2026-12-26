@@ -1457,3 +1457,24 @@ fn field_uses_the_same_visible_conversations_as_session_search() {
     assert_eq!(result, ["resumed"]);
     assert_eq!(search(&book.state, "Upload").0.len(), 1);
 }
+
+// [sessions.chapters]
+#[test]
+fn session_detail_omits_the_missing_first_summary() {
+    let turn = DigestTurn {
+        turn: 1,
+        exchange_id: "e_000000000000000000000001".into(),
+        source_revision: "1".repeat(64),
+        revision: 1,
+        previous_revision: 0,
+        starts_chapter: true,
+        started_at_secs: 1,
+        short_turn: vapor_proto::chapters::INTERRUPTED_TURN.into(),
+        chapter_title: Some("Summary unavailable".into()),
+        chapter_so_far: "The first turn has no generated summary.".into(),
+    };
+    let story = Story(vec![Arc::new(Lane::of("conversation", vec![turn]))]);
+    assert_eq!(story.newest(), "");
+    assert_eq!(story.numbered("s").count(), 0);
+    assert!(story.find(&Query::new("unavailable"), "Session").is_none());
+}

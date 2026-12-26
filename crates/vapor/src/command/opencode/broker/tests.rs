@@ -1574,3 +1574,20 @@ fn non_curated_openrouter_models_require_manual_review_unless_auto_is_explicit()
     let explicit = super::super::effective_cloud_policy(default, &uncurated, true);
     assert!(explicit.automation.auto_approve);
 }
+
+// [prompt.models] A suggestion names one release and does not turn on automatic approval.
+#[test]
+fn glimmer_suggestion_is_pinned_and_keeps_interactive_review() {
+    let mut offer = catalog().get(MODEL).unwrap().clone();
+    offer.id = "meta/muse-glimmer-1.5".into();
+    offer.canonical = "meta/muse-glimmer-1.5-20261218".into();
+    assert_eq!(offer.reviewed().unwrap().name, "Muse Glimmer 1.5");
+    let default = SessionPolicy::default();
+    assert!(
+        !super::super::effective_cloud_policy(default, &offer, false)
+            .automation
+            .auto_approve
+    );
+    offer.canonical.push_str("-different");
+    assert!(offer.reviewed().is_none());
+}

@@ -179,7 +179,7 @@ const fn does(session: &Session) -> &'static str {
     match (session.cut_off, session.state) {
         (true, _) => "go on",
         (_, SessionState::Closed) => "open again",
-        _ => "open",
+        _ => "details",
     }
 }
 
@@ -192,13 +192,12 @@ fn around(sections: &[Section], id: &str) -> Option<String> {
         .map(|section| section.head.clone())
 }
 
-/// Opens the pane of a session, and brings a closed one back.
+/// Read a live session in place. Closed sessions keep the recovery path.
 fn open(home: &Home, id: &str) -> Did {
     match home.session(id) {
-        Some(session) if session.place == Place::Elsewhere => Did::And(Then::Say(format!(
-            "This session runs outside Rex, in {}.",
-            session.folder
-        ))),
+        Some(session) if session.state != SessionState::Closed && !session.cut_off => {
+            Did::And(Then::Detail(id.into()))
+        }
         _ => Did::And(Then::Ask(HomeRequest::Open {
             session: id.into(),
             from: None,
@@ -784,7 +783,10 @@ impl Part for Sessions {
                     "" => &c.title,
                     summary => summary,
                 });
-                (vec![whole(Tone::Dim, words)], enter("open"))
+                (
+                    vec![whole(Tone::Dim, words)],
+                    enter(home.session(id).map_or("open again", does)),
+                )
             }
             Item::Head(head) if head == GONE => {
                 (vec![whole(Tone::Dim, "Closed sessions")], enter("show"))

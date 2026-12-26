@@ -34,7 +34,7 @@ use vapor_proto::settings::Saved as SavedSettings;
 use vapor_providers::opencode::{
     allowance::Usd,
     request::{Automation, Review},
-    routing::{CONTEXT, OUTPUT, valid_model},
+    routing::{CONTEXT, GLIMMER, OUTPUT, valid_model},
     search::SearchFilter,
 };
 use wallet::Wallet;
@@ -616,11 +616,34 @@ fn describe(review: Review, automation: Automation) {
     }
 }
 
+fn manual_tools(policy: SessionPolicy) -> SessionPolicy {
+    SessionPolicy {
+        automation: Automation {
+            auto_approve: false,
+            ..policy.automation
+        },
+        approval_mode: ApprovalMode::Off,
+    }
+}
+
+fn effective_local_policy(
+    policy: SessionPolicy,
+    device: &local::Device,
+    explicit_auto: bool,
+) -> SessionPolicy {
+    if device.weights.is_glimmer_tag() && !explicit_auto {
+        manual_tools(policy)
+    } else {
+        policy
+    }
+}
+
 async fn start_local(
     root: &Path,
     pin: Option<String>,
     conversation: Option<Conversation>,
     policy: SessionPolicy,
+    explicit_auto: bool,
 ) -> Result<Option<Running>, String> {
     let Some(device) = local::select(pin.as_deref()).await? else {
         return Ok(None);
@@ -629,6 +652,7 @@ async fn start_local(
         "Ollama · {}\nOpenCode sends prompts to Ollama on this computer.\nOpenRouter does not bill local requests.",
         device.weights.id
     );
+    let policy = effective_local_policy(policy, &device, explicit_auto);
     let target = Target::Local(device);
     eprintln!(
         "Folder · {:?}",
@@ -645,21 +669,15 @@ async fn start_local(
     broker::start(profile, target, policy).await.map(Some)
 }
 
-/// Non-curated OpenRouter models get coding tools, but require interactive
-/// review in OpenCode unless the person explicitly passed `--auto`.
+/// Suggesting Glimmer in search keeps its prior requirement for interactive
+/// review unless the person explicitly passes `--auto`.
 fn effective_cloud_policy(
     policy: SessionPolicy,
     offer: &vapor_providers::opencode::routing::Offer,
     explicit_auto: bool,
 ) -> SessionPolicy {
-    if offer.reviewed().is_none() && !explicit_auto {
-        SessionPolicy {
-            automation: Automation {
-                auto_approve: false,
-                ..policy.automation
-            },
-            approval_mode: ApprovalMode::Off,
-        }
+    if !explicit_auto && (offer.reviewed().is_none() || offer.id == GLIMMER.id) {
+        manual_tools(policy)
     } else {
         policy
     }
@@ -791,7 +809,7 @@ async fn setup(
             return Ok(None);
         };
         match reply.to_ascii_lowercase().as_str() {
-            "l" => return start_local(root, None, conversation, policy).await,
+            "l" => return start_local(root, None, conversation, policy, explicit_auto).await,
             "o" => break,
             "" | "q" => return Ok(None),
             _ => eprintln!("Choose l for Ollama, o for OpenRouter, or q to cancel."),
@@ -1032,7 +1050,14 @@ async fn personal(
                 flags,
                 saved_options,
             );
-            return start_local(root, model, conversation, policy).await;
+            return start_local(
+                root,
+                model,
+                conversation,
+                policy,
+                flags.approvals == Some(ApprovalMode::Auto),
+            )
+            .await;
         }
         Action::Start {
             model: None,

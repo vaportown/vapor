@@ -61,6 +61,7 @@ impl Screen {
             && !self.missed
             && self.held.is_empty()
             && self.help.is_none()
+            && !self.replies.open()
             && !self.reviewing()
             && self.paste_notice.is_none()
             && !self.searching
