@@ -22,15 +22,15 @@ def evaluate(sample, snapshot, queries, helper):
     print("Index", index.model or "text only", len(index.rows), "records,",
           round((time.perf_counter() - started) * 1000, 1), "ms")
     by_id = {r["id"]: r for r in index.rows}
-    methods = ["literal", "tokens", "topics"] + (["hybrid"] if index.model else [])
+    methods = ["literal", "ask", "tokens", "topics"] + (["hybrid"] if index.model else [])
     scores, timings = defaultdict(list), defaultdict(list)
     for case in queries:
         q, topic = case["q"], case["expected"]
         group = ("holdout" if case.get("holdout") else "development", case["category"])
         for method in methods:
             started = time.perf_counter()
-            if method == "literal":
-                rows = sample.run("find", q)["entries"]
+            if method in ("literal", "ask"):
+                rows = sample.run("find" if method == "literal" else "ask", q)["entries"]
             else:
                 result = index.search(q, at, strategy=method)
                 if method == "hybrid" and result["mode"] != "hybrid":
@@ -50,5 +50,5 @@ def evaluate(sample, snapshot, queries, helper):
             ranks = scores[(key, method)]
             counts.append(f"{ranks.count(1)}/{sum(r <= 3 for r in ranks)}/{len(ranks)}".ljust(12))
         print(" ".join(key).ljust(27), *counts)
-    print("Literal includes CLI startup. Other searches use the in-memory index.")
+    print("Literal and ask include CLI startup. Other searches use the in-memory index.")
     print("Median ms".ljust(27), *(f"{median(timings[m]):.2f}".ljust(12) for m in methods))

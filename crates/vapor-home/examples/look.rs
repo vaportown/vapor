@@ -46,7 +46,7 @@ use vapor_proto::views::{Edit, Subject, Submission, View};
 const SPEAK: &str = "down down right right right f2";
 
 const HELP: &str = "look [--width N] [--height N] [--dark | --light] [--plain] [--color]
-     [--frame N] [--state busy|view|proposal|widgets|activity|projects|team|nine|evening|answered|one|many|crowd|stopped|old-daemon|rough|morning|quiet|low]
+     [--frame N] [--state busy|view|proposal|widgets|activity|projects|team|nine|evening|answered|one|many|crowd|stopped|old-daemon|rough|morning|quiet|awake|unlocked|low]
      [--state careful|queue|needs|twenty|long-request|spoken|download|offline|prompt]
      [--state started|uncounted|voice|voice-paused|voice-asks|voice-denied|used-up|instead]
      [--state first-run|sign-in|no-rex|defaults|key|remote-control]
@@ -139,6 +139,7 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         ("activity", "activity", "", "", ""),
         ("projects", "projects", "", "", ""),
         ("quiet", "quiet", "", "", ""),
+        ("unlocked", "unlocked", "", "", ""),
         ("keys", "busy", "", "down ?", ""),
         ("issue", "quiet", "", "? ctrl+b", ""),
         ("first-run", "first-run", "", "", ""),
@@ -165,6 +166,7 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         ("activity", "activity", "", "", ""),
         ("projects", "projects", "", "", ""),
         ("quiet", "quiet", "", "", ""),
+        ("unlocked", "unlocked", "", "", ""),
         ("many", "many", "", "", ""),
         ("morning", "morning", "", "", ""),
         ("rough", "rough", "", "", ""),
@@ -557,7 +559,7 @@ impl Shot {
             "used-up" => (full(None), ""),
             "instead" => (full(Some(Family::Astra)), ""),
             "careful" => (sample::careful(), ""),
-            "quiet" | "key" | "remote-control" => (sample::quiet(), ""),
+            "quiet" | "awake" | "unlocked" | "key" | "remote-control" => (sample::quiet(), ""),
             "first-run" | "sign-in" | "no-rex" => (sample::first_run(), ""),
             "defaults" => (sample::defaults(), ""),
             "update" => {
@@ -567,6 +569,15 @@ impl Shot {
             }
             other => return Err(format!("There is no state {other}.\n{HELP}").into()),
         };
+        if self.state != "old-daemon" {
+            use vapor_proto::home::{WakeMode, WakeSupport};
+            home.wake.support = WakeSupport::Display;
+            home.wake.mode = match self.state.as_str() {
+                "unlocked" => WakeMode::Unlocked,
+                "awake" => WakeMode::Awake,
+                _ => WakeMode::Automatic,
+            };
+        }
         // Use the same files an author gets with vapor view sample. Replay the screen's
         // own navigation and answer its read from memory, without contacting a daemon.
         let mut view = View::default();
@@ -630,9 +641,11 @@ impl Shot {
             screen.daemon(FromDaemon::Offline { words, stuck: true }, 1_000);
         }
         // Long enough after each other that no key counts as a repeat.
+        screen.frame();
         let mut ms = 10_000;
         let mut give = |screen: &mut Screen, input| {
             screen.input(input, ms);
+            screen.frame();
             ms += 1_000;
         };
         let text = self.text.as_deref().unwrap_or(text);

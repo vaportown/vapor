@@ -5,6 +5,8 @@
 //! The writer checks both under SQLite's write lock. A reader can ask what was
 //! current before a given time, even after a decision changed or work ended.
 
+mod suggest;
+
 use crate::{
     VaporStore,
     sqlite_ffi::{SqlRow, SqlVal, SqliteConn},
@@ -226,6 +228,11 @@ impl VaporStore {
 
     pub fn field_read(&self, project: &str, q: &Query, now: u64) -> Result<FieldPage, String> {
         q.check()?;
+        if q.suggest {
+            return self.lock().conn.with_snapshot(|conn| {
+                suggest::suggestions(conn, project, q, project_time(conn, project, now)?)
+            });
+        }
         // An ordered index can look cheaper to SQLite than finding a single
         // file and sorting its matches, especially on a fresh database without
         // statistics. Keep exact lookups proportional to their own records.

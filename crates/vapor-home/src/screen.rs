@@ -18,7 +18,7 @@ use crate::view::{
     CHOICE, Code, Cx, Did, Foot, Form, From, HEAD, Head, Key, LIST, Line, Part, Piece, Then, Tiles,
     Tone, Which, cut, wrap,
 };
-use crate::{first_run, missions, prompt, queue, sessions, usage};
+use crate::{controls, first_run, missions, prompt, queue, sessions, usage};
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use vapor_proto::home::{
@@ -522,8 +522,11 @@ impl Screen {
         let live = std::mem::take(&mut self.home.live);
         let mut home = self.known.then(|| self.home.clone());
         (self.home.recent, self.home.live) = (recent, live);
-        // So does a command that a client wants to run, because it can hold a password. The
-        // line of the session that waits may say it, too. The daemon sends both again.
+        if let Some(home) = &mut home {
+            // Only a live feed can say which requests the service holds.
+            home.wake = Default::default();
+        }
+        // A command can hold a password. The line of the session that waits may say it, too.
         for need in home.iter_mut().flat_map(|home| &mut home.needs) {
             if need.kind == NeedKind::Permission {
                 (need.text, need.detail) = (String::new(), None);
@@ -1154,8 +1157,30 @@ impl Screen {
             return;
         }
         if self.foot_rows > 1 {
-            let (which, rule) =
-                hidden.map_or((Which::Prompt, Line::blank()), |l| (Which::Queue, l));
+            let reserved = hidden.as_ref().map_or(0, |count| {
+                count.right.iter().map(Piece::width).sum::<usize>() + 3
+            });
+            let room = margins.rule().len().saturating_sub(reserved) as u16;
+            let detail =
+                self.open.is_some() || self.board || self.help.is_some() || self.tab == Some(which);
+            let controls = if detail {
+                self.frame.pages.and_then(|pages| pages.controls(room))
+            } else if self.known && self.connected() && !self.starting() {
+                controls::wake(self.home.wake, room)
+            } else {
+                None
+            };
+            let mut rule = controls.unwrap_or_default();
+            let which = if let Some(count) = hidden {
+                rule.right = count.right;
+                rule.tap = count.tap;
+                if rule.key.is_empty() {
+                    rule.key = HIDDEN_COUNT.into();
+                }
+                Which::Queue
+            } else {
+                Which::Prompt
+            };
             let form = Form::Rule;
             let rule = (which, Line { form, ..rule });
             self.frame.foot(Region::Main, margins, last - 1, rule);
@@ -1808,6 +1833,30 @@ impl Screen {
     }
 
     fn key(&mut self, key: Key, arrived: u64) {
+        if key.code == Code::F12 && !key.alt && !key.ctrl {
+            let action = if key.shift {
+                controls::UNLOCKED
+            } else {
+                controls::AWAKE
+            };
+            // Use the same visible control, target, and guard as a tap.
+            if let Some((col, row)) = self
+                .frame
+                .rows
+                .iter()
+                .filter(|row| row.form == Form::Rule)
+                .find_map(|row| {
+                    let spot = row
+                        .spots
+                        .iter()
+                        .find(|s| s.tap.as_ref().is_some_and(|tap| tap.0 == action))?;
+                    Some((spot.x, row.y))
+                })
+            {
+                self.tap(col, row, arrived);
+            }
+            return;
+        }
         let plain = key == Key::plain(key.code);
         let hidden = self.hidden_request().is_some();
         let pointed = self.side.pointed.take();
@@ -1852,6 +1901,30 @@ impl Screen {
         } else {
             self.focus
         };
+        if plain
+            && free[0]
+            && self.frame.pages.is_some()
+            && self.frame.target().is_none()
+            && matches!(
+                key.code,
+                Code::Up | Code::Down | Code::PageUp | Code::PageDown
+            )
+        {
+            let down = matches!(key.code, Code::Down | Code::PageDown);
+            let cx = self.cx(which);
+            // A pinned title or note can stand between the edge and the request.
+            let mut rows = self.targets.visible(which);
+            let part = &mut self.parts[which as usize];
+            let resume = |(name, nth)| part.resume_page(name, nth, down, &cx);
+            let resumed = if down {
+                rows.rev().any(resume)
+            } else {
+                rows.any(resume)
+            };
+            if resumed {
+                return;
+            }
+        }
         if plain && which == Which::Sessions && self.has_tiles() && self.walk(key.code) {
             return;
         }
@@ -2117,6 +2190,30 @@ impl Screen {
         let Some(row) = now.map(|at| &self.frame.rows[at]) else {
             return;
         };
+        if row.form == Form::Rule && row.key.starts_with("wake-") && hit.tap.0 != HIDDEN_COUNT {
+            if settled
+                && !again
+                && self.connected()
+                && !self
+                    .asked
+                    .values()
+                    .any(|a| matches!(a.request, HomeRequest::SetWake { .. }))
+                && let Some(request) = controls::wake_request(self.home.wake, &hit.tap.0)
+            {
+                self.ask(Which::Prompt, request);
+            }
+            return;
+        }
+        if row.form == Form::Rule && row.key == controls::PAGES && hit.tap.0 != HIDDEN_COUNT {
+            if settled
+                && !again
+                && let Some(pages) = self.frame.pages
+            {
+                self.hush();
+                pages.go(&mut self.scroll, &hit.tap.0);
+            }
+            return;
+        }
         if row.form == Form::Foot && row.key == tabs::KEY {
             if settled && !again {
                 self.switch_tab(&hit.tap.0);
@@ -2125,7 +2222,7 @@ impl Screen {
         }
         let (region, cut, whole) = (row.region, row.cut, row.tap.clone());
         let unread = row.is_unread();
-        let count = hit.which == Which::Queue && row.key == HIDDEN_COUNT;
+        let count = hit.which == Which::Queue && hit.tap.0 == HIDDEN_COUNT;
         let lists =
             region == Region::Main && hit.which != Which::Prompt && !count && !row.key.is_empty();
         let mut item = self.frame.rows.iter().filter(|r| r.item() == row.item());
@@ -2269,6 +2366,9 @@ impl Screen {
             FromDaemon::Offline { words, stuck } => {
                 self.replies.disconnected();
                 self.idle.cancel();
+                // A wake request belongs to that service. A fresh feed owns the switches.
+                self.asked
+                    .retain(|_, asked| !matches!(asked.request, HomeRequest::SetWake { .. }));
                 let waits = match self.away.take() {
                     Some(away) => away.say_at,
                     None => Some(ms + PATIENCE),
@@ -2414,6 +2514,26 @@ impl Screen {
         }
         if let HomeRequest::ShowNeed { need, seen, .. } = &request {
             self.need_shown(number, need, seen, reply);
+            return;
+        }
+        if let HomeRequest::SetWake { to, .. } = &request {
+            use vapor_proto::home::WakeMode;
+            let words = match reply {
+                HomeReply::Refused { say, .. } => say,
+                HomeReply::Done => match to {
+                    WakeMode::Automatic => "Vapor keeps this computer awake during work.".into(),
+                    WakeMode::Awake => {
+                        "Awake until the service restarts. The display can sleep.".into()
+                    }
+                    WakeMode::Unlocked => {
+                        "The display stays on while idle. Your Mac can lock for other reasons."
+                            .into()
+                    }
+                },
+                _ => "Check the Keep awake switch and try again.".into(),
+            };
+            self.say(words, Some(Since::Pending));
+            self.stale = true;
             return;
         }
         if let HomeRequest::Start { key, .. } = &request
@@ -2649,6 +2769,7 @@ fn only_words(from: &FromDaemon) -> bool {
         closed: None,
         recently_closed: None,
         settings: None,
+        wake: None,
         needs: None,
         missions: None,
         views: None,

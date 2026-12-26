@@ -147,16 +147,39 @@ fn exit_key(session: &SessionId, pid: u32) -> String {
     format!("exit-{pid}-{}", crate::rex_recovery::reference(session))
 }
 
-/// Leave only the exit code when the daemon couldn't confirm the final report.
-/// No lock or flush is needed: the daemon reads it after this process exits.
+/// Leave the exit code when the daemon couldn't confirm the final report.
 pub fn record_exit(home: &Path, session: &SessionId, pid: u32, code: i32) -> io::Result<()> {
+    write_exit(home, session, pid, &format!("exit {code}\n"))
+}
+
+const WORKSPACE_TIMEOUT: &str = "exit 1 codex-workspace-timeout\n";
+
+/// Save the cause before reporting the exit. The fallback uses Create::New too,
+/// so a lost reply cannot replace the cause with a bare exit code.
+pub fn record_workspace_timeout(home: &Path, session: &SessionId, pid: u32) -> io::Result<()> {
+    write_exit(home, session, pid, WORKSPACE_TIMEOUT)
+}
+
+fn write_exit(home: &Path, session: &SessionId, pid: u32, mark: &str) -> io::Result<()> {
     let receipt = path(home, &exit_key(session, pid))?;
     private_file::create_dir(&starts(home), true)?;
-    private_file::open(&receipt, Create::New)?.write_all(format!("exit {code}\n").as_bytes())
+    private_file::open(&receipt, Create::New)?.write_all(mark.as_bytes())
 }
 
 /// A partial write must never turn a failed exit into a successful one.
 pub fn exit_code(home: &Path, session: &SessionId, pid: u32) -> Option<i32> {
+    let mark = read_exit(home, session, pid)?;
+    if mark == WORKSPACE_TIMEOUT {
+        return Some(1);
+    }
+    mark.strip_prefix("exit ")?.strip_suffix('\n')?.parse().ok()
+}
+
+pub fn workspace_timed_out(home: &Path, session: &SessionId, pid: u32) -> bool {
+    read_exit(home, session, pid).as_deref() == Some(WORKSPACE_TIMEOUT)
+}
+
+fn read_exit(home: &Path, session: &SessionId, pid: u32) -> Option<String> {
     let receipt = path(home, &exit_key(session, pid)).ok()?;
     let file = private_file::open_regular(&receipt).ok()?;
     if !private_file::owned_private_regular(&file).ok()? {
@@ -164,7 +187,7 @@ pub fn exit_code(home: &Path, session: &SessionId, pid: u32) -> Option<i32> {
     }
     let mut mark = String::new();
     file.take(LONGEST).read_to_string(&mut mark).ok()?;
-    mark.strip_prefix("exit ")?.strip_suffix('\n')?.parse().ok()
+    Some(mark)
 }
 
 /// Closing the file would release it too, but not at once: a program that the daemon starts
@@ -280,6 +303,30 @@ mod tests {
 
     fn temporary(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("vapor-{name}-{:032x}", rand::random::<u128>()))
+    }
+
+    #[test]
+    fn a_codex_workspace_timeout_is_a_failed_exit_even_after_an_outage() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let session = SessionId::new(12, 100);
+        let receipt = path(home, &exit_key(&session, 12)).unwrap();
+        record_exit(home, &session, 12, 1).unwrap();
+        for mark in [
+            "exit 1 codex-workspace-timeout",
+            "exit 0 codex-workspace-timeout\n",
+        ] {
+            fs::write(&receipt, mark).unwrap();
+            assert_eq!(exit_code(home, &session, 12), None);
+            assert!(!workspace_timed_out(home, &session, 12));
+        }
+        fs::remove_file(receipt).unwrap();
+        record_workspace_timeout(home, &session, 12).unwrap();
+        assert!(record_exit(home, &session, 12, 1).is_err());
+        assert!(workspace_timed_out(home, &session, 12));
+        assert_eq!(exit_code(home, &session, 12), Some(1));
+        assert_eq!(exit_code(home, &session, 13), None);
+        assert!(!workspace_timed_out(home, &session, 13));
     }
 
     #[test]

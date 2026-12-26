@@ -59,6 +59,9 @@ pub struct Draft {
 #[serde(default, deny_unknown_fields)]
 pub struct Query {
     pub words: String,
+    /// Rank current decisions by the question in words, without citations from chapters.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub suggest: bool,
     pub kind: Option<Kind>,
     pub topic: Option<String>,
     pub file: Option<String>,
@@ -209,6 +212,20 @@ impl Query {
             || self.session.as_deref().is_some_and(|s| !line(s, 256))
         {
             return Err("Use up to 512 bytes of search text and a session ID of up to 256 bytes.");
+        }
+        if self.suggest
+            && (self.words.is_empty()
+                || self.history
+                || self.chapters
+                || self.page != 0
+                || self.kind != Some(Kind::Decision)
+                || self.since != 0
+                || self.until.is_some()
+                || self.session.is_some()
+                || self.topic.is_some()
+                || self.source.is_some())
+        {
+            return Err("Give a question and, optionally, a project file.");
         }
         if self.since > i64::MAX as u64
             || self.until.is_some_and(|n| n <= self.since || !valid_id(n))

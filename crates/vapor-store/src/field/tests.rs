@@ -388,3 +388,91 @@ fn opening_a_busy_board_preserves_priority_and_the_next_page() {
         assert_eq!(read(q).entries, from_ref(&notes[0]));
     }
 }
+
+// [field.project] A question may match an old rule, a note, and an unrelated
+// project's answer. Only a current decision in this project is eligible.
+#[test]
+fn field_questions_rank_decisions_across_pages_and_keep_their_source() {
+    let db = VaporStore::open_in_memory("host").unwrap();
+    let put = |project, draft: &Draft| db.field_write(project, None, draft, || 42).unwrap();
+    let old = put(
+        "app",
+        &draft(Decision, "Discard unfinished downloads immediately."),
+    );
+    let mut rule = draft(
+        Decision,
+        "When can downloads resume? Check the server offset.",
+    );
+    rule.replaces = Some(old.id);
+    rule.source = Some("https://example.org/downloads".into());
+    let current = put("app", &rule);
+    put(
+        "app",
+        &draft(Note, "Discard unfinished downloads immediately."),
+    );
+    put(
+        "other",
+        &draft(Decision, "Discard unfinished downloads immediately."),
+    );
+    for n in 0..270 {
+        let mut other = draft(Decision, "Resume downloads after a network outage.");
+        other.topic = format!("download.{n}");
+        other.file = Some("src/network.rs".into());
+        put("app", &other);
+    }
+    let query = |text: &str, path: Option<&str>| Query {
+        suggest: true,
+        kind: Some(Decision),
+        words: text.to_owned(),
+        file: path.map(String::from),
+        ..Query::default()
+    };
+    let read = |q: Query| db.field_read("app", &q, 40).unwrap().entries;
+    let mut q = query("How can downloads resume after checking the offset?", None);
+    let ranked = read(q.clone());
+    assert_eq!(ranked.first(), Some(&current));
+    assert_eq!(ranked.len(), 3);
+    assert!(ranked[1].id > ranked[2].id);
+    q.file = current.draft.file.clone();
+    assert_eq!(read(q.clone()), [current]);
+    q.history = true;
+    assert!(db.field_read("app", &q, 50).is_err());
+    for question in [
+        "discard unfinished",
+        "When is dinner?",
+        "?",
+        "What color are downloads?",
+    ] {
+        assert!(read(query(question, None)).is_empty(), "{question}");
+    }
+    assert!(read(query("downloads resume", Some("other.rs"))).is_empty());
+    assert_eq!(
+        read(query("resume downloads", Some("src/network.rs"))).len(),
+        3
+    );
+}
+
+// [field.project]
+#[test]
+fn field_questions_prefer_the_authored_question_and_exact_topic() {
+    let db = VaporStore::open_in_memory("host").unwrap();
+    let add = |rule: &Draft| db.field_write("app", None, rule, || 42).unwrap();
+    let answer = add(&draft(
+        Decision,
+        "When should uploads retry? Wait for the lock.",
+    ));
+    for n in 0..4 {
+        let mut other = draft(Decision, "Count parser retries when uploads retry.");
+        other.topic = format!("stats.{n}");
+        add(&other);
+    }
+    for text in ["When should uploads retry?", "parser.retries"] {
+        let q = Query {
+            suggest: true,
+            kind: Some(Decision),
+            words: text.into(),
+            ..Query::default()
+        };
+        assert_eq!(db.field_read("app", &q, 42).unwrap().entries[0], answer);
+    }
+}
