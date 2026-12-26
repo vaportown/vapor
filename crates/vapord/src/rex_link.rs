@@ -45,6 +45,9 @@ const OPEN: Duration = Duration::from_secs(20);
 /// How long a request waits for a connection that is on its way.
 const SOON: Duration = Duration::from_secs(3);
 
+/// How long a failed start or an opening with no session stays readable.
+pub(crate) const KEEP_ERROR_SECS: u64 = 5 * 60;
+
 /// A pane that Rex reported.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Pane {
@@ -96,7 +99,7 @@ pub(crate) struct NewPane {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Closes {
-    /// An error that ends a client stays readable.
+    /// Vapor keeps errors readable and collects the pane after the session ends.
     Never,
     /// Nobody needs the pane of a finished sign-in. Why one failed stays readable.
     AfterSuccess,
@@ -449,6 +452,51 @@ pub(crate) async fn close(state: &DaemonState, block: &str) -> Result<Closing, N
     }
 }
 
+/// Only the program's exit, confirmed in Rex at the point of close, can free
+/// this block. Leave the group in place for the next start.
+pub(crate) async fn close_ended(state: &DaemonState, pane: &Pane) {
+    let ask = json!({"group": pane.group, "block": pane.block, "ended_only": true});
+    // An unanswered close is retried only if Rex reports the block again.
+    let _ = state.rex_link().ask(JUMP, "close", ask).await;
+}
+
+/// Take a single connected snapshot. An opening can precede its first layout.
+/// Forget old receipts for absent blocks, including ones closed while offline.
+pub(crate) fn session_panes(
+    state: &DaemonState,
+    at: u64,
+) -> Option<(Arc<Layout>, HashMap<String, String>)> {
+    let link = state.rex_link();
+    if status(state) != Rex::Connected {
+        return None;
+    }
+    let mut now = link.now();
+    if now.commands.is_none() || now.waiting.contains_key(&0) {
+        return None;
+    }
+    let layout = now.layout.clone()?;
+    let visible: std::collections::HashSet<_> = layout.panes.iter().map(|p| &p.block).collect();
+    let panes = &mut now.marks.session_panes;
+    let before = panes.len();
+    let mut owned = HashMap::new();
+    panes.retain(|block, (group, opened)| {
+        if at.saturating_sub(*opened) < KEEP_ERROR_SECS {
+            return true;
+        }
+        if !visible.contains(block) {
+            return false;
+        }
+        owned.insert(block.clone(), group.clone());
+        true
+    });
+    if panes.len() != before
+        && let Err(error) = now.marks.write(&marks_file(&state.effective_home_dir()))
+    {
+        eprintln!("vapord: could not save Rex pane IDs: {error}");
+    }
+    Some((layout, owned))
+}
+
 /// Writes a label. Rex leaves it alone while a program other than `pid` is in front.
 pub(crate) async fn write_label(state: &DaemonState, block: &str, pid: u32, change: &Relabel) {
     let layout = layout(state).unwrap_or_default();
@@ -631,7 +679,7 @@ impl Now {
     /// Ends a script that has kept somebody waiting for too long.
     fn check(&mut self) {
         let now = time::Instant::now();
-        // A slow automatic switch never interrupts the shared connection.
+        // A slow automatic switch or cleanup never interrupts the shared connection.
         self.waiting
             .retain(|_, w| !w.optional || (w.until > now && !w.tell.is_closed()));
         if self.waiting.values().any(|w| w.until <= now) {
@@ -688,7 +736,7 @@ impl Link {
         let now = &mut *self.now();
         // Whoever asked last may have stopped waiting.
         now.check();
-        let optional = run == "review";
+        let optional = run == "review" || (run == "close" && ask["ended_only"] == true);
         if optional && !now.waiting.is_empty() {
             return Err(Miss::Unsent);
         }
@@ -806,6 +854,9 @@ struct Marks {
     pane: Made,
     /// The pane of the last sign-in for each login, after the start of the Rex that has it.
     sign_ins: HashMap<String, (Option<u64>, String)>,
+    /// The original group and opening time of each session block. A retry
+    /// can replace a task's block, and a typed command may leave no task.
+    session_panes: HashMap<String, (String, u64)>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -891,10 +942,17 @@ struct Said {
     /// Rex has finished the one-time label update for this group.
     labeled: Option<String>,
     layout: Option<Seen>,
+    session_pane: Option<SessionPane>,
     /// The command that `done` or `no` answers.
     to: Option<u64>,
     done: Option<Value>,
     no: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SessionPane {
+    group: String,
+    block: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1200,6 +1258,16 @@ fn heard(state: &DaemonState, said: Said, ended: &mut Ended) {
         link.now().started = up.started.as_deref().and_then(parse_rfc3339_to_unix_secs);
     }
     ended.too_old |= said.too_old;
+    if let Some(pane) = said.session_pane
+        && !pane.group.is_empty()
+        && !pane.block.is_empty()
+    {
+        link.mark(&marks_file(&state.effective_home_dir()), |marks| {
+            marks
+                .session_panes
+                .insert(pane.block, (pane.group, DaemonState::now_secs()));
+        });
+    }
     if let Some(id) = said.labeled {
         link.mark(&marks_file(&state.effective_home_dir()), |marks| {
             if let Some(kind) = marks.kind(&id) {
