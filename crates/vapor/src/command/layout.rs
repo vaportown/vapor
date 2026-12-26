@@ -11,7 +11,7 @@ use vapor_home::link::FromDaemon;
 use vapor_home::sample;
 use vapor_home::screen::{self, Screen};
 use vapor_home::view::{Code, Key};
-use vapor_proto::home::HomeEvent;
+use vapor_proto::home::{Home, HomeEvent};
 
 const HELP: &str = "\
 Preview the session list before changing it.
@@ -130,12 +130,12 @@ struct Comparison {
 
 // [screen.widths]
 fn compare(
+    home: &Home,
     choice: Style,
     (columns, rows): (u16, u16),
     search: bool,
     keep_model: bool,
 ) -> Comparison {
-    let home = sample::busy();
     let mut screen = Screen::new(screen::parts(), None, None);
     screen.clock(sample::NOW, 0);
     screen.resize(columns, rows);
@@ -152,7 +152,7 @@ fn compare(
     }
     let before = screen.frame();
     let mut after = before.clone();
-    let report = appearance::fit(&mut after, &home, choice, keep_model);
+    let report = appearance::fit(&mut after, home, choice, keep_model);
     let mut behavior_unchanged = report.safe && appearance::same_behavior(before, &after);
     let changes = report
         .changes
@@ -252,9 +252,13 @@ pub(super) fn run(args: &[String]) -> Result<i32, String> {
             search,
             keep_model,
         } => {
+            let home = match crate::embedded_text::session_sample() {
+                Ok(home) => home,
+                Err(reason) => return reject(json, &reason),
+            };
             let samples = sizes
                 .into_iter()
-                .map(|size| compare(choice, size, search, keep_model))
+                .map(|size| compare(&home, choice, size, search, keep_model))
                 .collect::<Vec<_>>();
             let ok = samples.iter().all(|sample| sample.behavior_unchanged);
             if json {
@@ -345,7 +349,8 @@ mod tests {
     }
     #[test]
     fn sample_changes_the_label_without_redirecting_a_tap() {
-        let checks = compare(Style::Checks, (144, 40), false, false);
+        let home = crate::embedded_text::session_sample().unwrap();
+        let checks = compare(&home, Style::Checks, (144, 40), false, false);
         assert!(checks.behavior_unchanged);
         assert!(
             checks
@@ -353,10 +358,10 @@ mod tests {
                 .iter()
                 .any(|r| r.session == "s2" && r.after == "2/7")
         );
-        let pr = compare(Style::Pull, (60, 30), false, false);
+        let pr = compare(&home, Style::Pull, (60, 30), false, false);
         assert!(pr.behavior_unchanged);
         assert!(pr.changes.iter().any(|r| r.after == "#418"));
-        let search = compare(Style::Pull, (144, 40), true, false);
+        let search = compare(&home, Style::Pull, (144, 40), true, false);
         assert!(search.behavior_unchanged);
         assert!(
             search
@@ -367,9 +372,10 @@ mod tests {
     }
     #[test]
     fn optional_model_can_be_kept_at_both_sizes() {
-        let narrow = compare(Style::Checks, (60, 30), false, true);
+        let home = crate::embedded_text::session_sample().unwrap();
+        let narrow = compare(&home, Style::Checks, (60, 30), false, true);
         assert_eq!((narrow.hidden, narrow.models_replaced), (1, 0));
-        let wide = compare(Style::Checks, (144, 40), false, true);
+        let wide = compare(&home, Style::Checks, (144, 40), false, true);
         assert_eq!((wide.shown, wide.models_replaced), (1, 0));
         assert!(narrow.behavior_unchanged && wide.behavior_unchanged);
     }

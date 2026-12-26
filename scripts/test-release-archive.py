@@ -85,6 +85,20 @@ with tempfile.TemporaryDirectory(prefix="vapor-release-", dir="/tmp") as tempora
     expected_help = Path("crates/vapor/tests/golden/help.txt").read_text().replace("{VERSION}", tag[1:], 1)
     actual_help = subprocess.check_output([executables[0], "--help"], text=True, timeout=10)
     assert actual_help == expected_help, "the packaged CLI commands differ from this checkout"
+    # Exercise the compressed fixture through the installed multicall binary.
+    # The desktop guide shows replacement, no room, and unused space in order.
+    preview = json.loads(subprocess.check_output([
+        executables[0], "layout", "preview", "checks", "--json",
+        "--size", "60x30", "--size", "92x30", "--size", "144x40",
+    ], timeout=10))
+    assert preview["version"] == 1 and preview["ok"] and not preview["applied"]
+    assert preview["source"] == "sample" and all(s["behavior_unchanged"] for s in preview["samples"])
+    narrow, split, wide = preview["samples"]
+    assert narrow["models_replaced"] == 1 and split["hidden"] == 1 and not split["changes"]
+    for frame, before in ((narrow, "Opus"), (wide, None)):
+        change, = frame["changes"]
+        assert change["session"] == change["tap_session"] == "s2"
+        assert change["before"] == before and change["after"] == "2/7"
     subprocess.run([sys.executable, "scripts/test-install-managed.py", executables[0], tag[1:]],
                    check=True, timeout=45)
     if target == "x86_64-unknown-linux-gnu":

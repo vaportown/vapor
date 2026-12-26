@@ -1594,6 +1594,19 @@ impl Screen {
         self.idle.input(&input);
         if !self.reviewing() {
             self.tell_in_view(arrived);
+        } else if self.words_due.is_some()
+            && matches!(
+                input,
+                Input::Tap { .. }
+                    | Input::Key(Key {
+                        code: Code::Enter,
+                        ..
+                    })
+            )
+        {
+            // Live counts enter Home before their paced repaint. Compare the
+            // pending value first so a changed review must be shown again.
+            (self.by_daemon, self.stale) = (true, true);
         }
         // Keys that arrive together each act on what the one before them did.
         self.catch_up();

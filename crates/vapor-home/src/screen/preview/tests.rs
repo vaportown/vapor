@@ -361,3 +361,49 @@ fn samples_distinguish_a_model_hidden_by_the_layout_from_one_hidden_by_the_width
         );
     }
 }
+
+// [screen.guard] [screen.widths]
+#[test]
+fn a_count_waiting_for_the_next_refresh_must_be_seen_before_acceptance() {
+    for click in [false, true] {
+        for changed in [false, true] {
+            let mut s = busy(60, 30);
+            step(&mut s, ctrl('o'), 1000);
+            let update = |version, passed| {
+                FromDaemon::Event(HomeEvent::Change(Box::new(HomeChange {
+                    version,
+                    live: vec![Now {
+                        id: "s2".into(),
+                        live: vec![Live::Pull {
+                            number: 418,
+                            state: PullState::Checking,
+                            checks: 7,
+                            passed,
+                        }],
+                    }],
+                    ..HomeChange::default()
+                })))
+            };
+            // The first delivery starts the word pacing timer without changing the review.
+            s.daemon(update(2, 2), 2000);
+            assert!(draw(&mut s).contains("Opus → 2/7"));
+            s.daemon(update(3, if changed { 4 } else { 2 }), 2050);
+            assert!(s.words_due.is_some());
+            let apply = if click {
+                tap(&s, "apply")
+            } else {
+                key(Code::Enter)
+            };
+            let drawn = step(&mut s, apply.clone(), 2060);
+            if changed {
+                assert!(s.reviewing(), "accepted an unseen value on click={click}");
+                assert!(s.take_layout().is_none());
+                assert!(drawn.contains("Opus → 4/7"), "{drawn}");
+                step(&mut s, apply.clone(), 2459);
+                assert!(s.reviewing());
+                step(&mut s, apply, 2460);
+            }
+            assert_eq!(s.take_layout(), Some((Style::Checks, false)));
+        }
+    }
+}
