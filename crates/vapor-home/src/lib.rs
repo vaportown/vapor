@@ -10,6 +10,7 @@
 pub mod bug;
 pub mod link;
 pub mod view;
+pub mod views;
 
 // The screen: what it shows, and what each key does.
 pub mod appearance;

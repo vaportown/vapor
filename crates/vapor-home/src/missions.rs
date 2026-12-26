@@ -89,6 +89,7 @@ enum Row {
 enum Action {
     #[default]
     Open,
+    View,
     Set(MissionAct),
 }
 
@@ -96,6 +97,7 @@ impl Action {
     const fn word(self) -> &'static str {
         match self {
             Self::Open => " Open chat ",
+            Self::View => " View ",
             Self::Set(MissionAct::Pause) => " Pause ",
             // Opening an archived mission brings it back paused, and this one lets it go on.
             Self::Set(MissionAct::Resume | MissionAct::Reopen) => " Resume ",
@@ -130,15 +132,25 @@ impl Action {
         }
     }
 
+    fn available(mission: &Mission, home: &Home) -> impl Iterator<Item = Self> {
+        let view = home.views.iter().any(
+            |c| matches!(&c.subject,vapor_proto::views::Subject::Mission(id) if id==&mission.id),
+        );
+        Self::of(mission)
+            .iter()
+            .copied()
+            .chain(view.then_some(Self::View))
+    }
+
     /// Where the highlight is once the mission has this state. Pausing and resuming are one
     /// switch. It never moves from one action to another one that stands in the same place.
-    fn after(self, mission: &Mission) -> Self {
+    fn after(self, mission: &Mission, home: &Home) -> Self {
         let turned = match self {
             Self::Set(MissionAct::Pause) => Self::Set(MissionAct::Resume),
             Self::Set(MissionAct::Resume) => Self::Set(MissionAct::Pause),
             other => other,
         };
-        let there = |action: &Self| Self::of(mission).contains(action);
+        let there = |action: &Self| Self::available(mission, home).any(|a| a == *action);
         [self, turned].into_iter().find(there).unwrap_or_default()
     }
 }
@@ -824,17 +836,17 @@ impl Missions {
             let text = Piece::new(voice(entry), one_line(&entry.text));
             lines.push(under(vec![Piece::new(Tone::Dim, head), text]));
         }
-        lines.extend(self.actions(mission, width, cx));
+        lines.extend(self.actions(mission, width, cx, home));
         lines
     }
 
     /// The pills, in as many rows as they need.
-    fn actions(&self, mission: &Mission, width: usize, cx: &Cx) -> Vec<Line> {
+    fn actions(&self, mission: &Mission, width: usize, cx: &Cx, home: &Home) -> Vec<Line> {
         let id = mission.id.as_str();
         let marked = cx.focused && self.at == Row::Mission(id.into());
         let mut rows: Vec<Vec<Piece>> = Vec::new();
-        for (nth, action) in Action::of(mission).iter().enumerate() {
-            let on = marked && *action == self.action;
+        for (nth, action) in Action::available(mission, home).enumerate() {
+            let on = marked && action == self.action;
             let tone = if on { Tone::On } else { Tone::Text };
             let pill = Piece::tap(tone, action.word(), format!("action {nth} {id}"));
             let taken = |row: &Vec<Piece>| row.iter().map(Piece::width).sum::<usize>();
@@ -850,7 +862,10 @@ impl Missions {
 
     /// The action this many places to the right of the highlighted one.
     fn beside(&self, id: &str, places: isize, home: &Home) -> Action {
-        let actions = by_id(home, id).map_or(&[][..], Action::of);
+        let Some(mission) = by_id(home, id) else {
+            return self.action;
+        };
+        let actions = Action::available(mission, home).collect::<Vec<_>>();
         let at = actions.iter().position(|action| *action == self.action);
         let to = at.unwrap_or(0).saturating_add_signed(places);
         actions.get(to).copied().unwrap_or(self.action)
@@ -860,6 +875,7 @@ impl Missions {
 fn carry_out(id: &str, action: Action) -> Did {
     match action {
         Action::Open => open_session(id),
+        Action::View => Did::And(Then::View(vapor_proto::views::Subject::Mission(id.into()))),
         Action::Set(act) => Did::And(Then::Ask(HomeRequest::Mission { id: id.into(), act })),
     }
 }
@@ -1061,9 +1077,14 @@ impl Part for Missions {
             ("open", id) => return open_session(id),
             ("action", of) => {
                 let (nth, id) = of.split_once(' ').unwrap_or_default();
-                let actions = by_id(home, id).map_or(&[][..], Action::of);
-                let action = nth.parse().ok().and_then(|nth: usize| actions.get(nth));
-                return action.map_or(Did::Done, |action| carry_out(id, *action));
+                let Some(mission) = by_id(home, id) else {
+                    return Did::Done;
+                };
+                let action = nth
+                    .parse()
+                    .ok()
+                    .and_then(|i| Action::available(mission, home).nth(i));
+                return action.map_or(Did::Done, |action| carry_out(id, action));
             }
             _ => {}
         }
@@ -1170,7 +1191,7 @@ impl Part for Missions {
         }
         // A mission that was paused elsewhere has other actions now.
         if let Some(mission) = self.chosen().and_then(|id| by_id(home, id)) {
-            self.action = self.action.after(mission);
+            self.action = self.action.after(mission, home);
         }
         self.find(home, cx);
     }
