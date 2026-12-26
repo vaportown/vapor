@@ -154,6 +154,12 @@ jobs:
           echo "VAPOR_VOICE=$RUNNER_TEMP/vapor-voice" >> "$GITHUB_ENV"
           sh scripts/build-guide.sh "$RUNNER_TEMP/vapor-guide"
           echo "VAPOR_GUIDE=$RUNNER_TEMP/vapor-guide" >> "$GITHUB_ENV"
+      - name: Test and build Vapor.app
+        if: matrix.part == 'rest'
+        run: |
+          swift test --package-path macos/VaporApp
+          bash scripts/build-mac-app.sh "$RUNNER_TEMP/Vapor.app"
+          "$RUNNER_TEMP/Vapor.app/Contents/MacOS/Vapor" --self-test
       - run: cargo clippy --locked --workspace --all-targets --keep-going -- -D warnings
         if: matrix.part == 'core'
       - run: bash scripts/ci.sh tests ${{ matrix.part }}

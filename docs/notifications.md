@@ -1,6 +1,6 @@
 # Answer a question from another terminal
 
-Run `vapor` in Rex to open the screen and answer questions under **Needs you**. From a terminal outside every session, use these commands to count and list unanswered requests on this host.
+Run `vapor` in Rex to open the screen and answer questions under **Needs you**. On macOS, [Vapor.app](mac-app.md) also delivers macOS Notification Center alerts for **Needs you** items and opens the matching session or mission in Rex when clicked. From a terminal outside every session, use these commands to count and list unanswered requests on this host.
 
 ```sh
 vapor notification status
