@@ -463,6 +463,12 @@ fn unconfirmed_delivery_stops_polling_but_a_manual_check_can_finish_it() {
     };
     receipt(&mut screen, *n, &input.request_id, Phase::Queued, 2100);
     assert!(text(&mut screen).contains("Queued for the next turn"));
+    let snapshot = actions(control(&mut screen, 'l', 3200));
+    let [(number, SessionInput::Check { cancel: false, .. })] = &snapshot[..] else {
+        panic!("{snapshot:?}")
+    };
+    receipt(&mut screen, *number, "unrelated", Phase::Submitted, 3300);
+    assert!(text(&mut screen).contains("Cancel"));
     // After a long queue, a claim starts its own confirmation window.
     for (ms, id, phase) in [
         (100_000, input.request_id.as_str(), Phase::OutcomeUnknown),

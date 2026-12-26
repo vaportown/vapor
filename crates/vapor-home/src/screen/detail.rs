@@ -275,6 +275,9 @@ impl Replies {
                 why: Refusal::Changed,
                 ..
             } if matches!(action, SessionInput::Send { .. }) => Phase::Refused,
+            // A missing or unrelated status cannot establish that the wrapper
+            // claimed this reply. Keep Cancel until its own receipt changes.
+            _ if pending.progress == Progress::Queued => Phase::Queued,
             _ => Phase::OutcomeUnknown,
         };
         if number < pending.last_reply && matches!(phase, Phase::Queued | Phase::OutcomeUnknown) {
