@@ -552,7 +552,7 @@ impl Session {
             }
             Target::Local(device) => {
                 super::local::recheck(device).await?;
-                let data = serde_json::to_vec(&prompt.body(model, None)).map_err(|_| REFUSED)?;
+                let data = serde_json::to_vec(&device.request(prompt)).map_err(|_| REFUSED)?;
                 let result = api::ollama("/v1/chat/completions", Some(data.into())).await?;
                 if result.status() != StatusCode::OK {
                     return Err(super::local::rejection(result).await);

@@ -38,7 +38,15 @@ pub struct Reviewed {
     pub note: &'static str,
 }
 
-pub const REVIEWED: [Reviewed; 10] = [
+pub const GLIMMER: Reviewed = Reviewed {
+    id: "meta/muse-glimmer-1.5",
+    name: "Muse Glimmer 1.5",
+    canonical: "meta/muse-glimmer-1.5-20261218",
+    tier: Tier::Daily,
+    note: "30B coding model",
+};
+
+pub const REVIEWED: [Reviewed; 11] = [
     Reviewed {
         id: "deepseek/deepseek-v4.1-flash-1214",
         name: "DeepSeek V4.1 Flash",
@@ -67,6 +75,7 @@ pub const REVIEWED: [Reviewed; 10] = [
         tier: Tier::Daily,
         note: "lowest cost",
     },
+    GLIMMER,
     Reviewed {
         id: "moonshotai/kimi-k3",
         name: "Kimi K3",
@@ -561,8 +570,8 @@ impl Catalog {
     }
 
     /// Tool ceiling for OpenRouter models. Every tool-capable model in the
-    /// catalog can use coding tools (`Review::Supervised`), while non-curated
-    /// models require explicit confirmation in OpenCode unless `--auto` is passed.
+    /// catalog can use coding tools (`Review::Supervised`). The launcher
+    /// decides which requests need confirmation in OpenCode.
     pub fn review(&self, model: &str) -> Review {
         if self.get(model).is_some() {
             Review::Supervised
