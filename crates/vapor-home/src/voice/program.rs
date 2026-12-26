@@ -16,7 +16,7 @@ use vapor_os::{host, paths, private_file};
 /// Empty in a build without it. `build.rs` puts it there. The linker keeps it even while nothing
 /// starts it, so that a release can always compare the bytes.
 #[used]
-pub(super) static PROGRAM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vapor-voice"));
+static PROGRAM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vapor-voice"));
 
 /// Why nothing can listen here, in one sentence, or nothing when it can. It is quick enough to
 /// ask at each drawing.
@@ -37,7 +37,7 @@ pub(super) fn command() -> Result<Command, String> {
     }
     let path = folder()
         .ok_or_else(|| io::Error::other("no private folder"))
-        .and_then(|folder| place(&folder, PROGRAM))
+        .and_then(|folder| embedded(&folder))
         .map_err(|e| format!("Vapor couldn't write the program that listens: {e}."))?;
     let mut command = Command::new(path);
     // Vapor's environment can hold keys, and this program needs none of it.
@@ -62,6 +62,10 @@ fn deaf(system: &str, version: &str, remote: bool) -> Option<String> {
         )),
         _ => Some("Voice needs a Mac with macOS 26 or later.".into()),
     }
+}
+
+pub(super) fn embedded(folder: &Path) -> io::Result<PathBuf> {
+    place(folder, &crate::helper::unpack("vapor-voice", PROGRAM)?)
 }
 
 fn folder() -> Option<PathBuf> {

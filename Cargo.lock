@@ -1521,6 +1521,7 @@ name = "vapor-home"
 version = "0.8.6"
 dependencies = [
  "base64",
+ "miniz_oxide 0.9.1",
  "png",
  "portable-pty",
  "proptest",
