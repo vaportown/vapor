@@ -85,11 +85,13 @@ public final class NotificationCoordinator {
 
     /// Processes a new `needs` list from `vapord`, returning the updated menu bar badge.
     ///
-    /// On the first snapshot after launch, existing items seed deduplication state so a
-    /// freshly opened app updates the badge immediately without blasting old banners.
+    /// Pre-snapshot updates (`hasSnapshot == false`, such as initial `.connecting`) update only
+    /// the badge without seeding deduplication. The first connected daemon snapshot seeds active
+    /// items so launching the app never blasts historical banners.
     @discardableResult
     public func process(
         needs: [Need],
+        hasSnapshot: Bool = true,
         connection: DaemonConnectionState,
         isPopoverVisible: Bool,
         isRexFrontmost: Bool
@@ -97,6 +99,26 @@ public final class NotificationCoordinator {
         let blockingCount = needs.filter(\.isBlocking).count
         let reviewCount = needs.count - blockingCount
         let failedCount = needs.filter(\.failed).count
+
+        guard hasSnapshot else {
+            return BadgeState(
+                blockingCount: blockingCount,
+                reviewCount: reviewCount,
+                failedCount: failedCount,
+                connection: connection
+            )
+        }
+
+        if case .connected = connection {
+            // Only seed, prune, and notify against live connected snapshots.
+        } else {
+            return BadgeState(
+                blockingCount: blockingCount,
+                reviewCount: reviewCount,
+                failedCount: failedCount,
+                connection: connection
+            )
+        }
 
         let activeIDs = Set(needs.map(\.id))
         let resolvedIdentifiers = deliveredByNeedID.compactMap { needID, identifier in
@@ -271,6 +293,10 @@ public final class MacUserNotificationDeliverer: NSObject, NotificationDeliverin
         didReceive response: UNNotificationResponse,
         withCompletionHandler completionHandler: @escaping () -> Void
     ) {
+        guard response.actionIdentifier == UNNotificationDefaultActionIdentifier else {
+            completionHandler()
+            return
+        }
         let target = response.notification.request.content.userInfo["target"] as? String
         DispatchQueue.main.async { [onActivateTarget] in
             onActivateTarget(target)

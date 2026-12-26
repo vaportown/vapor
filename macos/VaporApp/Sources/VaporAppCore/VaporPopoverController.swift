@@ -43,6 +43,7 @@ public enum PopoverSizePreset: String, CaseIterable, Sendable {
 /// child process and `GhosttyTerminalEngine` after `idleTeardownSeconds` once closed.
 public final class VaporPopoverController: NSViewController {
     public var onRequestOpenInRex: (() -> Void)?
+    public var onRequestShow: (() -> Void)?
     public var onRequestClose: (() -> Void)?
     public var onRequestQuit: (() -> Void)?
     public var onRequestToggleLaunchAtLogin: (() -> Void)?
@@ -70,6 +71,7 @@ public final class VaporPopoverController: NSViewController {
 
     private var engine: GhosttyTerminalEngine?
     private var pty: PTYSession?
+    private var sessionGeneration: UInt64 = 0
     private var idleTeardownWorkItem: DispatchWorkItem?
     private var isOpen = false
     private var currentBadge = BadgeState()
@@ -90,7 +92,15 @@ public final class VaporPopoverController: NSViewController {
     }
 
     deinit {
-        teardownTerminalNow()
+        idleTeardownWorkItem?.cancel()
+        idleTeardownWorkItem = nil
+        pty?.stop(waitForExit: false)
+        pty = nil
+        engine?.close()
+        engine = nil
+        if Thread.isMainThread {
+            terminalView.detach()
+        }
     }
 
     public var isTerminalRunning: Bool {
@@ -121,16 +131,19 @@ public final class VaporPopoverController: NSViewController {
 
         titleLabel.font = .systemFont(ofSize: 12.5, weight: .semibold)
         titleLabel.textColor = .labelColor
+        titleLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
 
         statusLabel.font = .systemFont(ofSize: 11.5, weight: .regular)
         statusLabel.textColor = .secondaryLabelColor
         statusLabel.lineBreakMode = .byTruncatingTail
+        statusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
 
         widthButton.bezelStyle = .accessoryBarAction
         widthButton.isBordered = true
         widthButton.font = .systemFont(ofSize: 11.5, weight: .medium)
+        widthButton.setContentCompressionResistancePriority(.required, for: .horizontal)
         widthButton.target = self
         widthButton.action = #selector(toggleWidthPreset)
         widthButton.translatesAutoresizingMaskIntoConstraints = false
@@ -140,6 +153,7 @@ public final class VaporPopoverController: NSViewController {
         openRexButton.isBordered = true
         openRexButton.font = .systemFont(ofSize: 11.5, weight: .medium)
         openRexButton.toolTip = "Open the Vapor screen in Rex (⌘O)"
+        openRexButton.setContentCompressionResistancePriority(.required, for: .horizontal)
         openRexButton.target = self
         openRexButton.action = #selector(openInRexClicked)
         openRexButton.translatesAutoresizingMaskIntoConstraints = false
@@ -149,6 +163,7 @@ public final class VaporPopoverController: NSViewController {
         menuButton.isBordered = true
         menuButton.font = .systemFont(ofSize: 12, weight: .semibold)
         menuButton.toolTip = "More options"
+        menuButton.setContentCompressionResistancePriority(.required, for: .horizontal)
         menuButton.target = self
         menuButton.action = #selector(showOptionsMenu(_:))
         menuButton.translatesAutoresizingMaskIntoConstraints = false
@@ -251,6 +266,9 @@ public final class VaporPopoverController: NSViewController {
         terminalView.onRequestSizePreset = { [weak self] index in
             self?.applySizePreset(index == 0 ? .narrow : .wide)
         }
+        terminalView.onRequestQuit = { [weak self] in
+            self?.onRequestQuit?()
+        }
     }
 
     // MARK: - Popover Lifecycle
@@ -320,15 +338,20 @@ public final class VaporPopoverController: NSViewController {
 
     public func restartTerminal() {
         teardownTerminalNow()
+        if !isOpen {
+            onRequestShow?()
+            return
+        }
         startTerminal()
         view.window?.makeFirstResponder(terminalView)
     }
 
-    public func teardownTerminalNow() {
+    public func teardownTerminalNow(waitForExit: Bool = false) {
+        sessionGeneration &+= 1
         idleTeardownWorkItem?.cancel()
         idleTeardownWorkItem = nil
         terminalView.detach()
-        pty?.stop(waitForExit: false)
+        pty?.stop(waitForExit: waitForExit)
         pty = nil
         engine?.close()
         engine = nil
@@ -367,6 +390,8 @@ public final class VaporPopoverController: NSViewController {
 
         let widthPx = UInt16(clamping: UInt32(grid.cols) * metrics.widthPx)
         let heightPx = UInt16(clamping: UInt32(grid.rows) * metrics.heightPx)
+        sessionGeneration &+= 1
+        let expectedGeneration = sessionGeneration
 
         let newPTY: PTYSession
         do {
@@ -386,7 +411,7 @@ public final class VaporPopoverController: NSViewController {
                 },
                 onExit: { [weak self] exitCode in
                     DispatchQueue.main.async {
-                        self?.handleProcessExit(code: exitCode)
+                        self?.handleProcessExit(code: exitCode, generation: expectedGeneration)
                     }
                 }
             )
@@ -402,7 +427,8 @@ public final class VaporPopoverController: NSViewController {
         newPTY.start()
     }
 
-    private func handleProcessExit(code: Int32) {
+    private func handleProcessExit(code: Int32, generation: UInt64) {
+        guard generation == sessionGeneration else { return }
         teardownTerminalNow()
         if code == 0 {
             if isOpen {

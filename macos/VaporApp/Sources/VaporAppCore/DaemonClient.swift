@@ -184,9 +184,13 @@ private func isValidHeaderToken(_ token: String) -> Bool {
 }
 
 /// Cancellable BSD socket wrapper for HTTP/1.0 loopback TCP and Unix domain sockets.
+///
+/// Cross-thread cancellation calls `cancel()` (`shutdown(fd, SHUT_RDWR)` only, never `close(fd)`),
+/// while `close()` is called exclusively by the single I/O-owning thread (or `deinit`).
 final class LocalSocket: @unchecked Sendable {
     private let lock = NSLock()
     private var fd: Int32
+    private var cancelled = false
 
     private init(fd: Int32) {
         self.fd = fd
@@ -207,12 +211,13 @@ final class LocalSocket: @unchecked Sendable {
 
     func setReadTimeout(seconds: Double) {
         lock.lock()
-        let currentFD = fd
+        let currentFD = cancelled ? -1 : fd
         lock.unlock()
         guard currentFD >= 0 else { return }
+        let clamped = max(0, seconds)
         var tv = timeval(
-            tv_sec: Int(seconds),
-            tv_usec: Int32((seconds - floor(seconds)) * 1_000_000)
+            tv_sec: Int(clamped),
+            tv_usec: Int32((clamped - floor(clamped)) * 1_000_000)
         )
         _ = setsockopt(currentFD, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
     }
@@ -224,7 +229,7 @@ final class LocalSocket: @unchecked Sendable {
             guard let base = raw.baseAddress else { return true }
             while total < count {
                 lock.lock()
-                let currentFD = fd
+                let currentFD = cancelled ? -1 : fd
                 lock.unlock()
                 if currentFD < 0 { return false }
                 let written = Darwin.send(currentFD, base.advanced(by: total), count - total, 0)
@@ -244,7 +249,7 @@ final class LocalSocket: @unchecked Sendable {
         var buffer = [UInt8](repeating: 0, count: maxBytes)
         while true {
             lock.lock()
-            let currentFD = fd
+            let currentFD = cancelled ? -1 : fd
             lock.unlock()
             if currentFD < 0 { return (Data(), true) }
             let n = Darwin.recv(currentFD, &buffer, maxBytes, 0)
@@ -260,8 +265,21 @@ final class LocalSocket: @unchecked Sendable {
         }
     }
 
-    func shutdownAndClose() {
+    /// Safely unblocks a blocking `recv`/`send` from another thread without closing the descriptor.
+    func cancel() {
         lock.lock()
+        cancelled = true
+        let currentFD = fd
+        lock.unlock()
+        if currentFD >= 0 {
+            _ = Darwin.shutdown(currentFD, SHUT_RDWR)
+        }
+    }
+
+    /// Closes the underlying file descriptor. Must be called only by the I/O-owning thread or `deinit`.
+    func close() {
+        lock.lock()
+        cancelled = true
         let currentFD = fd
         fd = -1
         lock.unlock()
@@ -269,10 +287,6 @@ final class LocalSocket: @unchecked Sendable {
             _ = Darwin.shutdown(currentFD, SHUT_RDWR)
             _ = Darwin.close(currentFD)
         }
-    }
-
-    func close() {
-        shutdownAndClose()
     }
 
     private static func configureCommon(_ fd: Int32) {
@@ -512,6 +526,7 @@ public final class DaemonClient: @unchecked Sendable {
 
     private func sendOpenWithRexStart(request: HomeRequest, allowShowFallback: Bool) -> Result<String?, OpenRexError> {
         var startedRex = false
+        var allowFallback = allowShowFallback
         var deadline = Date()
         var currentRequest = request
 
@@ -524,7 +539,8 @@ public final class DaemonClient: @unchecked Sendable {
                 _ = openRexHandler()
                 return .success(say)
             case .success(.refused(let why, let say)):
-                if why == "gone", allowShowFallback {
+                if why == "gone", allowFallback {
+                    allowFallback = false
                     currentRequest = .show(from: nil, folder: nil, front: true)
                     continue
                 }
@@ -582,6 +598,9 @@ public final class DaemonClient: @unchecked Sendable {
             if healthVersion() != nil {
                 return true
             }
+            if !process.isRunning && process.terminationStatus != 0 {
+                return healthVersion() != nil
+            }
             Thread.sleep(forTimeInterval: 0.15)
         }
         return healthVersion() != nil
@@ -613,7 +632,7 @@ public final class DaemonClient: @unchecked Sendable {
 
         var body = responseHead.bodyPrefix
         while body.count < maxBodyBytes {
-            guard let chunk = socket.readChunk(maxBytes: 8192) else { break }
+            guard let chunk = socket.readChunk(maxBytes: 8192) else { return nil }
             if !chunk.bytes.isEmpty {
                 body.append(chunk.bytes)
             }
@@ -651,9 +670,12 @@ public let strippedSessionEnvKeys: [String] = [
     "VAPOR_SESSION_LINES",
     "VAPOR_ACCOUNT_ID",
     "VAPOR_TASK_ID",
+    "VAPOR_HOME_RESTARTED",
     "REX_BLOCK",
     "REX_SESSION",
     "REX_SERVER",
+    "REX_WINDOW",
+    "OSC7577_TOKEN",
     "TMUX",
     "STY",
     "NO_COLOR",
@@ -698,9 +720,9 @@ public final class HomeFeedWatcher: @unchecked Sendable {
         lock.lock()
         running = false
         let sock = activeSocket
-        activeSocket = nil
         lock.unlock()
-        sock?.shutdownAndClose()
+        // Only shutdown here; `streamOnce`'s `defer` closes the descriptor on its owning queue.
+        sock?.cancel()
     }
 
     private func isRunning() -> Bool {
@@ -709,9 +731,19 @@ public final class HomeFeedWatcher: @unchecked Sendable {
         return running
     }
 
-    private func setActiveSocket(_ socket: LocalSocket?) {
+    private func installActiveSocket(_ socket: LocalSocket) -> Bool {
         lock.lock()
+        defer { lock.unlock() }
+        guard running else { return false }
         activeSocket = socket
+        return true
+    }
+
+    private func clearActiveSocket(_ socket: LocalSocket) {
+        lock.lock()
+        if activeSocket === socket {
+            activeSocket = nil
+        }
         lock.unlock()
     }
 
@@ -758,11 +790,16 @@ public final class HomeFeedWatcher: @unchecked Sendable {
         guard let socket = LocalSocket.connect(endpoint: client.endpoint, timeoutSeconds: 2.0) else {
             return .offline("Daemon is not running.")
         }
-        setActiveSocket(socket)
         defer {
-            setActiveSocket(nil)
+            clearActiveSocket(socket)
             socket.close()
         }
+        guard installActiveSocket(socket) else {
+            return .offline("Stopped.")
+        }
+
+        // Bound the HTTP response header read so a stalled handshake never hangs `stop()`.
+        socket.setReadTimeout(seconds: 10.0)
 
         let requestText =
             "GET /v1/home/feed?format=\(homeWireFormat) HTTP/1.0\r\n" +
@@ -786,6 +823,9 @@ public final class HomeFeedWatcher: @unchecked Sendable {
         default:
             return .offline("Daemon error (HTTP \(head.status)).")
         }
+
+        // A quiet feed sends nothing until state changes, so remove the read timeout for streaming.
+        socket.setReadTimeout(seconds: 0)
 
         var receivedAny = false
         var lineBuffer = head.bodyPrefix

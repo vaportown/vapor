@@ -451,7 +451,7 @@ final class VaporAppTests: XCTestCase {
 
         var imageCache: [KittyImageCacheKey: CGImage] = [:]
         var foundPlacements: [KittyPlacement] = []
-        engine.drawFrame(imageCache: &imageCache) { _, _, _, _, _, _, _, _, placements, images in
+        engine.drawFrame(imageCache: &imageCache) { _, _, _, _, _, _, _, _, placements, images, _ in
             foundPlacements = placements
             XCTAssertEqual(images.count, 1)
             if let placement = placements.first {
@@ -466,7 +466,7 @@ final class VaporAppTests: XCTestCase {
 
         // Clear pictures evicts cached CGImage immediately.
         engine.writeVT(Data("\u{1b}_Ga=d,d=A,q=2\u{1b}\\".utf8))
-        engine.drawFrame(imageCache: &imageCache) { _, _, _, _, _, _, _, _, placements, images in
+        engine.drawFrame(imageCache: &imageCache) { _, _, _, _, _, _, _, _, placements, images, _ in
             XCTAssertTrue(placements.isEmpty)
             XCTAssertTrue(images.isEmpty)
         }
@@ -489,7 +489,7 @@ final class VaporAppTests: XCTestCase {
         let pngBase64 = rep.representation(using: .png, properties: [:])!.base64EncodedString()
         engine.writeVT(Data("\u{1b}[1;1H\u{1b}_Ga=t,i=11,f=100,q=2,m=0;\(pngBase64)\u{1b}\\".utf8))
         engine.writeVT(Data("\u{1b}[1;1H\u{1b}_Ga=p,i=11,p=1,c=2,r=1,z=-1,C=1,q=2\u{1b}\\".utf8))
-        engine.drawFrame(imageCache: &imageCache) { _, _, _, _, _, _, _, _, placements, images in
+        engine.drawFrame(imageCache: &imageCache) { _, _, _, _, _, _, _, _, placements, images, _ in
             XCTAssertEqual(placements.count, 1)
             XCTAssertEqual(placements.first?.imageID, 11)
             XCTAssertEqual(images.count, 1)
@@ -498,6 +498,87 @@ final class VaporAppTests: XCTestCase {
                 XCTAssertEqual(images[key]?.width, 4)
                 XCTAssertEqual(images[key]?.height, 4)
             }
+        }
+
+        // Non-PNG bytes sent with `f=100` must be rejected by the PNG signature check.
+        let fakeTiff = Data("II*\0fake-non-png-payload".utf8).base64EncodedString()
+        engine.writeVT(Data("\u{1b}[1;1H\u{1b}_Ga=T,i=12,f=100,c=2,r=1,z=-1,q=2;\(fakeTiff)\u{1b}\\".utf8))
+        engine.drawFrame(imageCache: &imageCache) { _, _, _, _, _, _, _, _, placements, _, _ in
+            XCTAssertFalse(placements.contains { $0.imageID == 12 })
+        }
+    }
+
+    func testGhosttyEngineKeyEncodingForShiftEnterShiftTabCtrlCAndOptionArrow() throws {
+        let engine = try GhosttyTerminalEngine(cols: 80, rows: 24, cellWidthPx: 16, cellHeightPx: 32, isDark: true)
+        defer { engine.close() }
+
+        // Enable Kitty disambiguate mode (`CSI > 1 u`), matching `vapor-home/src/guard.rs`.
+        engine.writeVT(Data("\u{1b}[>1u".utf8))
+
+        let shiftEnter = engine.encodeKey(
+            key: GHOSTTY_KEY_ENTER,
+            mods: GhosttyMods(GHOSTTY_MODS_SHIFT),
+            consumedMods: 0,
+            utf8: nil
+        )
+        XCTAssertEqual(String(decoding: shiftEnter, as: UTF8.self), "\u{1b}[13;2u")
+
+        let shiftTab = engine.encodeKey(
+            key: GHOSTTY_KEY_TAB,
+            mods: GhosttyMods(GHOSTTY_MODS_SHIFT),
+            consumedMods: 0,
+            utf8: nil
+        )
+        XCTAssertEqual(String(decoding: shiftTab, as: UTF8.self), "\u{1b}[9;2u")
+
+        let ctrlC = engine.encodeKey(
+            key: GHOSTTY_KEY_C,
+            mods: GhosttyMods(GHOSTTY_MODS_CTRL),
+            consumedMods: 0,
+            utf8: nil,
+            unshiftedCodepoint: UInt32(UnicodeScalar("c").value)
+        )
+        XCTAssertEqual(String(decoding: ctrlC, as: UTF8.self), "\u{1b}[99;5u")
+
+        let optionLeft = engine.encodeKey(
+            key: GHOSTTY_KEY_ARROW_LEFT,
+            mods: GhosttyMods(GHOSTTY_MODS_ALT),
+            consumedMods: 0,
+            utf8: nil
+        )
+        XCTAssertEqual(String(decoding: optionLeft, as: UTF8.self), "\u{1b}[1;3D")
+    }
+
+    func testGhosttyEngineConcurrentDrawWriteAndCloseIsSafe() throws {
+        for _ in 0..<8 {
+            let engine = try GhosttyTerminalEngine(cols: 80, rows: 24, cellWidthPx: 16, cellHeightPx: 32, isDark: true)
+            let group = DispatchGroup()
+
+            group.enter()
+            DispatchQueue.global(qos: .userInteractive).async {
+                for i in 0..<25 {
+                    _ = engine.writeVT(Data("\u{1b}[HLine \(i)\r\n".utf8))
+                }
+                group.leave()
+            }
+
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                var cache: [KittyImageCacheKey: CGImage] = [:]
+                for _ in 0..<25 {
+                    engine.drawFrame(imageCache: &cache) { rstate, riter, _, _, _, _, _, _, _, _, _ in
+                        var iter = riter
+                        if ghostty_render_state_get(rstate, GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR, &iter) == GHOSTTY_SUCCESS {
+                            while ghostty_render_state_row_iterator_next(iter) {}
+                        }
+                    }
+                }
+                group.leave()
+            }
+
+            Thread.sleep(forTimeInterval: 0.002)
+            engine.close()
+            group.wait()
         }
     }
 
@@ -561,7 +642,7 @@ final class VaporAppTests: XCTestCase {
             XCTAssertFalse(engine.isRenderHeld)
 
             var cache: [KittyImageCacheKey: CGImage] = [:]
-            engine.drawFrame(imageCache: &cache) { _, _, _, _, _, _, _, _, placements, _ in
+            engine.drawFrame(imageCache: &cache) { _, _, _, _, _, _, _, _, placements, _, _ in
                 XCTAssertEqual(placements.count, 1)
             }
             XCTAssertEqual(engine.plainTextLines().first, "Frame \(cycle) done")
@@ -628,6 +709,116 @@ final class VaporAppTests: XCTestCase {
         session.resize(cols: 100, rows: 35, widthPx: 1600, heightPx: 1120)
         session.stop(waitForExit: true)
 
+        XCTAssertEqual(Darwin.kill(pid, 0), -1)
+        XCTAssertEqual(errno, ESRCH)
+    }
+
+    func testDaemonClientOpenInRexDoesNotLoopWhenShowAlsoRefusesGone() throws {
+        let countBox = LockedBox<Int>(0)
+        let server = try MockLoopbackServer { request, fd in
+            if request.hasPrefix("GET /v1/health") {
+                sendText(fd, "HTTP/1.0 200 OK\r\n\r\n{\"version\":\"0.8.5\"}")
+            } else if request.hasPrefix("POST /v1/home/act") {
+                countBox.withLock { $0 += 1 }
+                sendText(fd, "HTTP/1.0 200 OK\r\n\r\n{\"result\":\"refused\",\"why\":\"gone\",\"say\":\"Gone\"}")
+            }
+        }
+        defer { server.stop() }
+
+        let client = DaemonClient(
+            endpoint: .tcp(host: "127.0.0.1", port: server.port),
+            tokenProvider: { "tok" },
+            openRexHandler: { true }
+        )
+        let result = client.openInRex(target: "s-gone")
+        if case .success = result {
+            XCTFail("Expected refusal when both open and fallback show return gone")
+        }
+        XCTAssertEqual(countBox.withLock { $0 }, 2)
+    }
+
+    func testFeedWatcherAndNotificationCoordinatorDoNotBlastPreExistingNeedsOnConnect() throws {
+        let server = try MockLoopbackServer { request, fd in
+            guard request.hasPrefix("GET /v1/home/feed?format=6") else { return }
+            sendText(
+                fd,
+                "HTTP/1.0 200 OK\r\nContent-Type: application/x-ndjson\r\n\r\n" +
+                "{\"all\":{\"version\":1,\"rex\":\"connected\",\"needs\":[{\"id\":\"existing-1\",\"kind\":\"permission\",\"from\":\"Old session\",\"text\":\"Already waiting\",\"reply\":{\"with\":\"pane\"},\"since\":1,\"seen\":\"v1\"}],\"missions\":[]}}\n" +
+                "{\"change\":{\"version\":2,\"needs\":[{\"id\":\"existing-1\",\"kind\":\"permission\",\"from\":\"Old session\",\"text\":\"Already waiting\",\"reply\":{\"with\":\"pane\"},\"since\":1,\"seen\":\"v1\"},{\"id\":\"fresh-2\",\"kind\":\"review\",\"from\":\"DNS mission\",\"mission\":\"m-dns\",\"text\":\"Completed\",\"failed\":false,\"reply\":{\"with\":\"pane\"},\"since\":2,\"seen\":\"v2\"}]}}\n"
+            )
+            Thread.sleep(forTimeInterval: 0.4)
+        }
+        defer { server.stop() }
+
+        let deliverer = RecordingDeliverer()
+        let coordinatorBox = LockedBox(NotificationCoordinator(deliverer: deliverer))
+        let gotVersion2 = XCTestExpectation(description: "Processed initial snapshot and v2 change")
+
+        let client = DaemonClient(
+            endpoint: .tcp(host: "127.0.0.1", port: server.port),
+            tokenProvider: { "tok" }
+        )
+        let watcher = HomeFeedWatcher(client: client) { state, conn in
+            DispatchQueue.main.async {
+                coordinatorBox.withLock { coordinator in
+                    _ = coordinator.process(
+                        needs: state.needs,
+                        hasSnapshot: state.hasSnapshot,
+                        connection: conn,
+                        isPopoverVisible: false,
+                        isRexFrontmost: false
+                    )
+                }
+                if state.version == 2, case .connected = conn {
+                    gotVersion2.fulfill()
+                }
+            }
+        }
+        watcher.start()
+        wait(for: [gotVersion2], timeout: 3.0)
+        watcher.stop()
+
+        // Pre-existing `existing-1` must NOT fire; only newly arriving `fresh-2` fires.
+        XCTAssertEqual(deliverer.delivered.map(\.needID), ["fresh-2"])
+    }
+
+    func testPTYSessionStopAsyncEscalatesSigkillOnSighupIgnoringChild() throws {
+        let captured = LockedBox<String>("")
+        let ready = XCTestExpectation(description: "Child armed SIGHUP trap")
+
+        let session = try PTYSession(
+            executablePath: "/bin/sh",
+            arguments: ["-c", "trap '' HUP; printf 'TRAPPED\\n'; sleep 30"],
+            cols: 60,
+            rows: 20,
+            widthPx: 960,
+            heightPx: 640,
+            onOutput: { data in
+                let matched = captured.withLock { acc -> Bool in
+                    acc += String(decoding: data, as: UTF8.self)
+                    return acc.contains("TRAPPED")
+                }
+                if matched {
+                    ready.fulfill()
+                }
+            },
+            onExit: { _ in }
+        )
+
+        wait(for: [ready], timeout: 3.0)
+        let pid = session.pid
+        XCTAssertGreaterThan(pid, 0)
+
+        // Non-blocking teardown must escalate to SIGKILL after 400ms and reap the child.
+        session.stop(waitForExit: false)
+
+        let deadline = Date().addingTimeInterval(2.0)
+        while Date() < deadline {
+            if Darwin.kill(pid, 0) == -1 && errno == ESRCH {
+                break
+            }
+            Thread.sleep(forTimeInterval: 0.02)
+        }
         XCTAssertEqual(Darwin.kill(pid, 0), -1)
         XCTAssertEqual(errno, ESRCH)
     }

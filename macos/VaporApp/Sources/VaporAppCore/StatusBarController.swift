@@ -36,6 +36,9 @@ public final class StatusBarController: NSObject, NSPopoverDelegate {
         popover.animates = true
         popover.delegate = self
 
+        popoverController.onRequestShow = { [weak self] in
+            self?.showPopover()
+        }
         popoverController.onRequestClose = { [weak self] in
             self?.closePopover()
         }
@@ -121,7 +124,7 @@ public final class StatusBarController: NSObject, NSPopoverDelegate {
     public func shutdown() {
         removeGlobalClickMonitor()
         closePopover()
-        popoverController.teardownTerminalNow()
+        popoverController.teardownTerminalNow(waitForExit: true)
     }
 
     @objc private func handleStatusItemClick(_ sender: NSStatusBarButton) {

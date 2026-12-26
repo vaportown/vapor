@@ -63,6 +63,8 @@ private func runSelfTest(cycles: Int = 30) -> Int32 {
     }
 
     let sem = DispatchSemaphore(value: 0)
+    let outputLock = NSLock()
+    var accumulated = ""
     var sawOutput = false
     guard let pty = try? PTYSession(
         executablePath: "/bin/sh",
@@ -72,8 +74,14 @@ private func runSelfTest(cycles: Int = 30) -> Int32 {
         widthPx: 960,
         heightPx: 640,
         onOutput: { data in
-            if String(decoding: data, as: UTF8.self).contains("OK") {
+            outputLock.lock()
+            accumulated += String(decoding: data, as: UTF8.self)
+            let matched = !sawOutput && accumulated.contains("OK")
+            if matched {
                 sawOutput = true
+            }
+            outputLock.unlock()
+            if matched {
                 sem.signal()
             }
         },
@@ -85,7 +93,10 @@ private func runSelfTest(cycles: Int = 30) -> Int32 {
     let pid = pty.pid
     pty.resize(cols: 90, rows: 30, widthPx: 1440, heightPx: 960)
     pty.stop(waitForExit: true)
-    guard sawOutput, Darwin.kill(pid, 0) == -1, errno == ESRCH else {
+    outputLock.lock()
+    let gotOutput = sawOutput
+    outputLock.unlock()
+    guard gotOutput, Darwin.kill(pid, 0) == -1, errno == ESRCH else {
         return 5
     }
 

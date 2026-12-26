@@ -21,18 +21,33 @@ for arg in "$@"; do
       echo "Usage: bash scripts/build-mac-app.sh [output-app-path] [--install]"
       exit 0
       ;;
+    -*)
+      echo "Unknown option: $arg" >&2
+      exit 2
+      ;;
     *)
       out_app="$arg"
       ;;
   esac
 done
 
-version="$(python3 -c '
-import pathlib, re
-text = pathlib.Path("'"$repo_root"'/Cargo.toml").read_text()
-m = re.search(r"(?m)^version\s*=\s*\"([^\"]+)\"", text)
-print(m.group(1) if m else "0.0.0")
-')"
+case "$out_app" in
+  *.app) ;;
+  *)
+    echo "Output path must end with .app: $out_app" >&2
+    exit 2
+    ;;
+esac
+
+version="$(python3 - "$repo_root/Cargo.toml" <<'PY'
+import pathlib, re, sys
+text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+section = re.search(r"(?ms)^\[workspace\.package\]\s*(.*?)(?:^\[|\Z)", text)
+block = section.group(1) if section else text
+match = re.search(r'(?m)^version\s*=\s*"([^"]+)"', block)
+print(match.group(1) if match else "0.0.0")
+PY
+)"
 
 swift build -c release --package-path "$package_dir"
 bin_dir="$(swift build -c release --package-path "$package_dir" --show-bin-path)"

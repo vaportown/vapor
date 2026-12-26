@@ -28,7 +28,7 @@ public final class VaporAppDelegate: NSObject, NSApplicationDelegate {
 
         let deliverer: NotificationDelivering
         if let macDeliverer = MacUserNotificationDeliverer(onActivateTarget: { [weak self] target in
-            self?.openTargetInRex(target)
+            self?.openTargetInRex(target, fallbackToPopoverOnFailure: true)
         }) {
             deliverer = macDeliverer
         } else {
@@ -42,7 +42,7 @@ public final class VaporAppDelegate: NSObject, NSApplicationDelegate {
 
         let statusBar = StatusBarController(daemonClient: daemonClient)
         statusBar.onRequestOpenInRex = { [weak self] in
-            self?.openTargetInRex(nil)
+            self?.openTargetInRex(nil, fallbackToPopoverOnFailure: true)
         }
         statusBar.onRequestQuit = {
             NSApp.terminate(nil)
@@ -95,6 +95,7 @@ public final class VaporAppDelegate: NSObject, NSApplicationDelegate {
         let isRexFront = Self.isRexFrontmostApp()
         let badge = coordinator.process(
             needs: feedState.needs,
+            hasSnapshot: feedState.hasSnapshot,
             connection: connection,
             isPopoverVisible: statusBar.isPopoverShown,
             isRexFrontmost: isRexFront

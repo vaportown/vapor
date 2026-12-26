@@ -14,6 +14,7 @@ import GhosttyVt
 public final class TerminalCanvasView: NSView, NSTextInputClient {
     public struct CellMetrics: Equatable {
         public let widthPt: CGFloat
+        public let rawAdvancePt: CGFloat
         public let heightPt: CGFloat
         public let baselineOffsetPt: CGFloat
         public let scaleFactor: CGFloat
@@ -25,6 +26,10 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
         public var heightPx: UInt32 {
             UInt32(max(1, (heightPt * scaleFactor).rounded()))
         }
+
+        public var batchKernPt: CGFloat {
+            widthPt - rawAdvancePt
+        }
     }
 
     public var onResizeGrid: ((UInt16, UInt16, UInt32, UInt32) -> Void)?
@@ -32,6 +37,7 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
     public var onRequestOpenInRex: (() -> Void)?
     public var onRequestClosePopover: (() -> Void)?
     public var onRequestSizePreset: ((Int) -> Void)?
+    public var onRequestQuit: (() -> Void)?
 
     public private(set) var metrics: CellMetrics
     public let contentPadding = CGPoint(x: 6, y: 4)
@@ -50,6 +56,7 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
     private var pressedMouseButtons: Set<Int> = []
     private var lastGridCols: UInt16 = 0
     private var lastGridRows: UInt16 = 0
+    private var lastCursorCell: (x: UInt16, y: UInt16) = (0, 0)
     private var markedTextStorage = NSMutableAttributedString()
     private var keyDownHandledByIME = false
     private var utf8Scratch = [UInt8](repeating: 0, count: 64)
@@ -83,9 +90,10 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
     public func attach(engine: GhosttyTerminalEngine) {
         self.engine = engine
         imageCache.removeAll(keepingCapacity: false)
-        refreshMetricsIfNeeded()
+        let metricsChanged = refreshMetricsIfNeeded()
         engine.setAppearance(isDark: effectiveAppearanceIsDark)
         let grid = computeGridSize(for: bounds.size)
+        let gridChanged = (grid.cols != lastGridCols || grid.rows != lastGridRows)
         lastGridCols = grid.cols
         lastGridRows = grid.rows
         engine.resize(
@@ -94,6 +102,9 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
             cellWidthPx: metrics.widthPx,
             cellHeightPx: metrics.heightPx
         )
+        if metricsChanged || gridChanged {
+            onResizeGrid?(grid.cols, grid.rows, metrics.widthPx, metrics.heightPx)
+        }
         needsDisplay = true
     }
 
@@ -105,6 +116,7 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
         imageCache.removeAll(keepingCapacity: false)
         pressedMouseButtons.removeAll()
         scrollAccumulatorY = 0
+        markedTextStorage = NSMutableAttributedString()
         needsDisplay = true
     }
 
@@ -154,13 +166,13 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
 
     public override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        refreshMetricsIfNeeded()
-        notifyGridSizeIfChanged()
+        let changed = refreshMetricsIfNeeded()
+        notifyGridSizeIfChanged(force: changed)
     }
 
     public override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
-        refreshMetricsIfNeeded()
+        _ = refreshMetricsIfNeeded()
         notifyGridSizeIfChanged(force: true)
     }
 
@@ -212,11 +224,14 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
         effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
     }
 
-    private func refreshMetricsIfNeeded() {
+    @discardableResult
+    private func refreshMetricsIfNeeded() -> Bool {
         let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
         if abs(scale - metrics.scaleFactor) > 0.01 {
             metrics = Self.measureMetrics(font: regularFont, scaleFactor: scale)
+            return true
         }
+        return false
     }
 
     private func notifyGridSizeIfChanged(force: Bool = false) {
@@ -248,12 +263,15 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
 
         let cellW = metrics.widthPt
         let cellH = metrics.heightPt
+        let kernPt = metrics.batchKernPt
         let padX = contentPadding.x
         let padY = contentPadding.y
         let scale = metrics.scaleFactor
         let hasFocus = (window?.firstResponder === self)
 
-        engine.drawFrame(imageCache: &imageCache) { rstate, riter, rcells, cols, rows, defaultBg, defaultFg, cursor, placements, images in
+        engine.drawFrame(imageCache: &imageCache) { rstate, riter, rcells, cols, rows, defaultBg, defaultFg, cursor, placements, images, colors in
+            lastCursorCell = (cursor.x, cursor.y)
+
             // 1. Default terminal background fill.
             ctx.setFillColor(cgColor(defaultBg))
             ctx.fill(dirtyRect)
@@ -287,7 +305,8 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
                                 cellsHandle,
                                 cols: Int(cols),
                                 defaultBg: defaultBg,
-                                defaultFg: defaultFg
+                                defaultFg: defaultFg,
+                                colors: colors
                             )
                             rowDataList.append((rowY: rowIndex, cells: rowCellsArray))
                         }
@@ -338,7 +357,7 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
 
             // 5. Text & decorations (CoreText with flipped text matrix for right-side-up glyphs).
             // Contiguous printable ASCII cells with identical style are batched into one CTLine
-            // to keep redraws fast; non-ASCII/symbols draw at exact cell origins so alignment never drifts.
+            // with explicit cell kerning so glyphs stay locked to exact `col * cellW` boundaries.
             ctx.saveGState()
             ctx.setShouldAntialias(true)
             ctx.setAllowsFontSmoothing(true)
@@ -357,7 +376,6 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
                         continue
                     }
 
-                    // Draw ASCII runs in one CTLine when style matches.
                     if isBatchableASCII(cell.text) {
                         var runText = cell.text
                         var end = col + 1
@@ -382,10 +400,13 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
                         let x = padX + CGFloat(col) * cellW
                         let font = selectFont(bold: cell.bold, italic: cell.italic)
                         let color = cgColor(cell.fg, alpha: cell.faint ? 0.58 : 1.0)
-                        let attrs: [NSAttributedString.Key: Any] = [
+                        var attrs: [NSAttributedString.Key: Any] = [
                             NSAttributedString.Key(kCTFontAttributeName as String): font,
                             NSAttributedString.Key(kCTForegroundColorAttributeName as String): color,
                         ]
+                        if abs(kernPt) > 0.001 {
+                            attrs[NSAttributedString.Key(kCTKernAttributeName as String)] = kernPt
+                        }
                         let line = CTLineCreateWithAttributedString(NSAttributedString(string: runText, attributes: attrs))
                         ctx.textPosition = CGPoint(x: x, y: baselineY)
                         CTLineDraw(line, ctx)
@@ -412,6 +433,25 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
                     drawDecorations(for: cell, at: x, topY: topY, baselineY: baselineY, cellW: cellW, cellH: cellH, in: ctx)
                     col += 1
                 }
+            }
+
+            // Draw active IME preedit text inline at the cursor cell.
+            if markedTextStorage.length > 0 {
+                let cx = padX + CGFloat(cursor.x) * cellW
+                let cy = padY + CGFloat(cursor.y) * cellH
+                let preedit = markedTextStorage.string
+                let attrs: [NSAttributedString.Key: Any] = [
+                    NSAttributedString.Key(kCTFontAttributeName as String): regularFont,
+                    NSAttributedString.Key(kCTForegroundColorAttributeName as String): cgColor(defaultFg),
+                ]
+                let line = CTLineCreateWithAttributedString(NSAttributedString(string: preedit, attributes: attrs))
+                let preeditW = max(cellW, CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil)))
+                ctx.setFillColor(cgColor(defaultBg))
+                ctx.fill(CGRect(x: cx, y: cy, width: preeditW, height: cellH))
+                ctx.textPosition = CGPoint(x: cx, y: cy + metrics.baselineOffsetPt)
+                CTLineDraw(line, ctx)
+                ctx.setFillColor(cgColor(cursor.color ?? defaultFg))
+                ctx.fill(CGRect(x: cx, y: cy + cellH - 1.5, width: preeditW, height: 1.5))
             }
             ctx.restoreGState()
 
@@ -496,11 +536,22 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
         }
     }
 
+    private func paletteColor(_ colors: GhosttyRenderStateColors, at index: UInt8) -> TerminalRGB {
+        var copy = colors.palette
+        return withUnsafeBytes(of: &copy) { raw in
+            let ptr = raw.bindMemory(to: GhosttyColorRgb.self)
+            let idx = Int(index)
+            guard idx < ptr.count else { return TerminalRGB(colors.foreground) }
+            return TerminalRGB(ptr[idx])
+        }
+    }
+
     private func extractRowCells(
         _ cellsHandle: GhosttyRenderStateRowCells,
         cols: Int,
         defaultBg: TerminalRGB,
-        defaultFg: TerminalRGB
+        defaultFg: TerminalRGB,
+        colors: GhosttyRenderStateColors
     ) -> [RenderedCell] {
         var result: [RenderedCell] = []
         result.reserveCapacity(cols)
@@ -547,6 +598,8 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
             let underlineColor: TerminalRGB
             if hasStyle && style.underline_color.tag == UInt8(GHOSTTY_STYLE_COLOR_RGB.rawValue) {
                 underlineColor = TerminalRGB(style.underline_color.value.rgb)
+            } else if hasStyle && style.underline_color.tag == UInt8(GHOSTTY_STYLE_COLOR_PALETTE.rawValue) {
+                underlineColor = paletteColor(colors, at: style.underline_color.value.palette)
             } else {
                 underlineColor = fg
             }
@@ -648,6 +701,9 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
             case "w":
                 onRequestClosePopover?()
                 return true
+            case "q":
+                onRequestQuit?()
+                return true
             case "1":
                 onRequestSizePreset?(0)
                 return true
@@ -683,12 +739,21 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
             return
         }
 
-        // Control or special functional keys go directly to GhosttyKeyEncoder so Kitty keyboard
-        // disambiguation (Enter, Shift+Enter, Tab, Shift+Tab, Esc, Backspace, arrows, F2, Ctrl+...) works cleanly.
+        // While an IME composition is active, let the input method handle Enter, Escape,
+        // Backspace, Tab, and arrows first so candidate selection and commit work properly.
+        if hasMarkedText() {
+            keyDownHandledByIME = false
+            interpretKeyEvents([event])
+            if keyDownHandledByIME {
+                return
+            }
+        }
+
+        let functional = isFunctionalKey(ghosttyKey)
         let isSpecialOrControl =
             flags.contains(.control) ||
-            isFunctionalKey(ghosttyKey) ||
-            (flags.contains(.option) && !hasMarkedText())
+            functional ||
+            flags.contains(.option)
 
         if !isSpecialOrControl {
             keyDownHandledByIME = false
@@ -698,9 +763,14 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
             }
         }
 
-        let utf8Text = sanitizedEventText(event)
-        let unshifted = event.charactersIgnoringModifiers?.unicodeScalars.first?.value ?? 0
-        let consumed: GhosttyMods = (!flags.contains(.control) && !flags.contains(.option) && flags.contains(.shift))
+        let utf8Text = functional ? nil : sanitizedEventText(event)
+        let rawUnshifted = event.charactersIgnoringModifiers ?? ""
+        let normalizedUnshifted = flags.contains(.shift) ? rawUnshifted.lowercased() : rawUnshifted
+        let unshifted = normalizedUnshifted.unicodeScalars.first?.value ?? 0
+
+        // Only mark Shift as consumed when it actually produced layout text (never on functional
+        // keys such as Shift+Enter or Shift+Tab, per Kitty keyboard protocol).
+        let consumed: GhosttyMods = (utf8Text != nil && !functional && !flags.contains(.control) && !flags.contains(.option) && flags.contains(.shift))
             ? GhosttyMods(GHOSTTY_MODS_SHIFT)
             : 0
 
@@ -746,7 +816,11 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
     // MARK: - NSTextInputClient
 
     public func insertText(_ string: Any, replacementRange: NSRange) {
+        let hadMarked = markedTextStorage.length > 0
         markedTextStorage = NSMutableAttributedString()
+        if hadMarked {
+            needsDisplay = true
+        }
         let plain: String
         if let attributed = string as? NSAttributedString {
             plain = attributed.string
@@ -773,10 +847,14 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
             markedTextStorage = NSMutableAttributedString()
         }
         keyDownHandledByIME = true
+        needsDisplay = true
     }
 
     public func unmarkText() {
-        markedTextStorage = NSMutableAttributedString()
+        if markedTextStorage.length > 0 {
+            markedTextStorage = NSMutableAttributedString()
+            needsDisplay = true
+        }
     }
 
     public func selectedRange() -> NSRange {
@@ -803,7 +881,12 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
 
     public func firstRect(forCharacterRange range: NSRange, actualRange: NSRangePointer?) -> NSRect {
         guard let window else { return .zero }
-        let local = NSRect(x: contentPadding.x, y: contentPadding.y, width: metrics.widthPt, height: metrics.heightPt)
+        let local = NSRect(
+            x: contentPadding.x + CGFloat(lastCursorCell.x) * metrics.widthPt,
+            y: contentPadding.y + CGFloat(lastCursorCell.y) * metrics.heightPt,
+            width: metrics.widthPt,
+            height: metrics.heightPt
+        )
         let inWindow = convert(local, to: nil)
         return window.convertToScreen(inWindow)
     }
@@ -940,6 +1023,7 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
         let baselineOffsetPt = ceil((ascent + max(leading, 2.0) * 0.4) * scale) / scale
         return CellMetrics(
             widthPt: widthPt,
+            rawAdvancePt: rawW,
             heightPt: heightPt,
             baselineOffsetPt: baselineOffsetPt,
             scaleFactor: scale

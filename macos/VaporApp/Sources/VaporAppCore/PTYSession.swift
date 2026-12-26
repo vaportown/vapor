@@ -9,10 +9,11 @@ public enum PTYSessionError: Error, Equatable {
     case spawnFailed(Int32)
 }
 
-/// Manages a child process (`vapor --here`) attached to a real POSIX PTY via `posix_spawn`.
+/// Manages a child process (`vapor --here`) attached to a POSIX PTY via `posix_spawn`.
 ///
-/// Uses `POSIX_SPAWN_SETSID` + `FD_CLOEXEC` (never `fork()` in multithreaded Swift), delivers
-/// `SIGWINCH` on resize, and reaps the child cleanly on teardown so no zombie processes linger.
+/// Uses `POSIX_SPAWN_SETSID` + `FD_CLOEXEC` (no `fork()` in multithreaded Swift), acquires a
+/// controlling terminal via the slave device path, coordinates `waitpid` and `kill` under one
+/// lock to prevent PID reuse, and closes the master descriptor only after read/write queues drain.
 public final class PTYSession: @unchecked Sendable {
     private let lock = NSLock()
     private let readQueue = DispatchQueue(label: "town.vapor.app.pty.read", qos: .userInteractive)
@@ -22,6 +23,8 @@ public final class PTYSession: @unchecked Sendable {
     private var masterFD: Int32 = -1
     private var childPID: pid_t = -1
     private var readSource: DispatchSourceRead?
+    private var processSource: DispatchSourceProcess?
+    private var killEscalationWork: DispatchWorkItem?
     private var readingStarted = false
     private var reaped = false
     private var stopped = false
@@ -59,6 +62,7 @@ public final class PTYSession: @unchecked Sendable {
         setCloseOnExec(master)
         setCloseOnExec(slave)
 
+        let slavePath = ptsname(master).map { String(cString: $0) }
         let masterFlags = fcntl(master, F_GETFL)
         if masterFlags >= 0 {
             _ = fcntl(master, F_SETFL, masterFlags | O_NONBLOCK)
@@ -72,7 +76,8 @@ public final class PTYSession: @unchecked Sendable {
                 arguments: arguments,
                 environment: resolvedEnv,
                 workingDirectory: workingDirectory,
-                slaveFD: slave
+                slaveFD: slave,
+                slavePath: slavePath
             )
         } catch {
             _ = Darwin.close(slave)
@@ -84,10 +89,20 @@ public final class PTYSession: @unchecked Sendable {
         self.masterFD = master
         self.childPID = pid
 
-        startReaper()
+        startProcessMonitor()
         if autoStart {
             start()
         }
+    }
+
+    deinit {
+        stop(waitForExit: false)
+    }
+
+    public var pid: pid_t {
+        lock.lock()
+        defer { lock.unlock() }
+        return childPID
     }
 
     /// Begins streaming PTY output to `onOutput`. Call after wiring `onWritePTY` back to this session
@@ -102,22 +117,20 @@ public final class PTYSession: @unchecked Sendable {
         let fd = masterFD
         let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: readQueue)
         readSource = source
-        lock.unlock()
-
         source.setEventHandler { [weak self] in
             self?.drainMasterFD()
         }
+        // Close `fd` only after kqueue unregisters it on `readQueue` and any in-flight write on
+        // `writeQueue` finishes, preventing FD reuse races.
+        let wQueue = writeQueue
+        source.setCancelHandler {
+            wQueue.async {
+                _ = Darwin.close(fd)
+            }
+        }
+        lock.unlock()
+
         source.resume()
-    }
-
-    deinit {
-        stop(waitForExit: false)
-    }
-
-    public var pid: pid_t {
-        lock.lock()
-        defer { lock.unlock() }
-        return childPID
     }
 
     public func write(_ data: Data) {
@@ -129,10 +142,8 @@ public final class PTYSession: @unchecked Sendable {
 
     public func resize(cols: UInt16, rows: UInt16, widthPx: UInt16, heightPx: UInt16) {
         lock.lock()
-        let fd = masterFD
-        let pid = childPID
-        lock.unlock()
-        guard fd >= 0 else { return }
+        defer { lock.unlock() }
+        guard masterFD >= 0 else { return }
 
         var ws = winsize(
             ws_row: max(1, rows),
@@ -140,59 +151,70 @@ public final class PTYSession: @unchecked Sendable {
             ws_xpixel: widthPx,
             ws_ypixel: heightPx
         )
-        _ = ioctl(fd, TIOCSWINSZ, &ws)
-        if pid > 0 {
-            _ = Darwin.kill(-pid, SIGWINCH)
+        _ = ioctl(masterFD, TIOCSWINSZ, &ws)
+        if !reaped && childPID > 0 {
+            _ = Darwin.kill(-childPID, SIGWINCH)
         }
     }
 
-    /// Stops the child cleanly (`SIGHUP` to its process group, escalating to `SIGKILL` after 400 ms)
-    /// and closes the PTY master descriptor.
+    /// Stops the child (`SIGHUP` to its process group, escalating to `SIGKILL` after 400 ms)
+    /// and schedules safe closure of the PTY master descriptor.
     public func stop(waitForExit: Bool = false) {
+        var shouldWait = false
+
         lock.lock()
-        if stopped {
-            lock.unlock()
-            if waitForExit {
-                waitUntilReaped(timeoutSeconds: 1.0)
+        if !stopped {
+            stopped = true
+            closeMasterFDLocked()
+            if !reaped && childPID > 0 {
+                _ = Darwin.kill(-childPID, SIGHUP)
+                if !waitForExit {
+                    // Retain `self` in the escalation item until the process exits or SIGKILL runs
+                    // so `deinit`/teardown never orphans a SIGHUP-ignoring child.
+                    let work = DispatchWorkItem { [self] in
+                        self.escalateKill()
+                    }
+                    killEscalationWork = work
+                    waitQueue.asyncAfter(deadline: .now() + 0.4, execute: work)
+                }
             }
-            return
         }
-        stopped = true
-        let source = readSource
-        readSource = nil
-        let fd = masterFD
-        masterFD = -1
-        let pid = childPID
+        shouldWait = waitForExit && !reaped
         lock.unlock()
 
-        source?.cancel()
-        if fd >= 0 {
-            _ = Darwin.close(fd)
-        }
-
-        if pid > 0 {
-            _ = Darwin.kill(-pid, SIGHUP)
-            if waitForExit {
-                if !waitUntilReaped(timeoutSeconds: 0.4) {
-                    _ = Darwin.kill(-pid, SIGKILL)
-                    _ = waitUntilReaped(timeoutSeconds: 1.0)
-                }
-            } else {
-                waitQueue.asyncAfter(deadline: .now() + 0.4) { [weak self] in
-                    guard let self else { return }
-                    self.lock.lock()
-                    let stillAlive = !self.reaped && self.childPID > 0
-                    let target = self.childPID
-                    self.lock.unlock()
-                    if stillAlive {
-                        _ = Darwin.kill(-target, SIGKILL)
-                    }
-                }
+        if shouldWait {
+            if !waitUntilReaped(timeoutSeconds: 0.4) {
+                escalateKill()
+                _ = waitUntilReaped(timeoutSeconds: 1.0)
             }
         }
     }
 
     // MARK: - Internal I/O & Reaping
+
+    private func escalateKill() {
+        lock.lock()
+        killEscalationWork = nil
+        if !reaped && childPID > 0 {
+            _ = Darwin.kill(-childPID, SIGKILL)
+        }
+        lock.unlock()
+    }
+
+    private func closeMasterFDLocked() {
+        let fd = masterFD
+        guard fd >= 0 else { return }
+        masterFD = -1
+        if let source = readSource {
+            readSource = nil
+            source.cancel()
+        } else {
+            // `start()` was never called, so no read source owns `fd`.
+            writeQueue.async {
+                _ = Darwin.close(fd)
+            }
+        }
+    }
 
     private func drainMasterFD() {
         var buffer = [UInt8](repeating: 0, count: 16_384)
@@ -211,14 +233,18 @@ public final class PTYSession: @unchecked Sendable {
                     break
                 }
             } else if n == 0 {
-                closeMasterOnEOF()
+                lock.lock()
+                closeMasterFDLocked()
+                lock.unlock()
                 break
             } else if errno == EAGAIN || errno == EWOULDBLOCK {
                 break
             } else if errno == EINTR {
                 continue
             } else {
-                closeMasterOnEOF()
+                lock.lock()
+                closeMasterFDLocked()
+                lock.unlock()
                 break
             }
         }
@@ -228,30 +254,23 @@ public final class PTYSession: @unchecked Sendable {
         }
     }
 
-    private func closeMasterOnEOF() {
-        lock.lock()
-        let source = readSource
-        readSource = nil
-        let fd = masterFD
-        masterFD = -1
-        lock.unlock()
-
-        source?.cancel()
-        if fd >= 0 {
-            _ = Darwin.close(fd)
-        }
-    }
-
     private func writeSync(_ data: Data) {
+        // Because `Darwin.close(fd)` is dispatched onto `writeQueue`, `fd` remains valid for the
+        // duration of this synchronous closure on `writeQueue`.
+        lock.lock()
+        let fd = masterFD
+        lock.unlock()
+        guard fd >= 0 else { return }
+
         data.withUnsafeBytes { raw in
             guard let base = raw.baseAddress else { return }
             var offset = 0
             let total = raw.count
             while offset < total {
                 lock.lock()
-                let fd = masterFD
+                let stillOpen = (masterFD == fd)
                 lock.unlock()
-                guard fd >= 0 else { return }
+                guard stillOpen else { return }
 
                 let written = Darwin.write(fd, base.advanced(by: offset), total - offset)
                 if written > 0 {
@@ -271,58 +290,91 @@ public final class PTYSession: @unchecked Sendable {
         }
     }
 
-    private func startReaper() {
-        waitQueue.async { [weak self] in
-            guard let self else { return }
-            self.lock.lock()
-            let pid = self.childPID
-            self.lock.unlock()
-            guard pid > 0 else { return }
-
-            var status: Int32 = 0
-            while true {
-                let rc = Darwin.waitpid(pid, &status, 0)
-                if rc == -1 && errno == EINTR {
-                    continue
-                }
-                break
-            }
-
-            let exitCode: Int32
-            if (status & 0x7F) == 0 {
-                exitCode = (status >> 8) & 0xFF
-            } else {
-                exitCode = 128 + (status & 0x7F)
-            }
-
-            self.lock.lock()
-            self.reaped = true
-            let wasStopped = self.stopped
-            self.lock.unlock()
-
-            self.closeMasterOnEOF()
-            if !wasStopped {
-                self.onExit(exitCode)
-            }
+    private func startProcessMonitor() {
+        lock.lock()
+        let pid = childPID
+        guard pid > 0 else {
+            lock.unlock()
+            return
         }
+        let source = DispatchSource.makeProcessSource(
+            identifier: pid,
+            eventMask: .exit,
+            queue: waitQueue
+        )
+        processSource = source
+        source.setEventHandler { [weak self] in
+            self?.reapIfExited()
+        }
+        lock.unlock()
+
+        source.resume()
+        // Handle the edge case where the child exited before the kqueue filter attached.
+        waitQueue.async { [weak self] in
+            self?.reapIfExited()
+        }
+    }
+
+    @discardableResult
+    private func reapIfExited() -> Bool {
+        var exitCodeToReport: Int32?
+
+        lock.lock()
+        if reaped {
+            lock.unlock()
+            return true
+        }
+        let pid = childPID
+        guard pid > 0 else {
+            reaped = true
+            lock.unlock()
+            return true
+        }
+
+        var status: Int32 = 0
+        var rc: pid_t
+        repeat {
+            rc = Darwin.waitpid(pid, &status, WNOHANG)
+        } while rc == -1 && errno == EINTR
+
+        if rc == pid || (rc == -1 && errno == ECHILD) {
+            reaped = true
+            childPID = -1
+            let pSource = processSource
+            processSource = nil
+            killEscalationWork?.cancel()
+            killEscalationWork = nil
+            closeMasterFDLocked()
+            let wasStopped = stopped
+            if !wasStopped {
+                if (status & 0x7F) == 0 {
+                    exitCodeToReport = (status >> 8) & 0xFF
+                } else {
+                    exitCodeToReport = 128 + (status & 0x7F)
+                }
+            }
+            lock.unlock()
+            pSource?.cancel()
+            if let exitCodeToReport {
+                onExit(exitCodeToReport)
+            }
+            return true
+        }
+
+        lock.unlock()
+        return false
     }
 
     @discardableResult
     private func waitUntilReaped(timeoutSeconds: Double) -> Bool {
         let deadline = Date().addingTimeInterval(timeoutSeconds)
         while Date() < deadline {
-            lock.lock()
-            let done = reaped
-            lock.unlock()
-            if done {
+            if reapIfExited() {
                 return true
             }
             Thread.sleep(forTimeInterval: 0.01)
         }
-        lock.lock()
-        let done = reaped
-        lock.unlock()
-        return done
+        return reapIfExited()
     }
 
     // MARK: - Spawning
@@ -351,15 +403,26 @@ public final class PTYSession: @unchecked Sendable {
         arguments: [String],
         environment: [String: String],
         workingDirectory: String?,
-        slaveFD: Int32
+        slaveFD: Int32,
+        slavePath: String?
     ) throws -> pid_t {
         var fileActions: posix_spawn_file_actions_t?
         posix_spawn_file_actions_init(&fileActions)
         defer { posix_spawn_file_actions_destroy(&fileActions) }
 
-        posix_spawn_file_actions_adddup2(&fileActions, slaveFD, STDIN_FILENO)
-        posix_spawn_file_actions_adddup2(&fileActions, slaveFD, STDOUT_FILENO)
-        posix_spawn_file_actions_adddup2(&fileActions, slaveFD, STDERR_FILENO)
+        // Opening the slave device without O_NOCTTY after POSIX_SPAWN_SETSID makes it the
+        // child's controlling terminal (/dev/tty), so external editors work inside `vapor --here`.
+        if let slavePath, !slavePath.isEmpty {
+            slavePath.withCString { cPath in
+                _ = posix_spawn_file_actions_addopen(&fileActions, STDIN_FILENO, cPath, O_RDWR, 0)
+            }
+            posix_spawn_file_actions_adddup2(&fileActions, STDIN_FILENO, STDOUT_FILENO)
+            posix_spawn_file_actions_adddup2(&fileActions, STDIN_FILENO, STDERR_FILENO)
+        } else {
+            posix_spawn_file_actions_adddup2(&fileActions, slaveFD, STDIN_FILENO)
+            posix_spawn_file_actions_adddup2(&fileActions, slaveFD, STDOUT_FILENO)
+            posix_spawn_file_actions_adddup2(&fileActions, slaveFD, STDERR_FILENO)
+        }
         if let workingDirectory, !workingDirectory.isEmpty {
             workingDirectory.withCString { cdir in
                 _ = posix_spawn_file_actions_addchdir_np(&fileActions, cdir)
@@ -370,7 +433,7 @@ public final class PTYSession: @unchecked Sendable {
         posix_spawnattr_init(&attr)
         defer { posix_spawnattr_destroy(&attr) }
 
-        // Put the child in its own session and process group so resize/cleanup signals target it cleanly.
+        // Put the child in its own session and process group so resize and teardown signals target it.
         let flags = Int16(POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGDEF)
         posix_spawnattr_setflags(&attr, flags)
         var defaultSignals = sigset_t()

@@ -118,69 +118,90 @@ public enum GhosttyEngineError: Error {
 private let modeFocusEvent: GhosttyMode = ghostty_mode_new(1004, false)
 private let modeBracketedPaste: GhosttyMode = ghostty_mode_new(2004, false)
 private let modeReportColorScheme: GhosttyMode = ghostty_mode_new(2031, false)
+private let pngMagicBytes: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+private let maxDecodedKittyDimension = 4096
 
 /// Decodes PNG payloads for Kitty graphics (`f=100`) using macOS ImageIO into straight RGBA8
 /// buffers owned by `libghostty-vt`'s allocator.
 private let decodeKittyPngCallback: GhosttySysDecodePngFn = { _, allocator, dataPtr, dataLen, outPtr in
-    guard let dataPtr, dataLen > 0, let outPtr else { return false }
-    let cfData = CFDataCreateWithBytesNoCopy(
-        kCFAllocatorDefault,
-        dataPtr,
-        dataLen,
-        kCFAllocatorNull
-    )
-    guard let cfData,
-          let source = CGImageSourceCreateWithData(cfData, nil),
-          let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil)
-    else {
+    guard let dataPtr, dataLen >= pngMagicBytes.count, let outPtr else { return false }
+    for index in 0..<pngMagicBytes.count where dataPtr[index] != pngMagicBytes[index] {
         return false
     }
 
-    let width = cgImage.width
-    let height = cgImage.height
-    guard width > 0, height > 0, width <= 4096, height <= 4096 else {
-        return false
-    }
-    let byteCount = width * height * 4
-    guard let dst = ghostty_alloc(allocator, byteCount) else {
-        return false
-    }
-    memset(dst, 0, byteCount)
-
-    guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
-          let ctx = CGContext(
-              data: dst,
-              width: width,
-              height: height,
-              bitsPerComponent: 8,
-              bytesPerRow: width * 4,
-              space: colorSpace,
-              bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-          )
-    else {
-        ghostty_free(allocator, dst, byteCount)
-        return false
-    }
-
-    ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
-
-    // Convert premultiplied RGBA to straight RGBA per GhosttySysImage contract.
-    let pixelCount = width * height
-    for i in 0..<pixelCount {
-        let base = i * 4
-        let a = Int(dst[base + 3])
-        if a > 0 && a < 255 {
-            dst[base] = UInt8(min(255, (Int(dst[base]) * 255 + a / 2) / a))
-            dst[base + 1] = UInt8(min(255, (Int(dst[base + 1]) * 255 + a / 2) / a))
-            dst[base + 2] = UInt8(min(255, (Int(dst[base + 2]) * 255 + a / 2) / a))
+    return autoreleasepool {
+        guard let cfData = CFDataCreateWithBytesNoCopy(
+            kCFAllocatorDefault,
+            dataPtr,
+            dataLen,
+            kCFAllocatorNull
+        ) else {
+            return false
         }
-    }
 
-    outPtr.pointee.width = UInt32(width)
-    outPtr.pointee.height = UInt32(height)
-    outPtr.pointee.data = dst
-    outPtr.pointee.data_len = byteCount
-    return true
+        let sourceOptions: [CFString: Any] = [
+            kCGImageSourceShouldCache: false,
+            kCGImageSourceTypeIdentifierHint: "public.png" as CFString,
+        ]
+        guard let source = CGImageSourceCreateWithData(cfData, sourceOptions as CFDictionary),
+              let cgImage = CGImageSourceCreateImageAtIndex(source, 0, sourceOptions as CFDictionary)
+        else {
+            return false
+        }
+
+        let width = cgImage.width
+        let height = cgImage.height
+        guard width > 0, height > 0,
+              width <= maxDecodedKittyDimension,
+              height <= maxDecodedKittyDimension
+        else {
+            return false
+        }
+
+        let (pixelCount, pixelOverflow) = width.multipliedReportingOverflow(by: height)
+        let (byteCount, byteOverflow) = pixelCount.multipliedReportingOverflow(by: 4)
+        guard !pixelOverflow, !byteOverflow, byteCount > 0 else {
+            return false
+        }
+        guard let dst = ghostty_alloc(allocator, byteCount) else {
+            return false
+        }
+        memset(dst, 0, byteCount)
+
+        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(
+                  data: dst,
+                  width: width,
+                  height: height,
+                  bitsPerComponent: 8,
+                  bytesPerRow: width * 4,
+                  space: colorSpace,
+                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              )
+        else {
+            ghostty_free(allocator, dst, byteCount)
+            return false
+        }
+
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+
+        // Convert premultiplied RGBA to straight RGBA per GhosttySysImage contract.
+        for i in 0..<pixelCount {
+            let base = i * 4
+            let a = Int(dst[base + 3])
+            if a > 0 && a < 255 {
+                dst[base] = UInt8(min(255, (Int(dst[base]) * 255 + a / 2) / a))
+                dst[base + 1] = UInt8(min(255, (Int(dst[base + 1]) * 255 + a / 2) / a))
+                dst[base + 2] = UInt8(min(255, (Int(dst[base + 2]) * 255 + a / 2) / a))
+            }
+        }
+
+        outPtr.pointee.width = UInt32(width)
+        outPtr.pointee.height = UInt32(height)
+        outPtr.pointee.data = dst
+        outPtr.pointee.data_len = byteCount
+        return true
+    }
 }
 
 /// Process-wide one-time registration of `libghostty-vt` system callbacks (`GHOSTTY_SYS_OPT_DECODE_PNG`).
@@ -193,9 +214,13 @@ private let registerGhosttySystemOnce: Void = {
 
 /// Thread-safe, zero-scrollback Swift wrapper around `libghostty-vt` 1.1.0.
 ///
-/// All C resources are deterministically released on `close()` and `deinit` after
-/// detaching `USERDATA` and callbacks.
+/// Lock ordering is strictly `renderLock -> lock`:
+/// - `renderLock` serializes all `renderState`/`rowIterator`/`rowCells` access and blocks `close()`
+///   from freeing handles while a frame draw is active.
+/// - `lock` protects `terminal` mutations, encoders, and callback properties, and is released before
+///   CoreText rendering runs so PTY VT writes never stall on drawing.
 public final class GhosttyTerminalEngine: @unchecked Sendable {
+    private let renderLock = NSLock()
     private let lock = NSLock()
     private var isClosed = false
 
@@ -217,8 +242,34 @@ public final class GhosttyTerminalEngine: @unchecked Sendable {
     private var pendingPTYWrites: [Data] = []
     private var pendingTitle: String?
 
-    public var onWritePTY: ((Data) -> Void)?
-    public var onTitleChanged: ((String) -> Void)?
+    private var _onWritePTY: ((Data) -> Void)?
+    private var _onTitleChanged: ((String) -> Void)?
+
+    public var onWritePTY: ((Data) -> Void)? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _onWritePTY
+        }
+        set {
+            lock.lock()
+            _onWritePTY = isClosed ? nil : newValue
+            lock.unlock()
+        }
+    }
+
+    public var onTitleChanged: ((String) -> Void)? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _onTitleChanged
+        }
+        set {
+            lock.lock()
+            _onTitleChanged = isClosed ? nil : newValue
+            lock.unlock()
+        }
+    }
 
     public init(
         cols: UInt16 = 80,
@@ -322,8 +373,10 @@ public final class GhosttyTerminalEngine: @unchecked Sendable {
         close()
     }
 
-    /// Deterministically releases all `libghostty-vt` memory. Idempotent.
+    /// Deterministically releases all `libghostty-vt` memory after any active `drawFrame` completes.
     public func close() {
+        renderLock.lock()
+        defer { renderLock.unlock() }
         lock.lock()
         guard !isClosed else {
             lock.unlock()
@@ -361,8 +414,8 @@ public final class GhosttyTerminalEngine: @unchecked Sendable {
         terminal = nil
         pendingPTYWrites.removeAll(keepingCapacity: false)
         pendingTitle = nil
-        onWritePTY = nil
-        onTitleChanged = nil
+        _onWritePTY = nil
+        _onTitleChanged = nil
         lock.unlock()
     }
 
@@ -386,6 +439,8 @@ public final class GhosttyTerminalEngine: @unchecked Sendable {
         var replies: [Data] = []
         var titleUpdate: String?
         let shouldRedraw: Bool
+        let writeHandler: ((Data) -> Void)?
+        let titleHandler: ((String) -> Void)?
 
         lock.lock()
         if !isClosed, let term = terminal {
@@ -402,8 +457,8 @@ public final class GhosttyTerminalEngine: @unchecked Sendable {
         } else {
             shouldRedraw = false
         }
-        let writeHandler = onWritePTY
-        let titleHandler = onTitleChanged
+        writeHandler = _onWritePTY
+        titleHandler = _onTitleChanged
         lock.unlock()
 
         for reply in replies {
@@ -439,7 +494,7 @@ public final class GhosttyTerminalEngine: @unchecked Sendable {
         )
         replies = pendingPTYWrites
         pendingPTYWrites.removeAll(keepingCapacity: true)
-        writeHandler = onWritePTY
+        writeHandler = _onWritePTY
         lock.unlock()
 
         for reply in replies {
@@ -477,7 +532,7 @@ public final class GhosttyTerminalEngine: @unchecked Sendable {
                 }
             }
         }
-        writeHandler = onWritePTY
+        writeHandler = _onWritePTY
         lock.unlock()
 
         if let schemeReport {
@@ -664,10 +719,9 @@ public final class GhosttyTerminalEngine: @unchecked Sendable {
 
     // MARK: - Rendering Snapshot
 
-    /// Runs a two-phase render state update (`begin_update` under `lock`, `end_update` + draw
-    /// off `lock`) and keeps `imageCache` synchronized with active Kitty graphics placements.
-    ///
-    /// Must be called from a single render thread (typically the main thread).
+    /// Updates `renderState` and syncs Kitty graphics pixels under `lock`, then releases `lock`
+    /// while holding `renderLock` so `body` can iterate rows and draw without blocking PTY VT writes
+    /// and without racing against `close()`.
     public func drawFrame(
         imageCache: inout [KittyImageCacheKey: CGImage],
         body: (
@@ -680,13 +734,16 @@ public final class GhosttyTerminalEngine: @unchecked Sendable {
             _ defaultFg: TerminalRGB,
             _ cursor: TerminalCursorState,
             _ placements: [KittyPlacement],
-            _ images: [KittyImageCacheKey: CGImage]
+            _ images: [KittyImageCacheKey: CGImage],
+            _ colors: GhosttyRenderStateColors
         ) -> Void
     ) {
+        renderLock.lock()
+        defer { renderLock.unlock() }
+
         var rstateRef: GhosttyRenderState?
         var riterRef: GhosttyRenderStateRowIterator?
         var rcellsRef: GhosttyRenderStateRowCells?
-        var iiterRef: GhosttyRenderStateImageIterator?
         var placements: [KittyPlacement] = []
 
         lock.lock()
@@ -697,29 +754,25 @@ public final class GhosttyTerminalEngine: @unchecked Sendable {
            let rcells = rowCells,
            let iiter = imageIterator
         {
-            if ghostty_render_state_begin_update(rstate, term) == GHOSTTY_SUCCESS {
+            if ghostty_render_state_begin_update(rstate, term) == GHOSTTY_SUCCESS,
+               ghostty_render_state_end_update(rstate) == GHOSTTY_SUCCESS
+            {
+                placements = collectPlacementsAndSyncImagesLocked(
+                    term: term,
+                    renderState: rstate,
+                    imageIterator: iiter,
+                    imageCache: &imageCache
+                )
                 rstateRef = rstate
                 riterRef = riter
                 rcellsRef = rcells
-                iiterRef = iiter
-
-                // Sync Kitty image pixels under `lock` while borrowed pointers from `term` are valid.
-                if ghostty_render_state_end_update(rstate) == GHOSTTY_SUCCESS {
-                    placements = collectPlacementsAndSyncImagesLocked(
-                        term: term,
-                        renderState: rstate,
-                        imageIterator: iiter,
-                        imageCache: &imageCache
-                    )
-                }
             }
         }
         lock.unlock()
 
         guard let rstate = rstateRef,
               let riter = riterRef,
-              let rcells = rcellsRef,
-              iiterRef != nil
+              let rcells = rcellsRef
         else {
             return
         }
@@ -764,7 +817,8 @@ public final class GhosttyTerminalEngine: @unchecked Sendable {
             TerminalRGB(colors.foreground),
             cursor,
             placements,
-            imageCache
+            imageCache,
+            colors
         )
 
         _ = ghostty_render_state_clean(rstate)
@@ -775,7 +829,7 @@ public final class GhosttyTerminalEngine: @unchecked Sendable {
     public func plainTextLines() -> [String] {
         var cache: [KittyImageCacheKey: CGImage] = [:]
         var lines: [String] = []
-        drawFrame(imageCache: &cache) { rstate, riter, rcells, _, _, _, _, _, _, _ in
+        drawFrame(imageCache: &cache) { rstate, riter, rcells, _, _, _, _, _, _, _, _ in
             var iterHandle = riter
             guard ghostty_render_state_get(rstate, GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR, &iterHandle) == GHOSTTY_SUCCESS
             else {
@@ -816,7 +870,7 @@ public final class GhosttyTerminalEngine: @unchecked Sendable {
     public func kittyPlacementCount() -> Int {
         var cache: [KittyImageCacheKey: CGImage] = [:]
         var count = 0
-        drawFrame(imageCache: &cache) { _, _, _, _, _, _, _, _, placements, _ in
+        drawFrame(imageCache: &cache) { _, _, _, _, _, _, _, _, placements, _, _ in
             count = placements.count
         }
         return count
@@ -1000,24 +1054,27 @@ public final class GhosttyTerminalEngine: @unchecked Sendable {
               ghostty_kitty_graphics_image_get(image, GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_FORMAT, &format) == GHOSTTY_SUCCESS,
               ghostty_kitty_graphics_image_get(image, GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_PIXELS, &pixels) == GHOSTTY_SUCCESS,
               let srcPtr = pixels.ptr,
-              width > 0, height > 0
+              width > 0, height > 0,
+              width <= UInt32(maxDecodedKittyDimension),
+              height <= UInt32(maxDecodedKittyDimension)
         else {
             return nil
         }
 
         let w = Int(width)
         let h = Int(height)
-        let pixelCount = w * h
-        guard pixelCount > 0, pixelCount <= 16_777_216 else { return nil }
+        let (pixelCount, pixelOverflow) = w.multipliedReportingOverflow(by: h)
+        let (byteCount, byteOverflow) = pixelCount.multipliedReportingOverflow(by: 4)
+        guard !pixelOverflow, !byteOverflow, pixelCount > 0 else { return nil }
 
         // Copy & normalize to 32-bit premultiplied RGBA so CoreGraphics owns its bytes
         // independently of `libghostty-vt` storage mutations.
-        var rgba = Data(count: pixelCount * 4)
+        var rgba = Data(count: byteCount)
         let converted: Bool = rgba.withUnsafeMutableBytes { dstRaw in
             guard let dst = dstRaw.bindMemory(to: UInt8.self).baseAddress else { return false }
             switch format {
             case GHOSTTY_KITTY_IMAGE_FORMAT_RGBA:
-                guard pixels.len >= pixelCount * 4 else { return false }
+                guard pixels.len >= byteCount else { return false }
                 for i in 0..<pixelCount {
                     let s = i * 4
                     let a = UInt16(srcPtr[s + 3])
