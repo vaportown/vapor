@@ -43,6 +43,7 @@ struct Pending {
 enum Progress {
     Sending,
     Queued,
+    CheckingQueue { since: u64 },
     Confirming { since: u64 },
     Unconfirmed,
 }
@@ -53,20 +54,35 @@ impl Pending {
             Progress::Sending => "Sending",
             Progress::Queued if self.timing == Timing::Queue => "Queued for the next turn",
             Progress::Queued => "Waiting for the session",
+            Progress::CheckingQueue { .. } => "Checking queue",
             Progress::Confirming { .. } => "Confirming submission",
             Progress::Unconfirmed => "Unconfirmed. Check Rex.",
         }
     }
 
-    fn confirming(&self, ms: u64) -> Progress {
-        // Allow for a late echo, a late redraw after Enter, and the host
-        // reporting the result. Time in the queue uses none of this window.
-        match self.progress {
-            Progress::Confirming { since } if ms.saturating_sub(since) >= 75_000 => {
-                Progress::Unconfirmed
-            }
-            Progress::Confirming { .. } | Progress::Unconfirmed => self.progress,
-            _ => Progress::Confirming { since: ms },
+    fn can_cancel(&self) -> bool {
+        matches!(
+            self.progress,
+            Progress::Queued | Progress::CheckingQueue { .. }
+        )
+    }
+
+    fn checking(&self, ms: u64, missing: bool) -> Progress {
+        // Keep Cancel through a lost read. A fresh queue receipt ends that
+        // wait. A claim starts a separate window for echo, Enter, and reporting.
+        let queue = missing && self.can_cancel();
+        let since = match self.progress {
+            Progress::Unconfirmed => return Progress::Unconfirmed,
+            Progress::CheckingQueue { since } if queue => since,
+            Progress::Confirming { since } => since,
+            _ => ms,
+        };
+        if ms.saturating_sub(since) >= 75_000 {
+            Progress::Unconfirmed
+        } else if queue {
+            Progress::CheckingQueue { since }
+        } else {
+            Progress::Confirming { since }
         }
     }
 
@@ -74,6 +90,7 @@ impl Pending {
         match self.progress {
             Progress::Unconfirmed => None,
             Progress::Queued if self.timing == Timing::Queue => Some(ms + 2_000),
+            Progress::CheckingQueue { .. } => Some(ms + 2_000),
             Progress::Confirming { since } if ms.saturating_sub(since) >= 3_000 => Some(ms + 2_000),
             _ => Some(ms + 500),
         }
@@ -269,16 +286,15 @@ impl Replies {
         };
         // Reopening the reader can start a status read before the original
         // response arrives. An older observation must not restore Cancel.
-        let phase = match reply {
-            HomeReply::Delivery { receipt } if receipt.request_id == *request_id => receipt.phase,
+        let (phase, missing) = match reply {
+            HomeReply::Delivery { receipt } if receipt.request_id == *request_id => {
+                (receipt.phase, false)
+            }
             HomeReply::Refused {
                 why: Refusal::Changed,
                 ..
-            } if matches!(action, SessionInput::Send { .. }) => Phase::Refused,
-            // A missing or unrelated status cannot establish that the wrapper
-            // claimed this reply. Keep Cancel until its own receipt changes.
-            _ if pending.progress == Progress::Queued => Phase::Queued,
-            _ => Phase::OutcomeUnknown,
+            } if matches!(action, SessionInput::Send { .. }) => (Phase::Refused, false),
+            _ => (Phase::OutcomeUnknown, true),
         };
         if number < pending.last_reply && matches!(phase, Phase::Queued | Phase::OutcomeUnknown) {
             return;
@@ -286,7 +302,9 @@ impl Replies {
         pending.last_reply = number;
         match phase {
             Phase::Queued if pending.timing != Timing::Steer => pending.progress = Progress::Queued,
-            Phase::Queued | Phase::OutcomeUnknown => pending.progress = pending.confirming(ms),
+            Phase::Queued | Phase::OutcomeUnknown => {
+                pending.progress = pending.checking(ms, missing)
+            }
             Phase::Submitted => {
                 draft.field.take();
                 draft.pending = None;
@@ -468,7 +486,7 @@ impl Screen {
         let Some(pending) = &self.replies.drafts[&reader.id].pending else {
             return;
         };
-        if cancel && pending.progress != Progress::Queued {
+        if cancel && !pending.can_cancel() {
             return;
         }
         self.input_request(SessionInput::Check {

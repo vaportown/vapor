@@ -360,7 +360,7 @@ impl Screen {
                     if narrow { " Check " } else { " Ctrl+L Check " },
                     "check",
                 ));
-                if p.progress == Progress::Queued {
+                if p.can_cancel() {
                     buttons.push(Piece::tap(
                         Tone::Text,
                         if narrow {

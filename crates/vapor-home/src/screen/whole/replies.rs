@@ -535,3 +535,42 @@ fn a_late_confirmation_belongs_to_the_session_that_sent_the_reply() {
     screen.read_session("s0".into());
     assert!(!text(&mut screen).contains("✓ Submitted"));
 }
+
+// [sessions.open]
+#[test]
+fn a_lost_queue_receipt_has_a_bounded_wait_and_can_recover() {
+    let mut screen = pinned(true, 60);
+    screen.input(Input::Paste("Hold this".into()), 1100);
+    let sent = actions(press(&mut screen, Code::Enter, 2000));
+    let [(n, SessionInput::Send { input })] = &sent[..] else {
+        panic!("{sent:?}")
+    };
+    let id = input.request_id.as_str();
+    receipt(&mut screen, *n, id, Phase::Queued, 2100);
+    for (ms, reply) in [
+        (3000, "missing"),
+        (70_000, id),
+        (90_000, "missing"),
+        (166_000, "missing"),
+    ] {
+        screen.settle(ms);
+        let effects = actions(screen.effects());
+        let [(n, SessionInput::Check { key, cancel: false })] = &effects[..] else {
+            panic!("{effects:?}")
+        };
+        assert_eq!(key.request_id, id);
+        receipt(&mut screen, *n, reply, Phase::Queued, ms + 1);
+        let shown = text(&mut screen);
+        assert_eq!(shown.contains("Cancel"), ms != 166_000, "{shown}");
+    }
+    assert!(text(&mut screen).contains("New reply"));
+    screen.settle(200_000);
+    assert!(actions(screen.effects()).is_empty());
+    let manual = actions(control(&mut screen, 'l', 201_000));
+    let [(n, SessionInput::Check { key, cancel: false })] = &manual[..] else {
+        panic!("{manual:?}")
+    };
+    assert_eq!(key.request_id, id);
+    receipt(&mut screen, *n, id, Phase::Submitted, 202_000);
+    assert!(text(&mut screen).contains("✓ Submitted"));
+}
