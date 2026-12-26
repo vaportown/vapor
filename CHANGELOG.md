@@ -2,6 +2,11 @@
 
 The [release page](https://github.com/vaportown/vapor/releases) describes the versions before 0.8.0.
 
+## 0.8.9 (prerelease)
+
+- **Reply from the session list.** Click a session or press Enter to read the latest response, review earlier turns, and type or dictate a reply. Press Ctrl+R to open the session in Rex.
+- **Reply from your iPhone.** Pair your phone in Vapor for Mac settings. In Nearby sessions on iPhone, open a session, review a draft, and send it to the Mac on the same network.
+
 ## 0.8.7
 
 - **Review mission edits in Needs you.** A session outside a mission can propose changes to its title, brief, schedule, or worker count. Check the changed lines and choose Allow once or Reject. An approval covers that edit alone.
