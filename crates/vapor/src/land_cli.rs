@@ -572,8 +572,13 @@ fn cancelled(left: &Value, merging: bool) -> String {
 fn registered(reply: &Value) -> String {
     let landing = &reply["landing"];
     if landing["phase"] == "failed" {
+        let commit = landing["head_sha"]
+            .as_str()
+            .filter(|sha| vapor_core::landing::valid_sha(sha))
+            .map(|sha| format!(" at {}", &sha[..7]))
+            .unwrap_or_default();
         return format!(
-            "{}\n{FAILED_WATCH} Check the latest jobs and merge status on GitHub.",
+            "Last poll{commit}  {}\n{FAILED_WATCH} Check the latest commit, jobs, and merge status on GitHub.",
             line(landing)
         );
     }
@@ -1189,6 +1194,7 @@ mod tests {
             let reply = json!({"created": false, "landing": {
                 "url": "https://github.com/o/r/pull/7", "phase":"failed", "merge":merge,
                 "detail":"checks passed after a failure", "checks_passed": 2, "checks_total": 2,
+                "head_sha": "a".repeat(40),
                 "repo":"o/r", "pr":7
             }});
             let text = registered(&reply);
@@ -1199,6 +1205,7 @@ mod tests {
                 "{text}"
             );
             assert!(text.contains("checks passed after a failure") && text.contains("new commit"));
+            assert!(text.contains("aaaaaaa") && text.contains("Last poll"));
         }
     }
 

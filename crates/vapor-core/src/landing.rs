@@ -376,9 +376,8 @@ impl<'a> Line<'a> {
 pub enum LineFate {
     /// True as the landing stands, and the newest such line of its landing: type it.
     Type,
-    /// The step that sent it is not stored yet, or was lost when the daemon
-    /// stopped and will be taken again. Leave it queued: the stored state decides
-    /// on a later ask.
+    /// The step that sent it is not stored yet, or a partial poll cannot
+    /// confirm a queued retry result. Leave it queued for a later ask.
     Wait,
     /// True, and a newer true line of the same landing says more. Never typed.
     Superseded,
@@ -436,6 +435,8 @@ pub fn judge_lines(keys: &[&str], now: LandingNow<'_>) -> Vec<LineFate> {
         LandingNow::Stored(state) => {
             let merged = matches!(state.phase, LandingPhase::Merged | LandingPhase::Advisory);
             let timed_out = state.timed_out();
+            // The daemon may append a delivery note to the detail.
+            let incomplete = state.detail.starts_with(RERUN_INCOMPLETE);
             keys.iter()
                 .enumerate()
                 .map(|(at, key)| {
@@ -459,13 +460,17 @@ pub fn judge_lines(keys: &[&str], now: LandingNow<'_>) -> Vec<LineFate> {
                         Some(Line::Failed { sha }) => {
                             on_head(sha)
                                 && ((state.phase == LandingPhase::Failed
-                                    && state.rerun_notice.is_none())
+                                    && (state.rerun_notice.is_none() || incomplete))
                                     || timed_out)
                         }
                         Some(Line::Rerun { sha }) => {
-                            on_head(sha)
+                            let current = on_head(sha)
                                 && state.phase == LandingPhase::Failed
-                                && state.rerun_notice.as_deref() == Some(*key)
+                                && state.rerun_notice.as_deref() == Some(*key);
+                            if current && incomplete {
+                                return LineFate::Wait;
+                            }
+                            current
                         }
                         Some(Line::MergeFailed { sha }) => {
                             on_head(sha) && (state.phase == LandingPhase::Checking || timed_out)
@@ -619,7 +624,11 @@ pub struct LandingState {
     /// remain with `failed_check`. Older stored rows have only that job.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rerun_failure_name: Option<String>,
-    /// The original job ran again. Keep this evidence across incomplete polls.
+    /// A later check can fail after the original one passes. Follow its
+    /// retries without overwriting the job whose log the session received.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    downstream_failure: Option<Check>,
+    /// The watched job ran again. Keep this evidence across incomplete polls.
     #[serde(default)]
     rerun_pending: bool,
     /// A status can reuse its URL across multiple attempts on one commit.
@@ -683,6 +692,7 @@ impl LandingState {
             detail: String::new(),
             failed_check: None,
             rerun_failure_name: None,
+            downstream_failure: None,
             rerun_pending: false,
             rerun_attempt: 0,
             rerun_notice: None,
@@ -868,6 +878,7 @@ impl LandingState {
         self.unconfirmed_failure = false;
         self.failed_check = None;
         self.rerun_failure_name = None;
+        self.downstream_failure = None;
         self.rerun_pending = false;
         self.rerun_attempt = 0;
         self.rerun_notice = None;
@@ -928,7 +939,7 @@ impl LandingState {
                 Some(check) => failure_detail(check, checks),
                 None => self.rerun_detail(checks, pr.conflicting).to_owned(),
             };
-            self.report_rerun(checks, failure.is_some(), out);
+            self.report_rerun(checks, failure, out);
             return;
         }
         if let Some(check) = failure {
@@ -1003,14 +1014,23 @@ impl LandingState {
         self.detail = wait.to_owned();
     }
 
-    fn report_rerun(&mut self, checks: &[Check], failing: bool, out: &mut Vec<Effect>) {
+    fn report_rerun(&mut self, checks: &[Check], failure: Option<&Check>, out: &mut Vec<Effect>) {
+        // A partial poll cannot disprove a queued result. Dropping the key
+        // here would lose it permanently because inbox keys are idempotent.
+        if self.detail == RERUN_INCOMPLETE {
+            return;
+        }
         let previous = self.rerun_notice.take();
-        let Some(original) = &self.failed_check else {
+        let Some(watched) = self
+            .downstream_failure
+            .as_ref()
+            .or(self.failed_check.as_ref())
+        else {
             return;
         };
         let mut matching = checks
             .iter()
-            .filter(|check| check.name == original.name && check.workflow == original.workflow);
+            .filter(|check| check.name == watched.name && check.workflow == watched.workflow);
         let Some(current) = matching.next() else {
             return;
         };
@@ -1023,11 +1043,18 @@ impl LandingState {
         }
         let passed = matches!(self.detail.as_str(), RERUN_PASSED | RERUN_CONFLICT);
         if !passed
-            && (!failing || !unique || matches!(current.bucket, Bucket::Pending | Bucket::Skipping))
+            && (failure.is_none()
+                || !unique
+                || matches!(current.bucket, Bucket::Pending | Bucket::Skipping))
         {
             return;
         }
-        let job = unique.then(|| job_ref(&current.link)).flatten();
+        // Once this check passes, a retry of only the remaining failed jobs
+        // will leave its job id unchanged.
+        let downstream = failure.filter(|_| current.bucket == Bucket::Pass);
+        let job = unique
+            .then(|| job_ref(&downstream.unwrap_or(current).link))
+            .flatten();
         let outcome = if passed { "passed" } else { "failed" };
         let (run, id) = job.unwrap_or_default();
         let key = format!(
@@ -1038,10 +1065,18 @@ impl LandingState {
         // proves a retry even if the outcome is another failure. A sibling
         // finishing on the first attempt does not.
         let replaced = job
-            .zip(job_ref(&original.link))
+            .zip(job_ref(&watched.link))
             .is_some_and(|(new, old)| new != old);
-        if !passed && !self.rerun_pending && !replaced && previous.as_ref() != Some(&key) {
+        if !passed
+            && downstream.is_none()
+            && !self.rerun_pending
+            && !replaced
+            && previous.as_ref() != Some(&key)
+        {
             return;
+        }
+        if let Some(check) = downstream {
+            self.downstream_failure = Some(check.clone());
         }
         self.rerun_pending = false;
         self.rerun_notice = Some(key.clone());
@@ -1054,12 +1089,13 @@ impl LandingState {
         if checks.iter().any(|c| c.bucket == Bucket::Pending) {
             return RERUN_PENDING;
         }
-        let passed = self.failed_check.as_ref().is_some_and(|failed| {
+        let passed = |failed: &Check| {
             checks.iter().any(|c| {
                 c.bucket == Bucket::Pass && c.name == failed.name && c.workflow == failed.workflow
             })
-        });
-        if passed
+        };
+        if self.failed_check.as_ref().is_some_and(passed)
+            && self.downstream_failure.as_ref().is_none_or(passed)
             && self
                 .required_seen
                 .iter()
@@ -1969,6 +2005,57 @@ mod tests {
 
     // [land.commit]
     #[test]
+    fn a_retry_follows_the_downstream_failure_and_keeps_the_first_log() {
+        let mut state = new();
+        let original = check("lint", Bucket::Fail);
+        go(
+            &mut state,
+            poll(open(A), std::slice::from_ref(&original), &[]),
+            1_010,
+        );
+        let retry = |id, bucket| {
+            poll(
+                open(A),
+                &[
+                    Check {
+                        link: "https://github.com/o/r/actions/runs/7/job/101".into(),
+                        ..check("lint", Bucket::Pass)
+                    },
+                    Check {
+                        link: format!("https://github.com/o/r/actions/runs/7/job/{id}"),
+                        ..check("deploy", bucket)
+                    },
+                ],
+                &[],
+            )
+        };
+        for (at, id) in [(1_030, 102), (1_110, 103), (1_190, 104)] {
+            if id == 103 {
+                assert!(go(&mut state, retry(id, Bucket::Pending), at - 20).is_empty());
+            }
+            let result = go(&mut state, retry(id, Bucket::Fail), at);
+            let [
+                Effect::Notify {
+                    key,
+                    kind: NotifyKind::Rerun,
+                },
+            ] = &result[..]
+            else {
+                panic!("missing downstream result {id}");
+            };
+            assert!(go(&mut state, retry(id, Bucket::Fail), at + 20).is_empty());
+            assert_eq!(
+                judge_lines(&[key], LandingNow::Stored(&state)),
+                [LineFate::Type]
+            );
+            assert_eq!(state.failed_check.as_ref(), Some(&original));
+        }
+        assert_eq!(go(&mut state, retry(105, Bucket::Pass), 1_230).len(), 1);
+        assert_eq!(state.detail, RERUN_PASSED);
+    }
+
+    // [land.commit]
+    #[test]
     fn each_observed_retry_of_the_same_status_wakes_the_session_once() {
         let mut state = new();
         let failing = poll(open(A), &[status("test", Bucket::Fail)], &["test"]);
@@ -2049,7 +2136,9 @@ mod tests {
         assert_eq!(facet(&state).detail, "checks running after a failure");
         let passed = [pass.clone(), lint.clone(), check("docs", Bucket::Skipping)];
         let result = go(&mut state, poll(open(A), &passed, &[]), 1_050);
-        assert!(matches!(result.as_slice(), [Effect::Notify { .. }]));
+        let [Effect::Notify { key, .. }] = &result[..] else {
+            panic!("missing retry result");
+        };
         assert_eq!(facet(&state).detail, "checks passed after a failure");
         assert_eq!((state.checks_passed, state.checks_total), (2, 2));
         assert!(go(&mut state, Observation::ForgeError, 1_060).is_empty());
@@ -2066,7 +2155,16 @@ mod tests {
         ] {
             assert!(go(&mut state, poll(open(A), &checks, &[]), 1_070).is_empty());
             assert_eq!(facet(&state).detail, "earlier failure · results incomplete");
+            assert_eq!(
+                judge_lines(&[key], LandingNow::Stored(&state)),
+                [LineFate::Wait]
+            );
         }
+        assert!(go(&mut state, poll(open(A), &passed, &[]), 1_080).is_empty());
+        assert_eq!(
+            judge_lines(&[key], LandingNow::Stored(&state)),
+            [LineFate::Type]
+        );
         let next = [pass, check("lint", Bucket::Fail)];
         let effects = go(&mut state, poll(open(A), &next, &[]), 1_090);
         assert!(matches!(
@@ -2079,7 +2177,8 @@ mod tests {
         assert_eq!(facet(&state).detail, "lint failed");
         assert_eq!(state.rerun_failure_name.as_deref(), Some("lint"));
         let mut replay = state.clone();
-        assert!(go(&mut replay, poll(open(A), &passed, &[]), 1_100).is_empty());
+        assert_eq!(go(&mut replay, poll(open(A), &passed, &[]), 1_100).len(), 1);
+        assert!(go(&mut replay, poll(open(A), &passed, &[]), 1_105).is_empty());
         assert_eq!(replay.rerun_failure_name, None);
         assert_eq!(state.failed_check.as_ref(), Some(&fail));
         assert_eq!(state.phase, Failed);

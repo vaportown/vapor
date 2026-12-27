@@ -160,6 +160,8 @@ pub fn format_wrapper_prompt(prefix: &str, line: &str, mode: MessageDeliveryMode
         MessageDeliveryMode::BtwSideChat => {
             if trimmed.starts_with("/btw ") {
                 trimmed.to_owned()
+            } else if trimmed.is_empty() {
+                format!("/btw {}", prefix.trim_end())
             } else {
                 format!("/btw {prefix}{trimmed}")
             }
@@ -237,6 +239,15 @@ mod tests {
             ),
             DeliveryDecision::Defer
         );
+    }
+
+    #[test]
+    fn a_blank_side_message_keeps_the_same_prompt_when_formatted_twice() {
+        let mode = MessageDeliveryMode::BtwSideChat;
+        let message = format_courteous_message(" ", None, None, false);
+        let prompt = format_wrapper_prompt(PREFIX, &message, mode);
+        assert_eq!(format_wrapper_prompt(PREFIX, &prompt, mode), prompt);
+        assert_eq!(prompt, "/btw Vapor:");
     }
 
     #[test]

@@ -972,6 +972,11 @@ async fn a_rerun_wakes_the_original_watcher_after_a_restart() {
     assert_eq!(world.land("w1").await, id);
     world.forge.head(SHA_A, Bucket::Pass);
     world.tick().await;
+    // A partial rollup while the message waits should not consume it.
+    world.forge.set(|a| a.checks = Ok(vec![]));
+    world.tick().await;
+    assert_eq!(world.claim("w1").await, None);
+    world.forge.head(SHA_A, Bucket::Pass);
     // The base branch changes before the session can read the result.
     world
         .forge

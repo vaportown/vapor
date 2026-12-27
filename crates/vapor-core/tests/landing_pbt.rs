@@ -124,6 +124,14 @@ fn failing(seen: &Observation) -> bool {
     matches!(seen, Observation::Poll { checks, .. } if checks.iter().any(|c| c.bucket.failed()))
 }
 
+fn can_wait(state: &LandingState, key: &str) -> bool {
+    !state.phase.is_final()
+        && (!state.notified(key)
+            || (state.phase == LandingPhase::Failed
+                && state.detail == vapor_core::landing::RERUN_INCOMPLETE
+                && matches!(Line::parse(key), Some(Line::Rerun { sha }) if sha == state.head_sha)))
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(400))]
 
@@ -359,7 +367,7 @@ proptest! {
             let mut done = Vec::new();
             for (key, fate) in waiting.iter().zip(&fates) {
                 match fate {
-                    LineFate::Wait => prop_assert!(!state.notified(key) && !state.phase.is_final()),
+                    LineFate::Wait => prop_assert!(can_wait(state, key)),
                     LineFate::Type => {
                         match Line::parse(key) {
                             Some(Line::Failed { sha }) => {
@@ -430,7 +438,7 @@ proptest! {
         }
         // The wrapper keeps asking once the landing is quiet.
         ask(&state, &mut queued, &mut typed, &mut dropped)?;
-        let waits = queued.iter().all(|key| !state.notified(key) && !state.phase.is_final());
+        let waits = queued.iter().all(|key| can_wait(&state, key));
         prop_assert!(waits, "left queued: {:?} in {:?}", queued, state.phase);
         if matches!(state.phase, LandingPhase::Merged | LandingPhase::Advisory) {
             prop_assert!(
