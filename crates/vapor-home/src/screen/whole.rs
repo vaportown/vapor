@@ -666,6 +666,50 @@ fn draft(screen: &Screen) -> Value {
     screen.saved_parts()["prompt"]["field"]["text"].clone()
 }
 
+// [prompt.choice] [screen.widths] [screen.guard]
+#[test]
+fn a_fresh_screen_can_start_without_adding_a_login_and_follows_a_moved_choice() {
+    for cols in [40, 60, 80, 120] {
+        let mut home = sample::connections();
+        let expected = home.choices.connections[0].token();
+        let mut screen = opened(home.clone(), false, cols, 26);
+        let first = text(&mut screen);
+        assert!(
+            first.contains("Choose a connection") && !first.contains("add a login"),
+            "{first}"
+        );
+        screen.input(Input::Paste("Check the build".into()), 1_000);
+        press(&mut screen, Code::Tab, 1_500);
+        press(&mut screen, Code::Down, 2_000);
+        let chosen = text(&mut screen);
+        assert!(
+            chosen.contains("payments")
+                && chosen.contains("code-eu")
+                && chosen.contains("Payments"),
+            "{chosen}"
+        );
+        home.choices.connections.reverse();
+        home.version += 1;
+        screen.daemon(all(home), 2_600);
+        screen.frame();
+        assert!(
+            press(&mut screen, Code::Enter, 2_650)
+                .iter()
+                .all(|e| !matches!(e, Effect::Ask(_, HomeRequest::Start { .. })))
+        );
+        assert_eq!(draft(&screen), "Check the build");
+        let effects = press(&mut screen, Code::Enter, 3_100);
+        assert!(
+            effects.iter().any(
+                |e| matches!(e, Effect::Ask(_, HomeRequest::Start{choice,..})
+            if choice.login.as_ref()==Some(&expected))
+            ),
+            "{}",
+            text(&mut screen)
+        );
+    }
+}
+
 /// The rows with words in them. How many requests wait stands at the bottom of every screen that
 /// has no place for them.
 fn filled(frame: &Frame) -> impl Iterator<Item = &Row> {

@@ -518,6 +518,8 @@ async fn create(
     };
     let daemon = state.clone();
     let mission = db(state, move |db, now| {
+        // A mission can wake a manager before its first session opens.
+        super::connections::unbound(&daemon, &new.folder).map_err(|no| no.1)?;
         let pins = if settings.require_checks.is_empty() {
             Vec::new()
         } else if let Some(original) = db.mission_started_by(&new.key)? {
@@ -713,7 +715,9 @@ pub(crate) fn mission_choice(state: &DaemonState, mission: &MissionRecord) -> St
             let choices = models::choices(state);
             match choices.default.target {
                 Target::Model(family) => vapor_core::choice::first_model(&choices, family.client()),
-                Target::Mission => choices.models.first().copied().unwrap_or(Family::Opus),
+                Target::Mission | Target::Connection(_) => {
+                    choices.models.first().copied().unwrap_or(Family::Opus)
+                }
             }
         },
         |start| start.family,

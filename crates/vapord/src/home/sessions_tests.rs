@@ -45,6 +45,33 @@ pub(crate) fn shown(id: &str) -> Session {
     session(&task(id), &Panes::of(None))
 }
 
+// [sessions.open] [prompt.choice]
+#[test]
+fn a_connection_is_never_a_login_or_a_source_of_chapters_in_session_results() {
+    use vapor_proto::connection::{CONNECTION_FACET, SPACE_FACET};
+    let mut task = task("review");
+    let token = "connection/work/revision";
+    let space = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    task.account_id = Some(AccountId(token.into()));
+    task.facets.insert(CONNECTION_FACET.into(), json!({
+        "id": "work", "source": "claude-api", "model":"code", "payer": "Team", "revision": "revision"
+    }));
+    task.facets.insert(SPACE_FACET.into(), json!(space));
+    task.facets.insert(
+        NATIVE_SESSION_FACET.into(),
+        json!({
+            "id": "11111111-2222-4333-8444-555555555555", "provider": "claude", "account_id": token
+        }),
+    );
+    assert!(conversation(&task).is_none());
+    let shown = session(&task, &Panes::of(None));
+    assert!(shown.login.is_none());
+    let result = serde_json::to_string(&shown).unwrap();
+    for private in [token, space, "revision", "Team"] {
+        assert!(!result.contains(private));
+    }
+}
+
 fn daemon() -> DaemonState {
     DaemonState::new(RoutingPolicy::default(), None, None)
 }

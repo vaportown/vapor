@@ -3,16 +3,30 @@
 
 //! Work that a session or mission may need to pick up again.
 
+mod upgrade;
+
 use crate::{VaporClient, client, shared};
 use std::time::Duration;
 use vapor_core::work;
 use vapor_os::time::rfc3339;
-use vapor_proto::work::{Action, Edit, Goal, ROUTE, Reply, Report, Request, Subject};
+use vapor_proto::work::{
+    Action, Edit, Goal, Outcome, ROUTE, Reply, Report, Request, Subject, UpgradeEdit,
+};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Plan {
     Help,
-    Send { request: Request, json: bool },
+    Send {
+        request: Box<Request>,
+        output: Output,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Output {
+    Text,
+    Json,
+    Statement(Option<(Outcome, String)>),
 }
 
 const USAGE: &str = "Check the arguments and quote each text value. See vapor work --help.";
@@ -84,7 +98,9 @@ fn edit(verb: &str, values: &[&str]) -> Result<Edit, String> {
             result: result.to_string(),
         },
         ("cancel", []) => Edit::Cancel,
-        _ => return Err(USAGE.into()),
+        _ => Edit::Upgrade {
+            change: upgrade::edit(verb, values)?,
+        },
     };
     work::validate(&edit)?;
     Ok(edit)
@@ -133,7 +149,18 @@ pub(crate) fn parse(args: &[String]) -> Result<Plan, String> {
             .and_then(|p| p.into_os_string().into_string().ok())
             .ok_or("Open the project folder first.")
     };
+    let mut output = if json { Output::Json } else { Output::Text };
     let action = match words.as_slice() {
+        ["statement", id, args @ ..] => {
+            if json {
+                return Err("Omit --json to print the exact bytes for the runner to sign.".into());
+            }
+            output = Output::Statement(upgrade::statement(args)?);
+            Action::Show {
+                id: number(id)?,
+                before: None,
+            }
+        }
         ["find", key, tail @ ..] if tail.len() <= 1 => {
             work::lookup(key)?;
             Action::Find {
@@ -175,18 +202,32 @@ pub(crate) fn parse(args: &[String]) -> Result<Plan, String> {
         _ => return Err(USAGE.into()),
     };
     Ok(Plan::Send {
-        request: Request { owner, action },
-        json,
+        request: Box::new(Request { owner, action }),
+        output,
     })
 }
 
 pub(crate) async fn run(plan: Plan) -> Result<i32, String> {
-    let Plan::Send { request, json } = plan else {
+    let Plan::Send { request, output } = plan else {
         print!("{}", crate::embedded_text::work_help()?);
         return Ok(0);
     };
     // A wrapper without its session credential cannot fall back to the person's token.
-    if !client::has_session_credential_env() {
+    if matches!(
+        request.action,
+        Action::Change {
+            edit: Edit::Upgrade {
+                change: UpgradeEdit::Authorize { .. }
+                    | UpgradeEdit::Revoke
+                    | UpgradeEdit::Inconclusive { .. },
+            },
+            ..
+        }
+    ) {
+        client::require_person_context(
+            "Changing upgrade permission or recording an inconclusive result",
+        )?;
+    } else if !client::has_session_credential_env() {
         client::require_person_context("Work outside a session")?;
     }
     let client = VaporClient::local_from_env()?;
@@ -199,7 +240,17 @@ pub(crate) async fn run(plan: Plan) -> Result<i32, String> {
     let text = shared::answer(status, &bytes)?;
     let reply: Reply = serde_json::from_slice(text.as_bytes())
         .map_err(|_| "Vapor could not read the work reply.")?;
-    if let Action::Share { id } = request.action {
+    if let Output::Statement(result) = output {
+        let Action::Show { id, .. } = request.action else {
+            return Err(USAGE.into());
+        };
+        upgrade::write_statement(
+            &mut std::io::stdout().lock(),
+            id,
+            &reply.items,
+            result.as_ref(),
+        )?;
+    } else if let Action::Share { id } = request.action {
         let [item] = reply.items.as_slice() else {
             return Err("Choose one request to share.".into());
         };
@@ -207,7 +258,7 @@ pub(crate) async fn run(plan: Plan) -> Result<i32, String> {
             return Err("The request changed.".into());
         }
         println!("{}", snapshot(item)?);
-    } else if json {
+    } else if output == Output::Json {
         println!("{text}");
     } else if let Some(f) = reply.flow {
         println!(
@@ -252,11 +303,16 @@ pub(crate) async fn run(plan: Plan) -> Result<i32, String> {
                 reviews
             );
         }
+        let details = matches!(
+            request.action,
+            Action::Show { .. }
+                | Action::Change {
+                    edit: Edit::Upgrade { .. },
+                    ..
+                }
+        );
         for item in &reply.items {
-            println!(
-                "{}",
-                render(item, matches!(request.action, Action::Show { .. }))
-            );
+            println!("{}", render(item, details));
         }
     }
     Ok(0)
@@ -320,6 +376,9 @@ fn render(report: &Report, details: bool) -> String {
         line(format!("  Stop at  {}", goal.label()));
     }
     if details {
+        if let Some(grant) = &record.upgrade {
+            upgrade::details(grant, &record.project, &mut line);
+        }
         if let Some(commit) = &record.merge_commit {
             line(format!("  Merged as  {commit}"));
         }
@@ -465,11 +524,11 @@ mod tests {
     }
 
     fn request(words: &[&str]) -> Request {
-        let Plan::Send { request, json } = parse(&args(words)).unwrap() else {
+        let Plan::Send { request, output } = parse(&args(words)).unwrap() else {
             panic!("Expected a request");
         };
-        assert_eq!(json, words.contains(&"--json"));
-        request
+        assert_eq!(output == Output::Json, words.contains(&"--json"));
+        *request
     }
 
     // [work.request]

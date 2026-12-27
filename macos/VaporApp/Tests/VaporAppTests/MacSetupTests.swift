@@ -36,6 +36,7 @@ final class MacSetupTests: XCTestCase {
         update.check(at: 119, idle: true)
         XCTAssertEqual(installs, 0)
         update.check(at: 120, idle: true)
+        update.cancel() // Timer cleanup after the installer ran must preserve the background hint.
         update.check(at: 240, idle: true)
         XCTAssertEqual(installs, 1)
         XCTAssertNil(update.version)
@@ -53,6 +54,12 @@ final class MacSetupTests: XCTestCase {
         XCTAssertEqual(installs, 2)
         XCTAssertFalse(update.consumeRelaunch(build: "20"))
         XCTAssertFalse(update.consumeRelaunch(build: "19"))
+        update.schedule(version: "1.2.6", build: "21") { installs += 1 }
+        update.check(at: 600, idle: true)
+        update.check(at: 660, idle: true)
+        XCTAssertEqual(installs, 3)
+        update.abortRelaunch()
+        XCTAssertFalse(update.consumeRelaunch(build: "21"))
     }
 
     // [settings.first-run]

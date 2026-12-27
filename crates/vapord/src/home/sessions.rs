@@ -246,7 +246,11 @@ fn searchable<T>(
 fn can_reopen(task: &TaskRecord) -> bool {
     match mission_of(task) {
         Some((_, role)) => role != Role::Worker,
-        None => actions::conversation(task).is_some() || !task.prompt.trim().is_empty(),
+        None => {
+            actions::conversation(task).is_some()
+                || super::connections::unreported(task)
+                || !task.prompt.trim().is_empty()
+        }
     }
 }
 
@@ -1042,6 +1046,11 @@ pub(crate) fn state_of(task: &TaskRecord) -> SessionState {
 /// The ID that a session's chapters are stored under. It names the conversation, because one
 /// conversation can run in several sessions.
 fn conversation(task: &TaskRecord) -> Option<String> {
+    // A private conversation has no shared chapter source, even if a login
+    // elsewhere has a transcript with the same native ID.
+    if task.uses_connection() {
+        return None;
+    }
     let native = task.facets.get(NATIVE_SESSION_FACET)?;
     trail_session_id(native["provider"].as_str()?, native["id"].as_str()?)
 }
@@ -1070,6 +1079,9 @@ fn runs(task: &TaskRecord) -> Client {
 
 /// The model that a session started with, unless it moved to another client since.
 pub(super) fn started(task: &TaskRecord) -> Option<Started> {
+    if task.uses_connection() {
+        return None;
+    }
     let runs = runs(task);
     let chosen = Started::of(task)
         .filter(|started| [runs, Client::OpenCode].contains(&started.family.client()));
@@ -1150,7 +1162,11 @@ fn session(task: &TaskRecord, panes: &Panes) -> Session {
         summary: said(task).into(),
         mission: mission.map(str::to_owned),
         role,
-        login: task.account_id.as_ref().map(|login| login.0.clone()),
+        login: task
+            .account_id
+            .as_ref()
+            .filter(|_| !task.uses_connection())
+            .map(|login| login.0.clone()),
         repository: task
             .facets
             .get(vapor_proto::LANDING_FACET)

@@ -18,6 +18,7 @@ use vapor_store::sqlite_ffi::SqliteConn;
 /// Sends while no mission can change, if this opening is still wanted. The
 /// caller holds the session lock.
 pub(super) fn dispatch<T>(
+    state: &DaemonState,
     db: &SqliteConn,
     mission: &str,
     key: &str,
@@ -26,7 +27,7 @@ pub(super) fn dispatch<T>(
 ) -> Result<Option<T>, String> {
     db.with_tx(|db| {
         let rows = db.query_cached(
-            "SELECT manager,(SELECT fuel FROM mission_limits WHERE mission_id=missions.id)
+            "SELECT manager,(SELECT fuel FROM mission_limits WHERE mission_id=missions.id),folder
              FROM missions WHERE id=?1 AND status='active'",
             &[mission.into()],
         )?;
@@ -43,7 +44,8 @@ pub(super) fn dispatch<T>(
             .workers
             .iter()
             .any(|w| w.key == key && matches!(w.stage, Stage::Opening { .. }));
-        Ok(current.then(send))
+        // Rex may have waited for a connection since the worker was approved.
+        Ok((current && super::unbound(state, &row.get_string(2)).is_ok()).then(send))
     })
 }
 
@@ -64,6 +66,7 @@ impl DaemonState {
             // request, and SQLite is free while Rex takes its time to answer.
             let wanted = |send: &mut dyn FnMut()| {
                 dispatch(
+                    &state,
                     &db,
                     &mission,
                     &key,

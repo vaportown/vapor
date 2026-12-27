@@ -10,7 +10,10 @@ use crate::screen::{Effect, Screen, parts};
 use crate::theme::Theme;
 use proptest::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
-use vapor_proto::home::{Changing, HomeEvent, HomeRequest, Live, MomentLine, Now, PullState};
+use vapor_proto::dispatch::Launched;
+use vapor_proto::home::{
+    Changing, Effort, HomeEvent, HomeRequest, Live, MomentLine, Now, PullState,
+};
 
 fn cx(width: u16, rows: u16) -> Cx {
     Cx {
@@ -123,8 +126,120 @@ fn a_tile_says_what_a_session_does_what_it_said_and_what_it_did_since() {
     assert!(rows.iter().all(|row| row.key == "s0" && row.tap == open));
 }
 
-/// Second look at start-fixes. A tile keeps both lines about its work when the session runs what
-/// the person chose.
+// [sessions.live] [sessions.options] [screen.widths]
+#[test]
+fn session_column_uses_one_muted_label_with_or_without_a_branch() {
+    use Effort::{Max, Ultra, Xhigh};
+    let home = busy();
+    for (key, id, effort, ultra, label) in [
+        ("s4", "gemini-4-neon-xhigh", Xhigh, false, "Neon xhigh"),
+        ("s9", "gpt-6.3-astra", Ultra, false, "Astra ultra"),
+        ("s9", "gpt-6.3-astra", Max, true, "Astra ultra"),
+        ("s9", "gpt-6.3-astra", Max, false, "Astra max"),
+    ] {
+        let mut s = home.session(key).unwrap().clone();
+        s.state = SessionState::Working;
+        s.effort = Some(effort);
+        s.ultra = ultra;
+        s.launch = Some(Launched {
+            client: s.client,
+            model: id.into(),
+            effort: s.effort,
+            changed: true,
+        });
+        for width in [40, 50, 60, 80] {
+            for pictures in [false, true] {
+                let cx = Cx {
+                    pictures,
+                    ..cx(width, 3)
+                };
+                for branch in [Some("fix-upload-lock"), None] {
+                    s.branch = branch.map(String::from);
+                    let rows = tile(&s, None, &home, &cx);
+                    let last = rows.last().unwrap();
+                    assert_eq!(
+                        last.left.last(),
+                        Some(&Piece::new(Tone::Dim, label)),
+                        "{width}: {last:?}"
+                    );
+                    if width >= 50 && branch.is_some() {
+                        assert!(last.text().ends_with("fix-upload-lock"));
+                    }
+                }
+            }
+        }
+    }
+}
+
+// [prompt.newest] [sessions.options]
+#[test]
+fn session_column_numbers_only_known_older_releases() {
+    let mut home = busy();
+    let mut s = home.session("s9").unwrap().clone();
+    s.launch = Some(Launched {
+        client: s.client,
+        model: "gpt-6.3-astra-2026-12-01".into(),
+        effort: s.effort,
+        changed: false,
+    });
+    for (release, newest, expected) in [
+        (None, None, "Astra high"),
+        (Some("gpt-6.3-astra"), None, "Astra high"),
+        (Some("gpt-6.3-astra-2026-12-15"), None, "Astra high"),
+        (Some("gpt-6.10-astra"), None, "Astra 6.3 high"),
+        (
+            Some("gpt-6.3-astra"),
+            Some("gpt-6.4-astra"),
+            "Astra 6.3 high",
+        ),
+        (Some("gpt-6.2-astra"), None, "Astra high"),
+        (Some("bad-release"), None, "Astra high"),
+        (Some("gpt-7-sol"), None, "Astra high"),
+    ] {
+        let model = home
+            .models
+            .iter_mut()
+            .flat_map(|r| &mut r.models)
+            .find(|m| m.family == Family::Astra)
+            .unwrap();
+        model.release = release.map(String::from);
+        model.newest = newest.map(String::from);
+        let rows = tile(&s, None, &home, &cx(60, 3));
+        assert_eq!(
+            rows.last().unwrap().left.last(),
+            Some(&Piece::new(Tone::Dim, expected))
+        );
+    }
+}
+
+// [sessions.options] [screen.foot]
+#[test]
+fn session_column_reads_neon_effort_once_and_preserves_unknown_models() {
+    let home = busy();
+    let mut s = home.session("s4").unwrap().clone();
+    s.effort = None;
+    for (id, compact, full) in [
+        ("gemini-4-neon-xhigh", "Neon xhigh", "Neon 4 xhigh"),
+        ("gemini-helium-low", "Helium low", "Helium low"),
+        (
+            "custom-preview-high",
+            "custom-preview-high",
+            "custom-preview-high",
+        ),
+    ] {
+        s.launch = Some(Launched {
+            client: s.client,
+            model: id.into(),
+            effort: None,
+            changed: false,
+        });
+        assert_eq!(model(&s, &home), compact);
+        let foot = fit::line(in_full(&s, &home, &cx(90, 3)), Vec::new(), 90);
+        assert!(foot.text().contains(full), "{foot:?}");
+    }
+}
+
+/// A tile keeps both lines about its work when the session runs what the person chose.
 #[test]
 fn second_look_a_launch_that_changed_nothing_takes_no_line_of_a_tile() {
     let ran = Session {
@@ -138,7 +253,7 @@ fn second_look_a_launch_that_changed_nothing_takes_no_line_of_a_tile() {
     };
     let rows = tile(&ran, Some(&upload()), &busy(), &cx(49, 15));
     assert_eq!(text(&rows)[..14], text(&upload_tile(15))[..14]);
-    assert_eq!(text(&rows)[14], "Cld·clb · Opus 5.6 high  fix-upload-lock");
+    assert_eq!(text(&rows)[14], "Cld·clb · Opus high  fix-upload-lock");
 }
 
 #[test]
@@ -1476,5 +1591,5 @@ fn session_column_shortens_ultra_before_losing_the_icon_or_login() {
         Token::new(Tone::Text, "Working").gap(" "),
     ];
     let line = fit::line(identity(s, &home, &cx), status, cx.width);
-    assert_eq!(line.text(), "(Claude) clb · Fable max·u  ● Working");
+    assert_eq!(line.text(), "(Claude) clb · Fable ultra  ● Working");
 }

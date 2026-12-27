@@ -165,7 +165,10 @@ impl Targets {
             let still = old.filter(|old| old.place == place);
             let still = still.map_or(Since::Pending, |old| old.still);
             // The person may move the highlight meanwhile. That doesn't make a row older.
-            let old = old.filter(|old| !by_daemon || old.from == from);
+            let connection = row.which == Which::Prompt && row.key.starts_with("connection/");
+            let old = old.filter(|old| {
+                !by_daemon || (old.from == from && (!connection || old.place == place))
+            });
             let came = old.map_or((by_daemon || row.asks).then_some(Since::Pending), |old| {
                 old.came
             });

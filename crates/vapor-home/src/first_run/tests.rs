@@ -13,6 +13,7 @@ use vapor_proto::settings::{Quality, Row};
 
 /// Only here so that a broken part fails the test instead of hanging it.
 const PATIENCE: Duration = Duration::from_secs(20);
+const CONNECTIONS: &str = "For API or cloud setup, run vapor connections --help";
 
 /// So wide that no words wrap, except those beside a name.
 const WIDE: Cx = Cx {
@@ -76,6 +77,7 @@ fn it_shows_only_the_next_thing() {
         "Claude Code  signed in  Add",
         "Codex        signed in  Add",
         "Antigravity  not installed  Install",
+        CONNECTIONS,
         "Adding a login starts a small Vapor service that runs while you are logged in to this \
          computer.",
     ];
@@ -135,6 +137,40 @@ fn it_shows_only_the_next_thing() {
     // A login that is there already, while the daemon doesn't run.
     done.login = true;
     assert_eq!(steps(&Home::empty(), done), (0, String::new()));
+}
+
+// [settings.first-run] [screen.widths] [prompt.choice]
+#[test]
+fn a_fresh_screen_keeps_the_sign_in_action_and_api_setup_command_in_view() {
+    for width in [27, 40, 60, 80] {
+        let cx = Cx {
+            width,
+            rows: 16,
+            ..WIDE
+        };
+        let mut part = FirstRun::showing(here(SignedOut, SignedOut, NotInstalled));
+        let home = sample::first_run();
+        let lines = part.lines(&home, &cx);
+        let visible = &lines[..lines.len().min(usize::from(cx.rows))];
+        assert!(
+            visible
+                .iter()
+                .any(|line| line.marked && line.text().contains("Sign in to Claude Code"))
+        );
+        assert!(
+            visible
+                .iter()
+                .any(|line| line.text().contains("vapor connections --help"))
+        );
+        assert!(
+            visible
+                .iter()
+                .all(|line| line.text().len() <= usize::from(width))
+        );
+        let configured = sample::connections();
+        part.changed(&configured, &cx);
+        assert!(part.lines(&configured, &cx).is_empty());
+    }
 }
 
 #[test]
@@ -553,6 +589,7 @@ fn the_list_follows_what_the_person_does_elsewhere() {
         "Claude Code  not installed  Install",
         "> Codex        not signed in  Sign in",
         "Antigravity  not installed  Install",
+        CONNECTIONS,
     ];
     assert_eq!(rows(&stage.part, &stage.home), list);
     stage.finds(here(NotInstalled, SignedIn, NotInstalled));
@@ -1043,7 +1080,7 @@ fn the_list_comes_after_the_login_and_before_the_key() {
     let defaults = sample::defaults();
     for (home, here, last) in [
         (&rex, &here, "> Get Rex"),
-        (&sample::first_run(), &here, "Antigravity  signed in  Add"),
+        (&sample::first_run(), &here, CONNECTIONS),
         (&defaults, &install, "> Install the service"),
         (&defaults, &here, KEEPS),
         (&sample::quiet(), &here, "> Add the key    No"),

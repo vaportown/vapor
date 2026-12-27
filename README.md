@@ -13,7 +13,9 @@ Claude Code can keep working while you answer Codex. [Open the same Rex pane](ht
 
 ## Install
 
-You need a Mac with Apple silicon, or Linux on x86-64 or ARM64. Install [Rex](https://www.superlogical.com/rex/docs/installation) and a coding client there. One Claude Code, Codex, or Antigravity login is enough. OpenCode can use a local model.
+Vapor is free to use. Model providers may charge for a subscription or API usage.
+
+You need a Mac with Apple silicon, or Linux on x86-64 or ARM64. Install [Rex](https://www.superlogical.com/rex/docs/installation) and a coding client there. Use a Claude Code, Codex, or Antigravity login or a [local connection](#use-an-api-or-cloud-account). OpenCode can use a local model.
 
 On Apple silicon with macOS 15 or later, you can [set up Vapor for Mac](https://vapor.town/docs/mac-app) and open it from the menu bar.
 
@@ -104,15 +106,58 @@ In a Rex pane, the session runs right there. In another terminal, it opens in a 
 
 `vapor claude --continue` opens the last conversation in this folder, whichever login has it. It runs with the model, effort, and ultracode setting that it last had. If a running session has that conversation open, Vapor starts nothing and says how to get there.
 
-Your login pays for a Claude Code session, even if your shell has `ANTHROPIC_API_KEY` or another key set. Claude Code, its hooks, and its MCP servers start without the key, and the commands that the agent runs get it. If `CLAUDE_CODE_OAUTH_TOKEN` is your only sign-in, run `vapor harness login claude` once. If you set `ANTHROPIC_BASE_URL` to another service or use a cloud provider, Vapor changes nothing.
+For a subscription session, your login pays for Claude Code even if your shell has `ANTHROPIC_API_KEY` or another key set. Claude Code, its hooks, and its MCP servers start without the key, and the commands that the agent runs get it. If `CLAUDE_CODE_OAUTH_TOKEN` is your only sign-in, run `vapor harness login claude` once. If you set `ANTHROPIC_BASE_URL` to another service or use a cloud provider, Vapor changes nothing.
 
 Use `vapor codex` for Codex or `vapor agy` for Antigravity. [OpenCode](docs/opencode.md) uses Ollama or OpenRouter in place of a subscription. `vapor harness status` shows which logins have room.
+
+### Use an API or cloud account
+
+Run Codex, Claude Code, or Antigravity without a subscription. Run `vapor connections --help` to check whether your build supports connections. Choose a name, the model ID your provider offers, and a label for who pays. This example uses an environment variable named `WORK_API_KEY`. Supply its value through your credential manager.
+
+```sh
+vapor connections add work --source codex-api --model gpt-5 --payer Work --credential-env WORK_API_KEY
+vapor connections show work
+vapor codex --connection work
+```
+
+The first two commands run offline. The last opens Codex in this terminal and can incur charges. Use `vapor claude --connection NAME` or `vapor agy --connection NAME` for the other clients. On the Vapor screen, press Tab to choose a connection. The client needs the variable in the environment of the terminal or Rex pane that starts it.
+
+| Client | Source | What to supply |
+| --- | --- | --- |
+| Codex | `codex-api` or `codex-provider` | `--credential-env` for the API key. For a Responses gateway, add `--endpoint` and `--provider`. |
+| Claude Code | `claude-api` or `claude-gateway` | `--credential-env` for the API key. For a Messages gateway that accepts `x-api-key`, add `--endpoint`. |
+| Claude Code | `bedrock`, `vertex`, or `foundry` | Use `vapor connections --help` for the profile, project, resource, and region options. |
+| Antigravity | `agy-gemini` or `agy-adc` | Use `--credential-env` for a Gemini API key, or `--project` and `--location` for Application Default Credentials. |
+
+Run `vapor connections bind work` in a project to select it for new sessions in that folder and its subfolders. The closest binding wins. `vapor codex` there uses `work`. A different client or connection stops before launch. Use `vapor connections unbind` in the same folder to remove the binding.
+
+Vapor stores names and settings in `~/.config/vapor/connections.json`. An administrator can provide a root-owned `/etc/vapor/connections.json` that replaces it. This example defines one connection for anyone with the corresponding variable on that computer.
+
+```json
+{
+  "version": 1,
+  "connections": [
+    {"id": "work", "source": "codex-api", "model": "gpt-5", "payer": "Work", "credential_env": "WORK_API_KEY"}
+  ],
+  "projects": []
+}
+```
+
+Each session has its own client folder under `~/.config/vapor/connections/`. Vapor keeps sessions on that connection, leaves approvals to you, and skips automatic summaries and login switching. A client may ask you to complete setup for each new profile. Vapor never retries your prompt. Native clients and gateways can retry requests themselves. Reopening requires the same settings and a saved conversation. `vapor connections remove work` leaves the client files on disk.
+
+For a managed binding, add a project such as `{"path": "/srv/payments", "connection": "work"}` to `projects`. Use the absolute, resolved path of a folder on that computer. Keep the file and its parent directory owned by root and writable only by root. To move a personal project, unbind it before the move and bind it again afterward.
+
+The payer is a label. Your provider or gateway controls billing, spend limits, and access. A credential change can change the bill without changing the label. [Antigravity uses the quota project in the credentials file](https://antigravity.google/docs/business/authentication/) ahead of `--project`. Native clients and their tools can access local files and may inherit credentials. Use your organization's access controls for isolation.
+
+**Ask your agent** to check which connections are configured and explain how to start one. Keep the key and the start with you.
 
 ### Logins and setup without the screen
 
 A login is one subscription set up on this machine. Commands call it a harness. Two logins of the same subscription share its limits. See [Claude Code sign-in](docs/harness-sign-in.md) if a login is about to expire.
 
-A login that you add uses the instructions, permission rules, tools, and memory of your first login of that client, so a session keeps them when it moves. You can [keep a work login separate](docs/logins.md).
+Switching Codex logins can change which `AGENTS.md` a session reads. Run `vapor doctor` to see what differs. [Keep a work login separate](docs/logins.md#keep-a-work-login-separate) to stop sessions moving to or from it.
+
+To share a personal preference across Claude Code, Codex, and Antigravity, [check who can read it](docs/logins.md#share-a-preference-across-clients). The source build includes `vapor guidance`. Every login of a selected client can read matching instructions, including separate logins.
 
 To set up Vapor without the screen, run these commands. If the client needs you to sign in, it handles that step itself.
 
@@ -146,7 +191,7 @@ The [usage guide](https://vapor.town/docs#usage) explains the forecast, reset ti
 
 ### At a usage limit
 
-At a limit, Vapor claims the login's free reset if at least a third of a week comes back and the next reset is more than a day away. Otherwise it moves the session to another login of the same client, soonest reset first. If none has room, Vapor claims a free reset there or tries another client. With nothing left, the session waits, shows which login is back first, and goes on by itself. You can [turn off claims or switching](docs/settings.md) separately. With switching off, the session waits for its own login. A session on a [separate login](docs/logins.md) stays there, too. OpenCode sessions stay with the model you chose.
+At a subscription limit, Vapor claims the login's free reset if at least a third of a week comes back and the next reset is more than a day away. Otherwise it moves the session to another login of the same client, soonest reset first. If none has room, Vapor claims a free reset there or tries another client. With nothing left, the session waits, shows which login is back first, and goes on by itself. You can [turn off claims or switching](docs/settings.md) separately. With switching off, the session waits for its own login. A session on a [separate login](docs/logins.md) stays there, too. OpenCode sessions stay with the model you chose.
 
 Claude Code can go on with paid credits once a login is full. Vapor stops that turn while no tool runs, and the session moves or waits. After that, only a message that you send yourself uses credits. No session moves by itself to a login that shows no limits, because that one can be billed per token, unless you have no other. A new session starts there only if you choose **New session** on its page under **Usage**, name its folder in the terminal, or have no other login of its client that is signed in. Claude Code's fast mode costs extra too. A session starts with it off, even if you left it on before. Type `/fast` to turn it on.
 

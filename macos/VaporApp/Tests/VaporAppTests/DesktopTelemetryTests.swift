@@ -108,4 +108,31 @@ final class DesktopTelemetryTests: XCTestCase {
         }
         XCTAssertFalse(DesktopTelemetry.isUpdateFailure(NSError(domain: NSURLErrorDomain, code: NSURLErrorCancelled)))
     }
+
+    func testSparkleBuildsAreOnlyNumbersAndRelaunchNeedsTheFirstSnapshot() async {
+        for bad in ["", "+3", "-7", "03", "0", "1.2.3", "private", "77\n", "999999999999999999999"] {
+            XCTAssertEqual(DesktopTelemetry.Command.installing(build: bad), .record(.updateInstalling))
+        }
+        XCTAssertEqual(DesktopTelemetry.Command.installing(build: "79").arguments,
+                       ["telemetry", "record-mac", "mac_update_installing", "79"])
+        XCTAssertEqual(DesktopTelemetry.Command.abortUpdate.arguments, ["telemetry", "abort-mac-update"])
+        for build in ["79", "idle-relaunch"] {
+            var commands = [DesktopTelemetry.Command]()
+            let ready = expectation(description: "First connected snapshot")
+            let telemetry = DesktopTelemetry(invoke: { command in
+                commands.append(command)
+                ready.fulfill()
+                return ""
+            })
+            telemetry.connected(build: build)
+            await telemetry.start(interactive: false)
+            XCTAssertTrue(commands.isEmpty)
+            telemetry.connected(build: build)
+            telemetry.connected(build: build)
+            await fulfillment(of: [ready], timeout: 1)
+            XCTAssertEqual(commands.map(\.arguments), [
+                ["telemetry", "record-mac", "mac_service_ready"] + (build == "79" ? [build] : []),
+            ])
+        }
+    }
 }

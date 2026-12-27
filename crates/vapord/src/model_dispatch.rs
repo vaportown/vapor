@@ -183,7 +183,9 @@ fn confirmed(task: Option<TaskRecord>) -> Result<DispatchResponse, DispatchError
 fn family(choices: &Choices, choice: ModelChoice, client: Option<Client>) -> Option<Family> {
     let own = match choices.default.target {
         Target::Model(family) => family,
-        Target::Mission => choices.models.first().copied().unwrap_or(Family::Opus),
+        Target::Mission | Target::Connection(_) => {
+            choices.models.first().copied().unwrap_or(Family::Opus)
+        }
     };
     let client = client.unwrap_or(own.client());
     let level = |at: usize| {

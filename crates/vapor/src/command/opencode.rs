@@ -931,14 +931,13 @@ async fn connected(
 pub(super) async fn finish(running: Option<Running>) -> Result<i32, String> {
     match running {
         Some(client) => {
-            if let Some(r) = vapor_telemetry::global() {
-                r.record(vapor_telemetry::Event::FeatureUsed(
-                    vapor_telemetry::Feature::OpencodeLaunch,
-                    vapor_telemetry::ResultCode::Started,
-                    None,
-                ));
+            let finish = vapor_telemetry::global()
+                .map(|r| r.start_feature(vapor_telemetry::Feature::OpencodeLaunch));
+            let result = broker::run(client).await;
+            if let Some(report) = finish {
+                report(crate::telemetry::client_result(&result));
             }
-            broker::run(client).await
+            result
         }
         None => Ok(0),
     }

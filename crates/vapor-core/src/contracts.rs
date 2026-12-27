@@ -12,6 +12,14 @@ use vapor_proto::{
 
 pub use vapor_proto::verification::CheckOutcome;
 
+/// A pinned launch must resolve to the same local configuration before any client starts.
+pub fn connection_matches(
+    saved: &vapor_proto::connection::Selection,
+    current: &vapor_proto::connection::Bound,
+) -> bool {
+    *saved == current.selection()
+}
+
 /// Deterministic clock abstraction (real wall clock in production, `SimClock` in DST).
 pub trait Clock: Send + Sync {
     fn now_secs(&self) -> u64;
@@ -245,4 +253,47 @@ impl Default for RoutingPolicy {
             preferred_host: None,
         }
     }
+}
+
+// Work upgrade edits carry data only (vapor_proto::work::UpgradeEdit).
+// The daemon verifies runner statements. The store serializes claims and
+// checks the mission, display, and request at commit. [work.request]
+
+/// The signing input is UTF-8 JSON with no trailing newline. The random
+/// job identifies a particular approval in this store. Only immutable
+/// fields appear here so a new owner can settle an in-flight operation.
+pub fn statement(
+    record: &vapor_proto::work::Record,
+    receipt: Option<(vapor_proto::work::Outcome, &str)>,
+) -> Result<Vec<u8>, String> {
+    use vapor_proto::work::UpgradePhase;
+    let upgrade = record
+        .upgrade
+        .as_deref()
+        .ok_or("Propose an upgrade first.")?;
+    let kind = if let Some((outcome, clone)) = receipt {
+        crate::work::validate_clone(outcome, clone)?;
+        if upgrade.phase != UpgradePhase::Claimed {
+            return Err("Check the claimed job before signing a receipt.".into());
+        }
+        "vapor.work.upgrade.receipt.v1"
+    } else {
+        if upgrade.phase != UpgradePhase::Authorized {
+            return Err("Read the current upgrade authorization first.".into());
+        }
+        "vapor.work.upgrade.claim.v1"
+    };
+    serde_json::to_vec(&(
+        kind,
+        record.id,
+        &record.project,
+        &upgrade.job,
+        &upgrade.owner,
+        &upgrade.proposer,
+        &upgrade.plan,
+        &upgrade.public_key,
+        upgrade.expires,
+        receipt,
+    ))
+    .map_err(|_| "Vapor could not prepare the runner statement.".into())
 }

@@ -9,6 +9,7 @@ mod chapter_segments;
 pub mod disk_watch;
 pub mod events;
 pub mod field;
+pub mod guidance;
 pub mod harness_health;
 pub mod harness_quota_history;
 mod history;
@@ -850,6 +851,51 @@ mod tests {
                 .native
                 .is_none()
         );
+    }
+
+    // [sessions.by-hand] A valid indexed conversation does not authorize summaries.
+    #[test]
+    fn chapter_binding_excludes_even_partial_connection_sessions() {
+        use vapor_proto::connection::{CONNECTION_FACET, FOLDER_FACET, SPACE_FACET};
+        use vapor_proto::{AccountId, NATIVE_SESSION_FACET, RESUME_FACET};
+        let db = VaporStore::open_in_memory("local-host").unwrap();
+        let native = "00000000-0000-4000-8000-000000000001";
+        let account = "connection/work/revision";
+        for marker in [
+            CONNECTION_FACET,
+            FOLDER_FACET,
+            SPACE_FACET,
+            NATIVE_SESSION_FACET,
+            RESUME_FACET,
+            "account",
+        ] {
+            let mut task = sample_task(marker, "private instructions", 10);
+            task.host_id = Some(vapor_proto::HostId("local-host".into()));
+            task.session_id = Some(vapor_proto::SessionId("wrapper".into()));
+            task.facets.insert(
+                NATIVE_SESSION_FACET.into(),
+                serde_json::json!({"provider":"claude","id":native}),
+            );
+            match marker {
+                "account" => task.account_id = Some(AccountId(account.into())),
+                NATIVE_SESSION_FACET | RESUME_FACET => {
+                    task.facets
+                        .entry(marker.to_owned())
+                        .or_insert_with(|| serde_json::json!({}))["account_id"] = account.into();
+                }
+                _ => {
+                    task.facets.insert(marker.into(), serde_json::json!({}));
+                }
+            }
+            assert!(task.uses_connection());
+            db.upsert_task(&task).unwrap();
+            assert!(
+                db.task_chapter_binding("local-host", marker)
+                    .unwrap()
+                    .is_none(),
+                "{marker}"
+            );
+        }
     }
 
     #[test]

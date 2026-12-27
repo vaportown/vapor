@@ -273,10 +273,15 @@ pub fn open_pipe(path: &Path) -> io::Result<File> {
 }
 
 #[cfg(unix)]
+fn effective_uid() -> libc::uid_t {
+    // SAFETY: geteuid takes no arguments and only reads the caller's effective uid.
+    unsafe { libc::geteuid() }
+}
+
+#[cfg(unix)]
 fn owned_regular(m: &Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
-    // SAFETY: geteuid takes no arguments and only reads the caller's effective uid.
-    m.is_file() && m.uid() == unsafe { libc::geteuid() }
+    m.is_file() && m.uid() == effective_uid()
 }
 
 /// Inspect a file for cleanup without following links or reading its contents.
@@ -313,6 +318,24 @@ pub fn owned_private_regular(file: &File) -> io::Result<bool> {
     {
         let _ = file;
         Ok(false)
+    }
+}
+
+/// A connection policy may be readable by others. Only its owner may change it.
+/// Check the folder and the open file, with root as the owner for managed policy.
+pub fn trusted_config(metadata: &Metadata, managed: bool) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let owner = if managed { 0 } else { effective_uid() };
+        metadata.uid() == owner
+            && metadata.mode() & 0o022 == 0
+            && (metadata.is_dir() || (metadata.is_file() && metadata.nlink() == 1))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (metadata, managed);
+        false
     }
 }
 
@@ -609,6 +632,30 @@ mod tests {
         assert_eq!(text, "original");
         assert!(super::open_regular(&root.0).is_err());
         assert!(super::open_regular(&link).is_err());
+    }
+
+    #[test]
+    fn readable_config_requires_one_owner_and_one_name() {
+        use std::os::unix::fs::MetadataExt;
+        let root = temp("trusted-config");
+        let path = root.0.join("policy");
+        let file = open(&path, Create::New).unwrap();
+        file.set_permissions(std::fs::Permissions::from_mode(0o644))
+            .unwrap();
+        let metadata = file.metadata().unwrap();
+        assert!(trusted_config(&metadata, false));
+        assert_eq!(trusted_config(&metadata, true), metadata.uid() == 0);
+        for mode in [0o664, 0o606] {
+            file.set_permissions(std::fs::Permissions::from_mode(mode))
+                .unwrap();
+            assert!(!trusted_config(&file.metadata().unwrap(), false));
+        }
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .unwrap();
+        std::fs::hard_link(&path, root.0.join("other")).unwrap();
+        assert!(!trusted_config(&file.metadata().unwrap(), false));
+        std::fs::set_permissions(&root.0, directory_permissions().unwrap()).unwrap();
+        assert!(trusted_config(&root.0.metadata().unwrap(), false));
     }
 
     #[test]

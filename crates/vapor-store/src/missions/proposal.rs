@@ -282,7 +282,7 @@ pub(super) fn settle(
     now: Secs,
 ) -> Result<(), String> {
     let pending = conn.query_cached(
-        "DELETE FROM mission_edits WHERE mission_id=?1 AND notification=?2 RETURNING session,edit,base",
+        "DELETE FROM mission_edits WHERE mission_id=?1 AND notification=?2 RETURNING session,edit,base,host",
         &[id.into(),row.id.as_str().into()])?;
     if end.reason != Reason::Answered || end.action.as_deref() != Some("allow_once") {
         return Ok(());
@@ -302,7 +302,7 @@ pub(super) fn settle(
         &edit,
         Author::Agent(session.into()),
         Some(session),
-        now,
+        (pending.text(3), now),
         None,
     )?;
     append(

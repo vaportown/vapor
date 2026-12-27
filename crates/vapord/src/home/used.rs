@@ -326,6 +326,7 @@ impl Books {
                         })
                         .filter(|task| {
                             super::sessions::is_here(state, task)
+                                && !task.uses_connection()
                                 && vapor_proto::missions::mission_of(task).is_none()
                                 && (task.facets.contains_key(NATIVE_SESSION_FACET)
                                     || task.facets.contains_key(EARLIER))

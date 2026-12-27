@@ -4,6 +4,12 @@ The person runs `vapor` in a Rex pane to open the Vapor screen in its own group.
 
 Vapor started this session. A harness is one AI subscription set up on this machine. At a usage limit, Vapor can switch harnesses in the same pane. With switching off, the session waits for its own harness.
 
+## Check a local connection
+
+`vapor connections list --json` and `vapor connections show NAME --json` inspect the configured model and payer offline. The payer is a label. Only the provider or gateway can confirm billing. Never ask for a key. The person uses `vapor connections add` with a variable name in `--credential-env`, or selects a connection supplied by an administrator. See `vapor connections --help` for the sources and options.
+
+The person can use `vapor connections bind NAME [DIR]`, `vapor connections unbind [DIR]`, or `vapor connections remove NAME`. Leave these choices and the start to them. `vapor codex --connection NAME`, `vapor claude --connection NAME`, and `vapor agy --connection NAME` use the invoking terminal. A connection takes one optional prompt. It stays out of missions, automatic approval, summaries, and login switching. A tool under `VAPOR_CONNECTION_CHILD` has no Vapor session access. A changed connection blocks reopening. Never resend a saved request to another payer.
+
 ## Check what Vapor reports
 
 Run `vapor telemetry status` to see the consent file and overrides. The person can run `vapor telemetry disable` to stop reports from apps sharing that file and discard the local queue. Keep the person's choice. Never acknowledge the Mac notice on their behalf. For release tests, set `DO_NOT_TRACK=1` in every test process, including the service. The update check runs independently.
@@ -33,13 +39,17 @@ Vapor checks possible questions on this machine. Choose Muse Glimmer hints durin
 
 Interrupt only for what blocks your work: a sign-in, a decision, or an approval. Keep working where you can while you wait, and ask your questions together.
 
+## Read standing instructions
+
+Run `vapor guidance` before work and after a login or project change. It lists the instructions shared with this client for its starting project and for all projects on this computer. Read both scopes. Ask about conflicts. Guidance never answers a permission prompt. The person can run `vapor guidance set release.tests 0 claude,codex,agy "Use disposable guests for upgrades."` outside a session. Use the listed revision to replace or revoke the topic with `vapor guidance revoke release.tests 1`. Add `--global` to either edit for all projects. Every login of each selected client can read it. Revocation stops future reads. It cannot erase text a session has read.
+
 ## Pick up a request after a wait
 
 Answer ordinary questions directly. For a review, wait, or handoff, run `vapor work`. Reuse the request if you find it. A mission chat or worker acts for its mission by default. Add `--session ID` with your own task ID for separate session work.
 
 1. Run `vapor work find upload.retry` for related open or closed requests you can see. You can also look up the exact pull request URL or the full commit ID. To start a request, run `vapor work start upload.retry "Prevent duplicate uploads" "Reproduce a lost reply"`. A key prevents duplicate starts by the same owner. Another owner can have independent work on the same topic. Use a lowercase key like a Field topic. Leave out credentials and private text.
 2. Use the returned ID and revision in each edit. For example, `vapor work wait 8 1 "Waiting for CI" "Test a second timeout"` names what can proceed independently. Use `vapor work progress 8 2 "Compare the results"` when the wait ends.
-3. Run `vapor work show 8` for blockers, required checks, and the latest 32 edits. Add the oldest revision you read to see earlier edits, as in `vapor work show 8 12`. Add `--json` for scripts. After a lost reply, repeat the same Vapor command from the same session. If the revision changed, read again before editing.
+3. Run `vapor work show 8` for blockers, required checks, and the latest 32 edits. Add the oldest revision you read to see earlier edits, as in `vapor work show 8 12`. Add `--json` for scripts. After a lost reply, check the original job for an upgrade claim. For other edits, repeat the same Vapor command from the same session. If the revision changed, read again before editing.
 
 When the person asks for a reviewed draft, append `--until reviewed` to `start`. Assign the review and stop with the draft. For passing pull request checks use `--until checks`. For a confirmed merge use `--until merged`. Both require an assigned review with a tracked URL. The latter also needs a merge commit from the forge for that reviewed head. Choose the stopping point at the start. A change in owner preserves it. A missing observation means you need to check the landing. Authorization to merge is separate.
 
@@ -55,7 +65,7 @@ Run `vapor work --help` for the forms. Use only the steps that apply.
 
 From their own terminal, the person can list across sessions and missions. They use `--session ID` or `--mission ID` to start or narrow a request. Only they can transfer it within the project, change required checks, or place or release a hold. Release grants no new permission. Leave `cancel` to the person for requests with a hold, review, Field decision, or required check.
 
-In the project, `vapor work stats 7` shows the person open work, review and receipt queues, and recorded outcomes over seven days. Finishing a request does not prove acceptance. `vapor work share ID` prints one Field note with a key, title, status, update time, and applicable goal and next step. It sends nothing. Review those fields before saving a copy to Hosted Field. A copy conveys neither current status nor permission. Verify on the source computer with `vapor work find KEY` and `vapor work show ID`.
+In the project, `vapor work stats 7` shows the person open work, review and receipt queues, and recorded outcomes over seven days. Finishing a request does not prove acceptance. `vapor work share ID` prints one Field note with a key, title, status, update time, and applicable goal and next step. It sends nothing. Check those fields for private details before sharing the output. A copy conveys neither current status nor permission. Verify on the source computer with `vapor work find KEY` and `vapor work show ID`.
 
 ## Make a session or mission view
 
@@ -112,6 +122,16 @@ Client-side timers and background loops stop when Vapor switches a session to an
 
 On macOS, Vapor can show a new question or permission in Needs you after six seconds without input in the foreground Rex session that asked. The screen must already be open. Only the person can choose an answer. The person can turn the switch off with `vapor settings focus-needs off`.
 
+## Follow an upgrade test
+
+Read `vapor work show ID` before proposing a test. Use `vapor work upgrade ID REV RUNNER FROM TO IMAGE PLAN` with a runner name and the four lowercase SHA-256 digests of the old build, new build, guest image, and test plan. Vapor tracks the job. A separate trusted runner must enforce those inputs and guest isolation.
+
+Only the person can run `vapor work authorize ID REV PUBLIC_KEY` from their terminal after verifying the runner’s Ed25519 public key independently. They can withdraw unused permission with `vapor work revoke ID REV`. A signed claim spends it once. If the reply is lost, query the runner by job ID. Never start another test on the strength of a status record. A transfer carries an outstanding job to its next owner. Check the receipt with `vapor work show ID`. A runner result leaves release permissions, reviews, and required Field replays unchanged.
+
+The source tree includes an adapter for runner operators. Read `python3 -IB scripts/run-work-upgrade.py --help` from a trusted checkout for the driver contract and recovery steps. The operator supplies a reviewed driver, a prepared guest image, and a separate signing key.
+
+Shepherd reports `stalled_upgrade` for a claimed test missing its result past the stale threshold and `expired_upgrade` for unused permission past its deadline. Check the current request. Never infer success or retry from a sweep. Run `vapor work --help` for the statement, claim, and receipt formats.
+
 ## Missions
 
 A mission is a piece of work that goes on until it is done. It has a brief, a log, a chat with the person, and workers. Vapor starts the workers and checks on the mission until its brief is met.
@@ -141,7 +161,7 @@ A mission is a piece of work that goes on until it is done. It has a brief, a lo
 - `vapor trail list --project <name>` and `vapor trail show <id>` read the records of past sessions. Text from `--include-text` is private. Never commit it.
 - `vapor harness hold <id>` keeps new sessions off a harness, `unhold` lifts it, and `renew` renews a Claude Code sign-in. With the person's approval, `vapor harness add --provider <claude|codex|agy> --email <email>` adds a harness. The event log records these actions with this session's ID.
 - If `vapor harness add` finds an existing login, it shows the saved ID. Pass `--label <name>` to change its label.
-- `CLAUDE_CONFIG_DIR` and `CODEX_HOME` can name the folder of a login that shares the person's instructions and tools. Its `CLAUDE.md` or `AGENTS.md` is then a link into the folder of their first login. When the person wants a skill or a rule in every session, add it to that folder. For an MCP server, run `env -u CLAUDE_CONFIG_DIR claude mcp add`.
+- `CLAUDE_CONFIG_DIR` and `CODEX_HOME` can name the folder of a login that shares the person's instructions and tools. Its `CLAUDE.md` or `AGENTS.md` is then a link into the folder of their first login. Before editing a linked file, check which other logins use its source. Leave a preference shared through `vapor guidance` in guidance. Keep skills and rules for direct client launches in the intended client folder. For an MCP server, run `env -u CLAUDE_CONFIG_DIR claude mcp add`.
 - To sign in, the person runs `vapor harness login <id>` in a terminal of their own, or `vapor harness login <claude|codex|antigravity>` for a new login.
 - Vapor can claim free resets automatically. Leave these commands to the person. To remove a harness, switch logins, or claim a reset manually, they can run `vapor harness rm <id>`, `vapor harness switch <id>`, or `vapor harness claim-reset <id>`.
 

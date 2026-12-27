@@ -16,7 +16,9 @@ pub struct ChapterBinding {
 }
 
 /// Nothing for a session of another host. Such a record can have the same ID, and must not
-/// choose a conversation on this computer.
+/// choose a conversation on this computer. Exclude every marker used by
+/// TaskRecord::uses_connection, even if only part of a pin survived. The
+/// summary worker reads this binding without first loading the Home row.
 pub(crate) fn chapter_binding_from(
     db: &SqliteConn,
     device: &str,
@@ -29,7 +31,13 @@ pub(crate) fn chapter_binding_from(
                 json_extract(facets_json,'$.\"vapor.native_session\".provider'),
                 json_extract(record_json,'$.host_id'), json_extract(record_json,'$.project'),
                 substr(json_extract(field_hlcs_json,'$.id'),-16)
-         FROM core_tasks WHERE id=?1 AND deleted=0",
+         FROM core_tasks WHERE id=?1 AND deleted=0
+           AND json_type(facets_json,'$.\"vapor.connection\"') IS NULL
+           AND json_type(facets_json,'$.\"vapor.connection_space\"') IS NULL
+           AND json_type(facets_json,'$.\"vapor.connection_folder\"') IS NULL
+           AND coalesce(json_extract(record_json,'$.account_id'),'') NOT GLOB 'connection/*'
+           AND coalesce(json_extract(facets_json,'$.\"vapor.native_session\".account_id'),'') NOT GLOB 'connection/*'
+           AND coalesce(json_extract(facets_json,'$.\"vapor.resume\".account_id'),'') NOT GLOB 'connection/*'",
         &[task_id.into()],
     )?;
     let Some(row) = rows.first() else {

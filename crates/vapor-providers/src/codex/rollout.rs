@@ -258,6 +258,26 @@ fn bases(profile: &Path, file: &Path) -> Option<Vec<(PathBuf, u64)>> {
     }
 }
 
+/// All matching files of a pinned session must belong to the history Codex
+/// would actually reopen. A second copy or an unrelated branch is ambiguous.
+pub(crate) fn same_history(profile: &Path, id: &str, files: &[PathBuf]) -> bool {
+    let Some(last) = saved_rollout(profile, id) else {
+        return false;
+    };
+    let Some(earlier) = bases(profile, &last) else {
+        return false;
+    };
+    let last = profile.join(last);
+    files.contains(&last)
+        && files.iter().all(|p| {
+            conversation_of(p) == Some(id)
+                && read_first_json_record(p).is_some_and(|row| row["payload"]["id"] == id)
+                && (p == &last
+                    || p.strip_prefix(profile)
+                        .is_ok_and(|relative| earlier.iter().any(|(base, _)| base == relative)))
+        })
+}
+
 /// Copies conversation `id` from the login's folder `source` to the same place below `target`,
 /// with the files that it builds on, so that `codex resume <id>` finds all of it there.
 ///

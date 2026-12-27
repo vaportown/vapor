@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::sync::LazyLock;
 
 // Never decide from a prefix. The rest could name a second project.
 const PROMPT_BYTES: usize = 8192;
@@ -19,7 +20,12 @@ pub struct Index {
     by_name: HashMap<String, Owner>,
     paths: HashMap<String, Owner>,
     history: HashMap<String, Owner>,
+    // Adjacent terms from a single source. A word in one file and a
+    // second word in an unrelated file are weak evidence, even if unique.
+    path_pairs: HashSet<String>,
+    history_pairs: HashSet<String>,
     requests: usize,
+    incomplete: bool,
 }
 
 // Do not include a person's search terms, paths, or project names.
@@ -53,13 +59,6 @@ impl Index {
             {
                 continue;
             }
-            // Keep short names as conflicts, never as destinations or labels.
-            if name.len() < 4 {
-                index
-                    .by_name
-                    .insert(name.to_ascii_lowercase(), Owner::Shared);
-                continue;
-            }
             index
                 .by_name
                 .entry(name.to_ascii_lowercase())
@@ -70,9 +69,33 @@ impl Index {
         index
     }
 
+    #[inline(never)]
+    fn owner(&self, word: &str) -> Option<Owner> {
+        self.by_name.get(word).copied()
+    }
+
+    // A spaced name with two different spellings is ambiguous.
+    #[inline(never)]
+    fn compound(&self, first: &str, second: &str) -> Result<Option<&'static str>, ()> {
+        let mut names = ["-", "_"]
+            .into_iter()
+            .filter(|sep| self.owner(&format!("{first}{sep}{second}")).is_some());
+        let sep = names.next();
+        if names.next().is_some() {
+            Err(())
+        } else {
+            Ok(sep)
+        }
+    }
+
     fn project(&self, name: &str) -> Option<usize> {
-        match self.by_name.get(&name.to_ascii_lowercase())? {
-            Owner::One(id) => Some(*id),
+        // Short names require an explicit repository label. They can
+        // disprove the uniqueness of a path but never win on context.
+        if name.len() < 4 {
+            return None;
+        }
+        match self.owner(&name.to_ascii_lowercase())? {
+            Owner::One(id) => Some(id),
             Owner::Shared => None,
         }
     }
@@ -80,45 +103,59 @@ impl Index {
     /// Discard prior requests but keep the checkout catalog and tracked paths.
     pub fn clear_history(&mut self) {
         self.history.clear();
+        self.history_pairs.clear();
         self.requests = 0;
     }
 
     /// A label comes from the work done, never the frequency of starts in a folder.
     pub fn add_history(&mut self, name: &str, prompt: &str) {
-        let Some(id) = self.project(name) else { return };
+        if let Some(id) = self.project(name) {
+            self.learn(Some(id), prompt);
+        }
+    }
+
+    /// Parse a prior request once when the draft itself supplies its label.
+    pub fn learn_named(&mut self, prompt: &str) {
+        self.learn(None, prompt);
+    }
+
+    fn learn(&mut self, label: Option<usize>, prompt: &str) {
         if self.requests >= HISTORY || prompt.len() > PROMPT_BYTES {
             return;
         }
-        let text = prompt.to_ascii_lowercase();
+        let Some(text) = self.normalize(prompt) else {
+            return;
+        };
         let Some((target, words)) = self.parse(&text) else {
             return;
         };
-        if target.is_some_and(|other| other != id) {
+        let Some(id) = label.or(target) else { return };
+        if self.names[id].len() < 4 || target.is_some_and(|other| other != id) {
             return;
         }
         self.requests += 1;
-        for term in terms(words.into_iter()) {
+        let mut previous = None;
+        for term in words.into_iter().flat_map(terms) {
             record(&mut self.history, term, id);
+            record_pair(&mut self.history_pairs, previous, term);
+            previous = Some(term);
         }
     }
 
     pub fn add_path(&mut self, name: &str, path: &str) {
-        if path.len() > 512 || path.starts_with('/') {
+        if path.len() > 4096 || path.starts_with('/') {
+            self.incomplete = true;
             return;
         }
         let id = self.project(name);
         // File names often join the same words that appear separately in prose.
         let mut text = String::with_capacity(path.len());
-        let mut lower = false;
-        for c in path.chars() {
-            if lower && c.is_ascii_uppercase() {
-                text.push(' ');
-            }
-            text.push(c.to_ascii_lowercase());
-            lower = c.is_ascii_lowercase();
-        }
-        for term in terms(std::iter::once(text.as_str())) {
+        split_case(path, &mut text);
+        let mut previous = None;
+        for term in terms(&text) {
             if let Some(id) = id {
+                record_pair(&mut self.path_pairs, previous, term);
+                previous = Some(term);
                 record(&mut self.paths, term, id);
             } else if self.paths.len() < TERMS {
                 // A short or duplicate basename cannot win, but it can rule out uniqueness.
@@ -132,56 +169,122 @@ impl Index {
         if prompt.len() > PROMPT_BYTES {
             return None;
         }
-        let (target, _) = self.parse(&prompt.to_ascii_lowercase())?;
+        let (target, _) = self.parse(&self.normalize(prompt)?)?;
         Some(&self.names[target?])
     }
 
-    /// A direct name wins. Otherwise a project needs two distinct words
-    /// unique to its tracked paths, one also unique to its earlier requests.
+    /// A contextual match needs two words unique to the project's paths
+    /// and adjacent in a path or named request. One must also be unique
+    /// to the project's history.
     pub fn find(&self, prompt: &str) -> Option<&str> {
         if self.names.is_empty() || prompt.len() > PROMPT_BYTES {
             return None;
         }
-        let text = prompt.to_ascii_lowercase();
-        let (target, words) = self.parse(&text)?;
+        let text = self.normalize(prompt)?;
+        let (target, _) = self.parse(&text)?;
         if let Some(id) = target {
             return Some(&self.names[id]);
         }
         // An incomplete vocabulary could hide a second match.
-        if self.history.is_empty()
+        if self.incomplete
+            || self.history.is_empty()
             || self.paths.is_empty()
             || self.history.len() >= TERMS
             || self.paths.len() >= TERMS
+            || self.history_pairs.len() >= TERMS
+            || self.path_pairs.len() >= TERMS
         {
             return None;
         }
-        let mut seen = HashSet::new();
-        let mut candidates = HashMap::<usize, (usize, bool)>::new();
-        for word in terms(words.into_iter()) {
+        // Keep CamelCase file names useful without making a component
+        // of an identifier an explicit project mention.
+        let mut expanded = String::with_capacity(prompt.len());
+        for token in prompt.split_whitespace().filter_map(mention) {
+            expanded.push(' ');
+            split_case(token, &mut expanded);
+        }
+        let mut recent = [None; 4];
+        let mut winner = None;
+        for word in terms(&expanded) {
             let Some(&Owner::One(id)) = self.paths.get(word) else {
                 continue;
             };
-            if seen.insert(word) {
-                let (count, known) = candidates.entry(id).or_default();
-                *count += 1;
-                *known |= self.history.get(word) == Some(&Owner::One(id));
+            let known = self.history.get(word) == Some(&Owner::One(id));
+            for &(other, owner, seen) in recent.iter().flatten() {
+                if owner == id && other != word && (known || seen) {
+                    let key = pair(other, word);
+                    if self.path_pairs.contains(&key) || self.history_pairs.contains(&key) {
+                        if winner.is_some_and(|owner| owner != id) {
+                            return None;
+                        }
+                        winner = Some(id);
+                    }
+                }
             }
+            // Limit work per word even on a long list of file names.
+            recent.rotate_right(1);
+            recent[0] = Some((word, id, known));
         }
-        let mut choices = candidates
-            .into_iter()
-            .filter(|(_, (n, known))| *n >= 2 && *known);
-        let (winner, _) = choices.next()?;
-        choices
-            .next()
-            .is_none()
-            .then(|| self.names[winner].as_str())
+        Some(&self.names[winner?])
+    }
+
+    // Accept "Silver Grove" for silver-grove or silver_grove only with
+    // two capitalized words. A competing spelling or standalone name
+    // makes the whole request ambiguous. Never join across punctuation.
+    fn normalize(&self, prompt: &str) -> Option<String> {
+        let mut text = prompt.to_ascii_lowercase();
+        let mut start = 0;
+        let mut previous = None;
+        let mut joined = false;
+        for chunk in prompt.split_inclusive(char::is_whitespace) {
+            let word = chunk.trim_end();
+            let capital = word.starts_with(|c: char| c.is_ascii_uppercase());
+            let mut joins = false;
+            if let Some(left) = previous
+                && capital
+            {
+                let right = word.trim_end_matches(['.', ',', ':', '?']);
+                let right = right
+                    .strip_suffix("'s")
+                    .or_else(|| right.strip_suffix("’s"))
+                    .unwrap_or(right);
+                let first = &text[left..start - 1];
+                let second = &text[start..start + right.len()];
+                // Never select a prefix of a longer title.
+                if joined && !repository(second) {
+                    return None;
+                }
+                if let Some(sep) = self.compound(first, second).ok()? {
+                    if self.owner(first).is_some() || self.owner(second).is_some() {
+                        return None;
+                    }
+                    joins = true;
+                    text.replace_range(start - 1..start, sep);
+                } else if left == 0
+                    && self.owner(first).is_some()
+                    && !ordinary(first)
+                    && !repository(second)
+                    && self.owner(second).is_none()
+                {
+                    // A longer product name may start with a known name.
+                    return None;
+                }
+            }
+            joined = joins;
+            previous = (capital && chunk.ends_with(' ')).then_some(start);
+            start += chunk.len();
+        }
+        Some(text)
     }
 
     /// None rejects both the explicit and contextual paths, even when
     /// another part of the prompt would have made a strong match.
     fn parse<'a>(&self, text: &'a str) -> Option<(Option<usize>, Vec<&'a str>)> {
         let mut words: Vec<&str> = Vec::new();
-        let mut target: Option<usize> = None;
+        let mut header = false;
+        let mut sentence = 0;
+        let mut starts = Vec::new();
+        let mut mentioned = None;
         if text.contains(invisible) {
             return None;
         }
@@ -203,23 +306,21 @@ impl Index {
                     .or_else(|| word.strip_suffix("’s"))
                     .unwrap_or(word);
                 let prev = words.last().copied().unwrap_or_default();
-                if (matches!(prev, "this" | "current")
+                if (matches!(prev, "this" | "current" | "same")
                     && (repository(word)
-                        || matches!(
+                        || has(
+                            "folder directory app application site workspace checkout",
                             word,
-                            "folder"
-                                | "directory"
-                                | "app"
-                                | "application"
-                                | "site"
-                                | "workspace"
-                                | "checkout"
                         ))
-                    && (target.is_none()
-                        || word != "project"
-                        || prev == "current"
+                    && (word != "project"
+                        || prev != "this"
+                        || mentioned.is_none()
                         || words.ends_with(&["in", "this"])))
-                    || (word == "here" && matches!(prev, "stay" | "work" | "remain"))
+                    || (word == "here"
+                        && (has("stay work remain edit change", prev)
+                            || (mentioned
+                                .is_some_and(|at| at >= sentence && words.len() - at <= 6)
+                                && !words[sentence..].contains(&"show"))))
                 {
                     return None;
                 }
@@ -232,61 +333,107 @@ impl Index {
                     return None;
                 }
                 let Some(name) = mention(word) else { continue };
-                // A compound name may also be written as two words. Do not
-                // choose its first word when both checkouts exist.
-                if target.is_some_and(|id| self.names[id].eq_ignore_ascii_case(prev))
-                    && self.by_name.contains_key(&format!("{prev}-{name}"))
-                {
-                    return None;
+                if self.owner(name).is_some() {
+                    mentioned = Some(words.len());
                 }
-                if let Some(owner) = self.by_name.get(name) {
-                    if (name.len() < 4 || COMMON.contains(&name)) && !repository(prev) {
-                        if competing_destination(&words) {
-                            return None;
-                        }
-                    } else {
-                        let Owner::One(id) = *owner else { return None };
-                        if target.is_some_and(|old| old != id) {
-                            return None;
-                        }
-                        target = Some(id);
-                    }
-                }
+                header |= raw.ends_with(':') && words.is_empty();
+                starts.push(sentence);
                 words.push(name);
+                if raw.ends_with(['.', '?']) && !word.contains('.') {
+                    sentence = words.len();
+                }
             }
         }
-        if let Some(id) = target {
-            let mut intended = false;
-            for (i, &word) in words.iter().enumerate() {
-                if !word.eq_ignore_ascii_case(&self.names[id]) {
-                    continue;
-                }
-                let before = &words[..i];
-                let next = words.get(i + 1).copied().unwrap_or_default();
-                // Include "do not make any changes to" without making an
-                // unrelated negative earlier in a long request decisive.
-                let window = if before.ends_with(&["changes", "to"]) {
-                    6
-                } else {
-                    4
-                };
-                if before
-                    .iter()
-                    .rev()
-                    .take(window)
-                    .any(|w| NEGATION.contains(w))
-                    || matches!(next, "vs" | "versus" | "alone")
-                {
-                    return None;
-                }
-                intended |= direct(word, before, next);
+
+        let mut target = None;
+        let mut intended = false;
+        let mut competing = false;
+        for (i, &word) in words.iter().enumerate() {
+            let Some(owner) = self.owner(word) else {
+                continue;
+            };
+            let before = &words[..i];
+            let after = &words[i + 1..];
+            let prev = before.last().copied().unwrap_or_default();
+            let next = after.first().copied().unwrap_or_default();
+            let labeled = (repository(prev)
+                && !matches!(before, [.., name, _] if self.owner(name).is_some()))
+                || matches!(before, [.., "cd", "into" | "to"])
+                || (!ordinary(word)
+                    && matches!(
+                        before,
+                        [.., "jump" | "hop" | "go" | "switch", "into" | "to"]
+                    ))
+                // "Please review project changes" is a request to review.
+                // "In the review project" names a checkout.
+                || (repository(next) && (!has(ACTION, word)
+                    || has("the in on into", prev)
+                    || has(ACTION, prev)))
+                || matches!(
+                    before,
+                    [.., "project" | "repo" | "directory", "named" | "called"]
+                );
+            let heading = header && i == 0 && word.len() >= 3;
+            // A repository label following a name is part of that name,
+            // even if there is also a checkout called "repo".
+            if repository(word) && self.owner(prev).is_some() {
+                continue;
             }
-            if !intended {
+            // An ordinary noun or imperative such as "review" has to be
+            // identified as a checkout. It may be another destination.
+            if !labeled && (ordinary(word) || (word.len() < 4 && !heading)) {
+                // A verb at the start of the request or a noun like
+                // "the cache" need not veto a specific project elsewhere.
+                if !has(ACTION, word) && !has(REFERENCE, word) && word != "work" {
+                    competing |= competing_destination(before);
+                }
+                competing |=
+                    matches!(prev, "&" | "+") || (matches!(prev, "and" | "or") && after.is_empty());
+                continue;
+            }
+            let Owner::One(id) = owner else { return None };
+            if target.is_some_and(|old| old != id) {
                 return None;
             }
-        } else if words
+            // "orchard ios" can mean a different checkout than "orchard".
+            if !next.is_empty() && self.compound(word, next).ok()?.is_some() {
+                return None;
+            }
+            target = Some(id);
+            let clause = &words[starts[i]..i];
+            intended |= direct(clause, after, labeled);
+        }
+        if competing
+            || words.windows(2).any(|w| {
+                matches!(
+                    w,
+                    ["cancel", "that"] | ["never", "mind"] | ["as", "reference"]
+                )
+            })
+        {
+            return None;
+        }
+        if let Some(id) = target {
+            // Once we know the destination, check every mention for
+            // corrections. "Leave docs alone" can cancel "in the docs
+            // repo" even though bare "docs" cannot select the checkout.
+            let cancelled = words.iter().enumerate().any(|(i, word)| {
+                word.eq_ignore_ascii_case(&self.names[id])
+                    && (words
+                        .get(i + 1)
+                        .is_some_and(|next| has("vs versus alone unchanged untouched", next))
+                        || words[starts[i]..i]
+                            .iter()
+                            .rev()
+                            .take(10)
+                            .any(|w| has(NEGATION, w)))
+            });
+            return (intended && !cancelled).then_some((target, words));
+        }
+        if words
             .iter()
-            .any(|w| REFERENCE.contains(w) || NEGATION.contains(w) || *w == "here")
+            .any(|w| has(REFERENCE, w) || has(NEGATION, w) || *w == "here")
+            || words.windows(2).any(comparison)
         {
             return None;
         }
@@ -301,20 +448,12 @@ fn invisible(c: char) -> bool {
 
 fn pasted(line: &str) -> bool {
     line.starts_with(['>', '$', '#', '{', '['])
-        || matches!(
-            line.split_whitespace().next(),
-            Some(
-                "git"
-                    | "curl"
-                    | "wget"
-                    | "traceback"
-                    | "error:"
-                    | "warning:"
-                    | "fatal:"
-                    | "info:"
-                    | "debug:"
+        || line.split_whitespace().next().is_some_and(|first| {
+            has(
+                "git npm pnpm yarn cargo brew curl wget traceback error: warning: fatal: info: debug:",
+                first,
             )
-        )
+        })
         || (line.starts_with(|c: char| c.is_ascii_digit())
             && line
                 .split_whitespace()
@@ -334,103 +473,150 @@ fn mention(word: &str) -> Option<&str> {
     (!rest.contains(['@', '/', '\\', ':', '='])).then_some(rest)
 }
 
+// One string per list avoids a pointer and a relocation per word in the
+// release image. All separators are ordinary spaces.
+#[inline(never)]
+fn has(list: &str, word: &str) -> bool {
+    list.as_bytes()
+        .split(|b| *b == b' ')
+        .any(|entry| entry == word.as_bytes())
+}
+
 // A mention used as an example, a source, or a tool should not move the draft.
-const NEGATION: &[&str] = &[
-    "not", "never", "don't", "don’t", "dont", "avoid", "without", "except", "instead", "ignore",
-];
-const REFERENCE: &[&str] = &[
-    "leave",
-    "compare",
-    "vs",
-    "versus",
-    "unlike",
-    "run",
-    "install",
-    "using",
-    "use",
-    "via",
-    "from",
-    "match",
-    "copy",
-    "about",
-    "link",
-    "links",
-    "linking",
-    "linked",
-    "pointing",
-    "call",
-    "calls",
-    "calling",
-    "redirect",
-    "reference",
-    "example",
-    "examples",
-    "e.g",
-    "mirror",
-];
-const COMMON: &[&str] = &[
-    "test", "tests", "docs", "news", "build", "server", "client", "home", "tools", "browser",
-    "code", "work", "website", "site", "data", "local", "main", "model", "script", "images",
-    "files",
-];
-const ACTION: &[&str] = &[
-    "fix", "update", "edit", "check", "open", "change", "repair", "improve", "review", "restore",
-];
+const NEGATION: &str =
+    "not never don't don’t dont avoid without except instead ignore skip leave exclude";
+const REFERENCE: &str = "leave compare vs versus unlike reminds run install using use via from match copy about \
+    link links linking linked pointing call calls calling redirect reference example \
+    examples e.g mirror dependency dependencies compatible upgrade bump mention point \
+    support shortcut bindings screenshot url task badge see";
+const COMMON: &str = "monday tuesday wednesday thursday friday saturday sunday devtools screenshots workers \
+    plan sync journal rust swift python java kotlin ruby typescript javascript golang test \
+    tests docs news build server client home tools browser code work website site data \
+    local main model script images files api web app db log logs check help review install \
+    release search store archive cache dashboard agent session stack readme canvas shell \
+    cloud mobile repo notes apps project version update debug run config settings editor \
+    terminal design support example link cli ui dev";
+const ACTION: &str = "fix update edit check open change repair improve review restore debug ship refactor \
+    rebuild rename investigate maintain patch redesign package build tackle";
 
 fn repository(word: &str) -> bool {
-    matches!(word, "repo" | "repository" | "project")
+    has("repo repository project checkout", word)
 }
 
 // "In docs" identifies a possible checkout. "Run the test suite" does not.
 fn competing_destination(before: &[&str]) -> bool {
     before.is_empty()
-        || before.last().is_some_and(|word| ACTION.contains(word))
+        || before.last().is_some_and(|word| has(ACTION, word))
         || matches!(
             before.strip_suffix(&["the"]).unwrap_or(before).last(),
-            Some(&("in" | "into" | "on" | "at" | "to" | "for" | "from" | "and" | "or"))
+            Some(word) if has("in into on at to for from and or", word)
         )
 }
 
-fn direct(name: &str, before: &[&str], next: &str) -> bool {
+fn ordinary(word: &str) -> bool {
+    // Every term of every tracked path passes through here.
+    static WORDS: LazyLock<HashSet<String>> = LazyLock::new(|| {
+        let mut words = HashSet::new();
+        for list in [STOP, ACTION, COMMON] {
+            for term in list.split(' ') {
+                words.insert(term.to_owned());
+            }
+        }
+        words
+    });
+    WORDS.contains(word)
+}
+
+fn comparison(pair: &[&str]) -> bool {
+    matches!(pair, [verb, "like"] if has("look work looks works", verb))
+        || matches!(pair, ["like", item] if has("the how that those this our their", item))
+}
+
+fn direct(before: &[&str], after: &[&str], labeled: bool) -> bool {
     let last = before.last().copied().unwrap_or_default();
+    let next = after.first().copied().unwrap_or_default();
     let action = before
         .strip_suffix(&["the"])
         .unwrap_or(before)
         .last()
-        .copied();
-    if before.iter().rev().take(4).any(|w| REFERENCE.contains(w))
-        || matches!(action, Some("like" | "of" | "as" | "than"))
-        || matches!(next, "link" | "links" | "reference")
+        .copied()
+        .unwrap_or_default();
+    let wish = before.ends_with(&["i'd", "like"]) || before.ends_with(&["i’d", "like"]);
+    let references = before.strip_suffix(&["see", "why"]).unwrap_or(before);
+    if references.iter().rev().take(12).any(|w| has(REFERENCE, w))
+        || before.windows(2).rev().take(10).any(comparison)
+        || before.ends_with(&["how", "to", "open"])
+        || (last == "for"
+            && before
+                .iter()
+                .rev()
+                .take(4)
+                .any(|word| has("docs documentation integration client plugin", word)))
+        || has(
+            "in about sent said asked wrote suggested reported told",
+            next,
+        )
+        || (!wish && has("like of as than with against", action))
+        || has(
+            "link links reference example url integration dependency android ios macos windows adapter importer plugin",
+            next,
+        )
+        || after.starts_with(&["as", "a", "reference"])
     {
         return false;
     }
-    if repository(last) {
-        return true;
-    }
-    before.is_empty()
-        || name.contains(['.', '-', '_'])
-        || matches!(last, "in" | "on" | "at")
-        || matches!(next, "should" | "needs" | "must")
-        || action.is_some_and(|w| ACTION.contains(&w))
+    labeled
+        || wish
+        || (before.is_empty() && !next.is_empty() && !has("a the our this that", next))
+        || has("in on at inside", action)
+        || before.ends_with(&["check", "out"])
+        || (last == "need" && next == "to")
+        || has("should needs must", next)
+        || has(ACTION, action)
+        || (last == "to"
+            && before
+                .iter()
+                .rev()
+                .take(7)
+                .any(|w| has("add back switch return move", w)))
         || (before.len() < 16
-            && (matches!(last, "for" | "make" | "does" | "is" | "the" | "think")
-                || matches!(next, "is" | "has" | "does" | "was" | "had")))
+            && (has("for make does is think how why", last) || has("is has does was had", next)))
 }
 
-const STOP: &[&str] = &[
-    "this", "that", "from", "with", "them", "they", "here", "what", "when", "only", "need", "want",
-    "please", "make", "file", "project", "readme", "html", "source", "page",
-];
+fn split_case(text: &str, result: &mut String) {
+    let mut lower = false;
+    for c in text.chars() {
+        if lower && c.is_ascii_uppercase() {
+            result.push(' ');
+        }
+        result.push(c.to_ascii_lowercase());
+        lower = c.is_ascii_lowercase();
+    }
+}
 
-fn terms<'a>(words: impl Iterator<Item = &'a str>) -> impl Iterator<Item = &'a str> {
-    words
-        .flat_map(|word| word.split(|c: char| !c.is_alphabetic()))
-        .filter(|w| {
-            (4..=32).contains(&w.len())
-                && !STOP.contains(w)
-                && !COMMON.contains(w)
-                && !ACTION.contains(w)
-        })
+fn pair(a: &str, b: &str) -> String {
+    if a < b {
+        format!("{a} {b}")
+    } else {
+        format!("{b} {a}")
+    }
+}
+
+fn record_pair(pairs: &mut HashSet<String>, previous: Option<&str>, term: &str) {
+    if let Some(prev) = previous
+        && prev != term
+        && pairs.len() < TERMS
+    {
+        pairs.insert(pair(prev, term));
+    }
+}
+
+const STOP: &str = "this that from with them they here what when only need want please make file project \
+    readme html source page";
+
+fn terms(word: &str) -> impl Iterator<Item = &str> {
+    word.split(|c: char| !c.is_alphabetic())
+        .filter(|w| (4..=32).contains(&w.len()) && !ordinary(w))
 }
 
 fn record(map: &mut HashMap<String, Owner>, word: &str, id: usize) {

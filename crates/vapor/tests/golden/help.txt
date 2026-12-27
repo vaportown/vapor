@@ -34,6 +34,17 @@ USAGE:
       To keep retries and skip follow-ups after a finished answer, use
       --no-auto-followup or VAPOR_AUTO_FOLLOWUP=0.
       Use --no-primer or VAPOR_PRIMER=0 to omit the note pointing to `vapor guide`.
+  vapor connections [list | show <name>] [--json]
+  vapor connections add <name> --source <source> --payer <label> --model <id> [options]
+  vapor connections bind <name> [folder] | unbind [folder] | remove <name>
+  vapor codex --connection <name> [prompt]
+  vapor claude --connection <name> [prompt]
+  vapor agy --connection <name> [prompt]
+      Run a model without a subscription. Use 'vapor connections --help' for
+      source options. Pass the variable name to --credential-env. Keep the key
+      outside Vapor. A binding applies to this folder and its subfolders.
+      A connection runs in this terminal and stays on its configured payer.
+      The provider may bill each request. You handle approvals and retries.
   vapor settings [--json]
   vapor settings model-quality [<best|balanced>] [--json]
   vapor settings claim-resets|approve-permissions [<on|off>] [--json]
@@ -82,6 +93,7 @@ USAGE:
   vapor prs list|track|untrack|sweep      Follow a review or request a reminder after it merges
   vapor monitor add|ls|show|done|rm       Watch a schedule or GitHub run across harness switches
   vapor mission --help                    Keep a piece of work going until it is done
+  vapor guidance [--help]                 Read standing instructions for this project
   vapor work [--help]                     See what blocks a request and what can move ahead
   vapor field [--help]                    Read project decisions, replay checks, and reserve files
   vapor board [--help]                    Another name for vapor field

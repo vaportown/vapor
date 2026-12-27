@@ -108,6 +108,24 @@ impl UpdateMethod {
     }
 }
 
+/// Keep external packages out of the self-updater lifecycle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppliedBy {
+    Updater(UpdateMethod),
+    Brew,
+    Sparkle,
+}
+
+impl AppliedBy {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Updater(method) => method.as_str(),
+            Self::Brew => "brew",
+            Self::Sparkle => "sparkle",
+        }
+    }
+}
+
 /// A fixed vocabulary prevents a screen action or helper argument carrying user text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -187,7 +205,7 @@ pub enum Event {
     UpdateApplied {
         from_version: String,
         to_version: String,
-        method: UpdateMethod,
+        method: AppliedBy,
     },
     SessionStarted(Harness),
     RotationPerformed(Harness),
@@ -318,11 +336,7 @@ impl Context {
                 vapor_os::host::os_version().as_deref().unwrap_or(""),
             ),
             arch: std::env::consts::ARCH,
-            install_method: if app == App::Desktop && official {
-                "dmg"
-            } else {
-                crate::build::install_method(exe.as_deref().map(Path::new), official)
-            },
+            install_method: crate::build::install_method(exe.as_deref().map(Path::new), official),
         }
     }
 }
@@ -450,7 +464,7 @@ mod tests {
         let event = Event::UpdateApplied {
             from_version: "0.7.9".into(),
             to_version: "/Users/me/evil".into(),
-            method: UpdateMethod::Manual,
+            method: AppliedBy::Updater(UpdateMethod::Manual),
         };
         let v = envelope(&context(), &event, "id", "u", "t");
         assert_eq!(v["properties"]["from_version"], "0.7.9");

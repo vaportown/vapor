@@ -353,7 +353,7 @@ impl Facts {
     fn of(home: &Home) -> Self {
         Self {
             rex: home.rex,
-            set_up: home.usage.outlook != Outlook::NotSetUp,
+            set_up: home.usage.outlook != Outlook::NotSetUp || crate::picker::has_connections(home),
             asks: !home.settings.confirmed && !home.settings.rows.is_empty(),
         }
     }
@@ -1021,6 +1021,22 @@ impl Page<'_> {
         self.gap();
         for (client, found) in &here.clients {
             self.client(*client, *found);
+        }
+        // Keep the command together and the sign-in buttons in their usual places.
+        self.gap();
+        let label = "For API or cloud setup, run";
+        let command = "vapor connections --help";
+        if usize::from(self.cx.width) > label.len() + command.len() {
+            self.lines.push(Line::new(
+                "words",
+                vec![
+                    Piece::new(Tone::Dim, format!("{label} ")),
+                    Piece::new(Tone::Text, command),
+                ],
+            ));
+        } else {
+            self.words(Tone::Dim, label);
+            self.words(Tone::Text, command);
         }
         if here.startup == Startup::Install {
             self.gap();

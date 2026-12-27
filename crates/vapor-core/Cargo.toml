@@ -13,3 +13,7 @@ serde_json = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
+
+[[example]]
+name = "project_replay"
+test = true

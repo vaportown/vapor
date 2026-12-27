@@ -23,6 +23,8 @@ pub mod codex_options;
 pub mod codex_rpc;
 pub mod codex_running;
 pub mod completed_turn;
+pub mod connection_launch;
+pub mod connections;
 pub mod conversation;
 pub mod digest;
 pub mod folder_trust;

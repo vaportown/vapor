@@ -1603,7 +1603,7 @@ impl DaemonState {
         self.inner.tasks.read().ok().and_then(|store| store.get(id))
     }
 
-    /// Records an ordinary local dispatch whose wrapper exited before attaching.
+    /// Records a local dispatch or a connection reopen whose wrapper exited before attaching.
     pub async fn task_launch_failed(&self, id: String) -> io::Result<()> {
         let state = self.clone();
         let published = {
@@ -1618,8 +1618,11 @@ impl DaemonState {
                 let Some(mut task) = tasks.get(&id) else {
                     return Ok(None);
                 };
+                let reopened = task.uses_connection()
+                    && crate::home::actions::opened_here(&task)
+                    && task.facets.contains_key(vapor_proto::RESUME_FACET);
                 if task.host_id.as_ref() != Some(state.host_id())
-                    || task.origin != TaskOrigin::Dispatch
+                    || (task.origin != TaskOrigin::Dispatch && !reopened)
                     || task.state != TaskState::Launching
                     || task.session_id.is_some()
                     || task.id.starts_with("mission-")
@@ -1796,6 +1799,17 @@ impl DaemonState {
                 .tasks
                 .write()
                 .map_err(|_| io::Error::other("task store lock poisoned"))?;
+            // A terminal row keeps its first wrapper's ID across a reopen.
+            // A delayed adoption for that ID must not upsert over the new owner.
+            if let Some(prior) = store.by_id(&format!("session-{}", req.session_id.0))
+                && prior.session_id.as_ref() != Some(&req.session_id)
+                && (prior.uses_connection() || choices.connection.is_some())
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "This connection has already reopened in another terminal.",
+                ));
+            }
             if req.host_id.as_ref().is_none_or(|h| h == self.host_id())
                 && !store.controlling_panes.is_empty()
             {
@@ -5489,6 +5503,34 @@ mod tests {
             .unwrap()
             .id;
         (state, record)
+    }
+
+    // [sessions.reopen] The old terminal can report an ID after the person
+    // has opened its conversation in a new pane. The row keeps its original name.
+    #[tokio::test]
+    async fn a_delayed_adoption_cannot_replace_a_reopened_connection() {
+        let (state, id) = adopted("original").await;
+        let mut opened = state.get_task(&id).unwrap();
+        let account = AccountId("connection/work/revision".into());
+        opened.account_id = Some(account.clone());
+        let original = opened.session_id.take().unwrap();
+        for owner in [None, Some(vapor_proto::SessionId("next".into()))] {
+            opened.session_id = owner.clone();
+            state.inner.tasks.write().unwrap().upsert(opened.clone());
+            let late = AdoptSessionRequest {
+                pid: std::process::id(),
+                host_id: Some(state.host_id().clone()),
+                session_id: original.clone(),
+                account_id: account.clone(),
+                provider: opened.provider,
+                cwd: opened.cwd.clone(),
+                rex_session: None,
+                rex_block: None,
+                native_session_id: None,
+            };
+            assert!(state.adopt_session(late).await.is_err());
+            assert_eq!(state.get_task(&id).unwrap().session_id, owner);
+        }
     }
 
     /// Removes the record, as a dismissal does, the first time a session change reaches

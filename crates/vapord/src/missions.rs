@@ -5,6 +5,7 @@
 //! `crate::home::missions`.
 
 use crate::DaemonState;
+use std::path::Path;
 use vapor_core::missions::{Manager, Stage};
 use vapor_core::strength;
 use vapor_proto::dispatch::Started;
@@ -12,6 +13,7 @@ use vapor_proto::home::Role;
 use vapor_proto::missions::mission_of;
 use vapor_proto::settings::Quality;
 use vapor_proto::{AccountId, AccountRecord, SessionId, TaskRecord};
+use vapor_providers::connections;
 use vapor_providers::model_cache::{Lists, client};
 use vapor_store::VaporStore;
 
@@ -26,6 +28,19 @@ mod seen;
 pub(crate) use desk::stored;
 pub(crate) use git::{in_cache, kept, repository};
 pub(crate) use keep::{Memory, act, any_active, hold, turns, wish};
+
+/// A mission can predate the binding. Check its project even when the
+/// next worker would run in a separate worktree.
+fn unbound(state: &DaemonState, folder: &str) -> Result<(), String> {
+    let Some(home) = state.clients_home() else {
+        return Ok(());
+    };
+    let catalog = connections::read(&home)?;
+    if connections::project_id(&catalog.projects, Path::new(folder))?.is_some() {
+        return Err("This mission is waiting because its folder requires a connection. Run `vapor connections list` to review the binding.".into());
+    }
+    Ok(())
+}
 
 /// The logins that a mission's worker can't move to, because the mission doesn't allow the model
 /// that it would go on with there. It can always stay in the client where it is.
@@ -61,8 +76,8 @@ pub(crate) async fn closed_to(state: &DaemonState, session: &SessionId) -> Vec<A
     closed.ok().flatten().unwrap_or_default()
 }
 
-/// [missions.limit] The meter can change between queuing an instruction and
-/// the wrapper claiming it. A chat or a retired worker can continue.
+/// [missions.limit] The meter or project binding can change between queuing
+/// an instruction and the worker claiming it.
 pub(crate) fn uncounted(state: &DaemonState, db: &VaporStore, session: &str) -> bool {
     let task = state.task_id_for_session(session);
     let Some(task) = task.and_then(|id| state.get_task(&id)) else {
@@ -83,11 +98,11 @@ pub(crate) fn uncounted(state: &DaemonState, db: &VaporStore, session: &str) -> 
         !matches!(worker.stage, Stage::Ended { .. }) && worker.session.as_ref() == Some(&task.id)
     });
     current
-        && manager.fuel_held(
+        && (manager.fuel_held(
             found.mission.limit,
             state.used().of(mission).week,
             DaemonState::now_secs(),
-        )
+        ) || unbound(state, &found.mission.folder).is_err())
 }
 
 impl DaemonState {

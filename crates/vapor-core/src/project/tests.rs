@@ -216,7 +216,7 @@ proptest! {
             index.add_path("Orchard", prompt);
             prop_assert_eq!(index.find(&format!("> Orchard {}",prompt.replace('\n'," "))), None);
             let choice = index.find(prompt);
-            prop_assert!(matches!(choice, None | Some("Orchard" | "lake.page" | "orchard-ios" | "news" | "test")));
+            prop_assert!(matches!(choice, None | Some("Orchard" | "lake.page" | "orchard-ios" | "news" | "test" | "db")));
         }
     }
 }
@@ -268,4 +268,263 @@ fn a_collision_in_an_unselectable_project_rules_out_an_automatic_move() {
     index.add_path("api", "src/fruit-tray.rs");
     index.add_history("api", "Fix fruit tray");
     assert_eq!(index.find("Adjust fruit tray"), None);
+}
+
+// [prompt.choice]
+#[test]
+fn a_project_name_is_not_an_instruction_to_switch() {
+    let index = Index::new(
+        [
+            "review",
+            "Help",
+            "cache",
+            "store",
+            "Orchard",
+            "lake.page",
+            "wire-kit",
+            "db",
+        ]
+        .map(String::from),
+    );
+    for prompt in [
+        "Review the changes from yesterday",
+        "Review project dependencies",
+        "Please review project dependencies",
+        "Can you review project dependencies?",
+        "Fix Orchard and Review",
+        "Orchard Express needs a new menu",
+        "Help me figure out this test failure",
+        "Store the result on disk",
+        "Fix the cache invalidation bug",
+        "Upgrade our dependency on wire-kit",
+        "Please do not make any edits whatsoever to lake.page",
+        "Don't change a single thing in Orchard",
+        "Replace the URL with https://lake.page/settings",
+        "Fix the Orchard import here",
+        "Add support for Orchard to our exporter",
+        "Sample task:\nFix Orchard",
+        "Orchard & db both need the fix",
+        "Orchard? No, cancel that",
+        "Check the copy in this checkout against lake.page",
+        "Fix the typo in docs for https://lake.page",
+        "pnpm add wire-kit",
+        "See the chart at lake.page",
+    ] {
+        assert_eq!(index.find(prompt), None, "{prompt}");
+    }
+}
+
+// [prompt.choice]
+#[test]
+fn a_repository_label_disambiguates_short_names_and_ordinary_words() {
+    let index = Index::new(["review", "db", "wire-kit", "Orchard", "api"].map(String::from));
+    for (prompt, target) in [
+        ("Fix project db's migrations", "db"),
+        ("In the api repository, restore the header", "api"),
+        ("Open the Review repo", "review"),
+        ("Please fix the Review repo", "review"),
+        ("Please add two menus to Orchard", "Orchard"),
+        ("Debug Orchard's onboarding flow", "Orchard"),
+    ] {
+        assert_eq!(index.named(prompt), Some(target), "{prompt}");
+    }
+    assert_eq!(index.named("db migration"), None);
+    assert_eq!(index.named("fix api"), None);
+    assert_eq!(index.named("Fix project db and project api"), None);
+    assert_eq!(index.named("Use the api repo as a reference"), None);
+}
+
+// [prompt.choice]
+#[test]
+fn a_history_word_does_not_join_unrelated_files() {
+    let mut index = sample();
+    index.add_path("Orchard", "src/RibbonDisplay.ts");
+    index.add_path("Orchard", "src/BalanceSheet.ts");
+    index.add_history("Orchard", "Fix the balance sheet in Orchard");
+    assert_eq!(index.find("Show the balance as a ribbon"), None);
+    assert_eq!(
+        index.find("Make the dashboard look like the balance sheet"),
+        None
+    );
+    assert_eq!(index.find("Fix BalanceSheet.ts"), Some("Orchard"));
+    assert_eq!(index.find("Fix BalanceSheet.ts in the current repo"), None);
+    assert_eq!(index.find("Fix the balance sheet"), Some("Orchard"));
+}
+
+// [prompt.choice]
+#[test]
+fn a_later_correction_can_withdraw_a_destination() {
+    let index = sample();
+    for prompt in [
+        "Please fix Orchard. Actually, don't edit Orchard",
+        "Fix Orchard. Actually, don't modify Orchard.",
+        "Fix Orchard. No, don't touch the Orchard code.",
+        "Fix Orchard. No, don't touch Orchard after all.",
+        "Fix Orchard. Actually avoid the Orchard repo.",
+        "Fix Orchard. Never mind.",
+        "Work on Orchard. Stay in this folder.",
+    ] {
+        assert_eq!(index.named(prompt), None, "{prompt}");
+        assert_eq!(index.find(prompt), None, "{prompt}");
+    }
+    assert_eq!(
+        index.find("Fix Orchard. Make the menu look like the sidebar."),
+        Some("Orchard")
+    );
+}
+
+proptest! {
+    // [prompt.choice]
+    #[test]
+    fn catalog_order_never_resolves_an_ambiguous_request(
+        prefix in "[a-z]{3,10}", suffix in 0u16..1000
+    ) {
+        let a = format!("{prefix}-{suffix}");
+        let b = format!("{prefix}-{}-tools", suffix);
+        let projects = [a.clone(), b.clone(), String::from("review"), String::from("repo")];
+        for index in [Index::new(projects.clone()), Index::new(projects.into_iter().rev())] {
+            prop_assert_eq!(index.find(&format!("In the {a} repo, fix the menu")), Some(a.as_str()));
+            prop_assert_eq!(index.find("In the review repo, fix the menu"), Some("review"));
+            prop_assert_eq!(index.find(&format!("Fix {a} and {b}")), None);
+            prop_assert_eq!(index.find(&format!("Update {b} or {a}")), None);
+            prop_assert_eq!(index.find(&format!("Do not touch {a}")), None);
+        }
+    }
+}
+
+// [prompt.choice]
+#[test]
+fn distinctive_two_word_names_need_one_spelling_and_a_boundary() {
+    let index = Index::new(["Quartz-Tools", "Silver_Grove", "beta"].map(String::from));
+    for (prompt, name) in [
+        ("Fix the menu in Quartz Tools", "Quartz-Tools"),
+        ("Silver Grove's panel is broken", "Silver_Grove"),
+    ] {
+        assert_eq!(index.find(prompt), Some(name), "{prompt}");
+    }
+    for prompt in [
+        "Fix the quartz tools",
+        "Fix Quartz. Tools are broken.",
+        "Fix Quartz, Tools are broken.",
+        "Fix Quartz /tmp/clipboard.png Tools",
+        "Fix Quartz Tools and Silver Grove",
+        "Don't fix Quartz Tools",
+        "Use Quartz Tools for comparison",
+        "Use a picture from Silver Grove",
+    ] {
+        assert_eq!(index.find(prompt), None, "{prompt}");
+    }
+    for other in ["Quartz", "Quartz_Tools", "quartz-tools", "Tools"] {
+        let index = Index::new(["Quartz-Tools".to_owned(), other.to_owned()]);
+        assert_eq!(index.find("Fix Quartz Tools"), None, "{other}");
+    }
+}
+
+// [prompt.choice]
+#[test]
+fn a_reference_or_verb_does_not_identify_a_checkout() {
+    let index = Index::new(["Orchard", "lake.page", "rust", "plan", "sync"].map(String::from));
+    for prompt in [
+        "I like how Orchard does that. Can we borrow the idea?",
+        "We should link the footer directly to the releases page at lake.page",
+        "Make the dashboard look more like that on lake.page",
+        "Plan our next release",
+        "Sync the folders",
+        "Rewrite that part in Rust",
+    ] {
+        assert_eq!(index.find(prompt), None, "{prompt}");
+    }
+    for prompt in [
+        "Can you see why Orchard won't start?",
+        "Fix the dialog inside Orchard",
+        "Move the button up on the lake.page homepage",
+    ] {
+        assert!(index.find(prompt).is_some(), "{prompt}");
+    }
+}
+
+// [prompt.choice]
+#[test]
+fn a_long_path_cannot_hide_a_collision() {
+    let mut index = sample();
+    index.add_history("Orchard", "Adjust the fruit tray");
+    index.add_path("Orchard", "fruit-tray.rs");
+    assert_eq!(index.find("Adjust the fruit tray"), Some("Orchard"));
+    index.add_path("lake.page", &format!("{}fruit-tray.rs", "src/".repeat(150)));
+    assert_eq!(index.find("Adjust the fruit tray"), None);
+    assert_eq!(index.find("Fix Orchard"), Some("Orchard"));
+}
+
+// [prompt.choice]
+#[test]
+fn a_longer_product_name_a_person_and_a_tool_are_not_destinations() {
+    let index = Index::new(
+        [
+            "silver-grove",
+            "silvergrove-web",
+            "alex",
+            "devtools",
+            "workers",
+            "friday",
+            "orchard-api",
+            "ash",
+        ]
+        .map(String::from),
+    );
+    for prompt in [
+        "Silver Grove Web needs a new theme",
+        "Alex sent me a failing example",
+        "Alex said it's broken on the staging server",
+        "How many workers does it start?",
+        "We present on Friday. Please fix login.",
+        "Open devtools and inspect the timeline",
+    ] {
+        assert_eq!(index.find(prompt), None, "{prompt}");
+    }
+    for (prompt, target) in [
+        ("Switch to ash and check the build", "ash"),
+        ("Go to orchard-api and debug the regression", "orchard-api"),
+        ("Hop into orchard-api for the next change", "orchard-api"),
+        ("Check out orchard-api and find the bug", "orchard-api"),
+        ("In the Friday repo, improve the event editor", "friday"),
+    ] {
+        assert_eq!(index.find(prompt), Some(target), "{prompt}");
+    }
+}
+
+// [prompt.choice]
+#[test]
+fn navigation_to_a_control_can_be_a_step_in_a_task() {
+    let index = Index::new(["settings", "browser", "docs"].map(String::from));
+    for prompt in [
+        "Go to settings and tap my account",
+        "Switch to browser and test the toolbar",
+    ] {
+        assert_eq!(index.find(prompt), None, "{prompt}");
+    }
+    assert_eq!(index.find("cd into docs and fix the logo"), Some("docs"));
+}
+
+// [prompt.choice]
+#[test]
+fn a_correction_need_not_repeat_the_repository_label() {
+    let names = ["docs", "api", "go", "db", "review", "Orchard", "wire-kit"];
+    let index = Index::new(names.map(String::from));
+    for name in names {
+        let start = format!("In the {name} repo, fix the menu.");
+        assert_eq!(index.named(&start), Some(name));
+        for correction in [
+            format!("Actually, don't modify {name}."),
+            format!("Leave {name} alone."),
+            format!("No, don't touch the {name} code."),
+        ] {
+            for prompt in [
+                format!("{start} {correction}"),
+                format!("{correction} {start}"),
+            ] {
+                assert_eq!(index.named(&prompt), None, "{prompt}");
+                assert_eq!(index.find(&prompt), None, "{prompt}");
+            }
+        }
+    }
 }

@@ -15,6 +15,7 @@ use std::sync::{Arc, OnceLock};
 use vapor_core::choice;
 use vapor_core::strength;
 use vapor_core::usage_outlook::{back, when};
+use vapor_proto::connection::{Selection, Source};
 use vapor_proto::dispatch::Started;
 use vapor_proto::home::{
     Choice, Client, Cost, Effort, Family, Home, Instead, Login, LoginState, Model, OpenRouterModel,
@@ -82,8 +83,66 @@ pub(crate) fn find(home: &Home, family: Family) -> Option<&Model> {
 pub(crate) fn room(target: Target, home: &Home) -> Room {
     match target {
         // The manager waits for usage by itself.
-        Target::Mission => Room::Ready,
+        Target::Mission | Target::Connection(_) => Room::Ready,
         Target::Model(family) => find(home, family).map_or(Room::NoLogin, |m| m.room),
+    }
+}
+
+pub(crate) fn has_connections(home: &Home) -> bool {
+    !home.choices.connections.is_empty() || home.choices.connections_invalid
+}
+
+/// This is a preview. Only the daemon can follow symlinks and check local configuration.
+pub(crate) fn binding<'a>(choice: &Choice, home: &'a Home) -> Option<&'a str> {
+    let projects = &home.choices.connection_projects;
+    if projects.is_empty() {
+        return None;
+    }
+    let folder = std::path::Path::new(choice.folder.as_deref()?);
+    folder
+        .ancestors()
+        .find_map(|path| projects.get(path.to_str()?).map(String::as_str))
+}
+
+pub(crate) fn connections_only(choice: &Choice, home: &Home) -> bool {
+    home.choices.connections_invalid
+        || (home.models.is_empty() && has_connections(home))
+        || binding(choice, home).is_some()
+}
+
+pub(crate) fn connections<'a>(
+    choice: &Choice,
+    home: &'a Home,
+) -> impl Iterator<Item = &'a Selection> {
+    let required = binding(choice, home);
+    home.choices
+        .connections
+        .iter()
+        .filter(move |c| required.is_none_or(|id| id == c.id))
+}
+
+pub(crate) fn selected<'a>(choice: &Choice, home: &'a Home) -> Option<&'a Selection> {
+    let id = choice.connection_id()?;
+    connections(choice, home)
+        .find(|c| c.id == id && choice::same(choice, &Choice::on_connection(c)))
+}
+
+pub(crate) fn needs_connection(choice: &Choice, home: &Home) -> bool {
+    (connections_only(choice, home) || matches!(choice.target, Target::Connection(_)))
+        && selected(choice, home).is_none()
+}
+
+pub(crate) fn source(selection: &Selection) -> &'static str {
+    match selection.source {
+        Source::CodexApi => "Codex API",
+        Source::CodexProvider => "Codex provider",
+        Source::ClaudeApi => "Claude API",
+        Source::ClaudeGateway => "Claude gateway",
+        Source::Bedrock => "Bedrock",
+        Source::Vertex => "Vertex AI",
+        Source::Foundry => "Foundry",
+        Source::AgyGemini => "Gemini API",
+        Source::AgyAdc => "Google Cloud ADC",
     }
 }
 
@@ -164,6 +223,7 @@ pub(crate) fn recent(home: &Home) -> Vec<Choice> {
         let offered = match old.target {
             Target::Model(family) => find(home, family).is_some(),
             Target::Mission => !home.models.is_empty(),
+            Target::Connection(_) => false,
         };
         let again = Pick::of(old).choice(home);
         let new = !choice::same(&again, &default) && !found.contains(&again);
@@ -201,9 +261,18 @@ impl Pick {
         if !writing {
             self.draft = None;
             self.substitute = None;
-        } else if self.target.is_none() && self.draft.is_none() && !home.models.is_empty() {
-            self.draft = Some(home.choices.default.target);
-            self.substitute = substitute(home);
+        } else if self.target.is_none() && self.draft.is_none() {
+            // If the first login appears during a draft, require a choice before sending.
+            if connections_only(&self.wanted(home), home) {
+                self.draft = home
+                    .choices
+                    .connections
+                    .first()
+                    .map(|c| Target::Connection(Client::for_connection(c)));
+            } else if !home.models.is_empty() {
+                self.draft = Some(home.choices.default.target);
+                self.substitute = substitute(home);
+            }
         }
     }
 
@@ -396,7 +465,7 @@ impl Pick {
         let default = &home.choices.default;
         let target = self.target(home);
         let (effort, ultra) = match target {
-            Target::Mission => (None, false),
+            Target::Mission | Target::Connection(_) => (None, false),
             Target::Model(family) => {
                 let model = find(home, family);
                 let offered = model.map(|m| m.efforts.as_slice());
@@ -427,7 +496,11 @@ impl Pick {
             effort,
             ultra,
             folder: folder.cloned(),
-            login: self.named(home).map(|login| login.id.clone()),
+            login: match target {
+                // Keep the exact token if the connection is withdrawn or changes.
+                Target::Connection(_) => self.login.clone(),
+                _ => self.named(home).map(|login| login.id.clone()),
+            },
         }
     }
 
@@ -443,6 +516,11 @@ impl Pick {
 
     /// Whether Ctrl+S would change the default.
     pub(crate) fn differs(&self, home: &Home) -> bool {
+        if matches!(self.target(home), Target::Connection(_))
+            || connections_only(&self.wanted(home), home)
+        {
+            return false;
+        }
         // A login is chosen for one start, and it never becomes the default.
         let choice = Choice {
             login: None,
@@ -547,7 +625,11 @@ impl Pick {
 
 /// The number of a release as people say it, such as `5.6` or `7`.
 pub(crate) fn number(id: &str) -> Option<String> {
-    let (_, mut version) = choice::release(id)?;
+    let (_, version) = choice::release(id)?;
+    version_number(version)
+}
+
+pub(crate) fn version_number(mut version: Vec<u32>) -> Option<String> {
     // The last part is the date of a snapshot.
     version.truncate(3);
     while version.len() > 1 && version.last() == Some(&0) {
@@ -586,6 +668,9 @@ pub(crate) fn full(family: Family, home: &Home) -> String {
 /// Why a start gets something else than usual: another model while the default has no room, an
 /// older release, or a lower level than the one that the person made its default.
 pub(crate) fn less(pick: &Pick, home: &Home) -> Option<String> {
+    if connections_only(&pick.choice(home), home) {
+        return None;
+    }
     if let Some((_, Some(offer))) = pick.instead(home) {
         return Some(format!("{}.", offer.why));
     }
@@ -708,7 +793,7 @@ fn refuses(login: &Login, target: Target, model: &str) -> Option<String> {
     let who = &login.name;
     let own_pool = match target {
         Target::Model(family) => crate::forecast::own_pool_room(login, family),
-        Target::Mission => None,
+        Target::Mission | Target::Connection(_) => None,
     };
     Some(match login.state {
         LoginState::Ready | LoginState::Unknown => match own_pool {
@@ -725,7 +810,19 @@ fn refuses(login: &Login, target: Target, model: &str) -> Option<String> {
 
 /// Why this choice can't start, if it can't. Vapor never picks another model by itself.
 pub(crate) fn refusal(pick: &Pick, home: &Home, cx: &Cx) -> Option<String> {
-    let target = pick.choice(home).target;
+    let choice = pick.choice(home);
+    if home.choices.connections_invalid {
+        return Some("Check your connections with `vapor connections list`.".into());
+    }
+    if matches!(choice.target, Target::Connection(_)) && choice.login.is_some() {
+        return selected(&choice, home)
+            .is_none()
+            .then(|| "Connection changed. Press Tab to choose again.".into());
+    }
+    if connections_only(&choice, home) || matches!(choice.target, Target::Connection(_)) {
+        return Some("Press Tab to choose a connection.".into());
+    }
+    let target = choice.target;
     let name = Word::Target(target).text();
     if missing(target, home) {
         return Some(format!(
@@ -793,11 +890,25 @@ pub(crate) fn thumb(cx: &Cx) -> Option<Line> {
 /// the curves go first.
 pub(crate) fn preview(pick: &Pick, home: &Home, cx: &Cx) -> Vec<Line> {
     let choice = pick.choice(home);
-    let mut lines = vec![Line::new("", vec![Piece::new(Tone::Title, words(&choice))])];
+    let mut lines: Vec<_> = wrap(&words(&choice), cx.width.into(), 0)
+        .into_iter()
+        .map(|text| Line::new("", vec![Piece::new(Tone::Title, text)]))
+        .collect();
     let about = |text: &str| {
         let rows = wrap(text, cx.width.into(), 0).into_iter();
         rows.map(|row| Line::new("", vec![Piece::new(Tone::Dim, row)]))
     };
+    if let Some(c) = selected(&choice, home) {
+        lines.extend(about(&format!("{} · {}", source(c), c.model)));
+        lines.extend(about(&format!("Payer · {}", c.payer)));
+        lines.extend(about(
+            "Pinned to this connection. Vapor won't switch logins or clients.",
+        ));
+        return lines;
+    }
+    if connections_only(&choice, home) || matches!(choice.target, Target::Connection(_)) {
+        return about(&refusal(pick, home, cx).unwrap_or_default()).collect();
+    }
     let Target::Model(family) = choice.target else {
         lines.extend(about(
             "A manager picks the models and keeps the work going.",
@@ -923,6 +1034,7 @@ fn about(name: &Word, choice: &Choice, home: &Home, me: Option<&str>) -> Vec<Str
         }
         (Word::Effort(_), _) => both(["effort", "effort"]),
         (_, Target::Model(family)) => model(family),
+        (_, Target::Connection(client)) => vec![client.name().into()],
         (_, Target::Mission) => both(["a manager picks the models", "a manager picks"]),
     }
 }

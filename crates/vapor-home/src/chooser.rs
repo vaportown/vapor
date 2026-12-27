@@ -9,7 +9,7 @@
 use crate::ends;
 use crate::names::{Word, words};
 use crate::picker::{self, Hit, Pick, around, away, find, recent, room, space, thumb, width};
-use crate::view::{CellWidth, Code, Cx, LIST, Line, Piece, Tap, Tone};
+use crate::view::{CellWidth, Code, Cx, LIST, Line, Piece, Tap, Tone, cut};
 use vapor_core::strength;
 use vapor_proto::home::{Choice, Client, Cost, Effort, Home, Model, ModelRow, Room, Target};
 
@@ -118,10 +118,36 @@ impl Chooser {
         let right = code == Code::Right;
         match (self.at, code) {
             (At::Model, Code::Up | Code::Down) => {
-                let (row, _) = place(choice.target, home);
-                let to = around(row, home.models.len() + 1, code == Code::Down);
-                self.go(to, pick, home);
+                let only = picker::connections_only(&choice, home);
+                let first = if only { 0 } else { home.models.len() };
+                let connections = picker::connections(&choice, home);
+                let connections: Vec<_> = connections.collect();
+                let mission = first + connections.len();
+                let len = mission + usize::from(!only);
+                let down = code == Code::Down;
+                let row = match choice.target {
+                    Target::Connection(_) => connections
+                        .iter()
+                        .position(|c| choice.login.as_ref() == Some(&c.token()))
+                        .map(|at| first + at),
+                    _ if only => None,
+                    Target::Mission => Some(mission),
+                    _ => Some(place(choice.target, home).0),
+                };
+                let to = match row {
+                    Some(row) => around(row, len, down),
+                    None if connections.is_empty() => 0,
+                    None if down => first,
+                    None => mission - 1,
+                };
+                if (first..mission).contains(&to) {
+                    let choice = Choice::on_connection(connections[to - first]);
+                    pick.take(&Word::Again(choice), home);
+                } else if !only {
+                    self.go(to, pick, home);
+                }
             }
+            (At::Model, Code::Left | Code::Right) if picker::connections_only(&choice, home) => {}
             (At::Model, Code::Left | Code::Right) => {
                 let (row, Some(column)) = place(choice.target, home) else {
                     return true;
@@ -272,8 +298,14 @@ impl Chooser {
     pub(crate) fn lines(&self, pick: &Pick, home: &Home, cx: &Cx, text: bool) -> Vec<Line> {
         let choice = pick.choice(home);
         let mut lines = vec![heading(pick, home, cx, text)];
+        if picker::connections_only(&choice, home) {
+            lines.extend(connection_rows(&choice, home, cx));
+            return lines;
+        }
         lines.extend(self.models(pick, &choice, home, cx));
-        lines.extend(self.levels(&choice, home, cx));
+        if !matches!(choice.target, Target::Connection(_)) {
+            lines.extend(self.levels(&choice, home, cx));
+        }
         lines.extend(recent_row(home, cx));
         if cx.narrow() {
             // The row stays when there is nothing to save, so that nothing moves.
@@ -394,6 +426,10 @@ impl Chooser {
             }
         }
 
+        if !home.choices.connections.is_empty() {
+            lines.push(Line::heading("connections", "Connections"));
+            lines.extend(connection_rows(choice, home, cx));
+        }
         let mission = Hit::Pick(Word::Target(Target::Mission));
         let on = choice.target == Target::Mission;
         let mut left = vec![word(tone(Target::Mission), "Mission", &mission)];
@@ -432,6 +468,7 @@ impl Chooser {
         if steps.is_empty() {
             let who = match choice.target {
                 Target::Mission => "The manager sets it",
+                Target::Connection(_) => return Vec::new(),
                 Target::Model(_) => "The model sets it",
             };
             words.push(Piece::new(Tone::Dim, who));
@@ -516,9 +553,66 @@ impl Chooser {
     }
 }
 
+/// A tap and a row both name the exact revision, even when a name is reused.
+fn connection_rows(choice: &Choice, home: &Home, cx: &Cx) -> Vec<Line> {
+    let mut lines = Vec::new();
+    for c in picker::connections(choice, home) {
+        let target = Choice::on_connection(c);
+        let on = choice.login == target.login && choice.target == target.target;
+        let tone = if on { Tone::On } else { Tone::Text };
+        let client = client(Client::for_connection(c), cx);
+        let hit = Hit::Pick(Word::Again(target));
+        // Keep the configured payer before spending space on the client and model.
+        let room = usize::from(cx.width).saturating_sub(4);
+        let available = room.saturating_sub(c.id.width().min(8));
+        let payer = format!("Payer · {}", c.payer);
+        let payer = if payer.width() <= available {
+            payer
+        } else {
+            cut(&c.payer, available)
+        };
+        let id = cut(&c.id, room.saturating_sub(payer.width()).max(1));
+        let detail = room.saturating_sub(id.width() + payer.width());
+        let mut left = vec![word(tone, &id, &hit)];
+        if client.width() <= detail {
+            left.push(Piece::new(Tone::Dim, client));
+            if client.width() + 2 + c.model.width() <= detail {
+                left.push(Piece::new(Tone::Dim, format!("  {}", c.model)));
+            }
+        }
+        lines.push(Line {
+            tap: Some(Tap(hit.tap())),
+            marked: on,
+            right: vec![Piece::new(Tone::Dim, payer)],
+            ..Line::new(c.token(), left)
+        });
+        lines.extend(thumb(cx));
+    }
+    lines
+}
+
 /// `Models` and what the keys do here.
 fn heading(pick: &Pick, home: &Home, cx: &Cx, text: bool) -> Line {
-    if pick.choice(home).searches_openrouter() {
+    let choice = pick.choice(home);
+    let only = picker::connections_only(&choice, home);
+    if only || matches!(choice.target, Target::Connection(_)) {
+        let label = if only { "Connections" } else { "Models" };
+        if picker::selected(&choice, home).is_none() {
+            let mut keys = ends::keys(&[("Esc undo", Hit::Undo)]);
+            if !home.choices.connections_invalid {
+                keys.insert(0, Piece::new(Tone::Dim, "↑↓ pick · "));
+            }
+            return Line::heading(LIST, label).right(keys);
+        }
+        let key = if text {
+            ends::key(cx, "Enter start", "↵ start")
+        } else {
+            ends::key(cx, "Enter choose", "↵ choose")
+        };
+        return Line::heading(LIST, label)
+            .right(ends::keys(&[(key, Hit::Start), ("Esc undo", Hit::Undo)]));
+    }
+    if choice.searches_openrouter() {
         let key = ends::key(cx, "Enter search", "↵ search");
         return Line::heading(LIST, "Models")
             .right(ends::keys(&[(key, Hit::Start), ("Esc undo", Hit::Undo)]));
