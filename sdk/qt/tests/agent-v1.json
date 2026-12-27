@@ -1,0 +1,21 @@
+{
+  "greeting": {
+    "version": 1,
+    "provider": "codex",
+    "ready": true,
+    "issue": null
+  },
+  "request": {
+    "version": 1,
+    "prompt": {
+      "system": "",
+      "user": "What should I cut to?",
+      "maxTokens": 2048,
+      "temperature": 0.2
+    }
+  },
+  "reply": {
+    "text": "<b>Use the wide shot.</b>"
+  },
+  "limit": 819200
+}

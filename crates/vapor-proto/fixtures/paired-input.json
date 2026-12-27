@@ -1,0 +1,35 @@
+{
+  "queue": {
+    "send": {
+      "request_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "prompt_revision": 7,
+      "timing": "queue",
+      "text": "Keep  both examples."
+    },
+    "recovered": {
+      "request_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "phase": "queued"
+    },
+    "confirmed": {
+      "request_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "phase": "submitted"
+    }
+  },
+  "steer": {
+    "send": {
+      "request_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "prompt_revision": 7,
+      "timing": "steer",
+      "steer_turn": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "text": "Use the second file."
+    },
+    "recovered": {
+      "request_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "phase": "outcome_unknown"
+    },
+    "confirmed": {
+      "request_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "phase": "submitted"
+    }
+  }
+}
