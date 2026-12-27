@@ -135,7 +135,7 @@ impl VaporStore {
         now: impl FnOnce() -> u64,
     ) -> Result<Entry, String> {
         draft.check()?;
-        self.lock().conn.with_tx(|conn| {
+        self.write_tx(|conn| {
             let at = project_time(conn, project, now())?;
             let mut expires = SqlVal::Null;
             let mut file = draft.file.clone();
@@ -203,7 +203,7 @@ impl VaporStore {
         if !valid_id(id) {
             return Err("Give the number of the work to finish.".into());
         }
-        self.lock().conn.with_tx(|conn| {
+        self.write_tx(|conn| {
             let at = project_time(conn, project, now())?;
             let found = one(conn, project, id, at)?;
             if found.draft.kind != Kind::Work
@@ -229,8 +229,10 @@ impl VaporStore {
     pub fn field_read(&self, project: &str, q: &Query, now: u64) -> Result<FieldPage, String> {
         q.check()?;
         if q.suggest {
-            return self.lock().conn.with_snapshot(|conn| {
-                suggest::suggestions(conn, project, q, project_time(conn, project, now)?)
+            return self.read(|conn| {
+                conn.with_snapshot(|conn| {
+                    suggest::suggestions(conn, project, q, project_time(conn, project, now)?)
+                })
             });
         }
         // An ordered index can look cheaper to SQLite than finding a single
@@ -280,24 +282,24 @@ impl VaporStore {
         sql.push_str(" LIMIT ? OFFSET ?");
         args.push((PAGE as u64 + 1).into());
         args.push((u64::from(q.page) * PAGE as u64).into());
-        let store = self.lock();
-        let (rows, sources, at) = store.conn.with_snapshot(|conn| {
-            let current = project_time(conn, project, now)?;
-            let at = q.until.map_or(current, |until| current.min(until - 1));
-            args[2] = at.into();
-            let rows = conn.query(&sql, &args)?;
-            let sources = if q.chapters
-                && q.kind.is_none()
-                && (q.file.is_some() || q.topic.is_some())
-                && q.source.as_deref().is_none_or(chapter_id)
-            {
-                field_sources(conn, project, q, at)?
-            } else {
-                HashSet::new()
-            };
-            Ok((rows, sources, at))
+        let (rows, sources, at) = self.read(|conn| {
+            conn.with_snapshot(|conn| {
+                let current = project_time(conn, project, now)?;
+                let at = q.until.map_or(current, |until| current.min(until - 1));
+                args[2] = at.into();
+                let rows = conn.query(&sql, &args)?;
+                let sources = if q.chapters
+                    && q.kind.is_none()
+                    && (q.file.is_some() || q.topic.is_some())
+                    && q.source.as_deref().is_none_or(chapter_id)
+                {
+                    field_sources(conn, project, q, at)?
+                } else {
+                    HashSet::new()
+                };
+                Ok((rows, sources, at))
+            })
         })?;
-        drop(store);
         let entries = rows
             .iter()
             .take(PAGE)
