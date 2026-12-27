@@ -1346,7 +1346,7 @@ impl<'a> View<'a> {
             let session = mission.chat.clone().filter(|_| !pane.fresh);
             if pane.asked && passed(now, pane.since, OPENING) {
                 todo.push(Do::Settle { key, session });
-            } else if !pane.asked && may_open && now >= pane.since {
+            } else if !pane.asked && !manager.plan.notify_only && may_open && now >= pane.since {
                 todo.push(Do::OpenChat { key, session });
             }
         }
@@ -1684,6 +1684,10 @@ impl<'a> Work<'a> {
     /// [missions.recover] Try the conversation once. Further failures get a
     /// fresh chat with the same capped delay as a worker's retries.
     fn open_chat(&mut self) {
+        // [missions.start-once] Reopening a watch must not start a client.
+        if self.step.manager.plan.notify_only {
+            return;
+        }
         let chat = &mut self.step.manager.chat;
         chat.panes += 1;
         chat.opening = Some(ChatPane {
@@ -2695,6 +2699,17 @@ impl<'a> Work<'a> {
             self.step.manager.chat.opening = None;
         }
         let manager = &mut self.step.manager;
+        // Retire requests queued before a plan change. A request already
+        // sent to Rex must settle so a delayed pane keeps its identity.
+        if manager.plan.notify_only
+            && manager
+                .chat
+                .opening
+                .as_ref()
+                .is_some_and(|pane| !pane.asked)
+        {
+            manager.chat.opening = None;
+        }
         let quiet = &mut manager.scheduled_results;
         quiet.retain(|seq| *seq > self.step.read_to);
         let mut spare = manager.workers.iter().filter(|w| w.ended()).count();

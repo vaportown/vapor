@@ -2344,6 +2344,31 @@ fn a_mission_without_a_chat_gets_one_when_it_is_reopened() {
     assert_eq!(bed.todo(), [open_chat("m-1-chat-2", None)]);
 }
 
+// [missions.recover] [missions.start-once]
+#[test]
+fn a_notification_only_watch_never_recovers_an_automatic_chat() {
+    for replace in [false, true] {
+        let mut bed = Bed::checked();
+        let turns = bed.manager.turns;
+        bed.mission.chat = None;
+        bed.manager.plan.github_run = Some("sample/project#42".into());
+        bed.manager.wake.poll_at = bed.now + MINUTE;
+        bed.manager.plan.notify_only = !replace;
+        bed.set(Status::Archived);
+        bed.set(Status::Active);
+        if replace {
+            // A chat request can already be in the queue when the plan changes.
+            assert_eq!(bed.todo(), [open_chat("m-1-chat-2", None)]);
+            bed.manager.plan.notify_only = true;
+        }
+        assert!(bed.todo().is_empty());
+        bed.look();
+        assert!(bed.manager.chat.opening.is_none());
+        assert!(bed.todo().is_empty());
+        assert_eq!(bed.manager.turns, turns);
+    }
+}
+
 #[test]
 fn a_crashed_chat_comes_back_once_then_as_a_new_one() {
     let mut bed = Bed::checked();
