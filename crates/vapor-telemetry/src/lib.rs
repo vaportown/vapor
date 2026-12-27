@@ -140,6 +140,9 @@ pub fn process_overrides(all: bool) -> Vec<Override> {
 }
 
 struct Inner {
+    // A received restriction takes effect before trying to acquire the file
+    // lock. A stale, readable cache cannot undo an unsuccessful policy write.
+    unsaved_restriction: bool,
     command: Option<(&'static str, Origin, Instant)>,
     consent: Loaded,
     state: State,
@@ -177,6 +180,7 @@ impl Recorder {
             debug,
             panicked: AtomicBool::new(false),
             inner: Mutex::new(Inner {
+                unsaved_restriction: false,
                 consent,
                 state,
                 command: None,
@@ -210,12 +214,12 @@ impl Recorder {
         self.panicked.load(Ordering::SeqCst)
     }
 
-    fn decide(&self, consent: &Loaded) -> State {
+    fn decide(&self, inner: &Inner) -> State {
         let remote = state::LocalState::load_remote(&self.paths.state_dir);
         policy::decide(
             &self.overrides,
-            consent,
-            state::remote_enabled(remote.as_ref(), time::now_secs()),
+            &inner.consent,
+            !inner.unsaved_restriction && state::remote_enabled(remote.as_ref(), time::now_secs()),
         )
     }
 
@@ -233,8 +237,7 @@ impl Recorder {
     /// each send, as the CLI may have changed them).
     pub fn refresh(&self) {
         let mut inner = self.lock();
-        inner.consent = consent::load(&self.paths.consent);
-        inner.state = self.decide(&inner.consent);
+        self.reload(&mut inner);
     }
 
     fn install_id(inner: &Inner) -> Option<&str> {
@@ -246,7 +249,7 @@ impl Recorder {
 
     fn reload(&self, inner: &mut Inner) {
         inner.consent = consent::load(&self.paths.consent);
-        inner.state = self.decide(&inner.consent);
+        inner.state = self.decide(inner);
     }
 
     // Serialize local decisions with preference changes, never with network I/O.
@@ -300,7 +303,7 @@ impl Recorder {
         // notice is marked only while the file on disk is still enabled and unshown.
         let (after, marked) = consent::mark_notice_shown(&self.paths.consent)?;
         inner.consent = after.map_or(Loaded::Missing, Loaded::Found);
-        inner.state = self.decide(&inner.consent);
+        inner.state = self.decide(&inner);
         if marked && inner.state == State::On {
             let id = Self::install_id(&inner).map(str::to_owned);
             drop(inner);
@@ -398,9 +401,10 @@ impl Recorder {
         {
             return false;
         }
-        state::LocalState::load_remote(&self.paths.state_dir).is_none_or(|r| {
-            time::now_secs().saturating_sub(r.checked_at) >= state::REMOTE_CONFIG_TTL_SECS
-        })
+        inner.unsaved_restriction
+            || state::LocalState::load_remote(&self.paths.state_dir).is_none_or(|r| {
+                time::now_secs().saturating_sub(r.checked_at) >= state::REMOTE_CONFIG_TTL_SECS
+            })
     }
 
     /// Keep the last answer on a network or parse failure, even after its next poll is due.
@@ -412,6 +416,10 @@ impl Recorder {
             return;
         }
         let mut inner = self.lock();
+        if !remote.enabled || remote.sample_rate < 1.0 {
+            inner.unsaved_restriction = true;
+            inner.state = policy::decide(&self.overrides, &inner.consent, false);
+        }
         let Some(_lock) = self.state_lock() else {
             return;
         };
@@ -424,7 +432,9 @@ impl Recorder {
         }
         let mut local = state::LocalState::load(&self.paths.state_dir, &c.install_id);
         local.remote = Some(remote);
-        let _ = local.save(&self.paths.state_dir);
+        if local.save(&self.paths.state_dir).is_ok() {
+            inner.unsaved_restriction = false;
+        }
         self.reload(&mut inner);
     }
 
@@ -711,6 +721,38 @@ mod tests {
         p.change_consent(Change::Disable).unwrap();
         assert!(r.next_batch().is_none());
         assert!(!r.acknowledge(next));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn unavailable_storage_cannot_override_a_fresh_remote_stop() {
+        let dir = temp("policy-write");
+        let p = paths(&dir);
+        let r = Recorder::new(context(), p.clone(), vec![], false);
+        r.mark_notice_shown().unwrap();
+        let enabled = br#"{"enabled":true,"sampleRate":1}"#;
+        r.store_remote_config(enabled);
+        assert!(r.next_batch().is_some());
+        let cache = p.state_dir.join("state.json");
+        let backup = p.state_dir.join("old");
+        std::fs::rename(&cache, &backup).unwrap();
+        std::fs::create_dir(&cache).unwrap();
+        r.store_remote_config(br#"{"enabled":false}"#);
+        r.refresh();
+        assert_eq!(r.state(), State::Off(Off::KillSwitch));
+        assert!(r.remote_config_due());
+        // The old, unexpired cache becomes readable again.
+        std::fs::remove_dir(&cache).unwrap();
+        std::fs::rename(&backup, &cache).unwrap();
+        r.refresh();
+        assert_eq!(r.state(), State::Off(Off::KillSwitch));
+        assert!(r.next_batch().is_none());
+        r.store_remote_config(b"bad");
+        assert!(r.remote_config_due());
+        r.store_remote_config(enabled);
+        assert_eq!(r.state(), State::On);
+        assert!(!r.remote_config_due());
+        assert!(r.next_batch().is_none());
         let _ = std::fs::remove_dir_all(dir);
     }
 

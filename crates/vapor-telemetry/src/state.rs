@@ -56,10 +56,22 @@ impl LocalState {
 
     /// The remote answer alone, whatever install it was stored under.
     pub fn load_remote(dir: &Path) -> Option<RemoteConfig> {
-        std::fs::read(path(dir))
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Self>(&b).ok())
-            .and_then(|s| s.remote)
+        match std::fs::read(path(dir)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+            Ok(bytes) => {
+                if let Ok(state) = serde_json::from_slice::<Self>(&bytes) {
+                    return state.remote;
+                }
+            }
+            Err(_) => (),
+        }
+        // A corrupt or inaccessible cache may contain a stop. Pause until
+        // an identifier-free refresh succeeds, including after a restart.
+        Some(RemoteConfig {
+            checked_at: 0,
+            enabled: false,
+            sample_rate: 0.0,
+        })
     }
 
     pub fn save(&self, dir: &Path) -> std::io::Result<()> {
