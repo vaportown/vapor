@@ -34,6 +34,7 @@ VAPORD_LONG_RUN=(
   claude_login::tests::an_unreachable_browser_stops_before_claude_code_starts
   command::shutdown::tests::a_sigterm_right_after_registration_reaches_the_shutdown_path
   missions::desk::tests::a_failed_git_probe_never_starts_a_worker_in_the_original_folder
+  missions::desk::tests::a_mission_requires_the_latest_field_pass_across_a_restart
   missions::desk::tests::a_worker_waits_until_git_works_again_and_the_log_says_so_once
   missions::desk::tests::an_ignored_report_keeps_the_workers_copy_after_the_merge_and_the_log_says_where
   missions::git::tests::a_copy_stays_until_its_work_is_merged

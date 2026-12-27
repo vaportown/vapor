@@ -31,6 +31,32 @@ CREATE TABLE IF NOT EXISTS mission_efforts (
     effort TEXT NOT NULL CHECK(effort IN ('low','medium','high','xhigh','max'))
 ) WITHOUT ROWID;
 
+-- Project checks are opt-in. A pass authorizes exactly one new revision.
+-- An older daemon that cannot check Field must not complete or auto-stop
+-- a pinned mission, even if an earlier manager found it done.
+CREATE TABLE IF NOT EXISTS mission_checks (
+    mission_id TEXT PRIMARY KEY REFERENCES missions(id) ON DELETE CASCADE,
+    pins TEXT NOT NULL,
+    authorized_revision INTEGER
+) WITHOUT ROWID;
+-- Moving the mission requires the person to release or replace the pins
+-- in the same transaction. An older daemon cannot do that.
+CREATE TRIGGER IF NOT EXISTS mission_checks_before_move
+BEFORE UPDATE OF folder ON missions
+WHEN NEW.folder<>OLD.folder
+AND EXISTS (SELECT 1 FROM mission_checks WHERE mission_id=OLD.id)
+BEGIN
+    SELECT RAISE(ABORT, 'Set the required project checks for the new folder.');
+END;
+CREATE TRIGGER IF NOT EXISTS mission_checks_before_completion
+BEFORE UPDATE OF done ON missions
+WHEN NEW.done=1 AND (OLD.done=0 OR (OLD.status='active' AND NEW.status='paused'))
+AND EXISTS (SELECT 1 FROM mission_checks WHERE mission_id=OLD.id
+            AND (authorized_revision IS NOT NEW.revision OR NEW.revision<=OLD.revision))
+BEGIN
+    SELECT RAISE(ABORT, 'Verify the required project checks before finishing this mission.');
+END;
+
 -- A version that cannot read a mission must leave the mission itself intact.
 CREATE TABLE IF NOT EXISTS mission_read_failures (
     mission_id TEXT PRIMARY KEY REFERENCES missions(id) ON DELETE CASCADE,

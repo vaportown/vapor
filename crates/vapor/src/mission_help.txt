@@ -4,6 +4,7 @@ A mission has a brief, a log, a chat, and workers. Vapor starts the workers and 
 mission until its brief is met.
 
   vapor mission create "BRIEF" [--folder PATH] [--key KEY]
+                       [--require-checks ID[,ID]]
                        [--until-done] [--max-checks N] [--until 6h] [--json]
   vapor mission list [--all] [--json]          --all adds archived missions
   vapor mission show [MISSION] [--log N] [--json | --follow]
@@ -16,6 +17,7 @@ mission until its brief is met.
   vapor mission edit [MISSION] [--title TEXT] [--brief-stdin] [--folder PATH]
                      [--every 1d [--next 2026-12-24T09:00:00-04:00] | --every off]
                      [--until-done [--max-checks N|off] [--until 6h|off] | --keep-going]
+                     [--require-checks ID[,ID] | --clear-checks]
                      [--workers N] [--models opus,sol | --models all]
                      [--limit 500 | --limit off] [--json]
   vapor mission pause|resume|archive|reopen [MISSION]
@@ -30,7 +32,11 @@ Add --until-done to stop a mission automatically once its brief is met, with opt
 --max-checks N and --until 6h (or an RFC3339 timestamp). At a bound, Vapor pauses and asks
 whether to extend or end the mission as failed, defaulting to ending as failed if unanswered.
 
-Use --follow to print new log entries until you press Ctrl+C. The mission keeps running.
+From your terminal, use --require-checks to pin 1 to 16 project checks. Vapor accepts
+completion only when each check has a passing Field result for the current inputs.
+Use edit with --require-checks to pin new definitions or --clear-checks to remove them.
+
+Use --follow for new log entries and Field results. Press Ctrl+C to leave the stream.
 
 MISSION is an ID or a title. Without it, a command acts on the mission of the session that
 runs it. You and a mission's own chat can change it. Its workers write to its log.

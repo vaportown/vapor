@@ -183,6 +183,18 @@ final class VaporAppTests: XCTestCase {
         XCTAssertEqual(homeWireFormat, try XCTUnwrap(UInt32(format.1)))
     }
 
+    // [missions.list]
+    func testMissionChecksFollowTheHomeFeed() throws {
+        let json = """
+        {"id":"m1","title":"Check DNS","state":"resting",
+         "checks":{"required":[{"id":"dns","digest":"abc"}],"problem":"Replay dns."}}
+        """
+        let decoder = JSONDecoder()
+        let mission = try decoder.decode(MissionSummary.self, from: Data(json.utf8))
+        XCTAssertEqual(mission.checks?.required.first?.id, "dns")
+        XCTAssertEqual(mission.checks?.problem, "Replay dns.")
+    }
+
     func testHomeFeedDecodingAndIncrementalApply() throws {
         let allLine = """
         {"all":{"version":1,"rex":"connected","needs":[{"id":"n1","kind":"permission","from":"Rotate keys","session":"s-1","text":"Run make keys","reply":{"with":"one","answers":[{"id":"allow","label":"Allow"}]},"since":100,"seen":"v1"}],"missions":[{"id":"m1","title":"Check DNS","state":{"waiting_for_usage":{"until":999}},"status":"Waiting","failed":false}]}}
@@ -201,6 +213,7 @@ final class VaporAppTests: XCTestCase {
         XCTAssertEqual(state.needs[0].kind, .permission)
         XCTAssertEqual(state.needs[0].openTarget, "s-1")
         XCTAssertEqual(state.missions.first?.state, .waitingForUsage(until: 999))
+        XCTAssertNil(state.missions.first?.checks)
 
         let second = try decoder.decode(HomeEvent.self, from: Data(changeLine.utf8))
         XCTAssertTrue(state.apply(second))

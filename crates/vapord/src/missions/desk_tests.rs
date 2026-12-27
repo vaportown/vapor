@@ -3618,3 +3618,163 @@ fn a_real_client_takes_a_turn() {
     });
     println!("{}", serde_json::to_string_pretty(&shown).unwrap());
 }
+
+// [missions.turn] The new daemon must consult Field even when the manager
+// reports success and no worker blocks a stop.
+#[test]
+fn restarted_mission_rejects_done_without_its_required_replay() {
+    use vapor_proto::missions::{AutoStop, Edit, ManagerAnswer, StopPolicy};
+    let mut bed = Bed::new();
+    let id = bed.start("Uploads");
+    let edit = Edit {
+        require_checks: Some(vec!["upload".into()]),
+        auto_stop: Some(AutoStop::when_done(StopPolicy::default())),
+        ..Edit::default()
+    };
+    let pins = [vapor_proto::verification::Requirement {
+        id: "upload".into(),
+        digest: "a".repeat(64),
+    }];
+    bed.db()
+        .edit_mission_checks(&bed.mission(&id).0, &edit, &pins, bed.now())
+        .unwrap();
+    bed.restart();
+    *lock(&bed.stand.now) += 120;
+    let tasks = bed.desk.look(bed.clock()).unwrap();
+    let refresh = tasks
+        .iter()
+        .find(|task| matches!(task, Task::InspectChecks(_)))
+        .unwrap();
+    assert!(matches!(
+        bed.desk.carry_out(refresh, bed.clock()),
+        News::Nothing
+    ));
+    assert!(
+        !bed.desk
+            .look(bed.clock())
+            .unwrap()
+            .iter()
+            .any(|task| matches!(task, Task::InspectChecks(_)))
+    );
+    let turn = bed.mission(&id).1.turn.unwrap().id;
+    let answer = ManagerAnswer {
+        status: "All done.".into(),
+        next_check: String::new(),
+        done: true,
+        actions: Vec::new(),
+    };
+    bed.desk.hear(
+        News::Thought {
+            mission: id.clone(),
+            turn,
+            outcome: Some(Outcome::Answer(answer, T0 + DAY)),
+        },
+        bed.clock(),
+    );
+    let (mission, manager) = bed.mission(&id);
+    assert_eq!(mission.status, Status::Active);
+    assert!(!mission.done);
+    assert!(
+        mission.status_line.starts_with("Waiting for checks."),
+        "{mission:?}"
+    );
+    assert!(mission.check_at.is_some());
+    assert_eq!(manager.stop.outcome, None);
+    assert_eq!(manager.stop.checks, 1);
+    assert!(bed.asks().is_none());
+}
+
+// [missions.turn] The runner reply is synthetic. Git, the pinned definition,
+// the Field record, the mission manager, and both daemon starts are local.
+#[test]
+#[ignore = "waits for Git subprocesses (scripts/long-tests.sh)"]
+fn a_mission_requires_the_latest_field_pass_across_a_restart() {
+    use vapor_proto::missions::{AutoStop, Edit, ManagerAnswer, StopPolicy};
+    use vapor_proto::verification::{Action, CheckOutcome};
+    let mut bed = Bed::new();
+    let app = repository(&bed);
+    let topic = "upload".to_owned();
+    let command = vec![
+        "node".to_owned(),
+        "--test".into(),
+        "--test-reporter=tap".into(),
+        "upload.test.mjs".into(),
+    ];
+    let catalog = json!({"version":1,"checks":[{
+        "id":topic,"claim":"Wait for the first upload.",
+        "files":["upload.test.mjs"], "tests":["upload.test.mjs"],
+        "counterexample":"Two uploads finish.", "control":"One request is enough.",
+        "runner":"node","command":command,"cases":["one upload"]
+    }]});
+    std::fs::create_dir(app.join(".vapor")).unwrap();
+    std::fs::write(app.join(".vapor/checks.json"), catalog.to_string()).unwrap();
+    std::fs::write(
+        app.join("upload.test.mjs"),
+        "import test from 'node:test'\ntest('one upload', () => {})\n",
+    )
+    .unwrap();
+    git(&app, &["add", "-A"]);
+    git(&app, &["commit", "-qm", "Require one upload"]);
+    let id = bed.start("Uploads");
+    let mission = bed.mission(&id).0;
+    let pins = vapor_field::pin_checks(&mission.folder, std::slice::from_ref(&topic)).unwrap();
+    let edit = Edit {
+        require_checks: Some(vec![topic.clone()]),
+        auto_stop: Some(AutoStop::when_done(StopPolicy::default())),
+        ..Edit::default()
+    };
+    bed.db()
+        .edit_mission_checks(&mission, &edit, &pins, bed.now())
+        .unwrap();
+
+    let report = |bed: &Bed, action| {
+        vapor_field::verification::answer(&bed.db(), &mission.folder, None, action).unwrap()
+    };
+    let begin = || Action::Begin {
+        id: topic.clone(),
+        command: command.clone(),
+    };
+    let finish = |number| Action::Finish {
+        id: topic.clone(),
+        number,
+        outcome: CheckOutcome::Passed,
+        failed_case: None,
+    };
+    let first = report(&bed, begin()).checks[0].attempts[0].number;
+    report(&bed, finish(first));
+    let pending = report(&bed, begin()).checks[0].attempts[0].number;
+    bed.restart();
+    let turn = |bed: &Bed, seconds| {
+        *lock(&bed.stand.now) += seconds;
+        bed.desk.look(bed.clock()).unwrap();
+        let turn = bed.mission(&id).1.turn.unwrap().id;
+        let answer = ManagerAnswer {
+            status: "The upload succeeded.".into(),
+            next_check: String::new(),
+            done: true,
+            actions: Vec::new(),
+        };
+        bed.desk.hear(
+            News::Thought {
+                mission: id.clone(),
+                turn,
+                outcome: Some(Outcome::Answer(answer, T0 + DAY)),
+            },
+            bed.clock(),
+        );
+        bed.mission(&id)
+    };
+    let (blocked, manager) = turn(&bed, 120);
+    assert!(
+        !blocked.done && blocked.status_line.contains("incomplete"),
+        "{blocked:?}"
+    );
+    assert!(manager.stop.outcome.is_none());
+    report(&bed, finish(pending));
+    let (passed, manager) = turn(&bed, 300);
+    assert!(passed.done && passed.status == Status::Paused);
+    assert_eq!(
+        manager.stop.outcome,
+        Some(vapor_core::missions::StopOutcome::Finished)
+    );
+}

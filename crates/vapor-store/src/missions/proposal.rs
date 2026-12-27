@@ -85,6 +85,7 @@ fn preview(conn: &SqliteConn, m: &MissionRecord, edit: &Edit) -> Result<String, 
         models: None,
         limit: None,
         auto_stop: None,
+        require_checks: None,
     } = edit
     else {
         return Err("A session can ask to change the title, brief, schedule, or worker count. Leave out other settings.".into());
@@ -301,6 +302,7 @@ pub(super) fn settle(
         Author::Agent(session.into()),
         Some(session),
         now,
+        None,
     )?;
     append(
         conn,

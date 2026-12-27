@@ -512,6 +512,14 @@ fn facts(mission: &Mission, width: usize, cx: &Cx) -> Vec<Line> {
         .chain(often)
         .chain(auto_stop(mission, cx));
     let mut lines = tiles::in_rows(facts.chain([models(mission)]), width);
+    if let Some(checks) = &mission.checks {
+        let tone = if checks.problem.is_some() {
+            Tone::Caution
+        } else {
+            Tone::Dim
+        };
+        lines.extend(words_in(tone, wrap(&checks.summary(), width, 0)));
+    }
     let Some((week, all)) = used(mission) else {
         return lines;
     };

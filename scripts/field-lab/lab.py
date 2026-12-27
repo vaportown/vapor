@@ -111,6 +111,8 @@ def run():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=HERE.parents[1] / "target/debug/vapor-field")
     parser.add_argument("--model", type=Path, help="Optional local MiniLM folder")
+    parser.add_argument("--replay", action="store_true",
+                        help="Run the two upload examples locally with Git and Node.js 24")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("evaluate", help="Score the current decision at ranks one and three")
     save = sub.add_parser("save", help="Save the sample JSON and a text-search HTML copy")
@@ -125,6 +127,9 @@ def run():
     with tempfile.TemporaryDirectory() as base:
         sample = Sample(base, args.binary)
         sample.seed(fixture["records"])
+        if args.replay:
+            from replay import exercise
+            exercise(sample)
         snapshot = sample.export()
         if args.command == "save":
             args.directory.mkdir(mode=0o700)

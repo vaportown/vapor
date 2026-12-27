@@ -93,7 +93,7 @@ USAGE:
       After approval, use `vapor land --merge <url>` with the full pull request URL.
   vapor prs list|track|untrack|sweep      Follow a review or request a reminder after it merges
   vapor mission --help                    Keep a piece of work going until it is done
-  vapor field [--help]                    Read project decisions, notes, and work in progress
+  vapor field [--help]                    Read project decisions, replay checks, and reserve files
   vapor board [--help]                    Another name for vapor field
   vapor search <query> [--project <name>]  Search session titles and summaries
   vapor event ls | show | tail | types    Read what happened on this host, in order

@@ -2271,6 +2271,36 @@ impl<'a> Work<'a> {
         }
     }
 
+    /// [missions.turn] The manager can request completion, but only Field
+    /// evidence can satisfy pinned requirements. A note does not wake the
+    /// manager immediately and spend another turn on the same missing result.
+    fn block_unverified_completion(&mut self) -> bool {
+        if !self.step.done || !self.active() {
+            return false;
+        }
+        let Some(why) = self
+            .view
+            .mission
+            .checks
+            .as_ref()
+            .and_then(|c| c.problem.as_deref())
+        else {
+            return false;
+        };
+        let status = head(
+            &format!("Waiting for checks. {}", redact_secrets(&one_line(why))),
+            HEADLINE,
+        );
+        if status != self.view.mission.status_line {
+            self.line(Author::Vapor, EntryKind::Note, status.clone(), None);
+        }
+        self.step.status_line = status;
+        self.step.done = false;
+        self.step.manager.done = 0;
+        self.step.manager.look_at = Some(self.view.now + 5 * MINUTE);
+        true
+    }
+
     fn apply(&mut self, turn: &Turn, answer: &ManagerAnswer, next: Secs) -> Result<(), String> {
         let View { mission, now, .. } = self.view;
         // Every session can read it, on any login.
@@ -2293,11 +2323,14 @@ impl<'a> Work<'a> {
             }
             self.act(&Author::Manager, act)?;
         }
-        if status != mission.status_line {
-            self.line(Author::Manager, EntryKind::Note, status.clone(), None);
-        }
-        self.step.status_line = status;
         self.step.done = answer.done;
+        let blocked = self.block_unverified_completion();
+        if !blocked {
+            if status != mission.status_line {
+                self.line(Author::Manager, EntryKind::Note, status.clone(), None);
+            }
+            self.step.status_line = status;
+        }
         // Only an accepted answer consumes the snapshot. Close gaps as
         // their missing entries arrive, even across a daemon restart.
         let ahead = &mut self.step.manager.read_ahead;
@@ -2323,11 +2356,13 @@ impl<'a> Work<'a> {
         }
         let manager = &mut self.step.manager;
         let before = if mission.done { manager.done } else { 0 };
-        manager.done = if answer.done { before + 1 } else { 0 };
-        if mission.auto_stop.is_some() && !answer.done {
+        manager.done = if self.step.done { before + 1 } else { 0 };
+        if mission.auto_stop.is_some() && !self.step.done {
             manager.stop.checks = manager.stop.checks.saturating_add(1);
         }
-        manager.look_at = Some(if answer.done {
+        manager.look_at = Some(if blocked {
+            now + 5 * MINUTE
+        } else if self.step.done {
             now + DONE[(before as usize).min(DONE.len() - 1)] * DAY
         } else {
             // A schedule keeps a mission going by itself, so its manager may rest longer.
@@ -2489,6 +2524,16 @@ impl<'a> Work<'a> {
 
     /// Gives an active mission its next check. This is the only place that sets one.
     fn finish(mut self) -> Option<Step> {
+        // A group pause or an answer to a question must not need a pass.
+        // Discard the pending completion and look again when resumed.
+        if self.view.mission.checks.is_some()
+            && self.view.mission.status == Status::Active
+            && self.step.status == Status::Paused
+            && self.step.manager.stop.outcome != Some(StopOutcome::Finished)
+        {
+            self.step.done = false;
+            self.step.manager.done = 0;
+        }
         if self.step.status != Status::Active {
             self.step.manager.turn = None;
             self.step.manager.empty = None;
