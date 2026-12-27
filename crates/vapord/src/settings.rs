@@ -1245,7 +1245,8 @@ mod tests {
         fs::write(&path, "{").unwrap();
         let settings = read(&state);
         for row in settings.rows {
-            if Saved::default().is_on(row.setting).is_some() {
+            // Before the first mission, this file can also hold a Shepherd opt-out.
+            if Saved::default().is_on(row.setting).is_some() || row.setting == Shepherd {
                 assert!(!row.on && !is_on(&state, row.setting));
                 assert!(row.fixed.unwrap().contains("settings.json"));
             } else {
@@ -1548,6 +1549,30 @@ mod tests {
             let row = restored.row(setting).unwrap();
             assert!(row.on && row.fixed.is_none());
         }
+    }
+
+    // [settings.first-run] [settings.on]
+    #[tokio::test]
+    async fn a_broken_settings_file_blocks_first_enable_but_not_pausing_a_shepherd_mission() {
+        let dir = crate::TempDir::new("settings-shepherd-unreadable");
+        let state = daemon(&dir);
+        let file = dir.join(Saved::FILE);
+        let db = state.vapor_store().unwrap();
+        fs::write(&file, "{").unwrap();
+        assert!(set(&state, [(Shepherd, true)].into(), false).await.is_err());
+        assert!(db.shepherd_missions().unwrap().is_empty());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "{");
+
+        fs::write(&file, "{}").unwrap();
+        set(&state, [(Shepherd, true)].into(), false).await.unwrap();
+        fs::write(&file, "{").unwrap();
+        assert!(read(&state).row(Shepherd).unwrap().on);
+        set(&state, [(Shepherd, false)].into(), false)
+            .await
+            .unwrap();
+        assert!(!read(&state).row(Shepherd).unwrap().on);
+        assert_eq!(db.shepherd_missions().unwrap().len(), 1);
+        assert_eq!(fs::read_to_string(file).unwrap(), "{");
     }
 
     // [settings.first-run] [settings.on]
