@@ -975,6 +975,42 @@ mod tests {
     }
 
     #[test]
+    fn codex_single_replies_and_ide_context_stay_with_the_original_call() {
+        let user =
+            json!({"type":"event_msg","payload":{"type":"user_message","message":"Keep testing."}});
+        let ask = json!({"type":"response_item","payload":{"type":"function_call","name":"request_user_input_async","call_id":"ask","arguments":{"questions":[{"title":"Target?"}]}}});
+        let end = json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"a","last_agent_message":"First test passed."}});
+        for prefix in [
+            "",
+            "# Context from my IDE setup:\neditor marker\n## My request for Codex:\n",
+        ] {
+            for secret in [false, true] {
+                let item = json!({"question":"Target?","answer":"Phone","questionItemId":json!(["request_user_input_async","ask",0]).to_string(),"isSecret":secret});
+                let message = format!(
+                    "{prefix}<send_user_message_question_reply>{item}</send_user_message_question_reply>"
+                );
+                let reply =
+                    json!({"type":"event_msg","payload":{"type":"user_message","message":message}});
+                let turn =
+                    codex_completed_turn(&lines(&[user.clone(), ask.clone(), reply, end.clone()]))
+                        .unwrap();
+                assert_eq!(turn.user_prompt.as_deref(), Some("Keep testing."));
+                assert_eq!(turn.has_pending_question, secret);
+                assert!(
+                    !turn
+                        .recent_turns
+                        .iter()
+                        .any(|t| t.text.contains("editor marker"))
+                );
+                assert_eq!(
+                    turn.recent_turns.iter().any(|t| t.text.contains("Phone")),
+                    !secret
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_public_block_cannot_expose_a_marked_reply_or_its_echo() {
         let user =
             json!({"type":"event_msg","payload":{"type":"user_message","message":"Keep testing."}});

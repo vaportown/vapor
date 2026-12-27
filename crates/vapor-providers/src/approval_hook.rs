@@ -215,6 +215,10 @@ fn materialize_agy_hook_dir(home: &Path, command: &str) -> std::io::Result<PathB
         }
     })
     .to_string();
+    agy_config(home, payload)
+}
+
+fn agy_config(home: &Path, payload: String) -> std::io::Result<PathBuf> {
     let tag = sha256_tag16(payload.as_bytes());
     let root = home
         .join(".local")
@@ -245,6 +249,97 @@ fn materialize_agy_hook_dir(home: &Path, command: &str) -> std::io::Result<PathB
         }
     }
     Ok(root)
+}
+
+fn question_hook(matcher: &str, command: &str) -> Value {
+    json!([{"matcher":matcher,"hooks":[{"type":"command","command":format!("{command} --question"),"timeout":2800}]}])
+}
+
+/// Add a separate, narrowly matched hook only for a direct launch. User
+/// settings and other PreToolUse handlers take precedence.
+pub fn questions(kind: ProviderKind, spec: &mut SpawnSpec, exe: &Path, home: Option<&Path>) {
+    let Some(command) = hook_command(exe, kind) else {
+        return;
+    };
+    let file = Path::new(&spec.program)
+        .file_name()
+        .and_then(|s| s.to_str());
+    let end = options_end(&spec.argv);
+    match (kind, file) {
+        (ProviderKind::Claude, Some("claude")) => {
+            let options = &spec.argv[..end];
+            if options
+                .iter()
+                .any(|s| matches!(s.as_str(), "--safe-mode" | "--disable-all-hooks"))
+            {
+                return;
+            }
+            let existing = find_last_claude_settings(options);
+            let mut obj = if let Some((i, prefix)) = existing {
+                let Some(Ok(value)) = options
+                    .get(i)
+                    .and_then(|s| s.strip_prefix(prefix))
+                    .map(serde_json::from_str::<Map<String, Value>>)
+                else {
+                    return;
+                };
+                value
+            } else {
+                Map::new()
+            };
+            if obj.get("disableAllHooks").is_some_and(|v| v != false) {
+                return;
+            }
+            let Some(hooks) = obj
+                .entry("hooks")
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+            else {
+                return;
+            };
+            if hooks.contains_key("PreToolUse") {
+                return;
+            }
+            hooks.insert(
+                "PreToolUse".into(),
+                question_hook("^AskUserQuestion$", &command),
+            );
+            let text = Value::Object(obj).to_string();
+            if let Some((i, prefix)) = existing {
+                spec.argv[i] = format!("{prefix}{text}")
+            } else {
+                spec.argv.splice(end..end, ["--settings".into(), text]);
+            }
+        }
+        (ProviderKind::Antigravity, Some("agy")) => {
+            let Some(home) = home else { return };
+            let payload =
+                json!({"vapor-question":{"PreToolUse":question_hook("ask_question",&command)}})
+                    .to_string();
+            let Ok(dir) = agy_config(home, payload) else {
+                return;
+            };
+            let Some(dir) = dir.to_str() else { return };
+            if !spec.argv.iter().any(|s| s == dir) {
+                spec.argv
+                    .splice(0..0, ["--add-dir".to_string(), dir.to_string()]);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn known_question_hook(value: &Value) -> bool {
+    let Some(command) = value[0]["hooks"][0]["command"]
+        .as_str()
+        .and_then(|s| s.strip_suffix(" --question"))
+    else {
+        return false;
+    };
+    command
+        .strip_suffix(" approve-hook --provider claude")
+        .is_some_and(is_valid_quoted_exe)
+        && *value == question_hook("^AskUserQuestion$", command)
 }
 
 fn claude_hook_entry(command: &str) -> Value {
@@ -370,7 +465,14 @@ pub fn is_vapor_claude_settings(raw: &str) -> bool {
                 let Some(hooks_obj) = v.as_object() else {
                     return false;
                 };
-                if hooks_obj.len() != 1 {
+                let native = hooks_obj.get("PreToolUse").is_some_and(known_question_hook);
+                if native {
+                    from_vapor = true;
+                    if hooks_obj.len() == 1 {
+                        continue;
+                    }
+                }
+                if hooks_obj.len() != 1 + usize::from(native) {
                     return false;
                 }
                 let Some(arr) = hooks_obj.get("PermissionRequest").and_then(Value::as_array) else {
@@ -637,4 +739,40 @@ mod tests {
             Value::String("'/path with space/vapor' approve-hook --provider antigravity".into())
         );
     }
+}
+
+// The launcher's question hook has no access to permission decisions.
+#[cfg(test)]
+#[test]
+fn question_launch_keeps_owner_hooks_and_can_run_without_a_reviewer() {
+    let executable = Path::new("/test/vapor");
+    for flags in [
+        r#"{"hooks":{"PreToolUse":[]}}"#,
+        r#"{"disableAllHooks":true}"#,
+    ] {
+        let mut owned = SpawnSpec {
+            program: "claude".into(),
+            argv: vec!["--settings".into(), flags.into()],
+            env: vec![],
+            cwd: "/work".into(),
+            initial_prompt_via_queue: false,
+        };
+        questions(ProviderKind::Claude, &mut owned, executable, None);
+        assert_eq!(owned.argv[1], flags);
+    }
+    let mut cli = SpawnSpec {
+        program: "claude".into(),
+        argv: vec![],
+        env: vec![],
+        cwd: "/work".into(),
+        initial_prompt_via_queue: false,
+    };
+    questions(ProviderKind::Claude, &mut cli, executable, None);
+    let settings: Value = serde_json::from_str(&cli.argv[1]).unwrap();
+    assert_eq!(
+        settings["hooks"]["PreToolUse"][0]["matcher"],
+        "^AskUserQuestion$"
+    );
+    assert!(settings["hooks"]["PermissionRequest"].is_null());
+    assert!(is_vapor_claude_settings(&cli.argv[1]));
 }

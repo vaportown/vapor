@@ -1089,7 +1089,13 @@ impl Job<'_> {
         source(self, true).await?;
         self.verify_context(&record, generation, prev).await?;
         let text = DigestText {
-            short_turn: cleaned(&digest.turn_summary),
+            // The approved digest already found exact question spans. Reuse
+            // its classification without a second call or storing the quotes.
+            short_turn: if digest.asks.is_empty() {
+                cleaned(&digest.turn_summary)
+            } else {
+                cleaned(&format!("Possible question · {}", digest.turn_summary))
+            },
             chapter: ChapterText {
                 title: cleaned(&digest.chapter_title),
                 summary: cleaned(&digest.chapter_summary),

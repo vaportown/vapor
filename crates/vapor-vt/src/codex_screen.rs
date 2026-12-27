@@ -1283,6 +1283,17 @@ pub(crate) enum QueuedQuestion {
     Working,
 }
 
+pub(crate) fn queued_count(lines: &[String]) -> Option<u32> {
+    queued_question(lines)?;
+    let end = history_bottom(lines, editor(lines)?.row)?;
+    lines
+        .get(end.checked_sub(1)?)?
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()
+}
+
 pub(crate) fn queued_question(lines: &[String]) -> Option<QueuedQuestion> {
     if !lines
         .iter()
