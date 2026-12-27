@@ -46,6 +46,14 @@ pub(super) struct Looks {
 enum Look {
     /// The client draws for [`SIZE`].
     Large { until: Instant, undrawn: Undrawn },
+    /// The person requested a larger view from Needs you. Keep it only
+    /// while the question is open and the terminal is untouched.
+    Question {
+        until: Instant,
+        input: u64,
+        drawn: bool,
+        undrawn: Undrawn,
+    },
     /// The client has the size of the pane again. Its first whole screen goes out in one piece.
     Back { until: Instant, held: Vec<u8> },
 }
@@ -53,6 +61,10 @@ enum Look {
 impl Looks {
     pub(super) const fn on(&self) -> bool {
         self.on.is_some()
+    }
+
+    pub(super) const fn question(&self) -> bool {
+        matches!(self.on, Some(Look::Question { .. }))
     }
 
     /// Whether the approver has to wait for a better view of the request.
@@ -128,12 +140,50 @@ pub(super) struct Occasion<'a> {
     pub(super) person: &'a InputProgress,
 }
 
+/// Only offer a resize when at least one dimension can grow.
+pub(super) fn question_size((rows, cols): (usize, usize)) -> Option<TermSize> {
+    if (rows >= 80 && cols >= 200) || rows > 500 || cols > 500 {
+        return None;
+    }
+    Some(TermSize {
+        rows: (rows as u16).max(80),
+        cols: (cols as u16).max(200),
+    })
+}
+
 impl LivePty {
+    // [queue.unsure] A clipped question may have no safe key. Use the
+    // same private redraw and pointer fence as a long permission menu.
+    pub(super) fn expand_question(&mut self, local: MenuSelection<'_>) -> bool {
+        let Some(size) = question_size((self.screen.rows(), self.screen.cols())) else {
+            return false;
+        };
+        if self.provider != ProviderKind::Codex
+            || self.looks.on()
+            || self.redraw_restore.is_some()
+            || !self.output_current()
+            || !local.router.input.hold_pointer(local.generation)
+        {
+            return false;
+        }
+        self.looks.on = Some(Look::Question {
+            until: Instant::now() + LIMIT,
+            input: local.generation,
+            drawn: false,
+            undrawn: Undrawn::default(),
+        });
+        self.looks.awaited = true;
+        self.resize(size);
+        true
+    }
+
     /// Passes the client's output on to the person's terminal, or keeps it during a look.
     pub(super) fn show<W: Write>(&mut self, host: &mut W, chunk: &[u8]) -> io::Result<()> {
         match &mut self.looks.on {
             None => host.write_all(chunk)?,
-            Some(Look::Large { undrawn, .. }) => host.write_all(&undrawn.pass(chunk))?,
+            Some(Look::Large { undrawn, .. } | Look::Question { undrawn, .. }) => {
+                host.write_all(&undrawn.pass(chunk))?
+            }
             Some(Look::Back { held, .. }) => held.extend_from_slice(chunk),
         }
         host.flush()
@@ -191,6 +241,30 @@ impl LivePty {
                     rows: now.size.rows.max(SIZE.rows),
                     cols: now.size.cols.max(SIZE.cols),
                 });
+            }
+            Some(Look::Question {
+                until,
+                input,
+                drawn,
+                ..
+            }) => {
+                let complete = whole_frame && self.screen.redrawn();
+                let asking = view.person_question() || view.working_question;
+                if !*drawn && complete && asking {
+                    *drawn = true;
+                    *until = at + Duration::from_secs(45);
+                }
+                // The action already captured all earlier typing, including
+                // a search edited inside APART. Only later input cancels it.
+                if now.input == *input
+                    && at < *until
+                    && view.approval.is_none()
+                    && (!complete || asking || stood < STANDS)
+                {
+                    return Ok(false);
+                }
+                self.look_ends(at);
+                self.resize(now.size);
             }
             Some(Look::Large { until, .. }) => {
                 let drawn = whole_frame && self.screen.redrawn();
@@ -257,7 +331,7 @@ impl LivePty {
 
     /// The caller gives the client the size of the pane.
     pub(super) fn look_ends(&mut self, now: Instant) {
-        if let Some(Look::Large { undrawn, .. }) = &self.looks.on {
+        if let Some(Look::Large { undrawn, .. } | Look::Question { undrawn, .. }) = &self.looks.on {
             self.looks.on = Some(Look::Back {
                 until: now + LIMIT,
                 held: undrawn.begun(),

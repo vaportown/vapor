@@ -13,7 +13,9 @@ use vapor_notify::{
 };
 use vapor_vt::{
     FolderStep,
-    question::{Control, Kind, Question, Submit, echo_fits, read_question},
+    question::{
+        Control, Kind, Question, Recovery, Submit, echo_fits, read_live_question, read_question,
+    },
 };
 
 #[derive(PartialEq, Eq)]
@@ -37,6 +39,7 @@ enum Phase {
     Moving(usize),
     Typing,
     Scrolling(u64, usize),
+    Recovering(u64),
     Sent(u64),
     Unconfirmed,
 }
@@ -45,6 +48,7 @@ enum Phase {
 pub(super) struct Questions {
     next: u64,
     live: Option<Offered>,
+    freeform: Option<Instant>,
 }
 
 /// Render and execute the same ordered set of actions. A scroll cannot
@@ -60,7 +64,7 @@ fn window(panel: &Question, selected: usize, total: usize) -> Vec<(String, Step<
             Step::Scroll(FolderStep::MoveUp, selected - 1),
         ));
     }
-    if selected < total {
+    if selected < total && !(panel.has_hidden_draft() && selected + 1 == total) {
         actions.push((
             "Next option".into(),
             Step::Scroll(FolderStep::MoveDown, selected + 1),
@@ -70,6 +74,14 @@ fn window(panel: &Question, selected: usize, total: usize) -> Vec<(String, Step<
 }
 
 impl Questions {
+    // The queue count, heading, and footer can all disappear in the
+    // redraw we requested. Keep its notification until that view ends.
+    pub(super) fn clipped(&self, pty: &LivePty) -> bool {
+        self.live.as_ref().is_some_and(|l| {
+            l.owner.start == pty.started && l.panel.control == Control::Recover(Recovery::Expand)
+        })
+    }
+
     fn close(&mut self, link: &Link, pressed: bool) {
         if let Some(old) = self.live.take() {
             link.publish(
@@ -82,11 +94,18 @@ impl Questions {
         }
     }
 
-    fn show(&mut self, link: &Link, owner: Owner, panel: Question) {
-        let Some(id) = self.next.checked_add(1) else {
-            return;
-        };
-        self.next = id;
+    fn form(id: u64, size: (usize, usize), panel: &Question) -> Option<Form> {
+        if panel.control == Control::Recover(Recovery::Expand)
+            && look::question_size(size).is_none()
+        {
+            return Some(Form {
+                id,
+                original:
+                    "Codex clipped this question. Vapor cannot enlarge this view any further."
+                        .into(),
+                input: Input::Preview,
+            });
+        }
         let mut form = Form {
             id,
             original: panel.original.clone(),
@@ -99,7 +118,7 @@ impl Questions {
                 Control::Choices { .. } if panel.kind == Kind::Async => Input::Preview,
                 Control::Choices { labels, .. } => Input::Choices(labels.clone()),
                 Control::Window { selected, total } => Input::Choices(
-                    window(&panel, *selected, *total)
+                    window(panel, *selected, *total)
                         .into_iter()
                         .map(|(label, _)| label)
                         .collect(),
@@ -107,6 +126,15 @@ impl Questions {
                 Control::Notes { selected } => {
                     Input::WithOther(vec![format!("Choose option {selected} without notes")])
                 }
+                Control::Recover(action) => Input::Choices(vec![
+                    match action {
+                        Recovery::Expand => "Expand question",
+                        Recovery::BackToChoices { .. } => "Back to choices",
+                        Recovery::LeaveSearch => "Close history search",
+                        Recovery::ClearLine => "Clear draft to cursor",
+                    }
+                    .into(),
+                ]),
                 Control::Text => Input::Text,
                 Control::Reveal => Input::Reveal,
                 Control::Preview => Input::Preview,
@@ -123,8 +151,19 @@ impl Questions {
         if !form.valid() {
             form.input = Input::Preview;
         }
-        if !form.valid() {
+        form.valid().then_some(form)
+    }
+
+    fn show(&mut self, link: &Link, owner: Owner, panel: Question) {
+        let Some(id) = self.next.checked_add(1) else {
             return;
+        };
+        self.next = id;
+        let Some(form) = Self::form(id, owner.size, &panel) else {
+            return;
+        };
+        if panel.freeform_editor() {
+            self.freeform = Some(owner.start);
         }
         link.publish(Some(form), None);
         self.live = Some(Offered {
@@ -136,13 +175,34 @@ impl Questions {
         });
     }
 
+    // [queue.unsure] A draft survives switching questions, even
+    // after a different answer removes a counter. Protect it across
+    // the queue until the main prompt returns. Only a client-drawn
+    // selection can turn a text editor into a menu.
+    fn permits(&self, start: Instant, panel: &Question) -> bool {
+        self.freeform != Some(start)
+            || panel.kind != Kind::Async
+            || panel.freeform_editor()
+            || panel.drawn_choice
+            || (panel.control == Control::Recover(Recovery::Expand) && panel.body.is_empty())
+    }
+
     pub(super) fn observe(
         &mut self,
         link: &Link,
-        pty: &LivePty,
+        pty: &mut LivePty,
         view: &ScreenView,
         local: MenuSelection<'_>,
     ) {
+        if self.freeform.is_some()
+            && view.at_empty_prompt
+            && !view.working_question
+            && pty.screen.frame_complete()
+            && pty.screen.drawn_since_resize()
+            && pty.output_current()
+        {
+            self.freeform = None;
+        }
         if self.live.is_none() && !view.person_question() && !view.working_question {
             return;
         }
@@ -156,6 +216,7 @@ impl Questions {
             || pty.screen_reset
             || pty.eof_seen
             || pty.reserved()
+            || (pty.looks.on() && !pty.looks.question())
         {
             self.close(link, false);
             return;
@@ -174,9 +235,29 @@ impl Questions {
             self.close(link, false);
             return;
         }
+        if pty.looks.question() && !pty.screen.redrawn() {
+            return;
+        }
         let provider = to_vt_provider(pty.provider);
         let lines = vapor_vt::client_rows(provider, &pty.screen);
-        let current = read_question(provider, &lines);
+        let current = read_live_question(provider, &pty.screen, &lines).or_else(|| {
+            if provider == vapor_vt::ProviderKind::Codex
+                && !view.at_empty_prompt
+                && self.live.as_ref().is_some_and(|l| {
+                    (l.panel.kind == Kind::Queue && matches!(l.phase, Phase::Sent(_)))
+                        || l.panel.control == Control::Recover(Recovery::Expand)
+                })
+            {
+                let panel = vapor_vt::question::after_reveal(&lines)?;
+                self.live
+                    .as_ref()
+                    .filter(|l| l.panel.kind == Kind::Queue || l.panel == panel)
+                    .map(|_| panel)
+            } else {
+                None
+            }
+        });
+        let current = current.filter(|q| self.permits(pty.started, q));
         let Some(live) = self.live.as_mut() else {
             if let Some(panel) = current {
                 self.show(link, owner, panel);
@@ -185,6 +266,23 @@ impl Questions {
         };
         let epoch = pty.screen.screen_epoch();
         let quiet = pty.last_change.elapsed() >= APPROVAL_REDRAW_SETTLE;
+        if let Phase::Recovering(before) = live.phase {
+            // A larger draw may contain exactly the same fragment.
+            // End the resize and publish a preview at the size limit.
+            let resized =
+                pty.looks.question() && live.panel.control == Control::Recover(Recovery::Expand);
+            if quiet && before != epoch && (resized || current.as_ref() != Some(&live.panel)) {
+                let arrived = current.as_ref().is_some_and(|q| live.recovered(q));
+                self.close(link, arrived);
+            } else if live
+                .answer
+                .as_ref()
+                .is_some_and(|a| !a.current(continuous_millis()))
+            {
+                self.close(link, false);
+            }
+            return;
+        }
         if let Phase::Scrolling(before, target) = live.phase {
             if quiet && before != epoch && current.as_ref() != Some(&live.panel) {
                 let arrived = current.as_ref().is_some_and(|q| live.scrolled(q, target));
@@ -209,7 +307,11 @@ impl Questions {
                         && !view.person_question()
                         && (view.at_empty_prompt || at_work(view.classification))))
             {
+                let reveal = live.panel.kind == Kind::Queue;
                 self.close(link, true);
+                if reveal && let Some(next) = current {
+                    self.show(link, owner, next);
+                }
             } else if live
                 .answer
                 .as_ref()
@@ -249,6 +351,23 @@ impl Questions {
         let Some((bytes, phase)) = (match step {
             Step::Wait => return,
             Step::Stop => None,
+            Step::Recover(Recovery::Expand) => {
+                // This changes the child's dimensions only. The original
+                // request cannot authorize any key on the larger screen.
+                if pty.expand_question(local) {
+                    live.owner.size = (pty.screen.rows(), pty.screen.cols());
+                    live.phase = Phase::Recovering(epoch);
+                } else {
+                    self.close(link, false);
+                }
+                return;
+            }
+            Step::Recover(Recovery::LeaveSearch) => Some((vec![0x1b], Phase::Recovering(epoch))),
+            Step::Recover(Recovery::ClearLine) => Some((vec![0x15], Phase::Recovering(epoch))),
+            Step::Recover(Recovery::BackToChoices { .. }) => Some((
+                pty.modes.key_for(FolderStep::MoveUp).to_vec(),
+                Phase::Recovering(epoch),
+            )),
             Step::Move(key, n) => Some((pty.modes.key_for(key).to_vec(), Phase::Moving(n))),
             Step::Scroll(key, n) => {
                 Some((pty.modes.key_for(key).to_vec(), Phase::Scrolling(epoch, n)))
@@ -293,6 +412,7 @@ impl Questions {
 enum Step<'a> {
     Move(FolderStep, usize),
     Scroll(FolderStep, usize),
+    Recover(Recovery),
     Write(&'a str),
     Reveal,
     Enter,
@@ -347,22 +467,50 @@ fn echo_end(rows: &[String], start: usize, prefix: &str, text: &str) -> Option<u
 }
 
 impl Offered {
+    fn recovered(&self, new: &Question) -> bool {
+        if new.kind != Kind::Async {
+            return false;
+        }
+        let Control::Recover(action) = self.panel.control else {
+            return false;
+        };
+        if action == Recovery::Expand {
+            // The queue can change as the client redraws. A new panel
+            // is evidence of expansion only, never of an answer.
+            return true;
+        }
+        if matches!(
+            new.control,
+            Control::Preview | Control::Recover(Recovery::Expand)
+        ) || self.panel.pending != new.pending
+        {
+            return false;
+        }
+        if action == Recovery::ClearLine {
+            return new.control == Control::Text;
+        }
+        if Self::title(&self.panel) != Self::title(new) {
+            return false;
+        }
+        match action {
+            Recovery::BackToChoices { target } => matches!(new.control,
+                Control::Window{selected,..}|Control::Choices{selected,..} if selected==target),
+            Recovery::LeaveSearch => matches!(
+                new.control,
+                Control::Recover(Recovery::BackToChoices { .. })
+                    | Control::Window { .. }
+                    | Control::Choices { .. }
+            ),
+            _ => false,
+        }
+    }
     fn scrolled(&self, new: &Question, target: usize) -> bool {
         let Control::Window { total, .. } = self.panel.control else {
             return false;
         };
-        let title = |q: &Question| {
-            q.body
-                .lines()
-                .take_while(|s| {
-                    !s.trim_start().starts_with(|c: char| c.is_ascii_digit()) || !s.contains(". ")
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
         self.panel.kind == new.kind
             && self.panel.submit == new.submit
-            && title(&self.panel) == title(new)
+            && Self::title(&self.panel) == Self::title(new)
             && match &new.control {
                 Control::Window { selected, total: n } => *selected == target && *n == total,
                 Control::Choices { labels, selected } => {
@@ -370,6 +518,15 @@ impl Offered {
                 }
                 _ => false,
             }
+    }
+    fn title(q: &Question) -> String {
+        q.body
+            .lines()
+            .take_while(|s| {
+                !s.trim_start().starts_with(|c: char| c.is_ascii_digit()) || !s.contains(". ")
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
     }
     fn advanced(&self, current: &Question) -> bool {
         let old = &self.panel;
@@ -520,6 +677,11 @@ impl Offered {
             return Step::Stop;
         }
         match (&answer.value, &shown.control, &self.panel.control) {
+            (Value::Choice(1), Control::Recover(action), Control::Recover(_))
+                if matches!(self.phase, Phase::Ready) =>
+            {
+                Step::Recover(*action)
+            }
             (Value::Reveal, Control::Reveal, Control::Reveal) => Step::Reveal,
             (Value::Choice(n), Control::Window { selected, total }, _) if *n > 0 => {
                 window(shown, *selected, *total)
@@ -591,6 +753,155 @@ mod tests {
     }
     const Q: &str = "Question 1/1 (1 unanswered)\nWhich target?\n› 1. Desktop\n  2. Phone\ntab to add notes | enter to submit answer | esc to interrupt";
     const OTHER: &str = "2 of 2\nWhich target?\n› 1. Other\n  2. Other (write an answer)\nenter submit   ⌃] skip   ⇧→ prev question";
+
+    // [queue.changed] Compare a typed echo with just its own editor.
+    #[test]
+    fn an_older_highlight_does_not_block_an_exact_echo() {
+        let mut screen = vapor_vt::VtScreen::new(20, 100, 0);
+        screen.feed("  \x1b[1m› 1. Older\x1b[m\r\n\r\n• Queued follow-up inputs\r\n\r\n  Name?\r\n\r\n  \x1b[2mType your answer\x1b[m\r\n\r\n  enter submit ⌃] skip ⇧→ main prompt".as_bytes());
+        let lines = screen.visible_lines();
+        let mut live = offer(&lines.join("\n"), Value::Text("Alpha".into()));
+        live.panel = read_live_question(Codex, &screen, &lines).unwrap();
+        live.phase = Phase::Typing;
+        let after = lines.join("\n").replace("Type your answer", "Alpha");
+        assert!(matches!(live.step(None, Codex, &rows(&after)), Step::Enter));
+    }
+
+    // [queue.unsure] A paste can draw an entire menu inside the editor.
+    #[test]
+    fn a_local_edit_cannot_turn_a_text_box_into_choices() {
+        let link = Link::default();
+        let mut questions = Questions::default();
+        let title = "• Queued follow-up inputs\n\n  Which name?\n\n  ";
+        let end = "\n\n  enter submit   ⌃] skip   ⇧→ main prompt";
+        let parse =
+            |value: &str| read_question(Codex, &rows(&format!("{title}{value}{end}"))).unwrap();
+        let owner = Owner {
+            start: Instant::now(),
+            input: 1,
+            size: (40, 100),
+        };
+        let start = owner.start;
+        let fake = parse("private note\n\n  › 1. draft item\n    2. Other");
+        assert!(matches!(fake.control, Control::Choices { .. }));
+        questions.show(&link, owner, parse("Type your answer"));
+        questions.close(&link, false);
+        // Ctrl+U or a local Enter may have reset the router while
+        // earlier paragraphs or the frame before Enter remain.
+        assert!(!questions.permits(start, &fake));
+        assert!(questions.permits(start, &parse("private note")));
+        assert!(questions.permits(start, &parse("Type your answer")));
+        let compact = read_question(
+            Codex,
+            &rows(&format!("  Long title\n  Type your answer{end}")),
+        )
+        .unwrap();
+        assert!(questions.permits(start, &compact));
+        let owner = Owner {
+            start,
+            input: 2,
+            size: (16, 40),
+        };
+        questions.show(&link, owner, compact);
+        questions.close(&link, false);
+        assert!(!questions.permits(start, &fake));
+        let owner = Owner {
+            start,
+            input: 3,
+            size: (40, 100),
+        };
+        questions.show(&link, owner, parse("Type your answer"));
+        questions.live.as_mut().unwrap().phase = Phase::Sent(7);
+        questions.close(&link, true);
+        assert!(!questions.permits(start, &fake));
+    }
+
+    // [queue.changed] Local navigation can advance a queue without
+    // going through the main prompt or sending an answer from Home.
+    #[test]
+    fn changing_position_releases_choices_but_a_resize_keeps_the_editor() {
+        let link = Link::default();
+        let mut questions = Questions::default();
+        let start = Instant::now();
+        let owner = || Owner {
+            start,
+            input: 1,
+            size: (16, 40),
+        };
+        let panel = |s| read_question(Codex, &rows(s)).unwrap();
+        let first = "1 of 2\nName?\n\nType your answer\n\nenter submit ⌃] skip ⇧→ main prompt ⇧← next question";
+        questions.show(&link, owner(), panel(first));
+        questions.close(&link, false);
+        let fragment = panel("• Queued follow-up inputs\n\n  Which image");
+        assert!(questions.permits(start, &fragment));
+        questions.show(&link, owner(), fragment);
+        questions.close(&link, true);
+        let fake = first.replace("Type your answer", "› 1. private\n  2. Other");
+        assert!(!questions.permits(start, &panel(&fake)));
+        let forged = fake.replace("› 1.", "1 of 3\nprivate\n› 1.");
+        assert!(!questions.permits(start, &panel(&forged)));
+        let client = |s: &str| {
+            let mut screen = vapor_vt::VtScreen::new(16, 80, 0);
+            let draw = s.replace('\n', "\r\n").replace("› ", "  \x1b[1m› \x1b[22m");
+            screen.feed(draw.as_bytes());
+            read_live_question(Codex, &screen, &screen.visible_lines()).unwrap()
+        };
+        assert!(questions.permits(start, &client(OTHER)));
+        let remaining =
+            "Which target?\n› 1. Phone\n  2. Other\nenter submit ⌃] skip ⇧→ main prompt";
+        assert!(questions.permits(start, &client(remaining)));
+        let three = first.replace("1 of 2", "1 of 3");
+        questions.show(&link, owner(), panel(&three));
+        questions.close(&link, false);
+        let copy = format!("• Queued follow-up inputs\n\n{fake}");
+        let pasted = three.replace(
+            "Type your answer",
+            copy.split("\nenter submit").next().unwrap(),
+        );
+        assert!(!questions.permits(start, &panel(&pasted)));
+        let middle = client(OTHER);
+        questions.show(&link, owner(), middle);
+        questions.live.as_mut().unwrap().phase = Phase::Sent(7);
+        questions.close(&link, true);
+        assert!(!questions.permits(start, &panel(&copy)));
+        assert!(questions.permits(start, &client(&copy)));
+    }
+
+    // [queue.unsure] Once the largest redraw has been requested,
+    // waiting is safe. A second resize cannot recover more content.
+    #[test]
+    fn an_exhausted_redraw_has_no_expand_action() {
+        let panel =
+            read_question(Codex, &rows("• Queued follow-up inputs\n\n  Which image")).unwrap();
+        for size in [(80, 200), (120, 240), (501, 30), (20, 501)] {
+            let form = Questions::form(1, size, &panel).unwrap();
+            assert!(matches!(form.input, Input::Preview));
+            assert!(!form.original.contains("Request a larger"));
+            assert!(!form.accepts(&Value::Choice(1)));
+        }
+        for size in [(80, 199), (79, 200), (16, 40)] {
+            let form = Questions::form(1, size, &panel).unwrap();
+            assert!(form.accepts(&Value::Choice(1)));
+        }
+    }
+
+    // [queue.changed] [queue.answer-once]
+    #[test]
+    fn recovery_is_one_non_submitting_step_on_the_original_draft_only() {
+        let draft = "Size\n\n    1. Large\n  › 2. private\n       second line\n\n  enter submit   ⌃] skip   ⇧→ main prompt";
+        let changed = draft.replace("private", "other");
+        let live = offer(draft, Value::Choice(1));
+        assert!(!matches!(
+            live.step(Some(&live.panel), Codex, &[]),
+            Step::Stop | Step::Enter | Step::Write(_)
+        ));
+        let changed = read_question(Codex, &rows(&changed)).unwrap();
+        assert!(matches!(live.step(Some(&changed), Codex, &[]), Step::Stop));
+        for value in [Value::Choice(2), Value::Text("test".into()), Value::Reveal] {
+            let bad = offer(draft, value);
+            assert!(matches!(bad.step(Some(&bad.panel), Codex, &[]), Step::Stop));
+        }
+    }
 
     #[test]
     fn submitting_a_queued_answer_leaves_one_fewer_question() {

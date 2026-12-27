@@ -106,7 +106,16 @@ pub(super) fn watch(
         loop {
             let (form, took, waiting) = {
                 let s = rx.borrow_and_update();
-                (s.form.clone(), s.took, s.answer.is_some())
+                // [queue.changed] A receipt needs an immediate reply. If we
+                // also offer the next form, the host waits for an answer.
+                // Cancelling that poll would then resend the old receipt
+                // as a withdrawal of the new form, which the host rejects.
+                let form = if s.took.is_some() {
+                    None
+                } else {
+                    s.form.clone()
+                };
+                (form, s.took, s.answer.is_some())
             };
             if waiting || (!listed && form.is_none() && took.is_none()) {
                 if rx.changed().await.is_err() {

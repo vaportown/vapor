@@ -20,9 +20,36 @@ pub struct Question {
     pub kind: Kind,
     /// Known number of pending Codex questions, independent of the cursor.
     pub pending: Option<u32>,
+    /// Only a live frame can distinguish a selected row from a paste.
+    pub drawn_choice: bool,
     pub submit: Submit,
     /// Identity excludes the pointer but includes the whole visible list.
     pub body: String,
+    // Compare the hidden rows locally on every observation. They must never
+    // appear in the form, its labels, model input, logs, or an echo.
+    private: Vec<String>,
+}
+
+impl Question {
+    /// [queue.unsure] Keep the editor boundary through a resize, even
+    /// if the available space will only fit a prompt and a hint.
+    #[must_use]
+    pub fn freeform_editor(&self) -> bool {
+        self.kind == Kind::Async
+            && (matches!(
+                self.control,
+                Control::Text | Control::Recover(Recovery::ClearLine)
+            ) || (self.control == Control::Recover(Recovery::Expand)
+                && self.body.lines().next() == Some("Type your answer"))
+                || (self.control == Control::Preview && self.body.is_empty()))
+    }
+
+    /// An arrow to a private write-in would select a draft the person
+    /// cannot see in Needs you.
+    #[must_use]
+    pub fn has_hidden_draft(&self) -> bool {
+        !self.private.is_empty() && matches!(self.control, Control::Window { .. })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -44,6 +71,7 @@ pub enum Kind {
 #[derive(Clone, Eq, PartialEq)]
 pub enum Control {
     Preview,
+    Recover(Recovery),
     Reveal,
     Text,
     /// Options are hidden above or below the pointer. Only the visible
@@ -59,6 +87,16 @@ pub enum Control {
         labels: Vec<String>,
         selected: usize,
     },
+}
+
+/// Each recovery action requires its own request and observed result.
+/// None submits or accepts an answer.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum Recovery {
+    Expand,
+    LeaveSearch,
+    BackToChoices { target: usize },
+    ClearLine,
 }
 
 /// The Codex editor shows at most six lines of text. Reserve room for
@@ -150,6 +188,16 @@ fn async_total(line: &str) -> Option<u32> {
     let (i, n) = line.split_once(" of ")?;
     let (i, n) = (i.parse::<u32>().ok()?, n.parse::<u32>().ok()?);
     (i > 0 && i <= n).then_some(n)
+}
+
+fn async_hints(binding: &str) -> bool {
+    matches!(
+        binding,
+        "enter submit ⌃] skip ⇧→ main prompt"
+            | "enter submit ⌃] skip ⇧→ main prompt ⇧← next question"
+            | "enter submit ⌃] skip ⇧→ prev question"
+            | "enter submit ⌃] skip ⇧→ prev question ⇧← next question"
+    )
 }
 
 // Match the final control cluster. A later editor, search, or status line ends it.
@@ -264,7 +312,107 @@ fn window(kind: Kind, footer: &str) -> Option<(usize, usize)> {
     Some((index, count))
 }
 
+const QUEUE: &str = "• Queued follow-up inputs";
+
 pub(super) fn panel(provider: ProviderKind, lines: &[String]) -> Option<Question> {
+    read_panel(provider, lines, None)
+}
+
+fn read_panel(
+    provider: ProviderKind,
+    lines: &[String],
+    screen: Option<&crate::VtScreen>,
+) -> Option<Question> {
+    complete(provider, lines, screen)
+        .or_else(|| (provider == ProviderKind::Codex).then(|| clipped(lines))?)
+}
+
+// [queue.unsure] Some layouts have no control row at all. The heading
+// belongs to the parent view, outside the question widget. A queue may
+// also contain messages or an ordinary composer. Never copy the fragment.
+fn clipped(lines: &[String]) -> Option<Question> {
+    let end = lines.iter().rposition(|s| !s.trim().is_empty())? + 1;
+    let lines = &lines[end.saturating_sub(MAX_ROWS)..end];
+    let last = lines.last()?.trim();
+    let warning = last == "Scroll to read the entire option"
+        && lines
+            .iter()
+            .rev()
+            .take(8)
+            .any(|s| s.trim().strip_prefix("› ").and_then(option).is_some());
+    let narrow = last == "⌃]…" && lines.iter().rev().nth(1)?.trim() == "ente…";
+    let region = if warning || narrow {
+        let i = lines.iter().rposition(|s| s.trim().starts_with("› "))?;
+        &lines[i..]
+    } else {
+        let head = lines.iter().rposition(|s| s.trim() == QUEUE)?;
+        let [blank, first, ..] = &lines[head + 1..] else {
+            return None;
+        };
+        if !blank.trim().is_empty() || !first.starts_with("  ") || first.trim().is_empty() {
+            return None;
+        }
+        &lines[head + 2..]
+    };
+    expansion(region, narrow)
+}
+
+/// After a person reveals a known queue, a tall title can push even
+/// the heading off the screen. The only possible action is a resize.
+#[must_use]
+pub fn after_reveal(lines: &[String]) -> Option<Question> {
+    if codex_screen::split_side_panes(lines).is_some() {
+        return None;
+    }
+    let last = lines.iter().rposition(|line| !line.trim().is_empty())?;
+    let region = &lines[last.saturating_sub(MAX_ROWS - 1)..=last];
+    let first = region.iter().position(|s| !s.trim().is_empty())?;
+    let region = &region[first..];
+    if !region[0].starts_with("  ") {
+        return None;
+    }
+    expansion(region, false)
+}
+
+fn expansion(region: &[String], narrow: bool) -> Option<Question> {
+    if region.iter().map(String::len).sum::<usize>() > MAX_BYTES
+        || region.iter().any(|line| {
+            let row = line.trim();
+            !safe(line)
+                || row.starts_with(['↳', '?', '•'])
+                || row.contains("to answer")
+                || row.contains("for shortcuts")
+                || row.contains("to interrupt")
+                || row.contains("edit last queued")
+                || row.contains("submit ")
+                || (row.starts_with('›')
+                    && !narrow
+                    && row.strip_prefix("› ").and_then(option).is_none())
+        })
+    {
+        return None;
+    }
+    Some(request_space(region.to_vec()))
+}
+
+fn request_space(private: Vec<String>) -> Question {
+    Question {
+        original: "Request a larger view to separate the Codex question from the editor.".into(),
+        control: Control::Recover(Recovery::Expand),
+        kind: Kind::Async,
+        pending: None,
+        drawn_choice: false,
+        submit: Submit::Enter,
+        body: String::new(),
+        private,
+    }
+}
+
+fn complete(
+    provider: ProviderKind,
+    lines: &[String],
+    screen: Option<&crate::VtScreen>,
+) -> Option<Question> {
     let lines = match provider {
         ProviderKind::ClaudeCode => above_title_rule(lines),
         ProviderKind::Codex => lines,
@@ -343,6 +491,44 @@ pub(super) fn panel(provider: ProviderKind, lines: &[String]) -> Option<Question
         (Kind::Async, None) if !navigation && binding.ends_with("main prompt") => Some(1),
         _ => None,
     };
+    // With no options the freeform editor has no pointer. Never infer
+    // its contents from the title. Only offer removal of one visible
+    // line between a verified queue boundary and an exact submit hint.
+    if kind == Kind::Async
+        && known
+        && async_hints(&binding)
+        && let Some(head) = visible[..stop].iter().rposition(|s| s.trim() == QUEUE)
+        && let [empty, first, rest @ ..] = &visible[head + 1..stop]
+        && empty.trim().is_empty()
+        && !first.trim().is_empty()
+        && let Some(last) = rest.iter().rposition(|s| !s.trim().is_empty())
+        && last > 0
+        && rest[last - 1].trim().is_empty()
+        && rest[last].trim() != "Type your answer"
+        && rest[last].starts_with("  ")
+        && !rest[last].trim().starts_with("reverse-i-search:")
+        && visible[head..].iter().map(String::len).sum::<usize>() <= MAX_BYTES
+        && visible[head + 1..stop].iter().all(|s| {
+            let row = s.trim();
+            safe(s)
+                && !row.starts_with(['›', '↳', '?', '•'])
+                && option(row).is_none()
+                && !row.contains("reverse-i-search:")
+                && row != "Type your answer"
+        })
+    {
+        return Some(Question {
+            original: "Codex has a draft answer. Clear the line before writing a new answer."
+                .into(),
+            control: Control::Recover(Recovery::ClearLine),
+            kind,
+            pending,
+            drawn_choice: false,
+            submit,
+            body: binding,
+            private: visible[head..].to_vec(),
+        });
+    }
     let start = match (start, kind) {
         (Some(start), _) => start,
         (None, Kind::Async) => {
@@ -416,20 +602,21 @@ pub(super) fn panel(provider: ProviderKind, lines: &[String]) -> Option<Question
         }
     });
     let pointer = if kind == Kind::Claude { '❯' } else { '›' };
-    let mut labels = Vec::new();
+    let mut labels: Vec<String> = Vec::new();
     let mut selected = None;
     let mut text = false;
     let mut valid = (known || notes || window.is_some() || submit != Submit::Enter)
         && timer.is_none_or(|(_, seconds)| seconds > 6);
     let mut first = None;
     let mut notes_visible = false;
-    let mut original = Vec::new();
+    let mut original: Vec<&str> = Vec::new();
     let mut body = Vec::new();
     let mut has_prompt = false;
-    let mut last_option = None;
+    let mut last_option: Option<usize> = None;
     let mut selected_row = None;
     let mut column = None;
     let mut ambiguous_rows = false;
+    let mut sequence_valid = true;
     for (index, line) in region[..stop - start].iter().enumerate() {
         let row = strip_box_frame(line);
         let row = if index == 0 {
@@ -441,6 +628,27 @@ pub(super) fn panel(provider: ProviderKind, lines: &[String]) -> Option<Question
         // happen to be the placeholder. Never export that continuation.
         if kind == Kind::Async && text && !row.is_empty() {
             return None;
+        }
+        // [queue.unsure] The final line of a pasted draft can also
+        // equal the placeholder. Require its own paragraph so the
+        // preceding line of the answer cannot become a title.
+        if kind == Kind::Async
+            && row == "Type your answer"
+            && (index == 0 || !region[index - 1].trim().is_empty())
+        {
+            // Codex also omits the gap when a title fills the pane.
+            // Request more space without copying the ambiguous text.
+            if !known
+                || index == 0
+                || region[index + 1..stop - start]
+                    .iter()
+                    .any(|s| !s.trim().is_empty())
+            {
+                return None;
+            }
+            let mut clipped = expansion(&region[..stop - start], false)?;
+            clipped.body = format!("{row}\n{binding}");
+            return Some(clipped);
         }
         let pointed = row.starts_with(pointer);
         let literal = row.strip_prefix(pointer).unwrap_or(row).trim_start();
@@ -460,6 +668,7 @@ pub(super) fn panel(provider: ProviderKind, lines: &[String]) -> Option<Question
                 || labels.len() >= 32
                 || window.map_or(start != 1, |(_, total)| n > total)
             {
+                sequence_valid = false;
                 valid = false;
             }
             if pointed && selected.replace(n).is_some() {
@@ -471,6 +680,20 @@ pub(super) fn panel(provider: ProviderKind, lines: &[String]) -> Option<Question
                 let col = line.chars().take_while(|c| !c.is_ascii_digit()).count();
                 if *column.get_or_insert(col) != col {
                     ambiguous_rows = true;
+                }
+                // Only a following option proves the preceding label
+                // isn't a write-in field. Keep wrapped actions distinct.
+                if !ambiguous_rows
+                    && sequence_valid
+                    && let Some(previous) = last_option
+                    && let Some(label) = labels.last_mut()
+                {
+                    for part in &original[previous + 1..] {
+                        if !part.is_empty() {
+                            label.push(' ');
+                            label.push_str(part);
+                        }
+                    }
                 }
                 if pointed {
                     selected_row = Some(index);
@@ -497,6 +720,8 @@ pub(super) fn panel(provider: ProviderKind, lines: &[String]) -> Option<Question
     if !has_prompt || (selected.is_none() && !text) {
         return None;
     }
+    let mut private_rows = Vec::new();
+    let mut recovery = None;
     // Codex renders a write-in draft in the final option, or a reverse
     // search right below it. It is never a suggested answer.
     if kind == Kind::Async
@@ -509,12 +734,79 @@ pub(super) fn panel(provider: ProviderKind, lines: &[String]) -> Option<Question
                     .is_some_and(|s| matches!(s.as_str(), "Other" | "Other (write an answer)"))
                     || original[i + 1..].iter().any(|s| !s.is_empty()))))
     {
-        let private = selected_row.unwrap_or(i).min(i);
+        let focused = selected_row == Some(i);
+        let search = region.iter().any(|s| s.contains("reverse-i-search:"));
+        let private = if ambiguous_rows || search {
+            selected_row.unwrap_or(i).min(i)
+        } else {
+            i
+        };
+        let draft = &region[private..stop - start];
+        if sequence_valid
+            && !ambiguous_rows
+            && pending.is_some()
+            && (async_hints(&binding) || window.is_some() && submit == Submit::Enter)
+            && let (Some(cursor), Some(first)) = (selected, first)
+            && let Some(total) = first
+                .checked_add(labels.len() - 1)
+                .filter(|n| (2..=32).contains(n))
+            && window.map_or(known && first == 1, |(index, n)| {
+                index == cursor && n == total
+            })
+            && !original[..private]
+                .iter()
+                .any(|s| s.contains("reverse-i-search:") || s.ends_with('…'))
+            && !matches!(
+                labels.last().map(String::as_str),
+                Some("Other" | "Other (write an answer)")
+            )
+        {
+            if search
+                && focused
+                && draft.iter().filter(|s| !s.trim().is_empty()).count() == 2
+                && draft.get(1).is_some_and(|s| {
+                    s.trim().starts_with("reverse-i-search: ")
+                        && s.trim()
+                            .strip_suffix(" cancel")
+                            .unwrap_or(s.trim())
+                            .ends_with("enter accept · esc")
+                })
+            {
+                recovery = Some(Control::Recover(Recovery::LeaveSearch));
+            } else if search
+                && focused
+                && draft
+                    .get(1)
+                    .is_some_and(|s| s.trim().starts_with("reverse-i-search:"))
+            {
+                // A narrow pane can clip the cancel binding. Don't send
+                // Escape unless Codex draws that binding in full.
+                recovery = Some(Control::Recover(Recovery::Expand));
+            } else if !search
+                && focused
+                && cursor == total
+                && (labels.len() >= 2 || window.is_some())
+            {
+                recovery = Some(Control::Recover(Recovery::BackToChoices {
+                    target: cursor - 1,
+                }));
+            } else if !search && valid && !focused && cursor < total {
+                // Moving away from Other preserves its draft. That row
+                // stays hidden. Expose only the pointed named option.
+                recovery = Some(Control::Window {
+                    selected: cursor,
+                    total,
+                });
+            }
+        }
+        private_rows = draft.to_vec();
         original.truncate(private);
         body.truncate(private);
         valid = false;
     }
-    let control = if !valid {
+    let control = if let Some(control) = recovery {
+        control
+    } else if !valid {
         Control::Preview
     } else if let Some((cursor, total)) = window {
         let ambiguous = kind == Kind::Async
@@ -542,24 +834,80 @@ pub(super) fn panel(provider: ProviderKind, lines: &[String]) -> Option<Question
     } else {
         Control::Preview
     };
+    // [queue.unsure] Only the parsed pointer can certify a menu.
+    // A bold submit key with an ordinary pointer can be a paste
+    // before we ever saw the empty editor.
+    let mut drawn_choice = false;
+    if let (Some(screen), Some(row)) = (screen, selected_row) {
+        let top = bottom - visible.len();
+        drawn_choice = screen.bold_pointer(top + start + row);
+        let submit_row = visible[stop..].iter().position(|s| !s.trim().is_empty())?;
+        if !drawn_choice && screen.bold_lead(top + stop + submit_row) {
+            return None;
+        }
+    }
     // Changing a key binding must also invalidate an in-flight step.
     body.extend_from_slice(&end[index..]);
     let body = body.join("\n");
     original.extend_from_slice(&end[index..]);
     Some(Question {
         original: original.join("\n"),
+        private: private_rows,
         kind,
         submit,
         body,
         control,
         pending,
+        drawn_choice,
     })
+}
+
+/// [queue.unsure] Codex dims its hint. An ordinary or partly dim
+/// placeholder can be the last paragraph of a paste, even with the
+/// cursor on the footer between draws. Never publish that text.
+#[must_use]
+pub fn read_live_question(
+    provider: ProviderKind,
+    screen: &crate::VtScreen,
+    lines: &[String],
+) -> Option<Question> {
+    let panel = read_inner(provider, lines, Some(screen))?;
+    if panel.kind == Kind::Async && panel.body.lines().any(|row| row == "Type your answer") {
+        let row = lines
+            .iter()
+            .rposition(|s| strip_box_frame(s) == "Type your answer")?;
+        // A paste may end with newlines. Empty rows between the last
+        // text and the footer are also part of the editable region.
+        let footer = row + 1 + lines[row + 1..].iter().position(|s| !s.trim().is_empty())?;
+        if row >= screen.rows() {
+            return None;
+        }
+        if !screen.dim_from(row, 0) {
+            // Do not disturb an active edit. With an unstyled frame
+            // outside the editor, a resize can request a fresh draw.
+            return (screen.cursor().0 >= footer && panel.control == Control::Text).then(|| {
+                Question {
+                    body: "Type your answer".into(),
+                    ..request_space(vec![panel.original, panel.body])
+                }
+            });
+        }
+    }
+    Some(panel)
 }
 
 /// Only a single, focused panel may receive keys. Pane dividers do not
 /// identify the keyboard owner.
 #[must_use]
 pub fn read_question(provider: ProviderKind, lines: &[String]) -> Option<Question> {
+    read_inner(provider, lines, None)
+}
+
+fn read_inner(
+    provider: ProviderKind,
+    lines: &[String],
+    screen: Option<&crate::VtScreen>,
+) -> Option<Question> {
     if provider == ProviderKind::Codex {
         if let Some((left, right, _)) = codex_screen::split_side_panes(lines) {
             let ((Some(mut q), None) | (None, Some(mut q))) =
@@ -568,6 +916,15 @@ pub fn read_question(provider: ProviderKind, lines: &[String]) -> Option<Questio
                 return None;
             };
             q.control = Control::Preview;
+            if q.kind == Kind::Async {
+                // [queue.unsure] The projected rows have lost the ink
+                // and coordinates that identify a client's selection.
+                // Even preview text goes to Home and the local reader.
+                q.original =
+                    "Codex has a question in a split view. Waiting for one active editor.".into();
+                q.body.clear();
+                q.private.clear();
+            }
             return Some(q);
         }
         if let Some(count) = codex_screen::queued_count(lines) {
@@ -579,12 +936,14 @@ pub fn read_question(provider: ProviderKind, lines: &[String]) -> Option<Questio
             return Some(Question {
                 original: format!("Queued follow-up inputs\n{label}"),
                 body: label,
+                private: Vec::new(),
                 control: Control::Reveal,
                 kind: Kind::Queue,
                 pending: Some(count),
+                drawn_choice: false,
                 submit: Submit::Enter,
             });
         }
     }
-    panel(provider, lines)
+    read_panel(provider, lines, screen)
 }

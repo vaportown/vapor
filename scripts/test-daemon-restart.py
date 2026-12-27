@@ -37,6 +37,30 @@ say started
 while IFS= read -r line; do
   case "$line" in
     quit) exit 3 ;;
+    reveal)
+      stty raw -echo
+      cat "$HOME/collapsed"
+      dd bs=1 count=6 of="$HOME/show" 2>/dev/null
+      stty -raw -echo
+      screen=last ;;
+    private|localedit|remaining) screen=$line ;;
+    clipped)
+      stty raw -echo
+      small=$(stty size)
+      cat "$HOME/collapsed"
+      dd bs=1 count=6 of="$HOME/reveal" 2>/dev/null
+      cat "$HOME/fragment"
+      while [ "$(stty size)" = "$small" ]; do sleep 0.02; done
+      cat "$HOME/search"
+      dd bs=1 count=1 of="$HOME/cancel" 2>/dev/null
+      cat "$HOME/draft"
+      dd bs=1 count=3 of="$HOME/up" 2>/dev/null
+      cat "$HOME/pointed"
+      dd bs=1 count=1 of="$HOME/answered" 2>/dev/null
+      cat "$HOME/idle"
+      while [ "$(stty size)" != "$small" ]; do sleep 0.02; done
+      stty -raw -echo
+      screen=idle ;;
     queued)
       stty raw -echo
       cat "$HOME/pair"
@@ -105,10 +129,26 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
             "  › Type your answer (optional)\r\n  enter to submit answer | esc to interrupt")
     queued = "\x1b[?2004h\x1b[2J\x1b[H• Queued follow-up inputs\r\n\r\n"
     submit = "  enter submit   ⌃] skip   ⇧→ main prompt"
+    (home / "collapsed").write_text(
+        "\x1b[2J\x1b[H• Working (4s · esc to interrupt)\r\n• Queued follow-up inputs\r\n"
+        "  ? 1 question\r\n    ⇧← to answer\r\n\r\n› Ask Codex to do anything\r\n\r\n"
+        "  GPT-6.3-Astra persistent · ~")
+    (home / "fragment").write_text("\x1b[2J\x1b[H  Which device should show the first")
+    prompt = queued + "  Which device should show the first frame?\r\n\r\n"
+    draft = prompt + "    1. Phone\r\n  › 2. private"
+    (home / "search").write_text(draft + "\r\n       reverse-i-search: p  enter accept · esc cancel\r\n\r\n" + submit)
+    (home / "draft").write_text(draft + "\r\n\r\n" + submit)
+    (home / "pointed").write_text(prompt + "  › 1. Phone\r\n    2. private\r\n\r\n" + submit)
     (home / "pair").write_text(queued + "  1 of 2\r\n  Which target?\r\n\r\n  › 1. Desktop\r\n"
                                "    2. Phone\r\n    3. Other\r\n\r\n" + submit + "   ⇧← next question")
     last = queued + "  Which name?\r\n\r\n  Type your answer\r\n\r\n" + submit
-    (home / "last").write_text(last)
+    (home / "last").write_text(last.replace("Type your answer", "\x1b[2mType your answer\x1b[22m"))
+    (home / "private").write_text(last.replace("Type your answer", "private note\r\n\r\n  Type your answer\r\n")
+                                + "\x1b[8;3H")
+    (home / "localedit").write_text(queued + "  1 of 2\r\n  Which name?\r\n\r\n"
+                                  "  \x1b[2mType your answer\x1b[22m\r\n\r\n" + submit + "   ⇧← next question")
+    (home / "remaining").write_text(queued + "  Which target?\r\n\r\n  \x1b[1m› 1. Desktop\x1b[22m\r\n"
+                                   "    2. Phone\r\n    3. Other\r\n\r\n" + submit)
     (home / "last_echo").write_text(last.replace("Type your answer", "Alpha"))
     (home / "text").write_text(text)
     (home / "echo").write_text(text.replace("Type your answer (optional)", "Alpha"))
@@ -266,6 +306,63 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
             assert (home / "paste").read_bytes() == b"\x1b[200~Alpha\x1b[201~"
             assert (home / "confirm").read_bytes() == b"\r"
             until("an idle editor", lambda: not question_item())
+
+            # [queue.changed] A reveal and the new form can share a
+            # delivery. A local paste must retire that form immediately.
+            os.write(terminal, b"reveal\r")
+            hidden = until("the queue", question_item)
+            show = dict(do="answer", need=hidden["id"], seen=hidden["seen"], given=dict(one="reveal"))
+            assert ask("POST", "/v1/home/act", show)["result"] == "done"
+            offered = until("revealed editor", lambda: (n := question_item()) and "Which name?" in n["text"] and n)
+            assert (home / "show").read_bytes() == b"\x1b[1;2D"
+            says("private")
+            until("the local draft", lambda: b"private note" in shown)
+
+            def retired():
+                current = question_item()
+                assert "private note" not in str(current), current
+                return current is None
+
+            until("withdrawal after reveal", retired)
+            stale = dict(do="answer", need=offered["id"], seen=offered["seen"], given=dict(text="Alpha"))
+            assert ask("POST", "/v1/home/act", stale)["result"] == "refused"
+            says("idle")
+
+            # [queue.changed] A local Enter can move from a text field
+            # to choices without showing the main prompt in between.
+            says("localedit")
+            field = until("first text question", question_item)
+            assert "1 of 2" in field["text"] and field["reply"]["with"] == "text", field
+            says("remaining")
+            last = until("choices after local input", lambda: (n := question_item())
+                         and "Which target?" in n["text"] and n)
+            assert [a["label"] for a in last["reply"]["answers"]][:2] == ["Desktop", "Phone"], last
+            says("idle")
+            until("the local queue closed", lambda: not question_item())
+
+            # [queue.unsure] [queue.changed] A heading can scroll off
+            # during reveal. The resize sends no key, and the new form
+            # needs a new choice even when the item ID stays the same.
+            os.write(terminal, b"clipped\r")
+            old_pick = None
+            for action in ["Show question", "Expand question", "Close history search",
+                           "Back to choices", "Choose option 1"]:
+                item = until(action, lambda: (q := question_item()) and
+                             any(a["label"] == action for a in q["reply"].get("answers", [])) and q)
+                assert "private" not in str(item) and "reverse-i-search" not in str(item)
+                if old_pick:
+                    assert ask("POST", "/v1/home/act", old_pick)["result"] == "refused"
+                choice = next(a["id"] for a in item["reply"]["answers"] if a["label"] == action)
+                old_pick = dict(do="answer", need=item["id"], seen=item["seen"], given=dict(one=choice))
+                assert ask("POST", "/v1/home/act", old_pick)["result"] == "done", action
+            for step, expected in [("reveal", b"\x1b[1;2D"), ("cancel", b"\x1b"),
+                                   ("up", b"\x1b[A"), ("answered", b"\r")]:
+                assert (home / step).read_bytes() == expected, step
+            # The temporary view can report idle while the child is
+            # waiting for the original size in raw mode. Its reply comes
+            # after stty restores carriage-return handling for the shell.
+            until("the original pane", lambda: f"clipped from {client}.".encode() in shown
+                  and not question_item() and session()["state"] == "idle")
 
             # The first submission leaves a single question with no position.
             os.write(terminal, b"queued\r")

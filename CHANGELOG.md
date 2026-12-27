@@ -2,8 +2,11 @@
 
 The [release page](https://github.com/vaportown/vapor/releases) describes the versions before 0.8.0.
 
-## Unreleased
+## 0.8.17 (prerelease)
 
+- **Read a clipped Codex question in Needs you.** Choose **Expand question** to request a larger view. Close a history search or return to the choices without sending the draft. Pick an answer in a separate step.
+- **Tell wrapped choices apart.** Codex follow-up buttons include the rest of a label when another option follows it. Vapor matches replies even when Codex shortens the title or replaces line breaks with spaces.
+- **Spot short choices in replies.** Vapor’s local reader recognizes more brief and multilingual questions. Highlighting a line sends nothing.
 - **Choose when a mission works.** [Preview a mission](docs/missions.md#choose-what-wakes-the-mission) with a scheduled worker, a manager that checks for changes, or a GitHub Actions run. Use `--for 5d` to pause and receive a report after five days.
 - **Pace background work.** Set a weekly fuel target, an optional upper limit, and how long work can wait. Inspect the forecast and the next check with `vapor mission show ID --json`.
 - **Leave recovery with the manager.** The manager sees failed starts, retry times, and earlier answers that apply to the same brief and folder. A repeated worker failure goes to the manager before it reaches you.
