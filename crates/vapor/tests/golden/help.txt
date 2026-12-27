@@ -34,6 +34,17 @@ USAGE:
       To keep retries and skip follow-ups after a finished answer, use
       --no-auto-followup or VAPOR_AUTO_FOLLOWUP=0.
       Use --no-primer or VAPOR_PRIMER=0 to omit the note pointing to `vapor guide`.
+  vapor connections [list | show <name>] [--json]
+  vapor connections add <name> --source <source> --payer <label> --model <id> [options]
+  vapor connections bind <name> [folder] | unbind [folder] | remove <name>
+  vapor codex --connection <name> [prompt]
+  vapor claude --connection <name> [prompt]
+  vapor agy --connection <name> [prompt]
+      Run a model without a subscription. Use 'vapor connections --help' for
+      source options. Pass the variable name to --credential-env. Keep the key
+      outside Vapor. A binding applies to this folder and its subfolders.
+      A connection runs in this terminal and stays on its configured payer.
+      The provider may bill each request. You handle approvals and retries.
   vapor settings [--json]
   vapor settings model-quality [<best|balanced>] [--json]
   vapor settings claim-resets|approve-permissions [<on|off>] [--json]

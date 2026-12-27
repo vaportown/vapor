@@ -179,7 +179,7 @@ fn prints(client: Client, option: &str) -> bool {
 
 /// The client's own commands that print something and end, or that serve another program. They
 /// are in its `--help`.
-fn commands(client: Client) -> &'static [&'static str] {
+pub(crate) fn commands(client: Client) -> &'static [&'static str] {
     match client {
         Client::Claude => &[
             "accept-program",

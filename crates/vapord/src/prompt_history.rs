@@ -75,7 +75,8 @@ pub(crate) async fn registration(
     let Some(Extension(ConnectInfo(peer))) = peer else {
         return;
     };
-    if task.host_id.as_ref() != Some(state.host_id())
+    if task.uses_connection()
+        || task.host_id.as_ref() != Some(state.host_id())
         || task
             .session_id
             .as_ref()

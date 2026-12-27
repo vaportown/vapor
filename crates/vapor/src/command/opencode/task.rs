@@ -64,6 +64,7 @@ fn home() -> Result<PathBuf, String> {
 pub(super) async fn run(id: &str) -> Result<i32, String> {
     crate::client::require_person_context("OpenCode")?;
     let home = home()?;
+    crate::command::connection_session::check_unbound(&home, &[])?;
     let client = VaporClient::from_env()?;
     if !claim(&home, id, client.task_launch_failed(id)).await? {
         eprintln!("This session was closed or is already running.");
@@ -100,6 +101,7 @@ pub(super) async fn run(id: &str) -> Result<i32, String> {
 /// daemon hears of the session once it runs. It goes on without a daemon, too.
 pub(super) async fn by_hand(action: Action) -> Result<i32, String> {
     let (home, client) = (home()?, VaporClient::local_from_env()?);
+    crate::command::connection_session::check_unbound(&home, &[])?;
     let folder = std::env::current_dir().map_err(|e| e.to_string())?;
     let conversation = Conversation {
         id: new_conversation(),

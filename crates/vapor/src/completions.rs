@@ -99,6 +99,7 @@ const FIELD: CommandSpec = CommandSpec {
 };
 
 const PROVIDER_FLAGS: &[&str] = &[
+    "--connection",
     "--here",
     "--session",
     "--no-auto-approve",
@@ -155,6 +156,25 @@ pub const COMMANDS: &[CommandSpec] = &[
         description: "Start an Antigravity session",
         subcommands: &[],
         flags: PROVIDER_FLAGS,
+    },
+    CommandSpec {
+        name: "connections",
+        description: "Set up local API and cloud connections",
+        subcommands: &["list", "show", "add", "remove", "bind", "unbind"],
+        flags: &[
+            "--json",
+            "--source",
+            "--model",
+            "--payer",
+            "--credential-env",
+            "--endpoint",
+            "--provider",
+            "--profile",
+            "--project",
+            "--location",
+            "--cloud-profile",
+            "--help",
+        ],
     },
     CommandSpec {
         name: "opencode",
@@ -876,6 +896,7 @@ mod tests {
         "codex",
         "agy",
         "opencode",
+        "connections",
         "dispatch",
         "guide",
         "harness",

@@ -4,6 +4,12 @@ The person runs `vapor` in a Rex pane to open the Vapor screen in its own group.
 
 Vapor started this session. A harness is one AI subscription set up on this machine. At a usage limit, Vapor can switch harnesses in the same pane. With switching off, the session waits for its own harness.
 
+## Check a local connection
+
+`vapor connections list --json` and `vapor connections show NAME --json` inspect the configured model and payer offline. The payer is a label. Only the provider or gateway can confirm billing. Never ask for a key. The person uses `vapor connections add` with a variable name in `--credential-env`, or selects a connection supplied by an administrator. See `vapor connections --help` for the sources and options.
+
+The person can use `vapor connections bind NAME [DIR]`, `vapor connections unbind [DIR]`, or `vapor connections remove NAME`. Leave these choices and the start to them. `vapor codex --connection NAME`, `vapor claude --connection NAME`, and `vapor agy --connection NAME` use the invoking terminal. A connection takes one optional prompt. It stays out of missions, automatic approval, summaries, and login switching. A tool under `VAPOR_CONNECTION_CHILD` has no Vapor session access. A changed connection blocks reopening. Never resend a saved request to another payer.
+
 ## Check what Vapor reports
 
 Run `vapor telemetry status` to see the consent file and overrides. The person can run `vapor telemetry disable` to stop reports from apps sharing that file and discard the local queue. Keep the person's choice. Never acknowledge the Mac notice on their behalf. For release tests, set `DO_NOT_TRACK=1` in every test process, including the service. The update check runs independently.

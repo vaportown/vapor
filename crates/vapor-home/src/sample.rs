@@ -398,6 +398,29 @@ pub fn first_run() -> Home {
     }
 }
 
+/// Two Codex deployments, a Claude gateway, and a Google Cloud project without logins.
+pub fn connections() -> Home {
+    use vapor_proto::connection::{Selection, Source};
+    let mut home = first_run();
+    home.choices.folders = vec!["/src/api".into(), "/src/site".into()];
+    home.choices.connections = [
+        ("payments", Source::CodexProvider, "code-eu", "Payments"),
+        ("tools", Source::CodexApi, "dev-model", "Tools"),
+        ("reports", Source::ClaudeGateway, "analysis", "Data team"),
+        ("search", Source::AgyAdc, "search-pro", "Research"),
+    ]
+    .into_iter()
+    .map(|(id, source, model, payer)| Selection {
+        id: id.into(),
+        revision: "a".repeat(64),
+        model: model.into(),
+        payer: payer.into(),
+        source,
+    })
+    .collect();
+    home
+}
+
 /// All of it is on, and the person kept the list.
 fn settings() -> Settings {
     let on = |setting| Row {

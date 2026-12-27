@@ -3,7 +3,7 @@
 
 //! Starts sessions and brings their panes forward.
 
-use super::{No, Reply, models, needs::lost};
+use super::{No, Reply, connections, models, needs::lost};
 use crate::rex_link::{self, Closes, Closing, NewPane, Opened, OurGroup};
 use crate::state::rex_panes::{LABEL, given_labels, pane_label};
 use crate::state::{DaemonState, base_title, local_hostname, runs_conversation};
@@ -18,6 +18,7 @@ use std::time::Duration;
 use tokio::time::Instant;
 use vapor_core::dispatch::check_direct_prompt;
 use vapor_core::naming::tidy_title;
+use vapor_proto::connection::{CONNECTION_FACET, FOLDER_FACET, SPACE_FACET};
 use vapor_proto::dispatch::DispatchRequestId;
 pub(crate) use vapor_proto::dispatch::Started;
 use vapor_proto::home::{
@@ -55,6 +56,40 @@ pub(crate) struct NewSession {
     pub(crate) login: Option<String>,
     /// The mission it works for. It opens in the Missions group.
     pub(crate) mission: Option<(String, Role)>,
+}
+
+/// Only the local screen can request a connection. A worker or dispatch names a family.
+enum Launch {
+    Model(NewSession),
+    Connection {
+        key: String,
+        prompt: String,
+        folder: String,
+        choice: Choice,
+    },
+}
+
+impl Launch {
+    /// A retry may arrive after Rex has accepted the first request. Its key
+    /// cannot be reused to send a prompt through a different connection.
+    fn settled(&self, task: &TaskRecord) -> Result<bool, No> {
+        match (self, connections::saved(task)?) {
+            (Self::Model(_), None) => Ok(done(task)),
+            (Self::Connection { choice, folder, .. }, Some(saved))
+                if *folder == task.cwd
+                    && vapor_core::choice::same(choice, &Choice::on_connection(&saved)) =>
+            {
+                // A failed reopen clears the wrapper ID. The original Start
+                // remains settled even though the resume can be tried again.
+                Ok(done(task)
+                    || task.account_id.is_some()
+                    || [SPACE_FACET, NATIVE_SESSION_FACET, RESUME_FACET]
+                        .iter()
+                        .any(|key| task.facets.contains_key(*key)))
+            }
+            _ => Err(connections::changed()),
+        }
+    }
 }
 
 /// Whether the client of a start ran.
@@ -155,16 +190,41 @@ pub(crate) async fn start(
     state: &DaemonState,
     key: String,
     prompt: String,
-    (family, mut choice): (Family, Choice),
+    mut choice: Choice,
     from: Option<String>,
     instead_of: Option<Choice>,
     project: Option<vapor_proto::home::ProjectMatch>,
 ) -> Reply {
     // The key becomes the session's ID. Only the sessions of a mission have readable ones.
     let key = DispatchRequestId::try_from(key).map_err(|why| No::new(Refusal::Failed, why))?;
-    let folder = choice.folder.take();
-    let folder = folder.unwrap_or_else(|| models::last_folder(state));
-    choice.folder = Some(folder.clone());
+    let Target::Model(family) = choice.target else {
+        if !matches!(choice.target, Target::Connection(_)) || instead_of.is_some() {
+            return Err(connections::changed());
+        }
+        let folder = choice.folder.clone().ok_or_else(connections::changed)?;
+        let launch = Launch::Connection {
+            key: key.as_str().into(),
+            prompt,
+            folder,
+            choice,
+        };
+        let id = begin_from(state, launch, from, None, project).await?;
+        return Ok(HomeReply::Started { id });
+    };
+    let folder = choice
+        .folder
+        .get_or_insert_with(|| models::last_folder(state))
+        .clone();
+    if choice
+        .login
+        .as_deref()
+        .is_some_and(|id| id.starts_with("connection/"))
+        || instead_of
+            .as_ref()
+            .is_some_and(|c| !matches!(c.target, Target::Model(_)))
+    {
+        return Err(connections::changed());
+    }
     let mut new = NewSession {
         openrouter_model: choice.openrouter_model.clone(),
         key: key.as_str().into(),
@@ -191,7 +251,7 @@ pub(crate) async fn start(
         (new.family, new.effort, new.ultra) = (wanted, effort, ultra);
     }
     let stands_in = instead_of.clone().map(|default| (default, choice.clone()));
-    let id = begin_from(state, new, from, stands_in, project).await?;
+    let id = begin_from(state, Launch::Model(new), from, stands_in, project).await?;
     // Nobody chose what stood in for the default.
     if let Some(default) = instead_of {
         let folder = choice.folder;
@@ -214,12 +274,25 @@ pub(crate) async fn open(state: &DaemonState, session: String, from: Option<Stri
         _ => task,
     };
     let reopening = ended(&task).is_some();
-    if reopening && mission_of(&task).is_none() && conversation(&task).is_none() {
+    if reopening
+        && mission_of(&task).is_none()
+        && conversation(&task).is_none()
+        && !connections::unreported(&task)
+    {
         if task.prompt.trim().is_empty() {
             return Err(No::new(
                 Refusal::Gone,
                 "This session has no saved conversation or request.",
             ));
+        }
+        if let Some(saved) = connections::saved(&task)? {
+            return Ok(HomeReply::Draft {
+                prompt: task.prompt,
+                choice: Choice {
+                    folder: Some(task.cwd),
+                    ..Choice::on_connection(&saved)
+                },
+            });
         }
         let wanted = super::sessions::started(&task);
         let family = wanted.as_ref().map(|s| s.family).unwrap_or_else(|| {
@@ -292,7 +365,12 @@ pub(crate) async fn open(state: &DaemonState, session: String, from: Option<Stri
 pub(crate) fn successor(state: &DaemonState, task: &TaskRecord) -> Option<TaskRecord> {
     ended(task)?;
     let conversation = task.facets.get(NATIVE_SESSION_FACET)?["id"].as_str()?;
-    holder(state, conversation).filter(|holder| ended(holder).is_none())
+    holder(state, conversation).filter(|holder| {
+        ended(holder).is_none()
+            && holder.facets.get(CONNECTION_FACET) == task.facets.get(CONNECTION_FACET)
+            && holder.facets.get(SPACE_FACET) == task.facets.get(SPACE_FACET)
+            && holder.facets.get(FOLDER_FACET) == task.facets.get(FOLDER_FACET)
+    })
 }
 
 /// The session on this machine with this ID, or with the conversation that has it. One that
@@ -341,13 +419,13 @@ fn unknown() -> No {
 /// Returns the session's ID once its record is written and Rex has the request. An error means
 /// that nothing started and nothing will.
 pub(crate) async fn begin(state: &DaemonState, new: NewSession) -> Result<String, No> {
-    begin_from(state, new, None, None, None).await
+    begin_from(state, Launch::Model(new), None, None, None).await
 }
 
 /// `stands_in` is the default and what the person saw in its place.
 async fn begin_from(
     state: &DaemonState,
-    new: NewSession,
+    launch_request: Launch,
     from: Option<String>,
     stands_in: Option<(Choice, Choice)>,
     project: Option<vapor_proto::home::ProjectMatch>,
@@ -355,7 +433,17 @@ async fn begin_from(
     let state = state.clone();
     // A start goes on when the screen that asked for it is gone.
     let begun = crate::spawn_background(async move {
-        let id = session_id(&new.key);
+        let (key, folder) = match &launch_request {
+            Launch::Model(new) => (&new.key, &new.folder),
+            Launch::Connection { key, folder, .. } => (key, folder),
+        };
+        let id = session_id(key);
+        if let Some(known) = state.get_task(&id)
+            && known.uses_connection()
+            && launch_request.settled(&known)?
+        {
+            return Ok(id);
+        }
         let old = leaves(&state, &id).await;
         // A slow --version must leave other sessions free. Its answer matters only
         // if we still need a new pane when we get the lock.
@@ -363,7 +451,7 @@ async fn begin_from(
         // A failed launch returned to the editor retains its checkout check.
         let project = project.or_else(|| {
             let prior = state.get_task(from.as_ref()?)?;
-            if prior.cwd != new.folder {
+            if prior.cwd != *folder {
                 return None;
             }
             let identity = prior.facets.get(vapor_proto::home::PROJECT_IDENTITY)?;
@@ -379,32 +467,77 @@ async fn begin_from(
         };
         let _turn = state.session_turn().lock().await;
         let known = state.get_task(&id);
-        if known.as_ref().is_some_and(done) {
+        if let Some(known) = &known
+            && launch_request.settled(known)?
+        {
             return Ok(id);
         }
         if !trusted {
             return Err(super::projects::changed());
         }
-        let (family, login) = (new.family, new.login.clone());
-        let mut task = record(&state, id, new)?;
+        let mut task = match launch_request {
+            Launch::Model(new) => {
+                let (family, login) = (new.family, new.login.clone());
+                let mut task = record(&state, id, new)?;
+                connections::ordinary(&state, &task.cwd).await?;
+                if let Some((default, shown)) = &stands_in {
+                    let login = models::stands_in(&state, default, shown)?;
+                    if shown.target != Target::Model(family) {
+                        task.facets.insert(ONE_CLIENT.into(), false.into());
+                        task.facets.insert(FIRST_LOGIN.into(), login.0.into());
+                    }
+                } else {
+                    // A model that is used up or signed out must not start as another one.
+                    models::launch(&state, family, login.as_deref())?;
+                }
+                task
+            }
+            Launch::Connection {
+                prompt,
+                folder,
+                choice,
+                ..
+            } => {
+                check_prompt(&prompt)?;
+                exists(&folder)?;
+                let (saved, key) = connections::selected(&state, &folder, &choice).await?;
+                if known.as_ref().is_some_and(|task| {
+                    task.facets.get(FOLDER_FACET).and_then(Value::as_str) != Some(key.as_str())
+                }) {
+                    return Err(super::projects::changed());
+                }
+                let facets = BTreeMap::from([
+                    (CONNECTION_FACET.to_owned(), json!(saved)),
+                    (FOLDER_FACET.to_owned(), key.into()),
+                ]);
+                let mut task = blank(
+                    &state,
+                    id,
+                    saved.source.provider(),
+                    folder,
+                    prompt,
+                    None,
+                    facets,
+                )?;
+                task.model = Some(saved.model);
+                task
+            }
+        };
         if let Some(identity) = identity {
             task.facets
                 .insert(vapor_proto::home::PROJECT_IDENTITY.into(), identity.into());
         }
         if let Some(from) = from {
             let mut original = state.get_task(&from).ok_or_else(unknown)?;
-            recover_limits(&state, &mut original, None).await?;
-            inherit_limits(&mut task, &original);
-        }
-        if let Some((default, shown)) = &stands_in {
-            let login = models::stands_in(&state, default, shown)?;
-            if shown.target != Target::Model(family) {
-                task.facets.insert(ONE_CLIENT.into(), false.into());
-                task.facets.insert(FIRST_LOGIN.into(), login.0.into());
+            if connections::saved(&original)? != connections::saved(&task)?
+                || original.facets.get(FOLDER_FACET) != task.facets.get(FOLDER_FACET)
+            {
+                return Err(connections::changed());
             }
-        } else {
-            // A model that is used up or signed out must not start as another one.
-            models::launch(&state, family, login.as_deref())?;
+            if !task.uses_connection() {
+                recover_limits(&state, &mut original, None).await?;
+                inherit_limits(&mut task, &original);
+            }
         }
         rex_link::ready(&state).await?;
         let program = program?;
@@ -447,11 +580,15 @@ pub(crate) fn session_id(key: &str) -> String {
     format!("task-{digits}")
 }
 
-fn record(state: &DaemonState, id: String, new: NewSession) -> Result<TaskRecord, No> {
-    if new.prompt.trim().is_empty() {
+fn check_prompt(prompt: &str) -> Result<(), No> {
+    if prompt.trim().is_empty() {
         return Err(No::new(Refusal::Failed, "Type a prompt first."));
     }
-    check_direct_prompt(&new.prompt).map_err(|why| No::new(Refusal::Failed, why))?;
+    check_direct_prompt(prompt).map_err(|why| No::new(Refusal::Failed, why))
+}
+
+fn record(state: &DaemonState, id: String, new: NewSession) -> Result<TaskRecord, No> {
+    check_prompt(&new.prompt)?;
     let effort = new.effort.or_else(|| models::usual(state, new.family));
     // A dispatch can ask for Ultra without choosing a level. Codex takes
     // only one mode, so that request supersedes a persistent default.
@@ -508,7 +645,10 @@ fn saved_options(task: &TaskRecord) -> Option<&Value> {
 }
 
 pub(super) fn missing_options(task: &TaskRecord) -> bool {
-    task.session_id.is_some() && mission_of(task).is_none() && saved_options(task).is_none()
+    task.session_id.is_some()
+        && mission_of(task).is_none()
+        && saved_options(task).is_none()
+        && !task.uses_connection()
 }
 
 fn unreadable_limits() -> No {
@@ -681,8 +821,10 @@ async fn launch(
     instead: Option<String>,
     program: String,
 ) -> Result<(), No> {
-    // The conversation may have moved to another client since the start.
+    // An older Vapor must fail on an unknown command before it can pick a login.
+    // Other conversations may have moved to another client since the start.
     let client = match super::sessions::client(task) {
+        _ if task.uses_connection() => "connection-wrapper",
         Client::Claude => "claude",
         Client::Codex => "codex",
         Client::Antigravity => "agy",
@@ -993,12 +1135,15 @@ async fn reopen_inner(
     let (state, id, key) = (state.clone(), session.to_owned(), key.to_owned());
     let opened = crate::spawn_background(async move {
         // Check before asking a shell to leave its pane.
-        if let Some(task) = state.get_task(&id)
+        let recovered = if let Some(task) = state.get_task(&id)
             && ended(&task).is_some()
             && successor(&state, &task).is_none()
         {
             lost::folder(&state, &task.cwd)?;
-        }
+            connections::reopen(&state, &task, prompt.as_deref(), needs_conversation).await?
+        } else {
+            None
+        };
         let old = leaves(&state, &id).await;
         let program = session_program(&state).await;
         let before = state.get_task(&id).filter(|task| ended(task).is_some());
@@ -1026,14 +1171,18 @@ async fn reopen_inner(
         if let Some(other) = other {
             return Ok(other.id);
         }
-        // A wrapper may have cleared the conversation while this request waited for the lock.
-        if needs_conversation && conversation(&task).is_none() {
+        lost::folder(&state, &task.cwd)?;
+        let current =
+            connections::reopen(&state, &task, prompt.as_deref(), needs_conversation).await?;
+        // A wrapper or the files may have changed while this request waited for the lock.
+        if recovered != current
+            || (needs_conversation && current.is_none() && conversation(&task).is_none())
+        {
             return Err(No::new(
                 Refusal::Failed,
                 "The session changed. Open it again from Closed.",
             ));
         }
-        lost::folder(&state, &task.cwd)?;
         rex_link::ready(&state).await?;
         let program = match program {
             Ok(program) => program,
@@ -1043,11 +1192,16 @@ async fn reopen_inner(
             }
         };
         let mut next = task.clone();
+        if let Some(native) = current {
+            next.facets.insert(NATIVE_SESSION_FACET.into(), native);
+        }
         DaemonState::count_recovery(&mut next, &key)?;
         allow(&state, &id, &key).await?;
         let run = state.saved_run(&task).await;
         let checkpoint = run.as_ref().map(|run| run.options.clone());
-        recover_limits(&state, &mut next, checkpoint).await?;
+        if !task.uses_connection() {
+            recover_limits(&state, &mut next, checkpoint).await?;
+        }
         if let Some(known) = next.facets.get_mut(NATIVE_SESSION_FACET)
             && let Some(copy) = copy
         {
@@ -1126,6 +1280,9 @@ async fn logins_here(state: &DaemonState) -> Vec<AccountRecord> {
 /// from before the copy. One that no other session has comes first. If another session has them
 /// all, it goes on with this conversation.
 async fn went_on(state: &DaemonState, task: &TaskRecord) -> Option<String> {
+    if task.uses_connection() {
+        return None;
+    }
     let claude = task.provider == ProviderKind::Claude;
     let (id, login) = conversation(task).filter(|_| claude)?;
     let (id, login, session) = (id.to_owned(), login.to_owned(), task.id.clone());
@@ -1173,12 +1330,17 @@ async fn newest(state: &DaemonState, id: &str) -> Result<(String, Option<TaskRec
 pub(crate) async fn resume(state: &DaemonState, id: &str) -> Result<Option<String>, No> {
     // A running session has the conversation open. One that ended can have kept an old ID.
     let (id, known) = match holder(state, id) {
-        Some(task) if ended(&task).is_none() => (id.to_owned(), Some(task)),
+        Some(task) if ended(&task).is_none() || task.uses_connection() => {
+            (id.to_owned(), Some(task))
+        }
         _ if is_conversation_id(id) => newest(state, id).await?,
         known => (id.to_owned(), known),
     };
     if let Some(task) = known {
-        if conversation(&task).is_none() && ended(&task).is_some() {
+        if conversation(&task).is_none()
+            && ended(&task).is_some()
+            && !connections::unreported(&task)
+        {
             return Err(No::new(
                 Refusal::Failed,
                 "This session has no saved conversation, so review its request in Closed on the Vapor screen.",
@@ -1220,6 +1382,7 @@ async fn adopt(state: &DaemonState, conversation: &str) -> Result<Option<String>
     let Some(found) = found.map_err(|why| No::new(Refusal::Failed, why))? else {
         return Ok(None);
     };
+    connections::ordinary(state, &found.cwd).await?;
     let known = json!({"id": conversation, "account_id": found.account.0});
     let mut native = known.clone();
     native["provider"] = json!(ProviderKind::Claude);

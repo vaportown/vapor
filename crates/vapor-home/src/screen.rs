@@ -585,6 +585,7 @@ impl Screen {
     /// No login is set up, so there is nothing to choose and no usage to show.
     fn first_run(&self) -> bool {
         self.home.usage.outlook == Outlook::NotSetUp
+            && !crate::picker::has_connections(&self.home)
             && (self.known || !self.lines(Which::Setup).is_empty())
     }
 
@@ -2124,6 +2125,15 @@ impl Screen {
         self.keep_focus();
     }
 
+    fn connection_steady(&self, arrived: u64) -> bool {
+        self.frame.target().is_none_or(|at| {
+            let row = &self.frame.rows[at];
+            row.which != Which::Prompt
+                || !row.key.starts_with("connection/")
+                || self.targets.steady(arrived)
+        })
+    }
+
     /// The item with the highlight is in view and hasn't come or changed by itself a moment
     /// ago. The wheel may have left a part of it behind an edge.
     fn can_enter(&self, scrolled: bool, arrived: u64) -> bool {
@@ -2131,7 +2141,8 @@ impl Screen {
             return false;
         }
         if self.focus == Which::Prompt {
-            return self.prompt_returned.is_none_or(|since| since.held(arrived));
+            return self.connection_steady(arrived)
+                && self.prompt_returned.is_none_or(|since| since.held(arrived));
         }
         let Some(at) = self.frame.target() else {
             return false;
@@ -2275,7 +2286,10 @@ impl Screen {
         };
         // A tap on Enter follows the same rule as the key. A double tap on
         // "choose" must not send the draft when "start" takes its place.
-        if repeated && hit.which == Which::Prompt && prompt::is_enter(&hit.tap) {
+        if hit.which == Which::Prompt
+            && prompt::is_enter(&hit.tap)
+            && (repeated || !self.connection_steady(arrived))
+        {
             return;
         }
         let again = self
@@ -2293,6 +2307,9 @@ impl Screen {
         let Some(row) = now.map(|at| &self.frame.rows[at]) else {
             return;
         };
+        if hit.which == Which::Prompt && row.key.starts_with("connection/") && !settled {
+            return;
+        }
         if row.form == Form::Rule && row.key.starts_with("wake-") && hit.tap.0 != HIDDEN_COUNT {
             if settled
                 && !again

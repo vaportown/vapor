@@ -71,15 +71,19 @@ pub(super) async fn valid(state: &DaemonState, project: ProjectMatch) -> bool {
 // Independent of subscription probes. Warm the first screen on startup,
 // then avoid rereading settings while every screen is closed.
 pub(crate) async fn keep(state: DaemonState) {
+    let mut previous = Ok(Default::default());
     loop {
         let reader = state.clone();
-        let projects = crate::blocking::run(move || list(&reader))
-            .await
-            .unwrap_or_default();
+        let (projects, catalog) =
+            crate::blocking::run(move || (list(&reader), super::connections::catalog(&reader)))
+                .await
+                .unwrap_or_else(|_| (Vec::new(), Ok(Default::default())));
         {
             let mut offered = state.home_signal().projects.lock().unwrap();
-            if *offered != projects {
+            // Another terminal can edit the connections without contacting this daemon.
+            if *offered != projects || previous != catalog {
                 *offered = projects;
+                previous = catalog;
                 super::touch(&state);
             }
         }

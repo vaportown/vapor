@@ -11,6 +11,7 @@
 //! A screen may stay open while Vapor updates. When [`FORMAT`] differs, the daemon answers
 //! 426 and the screen restarts itself, so no type here needs to accept unknown values.
 
+use crate::connection::Selection;
 use crate::session_input::{Availability, InputKey, Receipt, SendInput};
 use crate::settings::{Quality, Setting, Settings};
 use serde::{Deserialize, Serialize};
@@ -56,6 +57,14 @@ impl Client {
             Self::Codex => "Codex",
             Self::Antigravity => "Antigravity",
             Self::OpenCode => "OpenCode",
+        }
+    }
+
+    pub fn for_connection(selection: &Selection) -> Self {
+        match selection.source.provider() {
+            crate::ProviderKind::Claude => Self::Claude,
+            crate::ProviderKind::Codex => Self::Codex,
+            crate::ProviderKind::Antigravity => Self::Antigravity,
         }
     }
 }
@@ -203,6 +212,8 @@ impl Effort {
 pub enum Target {
     /// A session with this model.
     Model(Family),
+    /// The connection supplies the exact model. Older daemons reject this target.
+    Connection(Client),
     /// A mission. Its manager chooses the models.
     Mission,
 }
@@ -254,15 +265,36 @@ pub struct Choice {
     /// The agent splits large tasks among others without being asked. Only for this session.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ultra: bool,
-    /// An absolute path. Absent means the folder used last.
+    /// An absolute path, required for a connection. Otherwise absent means the folder used last.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder: Option<String>,
-    /// The login to start on, and no other. Absent means that Vapor chooses one.
+    /// The login to start on or, for a connection, its required ID and revision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub login: Option<String>,
 }
 
 impl Choice {
+    pub fn on_connection(selection: &Selection) -> Self {
+        Self {
+            target: Target::Connection(Client::for_connection(selection)),
+            login: Some(selection.token()),
+            effort: None,
+            ultra: false,
+            openrouter_model: None,
+            folder: None,
+        }
+    }
+
+    /// The name alone is for display or lookup. Always compare the revision before use.
+    pub fn connection_id(&self) -> Option<&str> {
+        let Target::Connection(_) = self.target else {
+            return None;
+        };
+        let token = self.login.as_deref()?.strip_prefix("connection/")?;
+        let (id, revision) = token.split_once('/')?;
+        (!id.is_empty() && !revision.is_empty()).then_some(id)
+    }
+
     pub fn searches_openrouter(&self) -> bool {
         self.target == Target::Model(Family::OpenRouter) && self.openrouter_model.is_none()
     }
@@ -397,6 +429,14 @@ pub struct ProjectMatch {
 /// What the board opens with. The person changes these with "Make default".
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Choices {
+    /// Only the part of each local connection that the person needs to choose a session.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub connections: Vec<Selection>,
+    /// The daemon resolves the folder again before launch.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub connection_projects: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub connections_invalid: bool,
     /// What Enter does with nothing chosen.
     pub default: Choice,
     /// What it does while the default has no room, if anything may take its place.
@@ -1459,6 +1499,9 @@ impl Home {
             },
             models: Vec::new(),
             choices: Choices {
+                connections: Vec::new(),
+                connection_projects: BTreeMap::new(),
+                connections_invalid: false,
                 projects: Vec::new(),
                 default: Choice {
                     openrouter_model: None,

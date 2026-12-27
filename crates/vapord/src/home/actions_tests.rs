@@ -49,6 +49,414 @@ pub(crate) fn opens(asked: &[Value]) -> Vec<&Value> {
     asked.iter().filter(|ask| ask["run"] == "open").collect()
 }
 
+fn add_connection(home: &Path, id: &str, payer: &str) -> vapor_proto::connection::Selection {
+    use vapor_providers::connections::{Edit, edit};
+    let c = serde_json::from_value(json!({
+        "id": id, "source": "codex-api", "model": "code-eu",
+        "payer": payer, "credential_env": "EXAMPLE_TEAM_KEY"
+    }))
+    .unwrap();
+    edit(home, Edit::Add(c)).unwrap().unwrap()
+}
+
+// [prompt.choice] [prompt.start] [sessions.reopen]
+#[tokio::test]
+async fn one_named_start_keeps_the_same_connection_across_a_lost_reply_and_a_reopen() {
+    use vapor_proto::home::HomeRequest;
+    let fake = FakeRex::new();
+    let state = fake.daemon();
+    let home = state.effective_home_dir();
+    let selection = add_connection(&home, "payments", "Payments");
+    let reader = state.clone();
+    let screen = crate::blocking::run(move || crate::home::read(&reader))
+        .await
+        .unwrap();
+    assert!(screen.usage.logins.is_empty());
+    assert_eq!(
+        screen.choices.connections.as_slice(),
+        std::slice::from_ref(&selection)
+    );
+    let feed = serde_json::to_string(&screen).unwrap();
+    assert!(!feed.contains("EXAMPLE_TEAM_KEY"));
+    let rex = fake.serve(groups(), willing);
+    until(&state, Rex::Connected).await;
+    let id = "0123456789abcdef0123456789abcdef";
+    let mut choice = Choice::on_connection(&screen.choices.connections[0]);
+    let folder = home.join("app");
+    fs::create_dir(&folder).unwrap();
+    choice.folder = Some(folder.to_str().unwrap().into());
+    let request = HomeRequest::Start {
+        key: id.into(),
+        prompt: "Review the change".into(),
+        choice: choice.clone(),
+        from: None,
+        instead_of: None,
+    };
+    for _ in 0..2 {
+        assert_eq!(
+            crate::home::carry_out(&state, request.clone()).await,
+            HomeReply::Started { id: id.into() }
+        );
+    }
+    // A retry with this key cannot turn a connection into a subscription.
+    assert!(
+        begin(&state, session(id, "Review the change"))
+            .await
+            .is_err()
+    );
+    let mut changed = request.clone();
+    if let HomeRequest::Start { choice, .. } = &mut changed {
+        choice.login = Some("connection/payments/changed".into());
+    }
+    assert!(matches!(
+        crate::home::carry_out(&state, changed).await,
+        HomeReply::Refused {
+            why: Refusal::Changed,
+            ..
+        }
+    ));
+    let mut task = state.get_task(id).unwrap();
+    assert_eq!(task.facets[CONNECTION_FACET], json!(selection));
+    assert_eq!(
+        task.facets[FOLDER_FACET],
+        vapor_providers::trail::profile_key(&folder).unwrap()
+    );
+    assert_eq!(task.provider, ProviderKind::Codex);
+    assert_eq!(task.model.as_deref(), Some("code-eu"));
+    assert!(task.account_id.is_none() && !task.facets.contains_key(FIRST_LOGIN));
+    assert!(Started::of(&task).is_none());
+    assert!(!json!(task).to_string().contains("EXAMPLE_TEAM_KEY"));
+    let asked = rex.lock().unwrap().clone();
+    let [pane] = opens(&asked)[..] else {
+        panic!("{asked:?}")
+    };
+    let command = pane["command"].as_array().unwrap();
+    assert_eq!(
+        command[command.len() - 3..],
+        ["connection-wrapper", "--task", id]
+    );
+    assert!(!pane["command"].to_string().contains("payments"));
+
+    task.state = TaskState::Exited;
+    state.hold_tasks().upsert(task.clone());
+    assert_eq!(
+        open(&state, id.into(), None).await.unwrap(),
+        HomeReply::Draft {
+            prompt: task.prompt.clone(),
+            choice
+        }
+    );
+    assert!(reopen(&state, id, "again", None).await.is_err());
+    let native = "11111111-2222-4333-8444-555555555555";
+    let space = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    // The same reopening path must also work for a session first registered
+    // from a terminal, which has no opening key or pane of ours yet.
+    task.origin = TaskOrigin::Terminal;
+    task.rex_block = None;
+    task.facets.remove(ONE_CLIENT);
+    task.session_id = Some(vapor_proto::SessionId("first-wrapper".into()));
+    task.account_id = Some(AccountId(selection.token()));
+    task.facets.insert(
+        NATIVE_SESSION_FACET.into(),
+        json!({
+            "provider": "codex", "id": native, "account_id": selection.token(),
+        }),
+    );
+    state.hold_tasks().upsert(task.clone());
+    assert!(reopen(&state, id, "again", None).await.is_err());
+    task.facets.insert(SPACE_FACET.into(), json!(space));
+    for (facet, value) in [
+        (SPACE_FACET, json!("../another")),
+        (CONNECTION_FACET, json!({})),
+        ("vapor.trigger", json!("background")),
+        (
+            NATIVE_SESSION_FACET,
+            json!({"provider": "codex", "id":native, "account_id":"codex:a"}),
+        ),
+    ] {
+        let mut damaged = task.clone();
+        damaged.facets.insert(facet.into(), value);
+        state.hold_tasks().upsert(damaged);
+        assert!(reopen(&state, id, "again", None).await.is_err());
+    }
+    state.hold_tasks().upsert(task);
+    let original = home.join("original");
+    fs::rename(&folder, &original).unwrap();
+    fs::create_dir(&folder).unwrap();
+    assert!(reopen(&state, id, "again", None).await.is_err());
+    fs::remove_dir(&folder).unwrap();
+    fs::rename(&original, &folder).unwrap();
+    assert!(
+        reopen(&state, id, "again", Some("Repeat".into()))
+            .await
+            .is_err()
+    );
+    assert_eq!(opens(&rex.lock().unwrap()).len(), 1);
+    assert_eq!(reopen(&state, id, "again", None).await.unwrap(), id);
+    let task = state.get_task(id).unwrap();
+    assert_eq!(
+        task.facets[RESUME_FACET],
+        json!({"id": native, "account_id": selection.token()})
+    );
+    assert_eq!(task.facets[CONNECTION_FACET], json!(selection));
+    assert_eq!(task.facets[SPACE_FACET], space);
+    // The second wrapper failed before attaching. A lost reply to the original
+    // start can arrive even here, after the first paid turn has ended.
+    state.task_launch_failed(id.into()).await.unwrap();
+    let failed = state.get_task(id).unwrap();
+    assert_eq!(failed.state, TaskState::Failed);
+    assert_eq!(failed.origin, TaskOrigin::Terminal);
+    assert!(failed.session_id.is_none());
+    assert_eq!(
+        crate::home::carry_out(&state, request).await,
+        HomeReply::Started { id: id.into() }
+    );
+    assert!(
+        begin(&state, session(id, "Review the change"))
+            .await
+            .is_err()
+    );
+    let after = state.get_task(id).unwrap();
+    assert_eq!(after.facets[NATIVE_SESSION_FACET]["id"], native);
+    assert_eq!(after.facets[SPACE_FACET], space);
+    assert_eq!(after, failed);
+    let asked = rex.lock().unwrap().clone();
+    let [_, again] = opens(&asked)[..] else {
+        panic!("{asked:?}")
+    };
+    let command = again["command"].as_array().unwrap();
+    assert_eq!(
+        command[command.len() - 3..],
+        ["connection-wrapper", "--task", id]
+    );
+}
+
+// [sessions.reopen]
+#[tokio::test]
+async fn a_lost_terminal_connection_resumes_only_its_unique_idle_conversation() {
+    let fake = FakeRex::new();
+    let state = fake.daemon();
+    let home = state.effective_home_dir();
+    let selected = add_connection(&home, "payments", "Payments");
+    let bound = vapor_providers::connections::list(&home).unwrap().remove(0);
+    let space = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+    let native = "11111111-2222-4333-8444-555555555555";
+    let profile = vapor_providers::connection_launch::client_home(&home, &bound.connection, space);
+    let sessions = profile.join("sessions");
+    vapor_os::private_file::create_dir(&sessions, true).unwrap();
+    let mut task = working(&state);
+    task.origin = TaskOrigin::Terminal;
+    task.state = TaskState::Failed;
+    task.prompt.clear();
+    task.cwd = home.to_str().unwrap().into();
+    task.rex_block = None;
+    task.pid = None;
+    task.account_id = Some(AccountId(selected.token()));
+    task.facets.remove(NATIVE_SESSION_FACET);
+    task.facets.insert(LOST_FACET.into(), json!({"at": 1}));
+    task.facets.insert(CONNECTION_FACET.into(), json!(selected));
+    task.facets.insert(SPACE_FACET.into(), json!(space));
+    task.facets.insert(
+        FOLDER_FACET.into(),
+        json!(vapor_providers::trail::profile_key(&home).unwrap()),
+    );
+    state.hold_tasks().upsert(task.clone());
+    let mut layout = groups();
+    layout[0]["tabs"][0]["panes"][0]["block"] = json!("b-new");
+    let rex = fake.serve(layout, willing);
+    until(&state, Rex::Connected).await;
+    let closed = crate::home::sessions::find_closed(&state, String::new())
+        .await
+        .unwrap();
+    assert!(
+        matches!(closed, HomeReply::Found {sessions, ..} if sessions.iter().any(|s| s.id == "one"))
+    );
+    assert!(resume(&state, "one").await.is_err());
+    let write = |file: &str, id: &str| {
+        let record =
+            json!({"type":"session_meta","payload":{"id":id,"cwd":task.cwd,"source":"cli"}});
+        fs::write(sessions.join(file), record.to_string()).unwrap();
+    };
+    write("first.jsonl", native);
+    write("second.jsonl", space);
+    assert!(open(&state, "one".into(), None).await.is_err());
+    fs::remove_file(sessions.join("second.jsonl")).unwrap();
+    let mut other = task.clone();
+    other.id = "another".into();
+    other.session_id = Some(vapor_proto::SessionId("another-wrapper".into()));
+    other.state = TaskState::Working;
+    other.facets.remove(LOST_FACET);
+    state.hold_tasks().upsert(other.clone());
+    assert!(resume(&state, "one").await.is_err());
+    other.state = TaskState::Exited;
+    state.hold_tasks().upsert(other);
+    assert!(reopen(&state, "one", "automatic", None).await.is_err());
+    assert_eq!(state.get_task("one").unwrap(), task);
+    assert!(opens(&rex.lock().unwrap()).is_empty());
+    assert_eq!(
+        open(&state, "one".into(), Some("b-2".into()))
+            .await
+            .unwrap(),
+        HomeReply::Done
+    );
+    let resumed = state.get_task("one").unwrap();
+    assert_eq!(resumed.facets[NATIVE_SESSION_FACET]["id"], native);
+    assert_eq!(
+        resumed.facets[RESUME_FACET],
+        json!({"id":native,"account_id":selected.token()})
+    );
+    assert_eq!(opens(&rex.lock().unwrap()).len(), 1);
+}
+
+// [prompt.choice]
+#[tokio::test]
+async fn a_binding_or_payer_change_blocks_the_old_choice_even_with_subscription_room() {
+    use vapor_providers::connections::{Edit, edit};
+    let fake = FakeRex::new();
+    let state = daemon(&fake).await;
+    let rex = fake.serve(groups(), willing);
+    until(&state, Rex::Connected).await;
+    let home = state.effective_home_dir();
+    let selection = add_connection(&home, "work", "Tools");
+    let other = add_connection(&home, "other", "Reports");
+    let path = home.join("app");
+    let nested = path.join("tests");
+    fs::create_dir_all(&nested).unwrap();
+    let folder = nested.to_str().unwrap().to_owned();
+    edit(
+        &home,
+        Edit::Bind {
+            id: selection.id.clone(),
+            path: path.clone(),
+        },
+    )
+    .unwrap();
+    let key = "0123456789abcdef0123456789abcdef";
+    let try_start = async |mut choice: Choice| {
+        choice.folder = Some(folder.clone());
+        start(
+            &state,
+            key.into(),
+            "Review".into(),
+            choice,
+            None,
+            None,
+            None,
+        )
+        .await
+    };
+    let named = Choice::on_connection(&selection);
+    let wrong_client = Choice {
+        target: Target::Connection(Client::Claude),
+        ..named.clone()
+    };
+    for refused in [
+        Choice::on_connection(&other),
+        wrong_client,
+        Choice {
+            login: None,
+            ..named.clone()
+        },
+        Choice {
+            ultra: true,
+            ..named.clone()
+        },
+        Choice {
+            effort: Some(Effort::High),
+            ..named.clone()
+        },
+        Choice {
+            target: Target::Model(Family::Opus),
+            ..named.clone()
+        },
+        vapor_proto::home::Home::empty().choices.default,
+    ] {
+        assert!(try_start(refused).await.is_err());
+    }
+    assert!(models::set_default(&state, named.clone()).await.is_err());
+    assert!(
+        start(
+            &state,
+            key.into(),
+            "Review".into(),
+            named.clone(),
+            None,
+            None,
+            None
+        )
+        .await
+        .is_err(),
+        "a connection must name the folder that was visible at Enter"
+    );
+    assert!(
+        begin(
+            &state,
+            NewSession {
+                folder: folder.clone(),
+                ..session("work", "Review")
+            }
+        )
+        .await
+        .is_err()
+    );
+    assert!(state.get_task(key).is_none());
+    assert!(opens(&rex.lock().unwrap()).is_empty());
+    // The binding changed after this subscription session ended. Validate it
+    // before even asking the shell that replaced the session to leave.
+    let mut old = working(&state);
+    old.state = TaskState::Exited;
+    old.cwd = folder.clone();
+    old.facets.insert(ONE_CLIENT.into(), true.into());
+    state.hold_tasks().upsert(old.clone());
+    assert!(matches!(
+        reopen(&state, "one", "again", None).await,
+        Err(No(Refusal::Changed, _))
+    ));
+    assert!(
+        !rex.lock()
+            .unwrap()
+            .iter()
+            .any(|ask| ask["run"] == "look" || ask["run"] == "leave")
+    );
+    edit(&home, Edit::Unbind(path)).unwrap();
+    edit(&home, Edit::Remove(selection.id.clone())).unwrap();
+    add_connection(&home, "work", "New payer");
+    let request = vapor_proto::home::HomeRequest::Start {
+        key: key.into(),
+        prompt: "Review".into(),
+        choice: Choice {
+            folder: Some(folder.clone()),
+            ..named
+        },
+        from: None,
+        instead_of: None,
+    };
+    assert!(matches!(
+        crate::home::carry_out(&state, request).await,
+        HomeReply::Refused {
+            why: Refusal::Changed,
+            ..
+        }
+    ));
+    assert!(state.get_task(key).is_none());
+    old.account_id = Some(AccountId(selection.token()));
+    old.facets.insert(CONNECTION_FACET.into(), json!(selection));
+    old.facets.insert(
+        FOLDER_FACET.into(),
+        json!(vapor_providers::trail::profile_key(&nested).unwrap()),
+    );
+    old.facets.insert(
+        SPACE_FACET.into(),
+        json!("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"),
+    );
+    old.facets.insert(NATIVE_SESSION_FACET.into(), json!({
+        "provider": "codex", "id": "11111111-2222-4333-8444-555555555555", "account_id": selection.token()
+    }));
+    state.hold_tasks().upsert(old);
+    assert!(reopen(&state, "one", "again", None).await.is_err());
+    assert!(opens(&rex.lock().unwrap()).is_empty());
+}
+
 #[tokio::test]
 async fn a_start_opens_one_pane_however_often_its_key_comes() {
     let fake = FakeRex::new();
@@ -553,16 +961,7 @@ async fn the_screen_hears_the_new_session() {
             login: None,
         };
         let prompt = "Look around".into();
-        start(
-            &state,
-            key.into(),
-            prompt,
-            (Family::Fable, choice),
-            None,
-            None,
-            None,
-        )
-        .await
+        start(&state, key.into(), prompt, choice, None, None, None).await
     };
     let id = "0123456789abcdef0123456789abcdef";
     let started = HomeReply::Started { id: id.into() };
@@ -662,21 +1061,9 @@ async fn another_model_starts_for_the_default_only_as_the_person_saw_it() {
     let opus = choice(Family::Opus, Effort::Max);
     let ask = async |key: char, runs: Choice| {
         let key = String::from(key).repeat(32);
-        let Target::Model(family) = runs.target else {
-            unreachable!()
-        };
         let default = Some(opus.clone());
         let prompt = "Fix the build".into();
-        let reply = start(
-            &state,
-            key.clone(),
-            prompt,
-            (family, runs),
-            None,
-            default,
-            None,
-        )
-        .await;
+        let reply = start(&state, key.clone(), prompt, runs, None, default, None).await;
         (reply.map(|_| ()), state.get_task(&key))
     };
     let changed = |say: &str| Err(No::new(Refusal::Changed, say));
@@ -960,6 +1347,7 @@ async fn manual_sessions_keep_their_options_without_a_rex_checkpoint() {
         ..Started::new(Family::Opus, Some(Effort::Xhigh))
     };
     let choices = Choices {
+        connection: None,
         options: Some(Box::new(options.clone())),
         left_out: vec!["colour".into()],
         choice: Some(choice.clone()),
@@ -2158,33 +2546,17 @@ async fn second_look_a_request_that_never_started_comes_back_with_the_usual_help
         login: None,
     };
     let prompt = "Check the build".to_owned();
-    start(
-        &state,
-        first.into(),
-        prompt,
-        (Family::Fable, choice),
-        None,
-        None,
-        None,
-    )
-    .await
-    .unwrap_err();
+    start(&state, first.into(), prompt, choice, None, None, None)
+        .await
+        .unwrap_err();
     let reply = open(&state, first.into(), None).await.unwrap();
     let HomeReply::Draft { prompt, choice } = reply else {
         panic!("the request didn't come back: {reply:?}")
     };
     let from = Some(first.to_owned());
-    start(
-        &state,
-        second.into(),
-        prompt,
-        (Family::Fable, choice),
-        from,
-        None,
-        None,
-    )
-    .await
-    .unwrap();
+    start(&state, second.into(), prompt, choice, from, None, None)
+        .await
+        .unwrap();
     let task = state.get_task(second).unwrap();
     let options = task.facets.get(OPTIONS);
     assert!(

@@ -682,6 +682,116 @@ mod unix_e2e {
         }
     }
 
+    // [sessions.by-hand] Use the CLI from setup through an interrupted client,
+    // with no subscription, daemon, or credentials on this computer.
+    fn real_pty_a_connection_stays_in_its_own_terminal_without_a_subscription() {
+        use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+        for (client, source) in [
+            ("codex", "codex-api"),
+            ("claude", "claude-api"),
+            ("agy", "agy-gemini"),
+        ] {
+            let home = unique_temp_dir("connection");
+            let vapor = env!("CARGO_BIN_EXE_vapor");
+            let path = format!("{}:/usr/bin:/bin", home.display());
+            let configure = |args: &[&str]| {
+                let output = std::process::Command::new(vapor)
+                    .current_dir(&*home)
+                    .env_clear()
+                    .env("HOME", &*home)
+                    .env("PATH", &path)
+                    .env("DO_NOT_TRACK", "1")
+                    .arg("connections")
+                    .args(args)
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                String::from_utf8(output.stdout).unwrap()
+            };
+            configure(&[
+                "add",
+                "team",
+                "--source",
+                source,
+                "--model",
+                "sample",
+                "--payer",
+                "Team",
+                "--credential-env",
+                "TEAM_KEY",
+            ]);
+            let shown = configure(&["show", "team", "--json"]);
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&shown).unwrap()["connection"]["payer"],
+                "Team"
+            );
+            let binary = home.join(client);
+            write_executable_script(
+                &binary,
+                "#!/bin/sh\n[ -t 0 ] || exit 98\n[ \"$VAPOR_CONNECTION_CHILD\" = 1 ] || exit 97\n[ -z \"$OTHER_KEY\" ] || exit 96\necho \"$@\" >> starts\nexit 130\n",
+            );
+            let run = |key: bool, args: &[&str]| {
+                let pair = native_pty_system().openpty(PtySize::default()).unwrap();
+                let mut command = CommandBuilder::new(vapor);
+                command.env_clear();
+                command.cwd(&*home);
+                command.env("HOME", &*home);
+                command.env("DO_NOT_TRACK", "1");
+                command.env("PATH", &path);
+                command.env(
+                    "VAPOR_DAEMON_URL",
+                    format!("unix://{}/absent.sock", home.display()),
+                );
+                command.env("OTHER_KEY", "other-example");
+                if key {
+                    command.env("TEAM_KEY", "inert-test-value");
+                }
+                command.arg(client);
+                command.args(args);
+                let mut wrapper = pair.slave.spawn_command(command).unwrap();
+                drop(pair.slave);
+                let mut reader = pair.master.try_clone_reader().unwrap();
+                let read = std::thread::spawn(move || {
+                    let mut bytes = Vec::new();
+                    let _ = std::io::copy(&mut reader, &mut bytes);
+                    String::from_utf8_lossy(&bytes).into_owned()
+                });
+                let code = wrapper.wait().unwrap().exit_code();
+                drop(pair.master);
+                let output = read.join().unwrap();
+                assert!(!output.contains("inert-test-value"));
+                (code, output)
+            };
+            let starts = home.join("starts");
+            assert_ne!(run(false, &["--connection", "team"]).0, 0);
+            assert_ne!(run(true, &["--connection=team", "--profile=other"]).0, 0);
+            let action = if client == "claude" {
+                "doctor"
+            } else {
+                "login"
+            };
+            assert_ne!(run(true, &["--connection=team", action]).0, 0);
+            assert!(!starts.exists());
+            let (code, output) = run(true, &["--connection", "team", "one request"]);
+            assert_eq!(code, 130, "{client}: {output}");
+            assert!(output.contains("Team"));
+            configure(&["bind", "team"]);
+            assert_ne!(run(true, &[action]).0, 0);
+            let (code, output) = run(true, &["another request"]);
+            assert_eq!(code, 130, "{client}: {output}");
+            let called = fs::read_to_string(starts).unwrap();
+            assert_eq!(called.lines().count(), 2);
+            assert_eq!(called.matches("one request").count(), 1);
+            assert_eq!(called.matches("another request").count(), 1);
+            assert!(!called.contains("inert-test-value"));
+            assert!(!home.join(".config/vapor/pool.json").exists());
+        }
+    }
+
     fn real_pty_codex_starts_without_retired_notice_settings() {
         let home = unique_temp_dir("codex-options");
         let store = LocalPoolStore::open(home.join(".config/vapor/pool.json")).unwrap();
@@ -18114,6 +18224,7 @@ exec perl -e '
         real_pty_reports_the_clients_window_title_without_its_animated_glyph,
         real_pty_presses_an_approved_request_while_the_client_redraws_nothing,
         real_pty_named_command_never_starts_another_provider,
+        real_pty_a_connection_stays_in_its_own_terminal_without_a_subscription,
         real_pty_rejudges_an_approval_after_the_quota_dialog,
         real_pty_refuses_a_fork_named_by_something_else_than_a_session_id,
     ];

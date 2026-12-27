@@ -195,7 +195,10 @@ impl ThisComputer {
             let rex = crate::doctor::ask_rex(crate::rex::find_rex_binary());
             Ok(tokio::join!(rex, self.has_login(), self.startup()))
         });
-        let (rex, login, startup) = known.unwrap_or((None, true, Startup::Install));
+        let (rex, subscription, startup) = known.unwrap_or((None, true, Startup::Install));
+        let configured = vapor_providers::connections::list(&self.home)
+            .is_ok_and(|connections| !connections.is_empty());
+        let login = subscription || configured;
         let mut here = Here {
             // A Rex that gives no answer may still start. The daemon says how that ends.
             rex: rex.unwrap_or(Rex::Connecting),
@@ -210,7 +213,7 @@ impl ThisComputer {
                 .collect(),
         };
         let goes_on = report(here.clone());
-        if login {
+        if subscription {
             // Only this program sees the folder that the person's shell names.
             let _ = wait(async {
                 let client = VaporClient::from_env()?;
@@ -411,6 +414,27 @@ mod tests {
             });
             looks
         })
+    }
+
+    // [usage.actions]
+    #[test]
+    fn an_api_only_computer_skips_subscription_probes() {
+        alone(|home| async move {
+            let dir = home.0.join(".config/vapor");
+            fs::create_dir_all(&dir).unwrap();
+            let config = serde_json::json!({
+                "version": 1,
+                "connections": [{"id":"work", "source":"codex-api", "model":"sample",
+                                 "payer":"Work", "credential_env":"WORK_API_KEY"}],
+            });
+            fs::write(dir.join("connections.json"), config.to_string()).unwrap();
+            let here = looks(&computer(&home));
+            assert_eq!(here.len(), 1);
+            assert!(here[0].login);
+            assert!(home.logins().is_empty());
+            assert_eq!(home.calls("claude auth status"), 0);
+            assert_eq!(home.calls("codex app-server"), 0);
+        });
     }
 
     #[test]

@@ -221,9 +221,16 @@ impl Desk {
             let empty = Manager::decode(&m.manager).ok().and_then(|m| m.empty);
             empty.map_or(u64::MAX, |empty| empty.since)
         });
+        let mut waiting = BTreeMap::new();
         for managed in all {
             let id = &managed.mission.id;
             if disabled_shepherds.contains(id) {
+                continue;
+            }
+            if managed.mission.status == Status::Active
+                && let Err(why) = super::unbound(&self.state, &managed.mission.folder)
+            {
+                waiting.insert(id.clone(), why);
                 continue;
             }
             let rests = |_| !self.changes(id, clock, false, |view| view.plan());
@@ -253,9 +260,12 @@ impl Desk {
             {
                 tasks.push(Task::InspectChecks(known.managed.mission.id.clone()));
             }
-            self.tell_chat(&known, clock);
-            sessions.extend(known.seen.sessions.keys().cloned());
             let mission = &known.managed.mission.id;
+            let held = waiting.contains_key(mission);
+            if !held {
+                self.tell_chat(&known, clock);
+            }
+            sessions.extend(known.seen.sessions.keys().cloned());
             if let Some(run) = known.view(clock).poll_due() {
                 tasks.push(Task::PollRun {
                     mission: mission.clone(),
@@ -263,7 +273,10 @@ impl Desk {
                     run: run.to_owned(),
                 });
             }
-            let todo = known.view(clock).todo();
+            let mut todo = known.view(clock).todo();
+            if held {
+                todo.retain(|what| matches!(what, Do::Close { .. } | Do::Settle { .. }));
+            }
             tasks.extend(todo.into_iter().map(|what| Task::Do {
                 mission: mission.clone(),
                 what,
@@ -274,6 +287,8 @@ impl Desk {
         for id in problems.keys() {
             self.follow(id, None);
         }
+        // Explain a persistent wait without cancelling a turn already running.
+        problems.extend(waiting);
         match db.mission_read_warnings(&self.state.host_id().0, clock.now, &problems) {
             Ok(true) => crate::home::touch(&self.state),
             Ok(false) => {}
@@ -290,6 +305,9 @@ impl Desk {
             THINKERS
         };
         for running in turns.iter_mut().filter(|r| !r.begun) {
+            if problems.contains_key(&running.mission) {
+                continue;
+            }
             if thinkers >= most {
                 break;
             }
@@ -604,6 +622,7 @@ impl Desk {
         workers
             .chain(chat)
             .filter_map(|id| self.state.get_task(id))
+            .filter(|task| !task.uses_connection())
             .map(|task| {
                 let seen = eyes.session(&task, &home, login, clock);
                 (task.id, seen)
@@ -783,6 +802,11 @@ impl Desk {
             if !known.view(clock).todo().contains(what) {
                 return News::Nothing;
             }
+            if matches!(what, Do::OpenChat { .. } | Do::Type { .. })
+                && super::unbound(&self.state, &known.managed.mission.folder).is_err()
+            {
+                return News::Nothing;
+            }
             if let Do::OpenChat { session, key } = what {
                 let previous = session.as_deref().and_then(|id| self.state.get_task(id));
                 let folder = Path::new(&known.managed.mission.folder);
@@ -937,7 +961,9 @@ impl Desk {
         let Some(managed) = self.db()?.managed_mission(mission)? else {
             return Ok(None);
         };
-        if managed.mission.status != Status::Active {
+        if managed.mission.status != Status::Active
+            || super::unbound(&self.state, &managed.mission.folder).is_err()
+        {
             return Ok(None);
         }
         let manager = Manager::decode(&managed.manager)?;
@@ -1074,7 +1100,10 @@ impl Desk {
             Ok(managed) => managed?,
             Err(why) => return Some(Outcome::Failed(why)),
         };
-        if managed.mission.status != Status::Active || stopped() {
+        if managed.mission.status != Status::Active
+            || stopped()
+            || super::unbound(&self.state, &managed.mission.folder).is_err()
+        {
             return None;
         }
         let mut known = self.know(managed, clock)?;
@@ -1142,6 +1171,7 @@ impl Desk {
             .workers
             .iter()
             .filter_map(|w| Some((w, self.state.get_task(w.session.as_ref()?)?)))
+            .filter(|(_, task)| !task.uses_connection())
             .collect();
         let place =
             |(worker, task): &(&Worker, TaskRecord)| (worker.name.clone(), task.cwd.clone());
@@ -1150,6 +1180,15 @@ impl Desk {
         let ours = git::repository(folder);
         let shown = crate::home::read(&self.state);
         let near = |session: &Session| {
+            // Home omits the login on private sessions. Only the source task
+            // can authorize sharing the title and summary with a manager.
+            if self
+                .state
+                .with_approval_task(&session.id, TaskRecord::uses_connection)
+                != Some(false)
+            {
+                return false;
+            }
             let there = Path::new(&session.folder);
             let same = match &ours {
                 Some(ours) => git::repository(there).as_ref() == Some(ours),
@@ -1223,6 +1262,7 @@ impl Desk {
             return Ok(None);
         };
         if stop.load(Ordering::Relaxed)
+            || super::unbound(&self.state, &mission.folder).is_err()
             || !self.store(known, step, clock)?
             || manager.expired(self.hands.now())
         {

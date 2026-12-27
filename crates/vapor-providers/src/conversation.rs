@@ -53,6 +53,47 @@ pub fn session_conversation(
     candidate.filter(|_| !ambiguous)
 }
 
+/// The only primary conversation in a directory created for one connection session.
+/// Do not guess from timestamps or take a worker thread when the root is missing.
+pub fn pinned_conversation(
+    provider: ProviderKind,
+    config_dir: &Path,
+    cwd: &str,
+    space: &str,
+) -> Option<String> {
+    let regular = |path: &Path| fs::symlink_metadata(path).is_ok_and(|m| m.is_file());
+    if !vapor_proto::is_conversation_id(space) {
+        return None;
+    }
+    match provider {
+        ProviderKind::Claude => {
+            let path = crate::claude::conversation_path(config_dir, cwd, space);
+            regular(&path).then(|| space.to_owned())
+        }
+        ProviderKind::Codex => {
+            let path = session_conversation(provider, config_dir, cwd, SystemTime::UNIX_EPOCH)?;
+            let record = read_first_json_record(&path)?;
+            let id = primary_meta(&record)?.get("id")?.as_str()?;
+            vapor_proto::is_conversation_id(id).then(|| id.to_owned())
+        }
+        ProviderKind::Antigravity => {
+            let mut found = None;
+            for entry in fs::read_dir(config_dir.join("brain")).ok()? {
+                let entry = entry.ok()?;
+                let name = entry.file_name().into_string().ok()?;
+                if entry.file_type().ok()?.is_dir()
+                    && vapor_proto::is_conversation_id(&name)
+                    && regular(&entry.path().join(".system_generated/logs/transcript.jsonl"))
+                    && found.replace(name).is_some()
+                {
+                    return None;
+                }
+            }
+            found
+        }
+    }
+}
+
 /// Regular, non-hidden `.jsonl` files under `dir` modified at or after `since`.
 fn visit_changed(dir: &Path, remaining: usize, since: SystemTime, visit: &mut impl FnMut(PathBuf)) {
     let Ok(entries) = fs::read_dir(dir) else {
@@ -191,6 +232,50 @@ mod tests {
         fs::write(path, body).unwrap();
         let file = fs::File::options().write(true).open(path).unwrap();
         file.set_modified(modified).unwrap();
+    }
+
+    // [sessions.reopen]
+    #[test]
+    fn pinned_sessions_never_guess_a_conversation_from_another_folder_or_worker() {
+        let scratch = tempfile::tempdir().unwrap();
+        let profile = scratch.path();
+        let space = "00000000-0000-4000-8000-000000000001";
+        let id = "00000000-0000-4000-8000-000000000002";
+        let find = |provider| pinned_conversation(provider, profile, "/work", space);
+        let create = |path: PathBuf, contents: &str| {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, contents).unwrap();
+        };
+        use ProviderKind::{Antigravity, Claude, Codex};
+        create(crate::claude::conversation_path(profile, "/work", id), "");
+        assert_eq!(find(Claude), None);
+        create(
+            crate::claude::conversation_path(profile, "/work", space),
+            "",
+        );
+        assert_eq!(find(Claude).as_deref(), Some(space));
+
+        let transcript = |id: &str| {
+            profile
+                .join("brain")
+                .join(id)
+                .join(".system_generated/logs/transcript.jsonl")
+        };
+        create(transcript(id), "");
+        assert_eq!(find(Antigravity).as_deref(), Some(id));
+        create(transcript(space), "");
+        assert_eq!(find(Antigravity), None);
+        let rollout = |file: &str, cwd: &str, source: &str| {
+            let first = serde_json::json!({"type":"session_meta","payload":{"id":id, "cwd":cwd, "source":source}});
+            create(profile.join("sessions/d").join(file), &first.to_string());
+        };
+        rollout("worker.jsonl", "/work", "subagent");
+        rollout("other.jsonl", "/other", "cli");
+        assert_eq!(find(Codex), None);
+        rollout("one.jsonl", "/work", "cli");
+        assert_eq!(find(Codex).as_deref(), Some(id));
+        rollout("two.jsonl", "/work", "cli");
+        assert_eq!(find(Codex), None);
     }
 
     #[test]
