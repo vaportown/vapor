@@ -301,6 +301,17 @@ fn reading(account: &Account) -> ClaudeUsageReport {
 
 // [limit.claim]
 #[test]
+fn a_reset_week_can_drift_by_at_most_a_minute_in_either_direction() {
+    let end = Timestamp::from_millis(1_800_000_000_000);
+    for (drift, same) in [(59_999, true), (60_000, true), (60_001, false)] {
+        let later = Timestamp::from_millis(end.millis() + drift);
+        assert_eq!(same_end(end, later), same);
+        assert_eq!(same_end(later, end), same);
+    }
+}
+
+// [limit.claim]
+#[test]
 fn a_reset_is_for_the_moment_before_the_limit_or_before_it_ends() {
     // Thursday, 17 December 2026, 3pm UTC.
     let now = 1_797_519_600;

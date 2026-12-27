@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+# Copyright 2026 XTE Industries LLC
+# SPDX-License-Identifier: FSL-1.1-MIT
+
+"""Try one fault at a time in a private copy of the tracked working files.
+
+    scripts/check-mutations core --list
+    scripts/check-mutations core --prepare   # optional cold build
+    scripts/check-mutations core
+
+Each run checks the named tests before and after the faults. A passing mutant
+needs review. A build failure, timeout, missing test, or crash is inconclusive.
+"""
+
+import argparse
+from contextlib import contextmanager, suppress
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+REPLAY = "verification::tests::only_the_latest_clean_replay_for_these_inputs_can_pass"
+WORKER = "missions::stop::an_open_worker_can_hold_the_mission_for_three_independent_reasons"
+STOP = "missions::stop::tests::auto_stop_waits_for_restarting_worker_and_unread_result"
+LEASE = "lease::tests::acquire_renew_release_expire_lifecycle"
+
+# Each edit must occur exactly once. Keep the expected failing test next to it.
+SCOPES = {
+    "core": ("vapor-core", [
+        ("missions/stop.rs", "worker.owes\n                ||", "false ||", WORKER),
+        ("missions/stop.rs", "why: Why::Again, ..\n        } => true", "why: Why::Again, ..\n        } => false", STOP),
+        ("missions/stop.rs", "&& !pending_news", "&& true", STOP),
+        ("missions/limit.rs", "self.newest(n) < u128::from(limit)", "self.newest(n) <= u128::from(limit)",
+         "missions::tests::with_a_limit::only_what_is_known_counts_towards_the_limit"),
+        ("lease.rs", "if lease.expires_at_secs <= now_secs {\n            return false;",
+         "if lease.expires_at_secs < now_secs {\n            return false;", LEASE),
+        ("lease.rs", "(lease.expires_at_secs <= now_secs).then_some", "(lease.expires_at_secs < now_secs).then_some", LEASE),
+    ]),
+    "field": ("vapor-field", [
+        ("verification.rs", "a.digest != digest ||", "false ||", REPLAY),
+        ("verification.rs", "|| a.decision != decision =>", "|| false =>", REPLAY),
+        ("verification.rs", "a.finished.is_none() || a.outcome == CheckOutcome::Incomplete", "false", REPLAY),
+        ("verification.rs", "!self.clean || !a.clean", "!self.clean && !a.clean", REPLAY),
+        ("verification.rs", "if a.author.is_some() => State::Advisory", "if false => State::Advisory", REPLAY),
+    ]),
+    "daemon": ("vapord", [
+        ("inbox.rs", "Ok(Queued::AlreadyQueued)", "Ok(Queued::Queued)",
+         "session_approval::tests::only_the_serving_wrapper_can_ack_the_actual_revision_and_binding"),
+        ("inbox.rs", "db.enqueue_ask_answer(&put, Self::now_secs())",
+         "db.enqueue_ask_answer(&put, Self::now_secs()).map(|_| Queued::Queued)",
+         "inbox::tests::retrying_answer_delivery_queues_one_message_for_the_asking_session"),
+        ("resets.rs", "abs_diff(other.millis()) <= 60_000", "abs_diff(other.millis()) < 60_000",
+         "resets::tests::a_reset_week_can_drift_by_at_most_a_minute_in_either_direction"),
+        ("resets.rs", "now >= last_call(ends, utc_offset)", "now > last_call(ends, utc_offset)",
+         "resets::tests::a_reset_is_for_the_moment_before_the_limit_or_before_it_ends"),
+    ]),
+    "update": ("vapor-update", [
+        ("check.rs", "&version <= installed", "&version < installed",
+         "check::tests::takes_a_newer_release_and_refuses_a_downgrade"),
+        ("check.rs", "if blocked(&version)", "if false",
+         "check::tests::a_blocked_installed_version_rolls_back_and_a_blocked_latest_is_never_taken"),
+        ("check.rs", "bucket >= answer.rollout_percent", "bucket > answer.rollout_percent",
+         "check::tests::rollout_holds_back_high_buckets_unless_critical_or_unsupported"),
+    ]),
+}
+
+
+@contextmanager
+def checkout(scope):
+    # A stable path preserves Cargo's incremental cache for tests that embed
+    # CARGO_MANIFEST_DIR. Never claim or remove a previous run's directory.
+    tree = ROOT / "target" / f"mutation-source-{scope}"
+    try:
+        tree.mkdir(mode=0o700, parents=True)
+    except FileExistsError:
+        raise SystemExit(f"{tree} is already in use. Check for an interrupted run.")
+    try:
+        yield tree
+    finally:
+        shutil.rmtree(tree)
+
+
+def run_tests(tree, package, names, deadline, mutant=False):
+    env = dict(os.environ, CARGO_TARGET_DIR=str(ROOT / "target/mutation-cache"),
+               CARGO_PROFILE_TEST_DEBUG="0", CARGO_TERM_COLOR="never")
+    cmd = ["cargo", "test", "--locked", "-p", package, "--lib"]
+    if package == "vapor-core":
+        # Rebuild these unit tests without the simulator's optimizer cost.
+        cmd += ["--config", "profile.test.package.vapor-core.opt-level=0"]
+    cmd += ["--", "--exact", "--format", "pretty", *names]
+    with subprocess.Popen(cmd, cwd=tree, env=env, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, text=True, start_new_session=True) as child:
+        try:
+            log, _ = child.communicate(timeout=deadline - time.monotonic() if deadline else None)
+        except BaseException:
+            with suppress(ProcessLookupError):
+                os.killpg(child.pid, signal.SIGTERM)
+            try:
+                child.communicate(timeout=2)
+            except subprocess.TimeoutExpired:
+                with suppress(ProcessLookupError):
+                    os.killpg(child.pid, signal.SIGKILL)
+            raise
+    if child.returncode == 0 and all(f"test {name} ... ok" in log for name in names):
+        return False
+    # A compiler warning or panic from elsewhere cannot stand in for the assertion.
+    failure = log.partition(f"---- {names[0]} stdout ----")[2].partition("\nfailures:")[0]
+    if (mutant and child.returncode == 101 and f"test {names[0]} ... FAILED" in log
+            and "panicked at " in failure and "\nassertion " in failure
+            and "test result: FAILED. 0 passed; 1 failed" in log):
+        return True
+    raise SystemExit(f"Inconclusive run for {names}\n{log[-3000:]}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("scope", choices=SCOPES)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--list", action="store_true")
+    mode.add_argument("--prepare", action="store_true", help="build and run only the baseline")
+    args = parser.parse_args()
+    package, edits = SCOPES[args.scope]
+    src = Path("crates", package, "src")
+    for path, old, new, name in edits:
+        if (ROOT / src / path).read_text().count(old) != 1:
+            raise SystemExit(f"Expected one occurrence in {path} of {old!r}")
+        if args.list:
+            print(f"{path}: {old!r} -> {new!r}   {name}")
+    if args.list:
+        return
+
+    deadline = None if args.prepare else time.monotonic() + 300
+    names = sorted({name for _, _, _, name in edits})
+    with checkout(args.scope) as tree:
+        files = subprocess.check_output(["git", "ls-files", "-z"], cwd=ROOT)
+        targets = {src / path for path, *_ in edits}
+        for raw in files.split(b"\0"):
+            if raw:
+                path = Path(os.fsdecode(raw))
+                (tree / path).parent.mkdir(parents=True, exist_ok=True)
+                # Keep dependency mtimes for Cargo. Refresh every file under
+                # test in case a previous run stopped with an edit compiled.
+                if path in targets:
+                    if (ROOT / path).is_symlink():
+                        raise SystemExit(f"Refusing to edit a symbolic link: {path}")
+                    shutil.copy(ROOT / path, tree / path)
+                else:
+                    shutil.copy2(ROOT / path, tree / path, follow_symlinks=False)
+        run_tests(tree, package, names, deadline)
+        unit = "test" if len(names) == 1 else "tests"
+        print(f"Baseline passed ({len(names)} {unit})", flush=True)
+        if args.prepare:
+            return
+        misses = 0
+        for path, old, new, name in edits:
+            source = tree / src / path
+            original = source.read_text()
+            if original.count(old) != 1:
+                raise SystemExit(f"Source changed while copying {path}")
+            source.write_text(original.replace(old, new))
+            caught = run_tests(tree, package, [name], deadline, mutant=True)
+            source.write_text(original)
+            misses += not caught
+            print("Caught" if caught else "Missed", path, repr(old), name, flush=True)
+        run_tests(tree, package, names, deadline)
+        print(f"Restored tests passed. Caught {len(edits) - misses} of {len(edits)} faults.")
+        if misses:
+            raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    try:
+        main()
+    except KeyboardInterrupt:
+        raise SystemExit("Interrupted. The mutation run is incomplete.")
+    except subprocess.TimeoutExpired:
+        raise SystemExit("Inconclusive after five minutes. Use --prepare to warm the build.")
