@@ -23383,17 +23383,36 @@ esac
 
         // Split side-pane Codex layout with a prior usage limit in Main history.
         rep.screen = VtScreen::new(24, 150, 0);
-        let split_rows = [
-            "  Main                                                                    │  Side thread",
-            "                                                                          │",
-            "■ You've hit your usage limit. Upgrade to Pro, visit https://chatgpt.com  │  Reviewing files",
-            "  to purchase more credits or try again at 3:00 PM.                       │",
-            "                                                                          │",
-            "› Ask Codex to do anything                                                │",
-            "──────────────────────────────────────────────────────────────────────────│",
-            "  GPT-6.3 Astra max · /Users/dev/work/project                             │",
-            "  ← for agents · ? for shortcuts                                          │",
+        let left_rows = [
+            "• Finished the example build",
+            "",
+            "■ You've hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase",
+            "more credits or try again at Dec 17th, 2026 8:30 AM.",
+            "",
+            "› Ask Codex to do anything",
+            "",
+            "  GPT-6.3 Astra max · /Users/dev/work/project · Main [default]",
+            "  ← for agents · ? for shortcuts · ⌃/ for side",
         ];
+        let right_rows = [
+            "  Worked for 5s",
+            "",
+            "",
+            "",
+            "",
+            "›",
+            "",
+            "  GPT-6.3 Astra max · /Users/dev/work/project · Side",
+            "",
+        ];
+        let split_rows: Vec<String> = left_rows
+            .iter()
+            .zip(right_rows.iter())
+            .map(|(l, r)| {
+                let pad = 96usize.saturating_sub(l.chars().count());
+                format!("{l}{:pad$}│{r}", "")
+            })
+            .collect();
         let payload = split_rows.join("\r\n");
         rep.draw(payload.as_bytes());
         assert_eq!(
