@@ -29,13 +29,6 @@ const PROJECTS: [&str; 8] = [
 
 type Case = (String, Option<&'static str>);
 
-// Match the terminal's history labels. A draft being scored never enters history.
-fn learn(index: &mut Index, prompt: &str) {
-    if let Some(name) = index.named(prompt).map(String::from) {
-        index.add_history(&name, prompt);
-    }
-}
-
 fn workload() -> (Index, Vec<Case>) {
     let others = ["api", "docs", "test"]
         .into_iter()
@@ -109,7 +102,7 @@ fn workload() -> (Index, Vec<Case>) {
         }
     }
     for prompt in history {
-        learn(&mut index, &prompt);
+        index.learn_named(&prompt);
     }
     (index, cases)
 }
@@ -206,7 +199,7 @@ fn prompts() -> Report {
             }
         }
         for prompt in catalog.history {
-            learn(&mut index, &prompt);
+            index.learn_named(&prompt);
         }
         for (group, drafts) in catalog.groups {
             for (prompt, target) in drafts {

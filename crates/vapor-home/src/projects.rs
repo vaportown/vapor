@@ -52,13 +52,17 @@ fn name(project: &ProjectMatch) -> &str {
         .unwrap_or_default()
 }
 
+fn names_index(projects: &[ProjectMatch]) -> Index {
+    Index::new(projects.iter().map(|p| name(p).to_owned()))
+}
+
 // Rebuild from names so removed files leave no evidence. A missing checkout
 // could share a word with any other checkout, invalidating its apparent match.
 fn scan(
     roots: &[ProjectMatch],
     mut read: impl FnMut(&ProjectMatch, &mut Index) -> bool,
 ) -> Option<Index> {
-    let mut index = Index::new(roots.iter().map(|p| name(p).to_owned()));
+    let mut index = names_index(roots);
     for project in roots {
         if !read(project, &mut index) {
             return None;
@@ -93,7 +97,7 @@ impl Catalog {
     pub(crate) fn names(&mut self, projects: &[ProjectMatch]) {
         if projects != self.projects {
             self.projects = projects.to_vec();
-            self.index = Index::new(projects.iter().map(|p| name(p).to_owned()));
+            self.index = names_index(projects);
             self.pending = Arc::default();
             self.history.clear();
             self.last = None;
@@ -167,9 +171,7 @@ impl Catalog {
             self.history = history.for_projects().map(String::from).collect();
             self.index.clear_history();
             for prompt in &self.history {
-                if let Some(name) = self.index.named(prompt).map(String::from) {
-                    self.index.add_history(&name, prompt);
-                }
+                self.index.learn_named(prompt);
             }
         }
     }

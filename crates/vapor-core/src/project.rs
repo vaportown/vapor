@@ -68,14 +68,33 @@ impl Index {
         index
     }
 
+    #[inline(never)]
+    fn owner(&self, word: &str) -> Option<Owner> {
+        self.by_name.get(word).copied()
+    }
+
+    // A spaced name with two different spellings is ambiguous.
+    #[inline(never)]
+    fn compound(&self, first: &str, second: &str) -> Result<Option<&'static str>, ()> {
+        let mut names = ["-", "_"]
+            .into_iter()
+            .filter(|sep| self.owner(&format!("{first}{sep}{second}")).is_some());
+        let sep = names.next();
+        if names.next().is_some() {
+            Err(())
+        } else {
+            Ok(sep)
+        }
+    }
+
     fn project(&self, name: &str) -> Option<usize> {
         // Short names require an explicit repository label. They can
         // disprove the uniqueness of a path but never win on context.
         if name.len() < 4 {
             return None;
         }
-        match self.by_name.get(&name.to_ascii_lowercase())? {
-            Owner::One(id) => Some(*id),
+        match self.owner(&name.to_ascii_lowercase())? {
+            Owner::One(id) => Some(id),
             Owner::Shared => None,
         }
     }
@@ -89,7 +108,17 @@ impl Index {
 
     /// A label comes from the work done, never the frequency of starts in a folder.
     pub fn add_history(&mut self, name: &str, prompt: &str) {
-        let Some(id) = self.project(name) else { return };
+        if let Some(id) = self.project(name) {
+            self.learn(Some(id), prompt);
+        }
+    }
+
+    /// Parse a prior request once when the draft itself supplies its label.
+    pub fn learn_named(&mut self, prompt: &str) {
+        self.learn(None, prompt);
+    }
+
+    fn learn(&mut self, label: Option<usize>, prompt: &str) {
         if self.requests >= HISTORY || prompt.len() > PROMPT_BYTES {
             return;
         }
@@ -99,12 +128,13 @@ impl Index {
         let Some((target, words)) = self.parse(&text) else {
             return;
         };
-        if target.is_some_and(|other| other != id) {
+        let Some(id) = label.or(target) else { return };
+        if self.names[id].len() < 4 || target.is_some_and(|other| other != id) {
             return;
         }
         self.requests += 1;
         let mut previous = None;
-        for term in terms(words.into_iter()) {
+        for term in words.into_iter().flat_map(terms) {
             record(&mut self.history, term, id);
             record_pair(&mut self.history_pairs, previous, term);
             previous = Some(term);
@@ -121,7 +151,7 @@ impl Index {
         let mut text = String::with_capacity(path.len());
         split_case(path, &mut text);
         let mut previous = None;
-        for term in terms(std::iter::once(text.as_str())) {
+        for term in terms(&text) {
             if let Some(id) = id {
                 record_pair(&mut self.path_pairs, previous, term);
                 previous = Some(term);
@@ -172,14 +202,14 @@ impl Index {
             expanded.push(' ');
             split_case(token, &mut expanded);
         }
-        let mut recent = std::collections::VecDeque::new();
+        let mut recent = [None; 4];
         let mut winner = None;
-        for word in terms(std::iter::once(expanded.as_str())) {
+        for word in terms(&expanded) {
             let Some(&Owner::One(id)) = self.paths.get(word) else {
                 continue;
             };
             let known = self.history.get(word) == Some(&Owner::One(id));
-            for &(other, owner, seen) in &recent {
+            for &(other, owner, seen) in recent.iter().flatten() {
                 if owner == id && other != word && (known || seen) {
                     let key = pair(other, word);
                     if self.path_pairs.contains(&key) || self.history_pairs.contains(&key) {
@@ -191,10 +221,8 @@ impl Index {
                 }
             }
             // Limit work per word even on a long list of file names.
-            if recent.len() == 4 {
-                recent.pop_front();
-            }
-            recent.push_back((word, id, known));
+            recent.rotate_right(1);
+            recent[0] = Some((word, id, known));
         }
         Some(&self.names[winner?])
     }
@@ -225,23 +253,17 @@ impl Index {
                 if joined && !repository(second) {
                     return None;
                 }
-                let mut matches = ["-", "_"]
-                    .into_iter()
-                    .filter(|sep| self.by_name.contains_key(&format!("{first}{sep}{second}")));
-                if let Some(sep) = matches.next() {
-                    if matches.next().is_some()
-                        || self.by_name.contains_key(first)
-                        || self.by_name.contains_key(second)
-                    {
+                if let Some(sep) = self.compound(first, second).ok()? {
+                    if self.owner(first).is_some() || self.owner(second).is_some() {
                         return None;
                     }
                     joins = true;
                     text.replace_range(start - 1..start, sep);
                 } else if left == 0
-                    && self.by_name.contains_key(first)
+                    && self.owner(first).is_some()
                     && !ordinary(first)
                     && !repository(second)
-                    && !self.by_name.contains_key(second)
+                    && self.owner(second).is_none()
                 {
                     // A longer product name may start with a known name.
                     return None;
@@ -285,22 +307,16 @@ impl Index {
                 let prev = words.last().copied().unwrap_or_default();
                 if (matches!(prev, "this" | "current" | "same")
                     && (repository(word)
-                        || matches!(
+                        || has(
+                            "folder directory app application site workspace checkout",
                             word,
-                            "folder"
-                                | "directory"
-                                | "app"
-                                | "application"
-                                | "site"
-                                | "workspace"
-                                | "checkout"
                         ))
                     && (word != "project"
                         || prev != "this"
                         || mentioned.is_none()
                         || words.ends_with(&["in", "this"])))
                     || (word == "here"
-                        && (matches!(prev, "stay" | "work" | "remain" | "edit" | "change")
+                        && (has("stay work remain edit change", prev)
                             || (mentioned
                                 .is_some_and(|at| at >= sentence && words.len() - at <= 6)
                                 && !words[sentence..].contains(&"show"))))
@@ -316,7 +332,7 @@ impl Index {
                     return None;
                 }
                 let Some(name) = mention(word) else { continue };
-                if self.by_name.contains_key(name) {
+                if self.owner(name).is_some() {
                     mentioned = Some(words.len());
                 }
                 header |= raw.ends_with(':') && words.is_empty();
@@ -332,7 +348,7 @@ impl Index {
         let mut intended = false;
         let mut competing = false;
         for (i, &word) in words.iter().enumerate() {
-            let Some(owner) = self.by_name.get(word) else {
+            let Some(owner) = self.owner(word) else {
                 continue;
             };
             let before = &words[..i];
@@ -340,7 +356,7 @@ impl Index {
             let prev = before.last().copied().unwrap_or_default();
             let next = after.first().copied().unwrap_or_default();
             let labeled = (repository(prev)
-                && !matches!(before, [.., name, _] if self.by_name.contains_key(*name)))
+                && !matches!(before, [.., name, _] if self.owner(name).is_some()))
                 || matches!(before, [.., "cd", "into" | "to"])
                 || (!ordinary(word)
                     && matches!(
@@ -349,9 +365,9 @@ impl Index {
                     ))
                 // "Please review project changes" is a request to review.
                 // "In the review project" names a checkout.
-                || (repository(next) && (!ACTION.contains(&word)
-                    || matches!(prev, "the" | "in" | "on" | "into")
-                    || ACTION.contains(&prev)))
+                || (repository(next) && (!has(ACTION, word)
+                    || has("the in on into", prev)
+                    || has(ACTION, prev)))
                 || matches!(
                     before,
                     [.., "project" | "repo" | "directory", "named" | "called"]
@@ -359,7 +375,7 @@ impl Index {
             let heading = header && i == 0 && word.len() >= 3;
             // A repository label following a name is part of that name,
             // even if there is also a checkout called "repo".
-            if repository(word) && self.by_name.contains_key(prev) {
+            if repository(word) && self.owner(prev).is_some() {
                 continue;
             }
             // An ordinary noun or imperative such as "review" has to be
@@ -367,22 +383,19 @@ impl Index {
             if !labeled && (ordinary(word) || (word.len() < 4 && !heading)) {
                 // A verb at the start of the request or a noun like
                 // "the cache" need not veto a specific project elsewhere.
-                if !ACTION.contains(&word) && !REFERENCE.contains(&word) && word != "work" {
+                if !has(ACTION, word) && !has(REFERENCE, word) && word != "work" {
                     competing |= competing_destination(before);
                 }
                 competing |=
                     matches!(prev, "&" | "+") || (matches!(prev, "and" | "or") && after.is_empty());
                 continue;
             }
-            let Owner::One(id) = *owner else { return None };
+            let Owner::One(id) = owner else { return None };
             if target.is_some_and(|old| old != id) {
                 return None;
             }
             // "orchard ios" can mean a different checkout than "orchard".
-            if !next.is_empty()
-                && (self.by_name.contains_key(&format!("{word}-{next}"))
-                    || self.by_name.contains_key(&format!("{word}_{next}")))
-            {
+            if !next.is_empty() && self.compound(word, next).ok()?.is_some() {
                 return None;
             }
             target = Some(id);
@@ -405,20 +418,20 @@ impl Index {
             // repo" even though bare "docs" cannot select the checkout.
             let cancelled = words.iter().enumerate().any(|(i, word)| {
                 word.eq_ignore_ascii_case(&self.names[id])
-                    && (matches!(
-                        words.get(i + 1),
-                        Some(&("vs" | "versus" | "alone" | "unchanged" | "untouched"))
-                    ) || words[starts[i]..i]
-                        .iter()
-                        .rev()
-                        .take(10)
-                        .any(|w| NEGATION.contains(w)))
+                    && (words
+                        .get(i + 1)
+                        .is_some_and(|next| has("vs versus alone unchanged untouched", next))
+                        || words[starts[i]..i]
+                            .iter()
+                            .rev()
+                            .take(10)
+                            .any(|w| has(NEGATION, w)))
             });
             return (intended && !cancelled).then_some((target, words));
         }
         if words
             .iter()
-            .any(|w| REFERENCE.contains(w) || NEGATION.contains(w) || *w == "here")
+            .any(|w| has(REFERENCE, w) || has(NEGATION, w) || *w == "here")
             || words.windows(2).any(comparison)
         {
             return None;
@@ -434,25 +447,12 @@ fn invisible(c: char) -> bool {
 
 fn pasted(line: &str) -> bool {
     line.starts_with(['>', '$', '#', '{', '['])
-        || matches!(
-            line.split_whitespace().next(),
-            Some(
-                "git"
-                    | "npm"
-                    | "pnpm"
-                    | "yarn"
-                    | "cargo"
-                    | "brew"
-                    | "curl"
-                    | "wget"
-                    | "traceback"
-                    | "error:"
-                    | "warning:"
-                    | "fatal:"
-                    | "info:"
-                    | "debug:"
+        || line.split_whitespace().next().is_some_and(|first| {
+            has(
+                "git npm pnpm yarn cargo brew curl wget traceback error: warning: fatal: info: debug:",
+                first,
             )
-        )
+        })
         || (line.starts_with(|c: char| c.is_ascii_digit())
             && line
                 .split_whitespace()
@@ -472,197 +472,53 @@ fn mention(word: &str) -> Option<&str> {
     (!rest.contains(['@', '/', '\\', ':', '='])).then_some(rest)
 }
 
+// One string per list avoids a pointer and a relocation per word in the
+// release image. All separators are ordinary spaces.
+#[inline(never)]
+fn has(list: &str, word: &str) -> bool {
+    list.as_bytes()
+        .split(|b| *b == b' ')
+        .any(|entry| entry == word.as_bytes())
+}
+
 // A mention used as an example, a source, or a tool should not move the draft.
-const NEGATION: &[&str] = &[
-    "not", "never", "don't", "don’t", "dont", "avoid", "without", "except", "instead", "ignore",
-    "skip", "leave", "exclude",
-];
-const REFERENCE: &[&str] = &[
-    "leave",
-    "compare",
-    "vs",
-    "versus",
-    "unlike",
-    "reminds",
-    "run",
-    "install",
-    "using",
-    "use",
-    "via",
-    "from",
-    "match",
-    "copy",
-    "about",
-    "link",
-    "links",
-    "linking",
-    "linked",
-    "pointing",
-    "call",
-    "calls",
-    "calling",
-    "redirect",
-    "reference",
-    "example",
-    "examples",
-    "e.g",
-    "mirror",
-    "dependency",
-    "dependencies",
-    "compatible",
-    "upgrade",
-    "bump",
-    "mention",
-    "point",
-    "support",
-    "shortcut",
-    "bindings",
-    "screenshot",
-    "url",
-    "task",
-    "badge",
-    "see",
-];
-const COMMON: &[&str] = &[
-    "monday",
-    "tuesday",
-    "wednesday",
-    "thursday",
-    "friday",
-    "saturday",
-    "sunday",
-    "devtools",
-    "screenshots",
-    "workers",
-    "plan",
-    "sync",
-    "journal",
-    "rust",
-    "swift",
-    "python",
-    "java",
-    "kotlin",
-    "ruby",
-    "typescript",
-    "javascript",
-    "golang",
-    "test",
-    "tests",
-    "docs",
-    "news",
-    "build",
-    "server",
-    "client",
-    "home",
-    "tools",
-    "browser",
-    "code",
-    "work",
-    "website",
-    "site",
-    "data",
-    "local",
-    "main",
-    "model",
-    "script",
-    "images",
-    "files",
-    "api",
-    "web",
-    "app",
-    "db",
-    "log",
-    "logs",
-    "check",
-    "help",
-    "review",
-    "install",
-    "release",
-    "search",
-    "store",
-    "archive",
-    "cache",
-    "dashboard",
-    "agent",
-    "session",
-    "stack",
-    "readme",
-    "canvas",
-    "shell",
-    "cloud",
-    "mobile",
-    "repo",
-    "notes",
-    "apps",
-    "project",
-    "version",
-    "update",
-    "debug",
-    "run",
-    "config",
-    "settings",
-    "editor",
-    "terminal",
-    "design",
-    "support",
-    "example",
-    "link",
-    "cli",
-    "ui",
-    "dev",
-];
-const ACTION: &[&str] = &[
-    "fix",
-    "update",
-    "edit",
-    "check",
-    "open",
-    "change",
-    "repair",
-    "improve",
-    "review",
-    "restore",
-    "debug",
-    "ship",
-    "refactor",
-    "rebuild",
-    "rename",
-    "investigate",
-    "maintain",
-    "patch",
-    "redesign",
-    "package",
-    "build",
-    "tackle",
-];
+const NEGATION: &str =
+    "not never don't don’t dont avoid without except instead ignore skip leave exclude";
+const REFERENCE: &str = "leave compare vs versus unlike reminds run install using use via from match copy about \
+    link links linking linked pointing call calls calling redirect reference example \
+    examples e.g mirror dependency dependencies compatible upgrade bump mention point \
+    support shortcut bindings screenshot url task badge see";
+const COMMON: &str = "monday tuesday wednesday thursday friday saturday sunday devtools screenshots workers \
+    plan sync journal rust swift python java kotlin ruby typescript javascript golang test \
+    tests docs news build server client home tools browser code work website site data \
+    local main model script images files api web app db log logs check help review install \
+    release search store archive cache dashboard agent session stack readme canvas shell \
+    cloud mobile repo notes apps project version update debug run config settings editor \
+    terminal design support example link cli ui dev";
+const ACTION: &str = "fix update edit check open change repair improve review restore debug ship refactor \
+    rebuild rename investigate maintain patch redesign package build tackle";
 
 fn repository(word: &str) -> bool {
-    matches!(word, "repo" | "repository" | "project" | "checkout")
+    has("repo repository project checkout", word)
 }
 
 // "In docs" identifies a possible checkout. "Run the test suite" does not.
 fn competing_destination(before: &[&str]) -> bool {
     before.is_empty()
-        || before.last().is_some_and(|word| ACTION.contains(word))
+        || before.last().is_some_and(|word| has(ACTION, word))
         || matches!(
             before.strip_suffix(&["the"]).unwrap_or(before).last(),
-            Some(&("in" | "into" | "on" | "at" | "to" | "for" | "from" | "and" | "or"))
+            Some(word) if has("in into on at to for from and or", word)
         )
 }
 
 fn ordinary(word: &str) -> bool {
-    COMMON.contains(&word) || ACTION.contains(&word) || STOP.contains(&word)
+    has(STOP, word) || has(ACTION, word) || has(COMMON, word)
 }
 
 fn comparison(pair: &[&str]) -> bool {
-    matches!(
-        pair,
-        ["look" | "work" | "looks" | "works", "like"]
-            | [
-                "like",
-                "the" | "how" | "that" | "those" | "this" | "our" | "their"
-            ]
-    )
+    matches!(pair, [verb, "like"] if has("look work looks works", verb))
+        || matches!(pair, ["like", item] if has("the how that those this our their", item))
 }
 
 fn direct(before: &[&str], after: &[&str], labeled: bool) -> bool {
@@ -672,55 +528,27 @@ fn direct(before: &[&str], after: &[&str], labeled: bool) -> bool {
         .strip_suffix(&["the"])
         .unwrap_or(before)
         .last()
-        .copied();
+        .copied()
+        .unwrap_or_default();
     let wish = before.ends_with(&["i'd", "like"]) || before.ends_with(&["i’d", "like"]);
     let references = before.strip_suffix(&["see", "why"]).unwrap_or(before);
-    if references
-        .iter()
-        .rev()
-        .take(12)
-        .any(|w| REFERENCE.contains(w))
+    if references.iter().rev().take(12).any(|w| has(REFERENCE, w))
         || before.windows(2).rev().take(10).any(comparison)
         || before.ends_with(&["how", "to", "open"])
         || (last == "for"
-            && before.iter().rev().take(4).any(|word| {
-                matches!(
-                    *word,
-                    "docs" | "documentation" | "integration" | "client" | "plugin"
-                )
-            }))
-        || matches!(
+            && before
+                .iter()
+                .rev()
+                .take(4)
+                .any(|word| has("docs documentation integration client plugin", word)))
+        || has(
+            "in about sent said asked wrote suggested reported told",
             next,
-            "in" | "about"
-                | "sent"
-                | "said"
-                | "asked"
-                | "wrote"
-                | "suggested"
-                | "reported"
-                | "told"
         )
-        || (!wish
-            && matches!(
-                action,
-                Some("like" | "of" | "as" | "than" | "with" | "against")
-            ))
-        || matches!(
+        || (!wish && has("like of as than with against", action))
+        || has(
+            "link links reference example url integration dependency android ios macos windows adapter importer plugin",
             next,
-            "link"
-                | "links"
-                | "reference"
-                | "example"
-                | "url"
-                | "integration"
-                | "dependency"
-                | "android"
-                | "ios"
-                | "macos"
-                | "windows"
-                | "adapter"
-                | "importer"
-                | "plugin"
         )
         || after.starts_with(&["as", "a", "reference"])
     {
@@ -728,23 +556,20 @@ fn direct(before: &[&str], after: &[&str], labeled: bool) -> bool {
     }
     labeled
         || wish
-        || (before.is_empty() && !matches!(next, "" | "a" | "the" | "our" | "this" | "that"))
-        || matches!(action, Some("in" | "on" | "at" | "inside"))
+        || (before.is_empty() && !next.is_empty() && !has("a the our this that", next))
+        || has("in on at inside", action)
         || before.ends_with(&["check", "out"])
         || (last == "need" && next == "to")
-        || matches!(next, "should" | "needs" | "must")
-        || action.is_some_and(|w| ACTION.contains(&w))
+        || has("should needs must", next)
+        || has(ACTION, action)
         || (last == "to"
             && before
                 .iter()
                 .rev()
                 .take(7)
-                .any(|w| matches!(*w, "add" | "back" | "switch" | "return" | "move")))
+                .any(|w| has("add back switch return move", w)))
         || (before.len() < 16
-            && (matches!(
-                last,
-                "for" | "make" | "does" | "is" | "think" | "how" | "why"
-            ) || matches!(next, "is" | "has" | "does" | "was" | "had")))
+            && (has("for make does is think how why", last) || has("is has does was had", next)))
 }
 
 fn split_case(text: &str, result: &mut String) {
@@ -775,20 +600,12 @@ fn record_pair(pairs: &mut HashSet<String>, previous: Option<&str>, term: &str) 
     }
 }
 
-const STOP: &[&str] = &[
-    "this", "that", "from", "with", "them", "they", "here", "what", "when", "only", "need", "want",
-    "please", "make", "file", "project", "readme", "html", "source", "page",
-];
+const STOP: &str = "this that from with them they here what when only need want please make file project \
+    readme html source page";
 
-fn terms<'a>(words: impl Iterator<Item = &'a str>) -> impl Iterator<Item = &'a str> {
-    words
-        .flat_map(|word| word.split(|c: char| !c.is_alphabetic()))
-        .filter(|w| {
-            (4..=32).contains(&w.len())
-                && !STOP.contains(w)
-                && !COMMON.contains(w)
-                && !ACTION.contains(w)
-        })
+fn terms(word: &str) -> impl Iterator<Item = &str> {
+    word.split(|c: char| !c.is_alphabetic())
+        .filter(|w| (4..=32).contains(&w.len()) && !ordinary(w))
 }
 
 fn record(map: &mut HashMap<String, Owner>, word: &str, id: usize) {
