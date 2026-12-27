@@ -64,6 +64,33 @@ fn only_the_folder_follows_the_words() {
 
 // [prompt.choice]
 #[test]
+fn an_overridden_project_never_becomes_a_history_hint() {
+    let mut t = fresh();
+    t.paste("fix orchard.test fruit tray");
+    t.press("esc enter");
+    sent(&t, API, false);
+    t.reply(HomeReply::Started { id: "a".into() });
+    t.restart(None);
+    assert_eq!(t.prompt.history.for_projects().count(), 0);
+    assert_eq!(
+        t.prompt.history.older(""),
+        Some("fix orchard.test fruit tray")
+    );
+    t.prompt.history.edited();
+    enable(&mut t);
+    t.paste("fix orchard.test plum selector");
+    t.press("enter");
+    sent(&t, ORCHARD, true);
+    t.reply(HomeReply::Started { id: "b".into() });
+    t.restart(None);
+    assert_eq!(
+        t.prompt.history.for_projects().collect::<Vec<_>>(),
+        ["fix orchard.test plum selector"]
+    );
+}
+
+// [prompt.choice]
+#[test]
 fn esc_or_a_tap_keeps_the_previous_folder_for_this_prompt() {
     for tap in [false, true] {
         let mut t = fresh();
@@ -137,7 +164,11 @@ fn interrupted_starts_keep_the_project_and_key_until_the_person_changes_folder()
     t.press("enter");
     sent(&t, ORCHARD, true);
     let mut saved = t.prompt.save();
-    saved["pending"][0]["choice"]["folder"] = json!(SITE);
+    assert!(
+        saved.get("pending").is_none(),
+        "an older screen would start it without checking trust"
+    );
+    saved["project_queue"][0]["choice"]["folder"] = json!(SITE);
     assert!(resume(&saved).is_none(), "damaged folder and project pair");
     t.restart(None);
     assert_eq!(t.sent[1], t.sent[0]);
@@ -207,7 +238,10 @@ fn a_restart_keeps_the_inherited_project_until_new_words_select_another() {
             identity: "second".into(),
         });
     t.prompt.changed(&t.home, &t.cx);
-    assert_eq!(t.prompt.history.sent().next(), Some("fix orchard.test"));
+    assert_eq!(
+        t.prompt.history.for_projects().next(),
+        Some("fix orchard.test")
+    );
     assert_eq!(folder(&t), ORCHARD);
     t.paste("fix willow.test");
     assert_eq!(folder(&t), "/src/willow.test");

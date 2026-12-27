@@ -17,6 +17,9 @@ CREATE TABLE IF NOT EXISTS landings (
     -- Whether to queue the merge once the required checks pass. A zero
     -- from 0.7.85 overrides both person_merge and the sessions' wants_merge.
     merge INTEGER NOT NULL CHECK(merge IN (0, 1)),
+    -- A merge requires both fields to match the current pull request.
+    reviewed_head TEXT,
+    reviewed_base TEXT,
     -- The wire name of the phase. Not checked here, so a later build can add one.
     phase TEXT NOT NULL,
     -- The head commit the checks were last read for.

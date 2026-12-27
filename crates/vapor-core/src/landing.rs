@@ -602,6 +602,10 @@ pub struct LandingState {
     /// including a move back to a branch that failed earlier.
     #[serde(default)]
     retargets: u64,
+    /// Number of completed forge observations, even when the result is
+    /// unchanged. A waiter can distinguish a stored pass from a fresh one.
+    #[serde(default)]
+    pub observations: u64,
     /// The head on the first observation of a merge. Older cancellations
     /// could leave the queued commit in `head_sha`, so never infer this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -673,6 +677,7 @@ impl LandingState {
             head_sha: String::new(),
             base_ref: String::new(),
             retargets: 0,
+            observations: 0,
             merged_head: None,
             merge_commit: None,
             sha_since: now,
@@ -891,6 +896,7 @@ impl LandingState {
         // [land.commit] A retarget can change every required check without
         // changing the commit. Preserve the evidence on a legacy watch until
         // the first observation establishes its base.
+        self.observations = self.observations.saturating_add(1);
         let moved = !self.base_ref.is_empty() && pr.base_ref != self.base_ref;
         if moved {
             self.retargets = self.retargets.saturating_add(1);

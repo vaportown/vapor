@@ -221,6 +221,41 @@ proptest! {
     }
 }
 
+// [prompt.choice]
+#[test]
+fn short_and_common_destinations_can_veto_another_project() {
+    let mut index = Index::new(["Orchard", "lake.page", "api", "docs", "test"].map(String::from));
+    index.add_path("Orchard", "src/fruit-tray.rs");
+    index.add_history("Orchard", "Fix Orchard fruit tray");
+    for prompt in [
+        "Fix the Orchard integration in api",
+        "Fix the Orchard integration in this app",
+        "Fix the Orchard integration in the current application",
+        "Change api to call lake.page",
+        "Update docs to mention lake.page",
+        "In the docs, mention Orchard",
+        "Fix Orchard and API",
+        "Move the fruit tray into api",
+        "Fix the fruit tray in docs",
+        "Fix api",
+        "Refresh the link pointing to lake.page",
+        "Fix the badge linking to lake.page",
+        "Change the dashboard to call lake.page",
+        "Switch the app to using lake.page",
+        "Update the lake.page link",
+    ] {
+        assert_eq!(index.named(prompt), None, "{prompt}");
+        assert_eq!(index.find(prompt), None, "{prompt}");
+    }
+    assert_eq!(
+        index.find("Fix Orchard and run the test suite"),
+        Some("Orchard")
+    );
+    assert_eq!(index.find("Fix the api client in Orchard"), Some("Orchard"));
+    assert_eq!(index.find("Fix the fruit tray"), Some("Orchard"));
+}
+
+// [prompt.choice]
 #[test]
 fn a_collision_in_an_unselectable_project_rules_out_an_automatic_move() {
     let mut index = Index::new(["Orchard", "api", "site", "site"].map(String::from));
@@ -228,5 +263,9 @@ fn a_collision_in_an_unselectable_project_rules_out_an_automatic_move() {
     index.add_history("Orchard", "Fix Orchard fruit tray");
     assert_eq!(index.find("Adjust fruit tray"), Some("Orchard"));
     index.add_path("site", "src/fruit-tray.rs");
+    assert_eq!(index.find("Adjust fruit tray"), None);
+    let mut index = Index::new(["Orchard", "api"].map(String::from));
+    index.add_path("api", "src/fruit-tray.rs");
+    index.add_history("api", "Fix fruit tray");
     assert_eq!(index.find("Adjust fruit tray"), None);
 }

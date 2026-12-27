@@ -225,7 +225,9 @@ enum Ask {
 
 /// Only starts that the person already submitted can go out again after a restart.
 fn pending(saved: &Value) -> impl Iterator<Item = Ask> + '_ {
-    saved["pending"]
+    saved
+        .get("project_queue")
+        .unwrap_or(&saved["pending"])
         .as_array()
         .into_iter()
         .flatten()
@@ -1983,6 +1985,14 @@ impl Part for Prompt {
                 // bring back with it.
                 if start.from.is_none() {
                     self.history.started(&start.prompt);
+                    self.projects.names(&home.choices.projects);
+                    if start.choice.target == Target::Mission
+                        || !self
+                            .projects
+                            .named_destination(&start.prompt, start.choice.folder.as_deref())
+                    {
+                        self.history.exclude_from_projects(&start.prompt);
+                    }
                     self.projects.refresh(&self.history, &home.choices.projects);
                 }
                 if self.starting().is_none() && self.quiet_since(&start) {
@@ -2027,14 +2037,22 @@ impl Part for Prompt {
                 _ => None,
             })
             .collect();
+        // [prompt.start] A rollback must never turn an inferred start into
+        // an ordinary one. Keep the whole queue together to preserve order.
+        let key = if pending.iter().any(|start| start.route.is_some()) {
+            "project_queue"
+        } else {
+            "pending"
+        };
         let field = self.voice.kept(&self.field);
         json!({
             "from": self.from,
             "field": field.as_ref().unwrap_or(&self.field).save(),
             "history": self.history,
+            "project_exclusions": self.history.exclusions(),
             "pick": self.pick,
             "unsent": self.unsent,
-            "pending": pending,
+            (key): pending,
             "again": self.again,
             "came_from": self.came_from,
         })
@@ -2049,6 +2067,8 @@ impl Part for Prompt {
         self.field.restore(saved["field"].clone());
         self.origins = Origins::default();
         self.history = read(&saved["history"]);
+        self.history
+            .restore_exclusions(&saved["project_exclusions"]);
         self.pick = read(&saved["pick"]);
         self.keep_folder = !self.field.is_empty();
         self.from = read::<Option<String>>(&saved["from"]).filter(|_| !self.blank());

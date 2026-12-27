@@ -22,14 +22,17 @@ const PROJECTS: [&str; 8] = [
 type Case = (String, Option<&'static str>);
 
 fn workload() -> (Index, Vec<Case>) {
+    let others = ["api", "docs", "test"]
+        .into_iter()
+        .map(str::to_owned)
+        .chain((0..117).map(|id| format!("workspace-{id}")));
     let mut index = Index::new(
         PROJECTS
             .into_iter()
             .map(str::to_owned)
-            .chain((0..120).map(|id| format!("workspace-{id}"))),
+            .chain(others.clone()),
     );
-    for id in 0..120 {
-        let name = format!("workspace-{id}");
+    for name in others {
         for file in 0..650 {
             index.add_path(
                 &name,
@@ -78,6 +81,13 @@ fn workload() -> (Index, Vec<Case>) {
             format!("Enlarge the {item} in the gallery"),
             format!("Look at the {detail} again"),
             format!("Add a link to https://{name}/guide"),
+            format!("Fix the {name} integration in api"),
+            format!("Fix the {name} integration in this app"),
+            format!("Change api to call {name}"),
+            format!("Update docs to mention {name}"),
+            format!("Move the {item} and {detail} into api"),
+            format!("Fix the badge linking to {name}"),
+            format!("Update the {name} link"),
         ] {
             cases.push((input, None));
         }

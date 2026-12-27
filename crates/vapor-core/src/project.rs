@@ -45,13 +45,19 @@ impl Index {
             if id >= NAMES {
                 return Self::default();
             }
-            if name.len() < 4
-                || name.len() > 128
+            if name.len() > 128
                 || !name.starts_with(|c: char| c.is_ascii_alphabetic())
                 || !name
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
             {
+                continue;
+            }
+            // Keep short names as conflicts, never as destinations or labels.
+            if name.len() < 4 {
+                index
+                    .by_name
+                    .insert(name.to_ascii_lowercase(), Owner::Shared);
                 continue;
             }
             index
@@ -198,7 +204,17 @@ impl Index {
                     .unwrap_or(word);
                 let prev = words.last().copied().unwrap_or_default();
                 if (matches!(prev, "this" | "current")
-                    && (repository(word) || matches!(word, "folder" | "directory"))
+                    && (repository(word)
+                        || matches!(
+                            word,
+                            "folder"
+                                | "directory"
+                                | "app"
+                                | "application"
+                                | "site"
+                                | "workspace"
+                                | "checkout"
+                        ))
                     && (target.is_none()
                         || word != "project"
                         || prev == "current"
@@ -223,14 +239,18 @@ impl Index {
                 {
                     return None;
                 }
-                if let Some(owner) = self.by_name.get(name)
-                    && (!COMMON.contains(&name) || repository(prev))
-                {
-                    let Owner::One(id) = *owner else { return None };
-                    if target.is_some_and(|old| old != id) {
-                        return None;
+                if let Some(owner) = self.by_name.get(name) {
+                    if (name.len() < 4 || COMMON.contains(&name)) && !repository(prev) {
+                        if competing_destination(&words) {
+                            return None;
+                        }
+                    } else {
+                        let Owner::One(id) = *owner else { return None };
+                        if target.is_some_and(|old| old != id) {
+                            return None;
+                        }
+                        target = Some(id);
                     }
-                    target = Some(id);
                 }
                 words.push(name);
             }
@@ -335,6 +355,12 @@ const REFERENCE: &[&str] = &[
     "about",
     "link",
     "links",
+    "linking",
+    "linked",
+    "pointing",
+    "call",
+    "calls",
+    "calling",
     "redirect",
     "reference",
     "example",
@@ -355,6 +381,16 @@ fn repository(word: &str) -> bool {
     matches!(word, "repo" | "repository" | "project")
 }
 
+// "In docs" identifies a possible checkout. "Run the test suite" does not.
+fn competing_destination(before: &[&str]) -> bool {
+    before.is_empty()
+        || before.last().is_some_and(|word| ACTION.contains(word))
+        || matches!(
+            before.strip_suffix(&["the"]).unwrap_or(before).last(),
+            Some(&("in" | "into" | "on" | "at" | "to" | "for" | "from" | "and" | "or"))
+        )
+}
+
 fn direct(name: &str, before: &[&str], next: &str) -> bool {
     let last = before.last().copied().unwrap_or_default();
     let action = before
@@ -364,6 +400,7 @@ fn direct(name: &str, before: &[&str], next: &str) -> bool {
         .copied();
     if before.iter().rev().take(4).any(|w| REFERENCE.contains(w))
         || matches!(action, Some("like" | "of" | "as" | "than"))
+        || matches!(next, "link" | "links" | "reference")
     {
         return false;
     }

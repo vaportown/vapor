@@ -650,7 +650,7 @@ fn registered(reply: &Value) -> String {
     let first = if landing["merge"] == false {
         if reply["created"] == false && forge.is_some() {
             format!(
-                "vapord is watching {url}. It queues no merge. After approval, use `vapor land --merge <url>` with the full URL of the reviewed change."
+                "vapord is watching {url}. It queues no merge. After review and approval, use `vapor land --merge <url> --head <commit> --base <branch>` with the full URL and commit ID."
             )
         } else {
             format!("vapord is watching {url}. It queues no merge.")
@@ -1292,7 +1292,7 @@ mod tests {
     fn a_repository_is_sent_in_lowercase_however_it_was_typed() {
         assert_eq!(
             plan("84 --repo VaporTown/Vapor").unwrap(),
-            land(Some(Target::Number(84)), Some("vaportown/vapor"), true)
+            land(Some(Target::Number(84)), Some("vaportown/vapor"), false)
         );
         assert_eq!(
             parse_url("https://github.com/VaporTown/Vapor/pull/84"),
@@ -1356,7 +1356,10 @@ mod tests {
                 "created": false, "landing": {"url": url, "merge": false}
             }));
             assert!(text.contains(url), "{text}");
-            assert!(text.contains("`vapor land --merge <url>`"), "{text}");
+            assert!(
+                text.contains("`vapor land --merge <url> --head <commit> --base <branch>`"),
+                "{text}"
+            );
             assert!(!text.contains("`vapor land --merge`"), "{text}");
         }
     }

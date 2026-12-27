@@ -112,9 +112,13 @@ impl Catalog {
             self.history.clear();
             self.last = None;
         }
-        if !projects.is_empty() && !history.sent().eq(self.history.iter().map(String::as_str)) {
+        if !projects.is_empty()
+            && !history
+                .for_projects()
+                .eq(self.history.iter().map(String::as_str))
+        {
             self.last = None;
-            self.history = history.sent().map(String::from).collect();
+            self.history = history.for_projects().map(String::from).collect();
             self.index.clear_history();
             for prompt in &self.history {
                 if let Some(name) = self.index.named(prompt).map(String::from) {
@@ -122,6 +126,15 @@ impl Catalog {
                 }
             }
         }
+    }
+
+    pub(crate) fn named_destination(&self, prompt: &str, folder: Option<&str>) -> bool {
+        let Some(target) = self.index.named(prompt) else {
+            return false;
+        };
+        self.projects
+            .iter()
+            .any(|p| name(p) == target && Some(p.folder.as_str()) == folder)
     }
 
     pub(crate) fn resolve(&mut self, text: &str) -> Option<ProjectMatch> {

@@ -1153,10 +1153,10 @@ const WAIT_POLL_MAX_MS: u64 = 15_000;
 struct WaiterLease {
     owner: crate::tokens::Writer,
     recipient: Option<Arc<LandingRecipient>>,
-    want_merge: bool,
+    review: Option<LandingReview>,
     expires_at: u64,
     stale_sha: Option<String>,
-    stale_base: Option<String>,
+    stale_poll: Option<u64>,
 }
 
 struct PendingNotify {
@@ -1418,7 +1418,7 @@ impl LandingNotes {
                 landing_id,
                 recipient,
                 ack_seq.min(entry.committed_seq),
-                existing.want_merge,
+                existing.review.is_some(),
             )
             .map_err(store_error)?;
         }
@@ -1889,14 +1889,7 @@ fn timeout_message(row: &LandingRow, waiting: bool) -> String {
         row.url
     );
     if row.merge {
-        let option = match MergeMethod::parse(&row.merge_method) {
-            Some(MergeMethod::Rebase) => "--merge --method rebase",
-            Some(MergeMethod::Merge) => "--merge --method merge",
-            _ => "--merge",
-        };
-        line.push_str(&format!(
-            " If you requested a merge and still have approval, replace `--no-merge` with `{option}`."
-        ));
+        line.push_str(" Check the destination, review the current commit, and confirm permission before requesting a merge.");
     }
     if line.len() > LINE_MAX || ghe_host_for_url(&row.url).is_err() {
         let label = &pr_labels(&row.repo, row.pr)[0];
@@ -2064,7 +2057,7 @@ fn merge_failed_line(label: &str, sha: &str, stopped: bool) -> String {
     let then = if stopped {
         "Vapor stopped watching after 24 hours. Run `vapor land --no-merge` to watch again."
     } else {
-        "Vapor keeps watching. Merge it yourself, or tell the person."
+        "Vapor keeps watching. Check the destination, review the current commit, and confirm permission before requesting a merge."
     };
     format!(
         "The checks passed on pull request {label} at commit {sha}, and the merge could not be queued. {then}"
@@ -2792,10 +2785,10 @@ impl DaemonState {
         let pre_head = pre_head.as_deref();
         let parsed_current = serde_json::from_str::<LandingState>(&row.state_json).ok();
         // A retarget can leave a passing result for this very same commit.
-        let stale_base = parsed_current
+        let stale_poll = parsed_current
             .as_ref()
             .filter(|state| state.base_ref != initial_view.base_ref)
-            .map(|state| state.base_ref.clone());
+            .map(|state| state.observations);
         let mut effective_watched_sha = target_sha.to_owned();
         let stale_sha = if created {
             explicit_expected
@@ -2892,10 +2885,13 @@ impl DaemonState {
             WaiterLease {
                 owner: writer.clone(),
                 recipient,
-                want_merge: req.merge,
+                review: req.merge.then_some(LandingReview {
+                    head: initial_view.head_sha,
+                    base: initial_view.base_ref,
+                }),
                 expires_at,
                 stale_sha: stale_sha.clone(),
-                stale_base,
+                stale_poll,
             },
         );
         notes.wake.notify_one();
@@ -2928,8 +2924,8 @@ impl DaemonState {
         db: &VaporStore,
         id: &str,
         stale_sha: Option<&str>,
-        stale_base: Option<&str>,
-        want_merge: bool,
+        stale_poll: Option<u64>,
+        review: Option<&LandingReview>,
     ) -> Result<(Option<(i32, String)>, LandingRecord), LandError> {
         let row = db
             .landing(id)
@@ -2999,25 +2995,28 @@ impl DaemonState {
             return Ok((Some((1, summary)), record));
         }
 
-        // Wait until the daemon has polled at least once on a non-stale commit.
-        if state.head_sha.is_empty()
-            || stale_sha.is_some_and(|old| state.head_sha == old)
-            || stale_base.is_some_and(|old| state.base_ref == old)
-        {
-            return Ok((None, record));
-        }
-
-        if want_merge && !row.merge && row.review.is_some() {
+        // Revocation or a different approval ends this particular request,
+        // even when the pull request moved back to its original branch.
+        let want_merge = review.is_some();
+        if want_merge && (!row.merge || row.review.as_ref() != review) {
             return Ok((
                 Some((
                     1,
                     format!(
-                        "Vapor is watching {repo}#{pr} without a merge request. Review the current destination and head before requesting another merge."
+                        "The merge approval for {repo}#{pr} changed. Review the current destination and head before requesting another merge."
                     ),
                 )),
                 record,
             ));
         }
+        // Wait until the daemon has polled at least once on a non-stale commit.
+        if state.head_sha.is_empty()
+            || stale_sha.is_some_and(|old| state.head_sha == old)
+            || stale_poll == Some(state.observations)
+        {
+            return Ok((None, record));
+        }
+
         let rerun = format!("vapor land --no-merge --wait {}", row.url);
 
         if state.phase == LandingPhase::Failed {
@@ -3113,18 +3112,6 @@ impl DaemonState {
 
         if state.phase == LandingPhase::Checking && state.required_ready {
             match core_detail {
-                "checks passed" if !row.merge => {
-                    return Ok((
-                        Some((
-                            1,
-                            format!(
-                                "Required checks passed on {repo}#{pr} ({sha}), and this landing is watch only so Vapor queued no merge. Run `vapor land --merge {} --wait` to merge it.",
-                                row.url
-                            ),
-                        )),
-                        record,
-                    ));
-                }
                 "draft" => {
                     return Ok((
                         Some((
@@ -3183,8 +3170,8 @@ impl DaemonState {
                 db,
                 id,
                 lease.stale_sha.as_deref(),
-                lease.stale_base.as_deref(),
-                lease.want_merge,
+                lease.stale_poll,
+                lease.review.as_ref(),
             )?;
             let (seq2, committing2) = notes.read_seq(id);
             if !committing2 && seq1 == seq2 {
@@ -3197,8 +3184,8 @@ impl DaemonState {
             db,
             id,
             lease.stale_sha.as_deref(),
-            lease.stale_base.as_deref(),
-            lease.want_merge,
+            lease.stale_poll,
+            lease.review.as_ref(),
         )?;
         Ok((outcome, seq, record))
     }
@@ -5516,6 +5503,8 @@ mod tests {
             "The checks passed on pull request vaportown/vapor#84 at commit 358e171, and the merge could not be queued. Vapor stopped watching after 24 hours. Run `vapor land --no-merge` to watch again."
         );
 
+        let line = merge_failed_line("org/repo#1", "aaaaaaa", false);
+        assert!(line.contains("review") && !line.contains("Merge it yourself"));
         // The longest of everything still fits, and gives up the path, then the
         // repository, as a stored line does.
         state.failed_check.as_mut().unwrap().name = "c".repeat(200);
@@ -6055,6 +6044,56 @@ mod tests {
         assert_eq!(h.forge.0.lock().unwrap().merges.len(), 1);
     }
 
+    // [land.commit] A -> B -> A on one commit can revoke a merge or
+    // produce a fresh passing result on the same branch as the stale one.
+    #[tokio::test]
+    async fn a_waiter_accepts_a_fresh_poll_when_the_base_moves_back() {
+        for merge in [false, true] {
+            let h = WaitHarness::new().await;
+            let t0 = DaemonState::now_secs();
+            let watch = serde_json::json!({"repo":"o/r","pr":7,"url":"","merge":false});
+            h.forge.update(|f| f.checks[0].bucket = Bucket::Pass);
+            let (status, registered) = h
+                .http(
+                    "POST",
+                    "/v1/landings",
+                    Some(WAIT_TOKEN),
+                    Some(watch.clone()),
+                )
+                .await;
+            assert_eq!(status, 200, "{registered}");
+            let id = registered["landing"]["id"].as_str().unwrap();
+            h.state.landing_tick(t0 + 1).await.unwrap();
+            h.forge.update(|f| f.pr.base_ref = "release".into());
+            let mut request = watch;
+            request["merge"] = merge.into();
+            request["upgrade_merge"] = merge.into();
+            let (status, joined) = h
+                .http("POST", "/v1/landings/wait", Some(WAIT_TOKEN), Some(request))
+                .await;
+            assert_eq!(status, 200, "{joined}");
+            let path = format!("/v1/landings/{id}/wait");
+            let wait = || {
+                h.http(
+                    "POST",
+                    &path,
+                    Some(WAIT_TOKEN),
+                    Some(serde_json::json!({
+                        "waiter_id": joined["waiter_id"], "timeout_ms": 0
+                    })),
+                )
+            };
+            let (_, pending) = wait().await;
+            assert_eq!(pending["done"], false, "{pending}");
+            h.forge.update(|f| f.pr.base_ref = "main".into());
+            h.state.landing_tick(t0 + 2).await.unwrap();
+            let (_, done) = wait().await;
+            assert_eq!(done["done"], true, "{done}");
+            assert_eq!(done["exit_code"], i32::from(merge), "{done}");
+            assert!(h.forge.0.lock().unwrap().merges.is_empty());
+        }
+    }
+
     // [land.commit]
     #[tokio::test]
     async fn an_explicit_merge_never_follows_a_push_or_changed_destination() {
@@ -6227,7 +6266,7 @@ mod tests {
         let db = h.state.landing_store().unwrap();
         let (checks_only, _) = h
             .state
-            .evaluate_wait(&db, &started.landing.id, None, None, false)
+            .evaluate_wait(&db, &started.landing.id, None, None, None)
             .unwrap();
         assert!(matches!(checks_only, Some((0, _))));
 
@@ -8012,7 +8051,7 @@ mod tests {
         h.state.landing_tick(step_at + 21).await.unwrap();
         let (outcome, _) = h
             .state
-            .evaluate_wait(&db, &landing_id, None, None, false)
+            .evaluate_wait(&db, &landing_id, None, None, None)
             .unwrap();
         let (code, summary) = outcome.unwrap();
         assert_eq!(code, 1);
@@ -8036,7 +8075,7 @@ mod tests {
         h.state.landing_tick(step_at + 42).await.unwrap();
         let (outcome, _) = h
             .state
-            .evaluate_wait(&db, &landing_id, None, None, false)
+            .evaluate_wait(&db, &landing_id, None, None, None)
             .unwrap();
         let (code, summary) = outcome.unwrap();
         assert_eq!(code, 1);
