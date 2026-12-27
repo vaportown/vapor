@@ -136,11 +136,17 @@ impl Forms {
             self.ambiguous = true;
             return;
         }
-        let replies = text
-            .trim()
-            .strip_prefix("<send_user_message_question_reply>")
+        let replies = vapor_core::followup::question_reply_start(text)
             .and_then(|s| s.strip_suffix("</send_user_message_question_reply>"))
-            .and_then(|s| serde_json::from_str::<Vec<Reply>>(s).ok());
+            .and_then(|s| {
+                if s.trim_start().starts_with('{') {
+                    serde_json::from_str::<Reply>(s).ok().map(|one| vec![one])
+                } else {
+                    serde_json::from_str::<Vec<Reply>>(s)
+                        .ok()
+                        .filter(|items| !items.is_empty())
+                }
+            });
         let Some(replies) = replies else {
             self.ambiguous = true;
             return;

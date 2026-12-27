@@ -1331,7 +1331,7 @@ impl ScreenQuestion {
 
     pub(crate) fn message(&self) -> &str {
         match self {
-            Self::Answer => "Answer the question in the terminal.",
+            Self::Answer => "A question is waiting for you.",
             Self::Permission(message) => message,
         }
     }

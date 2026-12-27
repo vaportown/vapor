@@ -8,6 +8,7 @@ The client in the session is a stand-in. Everything it needs is in a temporary f
 """
 import contextlib
 import json
+import http.client
 import os
 from pathlib import Path
 import pty
@@ -34,6 +35,39 @@ say started
 while IFS= read -r line; do
   case "$line" in
     quit) exit 3 ;;
+    writein)
+      stty raw -echo
+      cat "$HOME/text"
+      dd bs=1 count=17 of="$HOME/paste" 2>/dev/null
+      cat "$HOME/echo"
+      dd bs=1 count=1 of="$HOME/confirm" 2>/dev/null
+      stty -raw -echo
+      screen=idle ;;
+    replace) screen=first ;;
+    change) screen=replacement ;;
+    lost)
+      stty raw -echo
+      cat "$HOME/first"
+      dd bs=1 count=1 of="$HOME/once" 2>/dev/null
+      cat "$HOME/settle" >/dev/null
+      stty -raw -echo
+      screen=idle ;;
+    question)
+      stty raw -echo
+      cat "$HOME/first"
+      dd bs=1 count=3 of="$HOME/arrow" 2>/dev/null
+      cat "$HOME/second"
+      dd bs=1 count=1 of="$HOME/enter" 2>/dev/null
+      stty -raw -echo
+      screen=idle ;;
+    native)
+      echo '{"hook_event_name":"PreToolUse","tool_name":"AskUserQuestion","tool_input":{"questions":[{"question":"Which target?","options":[{"label":"Desktop"},{"label":"Phone"}]}]}}' |
+        vapor approve-hook --provider claude --question > "$HOME/received"
+      ;;
+    agy)
+      echo '{"hookEventName":"PreToolUse","toolCall":{"name":"ask_question","args":{"questions":[{"question":"Which targets?","options":["Phone","Desktop"],"is_multi_select":true}]}}}' |
+        vapor approve-hook --provider antigravity --question > "$HOME/feedback"
+      ;;
     ask) vapor ask --no-wait "Which color?" > "$HOME/ask" 2>&1; line="ask $?" ;;
     permit) vapor ask --permission "Write fixture.txt?" > "$HOME/permit" 2>&1; line="permit $?" ;;
     wait) (vapor ask "Which tool?"; echo "exit $?") > "$HOME/wait" 2>&1 & ;;
@@ -52,6 +86,18 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
     for folder in ("bin", "codex", "work"):
         (home / folder).mkdir()
     (home / "idle").write_text(IDLE)
+    question = ("\x1b[2J\x1b[H  Question 1/1 (1 unanswered)\r\n  Which target?\r\n\r\n"
+                "  › 1. Desktop\r\n    2. Phone\r\n\r\n"
+                "  tab to add notes | enter to submit answer | esc to interrupt")
+    text = ("\x1b[?2004h\x1b[2J\x1b[H  Question 1/1 (1 unanswered)\r\n  Which name?\r\n"
+            "  › Type your answer (optional)\r\n  enter to submit answer | esc to interrupt")
+    (home / "text").write_text(text)
+    (home / "echo").write_text(text.replace("Type your answer (optional)", "Alpha"))
+    (home / "replacement").write_text(question.replace("Which target?", "Which format?").replace(
+        "Desktop", "PDF").replace("Phone", "HTML"))
+    (home / "first").write_text(question)
+    os.mkfifo(home / "settle")
+    (home / "second").write_text(question.replace("› 1.", "  1.").replace("  2.", "› 2."))
     (home / "working").write_text(IDLE.replace("Done.", "Working (12s • esc to interrupt)"))
     (home / "bin/codex").write_text(CLIENT)
     (home / "bin/codex").chmod(0o755)
@@ -120,6 +166,14 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
         answer = rf"({answer or line}) from {client}\.".encode()
         return until(line, lambda: re.search(answer, shown[before:]))[1].decode()
 
+    def question_item():
+        with send("GET", "/v1/home/feed?format=7") as connection:
+            response = http.client.HTTPResponse(connection)
+            response.begin()
+            assert response.status == 200
+            needs = json.loads(response.readline())["all"]["needs"]
+            return next((n for n in needs if n["seen"].startswith("question-")), None)
+
     def person(*words):
         """Runs a command in a terminal of the person's own."""
         done = subprocess.run([programs / "vapor", *words], env=env, stdin=subprocess.DEVNULL,
@@ -156,6 +210,71 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
             known = {key: session()[key] for key in ("id", "session_id", "pid", "account_id")}
             assert known["pid"] == wrapper, known
 
+            os.write(terminal, b"native\r")
+            native = until("the native question", question_item)
+            assert native["text"] == "Which target?"
+            select_phone = dict(do="answer", need=native["id"], seen=native["seen"], given=dict(one="1"))
+            assert ask("POST", "/v1/home/act", select_phone)["result"] == "done"
+            got = json.loads(until("the tool answer", lambda: (home / "received").read_bytes()))
+            assert got["hookSpecificOutput"]["updatedInput"]["answers"] == {"Which target?": "Phone"}
+            assert ask("POST", "/v1/home/act", select_phone)["result"] == "refused"
+            until("the hook retired", lambda: not question_item())
+
+            os.write(terminal, b"agy\r")
+            multiple = until("an Antigravity question", question_item)
+            assert multiple["text"] == "Which targets?"
+            both = dict(do="answer", need=multiple["id"], seen=multiple["seen"], given=dict(several=["0", "1"]))
+            assert ask("POST", "/v1/home/act", both)["result"] == "done"
+            feedback = json.loads(until("the tool feedback", lambda: (home / "feedback").read_bytes()))
+            assert feedback["decision"] == "deny"
+            assert feedback["reason"].endswith('{"Which targets?":"Phone, Desktop"}')
+            until("the second hook retired", lambda: not question_item())
+
+            says("replace")
+            old = until("first question", question_item)
+            says("change")
+            new = until("replaced question", lambda: (n := question_item()) and "Which format?" in n["text"] and n)
+            assert old["seen"] != new["seen"]
+            stale = dict(do="answer", need=old["id"], seen=old["seen"], given=dict(one="pick-2"))
+            assert ask("POST", "/v1/home/act", stale)["result"] == "refused"
+            says("idle")
+            until("no old form", lambda: not question_item())
+
+            os.write(terminal, b"writein\r")
+            field = until("a text question", question_item)
+            reply = dict(do="answer", need=field["id"], seen=field["seen"], given=dict(text="Alpha"))
+            assert ask("POST", "/v1/home/act", reply)["result"] == "done"
+            assert (home / "paste").read_bytes() == b"\x1b[200~Alpha\x1b[201~"
+            assert (home / "confirm").read_bytes() == b"\r"
+            until("an idle editor", lambda: not question_item())
+
+            os.write(terminal, b"question\r")
+            item = until("an answerable question", question_item)
+            assert "Which target?" in item["text"], item
+            assert [a["label"] for a in item["reply"]["answers"]] == ["Desktop", "Phone"], item
+            choose = dict(do="answer", need=item["id"], seen=item["seen"], given=dict(one="pick-2"))
+            assert ask("POST", "/v1/home/act", choose)["result"] == "done"
+            assert (home / "arrow").read_bytes() == b"\x1b[B"
+            assert (home / "enter").read_bytes() == b"\r"
+            assert ask("POST", "/v1/home/act", choose)["result"] == "refused"
+            until("an idle session", lambda: session()["state"] == "idle")
+            until("the question closed", lambda: not question_item())
+
+            # The client sees Enter, then the reader disconnects before the receipt.
+            os.write(terminal, b"lost\r")
+            again = until("an identical question", question_item)
+            assert again["seen"] != item["seen"]
+            assert ask("POST", "/v1/home/act", choose)["result"] == "refused"
+            once = dict(do="answer", need=again["id"], seen=again["seen"], given=dict(one="pick-1"))
+            connection = send("POST", "/v1/home/act", once)
+            until("the first Enter", lambda: (home / "once").exists() and (home / "once").stat().st_size)
+            connection.close()
+            assert ask("POST", "/v1/home/act", once)["result"] == "refused"
+            (home / "settle").write_text("ready\n")
+            assert (home / "once").read_bytes() == b"\r"
+            until("no replay", lambda: not question_item())
+            assert ask("POST", "/v1/home/act", once)["result"] == "refused"
+            says("idle")
             for end, action, code in ((signal.SIGKILL, "allow_once", 0), (signal.SIGTERM, "reject_once", 6)):
                 # A question of the session and one of the person's own terminal wait all the while.
                 says("wait")

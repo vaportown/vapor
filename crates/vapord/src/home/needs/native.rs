@@ -1,0 +1,345 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! A session can open an ordinary question on its own connection. Closing
+//! the request retires it. No other caller can look up a person's reply.
+
+use super::*;
+use crate::{events_v2::HostRule, tokens::Writer};
+use axum::{Extension, Json, extract::State, http::StatusCode};
+use std::{collections::BTreeMap, time::Duration};
+use tokio::sync::oneshot;
+use vapor_notify::question::{DECLINE_TOOL, Field, OpenCode, PERMIT_TOOL, Selection, WAIT_SECS};
+use vapor_store::locks::Mutex;
+
+#[derive(Default)]
+pub(super) struct Calls(Mutex<BTreeMap<String, Pending>>);
+
+struct Pending {
+    pid: u32,
+    need: Need,
+    field: Field,
+    send: Option<oneshot::Sender<Vec<String>>>,
+    confirm: bool,
+    receipt: Option<oneshot::Sender<bool>>,
+    later: bool,
+}
+
+impl Pending {
+    fn accepted(&self, given: Given) -> Option<Vec<String>> {
+        let names = &self.field.labels;
+        match given {
+            Given::Text(s)
+                if self.need.kind == NeedKind::Question
+                    && !self.field.many
+                    && !s.trim().is_empty()
+                    && s.len() <= 4000
+                    && !s.chars().any(|c| c.is_control() && c != '\n') =>
+            {
+                Some(vec![s])
+            }
+            Given::One(id) if !self.field.many => names
+                .get(id.parse::<usize>().ok()?)
+                .map(|s| vec![s.clone()]),
+            Given::Several(ids)
+                if self.field.many && !ids.is_empty() && ids.len() <= names.len() =>
+            {
+                let mut selected = Vec::new();
+                for id in ids {
+                    let label = names.get(id.parse::<usize>().ok()?)?;
+                    if selected.contains(label) {
+                        return None;
+                    }
+                    selected.push(label.clone());
+                }
+                Some(selected)
+            }
+            _ => None,
+        }
+    }
+}
+impl Calls {
+    pub(super) fn forget(&self, session: &str) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, p| p.need.session.as_deref() != Some(session));
+    }
+
+    pub(super) fn append(&self, needs: &mut Vec<Need>) {
+        let active = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut index = 0;
+        for item in active.values() {
+            if item.later {
+                needs.push(item.need.clone());
+            } else {
+                needs.insert(index, item.need.clone());
+                index += 1;
+            }
+        }
+    }
+
+    pub(super) async fn answer(
+        &self,
+        state: &DaemonState,
+        id: &str,
+        seen: &str,
+        value: Given,
+    ) -> Reply {
+        let receipt = self.send(state, id, seen, value)?;
+        touch(state);
+        if let Some(rx) = receipt {
+            let _guard = Waiting(state.clone(), id.to_owned(), true);
+            if !matches!(
+                tokio::time::timeout(Duration::from_secs(6), rx).await,
+                Ok(Ok(true))
+            ) {
+                return Err(No::new(
+                    Refusal::Failed,
+                    "OpenCode didn't confirm this answer. Vapor won't repeat it.",
+                ));
+            }
+        }
+        Ok(HomeReply::Done)
+    }
+
+    fn send(
+        &self,
+        state: &DaemonState,
+        id: &str,
+        seen: &str,
+        value: Given,
+    ) -> Result<Option<oneshot::Receiver<bool>>, No> {
+        let (session, pid) = {
+            let active = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            let call = active.get(id).ok_or_else(changed)?;
+            (call.need.session.clone().ok_or_else(changed)?, call.pid)
+        };
+        let task = state.get_task(&session).ok_or_else(changed)?;
+        if task.pid != Some(pid) || actions::ended(&task).is_some() {
+            return Err(changed());
+        }
+        let mut active = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let call = active
+            .get_mut(id)
+            .filter(|p| p.need.seen == seen && p.pid == pid && p.send.is_some())
+            .ok_or_else(changed)?;
+        let answer = call.accepted(value).ok_or_else(changed)?;
+        call.send
+            .take()
+            .ok_or_else(changed)?
+            .send(answer)
+            .map_err(|_| changed())?;
+        if call.confirm {
+            let (tx, rx) = oneshot::channel();
+            call.receipt = Some(tx);
+            call.need.reply = wire::Reply::One { answers: vec![] };
+            call.need.text = "Waiting for OpenCode to confirm.".into();
+            Ok(Some(rx))
+        } else {
+            active.remove(id);
+            Ok(None)
+        }
+    }
+    pub(super) fn later(&self, state: &DaemonState, id: &str) -> Reply {
+        let mut active = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        active.get_mut(id).ok_or_else(changed)?.later = true;
+        drop(active);
+        touch(state);
+        Ok(HomeReply::Done)
+    }
+}
+
+struct Waiting(DaemonState, String, bool);
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        let calls = &self.0.notifications().menus.native;
+        calls
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|key, p| *key != self.1 || (!self.2 && p.receipt.is_some()));
+        touch(&self.0);
+    }
+}
+
+pub(crate) async fn ask(
+    State(state): State<DaemonState>,
+    Extension(writer): Extension<Writer>,
+    Extension(rule): Extension<HostRule>,
+    Json(field): Json<Field>,
+) -> Result<Json<Vec<String>>, StatusCode> {
+    if !matches!(rule, HostRule::Loopback(_) | HostRule::Socket) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let Writer::Session { session } = writer else {
+        return Err(StatusCode::FORBIDDEN);
+    };
+    present(state, session, Some(field), None, false)
+        .await
+        .map(|Json(s)| Json(s.values))
+}
+
+/// Only the wrapper of the pinned OpenCode process can present the one-time
+/// permission. The person must choose it explicitly, independently of a form.
+pub(crate) async fn opencode(
+    State(state): State<DaemonState>,
+    Extension(writer): Extension<Writer>,
+    Extension(rule): Extension<HostRule>,
+    peer: Option<Extension<axum::extract::ConnectInfo<crate::http::Peer>>>,
+    Json(request): Json<OpenCode>,
+) -> Result<Json<Selection>, StatusCode> {
+    if !matches!(rule, HostRule::Loopback(_) | HostRule::Socket) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let Writer::Wrapper { session } = writer else {
+        return Err(StatusCode::FORBIDDEN);
+    };
+    let reader = state.clone();
+    let (session, pid) = crate::blocking::run(move || {
+        menus::wrapper(&reader, &session, peer.map(|p| p.0.0)).map(|(_, pid)| (session, pid))
+    })
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+    .ok_or(StatusCode::FORBIDDEN)?;
+    match request {
+        OpenCode::PermitQuestion => present(state, session, None, Some(pid), true).await,
+        OpenCode::Field { field, staged } => {
+            present(state, session, Some(field), Some(pid), !staged).await
+        }
+        OpenCode::Receipt { id, accepted } => {
+            let owner = state
+                .task_id_for_session(&session)
+                .ok_or(StatusCode::GONE)?;
+            let send = state
+                .notifications()
+                .menus
+                .native
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(&id)
+                .filter(|p| p.pid == pid && p.need.session.as_ref() == Some(&owner))
+                .and_then(|p| p.receipt.take())
+                .ok_or(StatusCode::GONE)?;
+            send.send(accepted).map_err(|_| StatusCode::GONE)?;
+            Ok(Json(Selection { id, values: vec![] }))
+        }
+    }
+}
+
+async fn present(
+    state: DaemonState,
+    session: String,
+    field: Option<Field>,
+    wrapper: Option<u32>,
+    confirm: bool,
+) -> Result<Json<Selection>, StatusCode> {
+    let permission = field.is_none();
+    let field = field.unwrap_or_else(|| Field {
+        prompt: "Let OpenCode show its question this time?".into(),
+        labels: vec![PERMIT_TOOL.into(), DECLINE_TOOL.into()],
+        many: false,
+    });
+    if !field.valid()
+        || vapor_core::secrets::redact_secrets(&field.prompt) != field.prompt
+        || field
+            .labels
+            .iter()
+            .any(|s| vapor_core::secrets::redact_secrets(s) != *s)
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let task = state
+        .task_id_for_session(&session)
+        .and_then(|id| state.get_task(&id))
+        .filter(|t| t.host_id.as_ref() == Some(state.host_id()) && actions::ended(t).is_none())
+        .ok_or(StatusCode::FORBIDDEN)?;
+    let pid = task.pid.ok_or(StatusCode::FORBIDDEN)?;
+    if wrapper.is_some_and(|owner| {
+        pid != owner || sessions::client(&task) != vapor_proto::home::Client::OpenCode
+    }) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let nonce = menus::registration().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let id = format!("native-{nonce:032x}");
+    let reply = if field.labels.is_empty() {
+        wire::Reply::Text
+    } else {
+        let mut answers: Vec<_> = field
+            .labels
+            .iter()
+            .enumerate()
+            .map(|(i, s)| say(&i.to_string(), s))
+            .collect();
+        if field.many {
+            wire::Reply::Several { answers }
+        } else {
+            if !permission {
+                answers.push(say(OTHER, "Write an answer…"));
+            }
+            wire::Reply::One { answers }
+        }
+    };
+    let since = DaemonState::now_secs();
+    let need = Need {
+        id: id.clone(),
+        seen: format!("question-{nonce:032x}"),
+        kind: if permission {
+            NeedKind::Permission
+        } else {
+            NeedKind::Question
+        },
+        from: sessions::title(&state, &task),
+        client: Some(sessions::client(&task)),
+        session: Some(task.id.clone()),
+        mission: mission_of(&task).map(|(id, _)| id.into()),
+        text: field.prompt.clone(),
+        detail: None,
+        held: None,
+        care: false,
+        unchecked: permission,
+        failed: false,
+        reply,
+        since,
+        until: Some(since + WAIT_SECS),
+    };
+    let (send, rx) = oneshot::channel();
+    {
+        let mut active = state
+            .notifications()
+            .menus
+            .native
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if active.len() >= 64
+            || active
+                .values()
+                .filter(|p| p.need.session == need.session)
+                .count()
+                >= 8
+        {
+            return Err(StatusCode::TOO_MANY_REQUESTS);
+        }
+        active.insert(
+            id.clone(),
+            Pending {
+                pid,
+                need,
+                field,
+                send: Some(send),
+                confirm,
+                receipt: None,
+                later: false,
+            },
+        );
+    }
+    let _wait = Waiting(state.clone(), id.clone(), false);
+    touch(&state);
+    let mut close = state.event_log().closing();
+    tokio::select! {
+        result=tokio::time::timeout(Duration::from_secs(WAIT_SECS),rx)=>result.ok().and_then(Result::ok).map(|values|Json(Selection{id,values})).ok_or(StatusCode::GONE),
+        _=close.wait_for(|v|*v)=>Err(StatusCode::SERVICE_UNAVAILABLE),
+    }
+}

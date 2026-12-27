@@ -41,7 +41,10 @@ pub fn client_prompts(provider: ProviderKind, lines: &[String]) -> ClientPrompts
         } else {
             None
         };
-        let dialog = if answer_panel(provider, rows) || queued == Some(QueuedQuestion::Idle) {
+        let dialog = if answer_panel(provider, rows)
+            || queued == Some(QueuedQuestion::Idle)
+            || crate::question::panel(provider, rows).is_some()
+        {
             Some(ClientDialog::Question)
         } else if codex && codex_screen::pane_has_dialog(rows) {
             Some(ClientDialog::Other)
@@ -71,7 +74,7 @@ pub fn client_prompts(provider: ProviderKind, lines: &[String]) -> ClientPrompts
 
 // The counter can wrap mid-word in a narrow pane. Only combine adjacent
 // header fragments and only above the selected answer.
-fn numbered_question(rows: &[String]) -> bool {
+pub(super) fn numbered_question(rows: &[String]) -> bool {
     let mut header = String::new();
     for line in rows.iter().take(3) {
         let row = strip_box_frame(line);

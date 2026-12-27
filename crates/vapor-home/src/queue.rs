@@ -2028,8 +2028,10 @@ impl Part for Queue {
             if self.spoken.as_ref() == Some(at) {
                 self.voice.stop(&mut field);
             }
-            self.finished
-                .push_front((std::mem::take(&mut self.from), field));
+            if !at.1.starts_with("question-") {
+                self.finished
+                    .push_front((std::mem::take(&mut self.from), field));
+            }
         }
         self.sent.retain_mut(|sent| {
             if needs.iter().any(|n| is(n, &sent.version)) {
@@ -2045,6 +2047,7 @@ impl Part for Queue {
                 return true;
             }
             if let Some(field) = self.written.remove(v)
+                && !v.1.starts_with("question-")
                 && !field.is_empty()
             {
                 self.finished.push_back((std::mem::take(from), field));
@@ -2119,7 +2122,9 @@ impl Part for Queue {
                     if self.at.as_ref() == Some(&sent.version) {
                         self.writing = false;
                     }
-                    self.finished.push_back((sent.from, field));
+                    if !sent.version.1.starts_with("question-") {
+                        self.finished.push_back((sent.from, field));
+                    }
                 }
             }
             message
@@ -2137,7 +2142,10 @@ impl Part for Queue {
 
     /// Keep the field and its title. The body of a request can contain a secret.
     fn save(&self) -> Value {
-        let written = self.written.iter().filter(|(_, field)| !field.is_empty());
+        let written = self
+            .written
+            .iter()
+            .filter(|((_, seen), field)| !seen.starts_with("question-") && !field.is_empty());
         let written: Value = written
             .map(|((id, seen), field)| (id.clone(), serde_json::json!([seen, field.save()])))
             .collect();

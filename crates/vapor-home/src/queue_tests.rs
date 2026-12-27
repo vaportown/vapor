@@ -3915,3 +3915,29 @@ fn switching_between_page_buttons_and_keys_never_skips_a_partial_page() {
         }
     }
 }
+
+// [queue.changed] [queue.person-answers]
+#[test]
+fn a_terminal_draft_never_becomes_a_saved_or_reusable_answer() {
+    for width in [30, 40, 60, 80, 120] {
+        let mut q = name();
+        q.seen = "question-example-1".into();
+        let mut screen = home([q]);
+        let mut queue = entered(&screen);
+        let context = cx(width);
+        read(&mut queue, &screen, &context);
+        press_in(
+            &mut queue,
+            &screen,
+            &"Canary".chars().map(Code::Char).collect::<Vec<_>>(),
+            &context,
+        );
+        assert!(draw(&queue, &screen, width).contains("Canary"));
+        assert!(!queue.save().to_string().contains("Canary"));
+        screen.needs[0].seen = "question-example-2".into();
+        screen.needs[0].text = "Which file?".into();
+        queue.changed(&screen, &context);
+        assert!(!draw(&queue, &screen, width).contains("Canary"));
+        assert!(!queue.save().to_string().contains("Canary"));
+    }
+}

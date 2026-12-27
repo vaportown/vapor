@@ -928,8 +928,22 @@ fn told(moment: &Moment, width: usize) -> (Vec<Line>, usize) {
         );
     }
     if matches!(moment.kind, MomentKind::Said | MomentKind::Update) {
-        let rows = wrap(&plain(&moment.text), width, 0).into_iter();
-        return (rows.map(|row| words(Tone::Text, row)).collect(), 0);
+        let mut rows = Vec::new();
+        // Keep a model hint in the reader. It cannot interrupt work or add a reply action.
+        if moment.kind == MomentKind::Said
+            && let Some(ask) = vapor_core::question::possible(&moment.text)
+        {
+            rows.push(words(
+                Tone::Dim,
+                cut(&format!("Possible question · {ask}"), width),
+            ));
+        }
+        rows.extend(
+            wrap(&plain(&moment.text), width, 0)
+                .into_iter()
+                .map(|row| words(Tone::Text, row)),
+        );
+        return (rows, 0);
     }
     let hang = if moment.kind == MomentKind::Ran { 4 } else { 0 };
     let outcome = outcome(moment, Tone::Removed);

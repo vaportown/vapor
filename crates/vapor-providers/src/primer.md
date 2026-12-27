@@ -5,5 +5,5 @@ Vapor started this session.
 - After pushing PRs, run `vapor land --no-merge`. Follow its output. Merge only on the person's or project's request.
 - `vapor field find --file PATH` shows shared decisions and reservations.
 - For reviews, waits, and handoffs, check `vapor work`.
-- `vapor ask "<question>"` asks the person.
+- Use `vapor ask "<question>"` for decisions.
 - `vapor guide` covers messaging, landing, missions, and usage.

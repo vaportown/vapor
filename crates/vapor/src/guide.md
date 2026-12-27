@@ -6,6 +6,12 @@ Vapor started this session. A harness is one AI subscription set up on this mach
 
 ## Ask the person
 
+Prefer `vapor ask` for decisions in a wrapped session. Give every choice its own `--choice`. Use the client’s permission prompt for permissions.
+
+Vapor can show client questions in **Needs you**. Claude Code and Antigravity can send questions through a launch hook. In OpenCode, allow the question tool once, then pick an answer or write your own. Codex can show a count while it works. Choose **Show question** to read it. If Vapor cannot verify a control, it shows the available text and waits. A possible question in a completed reply is a reading aid. It sends nothing.
+
+Vapor checks possible questions on this machine. To let a running Muse Glimmer 1.5 model rank uncertain lines, set `VAPOR_QUESTION_MODEL=muse-glimmer-1.5` on the daemon. Vapor sends eligible lines from a question preview to the local Ollama service. It skips the request when another model is loaded, the model is absent, or a check is in progress. A model can highlight text. Only the person can answer.
+
 - `vapor ask "<question>"` asks and waits, then prints the answer as JSON. Add `--choice <option>` two or more times for a choice, and `--many` to allow several answers. The person can also answer in their own words. Then `resolution.action` is `reply`, and `resolution.text` has the answer. With `--many`, the options that they chose come first, each on its own line.
 - The exit code says what happened: 0 answered, 2 the wait ran out, 3 the question expired, 4 it was withdrawn or replaced, and 5 the person dismissed it.
 - A shell tool may stop a long wait. Use `--key <key>` to find the same open question when you ask again. Changing it creates a new ID and tells the earlier caller that the question was replaced.

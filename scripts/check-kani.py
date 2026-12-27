@@ -20,6 +20,7 @@ EXPECTED = {
     "approval::kani_proofs::proof_contains_single_active_subcommand_bytes_no_panic": (
         "accepted active subcommand", "rejected nonempty subcommand",
     ),
+    "question::question_position_is_nonzero_and_bounded": ("accepted the last two-digit number",),
     "screen::kani_proofs::proof_arbitrary_byte_feed_invariants": (
         "byte input advances epoch",
     ),

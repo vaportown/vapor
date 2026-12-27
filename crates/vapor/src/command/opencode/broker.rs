@@ -14,6 +14,7 @@ use super::{
     wallet::{Wallet, now},
 };
 use crate::command::FileLock;
+mod forms;
 pub mod summary;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use futures_util::FutureExt;
@@ -593,11 +594,25 @@ impl Session {
 /// Only relinquish a workspace once both the client and its broker exist.
 pub(in crate::command) struct Running {
     child: tokio::process::Child,
+    forms: Option<forms::Server>,
     listener: TcpListener,
     session: Arc<Session>,
 }
 
 impl Running {
+    pub(super) fn questions(
+        &self,
+        client: crate::VaporClient,
+        session: String,
+    ) -> impl Future<Output = ()> + use<> {
+        let endpoint = self.forms.as_ref().map(forms::Server::endpoint);
+        let works = self.works();
+        async move {
+            if let Some(endpoint) = endpoint {
+                endpoint.watch(client, session, works).await;
+            }
+        }
+    }
     pub(super) fn model(&self) -> &str {
         self.session.target.model()
     }
@@ -627,12 +642,29 @@ pub(super) async fn start(
         .map_err(|_| START)?;
     let address = listener.local_addr().map_err(|_| START)?;
     let token = URL_SAFE_NO_PAD.encode(login::random::<32>()?);
-    let child =
-        tokio::process::Command::from(profile.launch(&target, address, &token, policy.automation))
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|_| "Could not start OpenCode. Run vapor opencode install.")?;
-    let client = Client::new(child.id().ok_or(START)?, &token, address)?;
+    let (forms, cmd) = if let Some(conversation) = &profile.conversation {
+        let make = || profile.configured(&target, address, &token, policy.automation);
+        let server = forms::Server::start(make(), &conversation.id).await?;
+        let mut tui = make();
+        server.connect(&mut tui);
+        profile.add_tui_args(&mut tui, policy.automation);
+        (Some(server), tui)
+    } else {
+        (
+            None,
+            profile.launch(&target, address, &token, policy.automation),
+        )
+    };
+    let child = tokio::process::Command::from(cmd)
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|_| "Could not start OpenCode. Run vapor opencode install.")?;
+    let pid = forms
+        .as_ref()
+        .map(forms::Server::pid)
+        .or_else(|| child.id())
+        .ok_or(START)?;
+    let client = Client::new(pid, &token, address)?;
     let session = Arc::new(Session {
         target,
         client,
@@ -643,6 +675,7 @@ pub(super) async fn start(
     });
     Ok(Running {
         child,
+        forms,
         listener,
         session,
     })
@@ -651,6 +684,7 @@ pub(super) async fn start(
 pub(super) async fn run(running: Running) -> Result<i32, String> {
     let Running {
         mut child,
+        mut forms,
         listener,
         session,
     } = running;
@@ -658,7 +692,11 @@ pub(super) async fn run(running: Running) -> Result<i32, String> {
     let mut minute = tokio::time::interval(Duration::from_secs(60));
     loop {
         tokio::select! {
-            _ = minute.tick() => vapor_os::process::clear_orphans(child.id().as_slice()),
+            _ = minute.tick() => {
+                let children=child.id().into_iter().chain(forms.as_ref().map(forms::Server::pid)).collect::<Vec<_>>();
+                vapor_os::process::clear_orphans(&children)
+            },
+            _ = async { if let Some(server)=&mut forms { server.ended().await }else{std::future::pending().await} } =>return Err("The OpenCode session server stopped.".into()),
             result = child.wait() => {
                 let status = result.map_err(|_| "OpenCode stopped unexpectedly.")?;
                 handlers.shutdown().await;

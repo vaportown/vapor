@@ -37,6 +37,7 @@ mod own_login;
 mod paid;
 mod program_status;
 mod prompt;
+mod question;
 mod readings;
 mod recap;
 mod renderer;
@@ -4022,6 +4023,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             .judges
             .effective_for(oversight)
             .review_deadline();
+        let mut questions = question::Questions::default();
         let mut last_policy = self.approval_control.current();
         let mut late_word: Option<SessionPolicy> = None;
         let may_prewarm = self.judge.is_none() && self.spawn_customizer.is_none();
@@ -5591,6 +5593,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     }
                 }
             }
+            questions.observe(
+                &self.approval_control.questions,
+                &active,
+                &view,
+                router.selection(),
+            );
             let mut selection = router.selection();
             if let Some(first) = approver.menu_input_start() {
                 selection.generation = first;
@@ -9171,6 +9179,17 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }))
         {
             review_route = ReviewRoute::Terminal;
+        }
+        if self.approval_control.questions.listening()
+            && self.spawn_customizer.is_none()
+            && let Ok(exe) = std::env::current_exe()
+        {
+            vapor_providers::approval_hook::questions(
+                account.provider,
+                &mut spec,
+                &exe,
+                home.as_deref().map(Path::new),
+            );
         }
         let mut spec = match &self.spawn_customizer {
             Some(customizer) => customizer(account, spec),
