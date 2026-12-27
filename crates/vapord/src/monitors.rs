@@ -12,7 +12,8 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
 
 use axum::{
     Extension, Json, Router,
@@ -200,6 +201,20 @@ impl MonitorPoller for GhRunPoller {
     }
 }
 
+/// One wall-clock sample per tick. Include time spent waiting for a poll slot,
+/// the store, and the poll itself, without following wall-clock adjustments.
+#[derive(Clone, Copy)]
+struct TickClock {
+    epoch: u64,
+    started: Instant,
+}
+
+impl TickClock {
+    fn now(self) -> u64 {
+        self.epoch.saturating_add(self.started.elapsed().as_secs())
+    }
+}
+
 impl DaemonState {
     /// Installs a custom monitor poller for tests.
     #[doc(hidden)]
@@ -268,6 +283,10 @@ impl DaemonState {
 
     /// Runs one deterministic evaluation pass for all monitors due at `now`.
     pub async fn run_monitor_tick(&self, now: u64) -> Result<usize, String> {
+        let clock = TickClock {
+            epoch: now,
+            started: Instant::now(),
+        };
         let state = self.clone();
         let due = crate::blocking::run(move || {
             let db = state.vapor_store().map_err(|e| e.to_string())?;
@@ -289,7 +308,7 @@ impl DaemonState {
                           mon: MonitorRecord| {
             let state = self.clone();
             let poller = poller.clone();
-            set.spawn(async move { state.process_due_monitor(mon, now, poller).await });
+            set.spawn(async move { state.process_due_monitor(mon, clock, poller).await });
         };
 
         for _ in 0..MAX_POLLS {
@@ -314,7 +333,7 @@ impl DaemonState {
     async fn process_due_monitor(
         &self,
         mut mon: MonitorRecord,
-        now: u64,
+        clock: TickClock,
         poller: Arc<dyn MonitorPoller>,
     ) -> Result<bool, String> {
         // Check whether the owning wrapper session is live before doing any work.
@@ -327,6 +346,7 @@ impl DaemonState {
                         vapor_proto::TaskState::Exited | vapor_proto::TaskState::Failed
                     )
                 });
+            let now = clock.now();
             let first_missing = {
                 let mut missing = self
                     .monitor_notes()
@@ -380,7 +400,6 @@ impl DaemonState {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&mon.id);
 
-        let poll_started = Instant::now();
         let (step_now, effects) = match &mon.target {
             MonitorTarget::Timer => {
                 let pending_id = mon.pending_message_id.clone();
@@ -395,13 +414,14 @@ impl DaemonState {
                 } else {
                     false
                 };
+                let now = clock.now();
                 (now, step_timer(&mut mon, now, pending_waiting))
             }
             MonitorTarget::GithubRun {
                 host, repo, run_id, ..
             } => {
                 let obs = poller.poll_github_run(host, repo, *run_id).await;
-                let step_now = now.saturating_add(poll_started.elapsed().as_secs());
+                let step_now = clock.now();
                 // Re-resolve live task in case the session switched harnesses while polling.
                 if let Some((latest_rec, latest_wrap)) = self.resolve_live_session(&mon.session_id)
                 {
@@ -558,12 +578,12 @@ async fn create_monitor(
     headers: HeaderMap,
     peer: crate::prompt_history::Origin,
     Json(req): Json<CreateMonitorRequest>,
-) -> Result<(StatusCode, Json<MonitorRecord>), (StatusCode, String)> {
+) -> Result<impl axum::response::IntoResponse, (StatusCode, String)> {
     let validated = validate_create_request(&req).map_err(|err| (StatusCode::BAD_REQUEST, err))?;
     let raw_peer = peer.map(|p| p.0.0);
     let requested_session = req.session_id.clone();
 
-    let (status, record) = crate::blocking::run(move || {
+    let (status, disposition, record) = crate::blocking::run(move || {
         let peer = raw_peer.map(|p| p.named_by(&headers));
         check_person_origin(&state, &writer, peer)?;
         let wrapper = resolve_owner_session(&state, &writer, requested_session.as_deref())?;
@@ -604,9 +624,11 @@ async fn create_monitor(
         match inserted {
             MonitorInsert::Created(created) => {
                 state.monitor_notes().wake.notify_one();
-                Ok((StatusCode::CREATED, created))
+                Ok((StatusCode::CREATED, "created", created))
             }
-            MonitorInsert::Existing(existing) => Ok((StatusCode::OK, existing)),
+            MonitorInsert::Existing(existing) => Ok((StatusCode::OK, "replayed", existing)),
+            // Preserve the response body and success status for key-based lookups.
+            MonitorInsert::Conflict(active) => Ok((StatusCode::OK, "conflict", active)),
             MonitorInsert::LimitReached => Err((
                 StatusCode::TOO_MANY_REQUESTS,
                 format!(
@@ -618,7 +640,11 @@ async fn create_monitor(
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
 
-    Ok((status, Json(record)))
+    Ok((
+        status,
+        [("x-vapor-monitor-registration", disposition)],
+        Json(record),
+    ))
 }
 
 async fn list_monitors(
@@ -968,6 +994,20 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{dup_body}");
         let dup: MonitorRecord = serde_json::from_str(&dup_body).unwrap();
         assert_eq!(dup.id, created.id);
+        let changed = create_body.replace("Check release status.", "Check something else.");
+        let response = router
+            .clone()
+            .oneshot(post_json("/v1/monitors", &changed, &session_token))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()["x-vapor-monitor-registration"],
+            "conflict"
+        );
+        let retained: MonitorRecord =
+            serde_json::from_slice(&to_bytes(response.into_body(), 65_536).await.unwrap()).unwrap();
+        assert_eq!(retained, created);
 
         // Simulate a cross-provider harness switch on the same wrapper session (Codex -> Antigravity).
         let _ = setup_session(
@@ -1443,6 +1483,85 @@ mod tests {
                 .unwrap()
                 .is_none(),
             "stale poll completion must not enqueue a wake after monitor was completed"
+        );
+    }
+
+    // [missions.turn]
+    #[tokio::test(start_paused = true)]
+    async fn queued_timer_counts_elapsed_time_in_earlier_polls() {
+        // Time advances only in the fake poll. Four polls fill the batch.
+        struct Poll;
+        impl MonitorPoller for Poll {
+            fn poll_github_run<'a>(&'a self, _: &'a str, _: &'a str, _: u64) -> PollFuture<'a> {
+                Box::pin(async {
+                    tokio::time::sleep(Duration::from_secs(19)).await;
+                    GithubRunObservation::Poll {
+                        status: "running".into(),
+                        conclusion: None,
+                    }
+                })
+            }
+        }
+        let state = DaemonState::new(Default::default(), None, None);
+        state.set_local_token("test-only".into());
+        let _ = setup_session(&state, "vapor-fixture", "codex:sample", ProviderKind::Codex).await;
+        state.set_monitor_poller(Arc::new(Poll));
+        let store = state.vapor_store().unwrap();
+        for i in 0..6 {
+            let timer = i == 4;
+            let target = if timer {
+                MonitorTarget::Timer
+            } else {
+                vapor_core::monitors::parse_github_run_target(&format!("example/test#{}", i + 1))
+                    .unwrap()
+            };
+            let rec = MonitorRecord {
+                id: format!("mon-{i}"),
+                session_id: "vapor-fixture".into(),
+                target,
+                phase: MonitorPhase::Active,
+                label: "Watch".into(),
+                prompt: "Watch status".into(),
+                key: None,
+                interval_secs: 30,
+                checks_fired: 0,
+                max_checks: 1,
+                created_at_secs: 70,
+                updated_at_secs: 70,
+                next_check_at_secs: Some(if i < 4 { 70 } else { 100 }),
+                expires_at_secs: if timer { 110 } else { 200 },
+                last_checked_at_secs: None,
+                last_status: None,
+                last_conclusion: None,
+                last_error: None,
+                consecutive_errors: 0,
+                pending_message_id: None,
+                detail: None,
+            };
+            store.monitor_insert(&rec, 16).unwrap();
+        }
+        let start = tokio::time::Instant::now();
+        let processed = state.run_monitor_tick(100).await.unwrap();
+        let m = store.monitor_get("mon-4").unwrap().unwrap();
+        let late = 100 + start.elapsed().as_secs();
+        let first = store.monitor_get("mon-0").unwrap().unwrap();
+        assert_eq!(processed, 6);
+        assert_eq!(first.last_checked_at_secs, Some(119));
+        assert_eq!(late, 138);
+        let queued = store.monitor_get("mon-5").unwrap().unwrap();
+        assert_eq!(queued.last_checked_at_secs, Some(138));
+        assert_eq!(queued.next_check_at_secs, Some(168));
+        assert_eq!(m.updated_at_secs, 119);
+        assert_eq!(m.phase, MonitorPhase::Expired);
+        assert_eq!(m.checks_fired, 0);
+        assert_eq!(
+            m.pending_message_id.as_deref(),
+            Some("monitor/mon-4/expired")
+        );
+        assert!(
+            store
+                .monitor_inbox_waiting("monitor/mon-4/expired")
+                .unwrap()
         );
     }
 }

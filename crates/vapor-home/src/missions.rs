@@ -546,6 +546,19 @@ fn words_in(tone: Tone, rows: Vec<String>) -> impl Iterator<Item = Line> {
     rows.into_iter().map(words)
 }
 
+/// Work belongs to the mission, even when a session has the same id.
+fn work(mission: &Mission, home: &Home, width: usize) -> Vec<Line> {
+    use vapor_proto::work::Subject;
+    let cards = home
+        .work
+        .iter()
+        .filter(|card| matches!(&card.owner, Subject::Mission(id) if id == &mission.id));
+    crate::work::details(cards, width)
+        .into_iter()
+        .map(|(tone, text)| under(vec![Piece::new(tone, text)]))
+        .collect()
+}
+
 /// The person finds their own words in a log.
 fn voice(entry: &LogLine) -> Tone {
     match &*entry.by {
@@ -798,6 +811,13 @@ impl Missions {
         let width = usize::from(cx.width).saturating_sub(2).min(LONGEST);
         let status = status(mission);
         let mut lines: Vec<_> = words_in(Tone::Text, wrap(&status, width, 0)).collect();
+        // Keep every action within reach even with several long work descriptions.
+        let work = work(mission, home, width);
+        let has_work = !work.is_empty();
+        if has_work {
+            lines.extend(self.actions(mission, width, cx, home));
+            lines.extend(work);
+        }
         // Its first line stands above as long as the manager has said nothing.
         let known = usize::from(one_line(&mission.status).is_empty());
         let brief = brief(mission);
@@ -844,7 +864,9 @@ impl Missions {
             let text = Piece::new(voice(entry), one_line(&entry.text));
             lines.push(under(vec![Piece::new(Tone::Dim, head), text]));
         }
-        lines.extend(self.actions(mission, width, cx, home));
+        if !has_work {
+            lines.extend(self.actions(mission, width, cx, home));
+        }
         lines
     }
 
@@ -1147,6 +1169,7 @@ impl Part for Missions {
                 tiles::start(&mission.title, width, 3),
             ));
         }
+        lines.extend(work(mission, home, width));
         lines.extend(facts(mission, width, cx));
         lines.push(Line::blank());
         let brief = tiles::start(&brief(mission), width, usize::from(cx.rows / 3));

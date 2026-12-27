@@ -21,6 +21,7 @@ pub mod session_input;
 pub mod settings;
 pub mod shepherd_sweep;
 pub mod views;
+pub mod work;
 
 pub use messaging_shepherd::{
     ForgeKind, MessageDeliveryMode, PrFollowupObligation, RegisterTrackedPrRequest,

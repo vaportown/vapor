@@ -18,8 +18,12 @@ pub struct Fence {
     attempts: Vec<u64>,
 }
 
-fn decision(conn: &SqliteConn, project: &str, topic: &str) -> Result<Option<u64>, String> {
-    Ok(conn.query("SELECT id FROM field_entries WHERE project=?1 AND topic=?2 AND kind='decision' AND ended IS NULL", &[project.into(),topic.into()])?.first().map(|row|row.get_u64(0)))
+pub(crate) fn decision(
+    conn: &SqliteConn,
+    project: &str,
+    topic: &str,
+) -> Result<Option<u64>, String> {
+    Ok(conn.query_cached("SELECT id FROM field_entries WHERE project=?1 AND topic=?2 AND kind='decision' AND ended IS NULL", &[project.into(),topic.into()])?.first().map(|row|row.get_u64(0)))
 }
 
 fn history(
@@ -64,11 +68,36 @@ impl Fence {
             && self.attempts.len() == pins.len()
     }
     pub fn validate(&self, conn: &SqliteConn) -> Result<(), String> {
+        self.validate_at(conn, None)
+    }
+
+    pub(crate) fn validate_work(
+        &self,
+        conn: &SqliteConn,
+        work: &vapor_proto::work::Record,
+    ) -> Result<(), String> {
+        if work.checks.is_empty() {
+            return Ok(());
+        }
+        if self.project != work.project
+            || self.pins != work.checks
+            || self.attempts.len() != work.checks.len()
+        {
+            return Err("The project or its required checks changed. Read the work again.".into());
+        }
+        self.validate_at(
+            conn,
+            work.target.as_ref().map(|target| target.head.as_str()),
+        )
+    }
+
+    fn validate_at(&self, conn: &SqliteConn, head: Option<&str>) -> Result<(), String> {
         for (pin, number) in self.pins.iter().zip(&self.attempts) {
             let rows = history(conn, &self.project, &pin.id, 1)?;
             let current = decision(conn, &self.project, &pin.id)?;
             if !rows.first().is_some_and(|a| {
                 a.number == *number
+                    && head.is_none_or(|sha| sha == a.revision)
                     && a.clean
                     && a.digest == pin.digest
                     && a.decision == current
@@ -77,7 +106,7 @@ impl Fence {
                     && a.outcome == CheckOutcome::Passed
             }) {
                 return Err(format!(
-                    "Replay {} from a terminal outside a session before completing this mission.",
+                    "Replay {} from a terminal outside a session before finishing.",
                     pin.id
                 ));
             }
@@ -117,6 +146,41 @@ impl VaporStore {
                     history(c, project, topic, if all { 20 } else { 1 })?,
                 ))
             })
+        })
+    }
+
+    /// [field.project] A request stores its project. A mission stores a folder
+    /// that the caller resolves outside the database lock. Standalone Field
+    /// databases may have neither table. Read only check IDs and mission folders.
+    pub fn check_dependents(&self, project: &str) -> Result<Vec<(Option<String>, String)>, String> {
+        self.lock().conn.with_snapshot(|conn| {
+            let tables = conn.query_cached(
+                "SELECT name FROM sqlite_master WHERE type='table'
+                 AND name IN ('mission_checks','work_records')",
+                &[],
+            )?;
+            let mut pins = Vec::new();
+            for table in tables {
+                let rows = match table.text(0) {
+                    "mission_checks" => conn.query_cached(
+                        "SELECT m.folder, json_extract(pin.value,'$.id')
+                         FROM mission_checks c JOIN missions m ON m.id=c.mission_id,
+                              json_each(c.pins) pin
+                         WHERE m.status IN ('active','paused') AND json_valid(c.pins)",
+                        &[],
+                    )?,
+                    "work_records" => conn.query_cached(
+                        "SELECT NULL, json_extract(pin.value,'$.id')
+                         FROM work_records w, json_each(w.state,'$.checks') pin
+                         WHERE w.open=1 AND json_valid(w.state)
+                           AND json_extract(w.state,'$.project')=?1",
+                        &[project.into()],
+                    )?,
+                    _ => continue,
+                };
+                pins.extend(rows.iter().map(|r| (r.get_opt_string(0), r.get_string(1))));
+            }
+            Ok(pins)
         })
     }
 
@@ -290,6 +354,27 @@ mod tests {
         )
         .unwrap();
         assert!(fence.validate(&db.lock().conn).is_err());
+    }
+
+    // [field.project]
+    #[test]
+    fn only_open_requests_in_the_project_contribute_to_a_replay_preview() {
+        let db = VaporStore::open_in_memory("local").unwrap();
+        db.lock()
+            .conn
+            .exec_batch(
+                r#"
+            INSERT INTO work_records(origin,start_key,initial_next,owner,open,state) VALUES
+             ('s','a','','s',1,'{"project":"app","checks":[{"id":"retry"}]}'),
+             ('s','b','','s',0,'{"project":"app","checks":[{"id":"done"}]}'),
+             ('s','c','','s',1,'{"project":"other","checks":[{"id":"retry"}]}');
+        "#,
+            )
+            .unwrap();
+        assert_eq!(
+            db.check_dependents("app").unwrap(),
+            [(None, "retry".into())]
+        );
     }
 
     // [field.project]

@@ -31,6 +31,7 @@ fn main() {
         ("bash", generate(Shell::Bash)),
         ("zsh", generate(Shell::Zsh)),
         ("fish", generate(Shell::Fish)),
+        ("work_help", include_str!("src/work_help.txt").into()),
         ("mission_help", include_str!("src/mission_help.txt").into()),
         (
             "shepherd_help",
@@ -40,6 +41,7 @@ fn main() {
         pack(&format!("{name}.z"), &text);
         fs::write(out.join(format!("{name}.len")), text.len().to_string()).unwrap();
     }
+    println!("cargo:rerun-if-changed=src/work_help.txt");
     println!("cargo:rerun-if-changed=src/mission_help.txt");
     println!("cargo:rerun-if-changed=src/shepherd_help.txt");
     println!("cargo:rerun-if-changed=src/guide.md");

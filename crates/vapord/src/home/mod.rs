@@ -80,6 +80,7 @@ pub(crate) fn read(state: &DaemonState) -> Home {
         wake: state.home_signal().manual.read(),
         needs,
         views: views::cards(state),
+        work: crate::work::cards(state),
         missions,
         usage,
         choices,

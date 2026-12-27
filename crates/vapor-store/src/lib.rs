@@ -33,6 +33,7 @@ pub mod usage_readings;
 pub mod used;
 pub mod verification;
 pub mod views;
+pub mod work;
 mod wrappers;
 
 use std::collections::BTreeMap;
@@ -313,6 +314,8 @@ pub(crate) fn normalize_device_hex16(raw: &str) -> String {
 
 struct StoreInner {
     conn: SqliteConn,
+    // Landings use the host ID verbatim. The session clock uses 16 hex digits.
+    host: String,
     landing_lookups: Vec<std::sync::Weak<landings::LandingRecipient>>,
 }
 
@@ -399,6 +402,7 @@ impl VaporStore {
             checkpointer: Arc::new(std::sync::Mutex::new(None)),
             inner: Arc::new(Mutex::new(StoreInner {
                 conn,
+                host: device_id.into(),
                 landing_lookups: Vec::new(),
             })),
             gate: Arc::new(StoreGate::new()),

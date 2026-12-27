@@ -39,6 +39,7 @@ pub mod shepherd;
 mod shepherd_sweep;
 mod signins;
 mod summary_writer;
+mod work;
 
 #[cfg(test)]
 #[must_use]
