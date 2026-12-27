@@ -4,9 +4,9 @@
 use super::super::tests::{cx, head, text};
 use super::*;
 use crate::sample::{busy, rough};
-use crate::view::{Code, Did, From, Key, Part, Then};
+use crate::view::{Code, Did, Foot, From, Key, Part, Then};
 use proptest::prelude::*;
-use vapor_proto::home::{Place, SessionState};
+use vapor_proto::home::{Changing, Live, Now, Place, SessionState};
 
 /// A pane in which the list may take this many rows.
 fn with(room: u16) -> Cx {
@@ -423,6 +423,79 @@ fn it_asks_for_the_closed_sessions_only_while_it_shows_them() {
     part.show = Show::Closed;
     assert!(part.wants(&home, &with(40)).is_some());
     assert_eq!(part.wants(&home, &with(40)), None);
+}
+
+// [sessions.live] [screen.foot] [screen.widths]
+#[test]
+fn switching_rows_render_whole_at_40_60_and_80_columns() {
+    for (change, expected, expected_foot) in [
+        (
+            Changing::Switching,
+            vapor_proto::SWITCHING_LOGIN,
+            "looking for a login with room",
+        ),
+        (
+            Changing::Login("codex-a".into()),
+            "Moving to Codex coa",
+            "moving to Codex coa",
+        ),
+    ] {
+        let mut home = busy();
+        home.live = vec![
+            Now {
+                id: "s0".into(),
+                live: vec![
+                    Live::Doing("Editing upload_test.rs".into()),
+                    Live::Changing(change.clone()),
+                    Live::Beside(3),
+                ],
+            },
+            Now {
+                id: "s9".into(),
+                live: vec![Live::Changing(change)],
+            },
+        ];
+        let part = Sessions::default();
+        let dense_part = Sessions {
+            at: Item::Session("s9".into()),
+            ..Sessions::default()
+        };
+        for width in [40, 60, 80] {
+            let cx = Cx {
+                width,
+                room: Some(40),
+                ..cx(width)
+            };
+            let rows = part.rows(&home, &cx);
+            let s0_rows: Vec<_> = rows
+                .iter()
+                .filter(|(_, line)| line.key == "s0")
+                .map(|(_, line)| line)
+                .collect();
+            assert!(s0_rows.len() >= 2, "{width}: {s0_rows:?}");
+            let second = s0_rows.last().unwrap();
+            assert_eq!(second.indent, 2, "{width}");
+            assert_eq!(second.text(), expected, "{width}");
+            assert!(!second.text().contains('…'), "{width}: {}", second.text());
+            assert!(
+                usize::from(second.indent) + second.text().width() <= usize::from(width),
+                "{width}: {}",
+                second.text()
+            );
+
+            // In a dense pane with no second rows, the footer still surfaces the switch.
+            let dense = Cx {
+                width,
+                room: Some(12),
+                ..cx
+            };
+            let Foot { left, right } = dense_part.foot(&home, &dense);
+            let foot = fit::line(left, right, width).text();
+            assert!(foot.starts_with(expected_foot), "{width}: {foot:?}");
+            assert!(foot.width() <= usize::from(width), "{width}: {foot:?}");
+            assert!(!foot.contains('…'), "{width}: {foot:?}");
+        }
+    }
 }
 
 proptest! {

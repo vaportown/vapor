@@ -74,11 +74,15 @@ fn pulls(live: &[Live]) -> Vec<Token> {
 
 /// A change of the session itself stands alone, in every state. One that stopped at a limit still
 /// waits for usage while it moves to another login.
-fn change(live: &[Live], home: &Home) -> Option<Token> {
+pub(crate) fn changing_in(live: &[Live], home: &Home) -> Option<String> {
     live.iter().find_map(|live| match live {
-        Live::Changing(change) => Some(words(&changing(change, home))),
+        Live::Changing(change) => Some(changing(change, home)),
         _ => None,
     })
+}
+
+fn change(live: &[Live], home: &Home) -> Option<Token> {
+    changing_in(live, home).map(|text| words(&text))
 }
 
 /// Each thing that goes on, for the rows of the preview, and how much runs beside them.

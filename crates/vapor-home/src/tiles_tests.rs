@@ -1305,3 +1305,122 @@ fn review_and_input_stay_above_the_chapters_of_the_selected_session() {
         assert!(rows[..at].iter().any(|row| row == end.label()), "{rows:?}");
     }
 }
+
+// [sessions.live] [screen.foot] [screen.widths]
+#[test]
+fn changing_switching_and_login_surface_in_tiles_preview_and_footer_at_40_60_and_80_columns() {
+    let cases = [
+        (
+            Changing::Switching,
+            vapor_proto::SWITCHING_LOGIN,
+            "looking for a login with room",
+        ),
+        (
+            Changing::Login("codex-a".into()),
+            "Moving to Codex coa",
+            "moving to Codex coa",
+        ),
+        (
+            Changing::Compacting,
+            "Compacting its conversation",
+            "compacting its conversation",
+        ),
+        (Changing::Reopening, "Reopening", "reopening"),
+    ];
+    for (change, expected_row, expected_foot) in cases {
+        let mut home = busy();
+        home.live = vec![Now {
+            id: "s0".into(),
+            live: vec![
+                Live::Doing("Editing upload_test.rs".into()),
+                Live::Changing(change.clone()),
+                Live::Beside(3),
+            ],
+        }];
+        let task = session(SessionState::Working);
+        let chapters: Vec<_> = home
+            .chapters
+            .iter()
+            .rev()
+            .filter(|c| c.session == "s0")
+            .collect();
+        let labels = Labels {
+            group: Some("Vapor"),
+            project: Some("vapor"),
+        };
+        for width in [40, 60, 80] {
+            // Tile in_group (both low and full-height tiles).
+            for height in [3, 12] {
+                let tile_rows = in_group(
+                    &task,
+                    Some(&upload()),
+                    &home,
+                    &cx(width, height),
+                    Labels { ..labels },
+                );
+                let live_row = tile_rows
+                    .iter()
+                    .find(|row| row.text() == expected_row)
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "missing {expected_row:?} in tile at {width}x{height}: {:?}",
+                            text(&tile_rows)
+                        )
+                    });
+                assert_eq!(live_row.indent, 2, "{width}x{height}");
+                assert!(
+                    usize::from(live_row.indent) + live_row.text().width() <= usize::from(width),
+                    "{width}x{height}: {}",
+                    live_row.text()
+                );
+            }
+
+            // Preview now section.
+            let prev_rows = preview(&task, None, &chapters, &home, &cx(width, 40));
+            let now_at = prev_rows
+                .iter()
+                .position(|row| row.text() == "Now")
+                .expect("preview has Now heading");
+            let now_row = &prev_rows[now_at + 1];
+            assert_eq!(now_row.text(), expected_row, "preview at {width}");
+            assert!(
+                usize::from(now_row.indent) + now_row.text().width() <= usize::from(width),
+                "preview at {width}: {}",
+                now_row.text()
+            );
+
+            // Footer in_full (alone and beside Enter details).
+            let foot_cx = cx(width, 3);
+            let bare = fit::line(in_full(&task, &home, &foot_cx), Vec::new(), width).text();
+            assert!(
+                bare.starts_with(expected_foot),
+                "bare footer at {width}: {bare:?}"
+            );
+            assert!(
+                bare.width() <= usize::from(width),
+                "bare at {width}: {bare:?}"
+            );
+            assert!(!bare.contains('…'), "bare at {width}: {bare:?}");
+
+            let enter = vec![Token::new(Tone::Dim, "Enter details").or(9, "↵")];
+            let with_enter = fit::line(in_full(&task, &home, &foot_cx), enter, width).text();
+            assert!(
+                with_enter.starts_with(expected_foot),
+                "footer with Enter at {width}: {with_enter:?}"
+            );
+            assert!(
+                with_enter.width() <= usize::from(width),
+                "footer with Enter at {width}: {with_enter:?}"
+            );
+            assert!(
+                !with_enter.contains('…'),
+                "footer with Enter at {width}: {with_enter:?}"
+            );
+        }
+
+        // Switching also takes precedence in the footer when the session still reports waiting for usage.
+        let waiting = session(SessionState::WaitingForUsage { until: None });
+        let foot = fit::line(in_full(&waiting, &home, &cx(60, 3)), Vec::new(), 60).text();
+        assert!(foot.starts_with(expected_foot), "waiting footer: {foot:?}");
+    }
+}

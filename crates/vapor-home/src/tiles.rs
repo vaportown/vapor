@@ -1109,10 +1109,24 @@ pub(crate) fn account(client: Client, login: Option<&Login>, cx: &Cx) -> [Token;
     }
 }
 
+/// Lowercase only the leading character so proper nouns keep their casing.
+fn lower_first(text: String) -> String {
+    let mut chars = text.chars();
+    let Some(first) = chars.next() else {
+        return text;
+    };
+    let mut out = String::with_capacity(text.len());
+    out.extend(first.to_lowercase());
+    out.push_str(chars.as_str());
+    out
+}
+
 /// Everything that the row of a session shortens, written out for the last row of the screen.
 pub(crate) fn in_full(session: &Session, home: &Home, cx: &Cx) -> Vec<Token> {
     let at = |at: Secs| when(at, cx.now, cx.utc_offset);
-    let state = match session.state {
+    let changing = doing::changing_in(home.live(&session.id), home).map(lower_first);
+    let is_changing = changing.is_some();
+    let state = changing.unwrap_or_else(|| match session.state {
         SessionState::NeedsYou => need(session, home).map_or_else(
             || "needs you".into(),
             |need| queue::called(need).to_lowercase(),
@@ -1131,7 +1145,7 @@ pub(crate) fn in_full(session: &Session, home: &Home, cx: &Cx) -> Vec<Token> {
         SessionState::Closed => {
             format!("closed {}", time(session.updated, cx.now, cx.utc_offset))
         }
-    };
+    });
     let changed = session.launch.as_ref().is_some_and(|launch| launch.changed);
     // The words name the model and the login that the session got instead of its own.
     let who = match launch_line(session, home).filter(|_| changed) {
@@ -1143,7 +1157,8 @@ pub(crate) fn in_full(session: &Session, home: &Home, cx: &Cx) -> Vec<Token> {
             login.into_iter().chain([model]).collect()
         }
     };
-    let state = Token::new(Tone::Dim, state).or(2, "");
+    // Keep live session changes ahead of login, model, and long Enter wording in narrow views.
+    let state = Token::new(Tone::Dim, state).or(if is_changing { 10 } else { 2 }, "");
     let place = Token::new(Tone::Dim, folder(&session.folder)).or(1, "");
     let mut words = vec![state];
     words.extend(who);
