@@ -56,6 +56,9 @@ fn client(
     )?;
     cmd.current_dir(work)
         .env_clear()
+        .envs(vapor_os::host::network_env())
+        // Codex from npm is a script that looks for Node here.
+        .envs(std::env::var_os("PATH").map(|path| ("PATH", path)))
         .env("TMPDIR", work)
         .env("CODEX_HOME", profile)
         .env("DO_NOT_TRACK", "1");

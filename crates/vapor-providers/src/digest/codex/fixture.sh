@@ -15,6 +15,7 @@ test "$TMPDIR" != "$CODEX_HOME"
 test "${HOME-}" != "$CODEX_HOME"
 test "$DO_NOT_TRACK" = 1
 test -z "${VAPOR_TEST_CODEX_SUMMARY+x}"
+if test -d "$CODEX_HOME/env"; then /usr/bin/env > "$CODEX_HOME/env/${mode:-file}"; fi
 if test "$mode" = keyring; then
     test "$HOME" = "${CODEX_HOME%/*}/home"
     test "$CFFIXED_USER_HOME" = "${CODEX_HOME%/*}/fixed"

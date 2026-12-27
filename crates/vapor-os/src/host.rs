@@ -20,6 +20,14 @@ pub const NETWORK_ENV: &[&str] = &[
     "NODE_EXTRA_CA_CERTS",
 ];
 
+/// What this process has of [`NETWORK_ENV`], for a program that otherwise starts with an
+/// empty environment.
+pub fn network_env() -> impl Iterator<Item = (&'static str, std::ffi::OsString)> {
+    NETWORK_ENV
+        .iter()
+        .filter_map(|&name| Some((name, std::env::var_os(name)?)))
+}
+
 /// The operating system's version as the system reports it: the product version on
 /// macOS (`15.2`), the kernel release on Linux (`6.8.0-49-generic`). `None` where it
 /// cannot be read.

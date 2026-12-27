@@ -350,6 +350,7 @@ fn probe(
             }
             ProviderKind::Antigravity => {
                 cmd.env_clear()
+                    .envs(vapor_os::host::network_env())
                     .env("PATH", "/usr/bin:/bin")
                     .env("BROWSER", "/usr/bin/false")
                     .env("HOME", home)
