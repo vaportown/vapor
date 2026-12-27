@@ -93,7 +93,7 @@ def begin(home, *clients):
     return me, Wrong()
 
 
-@journey("sessions.by-hand", "sessions.count", "sessions.rex-order", "sessions.open", "sessions.reopen", "sessions.rex-untouched", limit=300)
+@journey("sessions.by-hand", "sessions.count", "sessions.open", "sessions.reopen", "sessions.rex-untouched", limit=300)
 def own_panes(home):
     """A session of each client, in tabs of the person's own. Each ends in its shell, and comes back from the list."""
     sessions = {"claude": ("Books", "Sort the shelves"), "codex": ("Garden", "Weigh the parcels"), "agy": ("Books", "Water the beds")}
@@ -146,7 +146,7 @@ def own_panes(home):
     home.check(not wrong, f"{len(wrong)} are wrong: {'; '.join(wrong)}")
 
 
-@journey("sessions.count", "sessions.rex-order", "sessions.open", limit=300)
+@journey("sessions.count", "sessions.open", limit=300)
 def moved_panes(home):
     """The pane of a session goes to another tab and to another group while the agent works."""
     home.plan(**{"Sort the shelves": [["work", 900]], "Weigh the parcels": [["work", 1], ["say", "They are light."]]})
@@ -188,7 +188,7 @@ def moved_panes(home):
     home.check(not wrong, f"{len(wrong)} are wrong: {'; '.join(wrong)}")
 
 
-@journey("sessions.rex-order", "sessions.open", limit=200)
+@journey("sessions.count", "sessions.open", limit=200)
 def second_window(home):
     """A second window of Rex shows another group, and somebody starts a session in it."""
     me, wrong = begin(home, "claude")

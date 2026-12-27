@@ -88,6 +88,7 @@ enum Command {
     Settings(Vec<String>),
     Mission(Vec<String>),
     Field(Vec<String>),
+    Work(crate::work::Plan),
     Search {
         query: String,
         project: Option<String>,
@@ -278,6 +279,7 @@ where
         "approve-hook" => Ok(Command::ApproveHook(iter.collect())),
         "forum" => Err(FORUM_GONE.into()),
         "field" | "board" => Ok(Command::Field(iter.collect())),
+        "work" => crate::work::parse(iter.as_slice()).map(Command::Work),
         "files" => Err(FILES_GONE.into()),
         "login" | "logout" => Err("Run `vapor harness login` to sign a login in.".into()),
         gone @ ("links" | "notes" | "panel" | "trigger" | "workflow" | "health" | "routing"
@@ -1486,6 +1488,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
         Command::Desktop(args) => desktop::run(&args),
         Command::Settings(args) => settings::run(&args).await,
         Command::Field(args) => crate::field::run(&args).await,
+        Command::Work(plan) => crate::work::run(plan).await,
         Command::Mission(args) => crate::mission::run(&args).await,
         Command::Help => {
             println!("{}", crate::embedded_text::help()?);
@@ -5173,6 +5176,7 @@ mod tests {
         let guide = crate::embedded_text::guide().unwrap();
         assert!(guide.starts_with("# Working in a Vapor session"));
         assert!(guide.contains("vapor land --no-merge"));
+        assert!(guide.contains("`vapor work`") && guide.contains("vapor work show"));
         assert!(guide.contains("vapor ask \"<question>\""));
         assert!(guide.contains("vapor msg send"));
         assert!(!guide.contains("Forum") && !guide.contains("vapor files"));

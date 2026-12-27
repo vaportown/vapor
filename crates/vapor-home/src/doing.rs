@@ -31,8 +31,12 @@ pub(crate) fn line(session: &Session, live: &[Live], home: &Home, cx: &Cx, width
         }
         SessionState::Working => {
             let (mut left, right) = goes_on(session, live);
-            if let Some(branch) = &session.branch {
-                left.push(Token::new(Tone::Dim, branch).or(1, ""));
+            if let Some(branch) = session.branch.as_deref().filter(|b| !b.is_empty()) {
+                left.push(if left.is_empty() {
+                    words(branch)
+                } else {
+                    Token::new(Tone::Dim, branch).or(1, "")
+                });
             }
             (left, right)
         }

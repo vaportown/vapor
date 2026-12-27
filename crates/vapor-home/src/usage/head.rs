@@ -225,6 +225,7 @@ pub(super) fn foot(logins: &[Login], cx: &Cx) -> Vec<Token> {
         };
         let (long, short) = (form(clock), form(when));
         [
+            Token::none(),
             address(login, Tone::Text),
             Token::new(Tone::Dim, long).or(10, short),
         ]
@@ -235,24 +236,29 @@ pub(super) fn foot(logins: &[Login], cx: &Cx) -> Vec<Token> {
 /// One person has the same letters in every client, so these stand before them.
 pub(super) fn hidden(logins: Vec<&Login>, cx: &Cx) -> Vec<Token> {
     several(logins.into_iter(), |login| {
-        let who = format!(
-            "{}·{}",
-            tiles::brief(login.client),
-            crate::ends::code(login)
-        );
-        [Token::new(Tone::Text, who), rows::brief(login, cx.now)]
+        let code = crate::ends::code(login);
+        let (mark, who) = if cx.pictures {
+            (
+                tiles::client_mark(login.client),
+                Token::new(Tone::Text, code).gap(" "),
+            )
+        } else {
+            let who = format!("{}·{code}", tiles::brief(login.client));
+            (Token::none(), Token::new(Tone::Text, who))
+        };
+        [mark, who, rows::brief(login, cx.now)]
     })
 }
 
 /// Logins beside each other, each with a word after it. The last ones give way first.
 fn several<'a>(
     logins: impl ExactSizeIterator<Item = &'a Login>,
-    says: impl Fn(&Login) -> [Token; 2],
+    says: impl Fn(&Login) -> [Token; 3],
 ) -> Vec<Token> {
     let count = logins.len().min(20) as u8;
     let tokens = (0_u8..).zip(logins).flat_map(|(n, login)| {
-        let [who, word] = says(login);
-        [who, word.gap(" ")].map(|token| match n {
+        let [mark, who, word] = says(login);
+        [mark, who, word.gap(" ")].map(|token| match n {
             0 => token,
             n => token.or(80 + count.saturating_sub(n), ""),
         })

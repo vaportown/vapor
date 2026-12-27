@@ -320,7 +320,7 @@ fn the_counts_stay_when_there_is_no_room_for_the_words_beside_them() {
     );
 }
 
-// [sessions.rex-order]
+// [sessions.count]
 #[test]
 fn the_list_follows_rex() {
     let home = busy();
@@ -366,7 +366,7 @@ fn the_list_follows_rex() {
     );
 }
 
-// [sessions.rex-order]
+// [sessions.count]
 #[test]
 fn the_open_list_follows_a_group_and_its_panes_when_they_move() {
     let mut home = busy();

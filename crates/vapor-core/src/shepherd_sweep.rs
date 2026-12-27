@@ -70,7 +70,8 @@ pub struct SessionFact {
     pub resumed_from: Option<String>,
     pub earlier_conversations: Vec<String>,
     pub resumable: bool,
-    pub has_open_notification: bool,
+    /// A failed read cannot establish whether a waiting session needs an alert.
+    pub has_open_notification: Option<bool>,
     pub mission_id: Option<String>,
     pub mission_role: Option<MissionSessionRole>,
     pub mission_status: Option<String>,
@@ -171,26 +172,21 @@ pub struct SweepInput {
 
 #[inline(never)]
 fn sanitize(raw: &str, max_chars: usize) -> String {
-    let redacted = redact_secrets(raw);
-    let mut out = String::new();
-    for ch in redacted.chars() {
-        if ch.is_control()
-            || matches!(
-                ch,
-                '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}'
-            )
-        {
-            if ch == '\n' || ch == '\r' || ch == '\t' {
-                out.push(' ');
-            }
-            continue;
-        }
-        out.push(ch);
-        if out.chars().count() >= max_chars {
-            break;
-        }
-    }
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
+    // Printable whitespace distinguishes paths and the worktree IDs derived from them.
+    redact_secrets(raw)
+        .chars()
+        .filter_map(|ch| match ch {
+            '\n' | '\r' | '\t' | '\u{2028}' | '\u{2029}' => Some(' '),
+            '\u{061c}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{206f}' => None,
+            _ if ch.is_control() => None,
+            _ => Some(ch),
+        })
+        .take(max_chars)
+        .collect()
 }
 
 fn sanitize_path(raw: &str) -> String {
@@ -353,7 +349,7 @@ fn assess_live_health(session: &SessionFact, input: &SweepInput) -> LiveHealth {
 #[must_use]
 #[inline(never)]
 pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
-    let mut sessions = input.sessions.clone();
+    let mut sessions: Vec<_> = input.sessions.iter().collect();
     // Canonical input order so tie-breaks never depend on storage iteration order.
     sessions.sort_unstable_by(|a, b| a.id.cmp(&b.id));
 
@@ -398,20 +394,10 @@ pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
         if let Some(w) = s.wrapper_session_id.as_deref().filter(|w| !w.is_empty()) {
             ref_to_idx.entry(w).or_insert(idx);
         }
-        if let Some(conv) = s.native_conversation.as_deref().filter(|c| !c.is_empty()) {
-            if let Some(&first) = conv_first.get(conv) {
-                union(&mut parent, first, idx);
-            } else {
-                conv_first.insert(conv, idx);
-            }
-        }
-        for conv in &s.earlier_conversations {
+        for conv in s.native_conversation.iter().chain(&s.earlier_conversations) {
             if !conv.is_empty() {
-                if let Some(&first) = conv_first.get(conv.as_str()) {
-                    union(&mut parent, first, idx);
-                } else {
-                    conv_first.insert(conv.as_str(), idx);
-                }
+                let first = *conv_first.entry(conv.as_str()).or_insert(idx);
+                union(&mut parent, first, idx);
             }
         }
     }
@@ -485,32 +471,23 @@ pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
             .is_some_and(|ex| matches_session_ref(s, ex))
     };
 
-    // Index worktrees by canonical root in a sorted Vec (deduplicated keeping the last entry),
-    // enriching active session count and merged-by-record without extra BTreeMap codegen.
-    let mut worktrees: Vec<WorktreeFact> = input.worktrees.clone();
-    worktrees.sort_unstable_by(|a, b| {
-        a.evidence
-            .root
-            .cmp(&b.evidence.root)
-            .then_with(|| a.vapor_mission_id.cmp(&b.vapor_mission_id))
-            .then_with(|| a.head_sha.cmp(&b.head_sha))
-    });
-    let mut deduped: Vec<WorktreeFact> = Vec::with_capacity(worktrees.len());
-    for wt in worktrees {
-        if let Some(last) = deduped.last_mut()
-            && last.evidence.root == wt.evidence.root
+    // Prefer a mission record for each root. Keep the mission ID and head SHA
+    // as lexical tie-breakers. Copy only the selected facts for enrichment.
+    let mut roots = BTreeMap::new();
+    for (i, wt) in input.worktrees.iter().enumerate() {
+        let selected = roots.entry(wt.evidence.root.as_str()).or_insert(i);
+        let previous = &input.worktrees[*selected];
+        if (&wt.vapor_mission_id, &wt.head_sha) >= (&previous.vapor_mission_id, &previous.head_sha)
         {
-            *last = wt;
-        } else {
-            deduped.push(wt);
+            *selected = i;
         }
     }
-    let mut worktrees = deduped;
-    let find_wt = |worktrees: &[WorktreeFact], root: &str| -> Option<usize> {
-        worktrees
-            .binary_search_by(|wt| wt.evidence.root.as_str().cmp(root))
-            .ok()
-    };
+    let mut worktrees = Vec::with_capacity(roots.len());
+    for index in roots.values_mut() {
+        worktrees.push(input.worktrees[*index].clone());
+        *index = worktrees.len() - 1;
+    }
+    let find_wt = |root: &str| roots.get(root).copied();
 
     // Exclude Shepherd's own read-only monitoring sessions so Shepherd sitting in a repo never
     // masks unfinished work left by closed coding sessions.
@@ -519,7 +496,7 @@ pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
         if live_healthy_refs.contains(s.id.as_str())
             && !s.is_shepherd_session
             && let Some(root) = s.canonical_worktree.as_deref()
-            && let Some(wt_idx) = find_wt(&worktrees, root)
+            && let Some(wt_idx) = find_wt(root)
         {
             active_per_wt[wt_idx] += 1;
         }
@@ -533,6 +510,23 @@ pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
             .is_some_and(|sha| merged_shas.contains(sha))
         {
             wt.evidence.merged_by_record = true;
+        }
+    }
+
+    // Reviews may name a previous wrapper or task in a resumed conversation.
+    // They have a listener, but the old checkout has no additional live owner.
+    for group in &components {
+        if group.len() > 1
+            && group
+                .iter()
+                .any(|&i| live_health[i] == Some(LiveHealth::Healthy))
+        {
+            for &i in group {
+                live_healthy_refs.insert(&sessions[i].id);
+                if let Some(wrapper) = sessions[i].wrapper_session_id.as_deref() {
+                    live_healthy_refs.insert(wrapper);
+                }
+            }
         }
     }
 
@@ -569,7 +563,11 @@ pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
     let mut covered_worktrees: Vec<bool> = vec![false; worktrees.len()];
     let mut covered_prs: Vec<bool> = vec![false; input.prs.len()];
     let mut covered_revivals: Vec<bool> = vec![false; input.revivals.len()];
-    let mut covered_landings: Vec<bool> = vec![false; input.landings.len()];
+    let mut covered_landings: Vec<bool> = input
+        .landings
+        .iter()
+        .map(|landing| !landing_is_actionable(landing, &live_healthy_refs))
+        .collect();
 
     let mut sessions_scanned = 0usize;
     let mut active_healthy = 0usize;
@@ -617,9 +615,8 @@ pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
             .landings
             .iter()
             .enumerate()
-            .filter(|(_, l)| {
-                landing_is_actionable(l, &live_healthy_refs)
-                    && l.sessions.iter().any(|ls| matches_session_ref(s, ls))
+            .filter(|(index, l)| {
+                !covered_landings[*index] && l.sessions.iter().any(|ls| matches_session_ref(s, ls))
             })
             .collect();
 
@@ -635,15 +632,15 @@ pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
             && state_age >= input.stale_after_secs
             && !s.is_shepherd_session
             && s.mission_role != Some(MissionSessionRole::Chat);
-        let owned_wt_idx: Option<usize> = s
-            .canonical_worktree
-            .as_deref()
-            .and_then(|root| find_wt(&worktrees, root))
-            .filter(|&wt_idx| {
-                worktree_owner[wt_idx] == Some(idx)
-                    || (sole_idle_owner
-                        && worktrees[wt_idx].evidence.active_sessions_in_checkout == 1)
-            });
+        let owned_wt_idx: Option<usize> =
+            s.canonical_worktree
+                .as_deref()
+                .and_then(find_wt)
+                .filter(|&wt_idx| {
+                    worktree_owner[wt_idx] == Some(idx)
+                        || (sole_idle_owner
+                            && worktrees[wt_idx].evidence.active_sessions_in_checkout == 1)
+                });
         let owned_wt: Option<&WorktreeFact> = owned_wt_idx.map(|i| &worktrees[i]);
         let wt_reasons = owned_wt
             .map(|wt| worktree_reasons(&wt.evidence))
@@ -700,7 +697,7 @@ pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
                     input.stale_after_secs > 0 && state_age >= input.stale_after_secs;
                 if s.state == TaskState::Waiting && idle_or_waiting_stale {
                     kind = Some(SweepKind::StalledWaiting);
-                    if !s.has_open_notification {
+                    if s.has_open_notification == Some(false) {
                         severity = SweepSeverity::High;
                         reasons.push(SweepReason::MissingNeedsNotification);
                     } else if state_age >= working_stall {
@@ -716,14 +713,12 @@ pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
                     }
                 } else if s.state == TaskState::Working
                     && working_stall > 0
-                    && state_age >= working_stall
+                    && age >= working_stall
                     && !s.is_shepherd_session
                 {
                     kind = Some(SweepKind::StalledWorking);
                     severity = SweepSeverity::Low;
-                    reasons.push(SweepReason::WorkingWithoutUpdate {
-                        age_secs: state_age,
-                    });
+                    reasons.push(SweepReason::WorkingWithoutUpdate { age_secs: age });
                 } else if s.state == TaskState::Idle
                     && idle_or_waiting_stale
                     && !s.is_shepherd_session
@@ -892,7 +887,7 @@ pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
             });
         }
 
-        let next_step = session_next_step(s, kind, owned_wt.map(|w| &w.evidence));
+        let next_step = session_next_step(s, kind).into();
         findings.push(SweepFinding {
             id: format!("session:{}", sanitize(&s.id, 120)),
             severity,
@@ -939,13 +934,12 @@ pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
             SweepSeverity::Medium
         };
         let folder = sanitize_path(root);
-        let next_step = match &wt.vapor_mission_id {
-            Some(m) => format!(
-                "Inspect git status in {folder} and check `vapor mission show {}` before cleanup.",
-                sanitize(m, 80)
-            ),
-            None => format!("Inspect git status and branch state in {folder}."),
-        };
+        let next_step = if wt.vapor_mission_id.is_some() {
+            "Check the branch and the worker’s log under Missions."
+        } else {
+            "Inspect uncommitted changes and the branch history."
+        }
+        .into();
         findings.push(SweepFinding {
             id: format!("worktree:{folder}"),
             severity,
@@ -1009,17 +1003,14 @@ pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
             age_secs: age,
             resumable: false,
             reasons: vec![SweepReason::OpenPr {
-                repo: repo.clone(),
+                repo,
                 pr: pr.pr,
                 draft: pr.is_draft,
                 conflicting: pr.conflicting,
                 checks_failed: pr.checks_failed,
             }],
             git: None,
-            next_step: format!(
-                "Inspect pull request {repo}#{} with `gh pr view {} -R {repo}` or `vapor prs list`.",
-                pr.pr, pr.pr
-            ),
+            next_step: "Check the pull request with `vapor prs list`.".into(),
         });
     }
 
@@ -1057,21 +1048,18 @@ pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
             age_secs: input.now_secs.saturating_sub(rv.created_at_secs),
             resumable: false,
             reasons: vec![SweepReason::UnackedRevival {
-                repo: repo.clone(),
+                repo,
                 pr: rv.pr,
                 action: rv.action,
             }],
             git: None,
-            next_step: format!(
-                "Inspect `vapor prs revivals` and pull request {repo}#{} before acknowledging.",
-                rv.pr
-            ),
+            next_step: "Check `vapor prs revivals` and review the pull request.".into(),
         });
     }
 
     // Standalone stalled landings whose listeners are all dead/closed or whose phase stopped.
     for (l_idx, landing) in input.landings.iter().enumerate() {
-        if covered_landings[l_idx] || !landing_is_actionable(landing, &live_healthy_refs) {
+        if covered_landings[l_idx] {
             continue;
         }
         let failed = is_failed_or_blocked_landing(&landing.phase, landing.cancel_requested);
@@ -1095,15 +1083,12 @@ pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
             age_secs: input.now_secs.saturating_sub(landing.updated_at_secs),
             resumable: false,
             reasons: vec![SweepReason::StalledLanding {
-                repo: repo.clone(),
+                repo,
                 pr: landing.pr,
                 phase,
             }],
             git: None,
-            next_step: format!(
-                "Check `vapor land --list` and pull request {repo}#{} before resuming or cancelling.",
-                landing.pr
-            ),
+            next_step: "Check `vapor land --list` and review the pull request.".into(),
         });
     }
 
@@ -1179,66 +1164,30 @@ fn sanitize_worktree(wt: &WorktreeEvidence) -> WorktreeEvidence {
     }
 }
 
-#[inline(never)]
-fn session_next_step(s: &SessionFact, kind: SweepKind, wt: Option<&WorktreeEvidence>) -> String {
-    let id = sanitize(&s.id, 120);
-    if let Some(mission) = &s.mission_id {
-        let mission = sanitize(mission, 80);
-        return format!(
-            "Inspect `vapor mission show {mission}` and check worker `{id}` before taking action."
-        );
+// Keep names and paths in the evidence. A worker reading the report must
+// never receive a command assembled from a session, repository, or folder.
+fn session_next_step(s: &SessionFact, kind: SweepKind) -> &'static str {
+    if s.mission_id.is_some() {
+        return "Check the mission log and worker under Missions.";
     }
     match kind {
         SweepKind::OrphanedLiveProcess | SweepKind::OrphanedRexPane | SweepKind::StuckLaunching => {
-            if s.resumable {
-                format!(
-                    "Verify the session has stopped, then reopen with `vapor sessions resume {id}` if work remains."
-                )
-            } else {
-                format!(
-                    "Check `vapor sessions` and inspect `{}` for any unfinished changes.",
-                    sanitize_path(&s.folder)
-                )
-            }
+            "Check `vapor sessions` and verify whether the agent has stopped."
         }
-        SweepKind::ClosedInRexWithWork | SweepKind::InterruptedOrLost => {
-            if s.resumable {
-                format!("Reopen `{id}` with `vapor sessions resume {id}` or inspect its branch.")
-            } else if let Some(wt) = wt {
-                format!(
-                    "Inspect git status and unmerged commits in {}.",
-                    sanitize_path(&wt.root)
-                )
-            } else {
-                format!(
-                    "Review session `{id}` in Closed on the Vapor screen or inspect {}.",
-                    sanitize_path(&s.folder)
-                )
-            }
+        SweepKind::ClosedInRexWithWork | SweepKind::InterruptedOrLost if s.resumable => {
+            "Review the work in Closed. Ask before reopening the session."
         }
-        SweepKind::IdleWithUnmergedWork => {
-            if let Some(wt) = wt {
-                format!(
-                    "Review uncommitted or unmerged work in {} (session `{id}`).",
-                    sanitize_path(&wt.root)
-                )
-            } else {
-                format!("Review session `{id}` and its linked pull request or landing.")
-            }
+        SweepKind::ClosedInRexWithWork
+        | SweepKind::InterruptedOrLost
+        | SweepKind::IdleWithUnmergedWork => {
+            "Review the session, its branch, and any linked pull request."
         }
-        SweepKind::StalledWaiting => {
-            if !s.has_open_notification {
-                format!(
-                    "Open session `{id}` in Rex; it is waiting without an active Needs you item."
-                )
-            } else {
-                format!("Check Needs you or open session `{id}` in Rex.")
-            }
+        SweepKind::StalledWaiting if s.has_open_notification == Some(false) => {
+            "Check the request in Rex. It has no active Needs you item."
         }
-        SweepKind::StalledWorking => {
-            format!("Check session `{id}` in Rex to verify whether its turn is still progressing.")
-        }
-        _ => format!("Inspect session `{id}`."),
+        SweepKind::StalledWaiting => "Check Needs you or inspect the request in Rex.",
+        SweepKind::StalledWorking => "Check whether the turn is progressing in Rex.",
+        _ => "Review the session.",
     }
 }
 
@@ -1294,7 +1243,7 @@ mod tests {
             resumed_from: None,
             earlier_conversations: Vec::new(),
             resumable: true,
-            has_open_notification: false,
+            has_open_notification: Some(false),
             mission_id: None,
             mission_role: None,
             mission_status: None,
@@ -1555,12 +1504,79 @@ mod tests {
         assert_eq!(report.summary.active_healthy, 1);
     }
 
+    // [shepherd.disk]
+    #[test]
+    fn a_long_turn_with_new_updates_has_not_stalled() {
+        let mut input = base_input();
+        let mut worker = session("working", TaskState::Working);
+        worker.state_since_secs = 80_000;
+        input.sessions.push(worker);
+        assert!(evaluate_session_sweep(&input).findings.is_empty());
+        input.sessions[0].updated_at_secs = 90_000;
+        let report = evaluate_session_sweep(&input);
+        assert_eq!(
+            report.findings[0].reasons,
+            [SweepReason::WorkingWithoutUpdate { age_secs: 10_000 }]
+        );
+    }
+
+    // [shepherd.disk]
+    #[test]
+    fn a_resumed_session_keeps_its_predecessors_review_and_landing() {
+        let mut input = base_input();
+        let mut next = session("new", TaskState::Working);
+        next.resumed_from = Some("old".into());
+        input.sessions = vec![session("old", TaskState::Failed), next];
+        input.revivals.push(RevivalFact {
+            event_key: "review".into(),
+            repo: "example/repo".into(),
+            pr: 7,
+            action: TrackedPrAction::Conflict,
+            origin_session: Some("vapor-old".into()),
+            created_at_secs: 95_000,
+        });
+        input.landings.push(LandingFact {
+            id: "land".into(),
+            repo: "example/repo".into(),
+            pr: 7,
+            phase: "checking".into(),
+            merge_requested: false,
+            head_sha: None,
+            sessions: vec!["old".into()],
+            updated_at_secs: 96_000,
+            has_next_poll: true,
+            cancel_requested: false,
+        });
+        assert!(evaluate_session_sweep(&input).findings.is_empty());
+        input.sessions.pop();
+        let report = evaluate_session_sweep(&input);
+        assert_eq!(report.findings.len(), 1);
+        assert_eq!(report.findings[0].reasons.len(), 3);
+    }
+
+    // [shepherd.disk]
+    #[test]
+    fn sweep_cannot_infer_instructions_from_checkout_or_session_names() {
+        let mut input = base_input();
+        let mut lost = session("quoted-name", TaskState::Failed);
+        lost.ended_reason = Some(SessionEndKind::Lost);
+        lost.canonical_worktree = None;
+        input.sessions.push(lost);
+        input.worktrees.push(dirty_wt("/project/quoted-name"));
+        let report = evaluate_session_sweep(&input);
+        assert_eq!(report.findings.len(), 2);
+        for item in report.findings {
+            assert!(!item.next_step.contains("quoted-name"));
+            assert!(!item.next_step.contains("sessions resume"));
+        }
+    }
+
     #[test]
     fn stalled_waiting_without_needs_you_notification_is_high_severity() {
         let mut input = base_input();
         let mut s = session("stuck", TaskState::Waiting);
         s.state_since_secs = 90_000;
-        s.has_open_notification = false;
+        s.has_open_notification = Some(false);
         s.canonical_worktree = None;
         input.sessions.push(s);
 
@@ -1667,11 +1683,43 @@ mod tests {
         assert!(report.findings.is_empty(), "{:?}", report.findings);
     }
 
+    // [shepherd.disk]
+    #[test]
+    fn a_mission_copy_and_its_checkout_remain_one_finding_in_either_order() {
+        let mut input = base_input();
+        let mut mission = dirty_wt("/one");
+        mission.vapor_mission_id = Some("m-one".into());
+        input.worktrees = vec![dirty_wt("/two"), mission, dirty_wt("/one")];
+        let report = evaluate_session_sweep(&input);
+        input.worktrees.reverse();
+        assert_eq!(evaluate_session_sweep(&input), report);
+        assert_eq!(report.findings.len(), 2);
+        assert_eq!(report.findings[0].mission_id.as_deref(), Some("m-one"));
+    }
+
+    // [shepherd.disk]
+    #[test]
+    fn two_worktrees_distinguished_by_spaces_keep_their_paths_and_ids() {
+        let mut input = base_input();
+        for folder in ["/two words", "/two  words", "/two words "] {
+            input.worktrees.push(dirty_wt(folder));
+        }
+        let report = evaluate_session_sweep(&input);
+        assert_eq!(report.findings.len(), 3);
+        for tree in &input.worktrees {
+            let root = &tree.evidence.root;
+            let id = format!("worktree:{root}");
+            let item = report.findings.iter().find(|item| item.id == id).unwrap();
+            assert_eq!(item.folder.as_ref(), Some(root));
+            assert_eq!(&item.git.as_ref().unwrap().root, root);
+        }
+    }
+
     #[test]
     fn control_chars_and_secrets_are_scrubbed_from_output() {
         let mut input = base_input();
         let mut s = session("s1", TaskState::Failed);
-        s.title = "Fix \x1b[31m\u{202e}sk-ant-api03-1234567890abcdef1234567890abcdef\nboom".into();
+        s.title = "Fix \x1b[31m\u{202e}sk-ant-api03-1234567890abcdef1234567890abcdef\nboom\u{2028}\u{2029}".into();
         s.canonical_worktree = None;
         input.sessions.push(s);
 
@@ -1681,6 +1729,7 @@ mod tests {
         assert!(!title.contains('\x1b'));
         assert!(!title.contains('\u{202e}'));
         assert!(!title.contains("sk-ant-api03"));
+        assert!(!title.contains(['\u{2028}', '\u{2029}']));
     }
 
     #[test]

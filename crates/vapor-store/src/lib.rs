@@ -33,6 +33,7 @@ pub mod usage_readings;
 pub mod used;
 pub mod verification;
 pub mod views;
+pub mod work;
 mod wrappers;
 
 use std::collections::BTreeMap;
@@ -76,6 +77,8 @@ impl Device {
 
 struct StoreInner {
     conn: SqliteConn,
+    // Landings use the host ID verbatim. The session clock uses 16 hex digits.
+    host: String,
     clock: Device,
     landing_lookups: Vec<std::sync::Weak<landings::LandingRecipient>>,
 }
@@ -123,6 +126,7 @@ impl VaporStore {
         Self {
             inner: Arc::new(Mutex::new(StoreInner {
                 conn,
+                host: device_id.into(),
                 clock: Device(normalize_device_hex16(device_id)),
                 landing_lookups: Vec::new(),
             })),

@@ -774,3 +774,116 @@ fn session_column_keeps_the_list_and_switches_drafts_by_id() {
         assert_eq!(draft(&screen), "Start something else");
     }
 }
+
+fn update_work(screen: &mut Screen, work: Vec<vapor_proto::work::Card>, ms: u64) -> String {
+    let next = HomeChange {
+        version: screen.home.version + 1,
+        work: Some(work),
+        ..Default::default()
+    };
+    screen.daemon(FromDaemon::Event(HomeEvent::Change(Box::new(next))), ms);
+    text(screen)
+}
+
+// [work.request] Keep an answer cached while a review changes, then remove the work.
+#[test]
+fn session_work_follows_its_owner_without_replacing_a_reply() {
+    use vapor_proto::work::{Card, Subject};
+    let mut screen = pinned(true, 40);
+    screen.home.recent = vec![Recent {
+        session: "s0".into(),
+        seq: 999,
+        more: false,
+        moments: vec![
+            serde_json::from_value(serde_json::json!({
+                "kind":MomentKind::Said,"text":"Answer here","at":sample::NOW
+            }))
+            .unwrap(),
+        ],
+    }];
+    screen.input(Input::Paste("Draft".into()), 1000);
+    let before = text(&mut screen);
+    assert!(before.contains("Answer here") && !before.contains("Work #"));
+    let mut card = Card {
+        id: 7,
+        owner: Subject::Session("s0".into()),
+        title: "Restore".into(),
+        status: "Waiting for review".into(),
+        next: "Test recovery".into(),
+    };
+    let shown = update_work(&mut screen, vec![card.clone()], 2000);
+    assert!(shown.contains("Waiting for review"), "{shown}");
+    assert!(screen.save(None).home.unwrap().work.is_empty());
+    card.status = "Result unknown".into();
+    card.next = "Check the log".into();
+    update_work(&mut screen, vec![card.clone()], 3000);
+    for (cols, rows) in [
+        (27, 12),
+        (40, 23),
+        (80, 24),
+        (109, 24),
+        (110, 24),
+        (219, 40),
+    ] {
+        screen.resize(cols, rows);
+        let shown = text(&mut screen);
+        for words in [
+            "Restore",
+            "Result unknown",
+            "Next · Check the log",
+            "Answer here",
+            "Draft",
+            "Send",
+        ] {
+            assert!(
+                shown.contains(words),
+                "{cols}x{rows} missing {words}\n{shown}"
+            );
+        }
+        assert!(!shown.contains("Waiting for review"));
+    }
+    screen.resize(40, 23);
+    let other = Card {
+        id: 8,
+        title: "Deploy".into(),
+        ..card.clone()
+    };
+    let shown = update_work(&mut screen, vec![card.clone(), other], 4000);
+    assert!(
+        shown.contains("More in Activity") && !shown.contains("Deploy"),
+        "{shown}"
+    );
+    press(&mut screen, Code::Tab, 5000);
+    assert!(!text(&mut screen).contains("Work #"));
+    press(&mut screen, Code::Tab, 6000);
+    let shown = text(&mut screen);
+    assert!(
+        shown.contains("Restore") && shown.contains("Deploy") && shown.contains("Draft"),
+        "{shown}"
+    );
+    card.owner = Subject::Mission("s0".into());
+    let shown = update_work(&mut screen, vec![card.clone()], 7000);
+    assert!(!shown.contains("Work #"), "{shown}");
+    press(&mut screen, Code::Tab, 8000);
+    assert!(!text(&mut screen).contains("Work #"));
+    card.owner = Subject::Session("s0".into());
+    assert!(update_work(&mut screen, vec![card.clone()], 9000).contains("Work #"));
+    let shown = update_work(&mut screen, vec![], 10000);
+    assert!(
+        !shown.contains("Work #") && shown.contains("Draft"),
+        "{shown}"
+    );
+    update_work(&mut screen, vec![card], 11000);
+    screen.daemon(
+        FromDaemon::Offline {
+            words: "Offline".into(),
+            stuck: true,
+        },
+        12000,
+    );
+    let shown = text(&mut screen);
+    assert!(
+        shown.contains("Offline") && !shown.contains("Check the log") && shown.contains("Draft"),
+        "{shown}"
+    );
+}

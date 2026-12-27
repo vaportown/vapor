@@ -3,7 +3,7 @@
 
 //! What Vapor's one screen shows, and what a person can ask it to do.
 //!
-//! `GET /v1/home/feed?format=7` answers with one JSON object per line: [`HomeEvent::All`]
+//! `GET /v1/home/feed?format=8` answers with one JSON object per line: [`HomeEvent::All`]
 //! first, then a [`HomeEvent::Change`] whenever something changes. A quiet feed sends
 //! nothing. `POST /v1/home/act` takes one [`HomeRequest`] and answers with a [`HomeReply`].
 //! Only the person's own token may use either route. A session never can.
@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 
 /// Raise this for an incompatible feed and in each release that changes the screen.
 /// Older screens rely on a 426 response to start the installed program.
-pub const FORMAT: u32 = 7;
+pub const FORMAT: u32 = 8;
 
 /// [queue.first] Minimum age of a request and of the last local input.
 pub const IDLE_MS: u64 = 6_000;
@@ -1255,6 +1255,9 @@ pub struct Home {
     /// Only a short preview travels with the screen.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub views: Vec<crate::views::Card>,
+    /// Open work, oldest first. A session and a mission can share an id.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub work: Vec<crate::work::Card>,
     pub missions: Vec<Mission>,
     pub usage: Usage,
     pub models: Vec<ModelRow>,
@@ -1303,6 +1306,8 @@ pub struct HomeChange {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub views: Option<Vec<crate::views::Card>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub work: Option<Vec<crate::work::Card>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub usage: Option<Usage>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub models: Option<Vec<ModelRow>>,
@@ -1344,6 +1349,7 @@ impl Home {
             needs: Vec::new(),
             missions: Vec::new(),
             views: Vec::new(),
+            work: Vec::new(),
             usage: Usage {
                 outlook: Outlook::NotSetUp,
                 logins: Vec::new(),
@@ -1425,6 +1431,7 @@ impl Home {
         put(&mut self.needs, change.needs);
         put(&mut self.missions, change.missions);
         put(&mut self.views, change.views);
+        put(&mut self.work, change.work);
         put(&mut self.usage, change.usage);
         put(&mut self.models, change.models);
         put(&mut self.choices, change.choices);
@@ -1475,6 +1482,7 @@ impl Home {
             needs: new(&self.needs, &next.needs),
             missions: new(&self.missions, &next.missions),
             views: new(&self.views, &next.views),
+            work: new(&self.work, &next.work),
             usage: new(&self.usage, &next.usage),
             models: new(&self.models, &next.models),
             choices: new(&self.choices, &next.choices),
@@ -1943,6 +1951,37 @@ mod tests {
         next.version = 1;
         assert_eq!(old, next);
         assert!(old.change_to(&next).is_none());
+    }
+
+    // [work.request] An omitted list keeps the work. An empty list removes it.
+    #[test]
+    fn work_alone_can_change_a_screen_in_either_direction() {
+        let mut home = Home::empty();
+        let empty = serde_json::to_value(&home).unwrap();
+        assert!(empty.get("work").is_none());
+        assert_eq!(serde_json::from_value::<Home>(empty).unwrap(), home);
+        let mut next = home.clone();
+        next.work.push(crate::work::Card {
+            id: 1,
+            owner: crate::work::Subject::Session("a".into()),
+            title: "Prepare release".into(),
+            status: "Waiting".into(),
+            next: "Review changes".into(),
+        });
+        home.apply(home.change_to(&next).unwrap()).unwrap();
+        assert_eq!(home.work, next.work);
+        next.rex = Rex::Connected;
+        let change = home.change_to(&next).unwrap();
+        assert!(change.work.is_none());
+        home.apply(change).unwrap();
+        assert_eq!(home.work, next.work);
+        next.work.clear();
+        let change = home.change_to(&next).unwrap();
+        let change = serde_json::to_value(change).unwrap();
+        assert_eq!(change["work"], serde_json::json!([]));
+        home.apply(serde_json::from_value(change).unwrap()).unwrap();
+        assert!(home.work.is_empty());
+        assert!(home.change_to(&next).is_none());
     }
 
     #[test]

@@ -552,6 +552,7 @@ impl Screen {
         }
         if let Some(h) = &mut home {
             h.views.clear();
+            h.work.clear();
         }
         Saved::new(home, parts, look)
     }
@@ -2588,6 +2589,9 @@ impl Screen {
     fn receive(&mut self, event: FromDaemon, ms: u64) {
         match event {
             FromDaemon::Offline { words, stuck } => {
+                // [work.request] Only a live feed can say what to do next.
+                // Reconnecting starts with the whole screen.
+                self.home.work.clear();
                 self.replies.disconnected();
                 self.idle.cancel();
                 // A wake request belongs to that service. A fresh feed owns the switches.
@@ -2704,6 +2708,7 @@ impl Screen {
                     self.idle.cancel();
                     self.replies.disconnected();
                     self.missed = true;
+                    self.home.work.clear();
                     self.effects.push(Effect::Reopen);
                     return;
                 }
@@ -3010,6 +3015,7 @@ fn only_words(from: &FromDaemon) -> bool {
         needs: None,
         missions: None,
         views: None,
+        work: None,
         usage: None,
         models: None,
         choices: None,

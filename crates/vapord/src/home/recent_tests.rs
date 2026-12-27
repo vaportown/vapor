@@ -1551,3 +1551,43 @@ async fn session_column_reads_the_selection_first_and_keeps_neighbours_small() {
     assert_eq!(next[0].session, "b");
     assert_eq!(next[0].moments.last().unwrap().text, text);
 }
+
+// [sessions.open] [screen.fast] The screen keeps only a preview once B is requested.
+// The daemon can see just the last of two quick selections, even with a read underway.
+#[tokio::test(start_paused = true)]
+async fn session_column_returns_the_whole_unchanged_answer_after_a_quick_switch_back() {
+    let bed = Bed::new().await;
+    let text = "long message ".repeat(800) + "end";
+    bed.asks(TALK, &text);
+    let mut eyes = Eyes::new(&bed.state, None);
+    let select = |id: &str| {
+        let mut detail = view(&[id], &[]);
+        detail.detail = true;
+        bed.state.home_signal().looks.update(None, detail, None);
+    };
+    select("a");
+    let first = eyes.news().await.recent;
+    assert_eq!(first[0].moments.last().unwrap().text, text);
+    let mut seq = first[0].seq;
+    for reading in [false, true] {
+        let release = if reading {
+            Some(eyes.hold_read().await)
+        } else {
+            None
+        };
+        let start = Instant::now();
+        select("b");
+        select("a");
+        if let Some(release) = release {
+            release.send(()).unwrap();
+            assert!(eyes.news().await.recent.is_empty());
+        }
+        let next = eyes.news().await.recent;
+        assert!(start.elapsed() < PACE, "{:?}", start.elapsed());
+        assert_eq!(next.len(), 1);
+        assert!(next[0].seq > seq);
+        seq = next[0].seq;
+        assert_eq!(next[0].moments.last().unwrap().text, text);
+        assert!(eyes.news().await.recent.is_empty());
+    }
+}
