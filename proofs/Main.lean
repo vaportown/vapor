@@ -1,12 +1,14 @@
 import VaporProofs.Ranking
 import VaporProofs.Meter
+import VaporProofs.QuotaHistory
 
 /-!
 # Vapor Lean 4 Differential Oracle CLI
 
 Reads newline-delimited, tab-separated commands from `stdin` and prints one
 tab-separated response per line to `stdout` so `vapor-core` property tests can
-verify differential equivalence against the Lean 4 ranking and lease models.
+verify differential equivalence against the Lean 4 ranking, lease, and quota
+history models.
 -/
 
 open VaporProofs
@@ -111,6 +113,155 @@ private def parseGroups (fields : List String) : Except String (List QuotaGroup)
   let some n := parseNat? count | throw "BAD_GROUP_COUNT"
   if n * 2 != pairs.length then throw "BAD_GROUP_COUNT"
   parsePairs pairs
+
+private def parseCause? (s : String) : Option QuotaResetCause :=
+  match trimStr s with
+  | "observed" => some .Observed
+  | "claimed" => some .Claimed
+  | _ => none
+
+private def formatCause : QuotaResetCause → String
+  | .Observed => "observed"
+  | .Claimed => "claimed"
+
+private def parseMarkKind? (s : String) : Option QuotaMarkKind :=
+  match trimStr s with
+  | "reset" => some .Reset
+  | "limit_reached" => some .LimitReached
+  | _ => none
+
+private def formatMarkKind : QuotaMarkKind → String
+  | .Reset => "reset"
+  | .LimitReached => "limit_reached"
+
+private def parseWindowName? (s : String) : Option (Option QuotaWindowName) :=
+  match trimStr s with
+  | "-" => some none
+  | "five_hour" => some (some .FiveHour)
+  | "weekly" => some (some .Weekly)
+  | _ => none
+
+private def formatWindowName : Option QuotaWindowName → String
+  | none => "-"
+  | some .FiveHour => "five_hour"
+  | some .Weekly => "weekly"
+
+private def formatOptNat (n : Option Nat) : String :=
+  match n with
+  | none => "-"
+  | some v => toString v
+
+private def formatOptStr (s : Option String) : String :=
+  s.getD "-"
+
+private def parseOptSeconds? (s : String) : Except String (Option Nat) := do
+  let t := trimStr s
+  if t == "-" then
+    return none
+  let some n := parseSeconds? t | throw "BAD_SECONDS"
+  return some n
+
+private def parseOptBps? (s : String) : Except String (Option BasisPoints) := do
+  let t := trimStr s
+  if t == "-" then
+    return none
+  let some n := parseNat? t | throw "BAD_BPS"
+  if h : n ≤ bpFull then
+    return some ⟨n, h⟩
+  else
+    throw "BPS_OUT_OF_RANGE"
+
+private def parseNamedGroup? (s : String) : Except String NamedQuotaGroup := do
+  match (trimStr s).splitOn "|" with
+  | [name, fiveStr, weekStr] =>
+    if name.isEmpty then throw "BAD_NAMED_GROUP"
+    let five ← parseWindow? fiveStr
+    let week ← parseWindow? weekStr
+    return { name := name, fiveHour := five, weekly := week }
+  | _ => throw "BAD_NAMED_GROUP"
+
+private def parseSnapshot? (s : String) : Except String (Option UsageSnapshot) := do
+  let t := trimStr s
+  if t == "-" then
+    return none
+  match t.splitOn ";" with
+  | obsStr :: fiveStr :: weekStr :: groupStrs =>
+    let some obs := parseSeconds? obsStr | throw "BAD_OBSERVED"
+    let five ← parseWindow? fiveStr
+    let week ← parseWindow? weekStr
+    let mut groups : List NamedQuotaGroup := []
+    for gStr in groupStrs do
+      let g ← parseNamedGroup? gStr
+      groups := groups ++ [g]
+    return some { observedAtSecs := obs, fiveHour := five, weekly := week, groups := groups }
+  | _ => throw "BAD_SNAPSHOT"
+
+private def formatMark (m : HarnessQuotaMark) : String :=
+  String.intercalate ";"
+    [ m.accountId
+    , formatProvider m.provider
+    , formatMarkKind m.kind
+    , formatWindowName m.window
+    , formatOptStr m.group
+    , toString m.observedAtSecs
+    , formatOptNat m.previousObservedAtSecs
+    , formatOptNat m.scheduledResetAtSecs
+    , formatOptNat (m.usedBefore.map BasisPoints.val)
+    , formatOptNat (m.usedAfter.map BasisPoints.val)
+    , formatOptNat m.earlyBySecs
+    , (m.cause.map formatCause).getD "-"
+    ]
+
+private def parseMark? (s : String) : Except String HarnessQuotaMark := do
+  match (trimStr s).splitOn ";" with
+  | [ accId, provStr, kindStr, winStr, grpStr, obsStr, prevStr, schedStr
+    , ubStr, uaStr, earlyStr, causeStr ] =>
+    let some provider := parseProvider? provStr | throw "BAD_PROVIDER"
+    let some kind := parseMarkKind? kindStr | throw "BAD_MARK_KIND"
+    let some window := parseWindowName? winStr | throw "BAD_WINDOW_NAME"
+    let some observed := parseSeconds? obsStr | throw "BAD_OBSERVED"
+    let prevObserved ← parseOptSeconds? prevStr
+    let scheduled ← parseOptSeconds? schedStr
+    let usedBefore ← parseOptBps? ubStr
+    let usedAfter ← parseOptBps? uaStr
+    let earlyBy ← parseOptSeconds? earlyStr
+    let cause ←
+      if trimStr causeStr == "-" then
+        pure none
+      else
+        match parseCause? causeStr with
+        | some c => pure (some c)
+        | none => throw "BAD_CAUSE"
+    return {
+      accountId := accId
+      provider := provider
+      kind := kind
+      window := window
+      group := parseOptStr grpStr
+      observedAtSecs := observed
+      previousObservedAtSecs := prevObserved
+      scheduledResetAtSecs := scheduled
+      usedBefore := usedBefore
+      usedAfter := usedAfter
+      earlyBySecs := earlyBy
+      cause := cause
+    }
+  | _ => throw "BAD_MARK"
+
+private def formatSummary (s : HarnessQuotaSummary) : String :=
+  String.intercalate ";"
+    [ s.accountId
+    , formatProvider s.provider
+    , formatWindowName s.window
+    , formatOptStr s.group
+    , toString s.resets
+    , toString s.earlyResets
+    , toString s.claimedResets
+    , toString s.limitsReached
+    , formatOptNat (s.averageUsedBefore.map BasisPoints.val)
+    , formatOptNat s.lastResetAtSecs
+    , formatOptNat s.lastLimitAtSecs
+    ]
 
 private def handleCommand (state : PoolState) (parts : List String) :
     Except String (PoolState × String) := do
@@ -217,6 +368,29 @@ private def handleCommand (state : PoolState) (parts : List String) :
     let act := activeSessions state accountId
     let fr := activeFrontier state accountId
     return (state, s!"OK\tCOUNTS\t{act}\t{fr}\t{state.nextToken}")
+  | ["DETECT_RESETS", accountId, provStr, atStr, causeStr, beforeStr, afterStr] =>
+    let some provider := parseProvider? provStr | throw "BAD_PROVIDER"
+    let some atSecs := parseSeconds? atStr | throw "BAD_AT_SECS"
+    let some cause := parseCause? causeStr | throw "BAD_CAUSE"
+    let before ← parseSnapshot? beforeStr
+    let some after ← parseSnapshot? afterStr | throw "BAD_AFTER_SNAPSHOT"
+    let marks := detectResets accountId provider before after atSecs cause
+    let header := s!"OK\tDETECT_RESETS\t{marks.length}"
+    return (state, String.intercalate "\t" (header :: marks.map formatMark))
+  | ["LIMIT_REACHED", accountId, provStr, atStr, usageStr] =>
+    let some provider := parseProvider? provStr | throw "BAD_PROVIDER"
+    let some atSecs := parseSeconds? atStr | throw "BAD_AT_SECS"
+    let usage ← parseSnapshot? usageStr
+    let mark := limitReached accountId provider usage atSecs
+    return (state, s!"OK\tLIMIT_REACHED\t{formatMark mark}")
+  | "SUMMARIZE_MARKS" :: markStrs =>
+    let mut marks : List HarnessQuotaMark := []
+    for raw in markStrs do
+      let m ← parseMark? raw
+      marks := marks ++ [m]
+    let summaries := summarize marks
+    let header := s!"OK\tSUMMARIZE_MARKS\t{summaries.length}"
+    return (state, String.intercalate "\t" (header :: summaries.map formatSummary))
   | _ =>
     throw "UNKNOWN_COMMAND"
 

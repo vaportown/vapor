@@ -109,7 +109,7 @@ pub(crate) async fn screen_pids(state: &DaemonState, waiting: &[u32], grace: Dur
 }
 
 impl Looks {
-    fn open(&self, screen: Option<Peer>, feed: String) -> watch::Receiver<View> {
+    pub(super) fn open(&self, screen: Option<Peer>, feed: String) -> watch::Receiver<View> {
         let (view, eyes) = watch::channel(View::default());
         let mut looks = self.0.lock().unwrap_or_else(|e| e.into_inner());
         looks.retain(|other| other.screen != screen);

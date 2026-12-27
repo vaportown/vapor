@@ -813,6 +813,9 @@ public final class HomeFeedWatcher: @unchecked Sendable {
             case .offline(let reason):
                 onStateChange(state, .offline(reason))
             case .formatMismatch:
+                // Never leave retained snapshot data or badge counts active when the daemon
+                // rejects our wire format with HTTP 426 / 404.
+                state = HomeFeedState()
                 onStateChange(state, .formatMismatch)
                 backoff = min(max(backoff, 5.0), 15.0)
             case .authRefused:

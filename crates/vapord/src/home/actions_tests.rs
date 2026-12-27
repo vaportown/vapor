@@ -1672,6 +1672,41 @@ async fn a_start_that_nobody_registers_fails_by_itself() {
     }
 }
 
+#[tokio::test]
+async fn a_wrapper_that_exits_after_claiming_its_start_receipt_still_settles() {
+    let fake = FakeRex::new();
+    let state = daemon(&fake).await;
+    let home = state.effective_home_dir();
+    let mut task = record(
+        &state,
+        "claim-crash".into(),
+        session("claim-crash", "Fix the build"),
+    )
+    .unwrap();
+    task.rex_block = Some("b-2".into());
+    let overdue_at = task.updated_at_secs + STARTING.as_secs();
+    let opening = task.facets.get(OPENING).cloned();
+    state.hold_tasks().upsert(task);
+
+    // The wrapper claims its start receipt lock, then stalls past STARTING.
+    let receipt = mission_receipts::hold(&home, "claim-crash", "claim-crash", std::process::id())
+        .unwrap()
+        .expect("claim start receipt");
+
+    settle_timeout(&state, "claim-crash", opening.as_ref()).await;
+    assert_eq!(ended(&state.get_task("claim-crash").unwrap()), None);
+
+    // The wrapper now crashes before calling attach; the periodic start sweep settles it.
+    // Unlock explicitly because a concurrent test fork can briefly inherit the open fd.
+    receipt.unlock().unwrap();
+    drop(receipt);
+    reap_starts(&state, overdue_at).await;
+
+    let task = state.get_task("claim-crash").unwrap();
+    assert_eq!(task.state, TaskState::Failed);
+    assert_eq!(task.headline, NEVER_STARTED);
+}
+
 #[test]
 fn the_list_knows_why_a_session_ended() {
     let state = DaemonState::new(Default::default(), None, None);

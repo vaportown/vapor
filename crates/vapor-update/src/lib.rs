@@ -202,6 +202,17 @@ impl Context {
         Ok(changed)
     }
 
+    /// Restores automatic updates paused by an earlier manual rollback once `self.running`
+    /// is active at a newer release than the rollback target.
+    pub fn resume_rollback(&self) {
+        rollback::resume(
+            &self.layout,
+            &self.config_dir,
+            &self.state_dir,
+            &self.running,
+        );
+    }
+
     fn confirm_auto(&self) -> Result<(), UpdateError> {
         if self.installed() != self.running {
             return Err(UpdateError::Io(

@@ -158,7 +158,7 @@ impl Feed {
 }
 
 /// What brings a screen from `last` to `next`, or nothing when they show the same.
-fn event(last: Option<&Home>, next: &mut Home) -> Option<HomeEvent> {
+pub(super) fn event(last: Option<&Home>, next: &mut Home) -> Option<HomeEvent> {
     next.version = last.map_or(0, |last| last.version) + 1;
     match last {
         Some(last) if !lost_a_chapter(last, next) => last

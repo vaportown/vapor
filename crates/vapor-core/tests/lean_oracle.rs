@@ -33,6 +33,8 @@ use vapor_proto::{
 
 #[path = "lean_oracle/meter.rs"]
 mod meter;
+#[path = "lean_oracle/quota_history.rs"]
+mod quota_history;
 
 struct OracleClient {
     _child: Child,

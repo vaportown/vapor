@@ -48,6 +48,14 @@ passes PoolLease PoolLease
 passes PoolLease PoolLeaseHandoff
 passes NotificationRecord NotificationRecord
 passes QuestionRecovery QuestionRecovery
+passes ExclusiveSlot ExclusiveSlot
+passes UpdateLifecycle UpdateLifecycle
+passes InboxDelivery InboxDelivery
+passes HomeFeedSync HomeFeedSync
+passes HomeFeedSync HomeFeedSyncMultiRow
+passes SessionRecovery SessionRecovery
+passes SessionApproval SessionApproval
+passes SessionApproval SessionApprovalProgress
 
 fails InPlaceRotation InPlaceRotationMutantRetire KeepTypedReplacement \
   '<ReplacementUserTyped.*last_replacement_disposition = "retired"'
@@ -61,3 +69,58 @@ fails QuestionRecovery QuestionRecoveryLostWrite WriteAccountedFor '<Storage.*<R
 fails QuestionRecovery QuestionRecoveryLostRead ReadAccountedFor '<Report.*<Read'
 fails QuestionRecovery QuestionRecoveryStale NeverRewind '<Report.*<Claim.*<Report.*<Commit'
 fails QuestionRecovery QuestionRecoveryQuiet CatchesUp '<Read.*<Storage'
+fails ExclusiveSlot ExclusiveSlotMutantSwitchWhileLeased NoMidTurnKickout \
+  '<AcquireLease.*<MarkExhausted.*<BeginSwitch.*<SignOut'
+fails ExclusiveSlot ExclusiveSlotMutantAliasLeak NoLegacyAliasLease '<AcquireLease.*legacy'
+fails ExclusiveSlot ExclusiveSlotMutantDrainStarve DrainAndSwitchLiveness \
+  '<MarkExhausted.*<AcquireLease.*Back to state'
+fails ExclusiveSlot ExclusiveSlotMutantRestartStuck DrainAndSwitchLiveness \
+  '<MarkExhausted.*<BeginSwitch.*<DaemonRestart'
+fails UpdateLifecycle UpdateLifecycleMutantInterruptJob NoRestartInterruptsJob \
+  '<(LandingStart|MissionPublishTurn).*<DaemonTick'
+fails UpdateLifecycle UpdateLifecycleMutantSingleTick NoRestartInterruptsJob \
+  '<MissionCheckHold.*<DaemonTick'
+fails UpdateLifecycle UpdateLifecycleMutantDowngrade NoUnexpectedDowngrade \
+  '<(ManualInstallStart|BgStartAuto)\(.*<(ManualInstallActivate|BgActivate)'
+fails UpdateLifecycle UpdateLifecycleMutantReinstallPaused AutoRespectsPauseAndBlocked \
+  '<ManualRollbackWriteConfig.*<BgActivate'
+fails UpdateLifecycle UpdateLifecycleMutantInstallBlocked AutoRespectsPauseAndBlocked \
+  '<WithdrawRelease\(.*<BgActivate'
+fails UpdateLifecycle UpdateLifecycleMutantLostPauseCrash PausePreservedOnCrash \
+  '<ManualRollbackStart.*<CliCrash.*<DaemonResume'
+fails InboxDelivery InboxDeliveryMutantTypeIntoDialog NoTypeIntoGuard \
+  '<Claim.*<Toggle(Dialog|Approval|Draft).*<(TypeText|PressEnter)'
+fails InboxDelivery InboxDeliveryMutantSuperseded NoSupersededTyped \
+  '<Queue\(.*<Queue\(.*<Claim.*<TypeText'
+fails InboxDelivery InboxDeliveryMutantLostClaim AtLeastOnceAccounting \
+  '<Queue\(.*<Claim.*<WrapperCrash'
+fails InboxDelivery InboxDeliveryMutantNoExpiry EventuallySettled \
+  '<Claim.*<WrapperCrash.*<WrapperRestart'
+fails HomeFeedSync HomeFeedSyncMutantStaleDelta SnapshotBeforeDelta \
+  '<Disconnect.*<OpenFeed.*<InjectStaleFirstDelta.*<ClientReceive'
+fails HomeFeedSync HomeFeedSyncMutantSeqGap SnapshotBeforeDelta \
+  '<DaemonEmitChange.*<CorruptOrGapWire.*<ClientReceive'
+fails HomeFeedSync HomeFeedSyncMutantDroppedLook EventualStateEquivalence \
+  '<ClientLook\(\{\}\).*<ClientLook\(\{"a"\}\).*<ApplyLook'
+fails HomeFeedSync HomeFeedSyncMutantSilentMismatch FormatMismatchSafe \
+  '<ToggleFormat.*<OpenFeed'
+fails HomeFeedSync HomeFeedSyncMutantLostCoalesce WakeAccountedFor \
+  '<DaemonEmitAll.*<DaemonMutate'
+fails SessionRecovery SessionRecoveryMutantDuplicate SingleLiveOwner \
+  '<WrapperClaimAndStart\(.*<WrapperClaimAndStart\('
+fails SessionRecovery SessionRecoveryMutantResurrectClosed NoResurrectClosedOrRefused \
+  '<(ManualClose|RexRefuseOpen|SettleTimeout).*<ClaimRexRestore\('
+fails SessionRecovery SessionRecoveryMutantUnboundedRetry BoundedRecoveries \
+  '<(RecoverLostSession|ClaimRexRestore).*<(RecoverLostSession|ClaimRexRestore).*<(RecoverLostSession|ClaimRexRestore)'
+fails SessionRecovery SessionRecoveryMutantPidHijack WrapperOwnershipSound \
+  '<(WrapperCrash|RexCrash).*<OsRecyclePid\(.*<DaemonStart'
+fails SessionRecovery SessionRecoveryMutantStuckStart EventualConvergence \
+  '<DaemonCrash.*<DaemonStart|<SettleTimeout.*<WrapperCrash\('
+fails SessionApproval SessionApprovalMutantStaleRev NoStaleRevision \
+  '<HookBegin.*<PersonChange\(FALSE\).*<PersonChange\(TRUE\).*<JudgeApproveCommit'
+fails SessionApproval SessionApprovalMutantRexLeak NoRexRecoveryLeak \
+  '<RexRecover.*<HookBegin.*<JudgeApproveCommit'
+fails SessionApproval SessionApprovalMutantRecycledPid NoIdentityOrBirthMismatch \
+  '<HookBegin.*<ProcessRecycle.*<JudgeApproveCommit'
+fails SessionApproval SessionApprovalMutantEvictStale NoRestrictedOrStaleExecution \
+  '<WrapperOfferSync.*<WrapperGoStale.*<HookBegin.*<HookWaitExpire.*<JudgeApproveCommit'
