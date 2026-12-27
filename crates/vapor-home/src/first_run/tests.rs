@@ -1409,4 +1409,78 @@ fn reviewing_setup_only_saves_edits_even_across_feed_updates() {
         press(&mut part, &home, &[Code::End, Code::Enter]),
         Did::And(Then::Focus(Which::Prompt))
     );
+    part.leave();
+
+    // Toggling a switch or quality and reverting it back sends no write.
+    part.tap(&review, &home, &WIDE);
+    part.tap(&switch, &home, &WIDE);
+    part.tap(&switch, &home, &WIDE);
+    part.tap(&Tap(Quality::Balanced.name().into()), &home, &WIDE);
+    part.tap(&Tap(Quality::Best.name().into()), &home, &WIDE);
+    assert_eq!(
+        press(&mut part, &home, &[Code::End, Code::Enter]),
+        Did::And(Then::Focus(Which::Prompt))
+    );
+}
+
+// [settings.first-run] [settings.now]
+#[test]
+fn review_setup_opens_even_when_rex_or_service_setup_is_pending() {
+    let review = Tap(settings::REVIEW.into());
+
+    // Rex unavailable (such as Linux without Rex) with confirmed settings.
+    let mut no_rex = sample::quiet();
+    no_rex.rex = Rex::NotInstalled;
+    let mut part = FirstRun::showing(Here {
+        rex: Rex::NotInstalled,
+        login: true,
+        ..here(SignedIn, SignedIn, SignedIn)
+    });
+    part.changed(&no_rex, &WIDE);
+    assert!(!part.open());
+    assert_eq!(part.tap(&review, &no_rex, &WIDE), Did::Done);
+    assert!(part.open());
+    assert!(
+        rows(&part, &no_rex)
+            .iter()
+            .any(|r| r.contains("Keep these"))
+    );
+    part.leave();
+    assert!(!part.open());
+
+    // Rex not running with unconfirmed settings: Review setup confirms defaults on Keep these.
+    let mut unconfirmed = sample::defaults();
+    unconfirmed.rex = Rex::NotRunning;
+    let mut part = FirstRun::showing(Here {
+        rex: Rex::NotRunning,
+        login: true,
+        ..here(SignedIn, SignedIn, SignedIn)
+    });
+    part.changed(&unconfirmed, &WIDE);
+    assert!(!part.open());
+    assert_eq!(part.tap(&review, &unconfirmed, &WIDE), Did::Done);
+    assert!(part.open());
+    assert_eq!(
+        press(&mut part, &unconfirmed, &[Code::End, Code::Enter]),
+        keeps(None, &[])
+    );
+    assert_eq!(
+        part.reply(HomeReply::Done, &unconfirmed, &WIDE),
+        Did::And(Then::Focus(Which::Prompt))
+    );
+    part.leave();
+    assert!(!part.open());
+
+    // Startup::Install still lets Settings reopen Vapor defaults.
+    let home = sample::quiet();
+    let mut part = FirstRun::showing(Here {
+        startup: Startup::Install,
+        login: true,
+        ..here(SignedIn, SignedIn, SignedIn)
+    });
+    part.changed(&home, &WIDE);
+    assert!(!part.open());
+    assert_eq!(part.tap(&review, &home, &WIDE), Did::Done);
+    assert!(part.open());
+    assert!(rows(&part, &home).iter().any(|r| r.contains("Keep these")));
 }

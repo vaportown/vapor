@@ -3889,3 +3889,50 @@ fn f4_opens_settings_and_r_reviews_setup_from_the_keyboard() {
         assert!(!screen.starting());
     }
 }
+
+// [settings.first-run] [settings.now] [screen.foot]
+#[test]
+fn connections_only_home_opens_settings_and_reviews_setup() {
+    let mut home = sample::connections();
+    home.settings = sample::quiet().settings;
+    assert_eq!(home.usage.outlook, Outlook::NotSetUp);
+    assert!(crate::picker::has_connections(&home));
+    for cols in [40, 60, 80, 120] {
+        let mut screen = opened(home.clone(), false, cols, 32);
+        press(&mut screen, Code::Char('q'), 1_000);
+        screen.frame();
+        screen.shown(1_000);
+        assert!(!screen.first_run());
+        // Keyboard F4 opens Settings and survives a subsequent feed update.
+        assert!(press(&mut screen, Code::F4, 1_900).is_empty());
+        assert_eq!(screen.focus, Which::Usage);
+        let shown = text(&mut screen);
+        assert!(shown.contains("Review setup"), "{cols}\n{shown}");
+        screen.daemon(
+            FromDaemon::Event(HomeEvent::All(Box::new(home.clone()))),
+            2_100,
+        );
+        assert_eq!(screen.focus, Which::Usage);
+        assert!(text(&mut screen).contains("Review setup"), "{cols}");
+        // R opens Review setup, and Esc returns to the prompt without losing the draft.
+        assert!(press(&mut screen, Code::Char('r'), 2_500).is_empty());
+        assert_eq!(screen.focus, Which::Setup);
+        assert!(screen.starting());
+        let shown = text(&mut screen);
+        assert!(shown.contains("VAPOR DEFAULTS"), "{cols}\n{shown}");
+        assert!(press(&mut screen, Code::Esc, 3_000).is_empty());
+        assert_eq!(screen.focus, Which::Prompt);
+        assert_eq!(draft(&screen), "q");
+        assert!(!screen.starting());
+        // Clicking Settings in the footer opens Settings too.
+        screen.frame();
+        screen.shown(3_100);
+        let open = tap_words(screen.frame(), "Settings").expect("Settings on connections Home");
+        screen.input(open, 4_000);
+        assert_eq!(screen.focus, Which::Usage);
+        assert!(text(&mut screen).contains("Review setup"), "{cols}");
+        assert!(press(&mut screen, Code::Esc, 4_500).is_empty());
+        assert_eq!(screen.focus, Which::Prompt);
+        assert_eq!(draft(&screen), "q");
+    }
+}

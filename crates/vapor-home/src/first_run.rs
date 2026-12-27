@@ -345,6 +345,8 @@ struct Facts {
     rex: Rex,
     /// Some login is set up.
     set_up: bool,
+    /// The daemon sent settings rows that setup can edit.
+    has_settings: bool,
     /// Nobody kept or changed the list of what Vapor does by itself.
     asks: bool,
 }
@@ -354,6 +356,7 @@ impl Facts {
         Self {
             rex: home.rex,
             set_up: home.usage.outlook != Outlook::NotSetUp || crate::picker::has_connections(home),
+            has_settings: !home.settings.rows.is_empty(),
             asks: !home.settings.confirmed && !home.settings.rows.is_empty(),
         }
     }
@@ -399,8 +402,9 @@ pub struct FirstRun {
     sent: bool,
     /// It has saved the list. Its state says so in a moment.
     kept: bool,
-    /// A person reopened setup after confirming it. Only edits are saved.
-    reviewing: bool,
+    /// Settings reopened setup. `Some(true)` means setup was already confirmed, so only edits
+    /// are saved; `Some(false)` confirms setup on Keep these.
+    review: Option<bool>,
     /// The person doesn't want the key in Rex.
     no_key: bool,
     /// The person dismissed the Remote Control reminder.
@@ -651,14 +655,20 @@ impl FirstRun {
         match act {
             // The daemon has the list as it stands there.
             Act::Turn(_) | Act::Keep if self.sent => {}
-            Act::Turn(item) => self.chosen.turn(&item),
+            Act::Turn(item) => {
+                self.chosen.turn(&item);
+                if self.review == Some(true) {
+                    self.chosen.drop_unchanged(&home.settings);
+                }
+            }
             Act::Keep => {
-                if self.reviewing && self.chosen == Chosen::default() {
+                let confirmed = self.review == Some(true);
+                if confirmed && self.chosen == Chosen::default() {
                     return Did::And(Then::Focus(Which::Prompt));
                 }
                 self.sent = true;
                 let list = self.list(home);
-                return Did::And(Then::Ask(self.chosen.ask(&list.items, !self.reviewing)));
+                return Did::And(Then::Ask(self.chosen.ask(&list.items, !confirmed)));
             }
             Act::Review => {
                 self.closed = false;
@@ -707,12 +717,13 @@ impl FirstRun {
         // These make the service run, and look at the computer again when they are done.
         let starts = matches!(local.running, Some(Act::Add(_) | Act::SignIn(_)));
         match here {
+            _ if self.review.is_some() && facts.has_settings => Next::List,
             _ if rex_trouble(rex).is_some() => Next::Rex(rex),
             // Before the daemon answers, its empty state says that no login is set up.
             Some(here) if !facts.set_up && !here.login => Next::Login(here),
             Some(here) if here.startup == Startup::Install && !starts => Next::Service,
             _ if !facts.set_up => Next::Nothing,
-            _ if self.reviewing || facts.asks && !self.kept => Next::List,
+            _ if facts.asks && !self.kept => Next::List,
             _ if local.lacks_key && !self.no_key => Next::Key,
             _ if local.added_key && (!local.lacks_remote_control || self.no_remote_control) => {
                 Next::Added
@@ -1164,7 +1175,8 @@ impl Part for FirstRun {
 
     fn tap(&mut self, tap: &Tap, home: &Home, cx: &Cx) -> Did {
         if tap.0 == settings::REVIEW && !self.sent && !home.settings.rows.is_empty() {
-            self.reviewing = home.settings.confirmed;
+            self.facts = Facts::of(home);
+            self.review = Some(home.settings.confirmed);
             self.closed = false;
             self.kept = false;
             self.at = 0;
@@ -1212,8 +1224,7 @@ impl Part for FirstRun {
     }
 
     fn leave(&mut self) {
-        if self.reviewing {
-            self.reviewing = false;
+        if self.review.take().is_some() {
             self.chosen = Chosen::default();
         }
         self.closed |= self.open();
@@ -1274,7 +1285,12 @@ impl Part for FirstRun {
                 self.start(None);
             }
         }
-        if !self.facts.asks && !self.reviewing {
+        if !self.facts.has_settings {
+            self.review = None;
+        } else if let Some(confirmed) = &mut self.review {
+            *confirmed |= home.settings.confirmed;
+        }
+        if !self.facts.asks && self.review.is_none() {
             // Kept here, or on another screen.
             (self.closed, self.kept) = (false, false);
             self.chosen = Chosen::default();
@@ -1286,10 +1302,10 @@ impl Part for FirstRun {
         match reply {
             HomeReply::Refused { say, .. } => Did::And(Then::Say(say)),
             _ => {
-                if self.reviewing {
+                self.kept = self.facts.asks;
+                if self.review.is_some() {
                     return Did::And(Then::Focus(Which::Prompt));
                 }
-                self.kept = self.facts.asks;
                 Did::Done
             }
         }

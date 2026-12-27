@@ -1765,8 +1765,10 @@ impl Part for Usage {
     fn changed(&mut self, home: &Home, cx: &Cx) {
         self.find(home, cx);
         self.saved.take_if(|(was, _)| *was != home.settings);
-        // The last login went away, or an earlier daemon answers.
-        let gone = home.usage.outlook == Outlook::NotSetUp || home.settings.rows.is_empty();
+        // The last login and connection went away, or an earlier daemon answers.
+        let gone = (home.usage.outlook == Outlook::NotSetUp
+            && !crate::picker::has_connections(home))
+            || home.settings.rows.is_empty();
         if gone && self.step == Some(Step::Settings) {
             self.close();
         }

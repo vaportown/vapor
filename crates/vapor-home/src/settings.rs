@@ -104,6 +104,18 @@ impl Chosen {
         }
     }
 
+    /// Drops choices that match the daemon's current values so reopening setup only sends edits.
+    pub fn drop_unchanged(&mut self, settings: &Settings) {
+        if let Some(row) = &settings.quality
+            && row.saved.is_none()
+            && self.quality == Some(row.value)
+        {
+            self.quality = None;
+        }
+        self.to
+            .retain(|&setting, &mut on| settings.row(setting).is_none_or(|row| row.on != on));
+    }
+
     /// First run sends the whole list. Settings sends one item. Each answer goes with the
     /// sentence the person saw. Leave their quality default alone unless they changed it.
     #[must_use]

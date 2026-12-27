@@ -633,7 +633,13 @@ impl Screen {
         let hidden = match which {
             Which::Prompt | Which::Setup => false,
             Which::Queue if self.focus == Which::Queue => false,
-            Which::Usage if self.home.usage.outlook == Outlook::NotSetUp => true,
+            Which::Usage
+                if !self.known
+                    || self.home.usage.outlook == Outlook::NotSetUp
+                        && !self.parts[Which::Usage as usize].open() =>
+            {
+                true
+            }
             Which::Sessions if self.has_tiles() => true,
             _ => !self.known,
         };
