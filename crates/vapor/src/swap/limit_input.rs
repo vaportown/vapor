@@ -256,7 +256,7 @@ impl ApprovalShortcut {
 
 /// A letter in the command, reason or scrollback cannot be a shortcut.
 /// Inspect only the numbered choices of a recognized Codex request.
-fn codex_choice_key(lines: &[String], menu: &ApprovalRequest, key: u8) -> bool {
+pub(super) fn codex_choice_key(lines: &[String], menu: &ApprovalRequest, key: u8) -> bool {
     let mut rows = lines
         .iter()
         .rev()
@@ -271,7 +271,7 @@ fn codex_choice_key(lines: &[String], menu: &ApprovalRequest, key: u8) -> bool {
             if n < menu.choice_count {
                 last.get_or_insert(row);
             }
-            let row = row.trim_start_matches('›').trim_start();
+            let row = row.trim_start_matches(['›', '»']).trim_start();
             let (number, label) = row.split_once(". ")?;
             Some((number.parse::<usize>().ok()?, label))
         }) else {

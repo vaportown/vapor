@@ -140,6 +140,7 @@ pub fn wrapper_session(event: &PoolEvent) -> Option<&str> {
         PoolEvent::ApprovalUpdated(approval) => Some(&approval.session_id.0),
         PoolEvent::NativeSessionCopied(copy) => Some(&copy.session_id.0),
         PoolEvent::SwitchMissed(miss) => Some(&miss.session_id.0),
+        PoolEvent::SwitchAttemptRejected(attempt) => Some(&attempt.session_id.0),
         PoolEvent::ScreenRedrawn(redraw) => Some(&redraw.session_id.0),
         _ => None,
     }
@@ -313,6 +314,35 @@ pub fn from_pool_event(event: &PoolEvent, record: Option<&str>) -> Vec<Draft> {
                     "why": snake(&miss.why),
                 }),
                 &miss.session_id.0,
+            ),
+        ),
+        PoolEvent::SwitchAttemptRejected(attempt) => draft(
+            "session.switch.attempt.rejected",
+            reported(&attempt.session_id.0, record),
+            session_refs(Some(&attempt.account_id.0)),
+            Some(Timestamp::from_secs(attempt.at_secs)),
+            with_wrapper(
+                json!({
+                    "swap_epoch": attempt.swap_epoch.0,
+                    "attempt": attempt.attempt,
+                    "from_harness": attempt.from_account.0,
+                    "from_provider": attempt.from_provider.as_str(),
+                    "harness": attempt.account_id.0,
+                    "provider": attempt.provider.as_str(),
+                    "stage": snake(&attempt.stage),
+                    "reason": snake(&attempt.reason),
+                    "question": attempt.question.as_ref().map(snake),
+                    "elapsed_ms": attempt.elapsed_ms,
+                    "same_conversation": attempt.same_conversation,
+                    "opening_history": attempt.opening_history,
+                    "screen": attempt.screen.as_ref().map(snake),
+                    "blocker": attempt.blocker.as_ref().map(snake),
+                    "has_text": attempt.has_text,
+                    "frame_complete": attempt.frame_complete,
+                    "drawn_since_resize": attempt.drawn_since_resize,
+                    "exit_code": attempt.exit_code,
+                }),
+                &attempt.session_id.0,
             ),
         ),
         PoolEvent::ScreenRedrawn(redraw) => draft(
@@ -601,6 +631,30 @@ mod tests {
             why: vapor_proto::SwitchMissedWhy::Client,
             at_secs: 1,
         }));
+        events.push(PoolEvent::SwitchAttemptRejected(
+            vapor_proto::SwitchAttemptRejected {
+                session_id: vapor_proto::SessionId("sess-01".into()),
+                swap_epoch: vapor_proto::SwapEpoch(0),
+                attempt: 1,
+                from_account: vapor_proto::AccountId("codex:work".into()),
+                from_provider: vapor_proto::ProviderKind::Codex,
+                account_id: vapor_proto::AccountId("codex:backup".into()),
+                provider: vapor_proto::ProviderKind::Codex,
+                stage: vapor_proto::SwitchAttemptStage::Admission,
+                reason: vapor_proto::SwitchAttemptReason::DidNotStart,
+                question: None,
+                elapsed_ms: 8_000,
+                at_secs: 1,
+                same_conversation: Some(true),
+                opening_history: Some(true),
+                screen: Some(vapor_proto::SwitchScreenState::Unknown),
+                blocker: Some(vapor_proto::SwitchAttemptBlocker::NotReady),
+                has_text: Some(true),
+                frame_complete: Some(true),
+                drawn_since_resize: Some(true),
+                exit_code: None,
+            },
+        ));
         events.push(PoolEvent::ScreenRedrawn(vapor_proto::ScreenRedrawn {
             session_id: vapor_proto::SessionId("sess-01".into()),
             account_id: vapor_proto::AccountId("claude:work".into()),
@@ -691,6 +745,74 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn switch_attempt_rejected_maps_to_session_subject_and_candidate_harness_ref() {
+        let attempt = vapor_proto::SwitchAttemptRejected {
+            session_id: vapor_proto::SessionId("sess-01".into()),
+            swap_epoch: vapor_proto::SwapEpoch(1),
+            attempt: 2,
+            from_account: vapor_proto::AccountId("codex:work".into()),
+            from_provider: vapor_proto::ProviderKind::Codex,
+            account_id: vapor_proto::AccountId("codex:backup".into()),
+            provider: vapor_proto::ProviderKind::Codex,
+            stage: vapor_proto::SwitchAttemptStage::Admission,
+            reason: vapor_proto::SwitchAttemptReason::Asks,
+            question: Some(vapor_proto::SwitchStartQuestion::Folder),
+            elapsed_ms: 3_210,
+            at_secs: 1_800_000_010,
+            same_conversation: Some(true),
+            opening_history: Some(true),
+            screen: Some(vapor_proto::SwitchScreenState::WorkspaceTrustDialog),
+            blocker: Some(vapor_proto::SwitchAttemptBlocker::FolderQuestion),
+            has_text: Some(true),
+            frame_complete: Some(true),
+            drawn_since_resize: Some(false),
+            exit_code: None,
+        };
+        let event = PoolEvent::SwitchAttemptRejected(attempt);
+        assert_eq!(wrapper_session(&event), Some("sess-01"));
+        let resolved = from_pool_event(&event, Some("task-01"));
+        assert_eq!(resolved.len(), 1);
+        let draft = &resolved[0];
+        assert_eq!(draft.event_type, "session.switch.attempt.rejected");
+        assert_eq!(draft.subject.to_string(), "session/task-01");
+        assert_eq!(draft.refs.session.as_deref(), Some("task-01"));
+        assert_eq!(draft.refs.harness.as_deref(), Some("codex:backup"));
+        assert_eq!(draft.time, Some(Timestamp::from_secs(1_800_000_010)));
+        assert_eq!(
+            draft.data,
+            json!({
+                "wrapper_session": "sess-01",
+                "swap_epoch": 1,
+                "attempt": 2,
+                "from_harness": "codex:work",
+                "from_provider": "codex",
+                "harness": "codex:backup",
+                "provider": "codex",
+                "stage": "admission",
+                "reason": "asks",
+                "question": "folder",
+                "elapsed_ms": 3210,
+                "same_conversation": true,
+                "opening_history": true,
+                "screen": "workspace_trust_dialog",
+                "blocker": "folder_question",
+                "has_text": true,
+                "frame_complete": true,
+                "drawn_since_resize": false,
+                "exit_code": null,
+            })
+        );
+        let (family, spec) = lookup("session.switch.attempt.rejected").expect("registered");
+        assert_eq!(family.name, "session switch");
+        assert!(spec.emitted);
+
+        let early = from_pool_event(&event, None);
+        assert_eq!(early[0].subject.to_string(), "wrapper-session/sess-01");
+        assert_eq!(early[0].refs.session, None);
+        assert_eq!(early[0].refs.harness.as_deref(), Some("codex:backup"));
     }
 
     #[test]

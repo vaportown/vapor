@@ -108,6 +108,7 @@ jobs:
           if-no-files-found: error
 
       - name: Package release archive
+        id: archive
         env:
           TAG: ${{ steps.tag.outputs.value }}
         shell: bash
@@ -157,6 +158,7 @@ jobs:
             event_append_us_p95 event_append_memory_us_p95 vt_parse_mb_per_sec
 
       - name: Test work handoffs with the packaged programs
+        if: ${{ !cancelled() && steps.archive.outcome == 'success' }}
         env:
           TAG: ${{ steps.tag.outputs.value }}
           VAPOR_TRIAL_CACHE: ${{ runner.temp }}/work-rex

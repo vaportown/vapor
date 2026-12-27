@@ -250,6 +250,8 @@ struct RuntimeNotes {
     database: StdMutex<Option<VaporStore>>,
     #[cfg(test)]
     skip_auto_name: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    before_persist_write: StdMutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     panes: rex_panes::Presentation,
     /// When Vapor may next claim for each account by itself.
     auto_claims: Mutex<BTreeMap<AccountId, u64>>,
@@ -317,6 +319,8 @@ impl Default for RuntimeNotes {
             used: crate::home::used::Board::default(),
             #[cfg(test)]
             skip_auto_name: false.into(),
+            #[cfg(test)]
+            before_persist_write: StdMutex::new(None),
             panes: Default::default(),
             auto_claims: Mutex::default(),
             reset_checks: Arc::default(),
@@ -355,9 +359,18 @@ pub(crate) fn base_title(task: &TaskRecord) -> String {
 /// The words that a title was made from, and the conversation they are in.
 #[derive(Clone, Copy)]
 pub(crate) enum TitleFrom<'a> {
-    Chapter(&'a str),
+    /// The revision of the turn that opened the chapter stays put as the chapter grows.
+    Chapter { source: &'a str, first: u64 },
     /// The first request of a session that a person started.
     Request(&'a str),
+    /// A client may supply a title before its conversation is known.
+    Client(Option<&'a str>),
+}
+
+pub(crate) fn named_by_chapter(task: &TaskRecord, source: &str, first: u64) -> bool {
+    task.facets
+        .get(DaemonState::CHAPTER_TITLE)
+        .is_some_and(|saved| saved["source"] == source && saved["first"] == first)
 }
 
 /// The conversation whose first request gave the session the title that it has.
@@ -367,18 +380,42 @@ fn named_by_request(task: &TaskRecord) -> Option<&str> {
     source.filter(|_| saved["request"] == task.title.as_str())
 }
 
-/// A better name for a session that still has its first title: what its client wrote on the
-/// terminal, or the start of its prompt. A session that has a name keeps it, unless that is the
-/// start of its first request. The client's title says more.
+/// A client may improve the provisional title until a chapter names the session.
 fn first_name(task: &TaskRecord, terminal_title: Option<&str>) -> Option<String> {
+    if task.facets.contains_key(rex_panes::NAMED)
+        || vapor_proto::missions::mission_of(task).is_some()
+        || (task.facets.contains_key(DaemonState::CHAPTER_TITLE)
+            && named_by_request(task).is_none())
+    {
+        return None;
+    }
+    // Dispatch already named the session. Activity reports can arrive many times
+    // per second, and the prompt can be much longer than its title.
+    if terminal_title.is_none()
+        && (task.prompt.is_empty()
+            || (task.origin == TaskOrigin::Dispatch && !task.title.trim().is_empty()))
+    {
+        return None;
+    }
     let named = !task.title.trim().is_empty() && task.title != base_title(task);
     if named && named_by_request(task).is_none() {
         return None;
     }
+    // A hand-started OpenCode session sends the shortened request through the
+    // title event. It has no transcript fallback if that request ends in an ellipsis.
+    let (terminal_title, prompt) = match terminal_title {
+        Some(draft)
+            if task.origin == TaskOrigin::Terminal
+                && crate::home::sessions::client(task) == vapor_proto::home::Client::OpenCode =>
+        {
+            (None, draft)
+        }
+        _ => (terminal_title, task.prompt.as_str()),
+    };
     builtin_session_name(&NameSignals {
         terminal_title: terminal_title.map(str::to_owned),
         // Rex shows the title, and a prompt may begin with a key or a password.
-        prompt: vapor_search::history::scrub(&task.prompt),
+        prompt: vapor_search::history::scrub(prompt),
         cwd: task.cwd.clone(),
         ..NameSignals::default()
     })
@@ -1362,8 +1399,9 @@ impl DaemonState {
             // Forgetting the first request takes back a title that came after it, too.
             let source = named_by_request(task).map(str::to_owned);
             spawn_background(async move {
-                let from = source.as_deref().map(TitleFrom::Chapter);
-                state.retitle_from(&id, &old, title, from).await
+                let _guard = state.home_kept().titles.lock().await;
+                let from = TitleFrom::Client(source.as_deref());
+                state.retitle_from(&id, &old, title, Some(from)).await
             });
         } else if terminal_title.is_none() {
             crate::home::sessions::name(self, task);
@@ -1375,7 +1413,7 @@ impl DaemonState {
         self.retitle_from(id, old, title, None).await
     }
 
-    const CHAPTER_TITLE: &str = "vapor.chapter_title";
+    pub(crate) const CHAPTER_TITLE: &str = "vapor.chapter_title";
 
     pub(crate) async fn retitle_from(
         &self,
@@ -1393,25 +1431,41 @@ impl DaemonState {
             };
             if let Some(from) = from {
                 // Rex can record a person's choice without changing the title text.
-                if task.facets.contains_key(rex_panes::NAMED) {
+                if task.facets.contains_key(rex_panes::NAMED)
+                    || vapor_proto::missions::mission_of(&task).is_some()
+                {
                     return false;
                 }
-                // A later turn can revise the same chapter many times. Save the
-                // name before the first revision, never another generated title.
-                let previous = match task.facets.get(Self::CHAPTER_TITLE) {
-                    Some(saved) if saved["generated"] != old => return false,
-                    Some(saved) => saved["previous"].as_str().unwrap_or(old),
-                    None => old,
+                // A delayed client or request can match the text of a chapter exactly.
+                // Check what named the session as well as what the title says.
+                let saved = task.facets.get(Self::CHAPTER_TITLE);
+                let allowed = match from {
+                    TitleFrom::Chapter { source, first } => !named_by_chapter(&task, source, first),
+                    TitleFrom::Client(Some(source)) => {
+                        named_by_request(&task) == Some(source)
+                            && crate::home::sessions::current_source(&task, source)
+                    }
+                    TitleFrom::Request(source) => {
+                        saved.is_none() && crate::home::sessions::current_source(&task, source)
+                    }
+                    TitleFrom::Client(None) => saved.is_none(),
                 };
-                let (source, request) = match from {
-                    TitleFrom::Chapter(source) => (source, None),
-                    TitleFrom::Request(source) => (source, Some(&title)),
+                if !allowed || saved.is_some_and(|s| s["generated"] != old) {
+                    return false;
+                }
+                let previous = saved.and_then(|s| s["previous"].as_str()).unwrap_or(old);
+                let (source, request, first) = match from {
+                    TitleFrom::Chapter { source, first } => (Some(source), None, Some(first)),
+                    TitleFrom::Request(source) => (Some(source), Some(&title), None),
+                    TitleFrom::Client(source) => (source, None, None),
                 };
-                let saved = serde_json::json!({
-                    "source": source, "previous": previous, "generated": title,
-                    "request": request,
-                });
-                task.facets.insert(Self::CHAPTER_TITLE.into(), saved);
+                if let Some(source) = source {
+                    let saved = serde_json::json!({
+                        "source": source, "previous": previous, "generated": title,
+                        "request": request, "first": first,
+                    });
+                    task.facets.insert(Self::CHAPTER_TITLE.into(), saved);
+                }
             }
             task.title = title;
             tasks.upsert(task.clone());
@@ -1444,6 +1498,11 @@ impl DaemonState {
                 }
                 let mut task = task.clone();
                 task.facets.remove(Self::CHAPTER_TITLE);
+                if task.facets.contains_key(rex_panes::LABEL) {
+                    let known = rex_panes::given_labels(&task);
+                    task.facets
+                        .insert(rex_panes::LABEL.into(), serde_json::json!(known));
+                }
                 if !task.facets.contains_key(rex_panes::NAMED)
                     && saved["generated"] == task.title
                     && let Some(previous) = saved["previous"].as_str()
@@ -1547,50 +1606,55 @@ impl DaemonState {
     /// Records an ordinary local dispatch whose wrapper exited before attaching.
     pub async fn task_launch_failed(&self, id: String) -> io::Result<()> {
         let state = self.clone();
-        crate::blocking::run(move || {
-            let db = state.vapor_store()?;
-            let mut tasks = state
-                .inner
-                .tasks
-                .write()
-                .map_err(|_| io::Error::other("task store lock poisoned"))?;
-            let Some(mut task) = tasks.get(&id) else {
-                return Ok(());
-            };
-            if task.host_id.as_ref() != Some(state.host_id())
-                || task.origin != TaskOrigin::Dispatch
-                || task.state != TaskState::Launching
-                || task.session_id.is_some()
-                || task.id.starts_with("mission-")
-            {
-                return Ok(());
-            }
-            task.state = TaskState::Failed;
-            task.updated_at_secs = Self::now_secs();
-            // Restore the saved offer before a failed resume can replace its loss record.
-            let reason = "It couldn't start.";
-            task.headline = if crate::home::needs::lost::refused(&mut task, reason) {
-                reason.into()
-            } else if task.facets.contains_key(vapor_proto::RESUME_FACET) {
-                task.facets.insert(
-                    vapor_proto::LOST_FACET.to_owned(),
-                    serde_json::json!({"at": task.updated_at_secs}),
-                );
-                format!(
-                    "Could not resume. Open its terminal for details, or try again with \
-                     `vapor sessions resume {id}`"
-                )
-            } else {
-                "Could not start the session. Open its terminal for details.".into()
-            };
-            db.upsert_task(&task).map_err(io::Error::other)?;
-            tasks.refresh_synced(&id, Some(task.clone()));
-            drop(tasks);
-            state.publish_if_present(task);
-            Ok(())
-        })
-        .await
-        .map_err(io::Error::other)?
+        let published = {
+            let _persist = self.inner.tasks_persist_lock.lock().await;
+            crate::blocking::run(move || -> io::Result<Option<TaskRecord>> {
+                let db = state.vapor_store()?;
+                let mut tasks = state
+                    .inner
+                    .tasks
+                    .write()
+                    .map_err(|_| io::Error::other("task store lock poisoned"))?;
+                let Some(mut task) = tasks.get(&id) else {
+                    return Ok(None);
+                };
+                if task.host_id.as_ref() != Some(state.host_id())
+                    || task.origin != TaskOrigin::Dispatch
+                    || task.state != TaskState::Launching
+                    || task.session_id.is_some()
+                    || task.id.starts_with("mission-")
+                {
+                    return Ok(None);
+                }
+                task.state = TaskState::Failed;
+                task.updated_at_secs = Self::now_secs();
+                // Restore the saved offer before a failed resume can replace its loss record.
+                let reason = "It couldn't start.";
+                task.headline = if crate::home::needs::lost::refused(&mut task, reason) {
+                    reason.into()
+                } else if task.facets.contains_key(vapor_proto::RESUME_FACET) {
+                    task.facets.insert(
+                        vapor_proto::LOST_FACET.to_owned(),
+                        serde_json::json!({"at": task.updated_at_secs}),
+                    );
+                    format!(
+                        "Could not resume. Open its terminal for details, or try again with \
+                         `vapor sessions resume {id}`"
+                    )
+                } else {
+                    "Could not start the session. Open its terminal for details.".into()
+                };
+                db.upsert_task(&task).map_err(io::Error::other)?;
+                tasks.refresh_synced(&id, Some(task.clone()));
+                Ok(Some(task))
+            })
+            .await
+            .map_err(io::Error::other)??
+        };
+        if let Some(task) = published {
+            self.publish_if_present(task);
+        }
+        Ok(())
     }
 
     // A switch can leave two live leases for one session during registration.
@@ -2129,15 +2193,48 @@ impl DaemonState {
         let state = self.clone();
         crate::blocking::run(move || {
             let db = state.vapor_store()?;
+            let ops = state
+                .inner
+                .tasks
+                .read()
+                .map_err(|_| io::Error::other("task store poisoned"))?
+                .snapshot_dirty();
+            if ops.is_empty() {
+                return Ok(());
+            }
+            #[cfg(test)]
+            state.event_log().note_wait("persist_tasks_write");
+            #[cfg(test)]
+            {
+                let hook = state
+                    .inner
+                    .runtime
+                    .before_persist_write
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
+            db.apply_task_batch(&ops, Self::now_secs())
+                .map_err(io::Error::other)?;
             state
                 .inner
                 .tasks
                 .write()
                 .map_err(|_| io::Error::other("task store poisoned"))?
-                .flush(&db, Self::now_secs())
+                .clear_persisted(&ops);
+            Ok(())
         })
         .await
         .map_err(io::Error::other)?
+    }
+
+    /// Reads the Home screen state directly. For integration tests.
+    #[doc(hidden)]
+    pub fn read_home(&self) -> vapor_proto::home::Home {
+        crate::home::read(self)
     }
 
     /// Returns the configured persistence file path, if any.
@@ -6522,5 +6619,398 @@ mod tests {
                 .as_deref()
                 .is_some_and(|r| r.contains("retired") && r.contains("after its sessions finish"))
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn persist_tasks_does_not_hold_tasks_lock_during_store_write() {
+        struct RollbackOnDrop(Option<rusqlite::Connection>);
+        impl Drop for RollbackOnDrop {
+            fn drop(&mut self) {
+                if let Some(conn) = self.0.take() {
+                    let _ = conn.execute_batch("ROLLBACK");
+                }
+            }
+        }
+
+        let dir = crate::TempDir::new("vapord-persist-lock-free");
+        let state =
+            DaemonState::load_or_new(RoutingPolicy::default(), Some(dir.join("pool.json")), None)
+                .unwrap();
+        let make_task = |id: &str, headline: &str| TaskRecord {
+            id: id.into(),
+            prompt: "p".into(),
+            title: id.into(),
+            provider: ProviderKind::Claude,
+            cwd: "/tmp/vapor".into(),
+            project: "vapor".into(),
+            rex_session: "s".into(),
+            rex_window: None,
+            rex_block: None,
+            account_id: None,
+            session_id: None,
+            pid: None,
+            state: TaskState::Working,
+            headline: headline.into(),
+            created_at_secs: 1,
+            updated_at_secs: 1,
+            host_id: Some(state.host_id().clone()),
+            tier: None,
+            model: None,
+            attention: None,
+            origin: TaskOrigin::Dispatch,
+            facets: std::collections::BTreeMap::new(),
+        };
+
+        // Seed three persisted tasks, then mark all three dirty (two updates, one removal).
+        {
+            let mut tasks = state.inner.tasks.write().unwrap();
+            for id in ["t1", "t2", "t3"] {
+                tasks.upsert(make_task(id, "Initial"));
+            }
+        }
+        state.persist_tasks().await.unwrap();
+        {
+            let mut tasks = state.inner.tasks.write().unwrap();
+            tasks.upsert(make_task("t1", "Updated 1"));
+            tasks.upsert(make_task("t2", "Updated 2"));
+            assert!(tasks.remove("t3"));
+        }
+
+        // Hold SQLite's write lock externally and block a writer thread on `store.inner`.
+        let db = state.vapor_store().unwrap();
+        let db_path = state.database_path().unwrap();
+        let other = vapor_store::sqlite_ffi::open_raw_for_tests(&db_path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let mut external_lock = RollbackOnDrop(Some(other));
+        let blocker = {
+            let db = db.clone();
+            let row = make_task("blocker", "Holding store lock");
+            std::thread::spawn(move || db.upsert_task(&row))
+        };
+        let spent = vapor_store::Deadline::system(Duration::ZERO);
+        while db.get_task_until("probe", &spent).is_ok() {
+            std::thread::yield_now();
+        }
+
+        let commits_before = db.commit_count();
+        state.event_log().waits.lock().unwrap().clear();
+        let persist = {
+            let state = state.clone();
+            tokio::spawn(async move { state.persist_tasks().await })
+        };
+        while !state
+            .event_log()
+            .waits
+            .lock()
+            .unwrap()
+            .contains(&"persist_tasks_write")
+        {
+            std::thread::yield_now();
+        }
+
+        // The tasks lock must stay readable and writable while SQLite I/O waits.
+        assert!(
+            state.tasks_can_be_read(),
+            "persist_tasks must not hold tasks.write() while waiting on VaporStore"
+        );
+        assert!(!persist.is_finished());
+
+        // A concurrent update during the store write must remain dirty after the flush.
+        {
+            let mut tasks = state.inner.tasks.write().unwrap();
+            tasks.upsert(make_task("t2", "Concurrent update"));
+        }
+
+        // Release the external SQLite lock and let blocker + persist finish.
+        drop(external_lock.0.take().inspect(|conn| {
+            let _ = conn.execute_batch("ROLLBACK");
+        }));
+        blocker.join().unwrap().unwrap();
+        persist.await.unwrap().unwrap();
+
+        // One commit for blocker plus one single batched commit for t1, t2, and t3.
+        assert_eq!(
+            db.commit_count(),
+            commits_before + 2,
+            "all dirty tasks must commit in one transaction"
+        );
+        assert_eq!(db.get_task("t1").unwrap().unwrap().headline, "Updated 1");
+        assert_eq!(db.get_task("t2").unwrap().unwrap().headline, "Updated 2");
+        assert!(db.get_task("t3").unwrap().is_none());
+
+        // The concurrent edit to t2 stayed dirty and commits on the next flush.
+        let commits_mid = db.commit_count();
+        state.persist_tasks().await.unwrap();
+        assert_eq!(db.commit_count(), commits_mid + 1);
+        assert_eq!(
+            db.get_task("t2").unwrap().unwrap().headline,
+            "Concurrent update"
+        );
+
+        // No dirty tasks remain after the second flush.
+        state.persist_tasks().await.unwrap();
+        assert_eq!(db.commit_count(), commits_mid + 1);
+    }
+
+    #[tokio::test]
+    async fn persist_tasks_serializes_with_save_opening_and_claim_rex_restore() {
+        use vapor_providers::rex_recovery::{Checkpoint, Claim, Recovery, View, reference};
+
+        struct RecoveryRex(serde_json::Value);
+        impl RexClient for RecoveryRex {
+            fn recovery_view(&self, block: &str) -> Option<View> {
+                assert_eq!(block, "b-restore");
+                serde_json::from_value(self.0.clone()).ok()
+            }
+        }
+
+        let dir = crate::TempDir::new("vapord-persist-serialize");
+        let pid = std::process::id();
+        let pane_json = serde_json::json!({
+            "server": {"host_id": "local", "instance_id": "second"},
+            "started": "1970-01-01T00:01:40.001Z",
+            "missing": false,
+            "pane": {"session": "project", "idle_shell": false, "foreground": pid},
+        });
+        let state =
+            DaemonState::load_or_new(RoutingPolicy::default(), Some(dir.join("pool.json")), None)
+                .unwrap()
+                .with_home_dir(dir.to_path_buf())
+                .with_host_id(HostId("local".into()))
+                .with_rex_client(Arc::new(RecoveryRex(pane_json)));
+        let db = state.vapor_store().unwrap();
+
+        let make_task = |id: &str, task_state: TaskState, headline: &str| TaskRecord {
+            id: id.into(),
+            prompt: "p".into(),
+            title: id.into(),
+            provider: ProviderKind::Claude,
+            cwd: "/".into(),
+            project: "vapor".into(),
+            rex_session: "s".into(),
+            rex_window: None,
+            rex_block: None,
+            account_id: Some(AccountId("claude:a".into())),
+            session_id: None,
+            pid: None,
+            state: task_state,
+            headline: headline.into(),
+            created_at_secs: 2,
+            updated_at_secs: 10,
+            host_id: Some(HostId("local".into())),
+            tier: None,
+            model: None,
+            attention: None,
+            origin: TaskOrigin::Dispatch,
+            facets: std::collections::BTreeMap::new(),
+        };
+
+        let pause_persist = |state: &DaemonState| {
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let entered_tx = StdMutex::new(Some(entered_tx));
+            let release_rx = StdMutex::new(Some(release_rx));
+            *state.inner.runtime.before_persist_write.lock().unwrap() = Some(Arc::new(move || {
+                if let Some(tx) = entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = release_rx.lock().unwrap().take() {
+                    let _ = rx.recv();
+                }
+            }));
+            (entered_rx, release_tx)
+        };
+
+        // Case 1: save_opening must serialize on tasks_persist_lock so an in-flight
+        // persist_tasks cannot overwrite the newly saved opening with stale data.
+        let v1_opening = make_task("t-open", TaskState::Exited, "Stale v1");
+        let mut v2_opening = v1_opening.clone();
+        v2_opening.state = TaskState::Launching;
+        v2_opening.headline = "Fresh opening v2".into();
+        v2_opening.updated_at_secs = 20;
+        {
+            let mut tasks = state.inner.tasks.write().unwrap();
+            tasks.upsert(v1_opening.clone());
+        }
+        let (entered_rx, release_tx) = pause_persist(&state);
+        let persist = {
+            let state = state.clone();
+            tokio::spawn(async move { state.persist_tasks().await })
+        };
+        entered_rx.await.unwrap();
+
+        let save = state.save_opening(v1_opening, v2_opening.clone());
+        tokio::pin!(save);
+        tokio::select! {
+            biased;
+            res = &mut save => panic!("save_opening bypassed tasks_persist_lock: {res:?}"),
+            () = std::future::ready(()) => {}
+        }
+        let probe = state.inner.tasks_persist_lock.lock();
+        tokio::pin!(probe);
+        tokio::select! {
+            biased;
+            _ = &mut probe => panic!("probe bypassed active persist_tasks"),
+            () = std::future::ready(()) => {}
+        }
+
+        release_tx.send(()).unwrap();
+        *state.inner.runtime.before_persist_write.lock().unwrap() = None;
+        persist.await.unwrap().unwrap();
+        tokio::select! {
+            biased;
+            _ = &mut probe => panic!("save_opening did not queue on tasks_persist_lock"),
+            () = std::future::ready(()) => {}
+        }
+        assert_eq!(save.await.unwrap(), v2_opening);
+        drop(probe.await);
+        assert_eq!(
+            db.get_task("t-open").unwrap().unwrap().headline,
+            "Fresh opening v2"
+        );
+
+        // Case 2: task_launch_failed must serialize on tasks_persist_lock.
+        let launching = make_task("t-launch", TaskState::Launching, "Starting");
+        {
+            let mut tasks = state.inner.tasks.write().unwrap();
+            tasks.upsert(launching);
+        }
+        let (entered_rx, release_tx) = pause_persist(&state);
+        let persist = {
+            let state = state.clone();
+            tokio::spawn(async move { state.persist_tasks().await })
+        };
+        entered_rx.await.unwrap();
+
+        let launch_failed = state.task_launch_failed("t-launch".into());
+        tokio::pin!(launch_failed);
+        tokio::select! {
+            biased;
+            res = &mut launch_failed => panic!("task_launch_failed bypassed tasks_persist_lock: {res:?}"),
+            () = std::future::ready(()) => {}
+        }
+        let probe = state.inner.tasks_persist_lock.lock();
+        tokio::pin!(probe);
+        tokio::select! {
+            biased;
+            _ = &mut probe => panic!("probe bypassed active persist_tasks"),
+            () = std::future::ready(()) => {}
+        }
+
+        release_tx.send(()).unwrap();
+        *state.inner.runtime.before_persist_write.lock().unwrap() = None;
+        persist.await.unwrap().unwrap();
+        tokio::select! {
+            biased;
+            _ = &mut probe => panic!("task_launch_failed did not queue on tasks_persist_lock"),
+            () = std::future::ready(()) => {}
+        }
+        launch_failed.await.unwrap();
+        drop(probe.await);
+        assert_eq!(
+            db.get_task("t-launch").unwrap().unwrap().state,
+            TaskState::Failed
+        );
+
+        // Case 3: claim_rex_restore must acquire tasks_persist_lock after
+        // conversation_resume_lock so persist_tasks cannot overwrite the restored state.
+        let files = Recovery::new(&state.effective_home_dir());
+        files.configure(Some(true)).unwrap();
+        let generation = files.settings().unwrap().generation;
+        let run: Checkpoint = serde_json::from_value(serde_json::json!({
+            "generation": generation,
+            "host": "local",
+            "session": "before",
+            "block": "b-restore",
+            "server": {"host_id": "local", "instance_id": "first"},
+            "wrapper": i32::MAX,
+            "wrapper_birth": "1",
+            "child": i32::MAX,
+            "child_birth": "1",
+            "saved": 1,
+            "cwd": "/",
+            "cwd_key": "",
+            "account": "claude:a",
+            "provider": "claude",
+            "profile_key": "",
+            "conversation": "11111111-2222-4333-8444-555555555555",
+            "relative_file": "",
+            "working": false,
+            "options": {
+                "mode": "plan",
+                "permissions": "off",
+                "native_review": false,
+                "launch_questions": false,
+                "retries": true,
+                "followup": true,
+                "primer": true,
+            },
+        }))
+        .unwrap();
+        files.save(&run).unwrap();
+
+        let mut lost_task = make_task("t-restore", TaskState::Working, "Stale before restore");
+        lost_task.session_id = Some(vapor_proto::SessionId("before".into()));
+        lost_task.pid = Some(run.wrapper);
+        lost_task.rex_block = Some("b-restore".into());
+        {
+            let mut tasks = state.inner.tasks.write().unwrap();
+            tasks.upsert(lost_task);
+        }
+        let (entered_rx, release_tx) = pause_persist(&state);
+        let persist = {
+            let state = state.clone();
+            tokio::spawn(async move { state.persist_tasks().await })
+        };
+        entered_rx.await.unwrap();
+
+        let claim = Claim {
+            reference: reference(&run.session),
+            session: vapor_proto::SessionId("after".into()),
+            block: "b-restore".into(),
+            pid,
+            digest: run.digest(),
+        };
+        let restore = state.claim_rex_restore(claim);
+        tokio::pin!(restore);
+        tokio::select! {
+            biased;
+            res = &mut restore => panic!("claim_rex_restore bypassed tasks_persist_lock: {res:?}"),
+            () = std::future::ready(()) => {}
+        }
+        assert!(
+            state
+                .inner
+                .runtime
+                .conversation_resume_lock
+                .try_lock()
+                .is_err(),
+            "claim_rex_restore must hold conversation_resume_lock before tasks_persist_lock"
+        );
+        let probe = state.inner.tasks_persist_lock.lock();
+        tokio::pin!(probe);
+        tokio::select! {
+            biased;
+            _ = &mut probe => panic!("probe bypassed active persist_tasks"),
+            () = std::future::ready(()) => {}
+        }
+
+        release_tx.send(()).unwrap();
+        *state.inner.runtime.before_persist_write.lock().unwrap() = None;
+        persist.await.unwrap().unwrap();
+        tokio::select! {
+            biased;
+            _ = &mut probe => panic!("claim_rex_restore did not queue on tasks_persist_lock"),
+            () = std::future::ready(()) => {}
+        }
+        restore.await.unwrap();
+        drop(probe.await);
+
+        let stored = db.get_task("t-restore").unwrap().unwrap();
+        assert_eq!(
+            stored.session_id,
+            Some(vapor_proto::SessionId("after".into()))
+        );
+        assert_eq!(stored.state, TaskState::Launching);
     }
 }

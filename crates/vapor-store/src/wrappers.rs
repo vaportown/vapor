@@ -11,8 +11,7 @@ const TABLE: &str = "CREATE TABLE IF NOT EXISTS _vapor_wrappers(
 
 impl VaporStore {
     pub fn remember_wrapper(&self, session: &str, pid: u32, birth: &str) -> Result<(), String> {
-        let inner = self.inner.lock().map_err(|_| "wrappers unavailable")?;
-        inner.conn.with_tx(|db| {
+        self.write_tx(|db| {
             db.exec_batch(TABLE)?;
             db.execute_cached(
                 "INSERT OR REPLACE INTO _vapor_wrappers(session,pid,birth) VALUES(?1,?2,?3)",
@@ -28,8 +27,7 @@ impl VaporStore {
         &self,
         runs: impl Fn(u32, &str) -> bool,
     ) -> Result<Vec<(String, u32, String)>, String> {
-        let inner = self.inner.lock().map_err(|_| "wrappers unavailable")?;
-        inner.conn.with_tx(|db| {
+        self.write_tx(|db| {
             db.exec_batch(TABLE)?;
             let mut running = Vec::new();
             for row in db.query_cached("SELECT session,pid,birth FROM _vapor_wrappers", &[])? {

@@ -228,7 +228,20 @@ impl VaporStore {
     /// A show request records the exact session's first read of the current
     /// assignment. Neither retries nor reads of superseded work advance it.
     pub fn work_opened(&self, record: &Record, session: &str, at: u64) -> Result<(), String> {
-        self.lock().conn.with_tx(|conn| {
+        // Most shows have nothing to acknowledge. Only take the writer for
+        // a current unread receipt, then recheck the revision in the update.
+        let unread = self.read(|conn| {
+            conn.query_cached(
+                "SELECT 1 FROM work_delivery d JOIN work_records w ON w.id=d.work
+                 WHERE d.work=?1 AND d.session=?2 AND d.opened IS NULL
+                   AND w.open=1 AND json_extract(w.state,'$.revision')=?3 LIMIT 1",
+                &[record.id.into(), session.into(), record.revision.into()],
+            )
+        })?;
+        if unread.is_empty() {
+            return Ok(());
+        }
+        self.write_tx(|conn| {
             let changed = conn.execute_cached(
                 "UPDATE work_delivery SET opened=?4 WHERE work=?1 AND session=?2 AND opened IS NULL
                  AND EXISTS (SELECT 1 FROM work_records WHERE id=?1 AND open=1 AND json_extract(state,'$.revision')=?3)",
@@ -247,12 +260,14 @@ impl VaporStore {
     }
 
     pub fn work_receipts(&self, id: u64) -> Result<Vec<Receipt>, String> {
-        let rows = self.lock().conn.query_cached(
-            "SELECT d.kind, d.session, d.opened IS NOT NULL, i.state, i.claimed_at IS NULL
-             FROM work_delivery d LEFT JOIN session_inbox i ON i.id=d.message
-             WHERE d.work=?1 ORDER BY d.kind",
-            &[id.into()],
-        )?;
+        let rows = self.read(|conn| {
+            conn.query_cached(
+                "SELECT d.kind, d.session, d.opened IS NOT NULL, i.state, i.claimed_at IS NULL
+                 FROM work_delivery d LEFT JOIN session_inbox i ON i.id=d.message
+                 WHERE d.work=?1 ORDER BY d.kind",
+                &[id.into()],
+            )
+        })?;
         Ok(rows
             .iter()
             .filter_map(|r| {
@@ -270,14 +285,14 @@ impl VaporStore {
     /// Most polls have no work waiting. Avoid scanning the session list
     /// or opening a project in that case.
     pub fn work_waiting(&self) -> Result<bool, String> {
-        self.lock()
-            .conn
-            .query_cached(
+        self.read(|conn| {
+            conn.query_cached(
                 "SELECT 1 FROM work_delivery d JOIN session_inbox i ON i.id=d.message
-             WHERE d.opened IS NULL AND i.state IN ('queued','claimed') LIMIT 1",
+                 WHERE d.opened IS NULL AND i.state IN ('queued','claimed') LIMIT 1",
                 &[],
             )
             .map(|rows| !rows.is_empty())
+        })
     }
 
     /// The daemon authenticates one live task before fetching these messages.
@@ -290,14 +305,16 @@ impl VaporStore {
         mission: Option<&str>,
         project: impl FnOnce() -> Option<String>,
     ) -> Result<Vec<String>, String> {
-        let rows = self.lock().conn.query_cached(
-            "SELECT d.message, json_extract(w.state,'$.project'), i.wrapper_session, i.claimed_at IS NULL
-             FROM work_delivery d JOIN work_records w ON w.id=d.work
-             JOIN session_inbox i ON i.id=d.message
-             WHERE d.session=?1 AND d.mission IS ?2 AND d.opened IS NULL AND w.open=1
-               AND i.source='mission' AND i.state IN ('queued','claimed')",
-            &[session.into(),mission.map(str::to_owned).into()],
-        )?;
+        let rows = self.read(|conn| {
+            conn.query_cached(
+                "SELECT d.message, json_extract(w.state,'$.project'), i.wrapper_session, i.claimed_at IS NULL
+                 FROM work_delivery d JOIN work_records w ON w.id=d.work
+                 JOIN session_inbox i ON i.id=d.message
+                 WHERE d.session=?1 AND d.mission IS ?2 AND d.opened IS NULL AND w.open=1
+                   AND i.source='mission' AND i.state IN ('queued','claimed')",
+                &[session.into(), mission.map(str::to_owned).into()],
+            )
+        })?;
         if rows.is_empty() {
             return Ok(Vec::new());
         }
@@ -305,21 +322,30 @@ impl VaporStore {
             return Ok(Vec::new());
         };
         let mut ids = Vec::new();
+        let mut moves = Vec::new();
         for row in rows {
             if row.text(1) != project {
                 continue;
             }
-            if row.text(2) != wrapper {
-                if row.get_i64(3) == 0 {
-                    continue;
-                }
-                self.lock().conn.execute_cached(
-                    "UPDATE session_inbox SET wrapper_session=?2 WHERE id=?1 AND wrapper_session=?3
-                     AND source='mission' AND state='queued' AND claimed_at IS NULL",
-                    &[row.text(0).into(), wrapper.into(), row.text(2).into()],
-                )?;
+            if row.text(2) == wrapper {
+                ids.push(row.get_string(0));
+            } else if row.get_i64(3) != 0 {
+                moves.push(row);
             }
-            ids.push(row.get_string(0));
+        }
+        if !moves.is_empty() {
+            self.write_tx(|conn| {
+                for row in moves {
+                    if conn.execute_cached(
+                        "UPDATE session_inbox SET wrapper_session=?2 WHERE id=?1 AND wrapper_session=?3
+                         AND source='mission' AND state='queued' AND claimed_at IS NULL",
+                        &[row.text(0).into(), wrapper.into(), row.text(2).into()],
+                    )? != 0 {
+                        ids.push(row.get_string(0));
+                    }
+                }
+                Ok(())
+            })?;
         }
         Ok(ids)
     }

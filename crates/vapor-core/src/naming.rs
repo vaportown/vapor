@@ -5,9 +5,8 @@
 //!
 //! A task starts out named after its prompt. A session started by hand has the name of its
 //! folder until its first request.
-//! The wrapped client keeps a better name itself: the title it sets on its terminal window,
-//! which follows the work. This module turns that raw title into a name worth showing, and
-//! is the built-in `name_task` behavior a plugin can replace.
+//! Give the request a short local title while the first turn is in progress. A client
+//! may echo that same request in its terminal title, complete with its folder.
 
 use serde::{Deserialize, Serialize};
 
@@ -98,10 +97,6 @@ fn folder_of(cwd: &str) -> &str {
 #[must_use]
 pub fn clean_terminal_title(raw: &str, cwd: &str) -> Option<String> {
     let squashed = squash(raw);
-    // Claude Code makes a copy for another login, and names it after the first message.
-    if squashed.ends_with(" (Branch)") {
-        return None;
-    }
     let mut title = strip_status_glyph(&squashed);
     let folder = folder_of(cwd);
     // Codex appends the folder: "<thread name> | <folder>".
@@ -111,7 +106,17 @@ pub fn clean_terminal_title(raw: &str, cwd: &str) -> Option<String> {
     {
         title = head.trim_end();
     }
-    if title == cwd.trim_end_matches('/') {
+    // A clipped echo would replace the full request. Claude Code can also
+    // report a numbered copy of a conversation after a login switch.
+    if title == cwd.trim_end_matches('/')
+        || title.ends_with("...")
+        || title.ends_with('…')
+        || title.ends_with(" (Branch)")
+        || title
+            .strip_suffix(')')
+            .and_then(|s| s.rsplit_once(" (Branch "))
+            .is_some_and(|(_, n)| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+    {
         return None;
     }
     // A window title can quote a command, and the command a password.
@@ -122,7 +127,69 @@ pub fn clean_terminal_title(raw: &str, cwd: &str) -> Option<String> {
     {
         return None;
     }
-    Some(cut(&title, MAX_TITLE_CHARS))
+    Some(cut(&subject(&title), MAX_TITLE_CHARS))
+}
+
+/// Extract the request before clipping it to the space in the session list.
+/// Work only on reduced, redacted text. Leave unfamiliar phrasing intact.
+fn subject(text: &str) -> std::borrow::Cow<'_, str> {
+    fn ask(line: &str) -> Option<&str> {
+        const OPENINGS: &[&str] = &[
+            "please ",
+            "can you ",
+            "can we ",
+            "could you ",
+            "could we ",
+            "would you ",
+            "i need to ",
+            "i want to ",
+            "i wanna ",
+            "i'd like to ",
+            "i’d like to ",
+            "we need to ",
+            "let's ",
+            "let’s ",
+        ];
+        let after = |prefix: &&str| {
+            let (start, rest) = line.split_at_checked(prefix.len())?;
+            start.eq_ignore_ascii_case(prefix).then_some(rest)
+        };
+        OPENINGS.iter().find_map(after)
+    }
+    fn end(text: &str) -> Option<usize> {
+        [". ", "? ", "! "].iter().filter_map(|s| text.find(s)).min()
+    }
+    // A later question can depend on the first sentence for its subject or project.
+    let Some(mut words) = ask(text) else {
+        return text.into();
+    };
+    for prefix in [
+        "please ",
+        "look into ",
+        "find out ",
+        "the best way to ",
+        "best way to ",
+    ] {
+        if let Some((start, rest)) = words.split_at_checked(prefix.len())
+            && start.eq_ignore_ascii_case(prefix)
+        {
+            words = rest;
+        }
+    }
+    let words = words[..end(words).unwrap_or(words.len())].trim_end_matches(['.', '?', '!']);
+    if !words.chars().any(char::is_alphanumeric) {
+        return text.into();
+    }
+    let mut title = words.to_owned();
+    if !words
+        .split_whitespace()
+        .next()
+        .is_some_and(|word| word.contains('.') || word.chars().skip(1).any(char::is_uppercase))
+        && let Some(first) = title.get_mut(..1)
+    {
+        first.make_ascii_uppercase();
+    }
+    title.into()
 }
 
 /// Tidies a title a naming plugin chose. Keep one bounded line without controls.
@@ -139,9 +206,15 @@ pub fn tidy_title(raw: &str) -> Option<String> {
 #[must_use]
 pub fn title_from_intent(intent: &str) -> Option<String> {
     let (_, text) = crate::extract_at_project(intent);
+    // A pasted screenshot or URL may be the only thing on the first line.
+    let text = text
+        .strip_prefix("[path]")
+        .or_else(|| text.strip_prefix("[url]"))
+        .filter(|rest| rest.starts_with(char::is_whitespace) && !rest.trim().is_empty())
+        .unwrap_or(text);
     let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
     let title = squash(&crate::activity::shorten_message(line));
-    let words = title
+    let words = subject(&title)
         .split_whitespace()
         .take(12)
         .collect::<Vec<_>>()
@@ -169,6 +242,59 @@ pub fn builtin_session_name(signals: &NameSignals) -> Option<String> {
 mod tests {
     use super::*;
 
+    // [sessions.chapters]
+    #[test]
+    fn the_subject_fits_even_when_the_question_has_a_long_lead_in() {
+        for (request, expected) in [
+            (
+                "I want to look into why uploads fail on mobile",
+                "Why uploads fail on mobile",
+            ),
+            (
+                "could you please fix the SQLite timeout? Then test it.",
+                "Fix the SQLite timeout",
+            ),
+            ("i wanna compare HTTP and HTTPS", "Compare HTTP and HTTPS"),
+            ("Please don’t delete the cache", "Don’t delete the cache"),
+            ("Can you explain v2.1.3?", "Explain v2.1.3"),
+            (
+                "[path]\nPlease repair the upload form",
+                "Repair the upload form",
+            ),
+            ("[url] Can you explain the error?", "Explain the error"),
+            ("I need to", "I need to"),
+            ("I want tokens to expire", "I want tokens to expire"),
+            ("[ui] Fix the menu", "[ui] Fix the menu"),
+            (
+                "[api] Routes. Can we simplify them?",
+                "[api] Routes. Can we simplify them?",
+            ),
+            ("Could you please fix it? I can test.", "Fix it"),
+            ("Can you run cargo test?", "Run cargo test"),
+            ("I need to look into iOS crashes", "iOS crashes"),
+            ("Compare A and B", "Compare A and B"),
+            ("修复上传问题", "修复上传问题"),
+        ] {
+            assert_eq!(
+                title_from_intent(request).as_deref(),
+                Some(expected),
+                "{request}"
+            );
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn a_request_always_gives_at_most_one_bounded_title(text in ".{0,240}") {
+            let request = format!("Could you please {text}");
+            if let Some(title) = title_from_intent(&request) {
+                proptest::prop_assert!(title.chars().count() <= MAX_TITLE_CHARS);
+                proptest::prop_assert!(!title.chars().any(char::is_control));
+                proptest::prop_assert!(!title.trim().is_empty());
+            }
+        }
+    }
+
     #[test]
     fn strips_the_status_glyph_clients_animate() {
         for raw in [
@@ -191,6 +317,14 @@ mod tests {
         assert_eq!(clean_terminal_title("Claude Code", cwd), None);
         assert_eq!(clean_terminal_title("", cwd), None);
         assert_eq!(clean_terminal_title("✳ Fix it (Branch)", cwd), None);
+        assert_eq!(
+            clean_terminal_title("Branched session (Branch 6)", cwd),
+            None
+        );
+        assert_eq!(
+            clean_terminal_title("◐ Could you fix the upload | vapor", cwd).as_deref(),
+            Some("Fix the upload")
+        );
         assert_eq!(
             clean_terminal_title("◐ Ok reply", cwd).as_deref(),
             Some("Ok reply")
@@ -291,6 +425,13 @@ mod tests {
         );
         signals.prompt = "vapor".into();
         assert_eq!(builtin_session_name(&signals), None);
+        signals.prompt = "please fix the image upload queue".into();
+        signals.terminal_title = Some("Please fix the image... | vapor".into());
+        assert_eq!(
+            builtin_session_name(&signals).as_deref(),
+            Some("Fix the image upload queue")
+        );
+        signals.terminal_title = None;
         signals.prompt = "a b c d e f g h i j k l m n".into();
         assert_eq!(
             builtin_session_name(&signals).as_deref(),

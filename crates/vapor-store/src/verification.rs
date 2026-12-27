@@ -134,11 +134,13 @@ impl VaporStore {
             return Ok(());
         }
         let head = work.target.as_ref().map(|t| t.head.as_str());
-        self.lock().conn.with_snapshot(|conn| {
-            for pin in &work.checks {
-                check_latest(conn, &work.project, pin, head, None)?;
-            }
-            Ok(())
+        self.read(|conn| {
+            conn.with_snapshot(|conn| {
+                for pin in &work.checks {
+                    check_latest(conn, &work.project, pin, head, None)?;
+                }
+                Ok(())
+            })
         })
     }
 
@@ -165,11 +167,13 @@ impl VaporStore {
         topic: &str,
         all: bool,
     ) -> Result<(Option<u64>, Vec<Attempt>), String> {
-        self.lock().conn.with_snapshot(|c| {
-            Ok((
-                decision(c, project, topic)?,
-                history(c, project, topic, if all { 20 } else { 1 })?,
-            ))
+        self.read(|conn| {
+            conn.with_snapshot(|c| {
+                Ok((
+                    decision(c, project, topic)?,
+                    history(c, project, topic, if all { 20 } else { 1 })?,
+                ))
+            })
         })
     }
 
@@ -177,34 +181,36 @@ impl VaporStore {
     /// that the caller resolves outside the database lock. Standalone Field
     /// databases may have neither table. Read only check IDs and mission folders.
     pub fn check_dependents(&self, project: &str) -> Result<Vec<(Option<String>, String)>, String> {
-        self.lock().conn.with_snapshot(|conn| {
-            let tables = conn.query_cached(
-                "SELECT name FROM sqlite_master WHERE type='table'
+        self.read(|conn| {
+            conn.with_snapshot(|conn| {
+                let tables = conn.query_cached(
+                    "SELECT name FROM sqlite_master WHERE type='table'
                  AND name IN ('mission_checks','work_records')",
-                &[],
-            )?;
-            let mut pins = Vec::new();
-            for table in tables {
-                let rows = match table.text(0) {
-                    "mission_checks" => conn.query_cached(
-                        "SELECT m.folder, json_extract(pin.value,'$.id')
+                    &[],
+                )?;
+                let mut pins = Vec::new();
+                for table in tables {
+                    let rows = match table.text(0) {
+                        "mission_checks" => conn.query_cached(
+                            "SELECT m.folder, json_extract(pin.value,'$.id')
                          FROM mission_checks c JOIN missions m ON m.id=c.mission_id,
                               json_each(c.pins) pin
                          WHERE m.status IN ('active','paused') AND json_valid(c.pins)",
-                        &[],
-                    )?,
-                    "work_records" => conn.query_cached(
-                        "SELECT NULL, json_extract(pin.value,'$.id')
+                            &[],
+                        )?,
+                        "work_records" => conn.query_cached(
+                            "SELECT NULL, json_extract(pin.value,'$.id')
                          FROM work_records w, json_each(w.state,'$.checks') pin
                          WHERE w.open=1 AND json_valid(w.state)
                            AND json_extract(w.state,'$.project')=?1",
-                        &[project.into()],
-                    )?,
-                    _ => continue,
-                };
-                pins.extend(rows.iter().map(|r| (r.get_opt_string(0), r.get_string(1))));
-            }
-            Ok(pins)
+                            &[project.into()],
+                        )?,
+                        _ => continue,
+                    };
+                    pins.extend(rows.iter().map(|r| (r.get_opt_string(0), r.get_string(1))));
+                }
+                Ok(pins)
+            })
         })
     }
 
@@ -214,7 +220,7 @@ impl VaporStore {
         topic: &str,
         attempt: &Attempt,
     ) -> Result<u64, String> {
-        self.lock().conn.with_tx(|c| {
+        self.write_tx(|c| {
             let current = decision(c, project, topic)?;
             let rows = c.query(
                 "INSERT INTO field_attempts(project,topic,revision,clean,digest,decision,author,started,worktree)
@@ -241,7 +247,7 @@ impl VaporStore {
         topic: &str,
         attempt: &Attempt,
     ) -> Result<(), String> {
-        self.lock().conn.with_tx(|c| {
+        self.write_tx(|c| {
             let outcome = match attempt.outcome {
                 CheckOutcome::Passed => "passed",
                 CheckOutcome::Failed => "failed",
@@ -289,9 +295,7 @@ impl VaporStore {
         if !fence.matches(folder, pins) {
             return Err("Missing Field attempt.".into());
         }
-        self.lock()
-            .conn
-            .with_snapshot(|conn| fence.validate(conn))?;
+        self.read(|conn| conn.with_snapshot(|conn| fence.validate(conn)))?;
         Ok(fence)
     }
 }

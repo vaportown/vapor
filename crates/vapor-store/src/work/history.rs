@@ -17,9 +17,7 @@ impl VaporStore {
         before: Option<u64>,
         reviewer: Option<&str>,
     ) -> Result<Vec<Record>, String> {
-        self.lock()
-            .conn
-            .query_cached(
+        self.read(|conn| conn.query_cached(
                 "SELECT state FROM work_records w WHERE json_extract(state,'$.project')=?1
              AND (?2 IS NULL OR owner=?2) AND id<?3
              AND (?5 IS NULL OR json_extract(state,'$.target.reviewer') IS NOT ?5)
@@ -37,7 +35,7 @@ impl VaporStore {
                     key.into(),
                     reviewer.map(str::to_owned).into(),
                 ],
-            )?
+            ))?
             .iter()
             .map(record)
             .collect()
@@ -56,7 +54,7 @@ impl VaporStore {
             return Err("Choose between 1 and 365 days.".into());
         }
         let start = now.saturating_sub(u64::from(days) * 86400);
-        let rows=self.lock().conn.query_cached(
+        let rows = self.read(|conn| conn.query_cached(
           "WITH scoped AS (
            SELECT id,open,json_extract(state,'$.created') AS started,json_extract(state,'$.updated') AS ended,
              json_extract(state,'$.cancelled') AS cancelled,
@@ -73,7 +71,7 @@ impl VaporStore {
              (SELECT count(*) FROM work_events e JOIN scoped s ON e.work=s.id
               WHERE e.at BETWEEN ?3 AND ?4 AND json_extract(e.edit,'$.review.pass')=0)
           FROM scoped",
-          &[project.into(),owner.map(Subject::key).into(),start.into(),now.into()])?;
+          &[project.into(),owner.map(Subject::key).into(),start.into(),now.into()]))?;
         let r = rows.first().ok_or("Vapor could not count requests.")?;
         let finished = r.get_u64(4);
         Ok(Flow {

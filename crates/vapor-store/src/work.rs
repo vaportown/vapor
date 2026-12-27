@@ -157,17 +157,15 @@ fn verify(
 
 impl VaporStore {
     pub fn work_fence(&self, work: &Record, fence: &Fence) -> Result<(), String> {
-        self.lock()
-            .conn
-            .with_snapshot(|conn| fence.validate_work(conn, work))
+        self.read(|conn| conn.with_snapshot(|conn| fence.validate_work(conn, work)))
     }
 
     pub fn work_decision(&self, project: &str, topic: &str) -> Result<Option<u64>, String> {
-        decision(&self.lock().conn, project, topic)
+        self.read(|conn| decision(conn, project, topic))
     }
 
     pub fn mission_has_open_work(&self, id: &str) -> Result<bool, String> {
-        mission_has_open_work(&self.lock().conn, id)
+        self.read(|conn| mission_has_open_work(conn, id))
     }
 
     pub fn work_landing(&self, url: &str, head: &str) -> Result<(), String> {
@@ -186,34 +184,34 @@ impl VaporStore {
             Some(Subject::Session(id)) => Some(id.clone()),
             _ => None,
         };
-        self.lock()
-            .conn
-            .query_cached(
+        self.read(|conn| {
+            conn.query_cached(
                 "SELECT state FROM work_records
              WHERE open=1 AND (?1 IS NULL OR owner=?1 OR json_extract(state,'$.target.reviewer')=?2)
              ORDER BY id",
                 &[owner.map(Subject::key).into(), reviewer.into()],
-            )?
-            .iter()
-            .map(record)
-            .collect()
+            )
+        })?
+        .iter()
+        .map(record)
+        .collect()
     }
 
     pub fn work_get(&self, id: u64) -> Result<Record, String> {
-        read(&self.lock().conn, id)
+        self.read(|conn| read(conn, id))
     }
 
     pub fn work_history(&self, id: u64, through: u64) -> Result<Vec<Event>, String> {
-        self.lock()
-            .conn
-            .query_cached(
+        self.read(|conn| {
+            conn.query_cached(
                 "SELECT revision,at,actor,edit FROM work_events
              WHERE work=?1 AND revision<=?2 ORDER BY revision DESC LIMIT 32",
                 &[id.into(), through.into()],
-            )?
-            .iter()
-            .map(event)
-            .collect()
+            )
+        })?
+        .iter()
+        .map(event)
+        .collect()
     }
 
     /// Retrying a start returns the current record. The original owner can
@@ -244,7 +242,7 @@ impl VaporStore {
         folder: &str,
         until: Option<Goal>,
     ) -> Result<Record, String> {
-        self.lock().conn.with_tx(|conn| {
+        self.write_tx(|conn| {
             let origin = owner.key();
             let rows = conn.query_cached(
                 "SELECT state,initial_next FROM work_records WHERE origin=?1 AND start_key=?2",
@@ -355,7 +353,7 @@ impl VaporStore {
         change: impl FnOnce(&mut Record) -> Result<(), String>,
     ) -> Result<Record, String> {
         let db = self.lock();
-        db.conn.with_tx(|conn| {
+        let updated = db.conn.with_tx(|conn| {
             let mut current = read(conn, id)?;
             let new = i64::try_from(revision)
                 .ok()
@@ -456,7 +454,9 @@ impl VaporStore {
                 }
             }
             Ok(current)
-        })
+        })?;
+        self.record_commit();
+        Ok(updated)
     }
 }
 

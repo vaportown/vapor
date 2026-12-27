@@ -15,6 +15,8 @@ CREATE TABLE IF NOT EXISTS session_inbox_meta (
 CREATE INDEX IF NOT EXISTS session_inbox_meta_corr
     ON session_inbox_meta(correlation_id)
     WHERE correlation_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS session_inbox_meta_created
+    ON session_inbox_meta(created);
 
 CREATE TABLE IF NOT EXISTS tracked_prs (
     id TEXT PRIMARY KEY,

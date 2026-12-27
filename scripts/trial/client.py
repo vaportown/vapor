@@ -227,6 +227,7 @@ def chapter(last):
     title = LOGIN.get("chapter_title", f"Work on {turn['request']}")
     answer = {"turn_summary": f"Finished {turn['request']}", "chapter_title": title, "chapter_summary": turn["response"],
               "starts_chapter": turn["turn"] == 1, "finalized_chapter": None, "outcome": "done", "asks": []}
+    answer.update(LOGIN.get("chapters", {}).get(str(turn["turn"]), {}))
     note("summary", answer=answer)
     return answer
 

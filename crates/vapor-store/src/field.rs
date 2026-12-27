@@ -248,7 +248,7 @@ impl VaporStore {
         draft.check()?;
         let identity = author.identity()?;
         let session = identity.as_deref();
-        self.lock().conn.with_tx(|conn| {
+        self.write_tx(|conn| {
             let at = project_time(conn, project, now())?;
             let mut expires = SqlVal::Null;
             let mut file = draft.file.clone();
@@ -321,7 +321,7 @@ impl VaporStore {
         if !valid_id(id) {
             return Err("Give the number of the reservation to release.".into());
         }
-        self.lock().conn.with_tx(|conn| {
+        self.write_tx(|conn| {
             let at = project_time(conn, project, now())?;
             let found = one(conn, project, id, at)?;
             if found.draft.kind != Kind::Work
@@ -357,14 +357,16 @@ impl VaporStore {
     ) -> Result<FieldPage, String> {
         let q = match read {
             Read::Ask { question, file } => {
-                return self.lock().conn.with_snapshot(|conn| {
-                    suggest::suggestions(
-                        conn,
-                        project,
-                        question,
-                        file,
-                        project_time(conn, project, now)?,
-                    )
+                return self.read(|conn| {
+                    conn.with_snapshot(|conn| {
+                        suggest::suggestions(
+                            conn,
+                            project,
+                            question,
+                            file,
+                            project_time(conn, project, now)?,
+                        )
+                    })
                 });
             }
             Read::Find(filters) => filters,
@@ -416,42 +418,42 @@ impl VaporStore {
         sql.push_str(" LIMIT ? OFFSET ?");
         args.push((PAGE as u64 + 1).into());
         args.push((u64::from(q.page) * PAGE as u64).into());
-        let store = self.lock();
-        let (rows, sources, at, request_impact) = store.conn.with_snapshot(|conn| {
-            let current = project_time(conn, project, now)?;
-            let at = q.until.map_or(current, |until| current.min(until - 1));
-            args[2] = at.into();
-            let rows = conn.query(&sql, &args)?;
-            let sources = if chapters
-                && q.kind.is_none()
-                && (q.file.is_some() || q.topic.is_some())
-                && q.source.as_deref().is_none_or(chapter_id)
-            {
-                field_sources(conn, project, q, at)?
-            } else {
-                HashSet::new()
-            };
-            // A historical cutoff cannot show who relied on a topic at that time.
-            let impact = if q.until.is_some() {
-                Vec::new()
-            } else {
-                let mut topics = rows
-                    .iter()
-                    .take(PAGE)
-                    .filter(|r| r.text(3) == "decision")
-                    .map(|r| r.text(4))
-                    .collect::<Vec<_>>();
-                if let Some(topic) = q.topic.as_deref()
-                    && q.file.is_none()
-                    && q.page == 0
+        let (rows, sources, at, request_impact) = self.read(|conn| {
+            conn.with_snapshot(|conn| {
+                let current = project_time(conn, project, now)?;
+                let at = q.until.map_or(current, |until| current.min(until - 1));
+                args[2] = at.into();
+                let rows = conn.query(&sql, &args)?;
+                let sources = if chapters
+                    && q.kind.is_none()
+                    && (q.file.is_some() || q.topic.is_some())
+                    && q.source.as_deref().is_none_or(chapter_id)
                 {
-                    topics.push(topic);
-                }
-                request_impact(conn, project, &topics)?
-            };
-            Ok((rows, sources, at, impact))
+                    field_sources(conn, project, q, at)?
+                } else {
+                    HashSet::new()
+                };
+                // A historical cutoff cannot show who relied on a topic at that time.
+                let impact = if q.until.is_some() {
+                    Vec::new()
+                } else {
+                    let mut topics = rows
+                        .iter()
+                        .take(PAGE)
+                        .filter(|r| r.text(3) == "decision")
+                        .map(|r| r.text(4))
+                        .collect::<Vec<_>>();
+                    if let Some(topic) = q.topic.as_deref()
+                        && q.file.is_none()
+                        && q.page == 0
+                    {
+                        topics.push(topic);
+                    }
+                    request_impact(conn, project, &topics)?
+                };
+                Ok((rows, sources, at, impact))
+            })
         })?;
-        drop(store);
         let entries = rows
             .iter()
             .take(PAGE)
