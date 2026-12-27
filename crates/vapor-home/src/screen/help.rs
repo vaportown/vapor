@@ -219,7 +219,29 @@ impl Screen {
         let hears = self.parts[Which::Prompt as usize].hears();
         let mut page = match &mut help.preview {
             Some(scroll) => draft(main.width, self.tall).place_in(main, high, scroll),
-            None => page(main.width, high, self.tall, hears).place_in(main, high, &mut help.keys),
+            None => {
+                use vapor_proto::home::Update;
+                let mut keys = page(main.width, high, self.tall, hears);
+                let notice = match &self.home.update {
+                    Update::Quiet => None,
+                    Update::Available { version, command } => {
+                        Some(format!("Vapor {version} available\n{command}"))
+                    }
+                    Update::Installed { version } => Some(format!(
+                        "Vapor {version} installed. The service will restart when ready."
+                    )),
+                };
+                if let Some(words) = notice {
+                    let lines = super::wrap(&words, main.width.saturating_sub(2).into(), 0);
+                    keys.board.splice(
+                        0..0,
+                        lines
+                            .into_iter()
+                            .map(|text| Line::new("update", vec![Piece::new(Tone::Changed, text)])),
+                    );
+                }
+                keys.place_in(main, high, &mut help.keys)
+            }
         };
         page.cols = self.cols;
         Some(std::mem::replace(&mut self.frame, page))

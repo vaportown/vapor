@@ -20,7 +20,9 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime};
 
 use tokio::sync::{Notify, watch};
+use vapor_proto::home::Update;
 use vapor_store::locks::Mutex;
+use vapor_update::install::InstallMethod;
 use vapor_update::version::Version;
 
 use crate::state::DaemonState;
@@ -36,15 +38,14 @@ pub const RESTART_EXIT: u8 = 75;
 struct Started {
     command: PathBuf,
     program: PathBuf,
-    stamp: Option<(u64, SystemTime)>,
+    stamp: Option<vapor_os::process::ProgramVersion>,
 }
 
 static STARTED: Mutex<Option<Started>> = Mutex::new(None);
 static PENDING: Mutex<Option<String>> = Mutex::new(None);
 
-fn stamp(path: &Path) -> Option<(u64, SystemTime)> {
-    let meta = std::fs::metadata(path).ok()?;
-    Some((meta.len(), meta.modified().ok()?))
+fn stamp(path: &Path) -> Option<vapor_os::process::ProgramVersion> {
+    vapor_os::process::program_version(&path.metadata().ok()?)
 }
 
 /// The installed release this daemon will restart into, if it differs from the one
@@ -155,7 +156,8 @@ async fn detect_pending(versions_dir: &Path) -> Option<String> {
     let program = std::fs::canonicalize(&started.command).ok()?;
     let versions_dir =
         std::fs::canonicalize(versions_dir).unwrap_or_else(|_| versions_dir.to_path_buf());
-    if program == started.program && stamp(&program) == started.stamp {
+    let current = stamp(&program)?;
+    if program == started.program && Some(current) == started.stamp {
         return None;
     }
     let version = match program
@@ -167,7 +169,6 @@ async fn detect_pending(versions_dir: &Path) -> Option<String> {
         // [screen.restart] The installer gives even a rebuild of this version
         // a new folder. A change to the same file's timestamp isn't a build.
         Some(v) if program.parent() != started.program.parent() => {
-            vapor_os::process::program_version(&program.metadata().ok()?)?;
             return Some(v.to_string());
         }
         Some(v) => v,
@@ -221,6 +222,33 @@ fn jitter(range_secs: u64) -> Duration {
     Duration::from_secs(mixed % range_secs.max(1))
 }
 
+// [screen.restart] Installing and restarting can be minutes apart. Only the
+// program on disk can tell us when the service is ready to switch.
+fn notice(
+    available: Option<&Version>,
+    pending: Option<&str>,
+    method: InstallMethod,
+    plain: bool,
+) -> Update {
+    if let Some(version) = pending {
+        return Update::Installed {
+            version: version.into(),
+        };
+    }
+    let Some(version) = available else {
+        return Update::Quiet;
+    };
+    let command = if method == InstallMethod::Script && plain {
+        "Run the Vapor installer again."
+    } else {
+        method.update_hint()
+    };
+    Update::Available {
+        version: version.to_string(),
+        command: command.into(),
+    }
+}
+
 /// Starts the check and restart loop. `restart` is notified once the daemon should
 /// restart into an installed release.
 pub fn spawn(
@@ -237,6 +265,7 @@ pub fn spawn(
             .is_some_and(|s| s.as_ref().is_some_and(|s| app_runtime(&s.program)));
         let mut next_check = Instant::now() + Duration::from_secs(120) + jitter(480);
         let mut wait = Wait::default();
+        let mut available = None;
         let mut ticker = tokio::time::interval(TICK);
         loop {
             tokio::select! {
@@ -254,24 +283,43 @@ pub fn spawn(
                 && (changed || Instant::now() >= next_check)
             {
                 next_check = Instant::now() + Duration::from_secs(12 * 3600) + jitter(12 * 3600);
-                let ctx = ctx.clone();
+                let checking = ctx.clone();
                 let outcome = tokio::task::spawn_blocking(move || {
                     let curl = vapor_update::fetch::Curl::new(VERSION);
-                    vapor_update::background_check(&ctx, &curl, vapor_update::keys::RELEASE_KEYS)
+                    vapor_update::background_check(
+                        &checking,
+                        &curl,
+                        vapor_update::keys::RELEASE_KEYS,
+                    )
                 })
                 .await;
+                available = None;
                 if let Ok(done) = outcome {
                     record(&done);
+                    available = done.available;
                     if let Some(line) = done.line {
                         eprintln!("vapord: {line}");
                     }
                 }
             }
+            let Some(ctx) = ctx.as_ref() else { continue };
+            let found = if installed {
+                detect_pending(&ctx.layout.versions_dir()).await
+            } else {
+                None
+            };
+            if found.is_some() || !ctx.settings.background_checks() {
+                available = None;
+            }
+            state.home_signal().show_update(notice(
+                available.as_ref(),
+                found.as_deref(),
+                ctx.method,
+                ctx.plain,
+            ));
             if !installed {
                 continue;
             }
-            let Some(ctx) = ctx.as_ref() else { continue };
-            let found = detect_pending(&ctx.layout.versions_dir()).await;
             if let Ok(mut slot) = PENDING.lock() {
                 *slot = found.clone();
             }
@@ -434,6 +482,35 @@ mod tests {
         assert!(!wait.over(&state, true));
     }
 
+    // [screen.restart] One wake per transition, including withdrawal.
+    #[test]
+    fn a_release_reaches_open_screens_without_polling_or_creating_a_request() {
+        let signal = crate::home::Signal::default();
+        let mut watch = signal.subscribe();
+        let next = Version::parse("1.2.3").unwrap();
+        let available = notice(Some(&next), None, InstallMethod::Brew, false);
+        assert!(
+            matches!(&available, Update::Available { command, .. } if command.starts_with("brew upgrade"))
+        );
+        signal.show_update(available.clone());
+        assert!(watch.has_changed().unwrap());
+        watch.borrow_and_update();
+        signal.show_update(available);
+        assert!(!watch.has_changed().unwrap());
+        let pending = notice(Some(&next), Some("1.2.4"), InstallMethod::Script, false);
+        assert_eq!(
+            pending,
+            Update::Installed {
+                version: "1.2.4".into()
+            }
+        );
+        signal.show_update(pending);
+        assert!(watch.has_changed().unwrap());
+        watch.borrow_and_update();
+        signal.show_update(notice(None, None, InstallMethod::Script, false));
+        assert!(watch.has_changed().unwrap());
+    }
+
     // [screen.restart] Sparkle replaces the app in place, even for a rebuild
     // of the same CLI version. Only the copy inside the app follows it.
     #[test]
@@ -516,6 +593,24 @@ mod tests {
             assert!(jitter(range) < Duration::from_secs(range));
         }
         assert_eq!(jitter(0), Duration::ZERO);
+    }
+
+    // [screen.restart] Two signed builds can have the same size and mtime.
+    #[test]
+    fn an_app_update_replacing_a_matching_file_is_detected() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("vapord");
+        let next = dir.path().join("next");
+        for file in [&program, &next] {
+            vapor_test_support::write_executable(file, "#!/bin/sh\nexit 0\n", 0o755);
+            std::fs::File::open(file)
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH)
+                .unwrap();
+        }
+        let before = stamp(&program).unwrap();
+        std::fs::rename(next, &program).unwrap();
+        assert_ne!(stamp(&program).unwrap(), before);
     }
 
     // [screen.restart]

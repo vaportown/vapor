@@ -76,10 +76,10 @@ pub(crate) async fn run(here: bool) -> Result<(), String> {
         }
     }
     let release = crate::update_cli::hold_release();
-    let installed = release
-        .as_ref()
-        .filter(|_| daemon.start.is_some())
-        .and_then(|marker| Installation::discover(Some(marker)));
+    let installed = daemon.start.as_ref().and_then(|_| match release.as_ref() {
+        Some(marker) => Installation::discover(Some(marker)).map(ScreenInstall::Release),
+        None => AppScreen::at(&vapor_os::update::running_program().ok()?).map(ScreenInstall::App),
+    });
     daemon.installation = installed.clone();
     let options = Options {
         saved: vapor_os::paths::state_dir().map(|dir| dir.join("home-screen.json")),
@@ -336,6 +336,40 @@ impl Daemon {
     }
 }
 
+#[derive(Clone)]
+enum ScreenInstall {
+    Release(Installation),
+    App(AppScreen),
+}
+
+/// Sparkle replaces the whole bundle in place. Never switch a bundled
+/// screen to a separate installer release in the person's home directory.
+#[derive(Clone)]
+struct AppScreen {
+    program: PathBuf,
+    stamp: vapor_os::process::ProgramVersion,
+}
+
+impl AppScreen {
+    fn at(path: &Path) -> Option<Self> {
+        let program = path.canonicalize().ok()?;
+        vapor_os::paths::app_helpers(&program)?;
+        if !program.ends_with("vapor") {
+            return None;
+        }
+        let stamp = vapor_os::process::program_version(&program.metadata().ok()?)?;
+        Some(Self { program, stamp })
+    }
+
+    fn current(&self) -> Option<Self> {
+        Self::at(&self.program).filter(|next| next.program == self.program)
+    }
+
+    fn replaced(&self) -> bool {
+        self.current().is_some_and(|next| next.stamp != self.stamp)
+    }
+}
+
 /// The installer gives each build its own folder, even on a reinstall of the
 /// same version. The marker belongs to this process, while `current` can move.
 #[derive(Clone)]
@@ -390,17 +424,16 @@ fn takes_over(installed: &Version, running: &Version, service: Option<&Version>)
 }
 
 /// Replaces this process with the installed release. Returns only when that fails.
-async fn start_again(marker: &str, installation: Option<Installation>) -> String {
-    let service = async { Daemon::local().ok()?.version().await };
-    let service = tokio::time::timeout(ANSWERS_WITHIN, service).await;
-    let installed = installation
-        .or_else(|| Installation::discover(None))
-        .and_then(|install| {
-            let (version, program) = install.replacement()?;
-            let service = service.ok().flatten();
-            takes_over(&version, &install.running, service.as_ref()).then_some(program)
-        });
-    let error = match installed.map_or_else(vapor_os::update::running_program, Ok) {
+async fn start_again(marker: &str, installation: Option<ScreenInstall>) -> String {
+    let program = match installation {
+        Some(ScreenInstall::App(app)) => app
+            .current()
+            .map(|current| current.program)
+            .ok_or_else(|| std::io::Error::other("The app did not finish updating")),
+        Some(ScreenInstall::Release(release)) => release_program(Some(release)).await,
+        None => release_program(Installation::discover(None)).await,
+    };
+    let error = match program {
         Ok(program) => {
             let mut command = std::process::Command::new(program);
             command
@@ -417,6 +450,17 @@ async fn start_again(marker: &str, installation: Option<Installation>) -> String
     format!("Vapor was updated. Run `vapor` again. ({error})")
 }
 
+async fn release_program(installation: Option<Installation>) -> std::io::Result<PathBuf> {
+    let service = async { Daemon::local().ok()?.version().await };
+    let service = tokio::time::timeout(ANSWERS_WITHIN, service).await;
+    let installed = installation.and_then(|install| {
+        let (version, program) = install.replacement()?;
+        let service = service.ok().flatten();
+        takes_over(&version, &install.running, service.as_ref()).then_some(program)
+    });
+    installed.map_or_else(vapor_os::update::running_program, Ok)
+}
+
 type Start = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
 
 struct Daemon {
@@ -425,7 +469,7 @@ struct Daemon {
     token: Arc<dyn Fn() -> Result<String, String> + Send + Sync>,
     start: Option<Start>,
     /// Only for an installed screen following the local service.
-    installation: Option<Installation>,
+    installation: Option<ScreenInstall>,
     restarted: bool,
     reply_within: Duration,
     line_limit: u64,
@@ -667,10 +711,13 @@ impl Daemon {
         }
         // The service can restart into a release with the same feed format.
         // Wait for that service before moving the screen and its draft.
-        if let Some((installed, _)) = self
-            .installation
-            .as_ref()
-            .and_then(Installation::replacement)
+        if let Some(ScreenInstall::App(app)) = &self.installation
+            && app.replaced()
+        {
+            return Ended::Installed;
+        }
+        if let Some(ScreenInstall::Release(release)) = &self.installation
+            && let Some((installed, _)) = release.replacement()
         {
             let service = || async {
                 tokio::time::timeout(SOON, self.version())

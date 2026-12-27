@@ -51,9 +51,19 @@ pub(crate) struct Signal {
     sights: live::Sights,
     disk: disk::Monitor,
     pub(crate) manual: crate::awake::Manual,
+    update: vapor_store::locks::Mutex<wire::Update>,
 }
 
 impl Signal {
+    pub(crate) fn show_update(&self, next: wire::Update) {
+        let mut update = self.update.lock().unwrap();
+        if *update != next {
+            *update = next;
+            drop(update);
+            self.wake.send_modify(|n| *n += 1);
+        }
+    }
+
     pub(crate) fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
         self.wake.subscribe()
     }
@@ -71,6 +81,7 @@ pub(crate) fn read(state: &DaemonState) -> Home {
     let missions = missions::read(state, &sessions, &needs);
     let now = DaemonState::now_secs();
     let (usage, models, choices) = usage::screen(state, now, state.logins_now(now));
+    let update = state.home_signal().update.lock().unwrap().clone();
     Home {
         version: 0,
         rex: crate::rex_link::status(state),
@@ -81,6 +92,7 @@ pub(crate) fn read(state: &DaemonState) -> Home {
         recently_closed,
         settings: crate::settings::for_models(state, &models),
         wake: state.home_signal().manual.read(),
+        update,
         needs,
         views: views::cards(state),
         work: crate::work::cards(state),
