@@ -13,6 +13,8 @@ Claude Code can keep working while you answer Codex. [Open the same Rex pane](ht
 
 ## Install
 
+Vapor is free to use. Model providers may charge for a subscription or API usage.
+
 You need a Mac with Apple silicon, or Linux on x86-64 or ARM64. Install [Rex](https://www.superlogical.com/rex/docs/installation) and a coding client there. One Claude Code, Codex, or Antigravity login is enough. OpenCode can use a local model.
 
 On Apple silicon with macOS 15 or later, you can [set up Vapor for Mac](https://vapor.town/docs/mac-app) and open it from the menu bar.
