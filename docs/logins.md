@@ -6,6 +6,8 @@ You add a second Codex login. Should it use the first login’s `AGENTS.md`? Run
 vapor doctor
 ```
 
+These instructions cover subscription logins. To use an API key or cloud profile alongside them, [add a connection](connections.md). Each connection session gets its own client folder.
+
 A login you add normally shares the files of another login of the same client. The source folder is usually `~/.codex` or `~/.claude`. A login you used before setting up Vapor may have its own files. For example, you might see this for Claude Code.
 
 ```text

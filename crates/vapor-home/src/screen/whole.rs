@@ -617,7 +617,7 @@ fn the_first_screen_says_its_name_and_what_enter_does() {
         press(&mut screen, Code::Up, 1_000);
         assert_eq!(screen.focus, Which::Prompt);
         let shown = text(&mut screen);
-        assert!(shown.ends_with("↵ add a login\n"), "{cols}x{rows}\n{shown}");
+        assert!(shown.ends_with("↵ setup\n"), "{cols}x{rows}\n{shown}");
         press(&mut screen, Code::Enter, 2_000);
         assert_eq!(screen.focus, Which::Setup);
     }
@@ -3847,4 +3847,92 @@ fn clicking_empty_space_preserves_guards_and_focuses_other_open_inputs() {
         "must preserve Queue item #1 and move cursor to end:\n{}",
         text(&mut wide)
     );
+}
+
+// [settings.first-run] [screen.widths] [prompt.choice]
+#[test]
+fn first_run_offers_a_subscription_and_offline_setup_without_a_login() {
+    for cols in [40, 60, 80, 120] {
+        let mut screen = opened(sample::first_run(), false, cols, 12);
+        let shown = text(&mut screen);
+        for words in [
+            "subscription",
+            "Add Claude Code",
+            "API or cloud",
+            "no subscription",
+            "vapor connections add",
+            "vapor connections --help",
+        ] {
+            assert!(shown.contains(words), "{cols} missing {words}\n{shown}");
+        }
+        press(&mut screen, Code::Up, 1_000);
+        assert!(text(&mut screen).contains("setup"));
+    }
+}
+
+// [prompt.choice] [screen.widths] [screen.tap]
+#[test]
+fn a_short_picker_keeps_the_destination_the_cost_warning_and_the_way_back_in_view() {
+    for (cols, rows) in [(40, 12), (60, 12), (80, 12), (120, 24)] {
+        for bound in [false, true] {
+            let mut home = sample::connections();
+            if bound {
+                home.choices
+                    .connection_projects
+                    .insert("/src/api".into(), "payments".into());
+            }
+            let mut screen = opened(home, true, cols, rows);
+            press(&mut screen, Code::Char('A'), 1_000);
+            press(&mut screen, Code::Tab, 2_000);
+            let before = text(&mut screen);
+            for words in ["payments", "code-eu", "Payer", "Charges", "↑↓", "Esc"] {
+                assert!(before.contains(words), "{cols} missing {words}\n{before}");
+            }
+            if bound {
+                assert!(before.contains("vapor connections here"), "{before}");
+                assert!(!before.contains("tools"), "{before}");
+            }
+            press(&mut screen, Code::Down, 3_000);
+            let chosen = text(&mut screen);
+            for words in [
+                "payments", "Payments", "Pinned", "start", "keep", "Esc undo",
+            ] {
+                assert!(chosen.contains(words), "{cols} missing {words}\n{chosen}");
+            }
+            press(&mut screen, Code::Esc, 4_000);
+            assert!(!text(&mut screen).contains("Pinned"));
+            press(&mut screen, Code::Enter, 5_000);
+            assert!(text(&mut screen).contains("code-eu"));
+        }
+    }
+}
+
+// [prompt.models] [usage.actions] [screen.widths]
+#[test]
+fn a_returning_subscriber_finds_api_setup_in_the_model_list() {
+    for cols in [40, 60, 80, 120] {
+        let mut screen = opened(sample::quiet(), true, cols, 12);
+        press(&mut screen, Code::Tab, 1_000);
+        let shown = text(&mut screen);
+        for words in ["API or cloud", "vapor connections add", "Opus"] {
+            assert!(shown.contains(words), "{cols} missing {words}\n{shown}");
+        }
+        press(&mut screen, Code::Esc, 2_000);
+        assert!(!text(&mut screen).contains("vapor connections add"));
+    }
+}
+
+// [settings.first-run] [usage.actions] [screen.widths]
+#[test]
+fn offline_setup_is_visible_before_rex_is_installed() {
+    for cols in [40, 60, 80, 120] {
+        let mut home = sample::first_run();
+        home.rex = Rex::NotInstalled;
+        let mut screen = opened(home, false, cols, 12);
+        let shown = text(&mut screen);
+        for words in ["API or cloud", "vapor connections add", "Get Rex"] {
+            assert!(shown.contains(words), "{cols} missing {words}\n{shown}");
+        }
+        assert!(!shown.contains("each session"), "{shown}");
+    }
 }

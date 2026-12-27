@@ -999,10 +999,7 @@ impl Prompt {
 
     fn start(&mut self, home: &Home, cx: &Cx) -> Did {
         let choice = self.pick.choice(home);
-        if !(self.blank() && self.started.is_some())
-            && picker::needs_connection(&choice, home)
-            && !home.choices.connections_invalid
-        {
+        if !(self.blank() && self.started.is_some()) && picker::needs_connection(&choice, home) {
             if !matches!(self.under, Under::Models(_)) {
                 self.open_models(home);
             }
@@ -1192,7 +1189,8 @@ impl Prompt {
             Code::Enter | Code::Tab
                 if plain
                     && matches!(self.under, Under::Models(_))
-                    && self.pick.choice(home).searches_openrouter() =>
+                    && self.pick.choice(home).searches_openrouter()
+                    && !picker::connections_only(&self.pick.choice(home), home) =>
             {
                 return self.search_openrouter();
             }
@@ -1303,6 +1301,9 @@ impl Prompt {
         };
         if key == Key::plain(key.code) && models.step(key.code, &mut self.pick, home) {
             return Some(Did::Done);
+        }
+        if picker::connections_only(&self.pick.choice(home), home) {
+            return None;
         }
         let before = self.pick.clone();
         match key.letter()? {
@@ -1570,6 +1571,8 @@ impl Part for Prompt {
         let name = name.unwrap_or(0..0);
         let letters = names::letters(&text[name.clone()]);
         let blank = text[..name.start].trim().is_empty() && text[name.end..].trim().is_empty();
+        let pick = self.shown(home);
+        let choice = pick.choice(home);
         let enter = match self.lit(home) {
             Some(Word::Command(_)) => Enter::Run,
             Some(Word::Folders) => Enter::Choose,
@@ -1577,7 +1580,9 @@ impl Part for Prompt {
             Some(Word::File(_)) => Enter::Start,
             None if typing => Enter::Start,
             _ if matches!(self.under, Under::Folders(..)) => Enter::Choose,
-            _ if self.shown(home).choice(home).searches_openrouter() => Enter::Search,
+            _ if choice.searches_openrouter() && !picker::connections_only(&choice, home) => {
+                Enter::Search
+            }
             _ if open && blank => Enter::Choose,
             _ => Enter::Start,
         };
@@ -1601,14 +1606,18 @@ impl Part for Prompt {
             } = started;
             return ends::foot_of_started(choice, *stood_in, id, home, cx);
         }
-        let pick = self.shown(home);
+        if matches!(self.under, Under::Models(_))
+            && let Some(c) = picker::selected(&choice, home)
+        {
+            return ends::on_connection(c, cx, enter);
+        }
         let mut foot = match &self.under {
             Under::Models(models) if models.on_ultra() => ends::about_ultra(cx, enter),
             Under::Nothing
                 if !cx.tall
                     && !matches!(enter, Enter::Search)
-                    && !picker::connections_only(&pick.choice(home), home)
-                    && !matches!(pick.choice(home).target, Target::Connection(_)) =>
+                    && !picker::connections_only(&choice, home)
+                    && !matches!(choice.target, Target::Connection(_)) =>
             {
                 let keys = ends::of_pick(&pick, home, cx, self.voice.hears());
                 ends::low_foot(&pick, home, cx, &keys, self.me.as_deref())
@@ -1658,7 +1667,8 @@ impl Part for Prompt {
             pick.project(home).is_some() && !self.field.is_empty() && (cx.tall || !keys || in_foot);
         let show_place = (cx.tall && news.is_none())
             || show_project
-            || picker::selected(&pick.choice(home), home).is_some();
+            || picker::selected(&pick.choice(home), home).is_some()
+            || picker::has_connections(home) && matches!(self.under, Under::Models(_));
         if !in_foot && let Some(news) = news {
             lines.extend(news);
         }
@@ -1950,6 +1960,12 @@ impl Part for Prompt {
             self.keep_folder = true;
         }
         self.keep_choice(home);
+        // A folder can become bound while the highlight is on effort or Ultra.
+        if let Under::Models(models) = &mut self.under
+            && picker::connections_only(&self.pick.choice(home), home)
+        {
+            models.follow(&self.pick, home);
+        }
     }
 
     fn wants(&mut self, _home: &Home, _cx: &Cx) -> Option<HomeRequest> {
@@ -2463,6 +2479,7 @@ mod tests {
         let want = " ♨︎ Codex · Astra 6.3 · persistent                              coa 18% ~25h
  Fix the flaky upload test
  Models                               arrows · Enter start · Ctrl+S default
+ API or cloud · vapor connections add
  Claude       Opus 5.6   Sonnet  Fable                          cla 62% lasts
  Codex       [Astra 6.3] Sol     Terra                          coa 18% ~25h
  Antigravity  Neon  Carbon  Helium  Claude Opus  Claude Sonnet    back at 6pm
@@ -2482,6 +2499,7 @@ mod tests {
         let want = " ♨︎ Codex · Astra 6.3 · persistent    coa 18% ~25h
  Fix the flaky upload test
  Models             arrows · ↵ start · ⌃S default
+ API or cloud · vapor connections add
  Claude  Opus 5.6   Sonnet  Fable     cla 62% lasts
  Codex  [Astra 6.3] Sol     Terra     coa 18% ~25h
  Antgrv  Neon  Carbon  Helium           back at 6pm
@@ -2504,6 +2522,8 @@ mod tests {
         let want = " ♨︎ Astra · persistent     coa 18%
  Fix the flaky upload test
  Models      ↵ start · ⌃S default
+ API or cloud
+ vapor connections add
  Claude  Opus   Sonnet  Fable
 
  Codex  [Astra] Sol     Terra

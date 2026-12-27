@@ -9,7 +9,7 @@
 use crate::ends;
 use crate::names::{Word, words};
 use crate::picker::{self, Hit, Pick, around, away, find, recent, room, space, thumb, width};
-use crate::view::{CellWidth, Code, Cx, LIST, Line, Piece, Tap, Tone, cut};
+use crate::view::{CellWidth, Code, Cx, LIST, Line, Piece, Tap, Tone, cut, wrap};
 use vapor_core::strength;
 use vapor_proto::home::{Choice, Client, Cost, Effort, Home, Model, ModelRow, Room, Target};
 
@@ -89,19 +89,24 @@ impl Chooser {
 
     /// The highlight starts on the levels, when the chosen model has some.
     pub(crate) fn go_to_levels(&mut self, pick: &Pick, home: &Home) {
-        if !levels(pick.choice(home).target, home).0.is_empty() {
+        let choice = pick.choice(home);
+        if !picker::connections_only(&choice, home) && !levels(choice.target, home).0.is_empty() {
             self.at = At::Level;
         }
     }
 
     /// Keeps to the column of a choice that didn't come from an arrow.
     pub(crate) fn follow(&mut self, pick: &Pick, home: &Home) {
-        let target = pick.choice(home).target;
+        let choice = pick.choice(home);
+        let target = choice.target;
         if let Some(column) = place(target, home).1 {
             self.column = column;
         }
         let (steps, ultra) = levels(target, home);
-        if steps.is_empty() || (self.at == At::Ultra && !ultra) {
+        if picker::connections_only(&choice, home)
+            || steps.is_empty()
+            || (self.at == At::Ultra && !ultra)
+        {
             self.at = At::Model;
         }
     }
@@ -302,6 +307,12 @@ impl Chooser {
             lines.extend(connection_rows(&choice, home, cx));
             return lines;
         }
+        // The OpenCode row can include local models or models billed per use.
+        if home.choices.connections.is_empty() {
+            lines.extend(picker::add_hint(cx.width));
+        } else if home.models.iter().any(|row| row.client != Client::OpenCode) {
+            lines.extend(note(picker::switching(home), cx));
+        }
         lines.extend(self.models(pick, &choice, home, cx));
         if !matches!(choice.target, Target::Connection(_)) {
             lines.extend(self.levels(&choice, home, cx));
@@ -427,7 +438,7 @@ impl Chooser {
         }
 
         if !home.choices.connections.is_empty() {
-            lines.push(Line::heading("connections", "Connections"));
+            lines.push(Line::heading("connections", "API or cloud connections"));
             lines.extend(connection_rows(choice, home, cx));
         }
         let mission = Hit::Pick(Word::Target(Target::Mission));
@@ -553,9 +564,39 @@ impl Chooser {
     }
 }
 
+fn note(words: &str, cx: &Cx) -> Vec<Line> {
+    wrap(words, usize::from(cx.width), 0)
+        .into_iter()
+        .map(|line| Line::new("hint", vec![Piece::new(Tone::Dim, line)]))
+        .collect()
+}
+
 /// A tap and a row both name the exact revision, even when a name is reused.
 fn connection_rows(choice: &Choice, home: &Home, cx: &Cx) -> Vec<Line> {
+    if home.choices.connections_invalid {
+        let mut lines = note(
+            "Vapor couldn't read the connections. In another terminal, run",
+            cx,
+        );
+        lines.push(Line::new(
+            "check",
+            vec![Piece::new(Tone::Text, picker::CHECK_CONNECTIONS)],
+        ));
+        return lines;
+    }
     let mut lines = Vec::new();
+    if let Some(id) = picker::binding(choice, home) {
+        lines.extend(note(&format!("This folder requires {id}."), cx));
+        lines.extend(picker::command(
+            "To change, see",
+            picker::CHECK_FOLDER,
+            cx.width,
+        ));
+    } else if picker::connections_only(choice, home) {
+        lines.extend(note("Choose one for this session.", cx));
+    }
+    lines.extend(note("No switching or paid fallback.", cx));
+    lines.extend(note("Payer is a label. Charges may apply.", cx));
     for c in picker::connections(choice, home) {
         let target = Choice::on_connection(c);
         let on = choice.login == target.login && choice.target == target.target;
@@ -574,11 +615,12 @@ fn connection_rows(choice: &Choice, home: &Home, cx: &Cx) -> Vec<Line> {
         let id = cut(&c.id, room.saturating_sub(payer.width()).max(1));
         let detail = room.saturating_sub(id.width() + payer.width());
         let mut left = vec![word(tone, &id, &hit)];
-        if client.width() <= detail {
+        if client.width() + 2 + c.model.width() <= detail {
+            left.push(Piece::new(Tone::Dim, format!("{client}  {}", c.model)));
+        } else if c.model.width() <= detail {
+            left.push(Piece::new(Tone::Dim, &c.model));
+        } else if client.width() <= detail {
             left.push(Piece::new(Tone::Dim, client));
-            if client.width() + 2 + c.model.width() <= detail {
-                left.push(Piece::new(Tone::Dim, format!("  {}", c.model)));
-            }
         }
         lines.push(Line {
             tap: Some(Tap(hit.tap())),

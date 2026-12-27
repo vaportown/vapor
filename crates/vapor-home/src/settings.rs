@@ -16,7 +16,7 @@ use crate::fit::Token;
 use crate::view::{CellWidth, Cx, Foot, Head, Line, Piece, Tap, Tone, Which, wrap};
 use std::cmp::Ordering::{Equal, Greater, Less};
 use std::collections::BTreeMap;
-use vapor_proto::home::HomeRequest;
+use vapor_proto::home::{Home, HomeRequest};
 use vapor_proto::settings::{Quality, QualityRow, Setting, Settings};
 
 /// All of them. What belongs to another one stands under it.
@@ -163,6 +163,7 @@ pub struct List {
     /// What stands beside the name of the quality, and then what else can stand there on this
     /// screen. It has the rows of the longest one, so that nothing moves when somebody chooses.
     about: Vec<String>,
+    switches: &'static str,
 }
 
 /// How much of the list shows.
@@ -240,6 +241,15 @@ pub fn enter(words: &str, short: &str, cx: &Cx) -> Vec<Token> {
 }
 
 impl List {
+    /// A connection can be set up before anyone sees the subscription defaults.
+    pub(crate) fn for_home(which: &[Setting], home: &Home, chosen: &Chosen) -> Self {
+        let mut list = Self::of(which, &home.settings, chosen);
+        if !home.choices.connections.is_empty() {
+            list.switches = "On API or cloud connections, you handle approvals. Vapor skips summaries and switching.";
+        }
+        list
+    }
+
     /// The quality and these switches as they are, with what the person chose. One that the
     /// daemon doesn't name is left out.
     pub fn of(which: &[Setting], settings: &Settings, chosen: &Chosen) -> Self {
@@ -328,7 +338,11 @@ impl List {
                 idle,
             })
         }));
-        Self { items, about: says }
+        Self {
+            items,
+            about: says,
+            switches: SWITCHES,
+        }
     }
 
     /// The cell where the sentences begin, when they have room beside the names.
@@ -388,7 +402,7 @@ impl List {
                 lines.push(Line::blank());
             }
             if n == values {
-                let rows = wrap(SWITCHES, width, 0).into_iter();
+                let rows = wrap(self.switches, width, 0).into_iter();
                 lines.extend(rows.map(|row| Line::new("list", vec![Piece::new(Tone::Text, row)])));
                 if airy {
                     lines.push(Line::blank());
