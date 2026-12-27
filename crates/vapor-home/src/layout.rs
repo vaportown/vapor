@@ -833,11 +833,19 @@ fn view(list: Vec<Placed>, room: usize, open: bool, scroll: &mut Scroll) -> View
     }
     scroll.offset = scroll.offset.min(list.len().saturating_sub(room));
     let at = scroll.offset;
-    // The heading of the rows in view stays. A blank row means that the next one is near.
+    // A blank tap target can separate two rows under the same heading.
+    // Leave the gap alone when the next visible item starts another group.
     let heading = (0..at)
         .rev()
         .find(|i| is_heading(*i))
-        .filter(|_| room > 1 && !is_heading(at) && !is_blank(&list[at].1))
+        .filter(|&i| {
+            room > 1
+                && list[at..]
+                    .iter()
+                    .take(room)
+                    .find(|(_, line)| !is_blank(line))
+                    .is_some_and(|(part, line)| *part == list[i].0 && line.stick != Stick::Heading)
+        })
         .map(|i| list[i].clone());
     let (start, end) = (at + usize::from(heading.is_some()), at + room);
     let named = (0..list.len()).find(|i| is_heading(*i));
@@ -1146,6 +1154,27 @@ mod tests {
     fn mark(stack: &mut Stack, key: &str) {
         let line = stack.parts[0].1.iter_mut().find(|l| l.key == key);
         line.unwrap().marked = true;
+    }
+
+    // [usage.login] Phone rows have a blank tap target between logins.
+    #[test]
+    fn a_separator_within_the_table_keeps_the_session_heading() {
+        let mut rows = lines(
+            "",
+            &[
+                "Sessions", "one 1", "", "two 2", "", "Next", "a", "b", "c", "d", "e",
+            ],
+        );
+        rows[0].stick = Stick::Heading;
+        rows[5].stick = Stick::Heading;
+        let stack = Stack {
+            parts: vec![(Which::Usage, rows)],
+            open: true,
+            ..Stack::default()
+        };
+        let at = |offset| shown(&stack.clone().place(40, 8, &mut freely(offset)));
+        assert_eq!(at(2)[2..4], ["Sessions", "two 2"]);
+        assert_eq!(at(4)[2..4], ["", "Next"]);
     }
 
     #[test]

@@ -177,6 +177,42 @@ fn session_labels_fit_between_the_margins() {
     }
 }
 
+// [usage.login] A long count or a group of ten empty logins must not
+// hide the counts of the other logins.
+#[test]
+fn wide_values_keep_their_session_labels_on_a_phone() {
+    let mut home = busy();
+    home.usage.curve = None;
+    home.usage.logins.truncate(4);
+    let empty = home.usage.logins[3].clone();
+    home.usage.logins.resize(13, empty);
+    for sessions in [32, 100, u32::MAX] {
+        home.usage.logins[0].sessions = sessions;
+        for cols in 27..=40 {
+            let width = crate::layout::Margins::of(cols).width;
+            for room in [5, 10] {
+                let lines = Usage::default().lines(&home, &tall(width, room));
+                let header = lines[0].text().contains("Sessions");
+                let rows = lines
+                    .iter()
+                    .filter(|l| !l.key.is_empty() && l.key != "last");
+                let rows: Vec<_> = rows.collect();
+                assert_eq!(rows.len(), 4);
+                for (line, n) in rows.iter().zip([sessions, 1, 0, 0]) {
+                    let suffix = match (header, n) {
+                        (true, _) => format!(" {n}"),
+                        (_, 1) => "1 session".into(),
+                        _ => format!("{n} sessions"),
+                    };
+                    assert!(line.text().ends_with(&suffix), "{cols}: {}", line.text());
+                    let cells: usize = line.left.iter().map(Piece::width).sum();
+                    assert!(cells <= usize::from(width), "{cols}: {}", line.text());
+                }
+            }
+        }
+    }
+}
+
 // [usage.login] [screen.foot]
 #[test]
 fn counts_stay_labeled_without_room_for_a_heading() {

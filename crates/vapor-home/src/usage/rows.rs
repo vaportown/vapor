@@ -29,7 +29,9 @@ const RATE: u8 = 12;
 const RESET: u8 = 15;
 const ID: u8 = 18;
 const CLIENT: u8 = 19;
-const COUNT: u8 = 20;
+const BRIEF: u8 = 20;
+const COUNT_ONLY: u8 = 21;
+const COUNT: u8 = 22;
 // After a column drops out, the bar can use its cells again.
 const BAR: [(u8, u16); 14] = [
     (2, 14),
@@ -193,11 +195,15 @@ pub(super) fn reset_tone(login: &Login) -> Tone {
 
 /// What is left of a login, or why nothing can use it, for a place without a bar.
 pub(super) fn brief(login: &Login, now: Secs) -> Token {
+    Token::of(brief_reading(login, now))
+}
+
+fn brief_reading(login: &Login, now: Secs) -> Piece {
     if let Some((word, tone)) = reason(login, now) {
-        return Token::new(tone, word);
+        return Piece::new(tone, word);
     }
     let left = limit(login).map(|limit| format!("{}%", limit.left));
-    Token::new(Tone::Text, left.unwrap_or_default())
+    Piece::new(Tone::Text, left.unwrap_or_default())
 }
 
 /// A bar of this much, in this color.
@@ -293,8 +299,8 @@ fn headings() -> Vec<Token> {
             .or(RATE, "Login")
             .or(ID, "ID"),
         Token::none().gap(""),
-        label("Left"),
-        label("Forecast"),
+        label("Left").or(BRIEF, ""),
+        label("Forecast").or(BRIEF, "Status").or(COUNT_ONLY, ""),
         label("Resets").or(RESET, ""),
         rate_cell("Rate".into(), Tone::Dim),
         label("Sessions").or(COUNT, ""),
@@ -311,9 +317,6 @@ pub(super) fn list(
     cx: &Cx,
 ) -> (Option<Line>, Vec<(usize, Line)>) {
     let cells = tag(width);
-    // A code, percentage, forecast, and "32 sessions" need 29 cells.
-    // Where they don't fit, show the percentage or the reason work stopped.
-    let compact = !columns && width < 29;
     let mut rows = Vec::new();
     if columns {
         rows.push((headings(), Vec::new()));
@@ -347,12 +350,9 @@ pub(super) fn list(
             // The Login heading leaves two cells after a three-letter code.
             if columns { bar.gap("") } else { bar }
         };
-        let (reading, outlook) = if compact {
-            (brief(login, cx.now).cells(8), Token::none())
-        } else {
-            let (word, tone) = forecast(login, clients, cx.now);
-            (percent(left), Token::new(tone, word).cells(8))
-        };
+        // Fit the actual codes and counts. A group such as 10×0 and a
+        // three-digit count both need more space than an ordinary row.
+        let (word, tone) = forecast(login, clients, cx.now);
         rows.push((
             vec![
                 if cx.pictures && !name.is_empty() {
@@ -363,8 +363,11 @@ pub(super) fn list(
                 .or(CLIENT, ""),
                 Token::new(Tone::Text, letters).cells(3),
                 left.map_or_else(|| Token::none().gap(""), |left| gauge(left, color)),
-                reading,
-                outlook,
+                percent(left).or(BRIEF, ""),
+                Token::new(tone, word)
+                    .cells(8)
+                    .or_piece(BRIEF, brief_reading(login, cx.now))
+                    .or(COUNT_ONLY, ""),
                 resets(at, reset_tone(login), cx),
                 rate_cell(speed(login, cx.now).unwrap_or_default(), Tone::Quiet),
                 sessions(group, columns),
@@ -385,12 +388,10 @@ pub(super) fn list(
                 Token::none(),
                 Token::new(Tone::Quiet, "↳5h"),
                 gauge(left, Tone::Remaining(left)),
-                percent(Some(left)),
-                if compact {
-                    Token::none()
-                } else {
-                    Token::new(tone, word)
-                },
+                percent(Some(left)).or(BRIEF, ""),
+                Token::new(tone, word)
+                    .or_piece(BRIEF, Piece::new(Tone::Text, format!("{left}%")))
+                    .or(COUNT_ONLY, ""),
                 resets(five.window.resets, Tone::Quiet, cx),
             ],
             Vec::new(),
