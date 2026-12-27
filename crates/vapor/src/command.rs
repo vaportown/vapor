@@ -1451,10 +1451,14 @@ vapor grid status | hosts | jobs
 vapor grid run [--mem GB] [--lane NAME] -- COMMAND
 vapor grid save NAME -- COMMAND          Save a local check
 vapor grid check [NAME]                  List saved checks or run one
-vapor grid setup HOST                    Install Grid on a trusted server over SSH
-vapor grid allow NAME -- COMMAND         Approve a check on that server
-vapor grid connect HOST NAME -- COMMAND  Test both checkouts and save the host
-vapor grid check --remote NAME           Run on that host without local fallback
+
+Install Grid on a trusted server over SSH from this computer
+  vapor grid setup HOST
+On the server, approve an incoming check in the project's Git root
+  ~/.local/bin/vapor-grid allow NAME -- COMMAND
+Back on this computer, connect from the matching Git root and require the server
+  vapor grid connect HOST NAME -- COMMAND
+  vapor grid check --remote NAME
 https://vapor.town/docs/grid#host
 
 {INSTALL}"

@@ -611,7 +611,13 @@ async fn grid_forwards_the_command_without_opening_vapor() {
     assert_eq!(help.exit(), Some(0));
     assert!(help.said().contains(install));
     assert!(help.said().contains("vapor grid check [NAME]"));
-    assert!(help.said().contains("vapor grid setup HOST"));
+    let output = help.said();
+    let (_, server) = output.split_once("vapor grid setup HOST").unwrap();
+    let (approval, client) = server.split_once("Back on this computer").unwrap();
+    assert!(approval.contains("On the server"));
+    assert!(approval.contains("~/.local/bin/vapor-grid allow NAME -- COMMAND"));
+    assert!(client.contains("vapor grid connect HOST NAME -- COMMAND"));
+    assert!(client.contains("vapor grid check --remote NAME"));
     assert!(help.said().contains("npm test"));
     assert!(help.touched_nothing());
     write_executable(
