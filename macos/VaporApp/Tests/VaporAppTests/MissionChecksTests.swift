@@ -581,6 +581,12 @@ final class MissionChecksTests: XCTestCase {
                     status: "409 Conflict",
                     body: #"{"error":"Open a Git worktree with a .vapor/checks.json file"}"#
                 )
+            case "unauthorized401":
+                writeHTTPResponse(
+                    fd,
+                    status: "401 Unauthorized",
+                    body: #"{"error":"unauthorized"}"#
+                )
             case "notfound404":
                 writeHTTPResponse(fd, status: "404 Not Found")
             case "badjson":
@@ -665,6 +671,20 @@ final class MissionChecksTests: XCTestCase {
         XCTAssertEqual(
             conflictResult,
             .failure(.httpMessage(409, "Open a Git worktree with a .vapor/checks.json file"))
+        )
+
+        // 3b. Persistent 401 JSON error response after retry decodes as .httpMessage(401, ...).
+        mode.withLock { $0 = "unauthorized401" }
+        tokens.withLock { $0 = ["bad-token", "still-bad-token"] }
+        let unauthorizedResult = client.fetchFieldChecks(folder: "/tmp/example-repo")
+        XCTAssertEqual(unauthorizedResult, .failure(.httpMessage(401, "unauthorized")))
+        XCTAssertEqual(
+            MissionChecksModel.describe(.httpMessage(401, "unauthorized")),
+            "The daemon refused the local token. Restart Vapor to reconnect."
+        )
+        XCTAssertEqual(
+            MissionChecksModel.describe(.httpMessage(403, "Use Field from a local terminal or a running Vapor session")),
+            "Use Field from a local terminal or a running Vapor session."
         )
 
         // 4. 404 without JSON error body returns .httpError(404).
@@ -758,7 +778,19 @@ final class MissionChecksTests: XCTestCase {
                 problem: nil
             )
         )
-        model.apply(missions: [unchecked, alphaPassing, alphaTie, zebraPassing], connection: .connected(rex: .connected))
+        let archivedProblem = MissionSummary(
+            id: "m-archived",
+            title: "Old archived mission",
+            state: .archived,
+            checks: MissionSummary.Checks(
+                required: [MissionSummary.Checks.Requirement(id: "dns", digest: "ffff000011112222")],
+                problem: "Waiting for Field results."
+            )
+        )
+        model.apply(
+            missions: [unchecked, archivedProblem, alphaPassing, alphaTie, zebraPassing],
+            connection: .connected(rex: .connected)
+        )
         XCTAssertEqual(model.problemCount, 0)
         XCTAssertEqual(model.checkedMissions.map(\.id), ["m-a", "m-b", "m-z"])
 
@@ -806,7 +838,6 @@ final class MissionChecksTests: XCTestCase {
             }
         }
 
-        let firstReport = sampleReport(revision: "1111111111111111")
         let secondReport = sampleReport(revision: "2222222222222222")
         let thirdReport = sampleReport(revision: "3333333333333333")
 
@@ -845,7 +876,6 @@ final class MissionChecksTests: XCTestCase {
         XCTAssertEqual(model.report, secondReport)
         XCTAssertNil(model.errorMessage)
         XCTAssertFalse(model.loading)
-        _ = firstReport
     }
 
     // MARK: SwiftUI Narrow & Wide Rendering

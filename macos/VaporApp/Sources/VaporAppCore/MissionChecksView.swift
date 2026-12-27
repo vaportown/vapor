@@ -34,7 +34,7 @@ public final class MissionChecksModel: ObservableObject {
 
     public var checkedMissions: [MissionSummary] {
         missions
-            .filter { $0.checks != nil }
+            .filter { $0.state != .archived && $0.checks != nil }
             .sorted { lhs, rhs in
                 let lhsProblem = lhs.checks?.problem != nil
                 let rhsProblem = rhs.checks?.problem != nil
@@ -116,10 +116,12 @@ public final class MissionChecksModel: ObservableObject {
         loading = false
     }
 
-    static func describe(_ error: DaemonClientError) -> String {
+    nonisolated static func describe(_ error: DaemonClientError) -> String {
         switch error {
         case .missingToken, .connectFailed:
             return "Vapor's daemon is not running. Start it with vapor daemon start."
+        case .httpMessage(401, _), .httpError(401):
+            return "The daemon refused the local token. Restart Vapor to reconnect."
         case .httpMessage(_, let message):
             let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty {
@@ -131,7 +133,7 @@ public final class MissionChecksModel: ObservableObject {
             return "\(trimmed)."
         case .httpError(404):
             return "The running daemon does not support Field checks. Update Vapor and restart the daemon."
-        case .httpError(401), .httpError(403):
+        case .httpError(403):
             return "The daemon refused the local token. Restart Vapor to reconnect."
         case .httpError(let status):
             return "The daemon refused the request (HTTP \(status))."
@@ -834,7 +836,7 @@ final class MissionChecksController: NSObject, NSWindowDelegate {
     }
 
     var isVisible: Bool {
-        window?.isVisible == true
+        window?.isVisible == true || window?.isMiniaturized == true
     }
 
     func show() {
