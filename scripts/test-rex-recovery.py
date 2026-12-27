@@ -7,6 +7,7 @@ Use a private Rex socket, a temporary home, and three synthetic clients. The
 test never sends input to, interrupts, or restarts the person's Rex server.
 Pass a second bin directory for the 0.7.35 service, or --from-stable DIR
 to replace both programs of a recent release while Rex is closed.
+Pass --shepherd to run only the checkout and pane closure test.
 """
 
 import argparse
@@ -31,6 +32,7 @@ parser.add_argument("candidate", type=Path)
 earlier = parser.add_mutually_exclusive_group()
 earlier.add_argument("legacy", nargs="?", type=Path)
 earlier.add_argument("--from-stable", type=Path)
+earlier.add_argument("--shepherd", action="store_true", help="test a session sweep across pane closure and disconnection")
 args = parser.parse_args()
 BIN = args.candidate.resolve()
 PREVIOUS = args.legacy.resolve() if args.legacy else None
@@ -364,6 +366,33 @@ exec """
             observer = int((root / "view-dropped/observer").read_text())
             assert observer in {visit["wrapper"] for visit in first.values()}
             print("The wrapper recovered its server identity after a missed first lookup.")
+        if scenario == "shepherd":
+            # [shepherd.disk] All three agents started in the same folder.
+            subprocess.run(["git", "init", "-q", "-b", "main"], cwd=work, env=env, check=True)
+            draft = work / "draft.txt"
+            draft.write_text("uncommitted work")
+            def sweep():
+                return json.loads(cli("shepherd", "sweep", "--dir", ".", "--json"))
+            def owns_changes():
+                return [f for f in sweep()["findings"] if (f.get("git") or {}).get("untracked")]
+            wait_for(lambda: sweep()["rex_status"]["state"] == "connected", "no Rex layout")
+            rex("block", "close", first["codex"]["block"])
+            wait_for(lambda: "Closed in Rex" in cli("sessions"), "no closed session")
+            assert not owns_changes(), "another agent is working in that folder"
+            for name in ("agy", "claude"):
+                rex("block", "close", first[name]["block"])
+            wait_for(lambda: any(f["kind"] == "closed_in_rex_with_work" for f in owns_changes()),
+                     "the closed panes left unreported work")
+            finding, = owns_changes()
+            assert finding["kind"] == "closed_in_rex_with_work" and finding["git"]["untracked"] == 1
+            assert draft.read_text() == "uncommitted work" and len(visits()) == 3
+            stop(terminal)
+            wait_for(lambda: sweep()["rex_status"]["state"] == "disconnected",
+                     "the sweep used an old layout after Rex stopped")
+            assert any(u["scope"] == "rex" for u in sweep()["unknowns"])
+            assert draft.read_text() == "uncommitted work" and len(visits()) == 3
+            print("Shepherd reported one closed checkout, preserved its draft, and noticed the disconnect.")
+            return
         original = rows()
         assert len(original) == 3
         wait_for(lambda: all(map(trusted, first.values())), "Rex did not choose the fixed restore command")
@@ -554,7 +583,14 @@ if __name__ == "__main__":
     os.umask(0o077)
     # A fourth automatic reopen in ten minutes stops. Give each sequence
     # its own conversations and server, keeping the limit in effect.
-    scenarios = ["upgrade"] if PREVIOUS else ["late service"] if STABLE else ["late service", "lost layout"]
+    if args.shepherd:
+        scenarios = ["shepherd"]
+    elif PREVIOUS:
+        scenarios = ["upgrade"]
+    elif STABLE:
+        scenarios = ["late service"]
+    else:
+        scenarios = ["late service", "lost layout", "shepherd"]
     for scenario in scenarios:
         with tempfile.TemporaryDirectory(prefix="vapor-rex-", dir="/tmp") as temp:
             exercise(Path(temp).resolve(), scenario)

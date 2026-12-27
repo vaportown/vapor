@@ -47,6 +47,8 @@ If setup did not open, run `vapor` in your project folder. Use the command the i
 
 After you add a login, review [what Vapor does by itself](docs/settings.md). If the choices are out of view, Enter shows them. Press Enter on **Keep these** to save them. To change them later, open **Settings** under **Usage** or run `vapor settings` outside an agent session.
 
+In the source build, setup proposes **Run Vapor Shepherd**. Keeping it starts scheduled health checks that use your login allowance. Turn it off before confirming if you only want to run checks by hand.
+
 Before you send a prompt, check [which requests Vapor can approve](#permission-requests). Routine approvals can include a push or deployment.
 
 ## Start a session
@@ -63,6 +65,7 @@ Run `vapor` to return to the screen in Rex. Use `vapor --here` for the current t
 
 - **Answer an agent.** Vapor checks that the pane shows the same request before sending your answer.
 - **Find a session.** Search titles and [chapter summaries](docs/prompt-history.md), including those of closed sessions. After a Rex restart, Vapor offers to reopen sessions that ended with it.
+- **Find unfinished work.** In a [source build](#build-from-source), [Vapor Shepherd](docs/missions.md#find-unfinished-work-with-vapor-shepherd) can flag a closed Rex pane with uncommitted changes. Run `vapor shepherd sweep` once without starting a mission.
 - **Check usage.** A forecast such as `Codex ~Sat 11am` estimates when you’ll run out. [At a limit](#at-a-usage-limit), Vapor can switch logins or wait in the same pane.
 - **Keep a job running.** Give a [mission](docs/missions.md) a brief. Its manager starts agents, checks their work, and tries another approach when a worker fails.
 

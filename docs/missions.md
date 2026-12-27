@@ -22,6 +22,43 @@ vapor mission show "Tutorial" --log 5
 
 Replace `Tutorial` with the title or ID from the list. Add `--json` to either command to inspect the result from a script. Use `vapor mission list --all` to include archived missions.
 
+## Find unfinished work with Vapor Shepherd
+
+Suppose you close a Rex pane after an agent edits a file. To find the checkout, run a sweep from the project folder. Use a [source build](../README.md#build-from-source) of both the CLI and the running service. The 0.8.10 download lacks the sweep and setup switch.
+
+```sh
+vapor shepherd sweep --dir .
+```
+
+Look for `closed_in_rex_with_work`. The report names the session, folder, and signs of unfinished work. If another live session shares that checkout, Shepherd leaves those changes out of the closed session’s report. To inspect a known checkout directly, run `git status --short` there.
+
+A sweep uses local records and Git. It starts no agent, reopens no pane, and changes no branch. Run `vapor shepherd sweep --json` for the whole computer. Check `unknowns` and `summary.truncated` before relying on an empty list. For example, while Rex is disconnected, Shepherd can’t tell which panes are missing. Check changes inside Git submodules separately.
+
+By default, Shepherd looks back seven days for ended sessions and uses 30 minutes for a stalled wait. Use `--since all` to include older records, `--stale 1h` to allow a longer wait, or `--no-missions` to skip mission work. The report also covers tracked pull requests and [landings](landing.md). Check the current branch and review before acting.
+
+### Choose scheduled health checks
+
+Setup selects **Run Vapor Shepherd**. Turn it off before choosing **Keep these** if you only want manual sweeps. The default mission queues a low-effort worker when you confirm and every two hours after that. It checks Vapor, login health, disk space, and unfinished work, then writes to the mission log. The worker and manager use your login allowance.
+
+Outside an agent session, inspect the setting and list your missions.
+
+```sh
+vapor settings shepherd
+vapor mission list
+```
+
+Open Shepherd under **Missions** to read its log. Run `vapor settings shepherd off` to pause all active Shepherd missions. Turning it on reuses an active mission or resumes one paused mission, keeping edits to the brief. If you want a separate schedule for a folder, preview it there with `vapor shepherd mission`. Add `--enable` to start it. Repeating that command preserves a pause.
+
+### Check disk space before a build
+
+For a build that needs 2 GiB of scratch space, check whether the volume would have 10 GiB left. This works without the service.
+
+```sh
+vapor shepherd check --scratch 2GiB --reserve 10GiB --dir .
+```
+
+A successful check reserves no space. The optional disk watch starts off. Outside an agent session, run `vapor shepherd status` to inspect it. The command `vapor shepherd pause` stops the disk watch only. Use [Settings](settings.md) to pause scheduled checks.
+
 ## Look over your missions
 
 The Vapor screen lists your missions. First comes what needs you, then what works, then the rest in the order of their next check, and paused missions at the end.

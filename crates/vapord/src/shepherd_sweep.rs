@@ -99,7 +99,9 @@ pub(crate) fn collect_and_evaluate(
         .map(|p| p.canonicalize().unwrap_or(p));
 
     // Snapshot Rex pane layout if connected.
-    let layout = rex_link::layout(state);
+    // The link retains its last layout for reconnection, even while Rex is down.
+    let layout = rex_link::layout(state)
+        .filter(|_| rex_link::status(state) == vapor_proto::home::Rex::Connected);
     let (rex_status, live_blocks): (SweepRexStatus, BTreeSet<String>) = match &layout {
         Some(layout) => {
             let blocks: BTreeSet<String> = layout.panes.iter().map(|p| p.block.clone()).collect();
@@ -115,15 +117,27 @@ pub(crate) fn collect_and_evaluate(
 
     // Snapshot all tasks belonging to this host, sorted with live sessions first and newest
     // first so bounded Git inspection always prioritizes active and recent checkouts.
-    let mut raw_tasks: Vec<TaskRecord> = state
-        .with_tasks(|tasks| {
-            tasks
-                .records()
-                .filter(|t| t.host_id.as_ref().is_none_or(|h| h == &host_id))
-                .cloned()
-                .collect()
-        })
-        .unwrap_or_default();
+    let Some(mut raw_tasks) = state.with_tasks(|tasks| {
+        tasks
+            .records()
+            .filter(|t| t.host_id.as_ref().is_none_or(|h| h == &host_id))
+            .cloned()
+            .collect::<Vec<TaskRecord>>()
+    }) else {
+        // Without the session list there is no evidence that work is unowned.
+        return SessionSweepReport {
+            checked_at_secs: now,
+            since_secs: request.since_secs,
+            stale_after_secs: request.stale_after_secs,
+            rex_status,
+            summary: Default::default(),
+            findings: Vec::new(),
+            unknowns: vec![SweepUnknown {
+                scope: "sessions".into(),
+                reason: "Vapor couldn’t read the session list.".into(),
+            }],
+        };
+    };
     raw_tasks.sort_unstable_by(|a, b| {
         let live = |s: TaskState| {
             matches!(
@@ -150,13 +164,13 @@ pub(crate) fn collect_and_evaluate(
     ) = match state.vapor_store() {
         Ok(db) => {
             let notifs = match db.sessions_with_open_notifications() {
-                Ok(list) => list.into_iter().collect::<BTreeSet<_>>(),
+                Ok(list) => Some(list.into_iter().collect::<BTreeSet<_>>()),
                 Err(e) => {
                     unknowns.push(SweepUnknown {
                         scope: "notifications".into(),
                         reason: format!("Could not read open notifications: {e}"),
                     });
-                    BTreeSet::new()
+                    None
                 }
             };
             let landings = match db.landings(&host_id.0, MAX_RECORDS) {
@@ -304,7 +318,7 @@ pub(crate) fn collect_and_evaluate(
                 reason: format!("Could not open Vapor store: {e}"),
             });
             (
-                BTreeSet::new(),
+                None,
                 Vec::new(),
                 Vec::new(),
                 Vec::new(),
@@ -316,200 +330,28 @@ pub(crate) fn collect_and_evaluate(
         }
     };
 
-    // Discover Vapor-managed mission worktrees under ~/.local/state/vapor/worktrees.
-    let state_dir = state.effective_home_dir().join(".local/state/vapor");
-    let kept_worktrees = crate::missions::kept(&state_dir);
-
-    // Map each distinct folder to its inspected Git worktree (deduplicated & bounded).
-    let mut path_to_root: BTreeMap<String, Option<String>> = BTreeMap::new();
-    let mut inspected_roots: BTreeMap<String, WorktreeFact> = BTreeMap::new();
-    let mut worktrees_unreadable = 0usize;
+    let mut git = Inspections::default();
     let git_deadline = Instant::now() + GIT_TOTAL_BUDGET;
-
-    let mut inspect_candidate = |folder: &Path,
-                                 mission_meta: Option<(String, String, Option<String>)>,
-                                 cache_only: bool,
-                                 inspected_roots: &mut BTreeMap<String, WorktreeFact>,
-                                 unknowns: &mut Vec<SweepUnknown>,
-                                 unreadable: &mut usize,
-                                 truncated: &mut bool|
-     -> Option<String> {
-        let key = folder.to_string_lossy().into_owned();
-        if let Some(cached) = path_to_root.get(&key) {
-            if let Some(root) = cached
-                && let Some((m, w, st)) = mission_meta
-                && let Some(wt) = inspected_roots.get_mut(root)
-                && wt.vapor_mission_id.is_none()
-            {
-                wt.vapor_mission_id = Some(m);
-                wt.vapor_worker_name = Some(w);
-                wt.mission_status = st;
-            }
-            return cached.clone();
-        }
-        if cache_only {
-            return None;
-        }
-        if !folder.exists() {
-            path_to_root.insert(key, None);
-            return None;
-        }
-        let check_ignored = mission_meta.is_some();
-        // Fast check: is this inside any git checkout at all?
-        let has_git = match dot_git(folder) {
-            Ok(Some(_)) => true,
-            Ok(None) => {
-                // For Vapor-managed mission worktrees, a missing .git means broken worktree.
-                if let Some((m, w, st)) = mission_meta {
-                    let canon = folder
-                        .canonicalize()
-                        .unwrap_or_else(|_| folder.to_path_buf());
-                    let root = canon.to_string_lossy().into_owned();
-                    inspected_roots.insert(
-                        root.clone(),
-                        WorktreeFact {
-                            evidence: WorktreeEvidence {
-                                root: root.clone(),
-                                error: Some("Missing .git metadata in mission worktree.".into()),
-                                ..WorktreeEvidence::default()
-                            },
-                            head_sha: None,
-                            vapor_mission_id: Some(m),
-                            vapor_worker_name: Some(w),
-                            mission_status: st,
-                            in_scope: true,
-                        },
-                    );
-                    path_to_root.insert(key, Some(root.clone()));
-                    return Some(root);
-                }
-                false
-            }
-            Err(err) => {
-                *unreadable += 1;
-                unknowns.push(SweepUnknown {
-                    scope: key.clone(),
-                    reason: format!("Could not check Git folder: {err}"),
-                });
-                path_to_root.insert(key, None);
-                return None;
-            }
-        };
-        if !has_git {
-            path_to_root.insert(key, None);
-            return None;
-        }
-        if inspected_roots.len() >= MAX_WORKTREES || Instant::now() >= git_deadline {
-            *truncated = true;
-            *unreadable += 1;
-            unknowns.push(SweepUnknown {
-                scope: key.clone(),
-                reason: "Skipped Git inspection after reaching the sweep budget.".into(),
-            });
-            path_to_root.insert(key, None);
-            return None;
-        }
-        let remaining = git_deadline.saturating_duration_since(Instant::now());
-        let timeout = GIT_CMD_TIMEOUT.min(remaining);
-        let root_path = match run_git(folder, &["rev-parse", "--show-toplevel"], timeout) {
-            Ok(raw) => {
-                let p = PathBuf::from(raw.trim());
-                p.canonicalize().unwrap_or(p)
-            }
-            Err(err) => {
-                let canon = folder
-                    .canonicalize()
-                    .unwrap_or_else(|_| folder.to_path_buf());
-                let root = canon.to_string_lossy().into_owned();
-                if let Some((m, w, st)) = mission_meta {
-                    inspected_roots.insert(
-                        root.clone(),
-                        WorktreeFact {
-                            evidence: WorktreeEvidence {
-                                root: root.clone(),
-                                error: Some(err),
-                                ..WorktreeEvidence::default()
-                            },
-                            head_sha: None,
-                            vapor_mission_id: Some(m),
-                            vapor_worker_name: Some(w),
-                            mission_status: st,
-                            in_scope: true,
-                        },
-                    );
-                    path_to_root.insert(key, Some(root.clone()));
-                    return Some(root);
-                }
-                *unreadable += 1;
-                unknowns.push(SweepUnknown {
-                    scope: root,
-                    reason: err,
-                });
-                path_to_root.insert(key, None);
-                return None;
-            }
-        };
-        let root_str = root_path.to_string_lossy().into_owned();
-        if let Some(existing) = inspected_roots.get_mut(&root_str) {
-            if let Some((m, w, st)) = mission_meta
-                && existing.vapor_mission_id.is_none()
-            {
-                existing.vapor_mission_id = Some(m);
-                existing.vapor_worker_name = Some(w);
-                existing.mission_status = st;
-            }
-            path_to_root.insert(key, Some(root_str.clone()));
-            return Some(root_str);
-        }
-        match inspect_worktree(&root_path, check_ignored, git_deadline) {
-            Ok(mut wt) => {
-                if let Some((m, w, st)) = mission_meta {
-                    wt.vapor_mission_id = Some(m);
-                    wt.vapor_worker_name = Some(w);
-                    wt.mission_status = st;
-                }
-                inspected_roots.insert(root_str.clone(), wt);
-                path_to_root.insert(key, Some(root_str.clone()));
-                Some(root_str)
-            }
-            Err(err) => {
-                *unreadable += 1;
-                unknowns.push(SweepUnknown {
-                    scope: root_str,
-                    reason: err,
-                });
-                path_to_root.insert(key, None);
-                None
-            }
-        }
-    };
-
-    // Inspect Vapor-managed mission worktrees first (filtered by --dir if specified).
     if request.include_missions {
-        for kept in kept_worktrees {
-            let matches_dir = folder_filter.as_ref().is_none_or(|filter| {
-                let canon = kept.at.canonicalize().unwrap_or_else(|_| kept.at.clone());
-                canon.starts_with(filter)
-            });
-            if !matches_dir {
+        let state_dir = state.effective_home_dir().join(".local/state/vapor");
+        let mut kept = crate::missions::kept(&state_dir);
+        kept.sort_unstable_by(|a, b| a.at.cmp(&b.at));
+        for copy in kept {
+            let at = copy.at.canonicalize().unwrap_or(copy.at);
+            if folder_filter
+                .as_ref()
+                .is_some_and(|filter| !at.starts_with(filter))
+            {
                 continue;
             }
-            let status = mission_statuses.get(&kept.mission).cloned();
-            inspect_candidate(
-                &kept.at,
-                Some((kept.mission, kept.worker, status)),
-                false,
-                &mut inspected_roots,
-                &mut unknowns,
-                &mut worktrees_unreadable,
-                &mut truncated,
-            );
+            let status = mission_statuses.get(&copy.mission).cloned();
+            git.inspect(&at, Some((copy.mission, copy.worker, status)), git_deadline);
         }
     }
 
-    // Pass 1: inspect Git checkouts for in-scope tasks first so `inspected_roots` holds
-    // every canonical repository root touched by `--dir` (or all tasks when unfiltered).
-    let mut task_scope: Vec<(bool, bool, Option<PathBuf>)> = Vec::with_capacity(raw_tasks.len());
+    // Inspect eligible folders first. Excluded live sessions can share a checkout
+    // with an included one, but must never start a separate Git inspection.
+    let mut task_scope = Vec::with_capacity(raw_tasks.len());
     for task in &raw_tasks {
         let cwd_path = Path::new(&task.cwd);
         let folder_missing = !task.cwd.trim().is_empty() && !cwd_path.exists();
@@ -518,10 +360,11 @@ pub(crate) fn collect_and_evaluate(
                 .canonicalize()
                 .unwrap_or_else(|_| cwd_path.to_path_buf())
         });
-        let in_scope = folder_filter.as_ref().is_none_or(|filter| {
-            let candidate = canon_cwd.as_deref().unwrap_or(cwd_path);
-            candidate.starts_with(filter)
-        });
+        let in_scope = (request.include_missions || mission_of(task).is_none())
+            && folder_filter.as_ref().is_none_or(|filter| {
+                let candidate = canon_cwd.as_deref().unwrap_or(cwd_path);
+                candidate.starts_with(filter)
+            });
         let is_live = matches!(
             task.state,
             TaskState::Launching | TaskState::Working | TaskState::Waiting | TaskState::Idle
@@ -532,57 +375,27 @@ pub(crate) fn collect_and_evaluate(
             && !task.cwd.trim().is_empty()
             && (is_live || request.since_secs == 0 || age <= request.since_secs);
         if should_inspect_git {
-            inspect_candidate(
-                cwd_path,
-                None,
-                false,
-                &mut inspected_roots,
-                &mut unknowns,
-                &mut worktrees_unreadable,
-                &mut truncated,
-            );
+            git.inspect(canon_cwd.as_deref().unwrap_or(cwd_path), None, git_deadline);
         }
-        task_scope.push((in_scope, folder_missing, canon_cwd));
+        task_scope.push((in_scope, folder_missing, canon_cwd, is_live));
     }
 
-    // Pass 2: build SessionFacts for ALL host tasks (marking `in_scope`) so supersession and
-    // active checkout co-ownership still see out-of-filter live or resuming sessions.
-    let inspected_root_paths: Vec<(PathBuf, String)> = inspected_roots
-        .keys()
-        .map(|root| (PathBuf::from(root), root.clone()))
-        .collect();
     let mut sessions = Vec::with_capacity(raw_tasks.len());
-    for (task, (in_scope, folder_missing, canon_cwd)) in raw_tasks.iter().zip(task_scope) {
-        let cwd_path = Path::new(&task.cwd);
-        let is_live = matches!(
-            task.state,
-            TaskState::Launching | TaskState::Working | TaskState::Waiting | TaskState::Idle
-        );
-        let canonical_worktree = if task.cwd.trim().is_empty() {
+    for (task, (in_scope, folder_missing, canon_cwd, is_live)) in raw_tasks.iter().zip(task_scope) {
+        let canonical_worktree = canon_cwd.as_deref().and_then(|cwd| {
+            if let Some(root) = git.folders.get(cwd) {
+                return root.clone();
+            }
+            if !in_scope && is_live {
+                // Respect a nested repository inside an inspected parent.
+                let dot = dot_git(cwd).ok()??;
+                let root = dot.parent()?.to_str()?;
+                if git.roots.contains_key(root) {
+                    return Some(root.to_owned());
+                }
+            }
             None
-        } else if let Some(cached) = inspect_candidate(
-            cwd_path,
-            None,
-            true,
-            &mut inspected_roots,
-            &mut unknowns,
-            &mut worktrees_unreadable,
-            &mut truncated,
-        ) {
-            Some(cached)
-        } else if !in_scope
-            && is_live
-            && let Some(canon) = canon_cwd.as_deref()
-        {
-            // Out-of-filter live session sharing an inspected Git checkout root (zero extra git calls).
-            inspected_root_paths
-                .iter()
-                .filter(|(root_path, _)| canon.starts_with(root_path))
-                .max_by_key(|(root_path, _)| root_path.as_os_str().len())
-                .map(|(_, root)| root.clone())
-        } else {
-            None
-        };
+        });
 
         let (pid_alive, pid_reused) = if is_live {
             match task.pid {
@@ -688,11 +501,13 @@ pub(crate) fn collect_and_evaluate(
                 .session_id
                 .as_ref()
                 .is_some_and(|s| worker_reports.contains(&s.0));
-        let has_open_notification = open_notifs.contains(&task.id)
-            || task
-                .session_id
-                .as_ref()
-                .is_some_and(|s| open_notifs.contains(&s.0));
+        let has_open_notification = open_notifs.as_ref().map(|notifs| {
+            notifs.contains(&task.id)
+                || task
+                    .session_id
+                    .as_ref()
+                    .is_some_and(|s| notifs.contains(&s.0))
+        });
 
         sessions.push(SessionFact {
             id: task.id.clone(),
@@ -729,38 +544,43 @@ pub(crate) fn collect_and_evaluate(
         });
     }
 
-    // Filter PRs, revivals, and landings when --dir scopes the sweep to a single folder.
-    let scoped_session_ids: BTreeSet<String> = sessions
-        .iter()
-        .filter(|s| s.in_scope)
-        .flat_map(|s| std::iter::once(s.id.clone()).chain(s.wrapper_session_id.clone()))
-        .collect();
-    let (prs, revivals, landings) = if folder_filter.is_some() {
+    // Scope review records too. Without a folder filter keep records whose
+    // session disappeared, unless we know they came from an excluded mission.
+    let (prs, revivals, landings) = if folder_filter.is_some() || !request.include_missions {
+        let scope: BTreeMap<_, _> = sessions
+            .iter()
+            .flat_map(|s| {
+                std::iter::once(s.id.as_str())
+                    .chain(s.wrapper_session_id.as_deref())
+                    .map(move |id| (id, s.in_scope))
+            })
+            .collect();
+        let keep = |id: Option<&str>| {
+            id.and_then(|id| scope.get(id))
+                .copied()
+                .unwrap_or(folder_filter.is_none())
+        };
         let prs = prs
             .into_iter()
-            .filter(|pr| {
-                pr.origin_session
-                    .as_deref()
-                    .is_some_and(|s| scoped_session_ids.contains(s))
-            })
+            .filter(|pr| keep(pr.origin_session.as_deref()))
             .collect();
         let revivals = revivals
             .into_iter()
-            .filter(|rv| {
-                rv.origin_session
-                    .as_deref()
-                    .is_some_and(|s| scoped_session_ids.contains(s))
-            })
+            .filter(|rv| keep(rv.origin_session.as_deref()))
             .collect();
         let landings = landings
             .into_iter()
-            .filter(|l| l.sessions.iter().any(|s| scoped_session_ids.contains(s)))
+            .filter(|l| {
+                (l.sessions.is_empty() && folder_filter.is_none())
+                    || l.sessions.iter().any(|s| keep(Some(s)))
+            })
             .collect();
         (prs, revivals, landings)
     } else {
         (prs, revivals, landings)
     };
 
+    unknowns.extend(git.unknowns);
     let input = SweepInput {
         now_secs: now,
         since_secs: request.since_secs,
@@ -769,39 +589,142 @@ pub(crate) fn collect_and_evaluate(
         include_missions: request.include_missions,
         rex_status,
         sessions,
-        worktrees: inspected_roots.into_values().collect(),
+        worktrees: git.roots.into_values().collect(),
         prs,
         revivals,
         landings,
         unknowns,
-        worktrees_unreadable,
-        truncated,
+        worktrees_unreadable: git.unreadable,
+        truncated: truncated || git.truncated,
         worker_reports_known,
     };
     evaluate_session_sweep(&input)
 }
 
-fn run_git(folder: &Path, args: &[&str], timeout: Duration) -> Result<String, String> {
-    if timeout.is_zero() {
+#[derive(Default)]
+struct Inspections {
+    folders: BTreeMap<PathBuf, Option<String>>,
+    roots: BTreeMap<String, WorktreeFact>,
+    unknowns: Vec<SweepUnknown>,
+    unreadable: usize,
+    truncated: bool,
+}
+
+impl Inspections {
+    fn inspect(
+        &mut self,
+        folder: &Path,
+        mission: Option<(String, String, Option<String>)>,
+        deadline: Instant,
+    ) {
+        if self.folders.contains_key(folder) {
+            return;
+        }
+        let found = self.check(folder, mission, deadline);
+        let root = match found {
+            Ok(root) => root,
+            Err(reason) => {
+                self.unreadable += 1;
+                self.unknowns.push(SweepUnknown {
+                    scope: folder.to_string_lossy().into_owned(),
+                    reason,
+                });
+                None
+            }
+        };
+        self.folders.insert(folder.to_path_buf(), root);
+    }
+
+    fn check(
+        &mut self,
+        folder: &Path,
+        mission: Option<(String, String, Option<String>)>,
+        deadline: Instant,
+    ) -> Result<Option<String>, String> {
+        let dot = dot_git(folder).map_err(|e| format!("Could not check Git folder: {e}"))?;
+        if dot.is_none() && mission.is_none() {
+            return Ok(None);
+        }
+        let has_own_git = dot.as_deref().and_then(Path::parent) == Some(folder);
+        let root = if mission.is_some() {
+            folder
+        } else {
+            dot.as_deref().and_then(Path::parent).unwrap_or(folder)
+        };
+        let name = root.to_str().ok_or("Git folder is not UTF-8.")?;
+        if self.roots.contains_key(name) {
+            return Ok(Some(name.into()));
+        }
+        if self.truncated {
+            self.unreadable += 1;
+            return Ok(None);
+        }
+        if self.roots.len() + self.unreadable >= MAX_WORKTREES || Instant::now() >= deadline {
+            self.truncated = true;
+            return Err("Skipped Git inspection after reaching the sweep budget.".into());
+        }
+        let mut wt = if mission.is_some() && !has_own_git {
+            // A missing worker .git must never attribute a parent repository to the mission.
+            WorktreeFact {
+                evidence: WorktreeEvidence {
+                    root: folder.to_string_lossy().into_owned(),
+                    error: Some("Missing .git metadata in mission worktree.".into()),
+                    ..WorktreeEvidence::default()
+                },
+                ..WorktreeFact::default()
+            }
+        } else {
+            inspect_worktree(root, mission.is_some(), deadline)?
+        };
+        if let Some((id, worker, status)) = mission {
+            wt.vapor_mission_id = Some(id);
+            wt.vapor_worker_name = Some(worker);
+            wt.mission_status = status;
+        }
+        if root.join(".gitmodules").exists() {
+            self.unknowns.push(SweepUnknown {
+                scope: name.into(),
+                reason: "Check changes inside each submodule separately.".into(),
+            });
+        }
+        let key = wt.evidence.root.clone();
+        self.roots.insert(key.clone(), wt);
+        Ok(Some(key))
+    }
+}
+
+fn run_git(folder: &Path, args: &[&str], deadline: Instant) -> Result<String, String> {
+    let mut cmd = Command::new("git");
+    cmd.args([
+        "--no-optional-locks",
+        "--no-replace-objects",
+        "--no-pager",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+    ])
+    .current_dir(folder)
+    .env("GIT_TERMINAL_PROMPT", "0")
+    .env("GIT_NO_LAZY_FETCH", "1")
+    .env("GIT_ALLOW_PROTOCOL", "")
+    .env_remove("GIT_DIR")
+    .env_remove("GIT_WORK_TREE")
+    .env_remove("GIT_INDEX_FILE")
+    .env_remove("GIT_COMMON_DIR");
+    cmd.args(args);
+    let start = Instant::now();
+    if start >= deadline {
         return Err("Git inspection timed out.".into());
     }
-    let mut cmd = Command::new("git");
-    cmd.arg("--no-optional-locks")
-        .args(args)
-        .current_dir(folder)
-        .env("GIT_TERMINAL_PROMPT", "0");
-    let cmd_deadline = Instant::now() + timeout;
-    let out = capture(&mut cmd, GIT_MAX_OUTPUT, || Instant::now() >= cmd_deadline)
-        .map_err(|e| format!("Git {} failed: {e}", args.first().copied().unwrap_or("")))?;
+    let end = deadline.min(start + GIT_CMD_TIMEOUT);
+    let out = capture(&mut cmd, GIT_MAX_OUTPUT, || Instant::now() >= end)
+        .map_err(|e| format!("Git inspection failed: {e}"))?;
     if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-        return Err(if stderr.is_empty() {
-            format!("Git exited with {}.", out.status)
-        } else {
-            stderr
-        });
+        // Git errors can quote private paths, remote URLs, and config values.
+        return Err(format!("Git inspection failed with {}.", out.status));
     }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    String::from_utf8(out.stdout).map_err(|_| "Git output is not UTF-8.".into())
 }
 
 fn inspect_worktree(
@@ -809,28 +732,48 @@ fn inspect_worktree(
     check_ignored: bool,
     deadline: Instant,
 ) -> Result<WorktreeFact, String> {
-    let budget = || GIT_CMD_TIMEOUT.min(deadline.saturating_duration_since(Instant::now()));
-    let status_args: &[&str] = if check_ignored {
-        &[
-            "status",
-            "--porcelain=v2",
-            "-z",
-            "--branch",
-            "--untracked-files=normal",
-            "--ignored=matching",
-            "--ignore-submodules=none",
-        ]
-    } else {
-        &[
-            "status",
-            "--porcelain=v2",
-            "-z",
-            "--branch",
-            "--untracked-files=normal",
-            "--ignore-submodules=none",
-        ]
-    };
-    let raw_status = run_git(root, status_args, budget())?;
+    let top = run_git(root, &["rev-parse", "--show-toplevel"], deadline)?;
+    if top.strip_suffix('\n') != root.to_str() {
+        return Err("Git reported a different worktree.".into());
+    }
+    // Read names only. Status can otherwise start a configured filter when
+    // checking modified files. Never recurse into independently configured submodules.
+    let config = run_git(
+        root,
+        &["config", "--null", "--name-only", "--list"],
+        deadline,
+    )?;
+    let mut overrides = Vec::new();
+    let mut has_remote = false;
+    for key in config.split_terminator('\0') {
+        has_remote |= key.starts_with("remote.") && key.ends_with(".url");
+        if key.starts_with("filter.") && (key.ends_with(".clean") || key.ends_with(".process")) {
+            if key.contains('=') {
+                return Err("Cannot disable a Git filter with this name.".into());
+            }
+            overrides.push(format!("{key}="));
+            if let Some((filter, _)) = key.rsplit_once('.') {
+                overrides.push(format!("{filter}.required=false"));
+            }
+        }
+    }
+    let mut args = Vec::new();
+    for key in &overrides {
+        args.extend(["-c", key.as_str()]);
+    }
+    args.extend([
+        "status",
+        "--porcelain=v2",
+        "-z",
+        "--branch",
+        "--ahead-behind",
+        "--untracked-files=normal",
+        "--ignore-submodules=dirty",
+    ]);
+    if check_ignored {
+        args.push("--ignored=matching");
+    }
+    let raw_status = run_git(root, &args, deadline)?;
 
     let mut evidence = WorktreeEvidence {
         root: root.to_string_lossy().into_owned(),
@@ -839,7 +782,7 @@ fn inspect_worktree(
     let mut head_sha: Option<String> = None;
 
     // Parse porcelain=v2 -z records (rename entries `2 ` have an extra NUL-terminated path).
-    let mut parts = raw_status.split('\0').peekable();
+    let mut parts = raw_status.split('\0');
     while let Some(entry) = parts.next() {
         if entry.is_empty() {
             continue;
@@ -889,16 +832,8 @@ fn inspect_worktree(
     }
 
     if !evidence.unborn_head {
-        if Instant::now() >= deadline {
-            return Err("Git inspection timed out before branch status completed.".into());
-        }
-        evidence.has_remote = run_git(root, &["remote"], budget())
-            .map(|r| !r.trim().is_empty())
-            .unwrap_or(false);
-        if Instant::now() >= deadline {
-            return Err("Git inspection timed out before branch comparison completed.".into());
-        }
-        if let Some(base) = detect_base_ref(root, budget()) {
+        evidence.has_remote = has_remote;
+        if let Some(base) = detect_base_ref(root, deadline)? {
             let on_default = evidence
                 .branch
                 .as_deref()
@@ -909,7 +844,7 @@ fn inspect_worktree(
                 // ahead of the remote default branch.
                 if !evidence.has_upstream && base.starts_with("refs/remotes/") {
                     let range = format!("{base}..HEAD");
-                    let count_str = run_git(root, &["rev-list", "--count", &range], budget())?;
+                    let count_str = run_git(root, &["rev-list", "--count", &range], deadline)?;
                     if let Ok(ahead) = count_str.trim().parse::<usize>()
                         && ahead > 0
                     {
@@ -919,21 +854,14 @@ fn inspect_worktree(
                 }
             } else {
                 let range = format!("{base}..HEAD");
-                let count_str = run_git(root, &["rev-list", "--count", &range], budget())?;
+                let count_str = run_git(root, &["rev-list", "--count", &range], deadline)?;
                 if let Ok(ahead) = count_str.trim().parse::<usize>() {
                     evidence.ahead_of_base = ahead;
-                    if ahead > 0
-                        && ahead <= MAX_CHERRY_COMMITS
-                        && let Ok(cherry) = run_git(root, &["cherry", &base, "HEAD"], budget())
-                    {
-                        let lines: Vec<&str> = cherry
-                            .lines()
-                            .map(str::trim)
-                            .filter(|l| !l.is_empty())
-                            .collect();
-                        if !lines.is_empty() && lines.iter().all(|l| l.starts_with('-')) {
-                            evidence.merged_by_patch_id = true;
-                        }
+                    if ahead > 0 && ahead <= MAX_CHERRY_COMMITS {
+                        let cherry = run_git(root, &["cherry", &base, "HEAD"], deadline)?;
+                        // A merge commit omitted by git cherry can contain its own changes.
+                        evidence.merged_by_patch_id = cherry.lines().count() == ahead
+                            && cherry.lines().all(|line| line.starts_with("- "));
                     }
                 }
             }
@@ -960,34 +888,32 @@ fn is_finder_junk(root: &Path, path: &str) -> bool {
             .is_ok_and(|m| m.is_file())
 }
 
-fn detect_base_ref(root: &Path, timeout: Duration) -> Option<String> {
-    if let Ok(sym) = run_git(
-        root,
-        &["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"],
-        timeout,
-    ) {
-        let name = sym.trim();
-        if !name.is_empty() {
-            return Some(name.to_owned());
-        }
-    }
-    for candidate in [
+fn detect_base_ref(root: &Path, deadline: Instant) -> Result<Option<String>, String> {
+    const BASES: [&str; 4] = [
         "refs/remotes/origin/main",
         "refs/remotes/origin/master",
         "refs/heads/main",
         "refs/heads/master",
-    ] {
-        if run_git(
-            root,
-            &["rev-parse", "--verify", "--quiet", candidate],
-            timeout,
-        )
-        .is_ok()
-        {
-            return Some(candidate.to_owned());
+    ];
+    let mut args = vec![
+        "for-each-ref",
+        "--format=%(refname) %(symref)",
+        "refs/remotes/origin/HEAD",
+    ];
+    args.extend(BASES);
+    let refs = run_git(root, &args, deadline)?;
+    for line in refs.lines() {
+        if let Some(name) = line.strip_prefix("refs/remotes/origin/HEAD refs/remotes/origin/") {
+            return Ok(Some(format!("refs/remotes/origin/{name}")));
         }
     }
-    None
+    Ok(BASES
+        .into_iter()
+        .find(|base| {
+            refs.lines()
+                .any(|line| line.split_once(' ').is_some_and(|(name, _)| name == *base))
+        })
+        .map(str::to_owned))
 }
 
 fn short_ref_name(full: &str) -> &str {
@@ -1175,10 +1101,14 @@ mod tests {
         std::fs::write(wt_merged.join("a.txt"), "done\n").unwrap();
         git(&wt_merged, &["add", "a.txt"]);
         git(&wt_merged, &["commit", "-m", "done"]);
-        let sha = run_git(&wt_merged, &["rev-parse", "HEAD"], Duration::from_secs(5))
-            .unwrap()
-            .trim()
-            .to_owned();
+        let sha = run_git(
+            &wt_merged,
+            &["rev-parse", "HEAD"],
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap()
+        .trim()
+        .to_owned();
 
         // Orphaned Vapor-managed mission worktree with kept ignored artifact and no task row.
         let wt_orphan = dir.join(".local/state/vapor/worktrees/m-orphan/repo-orphan-w1");
@@ -1251,6 +1181,138 @@ mod tests {
             r,
             SweepReason::KeptIgnoredFiles { sample } if sample.contains("report.pdf")
         )));
+    }
+
+    // [shepherd.disk]
+    #[test]
+    fn sweep_cannot_infer_an_orphan_from_an_unavailable_session_list() {
+        let dir = crate::TempDir::new("sweep-no-sessions");
+        let state = test_daemon(&dir);
+        std::fs::create_dir_all(dir.join(".local/state/vapor/worktrees/m-test/repo-w1")).unwrap();
+        let copy = state.clone();
+        assert!(
+            std::thread::spawn(move || {
+                let _tasks = copy.hold_tasks();
+                panic!("interrupted session update");
+            })
+            .join()
+            .is_err()
+        );
+        let report = collect_and_evaluate(&state, &SessionSweepRequest::default());
+        assert!(report.unknowns.iter().any(|u| u.scope == "sessions"));
+        assert!(report.findings.is_empty());
+    }
+
+    // [shepherd.disk]
+    #[test]
+    fn sweep_cannot_infer_a_missing_notification_from_a_failed_read() {
+        let dir = crate::TempDir::new("sweep-no-store");
+        let state = DaemonState::new(Default::default(), Some(dir.join("pool.json")), None)
+            .with_home_dir(dir.to_path_buf());
+        std::fs::create_dir_all(state.database_path().unwrap()).unwrap();
+        let mut waiting = task(&state, "waiting", &dir, TaskState::Waiting);
+        waiting.pid = None;
+        waiting.updated_at_secs = DaemonState::now_secs() - 10_000;
+        state.hold_tasks().upsert(waiting);
+        let report = collect_and_evaluate(&state, &SessionSweepRequest::default());
+        assert!(report.unknowns.iter().any(|u| u.scope == "vapor.db"));
+        let item = &report.findings[0];
+        assert_eq!(item.kind, SweepKind::StalledWaiting);
+        assert_eq!(item.severity, SweepSeverity::Low);
+        assert!(
+            !item
+                .reasons
+                .contains(&SweepReason::MissingNeedsNotification)
+        );
+    }
+
+    // [shepherd.disk]
+    #[test]
+    fn sweep_skips_mission_checkouts_and_respects_trailing_spaces_in_paths() {
+        let dir = crate::TempDir::new("sweep-scope");
+        let repo = dir.join("project ");
+        std::fs::create_dir(&repo).unwrap();
+        init_repo(&repo);
+        std::fs::write(repo.join("todo"), "draft").unwrap();
+        let state = test_daemon(&dir);
+        let mut worker = task(&state, "worker", &repo, TaskState::Exited);
+        worker.facets.insert(
+            vapor_proto::missions::FACET.into(),
+            vapor_proto::missions::facet("m-work", Role::Worker),
+        );
+        state.hold_tasks().upsert(worker);
+        let report = collect_and_evaluate(
+            &state,
+            &SessionSweepRequest {
+                include_missions: false,
+                ..Default::default()
+            },
+        );
+        assert_eq!(report.summary.worktrees_unreadable, 0);
+        assert_eq!(report.summary.worktrees_scanned, 0);
+        assert!(report.findings.is_empty());
+        let report = collect_and_evaluate(&state, &SessionSweepRequest::default());
+        assert_eq!(report.summary.worktrees_scanned, 1);
+        assert_eq!(report.findings[0].git.as_ref().unwrap().untracked, 1);
+    }
+
+    // [shepherd.disk]
+    #[test]
+    fn sweep_does_not_run_checkout_helpers_or_write_the_index() {
+        let dir = crate::TempDir::new("sweep-read-only");
+        init_repo(&dir);
+        let observer = dir.join(".git/observer");
+        vapor_test_support::write_executable(&observer, "#!/bin/sh\ntouch .git/invoked\n", 0o700);
+        git(
+            &dir,
+            &["config", "core.fsmonitor", observer.to_str().unwrap()],
+        );
+        git(
+            &dir,
+            &["config", "filter.sample.clean", observer.to_str().unwrap()],
+        );
+        std::fs::write(dir.join(".gitattributes"), "README.md filter=sample\n").unwrap();
+        std::fs::write(dir.join("README.md"), "HELLO\n").unwrap();
+        let index = std::fs::read(dir.join(".git/index")).unwrap();
+        let result = inspect_worktree(
+            &dir.canonicalize().unwrap(),
+            false,
+            Instant::now() + GIT_TOTAL_BUDGET,
+        );
+        assert!(!dir.join(".git/invoked").exists());
+        assert_eq!(index, std::fs::read(dir.join(".git/index")).unwrap());
+        assert_eq!(result.unwrap().evidence.dirty_tracked, 1);
+    }
+
+    // [shepherd.disk]
+    #[test]
+    fn expired_budget_and_failed_git_do_not_publish_partial_results_or_stderr() {
+        let dir = crate::TempDir::new("sweep-unavailable");
+        assert!(run_git(&dir, &["--version"], Instant::now()).is_err());
+        let error = run_git(
+            &dir,
+            &["rev-parse", "--verify", "refs/heads/private-test-value"],
+            Instant::now() + GIT_CMD_TIMEOUT,
+        )
+        .unwrap_err();
+        assert!(!error.contains("private-test-value"));
+    }
+
+    // [shepherd.disk]
+    #[test]
+    fn sweep_limits_broken_worktrees_too() {
+        let dir = crate::TempDir::new("sweep-budget");
+        let state = test_daemon(&dir);
+        for i in 0..MAX_WORKTREES + 2 {
+            std::fs::create_dir_all(
+                dir.join(format!(".local/state/vapor/worktrees/m-a/project-w{i}")),
+            )
+            .unwrap();
+        }
+        let report = collect_and_evaluate(&state, &SessionSweepRequest::default());
+        assert!(report.summary.truncated);
+        assert_eq!(report.summary.worktrees_scanned, MAX_WORKTREES);
+        assert_eq!(report.summary.worktrees_unreadable, 2);
     }
 
     // [shepherd.disk]
