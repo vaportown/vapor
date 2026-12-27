@@ -105,7 +105,7 @@ impl Job<'_> {
                     &grant,
                     (generation, previous),
                     DaemonState::now_secs(),
-                    || db.commit_digest(&host, &record, generation, previous, text),
+                    || db.try_commit_digest(&host, &record, generation, previous, text),
                 )?
                 .unwrap_or(Ok(DigestCommit::Withheld))
         })

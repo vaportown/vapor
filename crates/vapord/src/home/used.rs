@@ -33,6 +33,9 @@ const SOON: Duration = Duration::from_secs(1);
 /// How much one look reads, and how much of it the database gets at once.
 const MOST: u64 = 16 << 20;
 const PART: u64 = 4 << 20;
+/// Maximum answers written per `count_used` transaction so urgent event appends
+/// can interleave between chunks.
+const COUNT_USED_BATCH: usize = 200;
 /// A client may write its last lines after its mission was archived.
 const QUIET: Duration = Duration::from_secs(60);
 /// A session that nothing happened in for so long has no new file.
@@ -591,11 +594,31 @@ fn part(
         since: file.since,
         reader: serde_json::to_string(&reader).map_err(|e| e.to_string())?,
     };
-    db.count_used(&mission.id, Some(&row), &its)?;
+    write_used_chunks(db, &mission.id, &row, &its)?;
     let read = reader.at().saturating_sub(file.reader.at());
     *left = left.saturating_sub(read.max(1));
     file.reader = reader;
     Ok(Ok(rest))
+}
+
+/// Persists `answers` in bounded transactions so urgent event appends can interleave
+/// between chunks. `used_answers` and `used_days` are idempotent per `answer.id`, so
+/// saving the reader cursor on the final chunk stays crash-safe.
+fn write_used_chunks(
+    db: &VaporStore,
+    mission_id: &str,
+    row: &UsedFile,
+    answers: &[UsedAnswer],
+) -> Result<(), String> {
+    if answers.is_empty() {
+        return db.count_used(mission_id, Some(row), &[]);
+    }
+    let mut chunks = answers.chunks(COUNT_USED_BATCH).peekable();
+    while let Some(chunk) = chunks.next() {
+        let file = chunks.peek().is_none().then_some(row);
+        db.count_used(mission_id, file, chunk)?;
+    }
+    Ok(())
 }
 
 /// So many tokens tell what a kind of them costs, to the last digit that prices have.

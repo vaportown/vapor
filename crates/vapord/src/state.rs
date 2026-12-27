@@ -2112,15 +2112,35 @@ impl DaemonState {
         let state = self.clone();
         crate::blocking::run(move || {
             let db = state.vapor_store()?;
+            let ops = state
+                .inner
+                .tasks
+                .read()
+                .map_err(|_| io::Error::other("task store poisoned"))?
+                .snapshot_dirty();
+            if ops.is_empty() {
+                return Ok(());
+            }
+            #[cfg(test)]
+            state.event_log().note_wait("persist_tasks_write");
+            db.apply_task_batch(&ops, Self::now_secs())
+                .map_err(io::Error::other)?;
             state
                 .inner
                 .tasks
                 .write()
                 .map_err(|_| io::Error::other("task store poisoned"))?
-                .flush(&db, Self::now_secs())
+                .clear_persisted(&ops);
+            Ok(())
         })
         .await
         .map_err(io::Error::other)?
+    }
+
+    /// Reads the Home screen state directly. For integration tests.
+    #[doc(hidden)]
+    pub fn read_home(&self) -> vapor_proto::home::Home {
+        crate::home::read(self)
     }
 
     /// Returns the configured persistence file path, if any.
@@ -6504,5 +6524,136 @@ mod tests {
                 .as_deref()
                 .is_some_and(|r| r.contains("retired") && r.contains("after its sessions finish"))
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn persist_tasks_does_not_hold_tasks_lock_during_store_write() {
+        struct RollbackOnDrop(Option<rusqlite::Connection>);
+        impl Drop for RollbackOnDrop {
+            fn drop(&mut self) {
+                if let Some(conn) = self.0.take() {
+                    let _ = conn.execute_batch("ROLLBACK");
+                }
+            }
+        }
+
+        let dir = crate::TempDir::new("vapord-persist-lock-free");
+        let state =
+            DaemonState::load_or_new(RoutingPolicy::default(), Some(dir.join("pool.json")), None)
+                .unwrap();
+        let make_task = |id: &str, headline: &str| TaskRecord {
+            id: id.into(),
+            prompt: "p".into(),
+            title: id.into(),
+            provider: ProviderKind::Claude,
+            cwd: "/tmp/vapor".into(),
+            project: "vapor".into(),
+            rex_session: "s".into(),
+            rex_window: None,
+            rex_block: None,
+            account_id: None,
+            session_id: None,
+            pid: None,
+            state: TaskState::Working,
+            headline: headline.into(),
+            created_at_secs: 1,
+            updated_at_secs: 1,
+            host_id: Some(state.host_id().clone()),
+            tier: None,
+            model: None,
+            attention: None,
+            origin: TaskOrigin::Dispatch,
+            facets: std::collections::BTreeMap::new(),
+        };
+
+        // Seed three persisted tasks, then mark all three dirty (two updates, one removal).
+        {
+            let mut tasks = state.inner.tasks.write().unwrap();
+            for id in ["t1", "t2", "t3"] {
+                tasks.upsert(make_task(id, "Initial"));
+            }
+        }
+        state.persist_tasks().await.unwrap();
+        {
+            let mut tasks = state.inner.tasks.write().unwrap();
+            tasks.upsert(make_task("t1", "Updated 1"));
+            tasks.upsert(make_task("t2", "Updated 2"));
+            assert!(tasks.remove("t3"));
+        }
+
+        // Hold SQLite's write lock externally and block a writer thread on `store.inner`.
+        let db = state.vapor_store().unwrap();
+        let db_path = state.database_path().unwrap();
+        let other = vapor_store::sqlite_ffi::open_raw_for_tests(&db_path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let mut external_lock = RollbackOnDrop(Some(other));
+        let blocker = {
+            let db = db.clone();
+            let row = make_task("blocker", "Holding store lock");
+            std::thread::spawn(move || db.upsert_task(&row))
+        };
+        let spent = vapor_store::Deadline::system(Duration::ZERO);
+        while db.get_task_until("probe", &spent).is_ok() {
+            std::thread::yield_now();
+        }
+
+        let commits_before = db.commit_count();
+        state.event_log().waits.lock().unwrap().clear();
+        let persist = {
+            let state = state.clone();
+            tokio::spawn(async move { state.persist_tasks().await })
+        };
+        while !state
+            .event_log()
+            .waits
+            .lock()
+            .unwrap()
+            .contains(&"persist_tasks_write")
+        {
+            std::thread::yield_now();
+        }
+
+        // The tasks lock must stay readable and writable while SQLite I/O waits.
+        assert!(
+            state.tasks_can_be_read(),
+            "persist_tasks must not hold tasks.write() while waiting on VaporStore"
+        );
+        assert!(!persist.is_finished());
+
+        // A concurrent update during the store write must remain dirty after the flush.
+        {
+            let mut tasks = state.inner.tasks.write().unwrap();
+            tasks.upsert(make_task("t2", "Concurrent update"));
+        }
+
+        // Release the external SQLite lock and let blocker + persist finish.
+        drop(external_lock.0.take().inspect(|conn| {
+            let _ = conn.execute_batch("ROLLBACK");
+        }));
+        blocker.join().unwrap().unwrap();
+        persist.await.unwrap().unwrap();
+
+        // One commit for blocker plus one single batched commit for t1, t2, and t3.
+        assert_eq!(
+            db.commit_count(),
+            commits_before + 2,
+            "all dirty tasks must commit in one transaction"
+        );
+        assert_eq!(db.get_task("t1").unwrap().unwrap().headline, "Updated 1");
+        assert_eq!(db.get_task("t2").unwrap().unwrap().headline, "Updated 2");
+        assert!(db.get_task("t3").unwrap().is_none());
+
+        // The concurrent edit to t2 stayed dirty and commits on the next flush.
+        let commits_mid = db.commit_count();
+        state.persist_tasks().await.unwrap();
+        assert_eq!(db.commit_count(), commits_mid + 1);
+        assert_eq!(
+            db.get_task("t2").unwrap().unwrap().headline,
+            "Concurrent update"
+        );
+
+        // No dirty tasks remain after the second flush.
+        state.persist_tasks().await.unwrap();
+        assert_eq!(db.commit_count(), commits_mid + 1);
     }
 }
