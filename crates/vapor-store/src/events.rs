@@ -221,6 +221,8 @@ pub(crate) struct AppendQueue {
     enqueued_cv: std::sync::Condvar,
     #[cfg(test)]
     before_claim: std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(test)]
+    before_isolated: std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl AppendQueue {
@@ -234,6 +236,8 @@ impl AppendQueue {
             enqueued_cv: std::sync::Condvar::new(),
             #[cfg(test)]
             before_claim: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            before_isolated: std::sync::Mutex::new(None),
         }
     }
 
@@ -327,6 +331,26 @@ impl AppendQueue {
     }
 
     #[cfg(test)]
+    fn set_before_isolated_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self
+            .before_isolated
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = hook;
+    }
+
+    #[cfg(test)]
+    fn run_before_isolated_hook(&self) {
+        let hook = self
+            .before_isolated
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    #[cfg(test)]
     fn wait_for_pending(&self, count: usize) {
         let mut q = self.state.lock().unwrap_or_else(|e| e.into_inner());
         while q.pending.len() < count {
@@ -340,6 +364,37 @@ struct LeaderGuard<'a>(&'a AppendQueue);
 impl Drop for LeaderGuard<'_> {
     fn drop(&mut self) {
         self.0.release_or_promote();
+    }
+}
+
+struct FollowerGuard<'a> {
+    queue: &'a AppendQueue,
+    ticket: &'a AppendTicket,
+    armed: bool,
+}
+
+impl Drop for FollowerGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let promoted = {
+            let mut state = self.ticket.state.lock().unwrap_or_else(|e| e.into_inner());
+            match *state {
+                TicketState::Queued => {
+                    *state = TicketState::Cancelled;
+                    false
+                }
+                TicketState::Promoted => {
+                    *state = TicketState::Cancelled;
+                    true
+                }
+                TicketState::Claimed | TicketState::Cancelled | TicketState::Done(_) => false,
+            }
+        };
+        if promoted {
+            self.queue.release_or_promote();
+        }
     }
 }
 
@@ -493,11 +548,22 @@ impl VaporStore {
             return self.lead_append(appends, &rows, deadline);
         };
 
+        // Declare `guard` before `t` so any panic while `t` is locked releases
+        // `ticket.state` first, then unwinds through `FollowerGuard::drop`.
+        let mut guard = FollowerGuard {
+            queue: &self.append_queue,
+            ticket: &ticket,
+            armed: true,
+        };
         let mut t = ticket.state.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             match std::mem::replace(&mut *t, TicketState::Queued) {
-                TicketState::Done(res) => return res,
+                TicketState::Done(res) => {
+                    guard.armed = false;
+                    return res;
+                }
                 TicketState::Promoted => {
+                    guard.armed = false;
                     drop(t);
                     let _leader = LeaderGuard(&self.append_queue);
                     return self.lead_append(appends, &rows, deadline);
@@ -507,6 +573,7 @@ impl VaporStore {
                     t = ticket.cv.wait(t).unwrap_or_else(|e| e.into_inner());
                 }
                 TicketState::Cancelled => {
+                    guard.armed = false;
                     return Err("the store is busy with other work".into());
                 }
                 TicketState::Queued => {
@@ -518,6 +585,7 @@ impl VaporStore {
                     let left = dl.left();
                     if left.is_zero() {
                         *t = TicketState::Cancelled;
+                        guard.armed = false;
                         return Err("the store is busy with other work".into());
                     }
                     if dl.clock.is_system() {
@@ -543,7 +611,7 @@ impl VaporStore {
         deadline: Option<&Deadline>,
     ) -> Result<Vec<Option<Event>>, String> {
         let guard = match deadline {
-            None => self.lock(),
+            None => self.lock_urgent(),
             Some(deadline) => self.lock_until(deadline)?,
         };
 
@@ -598,18 +666,16 @@ impl VaporStore {
                 }
                 Ok(leader_out)
             }
-            Err(err) => {
-                let is_busy =
-                    err.contains("database is locked") || err.contains("database is busy");
-                let leader_res =
-                    self.commit_isolated_locked(&guard.conn, appends, rows, deadline, is_busy);
+            Err(_) => {
+                #[cfg(test)]
+                self.append_queue.run_before_isolated_hook();
+                let leader_res = self.commit_isolated_locked(&guard.conn, appends, rows, deadline);
                 for ticket in claimed.0.drain(..) {
                     let res = self.commit_isolated_locked(
                         &guard.conn,
                         &ticket.appends,
                         &ticket.rows,
                         ticket.deadline.as_ref(),
-                        is_busy,
                     );
                     ticket.complete(res);
                 }
@@ -624,11 +690,10 @@ impl VaporStore {
         appends: &[Append],
         rows: &[String],
         deadline: Option<&Deadline>,
-        prior_busy: bool,
     ) -> Result<Vec<Option<Event>>, String> {
         if let Some(deadline) = deadline {
             let left = deadline.left();
-            if prior_busy && left.is_zero() {
+            if left.is_zero() {
                 return Err("the store is busy with other work".into());
             }
             conn.set_busy_timeout(left.max(Duration::from_millis(1)))?;
@@ -2081,7 +2146,7 @@ mod tests {
             let ev = make_ev(1);
             std::thread::spawn(move || store.append_events_until(&[ev], None))
         };
-        store.gate.wait_for_waiters(1, 0);
+        store.gate.wait_for_waiters(0, 1);
 
         // Follower 1 cancels itself when its SteppingClock expires before the leader commits.
         let clock1 = Arc::new(SteppingClock::default());
@@ -2225,6 +2290,19 @@ mod tests {
     #[test]
     fn normal_writer_runs_after_max_urgent_streak() {
         let store = VaporStore::open_in_memory("host").unwrap();
+        {
+            let guard = store.lock();
+            guard
+                .conn
+                .exec_batch(
+                    "CREATE TEMP TABLE lock_order(id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL);
+                     CREATE TEMP TRIGGER log_task AFTER INSERT ON core_tasks BEGIN
+                         INSERT INTO lock_order(kind) VALUES('normal');
+                     END;",
+                )
+                .unwrap();
+        }
+
         let held = store.lock();
         let normal = {
             let store = store.clone();
@@ -2233,17 +2311,369 @@ mod tests {
         };
         store.gate.wait_for_waiters(1, 0);
 
-        // Simulate MAX_URGENT_STREAK urgent turns while `normal` waits, then check
-        // that the next urgent arrival yields to `normal`.
+        // Chain MAX_URGENT_STREAK urgent holds while `normal` waits so `normal`
+        // cannot wake early, leaving `urgent_waiting == 0` when the last urgent
+        // turn releases, then immediately barge with urgent turn MAX_URGENT_STREAK + 1.
+        let spawn_urgent = |store: VaporStore, barge_after: bool| {
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let handle = std::thread::spawn(move || {
+                let deadline = Deadline::system(Duration::from_secs(5));
+                let guard = store.lock_until(&deadline).unwrap();
+                guard
+                    .conn
+                    .execute("INSERT INTO lock_order(kind) VALUES('urgent')", &[])
+                    .unwrap();
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                drop(guard);
+                if barge_after {
+                    let barged = store.lock_until(&deadline).unwrap();
+                    barged
+                        .conn
+                        .execute("INSERT INTO lock_order(kind) VALUES('urgent')", &[])
+                        .unwrap();
+                }
+            });
+            (handle, entered_rx, release_tx)
+        };
+
+        let (mut prev_handle, prev_entered, mut prev_release) =
+            spawn_urgent(store.clone(), crate::MAX_URGENT_STREAK == 1);
+        store.gate.wait_for_waiters(1, 1);
         drop(held);
-        let mut guards = 0;
-        let deadline = Deadline::system(Duration::from_secs(5));
-        for _ in 0..crate::MAX_URGENT_STREAK {
-            let _g = store.lock_until(&deadline).unwrap();
-            guards += 1;
+        prev_entered.recv().unwrap();
+
+        for turn in 2..=crate::MAX_URGENT_STREAK {
+            let (next_handle, next_entered, next_release) =
+                spawn_urgent(store.clone(), turn == crate::MAX_URGENT_STREAK);
+            store.gate.wait_for_waiters(1, 1);
+            prev_release.send(()).unwrap();
+            prev_handle.join().unwrap();
+            next_entered.recv().unwrap();
+            prev_handle = next_handle;
+            prev_release = next_release;
         }
-        assert_eq!(guards, crate::MAX_URGENT_STREAK);
+
+        // Release urgent turn MAX_URGENT_STREAK with no queued urgent waiters;
+        // its immediate sequential barging acquire must execute after `normal`.
+        prev_release.send(()).unwrap();
+        prev_handle.join().unwrap();
         normal.join().unwrap();
+
+        let order: Vec<String> = store
+            .lock()
+            .conn
+            .query("SELECT kind FROM lock_order ORDER BY id", &[])
+            .unwrap()
+            .iter()
+            .map(|row| row.get_string(0))
+            .collect();
+        let mut expected = vec!["urgent".to_string(); crate::MAX_URGENT_STREAK];
+        expected.push("normal".to_string());
+        expected.push("urgent".to_string());
+        assert_eq!(
+            order, expected,
+            "sequential barging urgent acquire after MAX_URGENT_STREAK must run after waiting normal writer"
+        );
         assert!(store.get_task("fair-normal").unwrap().is_some());
+    }
+
+    #[test]
+    fn unbounded_append_leader_preempts_queued_normal_writers() {
+        let store = VaporStore::open_in_memory("host").unwrap();
+        {
+            let guard = store.lock();
+            guard
+                .conn
+                .exec_batch(
+                    "CREATE TEMP TABLE lock_order(id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL);
+                     CREATE TEMP TRIGGER log_task AFTER INSERT ON core_tasks BEGIN
+                         INSERT INTO lock_order(kind) VALUES('normal');
+                     END;
+                     CREATE TEMP TRIGGER log_event AFTER INSERT ON events BEGIN
+                         INSERT INTO lock_order(kind) VALUES('urgent');
+                     END;",
+                )
+                .unwrap();
+        }
+
+        let make_ev = |n: u64| {
+            Append::built_in(
+                draft("harness.updated", "claude:work", n),
+                "host",
+                Origin::INTERNAL,
+                Timestamp::from_millis(100 + n),
+            )
+            .unwrap()
+        };
+
+        let held = store.lock();
+        let mut normals = Vec::new();
+        for i in 0..4 {
+            let store = store.clone();
+            let task = crate::tests::sample_task(&format!("normal-{i}"), "Normal", 10 + i);
+            normals.push(std::thread::spawn(move || {
+                store.upsert_task(&task).unwrap()
+            }));
+        }
+        store.gate.wait_for_waiters(4, 0);
+
+        let commits_before = store.commit_count();
+        let leader = {
+            let store = store.clone();
+            let ev = make_ev(1);
+            std::thread::spawn(move || store.append_events_until(&[ev], None).unwrap())
+        };
+        store.gate.wait_for_total_waiters(5);
+
+        let follower = {
+            let store = store.clone();
+            let ev = make_ev(2);
+            std::thread::spawn(move || {
+                store
+                    .append_events(&[ev], Some(Duration::from_secs(5)))
+                    .unwrap()
+            })
+        };
+        store.append_queue.wait_for_pending(1);
+
+        let counts = store.gate.waiter_counts();
+        drop(held);
+
+        let leader_events = leader.join().unwrap();
+        let follower_events = follower.join().unwrap();
+        for handle in normals {
+            handle.join().unwrap();
+        }
+
+        assert_eq!(
+            counts,
+            (4, 1),
+            "unbounded append leader must wait in the urgent queue, not behind normal writers"
+        );
+        assert_eq!(leader_events[0].as_ref().unwrap().seq, 1);
+        assert_eq!(follower_events[0].as_ref().unwrap().seq, 2);
+        assert_eq!(
+            store.commit_count() - commits_before,
+            5,
+            "leader and follower must combine into 1 commit alongside 4 normal commits"
+        );
+
+        let order: Vec<String> = store
+            .lock()
+            .conn
+            .query("SELECT kind FROM lock_order ORDER BY id", &[])
+            .unwrap()
+            .iter()
+            .map(|row| row.get_string(0))
+            .collect();
+        assert_eq!(
+            order,
+            vec!["urgent", "urgent", "normal", "normal", "normal", "normal"],
+            "unbounded append leader and its follower must commit ahead of queued normal writers"
+        );
+    }
+
+    #[test]
+    fn isolated_fallback_after_non_busy_error_never_commits_expired_follower() {
+        let dir = crate::TestDir::new("vapor-isolated-expired");
+        let store = VaporStore::open(&dir.join("vapor.db"), "h").unwrap();
+        store
+            .lock()
+            .conn
+            .exec_batch(
+                "CREATE TEMP TRIGGER reject_bad_subject BEFORE INSERT ON events
+                 WHEN NEW.subject = 'harness/bad'
+                 BEGIN SELECT RAISE(ABORT, 'reject bad'); END;",
+            )
+            .unwrap();
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let entered_tx = std::sync::Mutex::new(Some(entered_tx));
+        let release_rx = std::sync::Mutex::new(Some(release_rx));
+        store
+            .append_queue
+            .set_before_claim_hook(Some(Arc::new(move || {
+                if let Some(tx) = entered_tx.lock().unwrap().take() {
+                    tx.send(()).unwrap();
+                }
+                if let Some(rx) = release_rx.lock().unwrap().take() {
+                    rx.recv().unwrap();
+                }
+            })));
+
+        let clock2 = Arc::new(SteppingClock::default());
+        {
+            let clock2 = clock2.clone();
+            store
+                .append_queue
+                .set_before_isolated_hook(Some(Arc::new(move || {
+                    clock2.advance(Duration::from_secs(120));
+                })));
+        }
+
+        let make_ev = |subject: &str, n: u64| {
+            Append::built_in(
+                draft("harness.updated", subject, n),
+                "h",
+                Origin::INTERNAL,
+                Timestamp::from_millis(100 + n),
+            )
+            .unwrap()
+        };
+
+        let leader = {
+            let store = store.clone();
+            let ev = make_ev("ok", 1);
+            std::thread::spawn(move || store.append_events_until(&[ev], None))
+        };
+        entered_rx.recv().unwrap();
+
+        let follower1 = {
+            let store = store.clone();
+            let ev = make_ev("bad", 2);
+            std::thread::spawn(move || store.append_events_until(&[ev], None))
+        };
+        store.append_queue.wait_for_pending(1);
+
+        let deadline2 = Deadline::after(clock2.clone(), Duration::from_secs(60));
+        let follower2 = {
+            let store = store.clone();
+            let ev = make_ev("ok", 3);
+            std::thread::spawn(move || store.append_events_until(&[ev], Some(&deadline2)))
+        };
+        store.append_queue.wait_for_pending(2);
+
+        release_tx.send(()).unwrap();
+        store.append_queue.set_before_claim_hook(None);
+
+        let leader_res = leader.join().unwrap().expect("leader must commit");
+        let follower1_err = follower1
+            .join()
+            .unwrap()
+            .expect_err("trigger-rejected follower must fail");
+        let follower2_res = follower2.join().unwrap();
+        store.append_queue.set_before_isolated_hook(None);
+
+        assert_eq!(leader_res[0].as_ref().unwrap().seq, 1);
+        assert!(follower1_err.contains("reject bad"), "{follower1_err}");
+        assert_eq!(
+            follower2_res,
+            Err("the store is busy with other work".into()),
+            "expired follower must return busy instead of committing during isolated retry"
+        );
+        assert_eq!(
+            store.event_head().unwrap(),
+            1,
+            "expired follower must write nothing to SQLite"
+        );
+    }
+
+    #[test]
+    fn panicking_follower_clock_does_not_wedge_append_queue() {
+        let dir = crate::TestDir::new("vapor-follower-panic");
+        let store = VaporStore::open(&dir.join("vapor.db"), "h").unwrap();
+
+        let make_ev = |n: u64| {
+            Append::built_in(
+                draft("harness.updated", "claude:work", n),
+                "h",
+                Origin::INTERNAL,
+                Timestamp::from_millis(300 + n),
+            )
+            .unwrap()
+        };
+
+        struct ControlledClock {
+            base: Instant,
+            elapsed: std::sync::Mutex<Duration>,
+            cv: std::sync::Condvar,
+        }
+        impl WaitClock for ControlledClock {
+            fn now(&self) -> Instant {
+                self.base + *self.elapsed.lock().unwrap()
+            }
+            fn pause(&self, _step: Duration) {
+                let mut elapsed = self.elapsed.lock().unwrap();
+                while elapsed.is_zero() {
+                    elapsed = self.cv.wait(elapsed).unwrap();
+                }
+            }
+        }
+
+        struct PanicClock {
+            base: Instant,
+            paused_tx: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+            go_rx: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        }
+        impl WaitClock for PanicClock {
+            fn now(&self) -> Instant {
+                self.base
+            }
+            fn pause(&self, _step: Duration) {
+                if let Some(tx) = self.paused_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.go_rx.lock().unwrap().take() {
+                    let _ = rx.recv();
+                }
+                panic!("custom WaitClock::pause panicked");
+            }
+        }
+
+        let held = store.lock();
+        let leader_clock = Arc::new(ControlledClock {
+            base: Instant::now(),
+            elapsed: std::sync::Mutex::new(Duration::ZERO),
+            cv: std::sync::Condvar::new(),
+        });
+        let leader_deadline = Deadline::after(leader_clock.clone(), Duration::from_millis(1));
+        let leader = {
+            let store = store.clone();
+            let ev = make_ev(1);
+            std::thread::spawn(move || store.append_events_until(&[ev], Some(&leader_deadline)))
+        };
+        store.gate.wait_for_waiters(0, 1);
+
+        let (paused_tx, paused_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel();
+        let follower_clock = Arc::new(PanicClock {
+            base: Instant::now(),
+            paused_tx: std::sync::Mutex::new(Some(paused_tx)),
+            go_rx: std::sync::Mutex::new(Some(go_rx)),
+        });
+        let follower_deadline = Deadline::after(follower_clock, Duration::from_secs(5));
+        let follower = {
+            let store = store.clone();
+            let ev = make_ev(2);
+            std::thread::spawn(move || store.append_events_until(&[ev], Some(&follower_deadline)))
+        };
+        store.append_queue.wait_for_pending(1);
+        paused_rx.recv().unwrap();
+
+        // Expire the leader so it promotes the paused follower while setting q.active = true.
+        *leader_clock.elapsed.lock().unwrap() = Duration::from_millis(2);
+        leader_clock.cv.notify_all();
+        assert_eq!(
+            leader.join().unwrap(),
+            Err("the store is busy with other work".into())
+        );
+
+        // Unblock the promoted follower so its custom clock panics on unwind.
+        go_tx.send(()).unwrap();
+        assert!(
+            follower.join().is_err(),
+            "follower must unwind on panicking clock"
+        );
+        drop(held);
+
+        // A subsequent append must not wedge behind q.active == true.
+        let after = store
+            .append_events(&[make_ev(3)], Some(Duration::from_millis(200)))
+            .expect("append queue must recover after panicking follower");
+        assert_eq!(after[0].as_ref().unwrap().seq, 1);
+        assert_eq!(store.event_head().unwrap(), 1);
     }
 }

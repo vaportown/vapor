@@ -6,36 +6,60 @@
 use std::io;
 use std::process::{Command, ExitStatus, Output};
 
+struct ReapOnDrop {
+    child: std::process::Child,
+    reaped: bool,
+}
+
+impl ReapOnDrop {
+    fn new(child: std::process::Child) -> Self {
+        Self {
+            child,
+            reaped: false,
+        }
+    }
+
+    fn mark_reaped(&mut self) {
+        self.reaped = true;
+    }
+}
+
+impl Drop for ReapOnDrop {
+    fn drop(&mut self) {
+        if !self.reaped {
+            // Child::kill cannot signal a process whose status has been reaped.
+            if !matches!(self.child.try_wait(), Ok(Some(_))) {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+            }
+        }
+    }
+}
+
 /// Run one helper with stdin, stdout, and stderr discarded. Poll until the child exits
 /// or the caller's deadline expires, killing and reaping the child synchronously on
-/// timeout or error.
+/// timeout, error, or unwind.
 pub fn status(command: &mut Command, mut expired: impl FnMut() -> bool) -> io::Result<ExitStatus> {
     use std::process::Stdio;
     use std::time::Duration;
 
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
+    let mut guard = ReapOnDrop::new(
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?,
+    );
     loop {
         if expired() {
-            if !matches!(child.try_wait(), Ok(Some(_))) {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
             return Err(io::Error::new(io::ErrorKind::TimedOut, "command timed out"));
         }
-        match child.try_wait() {
-            Ok(Some(status)) => return Ok(status),
-            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-            Err(err) => {
-                if !matches!(child.try_wait(), Ok(Some(_))) {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                }
-                return Err(err);
+        match guard.child.try_wait()? {
+            Some(status) => {
+                guard.mark_reaped();
+                return Ok(status);
             }
+            None => std::thread::sleep(Duration::from_millis(10)),
         }
     }
 }
@@ -67,20 +91,16 @@ pub fn capture_with_input(
         } else {
             Stdio::from(filled_pipe(input)?)
         };
-        let mut child = command
-            .stdin(stdin)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        let result = collect(&mut child, max_bytes, expired);
-        if result.is_err() {
-            // Child::kill cannot signal a process whose status has been reaped.
-            if !matches!(child.try_wait(), Ok(Some(_))) {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-        }
-        result
+        let mut guard = ReapOnDrop::new(
+            command
+                .stdin(stdin)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?,
+        );
+        let output = collect(&mut guard.child, max_bytes, expired)?;
+        guard.mark_reaped();
+        Ok(output)
     }
     #[cfg(not(unix))]
     {
@@ -298,6 +318,62 @@ mod tests {
         ok_cmd.args(["-c", "exit 7"]);
         let exit = status(&mut ok_cmd, || start.elapsed() >= Duration::from_secs(5)).unwrap();
         assert_eq!(exit.code(), Some(7));
+    }
+
+    #[test]
+    fn panicking_expired_still_kills_and_reaps_child() {
+        for use_capture in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let pid_file = dir.path().join("pid");
+            let pid_tmp = dir.path().join("pid.tmp");
+            let mut command = Command::new("/bin/sh");
+            command.args([
+                "-c",
+                r#"echo $$ > "$1" && mv "$1" "$2"; exec sleep 60"#,
+                "_",
+                pid_tmp.to_str().unwrap(),
+                pid_file.to_str().unwrap(),
+            ]);
+            let safety_deadline = Instant::now() + Duration::from_secs(5);
+            let mut child_pid = None;
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let expired = || {
+                    if let Ok(text) = std::fs::read_to_string(&pid_file)
+                        && let Ok(pid) = text.trim().parse::<u32>()
+                    {
+                        child_pid = Some(pid);
+                        panic!("expired callback panicked");
+                    }
+                    Instant::now() >= safety_deadline
+                };
+                if use_capture {
+                    let _ = capture(&mut command, 1024, expired);
+                } else {
+                    let _ = status(&mut command, expired);
+                }
+            }));
+            assert!(panicked.is_err(), "expired panic must propagate");
+            let pid = child_pid.expect("helper wrote its pid before panic");
+            let mut raw = 0;
+            // SAFETY: checks whether this process still holds a child or zombie for `pid`.
+            let waited = unsafe { libc::waitpid(pid as libc::pid_t, &mut raw, libc::WNOHANG) };
+            let errno = io::Error::last_os_error().raw_os_error();
+            let alive = crate::process::is_alive(pid);
+            if waited >= 0 {
+                // Clean up a leaked child before failing the assertion.
+                // SAFETY: `pid` is our direct child that was not reaped yet.
+                unsafe {
+                    libc::kill(pid as libc::pid_t, libc::SIGKILL);
+                    libc::waitpid(pid as libc::pid_t, &mut raw, 0);
+                }
+            }
+            assert_eq!(
+                waited, -1,
+                "child must already be killed and reaped on panic (use_capture={use_capture})"
+            );
+            assert_eq!(errno, Some(libc::ECHILD));
+            assert_eq!(alive, Some(false));
+        }
     }
 }
 
