@@ -336,6 +336,27 @@ fn a_placeholder_at_the_end_of_a_freeform_draft_is_private() {
     }
 }
 
+// [queue.changed] A paste may contain a whole earlier queue
+// including its heading and a smaller, otherwise valid count.
+#[test]
+fn a_pasted_queue_cannot_establish_a_change_of_position() {
+    let header = "• Queued follow-up inputs\n\n";
+    let footer = "enter submit ⌃] skip ⇧→ main prompt ⇧← next question";
+    let next = format!("{header}1 of 2\nWhat size?\n\n› 1. Small\n  2. Other\n\n{footer}");
+    for earlier in ["", header] {
+        let pasted = format!("{earlier}1 of 3\nName?\n\n{next}");
+        let mut screen = VtScreen::new(24, 80, 0);
+        screen.feed(pasted.replace('\n', "\r\n").as_bytes());
+        let panel = vapor_vt::question::read_live_question(
+            ProviderKind::Codex,
+            &screen,
+            &screen.visible_lines(),
+        )
+        .unwrap();
+        assert!(!panel.drawn_choice);
+    }
+}
+
 // [queue.unsure] Codex can omit the gap before a freeform
 // editor when a long title takes every remaining row.
 #[test]

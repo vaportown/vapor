@@ -44,26 +44,11 @@ enum Phase {
     Unconfirmed,
 }
 
-struct Editor {
-    start: Instant,
-    position: Option<(u32, u32)>,
-}
-
-impl Editor {
-    fn moved(&self, panel: &Question) -> bool {
-        let (Some((old, count)), Some((at, total))) = (self.position, panel.position) else {
-            return false;
-        };
-        (count == total && old != at)
-            || (count.checked_sub(1) == Some(total) && at == old.min(total))
-    }
-}
-
 #[derive(Default)]
 pub(super) struct Questions {
     next: u64,
     live: Option<Offered>,
-    freeform: Option<Editor>,
+    freeform: Option<Instant>,
 }
 
 /// Render and execute the same ordered set of actions. A scroll cannot
@@ -99,9 +84,6 @@ impl Questions {
 
     fn close(&mut self, link: &Link, pressed: bool) {
         if let Some(old) = self.live.take() {
-            if pressed && matches!(old.phase, Phase::Sent(_)) {
-                self.freeform = None;
-            }
             link.publish(
                 None,
                 old.answer.map(|_| Took {
@@ -181,18 +163,7 @@ impl Questions {
             return;
         };
         if panel.freeform_editor() {
-            self.freeform = Some(Editor {
-                start: owner.start,
-                position: panel.position,
-            });
-        } else if panel.kind != Kind::Async
-            || self.freeform.as_ref().is_some_and(|e| {
-                e.start != owner.start
-                    || matches!((e.position, panel.position),
-                    (Some((_, before)), Some((_, after))) if before != after)
-            })
-        {
-            self.freeform = None;
+            self.freeform = Some(owner.start);
         }
         link.publish(Some(form), None);
         self.live = Some(Offered {
@@ -204,21 +175,16 @@ impl Questions {
         });
     }
 
-    // [queue.unsure] The local draft flag can clear before the editor
-    // does. Ctrl+U, for instance, can leave a whole menu above the
-    // cursor. Keep the boundary until a confirmed send, another client
-    // view, or the return of the main prompt.
+    // [queue.unsure] A draft survives switching questions, even
+    // after a different answer removes a counter. Protect it across
+    // the queue until the main prompt returns. Only a client-drawn
+    // selection can turn a text editor into a menu.
     fn permits(&self, start: Instant, panel: &Question) -> bool {
-        self.freeform
-            .as_ref()
-            .is_none_or(|e| e.start != start || e.moved(panel))
+        self.freeform != Some(start)
             || panel.kind != Kind::Async
             || panel.freeform_editor()
+            || panel.drawn_choice
             || (panel.control == Control::Recover(Recovery::Expand) && panel.body.is_empty())
-            || self
-                .live
-                .as_ref()
-                .is_some_and(|l| matches!(l.phase, Phase::Sent(_)))
     }
 
     pub(super) fn observe(
@@ -834,7 +800,7 @@ mod tests {
         questions.show(&link, owner, parse("Type your answer"));
         questions.live.as_mut().unwrap().phase = Phase::Sent(7);
         questions.close(&link, true);
-        assert!(questions.permits(start, &fake));
+        assert!(!questions.permits(start, &fake));
     }
 
     // [queue.changed] Local navigation can advance a queue without
@@ -861,10 +827,31 @@ mod tests {
         assert!(!questions.permits(start, &panel(&fake)));
         let forged = fake.replace("› 1.", "1 of 3\nprivate\n› 1.");
         assert!(!questions.permits(start, &panel(&forged)));
-        assert!(questions.permits(start, &panel(OTHER)));
+        let client = |s: &str| {
+            let mut screen = vapor_vt::VtScreen::new(16, 80, 0);
+            let draw = s.replace('\n', "\r\n").replace("› ", "  \x1b[1m› \x1b[22m");
+            screen.feed(draw.as_bytes());
+            read_live_question(Codex, &screen, &screen.visible_lines()).unwrap()
+        };
+        assert!(questions.permits(start, &client(OTHER)));
         let remaining =
             "Which target?\n› 1. Phone\n  2. Other\nenter submit ⌃] skip ⇧→ main prompt";
-        assert!(questions.permits(start, &panel(remaining)));
+        assert!(questions.permits(start, &client(remaining)));
+        let three = first.replace("1 of 2", "1 of 3");
+        questions.show(&link, owner(), panel(&three));
+        questions.close(&link, false);
+        let copy = format!("• Queued follow-up inputs\n\n{fake}");
+        let pasted = three.replace(
+            "Type your answer",
+            copy.split("\nenter submit").next().unwrap(),
+        );
+        assert!(!questions.permits(start, &panel(&pasted)));
+        let middle = client(OTHER);
+        questions.show(&link, owner(), middle);
+        questions.live.as_mut().unwrap().phase = Phase::Sent(7);
+        questions.close(&link, true);
+        assert!(!questions.permits(start, &panel(&copy)));
+        assert!(questions.permits(start, &client(&copy)));
     }
 
     // [queue.unsure] Once the largest redraw has been requested,

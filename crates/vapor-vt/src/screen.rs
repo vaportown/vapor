@@ -142,6 +142,7 @@ struct SavedCursor {
     drift: usize,
     lost: bool,
     dim: bool,
+    bold: bool,
 }
 
 /// What a row's cells don't say. Erasing the whole row, or scrolling it away, starts it anew.
@@ -161,6 +162,9 @@ struct RowState {
     /// elsewhere can be dim, too: only the last such part of a row is known. With two bytes for
     /// each, this whole state has 32. The verifier takes minutes for a size like 48.
     dim: (u16, u16),
+    /// Codex draws its selection at column three in bold. A paste
+    /// in the freeform editor can reproduce the glyph, but not its ink.
+    bold_pointer: bool,
 }
 
 impl RowState {
@@ -238,8 +242,9 @@ pub struct VtScreen {
     wraps: bool,
     /// Whether a new character moves the rest of its row to the right (mode 4).
     inserts: bool,
-    /// Whether letters are drawn in dim ink now.
+    /// Whether letters are drawn in dim or bold ink.
     dim: bool,
+    bold: bool,
     /// The main screen while `alternate`, and the alternate one otherwise. A program that
     /// draws the whole screen uses the alternate one, and the shell's rows come back after it.
     hidden: Option<Box<HiddenScreen>>,
@@ -291,6 +296,7 @@ impl VtScreen {
             wraps: true,
             inserts: false,
             dim: false,
+            bold: false,
             hidden: None,
             alternate: false,
             state: ParserState::Ground,
@@ -426,6 +432,11 @@ impl VtScreen {
     pub(crate) fn uneven_rows(&self, rows: usize) -> usize {
         let last = self.states.iter().take(rows).rposition(|row| row.uneven);
         last.map_or(0, |last| last + 1)
+    }
+
+    pub(crate) fn bold_pointer(&self, row: usize) -> bool {
+        self.states.get(row).is_some_and(|state| state.bold_pointer)
+            && self.grid[row].get(2) == Some(&'›')
     }
 
     /// Whether every letter of a row from `col` on is in dim ink. A row without one has none.
@@ -931,13 +942,14 @@ impl VtScreen {
         }
     }
 
-    /// Of all that a program sets for its letters, only dim ink tells a reader something: a client
-    /// draws its own words in an empty editor with it.
+    /// Track editor hints and selection markers. Numbers within color
+    /// parameters do not select either attribute.
     fn set_ink(&mut self) {
         let mut at = 0;
         while at < self.csi.param_count.max(1) {
             match self.csi.param(at) {
-                0 | 22 => self.dim = false,
+                0 | 22 => (self.dim, self.bold) = (false, false),
+                1 => self.bold = true,
                 2 => self.dim = true,
                 // A colour by its number (`5;n`) or its parts (`2;r;g;b`).
                 38 | 48 | 58 => at += if self.csi.param(at + 1) == 5 { 2 } else { 4 },
@@ -947,6 +959,7 @@ impl VtScreen {
         }
         // The rest of a longer list wasn't kept.
         self.dim &= self.csi.param_count < MAX_CSI_PARAMS;
+        self.bold &= self.csi.param_count < MAX_CSI_PARAMS;
     }
 
     fn dispatch_plain_csi(&mut self, final_byte: u8) {
@@ -1093,6 +1106,7 @@ impl VtScreen {
             drift: self.drift,
             lost: self.lost,
             dim: self.dim,
+            bold: self.bold,
         };
     }
 
@@ -1102,6 +1116,7 @@ impl VtScreen {
         self.wrap_pending = self.saved.wrap_pending && self.cursor_col + 1 == self.cols;
         (self.drift, self.lost) = (self.saved.drift, self.saved.lost);
         self.dim = self.saved.dim;
+        self.bold = self.saved.bold;
     }
 
     /// What `CSI ! p` sets back. The text and the cursor stay.
@@ -1111,6 +1126,7 @@ impl VtScreen {
         self.wraps = true;
         self.inserts = false;
         self.dim = false;
+        self.bold = false;
     }
 
     /// Shows the alternate screen or the main one. Both keep their rows and their saved
@@ -1189,6 +1205,7 @@ impl VtScreen {
         // What stood at the cursor and after it can be somewhere else now.
         let Range { start, end } = self.states[row].dim();
         self.states[row].set_dim(start..end.min(col));
+        self.states[row].bold_pointer &= col > 2;
         let n = n.min(self.cols - col);
         if final_byte == b'@' {
             self.states[row].uneven |= self.split(row, col);
@@ -1226,6 +1243,7 @@ impl VtScreen {
         // Terminals differ in what they leave of a wide character when half of it goes.
         let cut = self.split(row, cells.start) | self.split(row, cells.end);
         self.states[row].uneven |= cut;
+        self.states[row].bold_pointer &= !cells.contains(&2);
         let mut changed = cut | self.drop_marks(row, &cells);
         for cell in &mut self.grid[row][cells] {
             changed |= *cell != ' ';
@@ -1374,6 +1392,11 @@ impl VtScreen {
         let (line, state) = (&mut self.grid[row], &mut self.states[row]);
         state.mixed |= text.len() > 1;
         for (at, &ch) in (cells.start..).zip(text) {
+            if at == 2 {
+                let pointer = ch == '›' && self.bold;
+                changes += u64::from(state.bold_pointer != pointer);
+                state.bold_pointer = pointer;
+            }
             let was_dim = state.ink(line, at, self.dim);
             let old = std::mem::replace(&mut line[at], ch);
             // The same letter in ordinary ink: a person can have taken over the client's own words.
@@ -2382,6 +2405,32 @@ mod tests {
         let epoch = screen.screen_epoch();
         screen.feed(b"\x1b[8Gu");
         assert!(!screen.dim_from(0, 0) && screen.screen_epoch() > epoch);
+    }
+
+    // [queue.unsure] A copied pointer is ordinary text. Even an
+    // overwrite with the same glyph must invalidate a selection.
+    #[test]
+    fn only_a_fresh_bold_pointer_marks_a_choice() {
+        for (ink, bold) in [
+            ("\x1b[7;1m", true),
+            ("\x1b[1m\x1b7\x1b[m\x1b8", true),
+            ("\x1b[1m\x1b[22m", false),
+            ("\x1b[38;5;1m", false),
+            ("\x1b[38;2;1;1;1m", false),
+        ] {
+            let mut s = VtScreen::new(2, 40, 0);
+            for byte in format!("  {ink}› 1. Phone\x1b[m").bytes() {
+                s.feed(&[byte]);
+            }
+            assert_eq!(s.bold_pointer(0), bold);
+            let before = s.screen_epoch();
+            s.feed("\x1b[3G›".as_bytes());
+            assert!(!s.bold_pointer(0));
+            assert!(!bold || s.screen_epoch() > before);
+        }
+        let mut s = VtScreen::new(2, 40, 0);
+        s.feed("  \x1b[1m›\x1b[m›\x1b[3G\x1b[P".as_bytes());
+        assert!(!s.bold_pointer(0));
     }
 
     #[test]

@@ -20,8 +20,8 @@ pub struct Question {
     pub kind: Kind,
     /// Known number of pending Codex questions, independent of the cursor.
     pub pending: Option<u32>,
-    /// Queue position and total when the counter and navigation agree.
-    pub position: Option<(u32, u32)>,
+    /// Only a live frame can distinguish a selected row from a paste.
+    pub drawn_choice: bool,
     pub submit: Submit,
     /// Identity excludes the pointer but includes the whole visible list.
     pub body: String,
@@ -183,10 +183,10 @@ fn remaining(time: &str) -> Option<u32> {
     Some(minutes.parse::<u32>().ok()? * 60 + sec)
 }
 
-fn async_position(line: &str) -> Option<(u32, u32)> {
+fn async_total(line: &str) -> Option<u32> {
     let (i, n) = line.split_once(" of ")?;
     let (i, n) = (i.parse::<u32>().ok()?, n.parse::<u32>().ok()?);
-    (i > 0 && i <= n).then_some((i, n))
+    (i > 0 && i <= n).then_some(n)
 }
 
 fn async_hints(binding: &str) -> bool {
@@ -392,7 +392,7 @@ fn request_space(private: Vec<String>) -> Question {
         control: Control::Recover(Recovery::Expand),
         kind: Kind::Async,
         pending: None,
-        position: None,
+        drawn_choice: false,
         submit: Submit::Enter,
         body: String::new(),
         private,
@@ -464,7 +464,7 @@ fn complete(provider: ProviderKind, lines: &[String]) -> Option<Question> {
             Kind::Request => row.starts_with("Question ") && row.contains('/'),
             // A single question has no counter. A status in an earlier
             // message must never widen the boundary into scrollback.
-            Kind::Async => navigation && async_position(row).is_some(),
+            Kind::Async => navigation && async_total(row).is_some(),
             Kind::Confirm => row == "Submit with unanswered questions?",
             Kind::Claude => split_once_hint_sep(row)
                 .is_some_and(|(k, t)| k.trim() == "Ask" && !t.trim().is_empty()),
@@ -473,27 +473,11 @@ fn complete(provider: ProviderKind, lines: &[String]) -> Option<Question> {
     });
     // A single remaining question loses its counter. If navigation is
     // visible but the counter is clipped, the total is unknown.
-    let counter = match (kind, start) {
-        (Kind::Async, Some(i)) => async_position(strip_box_frame(&visible[i])),
-        (Kind::Async, None) if !navigation && binding.ends_with("main prompt") => Some((1, 1)),
+    let pending = match (kind, start) {
+        (Kind::Async, Some(i)) => async_total(strip_box_frame(&visible[i])),
+        (Kind::Async, None) if !navigation && binding.ends_with("main prompt") => Some(1),
         _ => None,
     };
-    let pending = counter.map(|(_, total)| total);
-    // [queue.changed] A counter in a draft cannot establish a move
-    // within the queue. Require an unambiguous position above the
-    // title and the matching directions in the actual footer.
-    let position = counter.filter(|&(at, total)| {
-        (at > 1) == binding.contains("prev question")
-            && (at < total) == binding.contains("next question")
-            && (async_hints(&binding) || window.is_some())
-            && start.is_none_or(|i| {
-                visible[..i]
-                    .iter()
-                    .rev()
-                    .take_while(|s| s.trim() != QUEUE)
-                    .all(|s| async_position(strip_box_frame(s)).is_none())
-            })
-    });
     // With no options the freeform editor has no pointer. Never infer
     // its contents from the title. Only offer removal of one visible
     // line between a verified queue boundary and an exact submit hint.
@@ -526,7 +510,7 @@ fn complete(provider: ProviderKind, lines: &[String]) -> Option<Question> {
             control: Control::Recover(Recovery::ClearLine),
             kind,
             pending,
-            position,
+            drawn_choice: false,
             submit,
             body: binding,
             private: visible[head..].to_vec(),
@@ -650,7 +634,6 @@ fn complete(provider: ProviderKind, lines: &[String]) -> Option<Question> {
                 return None;
             }
             let mut clipped = expansion(&region[..stop - start], false)?;
-            clipped.position = position;
             clipped.body = format!("{row}\n{binding}");
             return Some(clipped);
         }
@@ -713,7 +696,7 @@ fn complete(provider: ProviderKind, lines: &[String]) -> Option<Question> {
         } else if !literal.is_empty()
             && labels.is_empty()
             && (index > 0
-                || kind == Kind::Async && async_position(header).is_none()
+                || kind == Kind::Async && async_total(header).is_none()
                 || kind == Kind::Confirm)
         {
             has_prompt = true;
@@ -850,7 +833,7 @@ fn complete(provider: ProviderKind, lines: &[String]) -> Option<Question> {
         body,
         control,
         pending,
-        position,
+        drawn_choice: false,
     })
 }
 
@@ -863,7 +846,20 @@ pub fn read_live_question(
     screen: &crate::VtScreen,
     lines: &[String],
 ) -> Option<Question> {
-    let panel = read_question(provider, lines)?;
+    let mut panel = read_question(provider, lines)?;
+    if panel.kind == Kind::Async {
+        // [queue.unsure] A pasted heading and counter can exactly
+        // imitate another question. Check the active selection itself.
+        panel.drawn_choice = lines
+            .iter()
+            .rposition(|s| {
+                strip_box_frame(s)
+                    .strip_prefix("› ")
+                    .and_then(option)
+                    .is_some()
+            })
+            .is_some_and(|row| screen.bold_pointer(row));
+    }
     if panel.kind == Kind::Async && panel.body.lines().any(|row| row == "Type your answer") {
         let row = lines
             .iter()
@@ -880,7 +876,6 @@ pub fn read_live_question(
             return (screen.cursor().0 >= footer && panel.control == Control::Text).then(|| {
                 Question {
                     body: "Type your answer".into(),
-                    position: panel.position,
                     ..request_space(vec![panel.original, panel.body])
                 }
             });
@@ -916,7 +911,7 @@ pub fn read_question(provider: ProviderKind, lines: &[String]) -> Option<Questio
                 control: Control::Reveal,
                 kind: Kind::Queue,
                 pending: Some(count),
-                position: None,
+                drawn_choice: false,
                 submit: Submit::Enter,
             });
         }
