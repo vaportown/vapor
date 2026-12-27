@@ -2053,6 +2053,12 @@ fn conflicting_again(state: &LandingState) -> String {
     )
 }
 
+fn review_withdrawn(label: &str) -> String {
+    format!(
+        "Pull request {label} changed its head or base. Vapor withdrew the merge request and kept watching. Check GitHub for a queued merge. Review the current destination and commit before requesting another merge."
+    )
+}
+
 fn merge_failed_line(label: &str, sha: &str, stopped: bool) -> String {
     let then = if stopped {
         "Vapor stopped watching after 24 hours. Run `vapor land --no-merge` to watch again."
@@ -3762,11 +3768,8 @@ impl DaemonState {
             let (row, readers) = self
                 .landing_with_readers(db, id)?
                 .ok_or("The watch ended.")?;
-            let key = format!("landing-review/{id}/{}", row.withdrawals);
-            let message = format!(
-                "Pull request {} changed its head or base. Vapor keeps watching without requesting a merge. Check GitHub for a queued merge. Review the current destination and commit before requesting another merge.",
-                pr_labels(&row.repo, row.pr)[0]
-            );
+            let key = format!("landing-recall/{id}/review-{}", row.withdrawals);
+            let message = review_withdrawn(&pr_labels(&row.repo, row.pr)[0]);
             self.message_landing(&row, &key, &message, &readers)?;
             notes.bump_changed();
             if row.merge_sha.is_some() {
@@ -5253,9 +5256,10 @@ mod tests {
                 "landing-queue" => vec![work(format!(
                     "Pull request owner/name#84 may still merge. {MERGE_QUEUE_WARNING}"
                 ))],
-                "landing-recall" => vec![work(
-                    "Pull request owner/name#84 may still merge. Vapor could not confirm cancellation after 120 attempts.".into(),
-                )],
+                "landing-recall" => vec![
+                    work(review_withdrawn("owner/name#84")),
+                    work("Pull request owner/name#84 may still merge. Vapor could not confirm cancellation after 120 attempts.".into()),
+                ],
                 MESSAGE_SOURCE => {
                     let failed = message(NotifyKind::Failed, &state, None);
                     let again = |on| work(failure_again(&failed, &state, on).unwrap());
@@ -6050,16 +6054,12 @@ mod tests {
     async fn a_waiter_accepts_a_fresh_poll_when_the_base_moves_back() {
         for merge in [false, true] {
             let h = WaitHarness::new().await;
+            let (_, token) = h.adopt_session("original").await;
             let t0 = DaemonState::now_secs();
             let watch = serde_json::json!({"repo":"o/r","pr":7,"url":"","merge":false});
             h.forge.update(|f| f.checks[0].bucket = Bucket::Pass);
             let (status, registered) = h
-                .http(
-                    "POST",
-                    "/v1/landings",
-                    Some(WAIT_TOKEN),
-                    Some(watch.clone()),
-                )
+                .http("POST", "/v1/landings", Some(&token), Some(watch.clone()))
                 .await;
             assert_eq!(status, 200, "{registered}");
             let id = registered["landing"]["id"].as_str().unwrap();
@@ -6069,7 +6069,7 @@ mod tests {
             request["merge"] = merge.into();
             request["upgrade_merge"] = merge.into();
             let (status, joined) = h
-                .http("POST", "/v1/landings/wait", Some(WAIT_TOKEN), Some(request))
+                .http("POST", "/v1/landings/wait", Some(&token), Some(request))
                 .await;
             assert_eq!(status, 200, "{joined}");
             let path = format!("/v1/landings/{id}/wait");
@@ -6077,7 +6077,7 @@ mod tests {
                 h.http(
                     "POST",
                     &path,
-                    Some(WAIT_TOKEN),
+                    Some(&token),
                     Some(serde_json::json!({
                         "waiter_id": joined["waiter_id"], "timeout_ms": 0
                     })),

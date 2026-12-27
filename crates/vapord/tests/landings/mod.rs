@@ -1431,7 +1431,8 @@ async fn a_merge_that_waits_for_an_approval_does_not_end_without_a_word() {
             .text
             .contains("vapor land --no-merge https://github.com/vaportown/vapor/pull/84")
     );
-    assert!(rows[0].text.contains("--merge"));
+    assert!(!rows[0].text.contains("--merge"));
+    assert!(rows[0].text.contains("confirm permission"));
 }
 
 #[tokio::test]
