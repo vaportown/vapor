@@ -976,6 +976,14 @@ async fn a_rerun_wakes_the_original_watcher_after_a_restart() {
     world.forge.set(|a| a.checks = Ok(vec![]));
     world.tick().await;
     assert_eq!(world.claim("w1").await, None);
+    world.forge.set(|a| {
+        a.checks = Ok(vec![
+            check("Required", Bucket::Pass),
+            check("late", Bucket::Pending),
+        ]);
+    });
+    world.tick().await;
+    assert_eq!(world.claim("w1").await, None);
     world.forge.head(SHA_A, Bucket::Pass);
     // The base branch changes before the session can read the result.
     world

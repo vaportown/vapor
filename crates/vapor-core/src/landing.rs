@@ -376,7 +376,7 @@ impl<'a> Line<'a> {
 pub enum LineFate {
     /// True as the landing stands, and the newest such line of its landing: type it.
     Type,
-    /// The step that sent it is not stored yet, or a partial poll cannot
+    /// The step that sent it is not stored yet, or an unsettled poll cannot
     /// confirm a queued retry result. Leave it queued for a later ask.
     Wait,
     /// True, and a newer true line of the same landing says more. Never typed.
@@ -436,7 +436,8 @@ pub fn judge_lines(keys: &[&str], now: LandingNow<'_>) -> Vec<LineFate> {
             let merged = matches!(state.phase, LandingPhase::Merged | LandingPhase::Advisory);
             let timed_out = state.timed_out();
             // The daemon may append a delivery note to the detail.
-            let incomplete = state.detail.starts_with(RERUN_INCOMPLETE);
+            let unsettled = state.detail.starts_with(RERUN_INCOMPLETE)
+                || state.detail.starts_with(RERUN_PENDING);
             keys.iter()
                 .enumerate()
                 .map(|(at, key)| {
@@ -460,14 +461,14 @@ pub fn judge_lines(keys: &[&str], now: LandingNow<'_>) -> Vec<LineFate> {
                         Some(Line::Failed { sha }) => {
                             on_head(sha)
                                 && ((state.phase == LandingPhase::Failed
-                                    && (state.rerun_notice.is_none() || incomplete))
+                                    && (state.rerun_notice.is_none() || unsettled))
                                     || timed_out)
                         }
                         Some(Line::Rerun { sha }) => {
                             let current = on_head(sha)
                                 && state.phase == LandingPhase::Failed
                                 && state.rerun_notice.as_deref() == Some(*key);
-                            if current && incomplete {
+                            if current && unsettled {
                                 return LineFate::Wait;
                             }
                             current
@@ -1015,12 +1016,6 @@ impl LandingState {
     }
 
     fn report_rerun(&mut self, checks: &[Check], failure: Option<&Check>, out: &mut Vec<Effect>) {
-        // A partial poll cannot disprove a queued result. Dropping the key
-        // here would lose it permanently because inbox keys are idempotent.
-        if self.detail == RERUN_INCOMPLETE {
-            return;
-        }
-        let previous = self.rerun_notice.take();
         let Some(watched) = self
             .downstream_failure
             .as_ref()
@@ -1031,13 +1026,21 @@ impl LandingState {
         let mut matching = checks
             .iter()
             .filter(|check| check.name == watched.name && check.workflow == watched.workflow);
-        let Some(current) = matching.next() else {
-            return;
-        };
+        let current = matching.next();
         // Tied jobs can belong to distinct events. Their order proves nothing
         // about which one replaced the failed job.
         let unique = matching.next().is_none();
-        if unique && current.bucket == Bucket::Pending && !self.rerun_pending {
+        let restarted = unique && current.is_some_and(|job| job.bucket == Bucket::Pending);
+        // A partial poll or a late sibling job cannot disprove a queued
+        // result. Only a new attempt of the watched job supersedes it.
+        if self.detail == RERUN_INCOMPLETE || (self.detail == RERUN_PENDING && !restarted) {
+            return;
+        }
+        let previous = self.rerun_notice.take();
+        let Some(current) = current else {
+            return;
+        };
+        if restarted && !self.rerun_pending {
             self.rerun_attempt = self.rerun_attempt.saturating_add(1);
             self.rerun_pending = true;
         }
@@ -2161,6 +2164,19 @@ mod tests {
             );
         }
         assert!(go(&mut state, poll(open(A), &passed, &[]), 1_080).is_empty());
+        assert_eq!(
+            judge_lines(&[key], LandingNow::Stored(&state)),
+            [LineFate::Type]
+        );
+        let mut waiting = passed.to_vec();
+        waiting.push(check("later", Bucket::Pending));
+        assert!(go(&mut state, poll(open(A), &waiting, &[]), 1_081).is_empty());
+        assert_eq!(
+            judge_lines(&[key], LandingNow::Stored(&state)),
+            [LineFate::Wait]
+        );
+        waiting.last_mut().unwrap().bucket = Bucket::Pass;
+        assert!(go(&mut state, poll(open(A), &waiting, &[]), 1_082).is_empty());
         assert_eq!(
             judge_lines(&[key], LandingNow::Stored(&state)),
             [LineFate::Type]

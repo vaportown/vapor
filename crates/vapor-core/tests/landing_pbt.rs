@@ -128,7 +128,10 @@ fn can_wait(state: &LandingState, key: &str) -> bool {
     !state.phase.is_final()
         && (!state.notified(key)
             || (state.phase == LandingPhase::Failed
-                && state.detail == vapor_core::landing::RERUN_INCOMPLETE
+                && matches!(
+                    state.detail.as_str(),
+                    vapor_core::landing::RERUN_INCOMPLETE | vapor_core::landing::RERUN_PENDING
+                )
                 && matches!(Line::parse(key), Some(Line::Rerun { sha }) if sha == state.head_sha)))
 }
 
