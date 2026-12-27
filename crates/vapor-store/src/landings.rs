@@ -1193,7 +1193,7 @@ impl VaporStore {
         now: u64,
     ) -> Result<Queued, String> {
         self.write_tx(|conn| {
-            if put.source == "mission" && !crate::missions::may_tell(conn, put.session, put.id)? {
+            if put.source == "mission" && !crate::missions::may_tell(conn, put.session, put.id, now)? {
                 return Ok(Queued::NoSession);
             }
             let mut message_id = put.id.to_owned();
@@ -1347,10 +1347,10 @@ impl VaporStore {
             let mut withheld = std::collections::BTreeSet::new();
             for row in &waiting {
                 let told = match row.source.as_str() {
-                    "mission" => crate::missions::may_tell(conn, &row.session, &row.id)?,
-                    "work" => crate::work::delivery::may_tell(conn, row)?,
+                    "mission" => crate::missions::may_tell(conn, &row.session, &row.id, now)?,
+                    "work" => crate::work::delivery::may_tell(conn, row, now)?,
                     // A check that failed or a monitor wake gives a worker something to do too.
-                    "landing" | "monitor" => !crate::missions::rests(conn, &row.session)?,
+                    "landing" | "monitor" => !crate::missions::rests(conn, &row.session, now)?,
                     _ => true,
                 };
                 if !told {

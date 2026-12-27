@@ -5,7 +5,10 @@ mission until its brief is met.
 
   vapor mission create "BRIEF" [--folder PATH] [--key KEY]
                        [--require-checks ID[,ID]]
-                       [--until-done] [--max-checks N] [--until 6h] [--json]
+                       [--every 6h [--next TIME] [--judge [--judge-model MODEL] [--judge-effort LEVEL]]]
+                       [--github-run owner/repo#ID [--notify-only]]
+                       [--target 500 [--flex 6h]] [--limit 650] [--for 5d]
+                       [--until-done] [--max-checks N] [--until 6h] [--preview] [--json]
   vapor mission list [--all] [--json]          --all adds archived missions
   vapor mission show [MISSION] [--log N] [--json | --follow]
 
@@ -18,7 +21,7 @@ mission until its brief is met.
                      [--every 1d [--next 2026-12-24T09:00:00-04:00] | --every off]
                      [--until-done [--max-checks N|off] [--until 6h|off] | --keep-going]
                      [--require-checks ID[,ID] | --clear-checks]
-                     [--workers N] [--models opus,sol | --models all]
+                     [--replace-plan] [--workers N] [--models opus,sol | --models all]
                      [--limit 500 | --limit off] [--json]
   vapor mission pause|resume|archive|reopen [MISSION]
 
@@ -27,6 +30,16 @@ workers cannot start another one. Work can continue after the session ends.
 The mission starts in the current folder unless you set --folder. Repeating the same brief
 and folder in the same session returns the same mission. Change --key to start another one.
 Use 1 to 128 ASCII letters, digits, dots, hyphens, or underscores for the key.
+
+Use --preview to inspect the launch settings without starting. Use --every for scheduled
+workers. Add --judge for a manager check first, at low effort on Sonnet or Sol by default.
+Use --github-run instead of a schedule to wait for a workflow on github.com. Add --notify-only
+to report the outcome without a model turn. Use --for 5d to pause new work and report in five days.
+
+Set --target for weekly fuel pacing. --flex lets work wait when the forecast is high. Only
+a higher --limit permits increases, up to a tenth of the target for each new result and assignment.
+From your terminal, edit with --replace-plan and repeat any --judge, --github-run, --for,
+--target, or related options to keep. The schedule and limit stay unless changed separately.
 
 Add --until-done to stop a mission automatically once its brief is met, with optional
 --max-checks N and --until 6h (or an RFC3339 timestamp). At a bound, Vapor pauses and asks

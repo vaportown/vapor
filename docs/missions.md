@@ -24,6 +24,40 @@ vapor mission show "Tutorial" --log 5
 
 Replace `Tutorial` with the title or ID from the list. Add `--json` to either command to inspect the result from a script. Use `vapor mission list --all` to include archived missions.
 
+## Choose what wakes the mission
+
+Use a [monitor](monitors.md) to wake an open session for a timer or a GitHub Actions result. Use a mission when the work needs an owner after that session ends. The following creation options require matching builds of `vapor` and `vapord` from this source.
+
+```sh
+vapor mission create "Check the examples on a branch. Fix failing tests there. Report results and leave merging to me." --every 6h --judge --for 5d --preview
+```
+
+The preview opens the folder, reads any required check definitions, and prints the brief, schedule, and stop conditions. It flags a deadline before the first wake and lists any checks that need a person. For a GitHub run, it prints a read-only command to test access. Check access to the project, test command, and services before you leave. Specify what the workers can change, what they should leave alone, how to check the outcome, and which problems need your attention. Keep credentials out of the brief. Remove `--preview` to start.
+
+| What you want | What to use | Who decides |
+| --- | --- | --- |
+| Finish a build or investigation | `--until-done` | The manager checks the work and any required evidence. |
+| Check a service every hour | `--every 1h` | A worker runs the brief each time. Omit fuel limits for checks that must run whenever a login has room. |
+| Assign work only when the log or files show a change | `--every 6h --judge` | A manager checks at low effort on Sonnet or Sol. Use `--judge-model sol --judge-effort medium` to choose. |
+| Report one workflow result after you leave | `--github-run owner/repo#123456 --notify-only` | Vapor checks GitHub and reports the conclusion without a model turn. Omit `--notify-only` to have the manager decide what to do next. |
+| Improve something when capacity permits | `--target 500 --limit 650 --flex 6h` | Vapor can defer starts for up to six hours when the forecast is high. A spent allowance or unavailable login can keep work waiting longer. |
+
+For a fixed daily start, combine `--every 1d` with `--next` and a future timestamp including its UTC offset. Intervals use elapsed time. Missed runs count as one, and a scheduled worker that is busy skips its next run. A scheduled judgment reads the evidence available to the manager. When a check must fetch a new observation, assign that check to a worker or use the GitHub trigger. The GitHub trigger uses the local `gh` login for github.com and backs off on poll errors.
+
+### Get a report after five days
+
+```sh
+vapor mission create "Compare the two parsers on our test corpus. Record failures, small inputs that reproduce them, and remaining gaps." --for 5d --json
+```
+
+At the deadline Vapor stops issuing assignments and posts the last status, worker count, and required check status. Running turns can finish. A report makes no claim that the work passed. With `--until-done`, the mission can finish earlier. Choose `--until` only when you want a decision about extending an unfinished mission at the bound.
+
+Inspect `plan` and `progress` with `vapor mission show ID --json`. The next scheduler check is `check_at`. Read `progress.wake.reason` for the last wake, `progress.look_at` for the manager’s next review, `progress.retry_at` for a manager retry, and `progress.worker_retries` for failed workers. Read `progress.pace` for the forecast, reservations, allowance, and reason for a delay. Use `--log 12` to read the last twelve entries.
+
+From your terminal, `vapor mission edit ID --replace-plan --for 2d` replaces all judgment, GitHub, report, and pacing options with a two-day window. Repeat any of those options you want to keep. The schedule and hard limit have separate controls. Use `--every off` to remove a schedule. Resume a paused mission after replacing an expired window.
+
+Before installing an older version, pause missions with these options or intervals longer than eight days. Older services can deliver queued messages or start an early review without observing the new conditions.
+
 ## Find unfinished work with Vapor Shepherd
 
 Suppose you close a Rex pane after an agent edits a file. To find the checkout, run a sweep from the project folder. Use a project you trust.
@@ -141,7 +175,7 @@ To change the requirements, review the definitions again and run `vapor mission 
 
 ## What happens without you
 
-The manager runs in `vapord`. It uses Opus on Claude Code or Astra on Codex at your chosen effort. Each turn takes a login with room, so a mission goes on with Codex when all your logins for Claude Code are full, and with Claude Code when those for Codex are. It runs on a login that is billed per token only if you have no other login for these two. After two unsuccessful repairs, it tries the next repair at `max` on the same model. It wakes when a worker finishes, something goes wrong, you answer, or a check is due. Each turn lasts at most ten minutes. When the manager finds the brief met, it checks again after one day. Repeated successes extend the interval to two, four, then seven days.
+The manager runs in `vapord`. Outside scheduled judgments, it uses Opus on Claude Code or Astra on Codex at your chosen effort. Each turn takes a login with room, so a mission goes on with Codex when all your logins for Claude Code are full, and with Claude Code when those for Codex are. It runs on a login that is billed per token only if you have no other login for these two. After two unsuccessful repairs, it tries the next repair at `max` on the same model. It wakes when a worker finishes, something goes wrong, you answer, or a check is due. Each turn lasts at most ten minutes. When the manager finds the brief met, it checks again after one day. Repeated successes extend the interval to two, four, then seven days.
 
 Vapor looks for your chosen model or a stronger one for each new worker. Workers inherit the effort you chose in the mission chat, then your saved default or Model quality. The manager can raise that level. On another client, it picks that client's first model at medium effort or higher. Workers use Ultra only if you turn it on in the mission chat. You can limit workers to specific models with `vapor mission edit "Tutorial" --models opus,astra`. When its login is full, a worker moves to another client only if you allow the model that it would use there. OpenCode requires an OpenCode model on the mission's list, even if you saved one as your default.
 
@@ -159,8 +193,8 @@ After six turns in an hour, the manager waits before starting another automatic 
 
 When you allow or deny a permission request, Vapor logs your choice. The choice starts no turn of its own. If the manager was already working on an answer, Vapor discards that answer and tries again with your decision in the log.
 
-- Vapor retries a worker once if it fails to start, fails to resume, or crashes mid-turn. A reopened worker keeps its conversation. After two failures without a completed turn, **Needs you** shows the error and asks what to try next. The wait before another attempt starts at 30 seconds and doubles with each failure, up to six hours.
-- If the mission chat fails, Vapor tries to reopen it. If that fails, Vapor waits 30 seconds and starts a new chat. After a third failure, **Needs you** asks what to try next. The mission continues without the chat.
+- Vapor retries a worker once if it fails to start, fails to resume, or crashes mid-turn. A reopened worker keeps its conversation. After two failures without a completed turn, the manager receives the error and retry time. It can change the assignment or work on another part of the brief. The wait before another attempt starts at 30 seconds and doubles with each failure, up to six hours.
+- If the mission chat fails, Vapor tries to reopen it. If that fails, Vapor waits 30 seconds and starts a new chat. Further failures go to the manager. Vapor retries the chat while the mission continues.
 - In a Git repository, each worker gets a branch of its own and a worktree in `~/.local/state/vapor/worktrees`. If Git can't create one, the log shows Git's message, and Vapor tries again every minute. In any other folder, one worker works at a time.
 - After a merge, Vapor removes the worktree if it's clean. It can clear ignored caches such as `node_modules` and a `target` folder with a valid `CACHEDIR.TAG`. Other ignored files, such as `build/results.pdf`, keep the worktree and branch. The mission log tells you where to find them. If the worker gets more work after cleanup, Vapor creates a new worktree before reopening the session.
 - When no login has room, nothing starts. The mission shows when the first one resets and goes on then.
@@ -185,9 +219,21 @@ A mission has no limit until you set one. Tell its chat “at most 500 fuel a we
 vapor mission edit "Tutorial" --limit 500
 ```
 
-The limit is for the last seven days. At the limit, no worker starts or gets more work, and workers finish the turn they are in. News about their pull requests waits until the mission goes on, and so it does while a mission is paused. The manager still tells you what is left to do, and **Needs you** asks once whether to raise the limit, wait, or pause. The mission goes on by itself on the first day that leaves room, and the list names that day. The chat can lower a limit. When it wants a higher one, Vapor asks you. Work without a price doesn’t count toward the limit. `--limit off` takes the limit away.
+With a limit alone, Vapor counts the last seven days. At the limit, no worker starts or gets more work, and workers finish the turn they are in. News about their pull requests waits until the mission goes on, and so it does while a mission is paused. The manager still tells you what is left to do, and **Needs you** asks once whether to raise the limit, wait, or pause. The mission goes on by itself on the first day that leaves room, and the list names that day. The chat can lower a limit. When it wants a higher one, Vapor asks you. Work without a price doesn’t count toward the limit. `--limit off` takes the limit away.
 
 After a start, Vapor first counts what a mission with a limit used, and starts nothing new there until it has. If it can’t count for about two minutes, the list says so, and **Needs you** asks once whether to go on without the count, wait, or pause. The limit applies again as soon as Vapor can count.
+
+### Set a target for flexible work
+
+```sh
+vapor mission create "Improve the test corpus. Keep small cases that find a new failure. Report each finding." --target 500 --limit 650 --flex 6h
+```
+
+Vapor starts with an allowance of 500 fuel. It compares the last seven days with seven times today’s use and adds an estimate for work in flight. The higher forecast can delay a start. The deadline for that delay stays fixed across restarts.
+
+With complete prices and a fresh worker result, a manager assigning more work near the target can add up to a tenth of the original target at a time. In this example each increase adds at most 50 fuel. Each further increase needs new evidence and use of the previous allowance. The increases expire seven days after the first one. Without a higher limit, the allowance stays at the target. The manager cannot raise the 650 limit.
+
+A paced mission waits for capacity without asking you to buy more. Missing counts can delay starts. A lower bound on usage cannot authorize an increase. These settings control new assignments. A running turn can take use above the allowance.
 
 ## Report from a worker
 

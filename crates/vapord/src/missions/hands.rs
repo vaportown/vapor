@@ -21,17 +21,24 @@ pub(super) fn dispatch<T>(
     db: &SqliteConn,
     mission: &str,
     key: &str,
+    reading: impl FnOnce() -> (Secs, Option<vapor_core::missions::Week>),
     send: impl FnOnce() -> T,
 ) -> Result<Option<T>, String> {
     db.with_tx(|db| {
         let rows = db.query_cached(
-            "SELECT manager FROM missions WHERE id=?1 AND status='active'",
+            "SELECT manager,(SELECT fuel FROM mission_limits WHERE mission_id=missions.id)
+             FROM missions WHERE id=?1 AND status='active'",
             &[mission.into()],
         )?;
         let Some(row) = rows.first() else {
             return Ok(None);
         };
         let manager: Manager = row.json(0).map_err(|e| e.to_string())?;
+        let (now, week) = reading();
+        let limit = row.get_opt_i64(1).map(|v| v as u32);
+        if manager.blocks_assignments(now) || manager.fuel_held(limit, week, now) {
+            return Ok(None);
+        }
         let current = manager
             .workers
             .iter()
@@ -55,7 +62,15 @@ impl DaemonState {
             let db = SqliteConn::open_file(&path)?;
             // Rex can wait for a connection or make a group before it gets the
             // request, and SQLite is free while Rex takes its time to answer.
-            let wanted = |send: &mut dyn FnMut()| dispatch(&db, &mission, &key, send);
+            let wanted = |send: &mut dyn FnMut()| {
+                dispatch(
+                    &db,
+                    &mission,
+                    &key,
+                    || (DaemonState::now_secs(), state.used().of(&mission).week),
+                    send,
+                )
+            };
             let open = rex_link::open_if(&state, pane, |send| drop(wanted(send)));
             let opened = Handle::current().block_on(open);
             if matches!(wanted(&mut || ()), Ok(None)) {
@@ -80,6 +95,8 @@ impl DaemonState {
 /// Each call may take a while, so they all run on threads that may block.
 pub(super) trait Hands: Send + Sync {
     /// Whether Rex takes requests.
+    fn now(&self) -> Secs;
+    fn poll_run(&self, repo: &str, run: u64) -> vapor_core::monitors::GithubRunObservation;
     fn rex(&self) -> bool;
     fn logins(&self) -> Vec<AccountRecord>;
     /// What a worker could start with, in a mission that may use these models.
@@ -105,6 +122,16 @@ pub(super) trait Hands: Send + Sync {
 pub(super) struct Real(pub(super) DaemonState, pub(super) Handle);
 
 impl Hands for Real {
+    fn now(&self) -> Secs {
+        DaemonState::now_secs()
+    }
+    fn poll_run(&self, repo: &str, run: u64) -> vapor_core::monitors::GithubRunObservation {
+        self.1.block_on(
+            self.0
+                .monitor_poller()
+                .poll_github_run("github.com", repo, run),
+        )
+    }
     fn rex(&self) -> bool {
         rex_link::status(&self.0) == Rex::Connected
     }
@@ -122,7 +149,14 @@ impl Hands for Real {
         let clients = CLIENTS.into_iter().filter(|c| installed(*c));
         let clients: Vec<_> = clients.collect();
         let reserve = manager.may_use_reserve(now);
-        let room = manager_room(&self.0, &clients, manager.avoid(), reserve, repairs);
+        let room = manager_room(
+            &self.0,
+            &clients,
+            manager.avoid(),
+            reserve,
+            repairs,
+            Some(manager),
+        );
         let room = self.1.block_on(room);
         let logins = self.logins();
         let login = |id: AccountId| {

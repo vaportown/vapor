@@ -19,7 +19,10 @@
 //!    doesn't come is stopped for good before there is another opening.
 
 mod limit;
+pub mod pacing;
+pub mod recovery;
 pub mod stop;
+pub mod wake;
 
 pub use limit::{Count, FUEL, Full, Held, Week, grouped, unclear, weekday, whole};
 pub use stop::StopOutcome;
@@ -94,13 +97,21 @@ const PAUSE: &str = "Pause the mission";
 const GROUP: &str = "group";
 const RESUME_ALL: &str = "Resume all";
 const LEAVE_THEM: &str = "Leave them paused";
-const CARRY_ON: &str = "This session ended in the middle of its work, and Vapor opened it again. Look at what is \
-     done already, then carry on.";
+const CARRY_ON: &str = "This session ended in the middle of its work, and Vapor opened it again. Check what \
+     already ran and verify uncertain writes at their destination. Leave completed work and \
+     pending approvals alone. Confirm the assignment is current, then carry on.";
 
 /// What the program remembers about a mission. The store keeps it as JSON.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct Manager {
+    pub plan: vapor_proto::missions::Plan,
+    pub pace: pacing::Pace,
+    pub wake: wake::Wake,
+    /// Recent questions and redacted answers, scoped to the brief and folder.
+    pub decisions: Vec<recovery::Decision>,
+    /// The first turn imported older manager answers within this brief.
+    pub history_loaded: bool,
     pub workers: Vec<Worker>,
     /// How many workers there were, so that a name is never used twice.
     pub hired: u32,
@@ -110,17 +121,16 @@ pub struct Manager {
     /// The daemon has yet to confirm this turn's login and charge it.
     pub queued: bool,
     /// Last turn ID. Even a cancelled turn keeps its ID.
+    #[serde(deserialize_with = "vapor_proto::missions::TurnCount::read")]
     pub turns: u64,
     /// When the last six turns counted against the limit, oldest first.
     pub began: Vec<Secs>,
     /// End of the log at the last start, even if that turn was interrupted.
     pub started_through: u64,
     /// Entries a successful turn read beyond a gap in the log.
-    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub read_ahead: BTreeSet<u64>,
     /// Results of retired scheduled workers. Show them at the next review
     /// without starting a review when the worker leaves the record.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub scheduled_results: Vec<u64>,
     /// The manager's status while the screen explains the hourly wait.
     pub before_hourly_wait: Option<String>,
@@ -149,6 +159,61 @@ pub struct Manager {
     pub heard: u64,
     /// The sessions of an archived mission were told to close.
     pub archived: bool,
+}
+
+// The encoding of the turn counter depends on the plan. Stream both in one
+// pass, without building a second tree of the workers and their messages.
+// Destructure exhaustively so a new field must join the saved record.
+impl Serialize for Manager {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut row = serializer.serialize_map(None)?;
+        macro_rules! fields {
+            ($($name:ident),* $(,)?) => {{
+                let Self { turns, decisions, read_ahead, scheduled_results, $($name,)* } = self;
+                $(row.serialize_entry(stringify!($name), $name)?;)*
+                row.serialize_entry("turns", &self.plan.turns(*turns))?;
+                if !decisions.is_empty() {
+                    row.serialize_entry("decisions", decisions)?;
+                }
+                if !read_ahead.is_empty() {
+                    row.serialize_entry("read_ahead", read_ahead)?;
+                }
+                if !scheduled_results.is_empty() {
+                    row.serialize_entry("scheduled_results", scheduled_results)?;
+                }
+            }};
+        }
+        fields!(
+            plan,
+            pace,
+            wake,
+            history_loaded,
+            workers,
+            hired,
+            chat,
+            turn,
+            queued,
+            began,
+            started_through,
+            before_hourly_wait,
+            reserve_at,
+            repairs,
+            voided,
+            trouble,
+            look_at,
+            check_at,
+            done,
+            empty,
+            told,
+            group,
+            limit,
+            stop,
+            heard,
+            archived,
+        );
+        row.end()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -203,6 +268,9 @@ pub struct Worker {
     /// How often it failed since it last finished a turn.
     #[serde(default)]
     pub failed: u32,
+    /// The last cause, even after the manager's log window moves on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<String>,
     /// Earliest time to try again, even if the manager sends more work.
     #[serde(default)]
     pub retry_at: Secs,
@@ -296,6 +364,8 @@ pub struct Chat {
     pub panes: u32,
     /// How often it was opened again since it last finished a turn.
     pub tries: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure: Option<String>,
     /// Its newest finished turn.
     pub turn: Option<String>,
     /// Since when its pane is closed.
@@ -692,7 +762,8 @@ impl Manager {
         if !json.trim_start().starts_with('{') {
             return Err(WHY);
         }
-        serde_json::from_str(json).map_err(|_| WHY)
+        // Use the same decoder as SQLite's final admission check.
+        serde_json::from_slice(json.as_bytes()).map_err(|_| WHY)
     }
 
     /// For display only. Never write the fallback back to the store.
@@ -989,6 +1060,10 @@ pub fn shown(
         MissionState::Working
     } else if let Some(until) = manager.empty.as_ref().map(|e| e.until).or(waits) {
         MissionState::WaitingForUsage { until }
+    } else if manager.pace.waiting {
+        MissionState::WaitingForUsage {
+            until: manager.pace.until,
+        }
     } else if mission.done {
         MissionState::Done
     } else if let Some(full) = manager.limit.full {
@@ -1041,15 +1116,21 @@ impl<'a> View<'a> {
     /// Time passed, or something happened. A new turn waits for a place.
     pub fn plan(self) -> Option<Step> {
         let mut work = Work::new(self);
+        if work.active() && self.manager.expired(self.now) {
+            work.pause_and_report("The report time arrived.");
+            return work.finish();
+        }
         work.tidy();
         work.limit();
-        work.chat();
+        if !self.manager.plan.notify_only || self.mission.chat.is_some() {
+            work.chat();
+        }
         for i in 0..work.step.manager.workers.len() {
             work.worker(i);
         }
         work.answer();
         work.stop();
-        if work.active() {
+        if work.active() && !self.manager.blocks_assignments(self.now) {
             work.schedule();
             work.start_workers();
             work.ask();
@@ -1061,7 +1142,8 @@ impl<'a> View<'a> {
     /// changed, the next look can choose again with the full budget.
     pub fn begin(self, id: u64) -> Option<Step> {
         let turn = self.manager.turn.as_ref().filter(|t| t.id == id)?;
-        if !self.manager.queued
+        if self.manager.blocks_assignments(self.now)
+            || !self.manager.queued
             || self.seen.turn != Some(id)
             || self.mission.status != Status::Active
         {
@@ -1074,7 +1156,7 @@ impl<'a> View<'a> {
         };
         let mut work = Work::new(self);
         if login.id != turn.login
-            || manager_model(login.client, self.manager.repairs) != Some(turn.model)
+            || self.manager.turn_model(login.client, self.manager.repairs) != Some(turn.model)
             || work.void(turn)
             || work.held_back().is_some()
         {
@@ -1171,6 +1253,10 @@ impl<'a> View<'a> {
     pub fn ended(self, id: u64, outcome: Outcome) -> Option<Step> {
         let turn = self.manager.turn.as_ref().filter(|t| t.id == id)?;
         let mut work = Work::new(self);
+        if work.active() && self.manager.expired(self.now) {
+            work.pause_and_report("The report time arrived.");
+            return work.finish();
+        }
         work.step.manager.turn = None;
         if work.active() {
             // A new decision invalidates the answer. A failed attempt still
@@ -1200,6 +1286,14 @@ impl<'a> View<'a> {
     /// The chat or the person asks for something. Returns the name of a worker that starts.
     pub fn act(self, by: &Author, act: &Act) -> Result<(Step, Option<String>), String> {
         let mut work = Work::new(self);
+        if self.manager.blocks_assignments(self.now)
+            && matches!(act, Act::Start { .. } | Act::Tell { .. })
+        {
+            return Err(
+                "This mission is waiting for its wake source or has reached its report time."
+                    .into(),
+            );
+        }
         let name = work.act(by, act)?;
         let step = work.finish().ok_or("That changes nothing.")?;
         Ok((step, name))
@@ -1242,15 +1336,17 @@ impl<'a> View<'a> {
             now,
             ..
         } = self;
-        let may_open = mission.status == Status::Active && self.seen.rex;
-        let new_work = manager.limit.full.is_none() && !self.uncounted(manager);
+        let may_open = mission.status == Status::Active && !manager.expired(now) && self.seen.rex;
+        let new_work = !manager.blocks_assignments(now)
+            && manager.limit.full.is_none()
+            && !self.uncounted(manager);
         let mut todo = Vec::new();
         if let Some(pane) = &manager.chat.opening {
             let key = pane.key.clone();
             let session = mission.chat.clone().filter(|_| !pane.fresh);
             if pane.asked && passed(now, pane.since, OPENING) {
                 todo.push(Do::Settle { key, session });
-            } else if !pane.asked && may_open && now >= pane.since {
+            } else if !pane.asked && !manager.plan.notify_only && may_open && now >= pane.since {
                 todo.push(Do::OpenChat { key, session });
             }
         }
@@ -1265,7 +1361,9 @@ impl<'a> View<'a> {
             let (key, session) = (worker.key.clone(), worker.session.clone());
             match &worker.stage {
                 Stage::Opening { asked: false, .. }
-                    if may_open && self.folder_free(&manager.workers, i) =>
+                    if may_open
+                        && !manager.blocks_assignments(now)
+                        && self.folder_free(&manager.workers, i) =>
                 {
                     todo.push(Do::Open {
                         key,
@@ -1428,6 +1526,8 @@ impl<'a> Work<'a> {
 
     /// Takes over what others changed in the record since the last step.
     fn tidy(&mut self) {
+        self.remember_decisions();
+        self.retire_failure_questions();
         let View {
             mission, seen, now, ..
         } = self.view;
@@ -1445,7 +1545,9 @@ impl<'a> Work<'a> {
         if m.look_at.is_none() && mission.run_at.is_some() && mission.effort.is_some() {
             m.look_at = Some(now + 7 * DAY);
         }
-        if m.look_at.is_none_or(|at| at > now + FURTHEST) {
+        if m.look_at
+            .is_none_or(|at| at > now + FURTHEST && Some(at) != mission.run_at)
+        {
             m.look_at = Some(now);
         }
         if let Some(turn) = self.view.manager.turn.as_ref() {
@@ -1483,6 +1585,7 @@ impl<'a> Work<'a> {
         }
         if closed {
             m.chat.tries = 0;
+            m.chat.failure = None;
             self.open_chat();
         }
     }
@@ -1497,9 +1600,7 @@ impl<'a> Work<'a> {
         if let Some((id, _)) = session.and_then(|s| s.turn.as_ref())
             && chat.turn.as_ref() != Some(id)
         {
-            if chat.tries >= CHAT_FAILURES {
-                self.step.withdraw.push(format!("{SESSION_FAILURE}chat"));
-            }
+            chat.failure = None;
             chat.tries = 0;
             chat.turn = Some(id.clone());
         }
@@ -1567,28 +1668,34 @@ impl<'a> Work<'a> {
         if self.step.status == Status::Archived {
             return;
         }
+        let cause = failure_reason(why);
+        chat.failure = Some(cause.clone());
         if chat.tries == CHAT_FAILURES {
-            self.step
-                .asks
-                .push(failure_question("chat", CHAT_FAILURES, why));
-        } else {
-            self.open_chat();
+            self.line(
+                Author::Vapor,
+                EntryKind::Problem,
+                format!("The mission chat failed {CHAT_FAILURES} times. Vapor will retry. Last error: {cause}"),
+                self.view.mission.chat.clone(),
+            );
         }
+        self.open_chat();
     }
 
-    /// Opens the chat again. If that didn't help, opens a new one, and then leaves it.
+    /// [missions.recover] Try the conversation once. Further failures get a
+    /// fresh chat with the same capped delay as a worker's retries.
     fn open_chat(&mut self) {
-        let chat = &mut self.step.manager.chat;
-        if chat.tries >= CHAT_FAILURES {
+        // [missions.start-once] Reopening a watch must not start a client.
+        if self.step.manager.plan.notify_only {
             return;
         }
+        let chat = &mut self.step.manager.chat;
         chat.panes += 1;
         chat.opening = Some(ChatPane {
             // The chat's first session is `<mission>-chat`.
             key: format!("{}-chat-{}", self.view.mission.id, chat.panes + 1),
             since: retry_at(self.view.now, chat.tries),
             asked: false,
-            fresh: chat.tries + 1 == CHAT_FAILURES || self.view.mission.chat.is_none(),
+            fresh: chat.tries >= CHAT_FAILURES - 1 || self.view.mission.chat.is_none(),
         });
     }
 
@@ -1707,11 +1814,7 @@ impl<'a> Work<'a> {
             .tell
             .as_ref()
             .is_some_and(|tell| tell.delivered || tell.at.is_some());
-        if worker.failed >= WORKER_FAILURES {
-            self.step
-                .withdraw
-                .push(format!("{SESSION_FAILURE}{}", worker.name));
-        }
+        worker.failure = None;
         worker.failed = 0;
         worker.retry_at = 0;
         if !own {
@@ -1764,8 +1867,11 @@ impl<'a> Work<'a> {
     fn tell(&mut self, i: usize, session: &SeenSession) {
         let now = self.view.now;
         let turn = session.turn.as_ref().map(|(id, _)| id.clone());
-        let ready = self.active() && !self.view.uncounted(&self.step.manager);
+        let ready = self.active()
+            && !self.step.manager.blocks_assignments(now)
+            && !self.view.uncounted(&self.step.manager);
         let ready = ready && self.view.folder_free(&self.step.manager.workers, i);
+        let ready = ready && self.pace_slot(i);
         let manager = &mut self.step.manager;
         let ready = ready && manager.limit.full.is_none();
         let worker = &mut manager.workers[i];
@@ -1870,7 +1976,7 @@ impl<'a> Work<'a> {
         self.vapor(EntryKind::Problem, i, text);
     }
 
-    /// Retry once, then ask the person and let the manager plan the next attempt.
+    /// [missions.recover] Retry once. A second failure belongs to the manager.
     fn failed(&mut self, i: usize, why: &str) {
         let when = if self.active() {
             ""
@@ -1879,6 +1985,8 @@ impl<'a> Work<'a> {
         };
         let worker = &mut self.step.manager.workers[i];
         worker.failed = worker.failed.saturating_add(1);
+        let why = failure_reason(why);
+        worker.failure = Some(why.clone());
         worker.retry_at = retry_at(self.view.now, worker.failed);
         worker.keep_words();
         let (name, why) = (worker.name.clone(), why.trim_end_matches('.'));
@@ -1887,16 +1995,13 @@ impl<'a> Work<'a> {
             let text = format!("{name} failed: {why}. Vapor opens it again{when}.");
             self.vapor(EntryKind::Note, i, text);
         } else {
-            if worker.failed == WORKER_FAILURES && self.step.status != Status::Archived {
-                self.step
-                    .asks
-                    .push(failure_question(&name, worker.failed, why));
-            }
             worker.stage = Stage::Ended {
                 why: Why::Failed,
                 closing: false,
             };
-            let text = format!("{name} failed again: {why}. Vapor leaves it closed.");
+            let text = format!(
+                "{name} failed again: {why}. Its manager will review the failure before another attempt."
+            );
             self.vapor(EntryKind::Problem, i, text);
         }
     }
@@ -1921,7 +2026,21 @@ impl<'a> Work<'a> {
             return;
         }
         let every = every.max(MINUTE);
-        self.step.run_at = Some(run_at + ((now - run_at) / every + 1) * every);
+        self.step.run_at =
+            Some(run_at.saturating_add(((now - run_at) / every + 1).saturating_mul(every)));
+        if !self.step.manager.plan.judge && self.step.manager.look_at == Some(run_at) {
+            self.step.manager.look_at = self.step.run_at;
+        }
+        if self.step.manager.plan.judge {
+            let manager = &mut self.step.manager;
+            if manager.turn.is_none() && !manager.wake.judging {
+                manager.wake.judging = true;
+                manager.wake.reason =
+                    "Scheduled check. Start work only for an actionable change.".into();
+                manager.look_at = Some(now);
+            }
+            return;
+        }
         for i in 0..self.step.manager.workers.len() {
             let worker = &self.step.manager.workers[i];
             if !worker.scheduled || worker.ended() {
@@ -1969,6 +2088,7 @@ impl<'a> Work<'a> {
             tell: None,
             owes: false,
             failed: 0,
+            failure: None,
             retry_at: 0,
             reported: None,
             result_after: 0,
@@ -2019,6 +2139,9 @@ impl<'a> Work<'a> {
             }) else {
                 return;
             };
+            if !self.pace_slot(i) {
+                return;
+            }
             let open = workers.iter().filter(|w| w.holds_place()).count();
             if open >= self.view.mission.max_workers.max(1) as usize {
                 return self.make_room();
@@ -2170,13 +2293,17 @@ impl<'a> Work<'a> {
             }
         };
         let repairs = self.view.manager.repairs_for(mission, self.view.unread);
-        let Some(model) = manager_model(login.client, repairs.unwrap_or_default()) else {
+        let Some(model) = manager.turn_model(login.client, repairs.unwrap_or_default()) else {
             self.wait = Some(now + HOUR / 2);
             return;
         };
         manager.queued = true;
         manager.turns += 1;
         let mut why = reasons(due, &waking);
+        if manager.wake.judging {
+            why = format!("Scheduled judgment. {why}");
+        }
+        manager.wake.reason = why.clone();
         let shown: Vec<_> = unread.map(|entry| entry.seq).collect();
         let omitted = pending.saturating_sub(shown.len() as u64);
         match omitted {
@@ -2255,11 +2382,13 @@ impl<'a> Work<'a> {
         if trouble.failed >= FAILURES {
             let hours = (1u64 << (trouble.failed - FAILURES).min(3)).min(6);
             trouble.retry_at = Some(self.view.now + hours * HOUR);
+            if trouble.failed > FAILURES {
+                return;
+            }
             let question = format!(
                 "The manager of this mission failed {} times in a row. Its workers carry on, \
-                 and Vapor tries again in {hours} {}. The last error: {}",
+                 and Vapor retries automatically at intervals of one to six hours. The last error: {}",
                 trouble.failed,
-                if hours == 1 { "hour" } else { "hours" },
                 failure_reason(&trouble.why),
             );
             self.step.asks.push(Question {
@@ -2323,6 +2452,7 @@ impl<'a> Work<'a> {
             }
             self.act(&Author::Manager, act)?;
         }
+        self.pace_decision(turn, answer);
         self.step.done = answer.done;
         let blocked = self.block_unverified_completion();
         if !blocked {
@@ -2369,6 +2499,12 @@ impl<'a> Work<'a> {
             let days = if self.step.run_at.is_some() { 7 } else { 1 };
             next.clamp(now + 5 * MINUTE, now + days * DAY)
         });
+        if manager.wake.judging {
+            manager.wake.judging = false;
+            if answer.actions.is_empty() && !blocked && self.step.run_at.is_some() {
+                manager.look_at = self.step.run_at;
+            }
+        }
         manager.repairs = if turn.repair { manager.repairs + 1 } else { 0 };
         manager.voided = 0;
         if manager.trouble.failed >= FAILURES {
@@ -2472,11 +2608,7 @@ impl<'a> Work<'a> {
                 }
             }
             // Only the rules that asked these questions can take them back.
-            Act::Ask { key, .. } | Act::Withdraw { key }
-                if [FAILING, GROUP, limit::LIMIT, limit::COUNT, stop::STOP_LIMIT]
-                    .contains(&key.as_str())
-                    || key.starts_with(SESSION_FAILURE) =>
-            {
+            Act::Ask { key, .. } | Act::Withdraw { key } if recovery::reserved(key) => {
                 return Err(format!("Use another key than {key}."));
             }
             Act::Ask {
@@ -2489,6 +2621,9 @@ impl<'a> Work<'a> {
                     .iter()
                     .map(|choice| question_text(choice, false))
                     .collect();
+                if *by == Author::Manager && self.repeat_question(key, &question, &choices) {
+                    return Ok(None);
+                }
                 let mut text = format!("Asked the person ({key}): {question}");
                 if !choices.is_empty() {
                     text += &format!(" [{}]", choices.join(" / "));
@@ -2502,6 +2637,10 @@ impl<'a> Work<'a> {
                 self.line(by.clone(), EntryKind::Question, text, None);
             }
             Act::Withdraw { key } => {
+                self.step
+                    .manager
+                    .decisions
+                    .retain(|d| d.key != *key || d.reply.is_some());
                 self.step.withdraw.push(key.clone());
                 let text = format!("Took back the question {key}.");
                 self.line(by.clone(), EntryKind::Decision, text, None);
@@ -2560,6 +2699,17 @@ impl<'a> Work<'a> {
             self.step.manager.chat.opening = None;
         }
         let manager = &mut self.step.manager;
+        // Retire requests queued before a plan change. A request already
+        // sent to Rex must settle so a delayed pane keeps its identity.
+        if manager.plan.notify_only
+            && manager
+                .chat
+                .opening
+                .as_ref()
+                .is_some_and(|pane| !pane.asked)
+        {
+            manager.chat.opening = None;
+        }
         let quiet = &mut manager.scheduled_results;
         quiet.retain(|seq| *seq > self.step.read_to);
         let mut spare = manager.workers.iter().filter(|w| w.ended()).count();
@@ -2597,7 +2747,18 @@ impl<'a> Work<'a> {
             None => self.wait.or(manager.look_at).unwrap_or(self.view.now),
         };
         let next = self.step.run_at.map_or(next, |run| next.min(run));
+        let next = if manager.plan.github_run.is_some() && manager.wake.observed_at.is_none() {
+            manager.wake.poll_at.max(self.view.mission.created)
+        } else {
+            next
+        };
+        let next = manager.plan.report_at.map_or(next, |at| at.min(next));
         let next = deadline.map_or(next, |until| next.min(until));
+        let next = manager
+            .pace
+            .until
+            .filter(|at| *at > self.view.now)
+            .map_or(next, |at| next.min(at));
         let workers = manager
             .workers
             .iter()
@@ -2648,27 +2809,11 @@ fn question_text(text: &str, multiline: bool) -> String {
 }
 
 fn failure_reason(why: &str) -> String {
-    let reason = head(&one_line(why), HEADLINE);
+    let reason = head(&one_line(&redact_secrets(why)), HEADLINE);
     if reason.trim().is_empty() {
         "The client gave no reason.".into()
     } else {
         reason
-    }
-}
-
-fn failure_question(name: &str, attempts: u32, why: &str) -> Question {
-    let who = match name {
-        "chat" => "The mission chat".to_owned(),
-        _ => format!("Worker {name}"),
-    };
-    let reason = failure_reason(why);
-    Question {
-        key: format!("{SESSION_FAILURE}{name}"),
-        question: format!(
-            "{who} failed {attempts} times in a row. What should the manager try next?\n\nLast error\n{reason}"
-        ),
-        choices: Vec::new(),
-        expires: None,
     }
 }
 
@@ -2704,6 +2849,11 @@ fn reasons(due: bool, waking: &[&Entry]) -> String {
             EntryKind::Brief => "The brief changed.",
             EntryKind::Answer => "The person answered.",
             EntryKind::Message if entry.author == Author::Person => "The person wrote.",
+            EntryKind::Message
+                if entry.author == Author::Vapor && entry.text.starts_with("GitHub run ") =>
+            {
+                "The GitHub run finished."
+            }
             EntryKind::Message if entry.author == Author::Vapor => {
                 "The mission reached its limit, or is below it again."
             }

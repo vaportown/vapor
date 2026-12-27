@@ -181,7 +181,7 @@ fn queue(
 
 // Recheck inside the claim transaction. A paused mission can resume. A
 // stale or unreadable assignment cannot wake a session.
-pub(crate) fn may_tell(conn: &SqliteConn, row: &InboxRow) -> Result<bool, String> {
+pub(crate) fn may_tell(conn: &SqliteConn, row: &InboxRow, now: u64) -> Result<bool, String> {
     let rows = conn.query_cached(
         "SELECT d.mission,w.state,d.kind FROM work_delivery d
          JOIN work_records w ON w.id=d.work
@@ -212,12 +212,21 @@ pub(crate) fn may_tell(conn: &SqliteConn, row: &InboxRow) -> Result<bool, String
         .into_iter()
         .flatten()
     {
-        if conn.query_cached(
-            "SELECT 1 FROM missions WHERE id=?1 AND status='active' AND done=0
-             AND CASE WHEN json_valid(manager) THEN json_type(manager,'$.limit.full') IS NOT 'object' ELSE 0 END
+        if conn
+            .query_cached(
+                "SELECT 1 FROM missions WHERE id=?1 AND status='active' AND done=0
+             AND CASE WHEN json_valid(manager) THEN
+                 json_type(manager,'$.limit.full') IS NOT 'object'
+                 AND json_type(manager,'$.pace.waiting') IS NOT 'true'
+                 AND json_type(manager,'$.plan.notify_only') IS NOT 'true'
+                 AND coalesce(json_extract(manager,'$.plan.report_at') > ?2, 1)
+                 AND (json_extract(manager,'$.plan.github_run') IS NULL OR json_extract(manager,'$.wake.observed_at') IS NOT NULL)
+               ELSE 0 END
              AND NOT EXISTS (SELECT 1 FROM mission_read_failures WHERE mission_id=?1)",
-            &[id.into()],
-        )?.is_empty() {
+                &[id.into(), now.into()],
+            )?
+            .is_empty()
+        {
             return Ok(false);
         }
     }

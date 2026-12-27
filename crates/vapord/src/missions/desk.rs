@@ -60,6 +60,11 @@ pub(super) enum Task {
     /// Read Field in a background task. A large worktree must not stall
     /// the scheduler when the screen needs a refresh.
     InspectChecks(String),
+    PollRun {
+        mission: String,
+        revision: u64,
+        run: String,
+    },
     /// Runs a turn of the manager.
     Think {
         mission: String,
@@ -75,6 +80,12 @@ pub(super) enum Task {
 /// What came of a task.
 #[derive(Debug)]
 pub(super) enum News {
+    Observed {
+        mission: String,
+        revision: u64,
+        run: String,
+        result: vapor_core::monitors::GithubRunObservation,
+    },
     Pane {
         mission: String,
         key: String,
@@ -103,6 +114,7 @@ impl Task {
     /// Two tasks with the same key never run at the same time.
     pub(super) fn key(&self) -> String {
         match self {
+            Self::PollRun { mission, .. } => format!("{mission}/github-run"),
             Self::InspectChecks(mission) => format!("{mission}/checks"),
             Self::Clear(session) => format!("close/{session}"),
             Self::Tidy => "tidy".into(),
@@ -244,6 +256,13 @@ impl Desk {
             self.tell_chat(&known, clock);
             sessions.extend(known.seen.sessions.keys().cloned());
             let mission = &known.managed.mission.id;
+            if let Some(run) = known.view(clock).poll_due() {
+                tasks.push(Task::PollRun {
+                    mission: mission.clone(),
+                    revision: known.managed.mission.revision,
+                    run: run.to_owned(),
+                });
+            }
             let todo = known.view(clock).todo();
             tasks.extend(todo.into_iter().map(|what| Task::Do {
                 mission: mission.clone(),
@@ -415,10 +434,26 @@ impl Desk {
                         clock.now,
                     );
                 }
-                let Some(step) = rule(known.view(clock)) else {
-                    return Ok(None);
-                };
-                self.store(&known, step, clock).map(Some)
+                let mut step = rule(known.view(clock));
+                // [missions.stop] A report can outlive the screen cache.
+                // Sample Field once when the rule emits it, never on a pending poll.
+                if !completing
+                    && known.managed.mission.checks.is_some()
+                    && step.as_ref().is_some_and(|s| {
+                        s.notices
+                            .iter()
+                            .any(|n| n.key == vapor_proto::missions::PROGRESS_REPORT)
+                    })
+                {
+                    self.state.mission_memory().refresh_checks(
+                        &self.state,
+                        &self.db()?,
+                        &mut known.managed.mission,
+                        clock.now,
+                    );
+                    step = rule(known.view(clock));
+                }
+                step.map(|next| self.store(&known, next, clock)).transpose()
             });
             match stored {
                 Ok(None) => return false,
@@ -644,6 +679,38 @@ impl Desk {
 
     pub(super) fn carry_out(&self, task: &Task, clock: Clock) -> News {
         match task {
+            Task::PollRun {
+                mission,
+                revision,
+                run,
+            } => {
+                let Ok(Some(latest)) = self.db().and_then(|db| db.managed_mission(mission)) else {
+                    return News::Again;
+                };
+                if latest.mission.status != Status::Active
+                    || latest.mission.revision != *revision
+                    || !Manager::decode(&latest.manager).is_ok_and(|m| !m.expired(self.hands.now()))
+                {
+                    return News::Nothing;
+                }
+                let result = match vapor_core::monitors::parse_github_run_target(run) {
+                    Ok(vapor_proto::monitors::MonitorTarget::GithubRun {
+                        host,
+                        repo,
+                        run_id,
+                        ..
+                    }) if host.is_empty() => self.hands.poll_run(&repo, run_id),
+                    _ => vapor_core::monitors::GithubRunObservation::Error(
+                        "Invalid workflow run.".into(),
+                    ),
+                };
+                News::Observed {
+                    mission: mission.clone(),
+                    revision: *revision,
+                    run: run.clone(),
+                    result,
+                }
+            }
             Task::InspectChecks(id) => {
                 let Ok(db) = self.db() else {
                     return News::Again;
@@ -738,7 +805,7 @@ impl Desk {
                 key,
                 worker,
                 session,
-            } => match self.worker(mission, worker) {
+            } => match self.worker(mission, worker, clock) {
                 Ok(Some((mission, worker))) if worker.key == *key && worker.session == *session => {
                     if mission.folder != folder.0 {
                         return News::Again;
@@ -775,7 +842,7 @@ impl Desk {
                     // A checkout can take minutes. The person may have stopped
                     // this worker or queued a different opening meanwhile.
                     if copy.is_some() {
-                        match self.worker(&mission.id, &worker.name) {
+                        match self.worker(&mission.id, &worker.name, clock) {
                             Ok(Some((m, w)))
                                 if m.folder == mission.folder
                                     && w.key == *key
@@ -849,18 +916,43 @@ impl Desk {
             && mission_receipts::runs(&self.state.effective_home_dir(), session)
     }
 
-    fn worker(&self, mission: &str, name: &str) -> Result<Option<(MissionRecord, Worker)>, String> {
+    fn worker(
+        &self,
+        mission: &str,
+        name: &str,
+        clock: Clock,
+    ) -> Result<Option<(MissionRecord, Worker)>, String> {
         let Some(managed) = self.db()?.managed_mission(mission)? else {
             return Ok(None);
         };
         if managed.mission.status != Status::Active {
             return Ok(None);
         }
-        let workers = Manager::decode(&managed.manager)?.workers;
-        let worker = workers.into_iter().find(|worker| {
+        let manager = Manager::decode(&managed.manager)?;
+        let Some(worker) = manager.workers.iter().find(|worker| {
             worker.name == name && matches!(worker.stage, Stage::Opening { asked: false, .. })
-        });
-        Ok(worker.map(|worker| (managed.mission, worker)))
+        }) else {
+            return Ok(None);
+        };
+        // [missions.limit] Count receipts again after checkout. Rex can have
+        // started this pane before the daemon saved its reply. Recover the
+        // same key in that case, even while new openings have to wait.
+        if manager.blocks_assignments(clock.now) {
+            return Ok(None);
+        }
+        if manager.fuel_held(
+            managed.mission.limit,
+            self.state.used().of(mission).week,
+            clock.now,
+        ) {
+            let current = worker
+                .observed_session()
+                .and_then(|id| self.state.get_task(id));
+            if current.is_none_or(|task| ended(&task).is_some()) {
+                return Ok(None);
+            }
+        }
+        Ok(Some((managed.mission, worker.clone())))
     }
 
     fn open(
@@ -1009,6 +1101,27 @@ impl Desk {
             &mut known.managed.mission,
             clock.now,
         );
+        // [missions.turn] Only a successful begin stores this import. A
+        // concurrent edit invalidates the whole turn, including its history.
+        if !known.manager.history_loaded {
+            let mission = &known.managed.mission;
+            if known.manager.decisions.is_empty() && turn.read > 1 {
+                let prior = db.mission_prior_answers(&mission.id, turn.read)?;
+                known.manager.decisions = prior
+                    .iter()
+                    .filter_map(|(q, answer)| {
+                        vapor_core::missions::recovery::Decision::restore(
+                            mission,
+                            &q.key,
+                            &q.question,
+                            &q.choices,
+                            answer,
+                        )
+                    })
+                    .collect();
+            }
+            known.manager.history_loaded = true;
+        }
         let (mission, manager) = (&known.managed.mission, &known.manager);
         let home = self.state.effective_home_dir();
 
@@ -1072,9 +1185,7 @@ impl Desk {
         // Save the charge against the same mission revision as the prompt.
         let repairs = if turn.repair { manager.repairs } else { 0 };
         known.seen.room = self.hands.room(manager, repairs, clock.now);
-        let Some(step) = known.view(clock).begin(turn.id) else {
-            return Ok(None);
-        };
+
         let login = self.hands.logins().into_iter().find(|l| l.id == turn.login);
         let Some(login) = login.filter(|l| {
             crate::trail::local_ready(l, self.state.host_id(), clock.now)
@@ -1084,8 +1195,25 @@ impl Desk {
         };
         let offer = model_cache::offer(&home, &turn.login, turn.model);
         let offer = offer.ok_or_else(|| format!("This login has no {}.", turn.model.name()))?;
-        let start = manager_start(&wish, shown.choices.quality, &offer, repairs);
-        if stop.load(Ordering::Relaxed) || !self.store(known, step, clock)? {
+        let start = if manager.wake.judging {
+            Started::new(
+                turn.model,
+                Some(manager.plan.judge_effort.unwrap_or(Effort::Low)),
+            )
+        } else {
+            manager_start(&wish, shown.choices.quality, &offer, repairs)
+        };
+        let clock = Clock {
+            now: self.hands.now(),
+            ..clock
+        };
+        let Some(step) = known.view(clock).begin(turn.id) else {
+            return Ok(None);
+        };
+        if stop.load(Ordering::Relaxed)
+            || !self.store(known, step, clock)?
+            || manager.expired(self.hands.now())
+        {
             return Ok(None);
         }
         self.hands
@@ -1106,6 +1234,16 @@ impl Desk {
     pub(super) fn hear(&self, news: News, clock: Clock) {
         match news {
             News::Nothing | News::Again => {}
+            News::Observed {
+                mission,
+                revision,
+                run,
+                result,
+            } => {
+                self.changes(&mission, clock, false, |view| {
+                    view.observed(revision, &run, &result)
+                });
+            }
             News::Pane { mission, key, pane } => {
                 self.changes(&mission, clock, false, |view| {
                     let mut step = view.opened(&key, pane.clone())?;
