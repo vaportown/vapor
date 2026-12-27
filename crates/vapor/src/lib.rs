@@ -48,6 +48,7 @@ mod telemetry;
 pub mod title;
 pub mod trail;
 pub mod update_cli;
+mod work;
 
 pub use client::{DaemonEndpoint, LocalPoolStore, VaporClient};
 pub use doctor::{DoctorReport, collect_doctor_report, format_doctor_report};

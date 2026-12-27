@@ -8,7 +8,7 @@ from home import Miss, choice, comes
 from journeys import journey
 
 
-@journey("sessions.count", "sessions.filter", "sessions.search", "sessions.rex-untouched", "sessions.open", limit=200)
+@journey("sessions.count", "sessions.search", "sessions.rex-untouched", "sessions.open", limit=200)
 def in_the_list(home):
     """Two sessions are done and one works, beside a group of the person's own."""
     home.login("claude")

@@ -1982,3 +1982,143 @@ fn concurrent_replay_rolls_back_completion_and_the_notice() {
     assert!(db.mission_record(&m.id).unwrap().unwrap().done);
     assert_eq!(open_questions(&db).len(), 1);
 }
+
+// [work.request] Ownership and the manager log move atomically. Even a
+// writer that predates work must respect the completion and folder guards.
+#[test]
+fn open_work_blocks_completion_and_moves_until_transfer_commits() {
+    use vapor_proto::work::{Edit, Subject};
+    let db = store();
+    let a = start(&db, "a");
+    let b = start(&db, "b");
+    let author = Subject::Mission(a.id.clone());
+    let create = || {
+        db.work_start(
+            &author, "git:/app", "key", "Upload", "Inspect", NOW, &a.folder,
+        )
+        .unwrap()
+    };
+    let item = create();
+    assert_eq!(item, create());
+    let current = db.mission_record(&a.id).unwrap().unwrap();
+    assert_eq!(current.last_line, a.last_line + 1);
+    assert!(db.mission_has_open_work(&a.id).unwrap());
+    assert!(!db.step_mission(HOST, &step(&a), NOW).unwrap());
+    let mut finish = step(&current);
+    finish.done = true;
+    assert!(!db.step_mission(HOST, &finish, NOW).unwrap());
+    for sql in [
+        "UPDATE missions SET done=1 WHERE id=?1",
+        "UPDATE missions SET folder='/other' WHERE id=?1",
+    ] {
+        assert!(
+            db.write_missions(|conn| conn.execute(sql, &[a.id.as_str().into()]))
+                .is_err()
+        );
+    }
+    let transfer = |id: &str| {
+        let to = Subject::Mission(id.to_owned());
+        db.work_change(
+            item.id,
+            item.revision,
+            "person",
+            &Edit::Transfer { to: to.clone() },
+            NOW,
+            None,
+            Some(&b.folder),
+            |r| {
+                r.owner = to;
+                Ok(())
+            },
+        )
+    };
+    assert!(transfer("missing").is_err());
+    assert_eq!(db.mission_record(&a.id).unwrap().unwrap(), current);
+    assert_eq!(db.work_get(item.id).unwrap(), item);
+    assert!(db.work_history(item.id, item.revision).unwrap().is_empty());
+    db.set_mission(HOST, &b.id, MissionAct::Pause, NOW).unwrap();
+    let moved = transfer(&b.id).unwrap();
+    assert_eq!(transfer(&b.id).unwrap(), moved);
+    assert_eq!(
+        db.mission_record(&b.id).unwrap().unwrap().status,
+        Status::Paused
+    );
+    assert!(db.mission_has_open_work(&b.id).unwrap());
+    assert!(!db.mission_has_open_work(&a.id).unwrap());
+    assert!(!db.step_mission(HOST, &finish, NOW).unwrap());
+    let fresh = db.mission_record(&a.id).unwrap().unwrap();
+    assert_eq!(fresh.last_line, current.last_line + 1);
+    let mut done = step(&fresh);
+    done.done = true;
+    assert!(db.step_mission(HOST, &done, NOW).unwrap());
+    db.work_start(
+        &author, "git:/app", "second", "Inspect", "Check", NOW, &a.folder,
+    )
+    .unwrap();
+    assert!(!db.mission_record(&a.id).unwrap().unwrap().done);
+}
+
+// [work.request] A mission can change folders between the daemon's project
+// lookup and a start or transfer. Neither write may bind to the new folder.
+#[test]
+fn a_moved_destination_rejects_both_start_and_transfer() {
+    use vapor_proto::work;
+    let db = store();
+    let original = start(&db, "a");
+    let to = work::Subject::Mission(original.id.clone());
+    let item = db
+        .work_start(
+            &work::Subject::Session("one".into()),
+            "git:/app",
+            "a",
+            "Upload",
+            "Inspect",
+            NOW,
+            "/app",
+        )
+        .unwrap();
+    let moved = db
+        .edit_mission(
+            &original.id,
+            &Edit {
+                folder: Some("/other".into()),
+                ..Edit::default()
+            },
+            Author::Person,
+            None,
+            NOW,
+        )
+        .unwrap();
+    assert!(
+        db.work_start(
+            &to,
+            "git:/app",
+            "b",
+            "Upload",
+            "Inspect",
+            NOW,
+            &original.folder
+        )
+        .is_err()
+    );
+    let edit = work::Edit::Transfer { to: to.clone() };
+    assert!(
+        db.work_change(
+            item.id,
+            item.revision,
+            "person",
+            &edit,
+            NOW,
+            None,
+            Some(&original.folder),
+            |r| {
+                r.owner = to.clone();
+                Ok(())
+            }
+        )
+        .is_err()
+    );
+    assert_eq!(db.work_list(None).unwrap(), [item]);
+    assert!(db.work_list(Some(&to)).unwrap().is_empty());
+    assert_eq!(db.mission_record(&original.id).unwrap(), Some(moved));
+}

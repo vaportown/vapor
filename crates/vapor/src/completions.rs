@@ -422,6 +422,15 @@ pub const COMMANDS: &[CommandSpec] = &[
         subcommands: &["status", "key", "open", "recovery"],
         flags: &["--continue", "-h", "--help"],
     },
+    CommandSpec {
+        name: "work",
+        description: "Follow a request in a session or mission",
+        subcommands: &[
+            "list", "show", "start", "progress", "wait", "target", "review", "rely", "require",
+            "hold", "release", "transfer", "pending", "resolve", "finish", "cancel",
+        ],
+        flags: &["--session", "--mission", "--json", "--none", "-h", "--help"],
+    },
     FIELD,
     CommandSpec {
         name: "board",

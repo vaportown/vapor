@@ -7,11 +7,13 @@ use crate::dictation::Taps;
 use crate::screen::panels::OPEN;
 use crate::view::Tap;
 use vapor_proto::home::{Moment, MomentKind};
+use vapor_proto::work::{Card, Subject};
 
 /// Wrap once per width and update. Each keystroke visits only the visible rows.
 #[derive(Default)]
 pub(super) struct Cache {
     stamp: Option<(u64, u64, Page, u16)>,
+    work: Vec<Card>,
     rows: Vec<(Tone, String)>,
 }
 
@@ -45,9 +47,16 @@ impl Cache {
             _ => home.version,
         };
         let stamp = (version, recent.map_or(0, |r| r.seq), page, cx.width);
-        if self.stamp == Some(stamp) {
+        // A review or handoff can arrive without a new line in the conversation.
+        let work = home.work.iter().filter(|card| {
+            page != Page::History
+                && matches!(&card.owner, Subject::Session(id) if id == &session.id)
+        });
+        if self.stamp == Some(stamp) && self.work.iter().eq(work.clone()) {
             return;
         }
+        self.work.clear();
+        self.work.extend(work.cloned());
         self.stamp = Some(stamp);
         self.rows.clear();
         let width = usize::from(cx.width).saturating_sub(1);
@@ -74,6 +83,10 @@ impl Cache {
                         self.words(status(session), &tiles::doing(session, home, cx), width);
                     }
                 }
+                // Requests stay first. The activity tab has room for every detail.
+                let tab = if cx.width < 35 { "Log" } else { "Activity" };
+                self.rows
+                    .extend(crate::work::summary(&self.work, width, tab));
                 let start = asked.max(said).map_or(0, |i| i + 1);
                 if let Some(update) = moments[start..]
                     .iter()
@@ -132,6 +145,7 @@ impl Cache {
                 }
             }
             Page::Activity => {
+                self.rows.extend(crate::work::details(&self.work, width));
                 for m in moments.iter().rev() {
                     let label = match m.kind {
                         MomentKind::Said | MomentKind::Asked => continue,

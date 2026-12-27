@@ -1231,4 +1231,4 @@ pub(crate) async fn save_summaries(state: &DaemonState, readers: Option<SummaryR
 
 #[cfg(test)]
 #[path = "sessions_tests.rs"]
-pub(super) mod tests;
+pub(crate) mod tests;

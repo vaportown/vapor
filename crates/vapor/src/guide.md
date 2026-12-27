@@ -16,6 +16,24 @@ Vapor started this session. A harness is one AI subscription set up on this mach
 
 Interrupt only for what blocks your work: a sign-in, a decision, or an approval. Keep working where you can while you wait, and ask your questions together.
 
+## Pick up a request after a wait
+
+Answer ordinary questions directly. For a review, wait, or handoff, run `vapor work`. Reuse the request if you find it. A mission chat or worker acts for its mission by default. Add `--session ID` with your own task ID for separate session work.
+
+1. Start a request with `vapor work start upload.retry "Prevent duplicate uploads" "Reproduce a lost reply"`. Use a lowercase key like a Field topic. Leave out credentials and private text.
+2. Use the returned ID and revision in each edit. For example, `vapor work wait 8 1 "Waiting for CI" "Test a second timeout"` names what can proceed independently. Use `vapor work progress 8 2 "Compare the results"` when the wait ends.
+3. Run `vapor work show 8` for blockers, required checks, and the latest 32 edits. Add the oldest revision you read to see earlier edits, as in `vapor work show 8 12`. Add `--json` for scripts. After a lost reply, repeat the same Vapor command from the same session. If the revision changed, read again before editing.
+
+Run `vapor work --help` for the forms. Use only the steps that apply.
+
+- Assign an independent review with `vapor work target ID REV HEAD REVIEWER`. Give the full commit ID and another running session's task ID from `vapor sessions` in the same project. Share the request ID in the assignment or with `vapor msg send REVIEWER "Review work ID, then report the verdict" --expect-reply`. Assigning the review leaves the session asleep. To require a landing result, first run `vapor land --no-merge` from the authoring session. Append its exact URL to `target`. Vapor uses the last local observation. Verify the remote head separately.
+- As the assigned reviewer, run `vapor work show ID` and inspect the commit. You see the review without the owner's history. Report `vapor work review ID REV HEAD changes "Retry sends twice"` or use `pass` with what you verified. The owner can update the commit for another review. Only the person can change the reviewer or URL.
+- Use `vapor work rely ID REV upload.retry 15` with the exact Field topic and decision number. Read any replacement before relying on it. A required Field check needs the person's replay.
+- Before a push whose reply could be lost, record `vapor work pending ID REV push.fix "Push the reviewed fix"`. Check the remote before any retry. Use `vapor work resolve ID REV push.fix "Remote head matched"` only with evidence. An unknown outcome survives transfer and prevents cancellation.
+- Record the result with `vapor work finish ID REV "One upload after two timeouts"` when the request is met. Open requests block mission completion. Tracking work grants no permission to act or merge.
+
+From their own terminal, the person can list across sessions and missions. They use `--session ID` or `--mission ID` to start or narrow a request. Only they can transfer it within the project, change required checks, or place or release a hold. Release grants no new permission. Leave `cancel` to the person for requests with a hold, review, Field decision, or required check.
+
 ## Make a session or mission view
 
 Show a comparison or a list of choices beside the work that produced it. Try `vapor view sample | vapor view preview --json` or `vapor view sample choices | vapor view preview --size 40x24 --size 144x40`. Both commands work offline. `vapor view inspect` prints the authoring limits, examples, and update rules as JSON. The preview shows the most space the panel can take on the board. Run `vapor view preview --conversation < view.json` for the session reader. A full pane can leave only a link. The person can open every row in the reader.
@@ -117,7 +135,7 @@ Before you edit a file alongside another agent, run `vapor field find --file src
 
 - `vapor field ask "When should uploads retry?" --file src/upload.rs --json` suggests up to three current decisions. Check the source against this branch. If none answers the question, leave it open. Use `find` to check notes and chapters.
 - `vapor field find "retry" --since 2026-01-01 --json` searches records and chapter summaries. Use `--topic upload.retry` for one topic. Add `--history` for replaced decisions and past work, or `--until 2026-02-01` for the board before that date.
-- In a Git project with `.vapor/checks.json`, `vapor field checks --file src/upload.rs` lists the behavior, failure example, control, and exact test names. Use `vapor field checks ID --history` to compare results. Use `--review` for a pull request summary and inspect the commit IDs before sharing it. Read `vapor field replay ID -- COMMAND` as code to review before running it. A session replay is advisory. Only a terminal outside a session can report a pass for a mission. A changed revision, replaced decision, or changed definition needs another replay.
+- In a Git project with `.vapor/checks.json`, `vapor field checks --file src/upload.rs` lists the behavior, failure example, control, and exact test names. Inspection flags the latest attempt from another revision or worktree and counts missions and open requests that require the check. Coordinate before replaying. Starting a replay supersedes the previous attempt even if the new run stops early. Use `vapor field checks ID --history` to compare results. Use `--review` for a pull request summary and inspect the commit IDs before sharing it. Read `vapor field replay ID -- COMMAND` as code to review before running it. A session replay is advisory. Only the person using `vapor field` outside a session can satisfy a required check. A changed revision, replaced decision, or changed definition needs another replay.
 - `vapor field note upload.retry "The lock was held." --file src/upload.rs` shares a finding. Cite a chapter with `--source` and its `ch-` ID, or give an HTTPS link without a query string. Field stores the reference. Keep private material out of records.
 - `vapor field decide upload.retry "When should uploads retry? Wait for the lock." --file src/upload.rs` records a decision under your session ID. Start with the question another session might ask. Save approved choices as decisions and observations as notes. Read the current decision before replacing it with `--replaces NUMBER`. Only the person can replace a decision they wrote. Records convey no permission to act.
 - `vapor field work upload.test "Test the delay." --file src/upload.rs` reserves that path for an hour. Run `vapor field done NUMBER` when you finish. A reservation coordinates sessions without locking files.
