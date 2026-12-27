@@ -355,9 +355,18 @@ pub(crate) fn base_title(task: &TaskRecord) -> String {
 /// The words that a title was made from, and the conversation they are in.
 #[derive(Clone, Copy)]
 pub(crate) enum TitleFrom<'a> {
-    Chapter(&'a str),
+    /// The revision of the turn that opened the chapter stays put as the chapter grows.
+    Chapter { source: &'a str, first: u64 },
     /// The first request of a session that a person started.
     Request(&'a str),
+    /// A client may supply a title before its conversation is known.
+    Client(Option<&'a str>),
+}
+
+pub(crate) fn named_by_chapter(task: &TaskRecord, source: &str, first: u64) -> bool {
+    task.facets
+        .get(DaemonState::CHAPTER_TITLE)
+        .is_some_and(|saved| saved["source"] == source && saved["first"] == first)
 }
 
 /// The conversation whose first request gave the session the title that it has.
@@ -367,18 +376,42 @@ fn named_by_request(task: &TaskRecord) -> Option<&str> {
     source.filter(|_| saved["request"] == task.title.as_str())
 }
 
-/// A better name for a session that still has its first title: what its client wrote on the
-/// terminal, or the start of its prompt. A session that has a name keeps it, unless that is the
-/// start of its first request. The client's title says more.
+/// A client may improve the provisional title until a chapter names the session.
 fn first_name(task: &TaskRecord, terminal_title: Option<&str>) -> Option<String> {
+    if task.facets.contains_key(rex_panes::NAMED)
+        || vapor_proto::missions::mission_of(task).is_some()
+        || (task.facets.contains_key(DaemonState::CHAPTER_TITLE)
+            && named_by_request(task).is_none())
+    {
+        return None;
+    }
+    // Dispatch already named the session. Activity reports can arrive many times
+    // per second, and the prompt can be much longer than its title.
+    if terminal_title.is_none()
+        && (task.prompt.is_empty()
+            || (task.origin == TaskOrigin::Dispatch && !task.title.trim().is_empty()))
+    {
+        return None;
+    }
     let named = !task.title.trim().is_empty() && task.title != base_title(task);
     if named && named_by_request(task).is_none() {
         return None;
     }
+    // A hand-started OpenCode session sends the shortened request through the
+    // title event. It has no transcript fallback if that request ends in an ellipsis.
+    let (terminal_title, prompt) = match terminal_title {
+        Some(draft)
+            if task.origin == TaskOrigin::Terminal
+                && crate::home::sessions::client(task) == vapor_proto::home::Client::OpenCode =>
+        {
+            (None, draft)
+        }
+        _ => (terminal_title, task.prompt.as_str()),
+    };
     builtin_session_name(&NameSignals {
         terminal_title: terminal_title.map(str::to_owned),
         // Rex shows the title, and a prompt may begin with a key or a password.
-        prompt: vapor_search::history::scrub(&task.prompt),
+        prompt: vapor_search::history::scrub(prompt),
         cwd: task.cwd.clone(),
         ..NameSignals::default()
     })
@@ -1362,8 +1395,9 @@ impl DaemonState {
             // Forgetting the first request takes back a title that came after it, too.
             let source = named_by_request(task).map(str::to_owned);
             spawn_background(async move {
-                let from = source.as_deref().map(TitleFrom::Chapter);
-                state.retitle_from(&id, &old, title, from).await
+                let _guard = state.home_kept().titles.lock().await;
+                let from = TitleFrom::Client(source.as_deref());
+                state.retitle_from(&id, &old, title, Some(from)).await
             });
         } else if terminal_title.is_none() {
             crate::home::sessions::name(self, task);
@@ -1375,7 +1409,7 @@ impl DaemonState {
         self.retitle_from(id, old, title, None).await
     }
 
-    const CHAPTER_TITLE: &str = "vapor.chapter_title";
+    pub(crate) const CHAPTER_TITLE: &str = "vapor.chapter_title";
 
     pub(crate) async fn retitle_from(
         &self,
@@ -1393,25 +1427,41 @@ impl DaemonState {
             };
             if let Some(from) = from {
                 // Rex can record a person's choice without changing the title text.
-                if task.facets.contains_key(rex_panes::NAMED) {
+                if task.facets.contains_key(rex_panes::NAMED)
+                    || vapor_proto::missions::mission_of(&task).is_some()
+                {
                     return false;
                 }
-                // A later turn can revise the same chapter many times. Save the
-                // name before the first revision, never another generated title.
-                let previous = match task.facets.get(Self::CHAPTER_TITLE) {
-                    Some(saved) if saved["generated"] != old => return false,
-                    Some(saved) => saved["previous"].as_str().unwrap_or(old),
-                    None => old,
+                // A delayed client or request can match the text of a chapter exactly.
+                // Check what named the session as well as what the title says.
+                let saved = task.facets.get(Self::CHAPTER_TITLE);
+                let allowed = match from {
+                    TitleFrom::Chapter { source, first } => !named_by_chapter(&task, source, first),
+                    TitleFrom::Client(Some(source)) => {
+                        named_by_request(&task) == Some(source)
+                            && crate::home::sessions::current_source(&task, source)
+                    }
+                    TitleFrom::Request(source) => {
+                        saved.is_none() && crate::home::sessions::current_source(&task, source)
+                    }
+                    TitleFrom::Client(None) => saved.is_none(),
                 };
-                let (source, request) = match from {
-                    TitleFrom::Chapter(source) => (source, None),
-                    TitleFrom::Request(source) => (source, Some(&title)),
+                if !allowed || saved.is_some_and(|s| s["generated"] != old) {
+                    return false;
+                }
+                let previous = saved.and_then(|s| s["previous"].as_str()).unwrap_or(old);
+                let (source, request, first) = match from {
+                    TitleFrom::Chapter { source, first } => (Some(source), None, Some(first)),
+                    TitleFrom::Request(source) => (Some(source), Some(&title), None),
+                    TitleFrom::Client(source) => (source, None, None),
                 };
-                let saved = serde_json::json!({
-                    "source": source, "previous": previous, "generated": title,
-                    "request": request,
-                });
-                task.facets.insert(Self::CHAPTER_TITLE.into(), saved);
+                if let Some(source) = source {
+                    let saved = serde_json::json!({
+                        "source": source, "previous": previous, "generated": title,
+                        "request": request, "first": first,
+                    });
+                    task.facets.insert(Self::CHAPTER_TITLE.into(), saved);
+                }
             }
             task.title = title;
             tasks.upsert(task.clone());
@@ -1444,6 +1494,11 @@ impl DaemonState {
                 }
                 let mut task = task.clone();
                 task.facets.remove(Self::CHAPTER_TITLE);
+                if task.facets.contains_key(rex_panes::LABEL) {
+                    let known = rex_panes::given_labels(&task);
+                    task.facets
+                        .insert(rex_panes::LABEL.into(), serde_json::json!(known));
+                }
                 if !task.facets.contains_key(rex_panes::NAMED)
                     && saved["generated"] == task.title
                     && let Some(previous) = saved["previous"].as_str()

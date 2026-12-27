@@ -10,8 +10,8 @@ use super::actions::{self, Started};
 use super::{No, Reply};
 use crate::approvals::checked_out_branch;
 use crate::rex_link::{self, Layout, Pane};
-use crate::state::rex_panes::NAMED;
-use crate::state::{DaemonState, TitleFrom, base_title};
+use crate::state::rex_panes::{NAMED, chosen_label};
+use crate::state::{DaemonState, TitleFrom, base_title, named_by_chapter};
 use crate::trail::trail_session_id;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
@@ -285,32 +285,66 @@ pub(crate) fn title(state: &DaemonState, task: &TaskRecord) -> String {
     Panes::of(rex_link::layout(state).as_deref()).title(task)
 }
 
+/// A worker can stop between committing the summary and saving the session title.
+/// Check both on its next visit. Reuse the screen's verified turns, but never
+/// advance from a stale read. The writer verifies the whole prefix before publishing.
+pub(crate) async fn summarized_turns(state: &DaemonState, id: &str, source: &str) -> Option<usize> {
+    let (reader, session) = (state.clone(), source.to_owned());
+    let lane = crate::blocking::run(move || {
+        let mut shelf = lock(&reader.home_kept().shelf);
+        shelf.check(&reader);
+        let lane = shelf.lane(&reader.host_id().0, &session);
+        shelf.current(&session).then_some(lane)
+    })
+    .await
+    .ok()??;
+    if let Some(chapter) = lane.chapters.last()
+        && is_written(&chapter.title)
+        && state.with_approval_task(id, |task| {
+            !named_by_chapter(task, source, chapter.first)
+                && !task.facets.contains_key(NAMED)
+                && mission_of(task).is_none()
+                && current_source(task, source)
+        }) == Some(true)
+    {
+        refresh_title(state, id).await;
+    }
+    Some(lane.turns)
+}
+
 pub(crate) async fn summarized(state: &DaemonState, id: &str) {
-    let _guard = state.home_kept().titles.lock().await;
     let ended = |task: TaskRecord| state_of(&task) == SessionState::Closed;
     if state.get_task(id).is_some_and(ended) {
         rewritten(state);
     } else {
         super::touch(state);
     }
+    refresh_title(state, id).await;
+}
+
+async fn refresh_title(state: &DaemonState, id: &str) {
+    let _guard = state.home_kept().titles.lock().await;
     let (reader, record) = (state.clone(), id.to_owned());
     let titles = crate::blocking::run(move || {
         let layout = rex_link::layout(&reader);
         chapter_title(&reader, layout.as_deref(), &record)
     });
-    if let Ok(Some((source, old, new))) = titles.await {
-        let from = TitleFrom::Chapter(&source);
-        state.retitle_from(id, &old, new, Some(from)).await;
+    if let Ok(Some(title)) = titles.await {
+        let from = TitleFrom::Chapter {
+            source: &title.source,
+            first: title.first,
+        };
+        state
+            .retitle_from(id, &title.old, title.new, Some(from))
+            .await;
     }
 }
-
-/// How long a client may take to write down the request that it works on.
-const WRITTEN: Duration = Duration::from_secs(2);
 
 /// Whether a session that a person started is still called like its folder.
 fn is_unnamed(task: &TaskRecord) -> bool {
     task.origin == TaskOrigin::Terminal
         && task.title == base_title(task)
+        && !task.facets.contains_key(DaemonState::CHAPTER_TITLE)
         && !task.facets.contains_key(NAMED)
         && mission_of(task).is_none()
 }
@@ -319,21 +353,36 @@ fn is_unnamed(task: &TaskRecord) -> bool {
 /// record is read when the session begins to work, to wait, or to rest, and when it ends. One
 /// that ends without any request goes, because there is nothing to reopen.
 pub(crate) fn name(state: &DaemonState, task: &TaskRecord) {
-    let Some(source) = conversation(task).filter(|_| is_unnamed(task)) else {
+    if !is_unnamed(task) {
+        return;
+    }
+    let Some(source) = conversation(task) else {
         return;
     };
     let now = (state_of(task), source);
     let ended = now.0 == SessionState::Closed;
     let mut looked = lock(&state.home_kept().looked);
-    if looked.insert(task.id.clone(), now.clone()) == Some(now) {
+    if looked.get(&task.id) == Some(&now) {
         return;
     }
+    looked.insert(task.id.clone(), now.clone());
     drop(looked);
     let (state, id) = (state.clone(), task.id.clone());
     crate::spawn_background(async move {
-        for wait in [Duration::ZERO, WRITTEN] {
-            tokio::time::sleep(wait).await;
+        // The client often writes its first request just after it reports work.
+        // Allow for a slow write, without polling an idle terminal.
+        let offsets: &[u64] = match now.0 {
+            SessionState::Working => &[0, 250, 2_000, 6_000],
+            SessionState::Closed => &[0],
+            _ => &[0, 2_000],
+        };
+        let start = tokio::time::Instant::now();
+        for &ms in offsets {
+            tokio::time::sleep_until(start + Duration::from_millis(ms)).await;
             let _guard = state.home_kept().titles.lock().await;
+            if lock(&state.home_kept().looked).get(&id) != Some(&now) {
+                return;
+            }
             let (reader, record) = (state.clone(), id.clone());
             let read = crate::blocking::run(move || first_request(&reader, &record)).await;
             if let Ok(Some((source, old, new))) = read {
@@ -371,7 +420,7 @@ fn first_request(state: &DaemonState, id: &str) -> Option<(String, String, Strin
             return None;
         }
     }
-    let words = super::recent::first_request(state, id)?;
+    let words = super::recent::first_request(state, id, &source)?;
     let words = history::scrub(&words);
     // `@` names a file here, and not a project.
     let title = title_from_intent(words.trim_start().trim_start_matches('@'))?;
@@ -426,16 +475,19 @@ fn better_title(
     layout: Option<&Layout>,
     id: &str,
 ) -> Option<(String, String)> {
-    chapter_title(state, layout, id).map(|(_, old, new)| (old, new))
+    chapter_title(state, layout, id).map(|title| (title.old, title.new))
 }
 
-/// The title follows the first written chapter until a second one starts. Keep the
-/// conversation that supplied it, even if the session has already moved on.
-fn chapter_title(
-    state: &DaemonState,
-    layout: Option<&Layout>,
-    id: &str,
-) -> Option<(String, String, String)> {
+struct ChapterTitle {
+    source: String,
+    first: u64,
+    old: String,
+    new: String,
+}
+
+/// Name the session once per chapter. Follow the work across client switches, even
+/// when a summary from an earlier conversation arrives last.
+fn chapter_title(state: &DaemonState, layout: Option<&Layout>, id: &str) -> Option<ChapterTitle> {
     let task = state.get_task(id).filter(|task| is_here(state, task))?;
     // A mission names its own sessions, and a person may name a pane in Rex.
     let named = task.facets.contains_key(NAMED) || Panes::of(layout).named(&task).is_some();
@@ -447,23 +499,30 @@ fn chapter_title(
     let mut shelf = lock(&kept.shelf);
     shelf.check(state);
     shelf.index.as_ref()?;
-    let mut first = None;
+    let mut newest = None;
     for source in talks {
         let lane = shelf.lane(&state.host_id().0, &source);
         if !shelf.current(&source) {
             return None;
         }
-        for chapter in &lane.chapters {
-            if is_written(&chapter.title) {
-                if first.is_some() {
-                    return None;
-                }
-                first = Some((source.clone(), chapter.title.clone()));
-            }
+        if let Some(chapter) = lane.chapters.last()
+            && is_written(&chapter.title)
+            && newest
+                .as_ref()
+                .is_none_or(|(at, _, _)| chapter.opened >= *at)
+        {
+            newest = Some((chapter.opened, source, lane));
         }
     }
-    let (source, new) = first?;
-    (new != task.title).then_some((source, task.title, new))
+    let (_, source, lane) = newest?;
+    let chapter = lane.chapters.last()?;
+    // Record the boundary even when the model chose the provisional title.
+    (!named_by_chapter(&task, &source, chapter.first)).then(|| ChapterTitle {
+        source,
+        first: chapter.first,
+        old: task.title,
+        new: chapter.title.clone(),
+    })
 }
 
 /// Remembers when a session began to work, to wait, or to rest. It may have changed its
@@ -540,7 +599,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub(crate) struct Kept {
     /// A title read just before a withdrawal must not land after it. Only what changes a title
     /// here and a withdrawal take this lock, never the model call or the feed.
-    titles: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) titles: Arc<tokio::sync::Mutex<()>>,
     since: Mutex<HashMap<String, (SessionState, Secs)>>,
     /// What each session did, and in which conversation, when its first request was looked for.
     looked: Mutex<HashMap<String, (SessionState, String)>>,
@@ -743,6 +802,7 @@ impl Shelf {
 /// What was written about one conversation.
 #[derive(Default)]
 struct Lane {
+    turns: usize,
     chapters: Vec<Written>,
     /// When the newest turn started, and what it did in one line.
     newest: (Secs, String),
@@ -750,6 +810,9 @@ struct Lane {
 
 struct Written {
     source: String,
+    /// The first digest revision and start time identify and order chapters.
+    first: u64,
+    opened: Secs,
     title: String,
     summary: String,
     /// When its last turn started.
@@ -763,9 +826,16 @@ fn is_written(text: &str) -> bool {
 
 impl Lane {
     fn of(conversation: &str, turns: Vec<DigestTurn>) -> Self {
-        let mut lane = Self::default();
+        let mut lane = Self {
+            turns: turns.len(),
+            ..Self::default()
+        };
         let mut turns = turns.into_iter().peekable();
+        let mut opening = (0, 0);
         while let Some(mut turn) = turns.next() {
+            if turn.starts_chapter {
+                opening = (turn.revision, turn.started_at_secs);
+            }
             if is_written(&turn.short_turn) {
                 lane.newest = (turn.started_at_secs, std::mem::take(&mut turn.short_turn));
             }
@@ -782,6 +852,8 @@ impl Lane {
             let title = turn.chapter_title;
             lane.chapters.push(Written {
                 source,
+                first: opening.0,
+                opened: opening.1,
                 title: title
                     .or_else(|| title_from_intent(&turn.chapter_so_far))
                     .unwrap_or_default(),
@@ -867,8 +939,7 @@ impl<'a> Panes<'a> {
 
     /// The name that a person gave the session in Rex.
     fn named(&self, task: &TaskRecord) -> Option<&'a str> {
-        let name = self.pane(task)?.named.as_deref()?.trim();
-        (!name.is_empty()).then_some(name)
+        chosen_label(task, self.pane(task)?)
     }
 
     fn title(&self, task: &TaskRecord) -> String {
@@ -973,6 +1044,14 @@ pub(crate) fn state_of(task: &TaskRecord) -> SessionState {
 fn conversation(task: &TaskRecord) -> Option<String> {
     let native = task.facets.get(NATIVE_SESSION_FACET)?;
     trail_session_id(native["provider"].as_str()?, native["id"].as_str()?)
+}
+
+/// A switch can change the client before the next conversation is registered.
+pub(crate) fn current_source(task: &TaskRecord, source: &str) -> bool {
+    task.facets
+        .get(NATIVE_SESSION_FACET)
+        .is_some_and(|native| native["provider"] == task.provider.as_str())
+        && conversation(task).as_deref() == Some(source)
 }
 
 /// The client that a session runs.

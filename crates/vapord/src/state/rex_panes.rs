@@ -7,7 +7,7 @@
 use super::{DaemonState, PaneControl, TaskState};
 use crate::home::actions::{ended, opened_here};
 use crate::home::needs::lost;
-use crate::rex_link::{self, Layout, Shown};
+use crate::rex_link::{self, LabelId, Layout, Shown};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -31,7 +31,6 @@ pub(super) struct Presentation {
 }
 
 fn session_label(task: &TaskRecord) -> String {
-    // Chapter titles and reply excerpts stay inside the local reader.
     if !task.title.trim().is_empty() {
         task.title.clone()
     } else if !task.project.trim().is_empty() {
@@ -47,14 +46,28 @@ pub(crate) fn pane_label(task: &TaskRecord) -> String {
     rex_link::label(&tidy_title(&words).unwrap_or(words))
 }
 
-/// The labels that Vapor gave a session's pane and tab, the newest first.
-pub(crate) fn given_labels(task: &TaskRecord) -> Vec<String> {
+fn saved_labels(task: &TaskRecord) -> impl Iterator<Item = LabelId> {
     let known = task.facets.get(LABEL).and_then(|known| known.as_array());
-    let known = known.into_iter().flatten().filter_map(|one| one.as_str());
-    let mut labels = vec![pane_label(task)];
-    for label in known {
-        if !labels.iter().any(|known| known == label) {
-            labels.push(label.to_owned());
+    known.into_iter().flatten().filter_map(LabelId::read)
+}
+
+/// Rex can report a new pane before its session has the block ID. In that
+/// snapshot even Vapor's opening label looks like a name the person gave it.
+pub(crate) fn chosen_label<'a>(task: &TaskRecord, pane: &'a rex_link::Pane) -> Option<&'a str> {
+    let name = pane.named.as_deref()?.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let id = LabelId::of(name);
+    (!saved_labels(task).any(|saved| saved == id)).then_some(name)
+}
+
+/// The labels that Vapor gave a session's pane and tab, the newest first.
+pub(crate) fn given_labels(task: &TaskRecord) -> Vec<LabelId> {
+    let mut labels = vec![LabelId::of(&pane_label(task))];
+    for label in saved_labels(task) {
+        if !labels.contains(&label) {
+            labels.push(label);
         }
     }
     labels
@@ -163,8 +176,8 @@ impl DaemonState {
     pub(crate) fn pane_labels(
         &self,
         shown: &HashMap<String, Shown>,
-    ) -> HashMap<String, Vec<String>> {
-        let mut given: HashMap<String, Vec<String>> = HashMap::new();
+    ) -> HashMap<String, Vec<LabelId>> {
+        let mut given: HashMap<String, Vec<LabelId>> = HashMap::new();
         self.with_tasks(|tasks| {
             for task in tasks.records() {
                 if let Some(block) = &task.rex_block
@@ -234,11 +247,11 @@ impl DaemonState {
             }
             let gone = before.into_iter().flat_map(|before| &before.panes);
             for pane in gone.filter(|pane| now.pane(&pane.block).is_none()) {
-                let name = pane.named.as_deref().unwrap_or_default().trim();
                 let here = |task: &&TaskRecord| task.rex_block.as_ref() == Some(&pane.block);
                 let last = tasks.records().filter(here);
                 let last = last.max_by_key(|task| task.created_at_secs);
-                let Some(last) = last.filter(|_| !name.is_empty()) else {
+                let Some(last) = last else { continue };
+                let Some(name) = chosen_label(last, pane) else {
                     continue;
                 };
                 let at = changed.iter().position(|task| task.id == last.id);
@@ -561,10 +574,16 @@ mod tests {
 
         // It finds its own label again, also after a restart.
         let known = |id: &str| state.get_task(id).unwrap().facets[LABEL].clone();
-        assert_eq!(known("opened"), json!(["New title", "Old title"]));
-        assert_eq!(known("later"), json!(["New title", "Earlier work"]));
+        assert_eq!(
+            known("opened"),
+            json!(["New title", "Old title"].map(LabelId::of))
+        );
+        assert_eq!(
+            known("later"),
+            json!(["New title", "Earlier work"].map(LabelId::of))
+        );
 
-        let given = ["New title", "Old title", "Earlier work"].map(str::to_owned);
+        let given = ["New title", "Old title", "Earlier work"].map(LabelId::of);
         let done = |block: &str| {
             let shown = rex_link::shown(&state);
             shown[block].relabel("New title".into(), &given).is_none()

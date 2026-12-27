@@ -584,7 +584,10 @@ mod tests {
                     title: format!("Zircon chapter {turn}"),
                     summary: "Reviewed both editions.".into(),
                 },
-                finalized: None,
+                finalized: (turn == 2).then(|| history::ChapterText {
+                    title: "Zircon review".into(),
+                    summary: "Reviewed the first edition.".into(),
+                }),
             };
             index
                 .commit_digest(host, &source, generation, expected_previous_revision, text)
@@ -602,7 +605,10 @@ mod tests {
                 .retitle("renamed", "Zircon chapter 2", "My name".into())
                 .await
         );
-        let chapter = crate::state::TitleFrom::Chapter(&session);
+        let chapter = crate::state::TitleFrom::Chapter {
+            source: &session,
+            first: 1,
+        };
         // A person chose the same words as the chapter while another title was in flight.
         assert!(
             state
