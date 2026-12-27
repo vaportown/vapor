@@ -52,10 +52,10 @@ pub(crate) use wish::Runs;
 
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -1139,7 +1139,7 @@ impl LivePty {
         provider: ProviderKind,
         size: TermSize,
         master: Box<dyn MasterPty + Send>,
-        child: Box<dyn Child + Send + Sync>,
+        mut child: Box<dyn Child + Send + Sync>,
         launch: Launch,
     ) -> Result<Self, String> {
         let TermSize { rows, cols } = size;
@@ -1151,12 +1151,22 @@ impl LivePty {
             index_metadata,
             ..
         } = launch.clone();
-        let mut reader = master
-            .try_clone_reader()
-            .map_err(|e| format!("failed to clone PTY reader: {e}"))?;
-        let writer = master
-            .take_writer()
-            .map_err(|e| format!("failed to take PTY writer: {e}"))?;
+        let mut reader = match master.try_clone_reader() {
+            Ok(reader) => reader,
+            Err(e) => {
+                renderer::hang_up(&mut *child);
+                renderer::wait_for_end(&mut *child, Instant::now() + END_GRACE);
+                return Err(format!("failed to clone PTY reader: {e}"));
+            }
+        };
+        let writer = match master.take_writer() {
+            Ok(writer) => writer,
+            Err(e) => {
+                renderer::hang_up(&mut *child);
+                renderer::wait_for_end(&mut *child, Instant::now() + END_GRACE);
+                return Err(format!("failed to take PTY writer: {e}"));
+            }
+        };
 
         let (tx, rx) = mpsc::channel();
         let wake_tx = tx.clone();
@@ -2236,7 +2246,10 @@ impl LivePty {
                 ScreenClassification::ClaudeCode(ClaudeCodeState::EmptyInputBox)
             }
             ScreenClassification::Codex(CodexState::UsageLimitRefusal)
-                if vapor_vt::codex_limit_in_history(&self.screen.visible_lines()) =>
+                if vapor_vt::codex_limit_in_history_at_width(
+                    &self.screen.visible_lines(),
+                    Some(self.screen.cols()),
+                ) =>
             {
                 ScreenClassification::Codex(CodexState::EmptyInputBox)
             }
@@ -2324,31 +2337,97 @@ impl LivePty {
         Ok(false)
     }
 
+    /// Like [`Self::drain_before_key`], erasing `switch_notice` before writing any
+    /// forwarded child output and returning `(ok, reported)` so callers can reassert
+    /// switching `OSC 7501` status if `active` emitted a native status while the walk
+    /// continues.
+    fn drain_during_walk<W: Write>(
+        &mut self,
+        host: &mut W,
+        answer_query: bool,
+        switch_notice: &mut renewal::SwitchNotice,
+    ) -> Result<(bool, bool), String> {
+        let mut frames = 128;
+        let mut reported = false;
+        for _ in 0..128 {
+            match self.rx.try_recv() {
+                Ok(PtyEvent::Output(chunk)) => {
+                    switch_notice
+                        .clear(host, &self.screen)
+                        .map_err(|e| format!("failed to clear switch notice: {e}"))?;
+                    self.show(host, &chunk)
+                        .map_err(|e| format!("failed to write host output: {e}"))?;
+                    let mut valid = true;
+                    reported |= self.absorb_observing(&chunk, answer_query, &mut |_| {
+                        valid = valid && frames > 0;
+                        if valid {
+                            frames -= 1;
+                        }
+                    });
+                    if !valid {
+                        return Ok((false, reported));
+                    }
+                }
+                Ok(PtyEvent::Wake) => {}
+                Ok(PtyEvent::Eof) | Err(mpsc::TryRecvError::Disconnected) => {
+                    self.eof_seen = true;
+                    return Ok((false, reported));
+                }
+                Err(mpsc::TryRecvError::Empty) => return Ok((!self.eof_seen, reported)),
+            }
+        }
+        Ok((false, reported))
+    }
+
     fn output_current(&self) -> bool {
         !self.eof_seen && self.reads.load(Ordering::Acquire) == self.absorbed_reads
     }
 
+    fn ready_for_swap_frame(&self) -> bool {
+        let ready =
+            ScreenView::read(self).at_empty_prompt && self.delivery_refusal(false, false).is_none();
+        // Codex can split a full erase and its repaint across reads.
+        // Only an entirely blank intermediate grid may bridge the two.
+        let erased = self.provider == ProviderKind::Codex
+            && self.screen.drawn_since_resize()
+            && self.native_activity() == SessionActivity::Idle
+            && self.screen.grid().iter().flatten().all(|c| *c == ' ');
+        ready || erased
+    }
+
     /// Recheck the private replacement before the last look at the original.
     /// A busy report, a later dialog or an exit can invalidate an empty frame.
+    #[cfg(test)]
     fn ready_for_swap(&mut self) -> Result<bool, String> {
+        Ok(self.check_swap_readiness(self.progress_seq)? == SwapReadiness::Ready)
+    }
+
+    /// Distinguishes an open synchronized update frame (`Settling`) from a hard failure
+    /// so `CheckOriginalBeforeStop` can retry within its bounded look window.
+    fn check_swap_readiness(&mut self, expected_progress: u64) -> Result<SwapReadiness, String> {
+        if self.progress_seq != expected_progress {
+            return Ok(SwapReadiness::NotReady);
+        }
         let ready = |pty: &Self| {
             ScreenView::read(pty).at_empty_prompt && pty.delivery_refusal(false, false).is_none()
         };
         // A native question or activity followed by idle in the same
         // read is still a change since admission.
-        let progress = self.progress_seq;
-        Ok(self.drain_while(&mut io::sink(), true, |pty| {
-            // Codex can split a full erase and its repaint across reads.
-            // Only an entirely blank intermediate grid may bridge the two.
-            let erased = || {
-                pty.provider == ProviderKind::Codex
-                    && pty.screen.drawn_since_resize()
-                    && pty.native_activity() == SessionActivity::Idle
-                    && pty.screen.grid().iter().flatten().all(|c| *c == ' ')
-            };
-            pty.progress_seq == progress && (!pty.screen.frame_complete() || ready(pty) || erased())
-        })? && self.screen.frame_complete()
-            && ready(self))
+        let drained = self.drain_while(&mut io::sink(), true, |pty| {
+            pty.progress_seq == expected_progress
+                && (!pty.screen.frame_complete() || pty.ready_for_swap_frame())
+        })?;
+        if !drained {
+            return Ok(SwapReadiness::NotReady);
+        }
+        if !self.screen.frame_complete() && !self.eof_seen {
+            return Ok(SwapReadiness::Settling);
+        }
+        if ready(self) {
+            Ok(SwapReadiness::Ready)
+        } else {
+            Ok(SwapReadiness::NotReady)
+        }
     }
 
     /// Draws the client's screen, as the session has read it (characters only, without
@@ -2414,6 +2493,14 @@ impl LivePty {
     /// Ends the client out of sight. What it prints then, and how it ends, is no part of the
     /// session.
     fn end(self) {
+        self.end_with(None);
+    }
+
+    fn end_tracked(self, active_enders: Arc<AtomicUsize>) {
+        self.end_with(Some(active_enders));
+    }
+
+    fn end_with(self, active_enders: Option<Arc<AtomicUsize>>) {
         let until = renderer::patience(self.provider, self.started, Instant::now(), END_GRACE);
         let Self {
             mut child,
@@ -2423,12 +2510,18 @@ impl LivePty {
             ..
         } = self;
         renderer::hang_up(&mut *child);
-        std::thread::spawn(move || {
-            renderer::wait_for_end(&mut *child, until);
-            // Its output needs a reader until here, or it could wait forever to print. And a
-            // terminal that closes sends an Enter, which a client could still take.
-            drop((rx, writer, master));
-        });
+        let global_guard = StaticCounterGuard::enter(&ACTIVE_ENDERS);
+        let runner_guard = active_enders.as_ref().map(ActiveCounterGuard::enter);
+        let _ = std::thread::Builder::new()
+            .name("vapor-pty-end".into())
+            .spawn(move || {
+                let _global = global_guard;
+                let _runner = runner_guard;
+                renderer::wait_for_end(&mut *child, until);
+                // Its output needs a reader until here, or it could wait forever to print. And a
+                // terminal that closes sends an Enter, which a client could still take.
+                drop((rx, writer, master));
+            });
     }
 
     /// Takes back what Vapor left in this harness's profile for a launch the switch passed
@@ -2909,6 +3002,50 @@ impl ConversationCarry {
     }
 }
 
+/// Result of rechecking a private replacement PTY right before stopping the original.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SwapReadiness {
+    Ready,
+    /// Open synchronized update (`?2026h`) with no EOF or conflicting change yet.
+    Settling,
+    NotReady,
+}
+
+/// Tracks process-wide detached `LivePty::end` reaper threads (including `wish.rs`)
+/// so handover defers until every background PTY reaper finishes.
+static ACTIVE_ENDERS: AtomicUsize = AtomicUsize::new(0);
+
+struct StaticCounterGuard(&'static AtomicUsize);
+
+impl StaticCounterGuard {
+    fn enter(counter: &'static AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(counter)
+    }
+}
+
+impl Drop for StaticCounterGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Tracks an active background helper thread or task so handover defers until it finishes.
+struct ActiveCounterGuard(Arc<AtomicUsize>);
+
+impl ActiveCounterGuard {
+    fn enter(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(counter))
+    }
+}
+
+impl Drop for ActiveCounterGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Runs a provider CLI inside a `portable-pty` pair and performs seamless in-place
 /// account rotations whenever the VT screen classifier detects a usage limit.
 pub struct PtySessionRunner<T: PoolTransport> {
@@ -2938,7 +3075,13 @@ pub struct PtySessionRunner<T: PoolTransport> {
     /// on. Only they know what they said, so the next client's question is theirs too.
     declinable: Cell<bool>,
     transport: Arc<T>,
-    releases: RefCell<Vec<JoinHandle<()>>>,
+    releases: RefCell<Vec<selection::PendingRelease>>,
+    /// Active detached helper threads/tasks that may spawn or reap child processes.
+    active_enders: Arc<AtomicUsize>,
+    active_login_lookups: Arc<AtomicUsize>,
+    active_standby_reaps: Arc<AtomicUsize>,
+    /// Pre-exec direct children inherited across `exec` from an older wrapper release.
+    legacy_orphans: RefCell<vapor_os::pty_handover::LegacyOrphans>,
     // The login list read after acquiring a replacement also locates Claude's copies.
     launch_accounts: RefCell<Option<Vec<AccountRecord>>>,
     replacement_settings: Cell<Option<tokio::sync::oneshot::Receiver<settings::Reply>>>,
@@ -3036,6 +3179,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             pending_carries: RefCell::new(Vec::new()),
             transport,
             releases: RefCell::default(),
+            active_enders: Arc::new(AtomicUsize::new(0)),
+            active_login_lookups: Arc::new(AtomicUsize::new(0)),
+            active_standby_reaps: Arc::new(AtomicUsize::new(0)),
+            legacy_orphans: RefCell::default(),
             launch_accounts: RefCell::default(),
             replacement_settings: Cell::default(),
             spawn_customizer: None,
@@ -3094,6 +3241,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     pub(crate) fn with_release_handover(mut self, carry: ReportCarrySource) -> Self {
         self.report_carry = Some(carry);
         self
+    }
+
+    /// Whether no wrapper-owned detached helper thread or task is currently in flight.
+    fn handover_helpers_quiet(&self) -> bool {
+        self.active_enders.load(Ordering::Acquire) == 0
+            && self.active_login_lookups.load(Ordering::Acquire) == 0
+            && self.active_standby_reaps.load(Ordering::Acquire) == 0
     }
 
     /// Remembers that the client refused a turn. One model's own limit leaves the login open
@@ -3503,8 +3657,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         self.chosen.replace(handed.chosen.clone());
         self.held.replace(handed.held.clone());
         self.declinable.set(handed.declinable);
-        let (master, child) = vapor_os::pty_handover::adopt(handed.master_fd, handed.child_pid)
-            .map_err(|e| format!("could not take over the session's terminal: {e}"))?;
+        let ((master, child), legacy_orphans) =
+            vapor_os::pty_handover::adopt_with_orphans(handed.master_fd, handed.child_pid)
+                .map_err(|e| format!("could not take over the session's terminal: {e}"))?;
+        self.legacy_orphans.replace(legacy_orphans);
         if let Some(size) = self.size_source.as_ref().and_then(|source| source()) {
             self.size.set(size);
         }
@@ -3804,6 +3960,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         initial_lease: vapor_proto::Lease,
         mut active: LivePty,
     ) -> Result<SessionOutcome, String> {
+        let mut legacy_orphans = self.legacy_orphans.take();
         self.keep_conversation_files();
 
         // [missions.recover] A replacement or a restored wrapper may already
@@ -3928,6 +4085,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let mut pending_output = None;
         let mut last_resize_check = Instant::now();
         let mut orphans_cleared = Instant::now();
+        let mut legacy_orphans_reaped = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .unwrap_or_else(Instant::now);
 
         // Supervision: answer the launch folder question, tell the daemon what the session
         // is doing, and continue a turn that failed transiently.
@@ -4100,6 +4260,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 let clients = std::iter::once(&active).chain(&pending_pty);
                 let clients: Vec<_> = clients.filter_map(|pty| pty.child.process_id()).collect();
                 vapor_os::process::clear_orphans(&clients);
+            }
+            if !legacy_orphans.is_empty()
+                && legacy_orphans_reaped.elapsed() >= Duration::from_secs(1)
+            {
+                legacy_orphans_reaped = Instant::now();
+                let _ = legacy_orphans.reap_ready();
             }
 
             // Half a frame doesn't tell whether the question is gone.
@@ -5200,14 +5366,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     continue;
                 }
 
-                // Ensure OSC 7501 blocked is emitted before transitioning to rotation.
-                emit_osc_force(
-                    &mut host_out,
-                    ProgramStatus::Blocked,
-                    reason,
-                    &mut last_osc_status,
-                )?;
-
                 let enters_before = router.enters() + active.enters_written.get();
                 let input_before_walk = selection.generation;
                 let evidence = WalkEvidence {
@@ -5232,12 +5390,21 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 self.switch_misses.borrow_mut().clear();
                 self.tried.take();
                 let (outcome, delivery, before_lease) = if self.own_ready(Instant::now()) {
+                    emit_osc_force(
+                        &mut host_out,
+                        ProgramStatus::Blocked,
+                        reason,
+                        &mut last_osc_status,
+                    )?;
                     (
                         WalkOutcome::Exhausted,
                         SwitchDelivery::Other,
                         availability::Snapshot::default(),
                     )
                 } else {
+                    reserve_notice
+                        .update(false, true, &active.screen, &mut host_out)
+                        .map_err(|e| format!("failed to clear the mission reserve: {e}"))?;
                     let (effects, _trace) = rotation.step(RotationInput::LimitDetected {
                         now_secs: now_secs(),
                         watermark: source_watermark,
@@ -5259,6 +5426,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         &mut pending_pty,
                         &mut host_out,
                         &mut last_osc_status,
+                        &mut tracker,
                         &mut handoff_receipts,
                         &router,
                         evidence,
@@ -5525,7 +5693,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 && continuation.is_quiet()
                 && followup.is_quiet()
             {
+                let retry_soon = handover_timing.check_every.min(Duration::from_secs(1));
                 handover_at = now + handover_timing.check_every;
+                if !legacy_orphans.is_empty() {
+                    let _ = legacy_orphans.reap_ready();
+                }
                 // The release check can take long enough for a key or a new question.
                 let input = router.arrived();
                 if let (Some(lease), Some(master_fd), Some(child_pid)) = (
@@ -5536,56 +5708,97 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     .or_else(|| self.login_is_back(&active.account))
                     && active.output_current()
                 {
-                    let (reports, mut opening) = carry();
-                    if let Some(resume) = opening.as_mut().and_then(|o| o.resume.as_mut())
-                        && let Some(copy) = self.copied.borrow().as_ref()
-                    {
-                        resume.clone_from(copy);
-                    }
-                    let mut handed = handover::Handover {
-                        protocol: handover::PROTOCOL,
-                        from_version: env!("CARGO_PKG_VERSION").to_owned(),
-                        session_id: self.config.session_id.clone(),
-                        master_fd,
-                        child_pid,
-                        lease,
-                        account_id: active.account.id.clone(),
-                        swap_epoch: rotation.swap_epoch().0,
-                        client: active.client_carry(),
-                        host: host_tty::host_carry(),
-                        reports,
-                        opening,
-                        chosen: self.chosen.borrow().clone(),
-                        held: self.held.borrow().clone(),
-                        access_key: active
-                            .session_access
-                            .as_ref()
-                            .map(|access| access.carry().to_string()),
-                        limited: self
-                            .limited
-                            .borrow()
-                            .iter()
-                            .map(|(id, refusal)| (id.clone(), refusal.until))
-                            .collect(),
-                        kept: self.kept.borrow().clone(),
-                        home: self.home.get(),
-                        declinable: self.declinable.get() || active.declinable.get() == Some(true),
-                        messages: Some(inbox.outcomes()),
+                    let standby_idle = if approver.standby.is_idle_for_handover() {
+                        true
+                    } else {
+                        let reaps = Arc::clone(&self.active_standby_reaps);
+                        let _ = approver.standby.retire_for_handover(|reap| {
+                            let guard = ActiveCounterGuard::enter(&reaps);
+                            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                                runtime.spawn_blocking(move || {
+                                    let _guard = guard;
+                                    reap();
+                                });
+                            } else {
+                                let _guard = guard;
+                                reap();
+                            }
+                        });
+                        approver.standby.is_idle_for_handover()
                     };
-                    let agreed = handover::confirms(&program, &handed);
-                    // The daemon can have renewed these two during the check.
-                    handed.reports = carry().0;
-                    let renewed = heartbeat.current();
-                    let _ = host_out.flush();
-                    if agreed
-                        && let Some(lease) = renewed
-                        && input.current()
-                        && active.output_current()
-                    {
-                        handed.lease = lease;
-                        // Returns only when the new release did not start.
-                        let _failed = handover::exec(&program, &handed);
-                        handover_at = now + handover_timing.check_every * 60;
+                    let helpers_quiet = || {
+                        self.handover_helpers_quiet()
+                            && ACTIVE_ENDERS.load(Ordering::Acquire) == 0
+                            && vapor_providers::judge::cleanup_is_quiet()
+                            && approver.standby.is_idle_for_handover()
+                    };
+                    let trail_pause = (standby_idle && helpers_quiet())
+                        .then(|| heartbeat.try_pause_trail_for_handover())
+                        .flatten();
+                    if let Some(_trail_pause) = trail_pause {
+                        if helpers_quiet() {
+                            let (reports, mut opening) = carry();
+                            if let Some(resume) = opening.as_mut().and_then(|o| o.resume.as_mut())
+                                && let Some(copy) = self.copied.borrow().as_ref()
+                            {
+                                resume.clone_from(copy);
+                            }
+                            let mut handed = handover::Handover {
+                                protocol: handover::PROTOCOL,
+                                from_version: env!("CARGO_PKG_VERSION").to_owned(),
+                                session_id: self.config.session_id.clone(),
+                                master_fd,
+                                child_pid,
+                                lease,
+                                account_id: active.account.id.clone(),
+                                swap_epoch: rotation.swap_epoch().0,
+                                client: active.client_carry(),
+                                host: host_tty::host_carry(),
+                                reports,
+                                opening,
+                                chosen: self.chosen.borrow().clone(),
+                                held: self.held.borrow().clone(),
+                                access_key: active
+                                    .session_access
+                                    .as_ref()
+                                    .map(|access| access.carry().to_string()),
+                                limited: self
+                                    .limited
+                                    .borrow()
+                                    .iter()
+                                    .map(|(id, refusal)| (id.clone(), refusal.until))
+                                    .collect(),
+                                kept: self.kept.borrow().clone(),
+                                home: self.home.get(),
+                                declinable: self.declinable.get()
+                                    || active.declinable.get() == Some(true),
+                                messages: Some(inbox.outcomes()),
+                            };
+                            let agreed = handover::confirms(&program, &handed);
+                            // The daemon can have renewed these two during the check.
+                            handed.reports = carry().0;
+                            let renewed = heartbeat.current();
+                            let _ = host_out.flush();
+                            if agreed
+                                && let Some(lease) = renewed
+                                && input.current()
+                                && active.output_current()
+                            {
+                                if helpers_quiet() {
+                                    handed.lease = lease;
+                                    // Returns only when the new release did not start.
+                                    let _failed = handover::exec(&program, &handed);
+                                    handover_at = now + handover_timing.check_every * 60;
+                                } else {
+                                    handover_at = now + retry_soon;
+                                }
+                            }
+                        } else {
+                            handover_at = now + retry_soon;
+                        }
+                    } else {
+                        // Deferred solely because a background helper is in flight.
+                        handover_at = now + retry_soon;
                     }
                 }
             }
@@ -5669,10 +5882,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     } else {
                         screen_status(view.classification).map(|status| status.activity)
                     };
+                    let reaps = Arc::clone(&self.active_standby_reaps);
                     if approver.standby.begin_turn(activity, now, |reap| {
+                        let guard = ActiveCounterGuard::enter(&reaps);
                         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                            runtime.spawn_blocking(reap);
+                            runtime.spawn_blocking(move || {
+                                let _guard = guard;
+                                reap();
+                            });
                         } else {
+                            let _guard = guard;
                             reap();
                         }
                     }) {
@@ -7034,6 +7253,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             self.take_back_passed_over(&mut rep);
         }
 
+        if !legacy_orphans.is_empty() {
+            let _ = legacy_orphans.reap_ready();
+        }
         self.finish_releases();
         if let Some(token) = retiring {
             let _ = self.transport.release_lease(token);
@@ -7272,7 +7494,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let old = std::mem::replace(active, replacement);
         active.skip_handoff = old.skip_handoff;
         let (previous, modes) = (old.provider, old.modes.reset_bytes());
-        old.end();
+        old.end_tracked(Arc::clone(&self.active_enders));
         host_out
             .write_all(&modes)
             .map_err(|e| format!("failed to reset host terminal modes: {e}"))?;
@@ -7315,782 +7537,1211 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         pending_pty: &mut Option<LivePty>,
         host_out: &mut W,
         last_osc_status: &mut Option<TerminalNotice>,
+        tracker: &mut StatusTracker,
         handoff_receipts: &mut Vec<HandoffReceipt>,
         router: &InputRouter,
         evidence: WalkEvidence<'_>,
     ) -> Result<(WalkOutcome, SwitchDelivery, availability::Snapshot), String> {
-        let mut before_lease = availability::Snapshot::default();
-        let mut delivered = SwitchDelivery::Other;
-        let mut staged = None;
-        let mut launch_only = false;
-        let mut queue: VecDeque<RotationEffect> = initial_effects.into();
-        let mut outcome = WalkOutcome::Exhausted;
-        let mut retargeted_at = None;
-        let mut looks_again = 0;
-        let mut turn = None;
-        let mut walk_signed_out: Vec<AccountId> = Vec::new();
-        // The next login goes on with the conversation that runs now, however the person
-        // opened it.
-        let running = evidence
-            .source
-            .path
-            .and_then(conversation_in)
-            // The client has not written its copy yet. It opened this one.
-            .or(active.resumed.as_deref().filter(|_| !active.forks))
-            .map(|id| ResumeConversation {
-                id: id.to_string(),
-                account: active.account.id.clone(),
-            });
-        let folder = works_in(active, running.as_ref(), evidence.source.path);
-        self.folder
-            .replace(folder.unwrap_or_else(|| self.config.cwd.clone()));
-        // Work that was cut off never waits for that. When the conversation opened neither
-        // on the first login nor on the next one, these get a new one with the handoff.
-        let mut unopened: Vec<AccountId> = Vec::new();
-        let mut anew = evidence.anew;
-        if anew {
-            unopened.push(active.account.id.clone());
+        tracker.set_switching(true);
+        if let Some(event) = tracker.poll(Instant::now(), now_secs(), false) {
+            self.emit_event(event);
         }
-        // Whether the replacement opens the same conversation, which needs no file to read. One
-        // that never worked on the handoff it got has to hear of it again.
-        let mut goes_on = false;
-        let input = evidence.input_at_detection;
-        let withdraw = |rotation: &mut InPlaceRotation| {
-            // No pending lease belongs to the reducer while selection is in flight.
-            // Discard its exhaustion notices when the original session moved on.
-            let _ = rotation.step(RotationInput::NoAccountAvailable {
-                now_secs: now_secs(),
-                reason: "Switch canceled".into(),
-            });
-            WalkOutcome::Withdrawn
-        };
-        let before = BeforeSwap::new(active);
-        // A limit on one Claude model stays with the session: a harness whose meter for
-        // that model is full would stop it again at once.
-        // Only a model limit restricts the replacement. Claude's all-model menu names no
-        // model, and the source's meters may lag, so they never stand in for one.
-        let limited_models = match (active.provider, claude_limited_model(&active.screen)) {
-            (ProviderKind::Claude, Some(limit)) => {
-                let named = match limit {
-                    LimitedModel::Named(name) => Some(name),
-                    LimitedModel::Unnamed => None,
+        let mut switch_notice = renewal::SwitchNotice::new();
+        let mut switching_msg = vapor_proto::SWITCHING_LOGIN.to_string();
+        let mut notice_msg = vapor_proto::SWITCHING_LOGIN.to_string();
+        let mut emitted_switching_osc: Option<String> = None;
+
+        let result: Result<(WalkOutcome, SwitchDelivery, availability::Snapshot), String> =
+            (|| {
+                let walk_epoch = rotation.swap_epoch();
+                let from_account = active.account.id.clone();
+                let from_provider = active.provider;
+                let mut attempt_seq: u32 = 0;
+                let mut attempt_started: Option<Instant> = None;
+                let mut attempt_same_conversation: Option<bool> = None;
+                let mut last_falls_back = false;
+                let mut last_target_label: Option<String> = None;
+                let mut admitted_rep_progress: Option<u64> = None;
+                let mut rep_compromised = false;
+
+                let elapsed_ms =
+                    |since: Instant| u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX);
+                let make_attempt =
+                    |attempt: u32,
+                     account_id: AccountId,
+                     provider: ProviderKind,
+                     stage: vapor_proto::SwitchAttemptStage,
+                     reason: vapor_proto::SwitchAttemptReason,
+                     question: Option<vapor_proto::SwitchStartQuestion>,
+                     elapsed_ms: u64,
+                     same_conversation: Option<bool>| {
+                        vapor_proto::SwitchAttemptRejected {
+                            session_id: self.config.session_id.clone(),
+                            swap_epoch: walk_epoch,
+                            attempt,
+                            from_account: from_account.clone(),
+                            from_provider,
+                            account_id,
+                            provider,
+                            stage,
+                            reason,
+                            question,
+                            elapsed_ms,
+                            at_secs: now_secs(),
+                            same_conversation,
+                            opening_history: None,
+                            screen: None,
+                            blocker: None,
+                            has_text: None,
+                            frame_complete: None,
+                            drawn_since_resize: None,
+                            exit_code: None,
+                        }
+                    };
+
+                let mut before_lease = availability::Snapshot::default();
+                let mut delivered = SwitchDelivery::Other;
+                let mut staged = None;
+                let mut launch_only = false;
+                let mut queue: VecDeque<RotationEffect> = initial_effects.into();
+                let mut outcome = WalkOutcome::Exhausted;
+                let mut retargeted_at = None;
+                let mut looks_again = 0;
+                let mut turn = None;
+                let mut walk_signed_out: HashSet<AccountId> = HashSet::new();
+                // The next login goes on with the conversation that runs now, however the person
+                // opened it.
+                let running = evidence
+                    .source
+                    .path
+                    .and_then(conversation_in)
+                    // The client has not written its copy yet. It opened this one.
+                    .or(active.resumed.as_deref().filter(|_| !active.forks))
+                    .map(|id| ResumeConversation {
+                        id: id.to_string(),
+                        account: active.account.id.clone(),
+                    });
+                let folder = works_in(active, running.as_ref(), evidence.source.path);
+                self.folder
+                    .replace(folder.unwrap_or_else(|| self.config.cwd.clone()));
+                // Work that was cut off never waits for that. When the conversation opened neither
+                // on the first login nor on the next one, these get a new one with the handoff.
+                let mut unopened: Vec<AccountId> = Vec::new();
+                let mut anew = evidence.anew;
+                if anew {
+                    unopened.push(active.account.id.clone());
+                }
+                // Whether the replacement opens the same conversation, which needs no file to read. One
+                // that never worked on the handoff it got has to hear of it again.
+                let mut goes_on = false;
+                let input = evidence.input_at_detection;
+                let withdraw = |rotation: &mut InPlaceRotation| {
+                    // No pending lease belongs to the reducer while selection is in flight.
+                    // Discard its exhaustion notices when the original session moved on.
+                    let _ = rotation.step(RotationInput::NoAccountAvailable {
+                        now_secs: now_secs(),
+                        reason: "Switch canceled".into(),
+                    });
+                    WalkOutcome::Withdrawn
                 };
-                vapor_providers::claude_usage::limited_models(
-                    &active.account,
-                    named.as_deref(),
-                    now_secs(),
-                )
-            }
-            _ => Vec::new(),
-        };
-
-        while let Some(effect) = queue.pop_front() {
-            match effect {
-                // A canceled switch can reflect another write to the log, a
-                // key, or even EOF. Keep cleanup, but don't announce recovery
-                // over the same refusal or after the terminal closed.
-                RotationEffect::EmitOsc7501 { .. } | RotationEffect::ShowInlineNotice { .. }
-                    if outcome == WalkOutcome::Withdrawn
-                        && (active.eof_seen
-                            || matches!(delivered, SwitchDelivery::Changed)
-                            || is_limit_state(ScreenView::read(active).classification)
-                                .is_some()) => {}
-                RotationEffect::EmitOsc7501 { status, message } => {
-                    emit_osc_force(
-                        host_out,
-                        map_osc_status(status),
-                        message.as_deref().unwrap_or(""),
-                        last_osc_status,
-                    )?;
-                }
-
-                RotationEffect::ShowInlineNotice { text } => {
-                    let notice = format!("\r\n[vapor] {}\r\n", label(&text));
-                    host_out
-                        .write_all(notice.as_bytes())
-                        .and_then(|()| host_out.flush())
-                        .map_err(|e| format!("failed to write inline notice: {e}"))?;
-                }
-
-                RotationEffect::ReleaseLease { lease_token } => {
-                    self.release_after_switch(heartbeat.retire(lease_token));
-                }
-
-                RotationEffect::RequestReplacementLease { mut exclude } => {
-                    if outcome == WalkOutcome::Withdrawn {
-                        outcome = withdraw(rotation);
-                        continue;
-                    }
-                    if !Path::new(&*self.folder.borrow()).is_dir() {
-                        // All logins need the same folder. End the search and replace
-                        // the generic capacity notices with one explanation.
-                        let _ = rotation.step(RotationInput::NoAccountAvailable {
-                            now_secs: now_secs(),
-                            reason: MISSING_FOLDER.into(),
-                        });
-                        outcome = WalkOutcome::Withdrawn;
-                        delivered = SwitchDelivery::Stopped(MISSING_FOLDER);
-                        continue;
-                    }
-                    // Other sessions can have reached a limit at the same time. A person who
-                    // typed a moment ago waits for none of them.
-                    if turn.is_none()
-                        && let Some(file) = self.turns.clone()
-                        && router
-                            .since_last_typed()
-                            .is_none_or(|ago| ago >= self.config.pace.person_left)
-                    {
-                        let pause = turn::pause(router.since_last_typed());
-                        turn = active.ask_at_limit(
-                            host_out,
-                            self.config.answer_status_query,
-                            router,
-                            input,
-                            move |reply| {
-                                let turn = turn::Turn::wait(&file, pause, || reply.wanted());
-                                reply.send(turn);
-                            },
-                        )?;
-                        if turn.is_none() {
-                            outcome = withdraw(rotation);
-                            continue;
-                        }
-                    }
-                    anew |= unopened.len() > 1;
-                    if anew {
-                        exclude.retain(|id| !unopened.contains(id));
-                    }
-                    let tried = exclude.clone();
-                    for id in &walk_signed_out {
-                        if !exclude.contains(id) {
-                            exclude.push(id.clone());
-                        }
-                    }
-                    if !limited_models.is_empty() {
-                        let pool = Arc::clone(&self.transport);
-                        let Some(accounts) = active.ask_at_limit(
-                            host_out,
-                            self.config.answer_status_query,
-                            router,
-                            input,
-                            move |reply| reply.send(pool.list_accounts().unwrap_or_default()),
-                        )?
-                        else {
-                            outcome = withdraw(rotation);
-                            continue;
+                let before = BeforeSwap::new(active);
+                // A limit on one Claude model stays with the session: a harness whose meter for
+                // that model is full would stop it again at once.
+                // Only a model limit restricts the replacement. Claude's all-model menu names no
+                // model, and the source's meters may lag, so they never stand in for one.
+                let limited_models = match (active.provider, claude_limited_model(&active.screen)) {
+                    (ProviderKind::Claude, Some(limit)) => {
+                        let named = match limit {
+                            LimitedModel::Named(name) => Some(name),
+                            LimitedModel::Unnamed => None,
                         };
-                        let capped = vapor_providers::claude_usage::model_capped(
-                            &accounts,
-                            &limited_models,
+                        vapor_providers::claude_usage::limited_models(
+                            &active.account,
+                            named.as_deref(),
                             now_secs(),
-                        );
-                        let mut misses = self.switch_misses.borrow_mut();
-                        for account in accounts.iter().filter(|a| capped.contains(&a.id)) {
-                            if account.id != active.account.id
-                                && !exclude.contains(&account.id)
-                                && !misses.iter().any(|(label, _)| *label == account.label)
+                        )
+                    }
+                    _ => Vec::new(),
+                };
+
+                while let Some(effect) = queue.pop_front() {
+                    match effect {
+                        // A canceled switch can reflect another write to the log, a
+                        // key, or even EOF. Keep cleanup, but don't announce recovery
+                        // over the same refusal or after the terminal closed.
+                        RotationEffect::EmitOsc7501 { .. }
+                        | RotationEffect::ShowInlineNotice { .. }
+                            if outcome == WalkOutcome::Withdrawn
+                                && (active.eof_seen
+                                    || matches!(delivered, SwitchDelivery::Changed)
+                                    || is_limit_state(ScreenView::read(active).classification)
+                                        .is_some()) => {}
+                        RotationEffect::EmitOsc7501 { status, message } => {
+                            if status == OscStatus::Working
+                                && outcome != WalkOutcome::Withdrawn
+                                && emitted_switching_osc.is_none()
                             {
-                                misses.push((account.label.clone(), SwitchMiss::Limited));
+                                emit_osc_force(
+                                    host_out,
+                                    ProgramStatus::Working,
+                                    &switching_msg,
+                                    last_osc_status,
+                                )?;
+                                emitted_switching_osc = Some(switching_msg.clone());
+                                switch_notice
+                                    .show(host_out, &active.screen, active.looks.on(), &notice_msg)
+                                    .map_err(|e| format!("failed to show switch notice: {e}"))?;
+                            } else {
+                                emit_osc_force(
+                                    host_out,
+                                    map_osc_status(status),
+                                    message.as_deref().unwrap_or(""),
+                                    last_osc_status,
+                                )?;
                             }
                         }
-                    }
-                    if let Some(id) = active.native_id.as_deref() {
-                        self.follow(&active.account, id, u64::MAX);
-                    }
-                    self.note_the_screen(active);
-                    let req = AcquireLeaseRequest {
-                        session_id: self.config.session_id.clone(),
-                        host_id: self.config.host_id.clone(),
-                        provider: active.provider,
-                        tier: self.config.tier,
-                        exclude_accounts: exclude,
-                        allow_model_fallback: self.config.allow_model_fallback,
-                        allow_cross_provider: self.config.allow_cross_provider,
-                        has_queued_images: rotation.queued_prompts().iter().any(|p| p.has_images),
-                        ttl_secs: self.config.lease_ttl_secs,
-                    };
 
-                    before_lease.limited_models.clone_from(&limited_models);
-                    let select = self.select_replacement(
-                        active.account.id.clone(),
-                        req,
-                        evidence.use_reserve,
-                        std::mem::take(&mut before_lease),
-                    );
-                    let Some(selection) = active.ask_at_limit(
-                        host_out,
-                        self.config.answer_status_query,
-                        router,
-                        input,
-                        select,
-                    )?
-                    else {
-                        outcome = withdraw(rotation);
-                        continue;
-                    };
-                    before_lease = selection.before;
-                    self.limited.replace(selection.limited);
-                    for id in selection.signed_out {
-                        if !walk_signed_out.contains(&id) {
-                            walk_signed_out.push(id);
+                        RotationEffect::ShowInlineNotice { text } => {
+                            switch_notice
+                                .clear(host_out, &active.screen)
+                                .map_err(|e| format!("failed to clear switch notice: {e}"))?;
+                            let notice = format!("\r\n[vapor] {}\r\n", label(&text));
+                            host_out
+                                .write_all(notice.as_bytes())
+                                .and_then(|()| host_out.flush())
+                                .map_err(|e| format!("failed to write inline notice: {e}"))?;
                         }
-                    }
-                    // Each login is tried once per walk, even if the pool offers it again.
-                    match selection
-                        .result
-                        .map(|offer| offer.filter(|o| !tried.contains(&o.lease.account_id)))
-                    {
-                        Ok(Some(offer)) => {
-                            let target_account = &offer.account;
-                            self.tried.replace(Some(target_account.id.clone()));
-                            let screen_tail =
-                                vapor_core::secrets::redact_secrets(&active.screen.tail_text(80));
-                            let built_handoff = if let Some(prior) = evidence.forward {
-                                evidence.source.action.forward(
-                                    prior,
-                                    target_account,
-                                    &self.config.handoff_dir,
-                                )
-                            } else {
-                                let build = match active.provider {
-                                    ProviderKind::Codex => codex::build_session_handoff,
-                                    ProviderKind::Claude => {
-                                        claude::ClaudeAdapter::build_session_handoff
-                                    }
-                                    ProviderKind::Antigravity => {
-                                        antigravity::AntigravityAdapter::build_session_handoff
-                                    }
-                                };
-                                build(
-                                    &self.config.session_id,
-                                    &self.folder.borrow(),
-                                    &active.account,
-                                    target_account,
-                                    &screen_tail,
-                                    &self.config.handoff_dir,
-                                    evidence.source,
-                                )
+
+                        RotationEffect::ReleaseLease { lease_token } => {
+                            self.release_after_switch(heartbeat.retire(lease_token));
+                        }
+
+                        RotationEffect::RequestReplacementLease { mut exclude } => {
+                            if outcome == WalkOutcome::Withdrawn {
+                                outcome = withdraw(rotation);
+                                continue;
+                            }
+                            if !Path::new(&*self.folder.borrow()).is_dir() {
+                                // All logins need the same folder. End the search and replace
+                                // the generic capacity notices with one explanation.
+                                let _ = rotation.step(RotationInput::NoAccountAvailable {
+                                    now_secs: now_secs(),
+                                    reason: MISSING_FOLDER.into(),
+                                });
+                                outcome = WalkOutcome::Withdrawn;
+                                delivered = SwitchDelivery::Stopped(MISSING_FOLDER);
+                                continue;
+                            }
+                            let last_miss_label = self
+                                .switch_misses
+                                .borrow()
+                                .last()
+                                .map(|(name, _)| name.clone())
+                                .filter(|name| !name.is_empty());
+                            let (next_switching, next_notice) = match last_miss_label {
+                                Some(miss_label) => (
+                                    format!(
+                                        "{} unavailable, looking for another login",
+                                        label(&miss_label)
+                                    ),
+                                    "Trying another login".to_string(),
+                                ),
+                                None => (
+                                    vapor_proto::SWITCHING_LOGIN.to_string(),
+                                    vapor_proto::SWITCHING_LOGIN.to_string(),
+                                ),
                             };
-                            match built_handoff.and_then(|mut bundle| {
-                                launch_only = recap::keep_launch_request(
-                                    &mut bundle,
-                                    evidence.launch_request,
-                                    &self.config.handoff_dir,
+                            switching_msg = next_switching;
+                            notice_msg = next_notice;
+                            if emitted_switching_osc.as_deref() != Some(switching_msg.as_str()) {
+                                emit_osc_force(
+                                    host_out,
+                                    ProgramStatus::Working,
+                                    &switching_msg,
+                                    last_osc_status,
                                 )?;
-                                Ok(bundle)
-                            }) {
-                                Ok(handoff) => {
-                                    let (next, _) =
-                                        rotation.step(RotationInput::ReplacementLeased {
-                                            now_secs: now_secs(),
-                                            lease: offer.accept(),
-                                            handoff,
-                                        });
-                                    queue.extend(next);
+                                emitted_switching_osc = Some(switching_msg.clone());
+                            }
+                            switch_notice
+                                .show(host_out, &active.screen, active.looks.on(), &notice_msg)
+                                .map_err(|e| format!("failed to show switch notice: {e}"))?;
+
+                            // Other sessions can have reached a limit at the same time. A person who
+                            // typed a moment ago waits for none of them.
+                            if turn.is_none()
+                                && let Some(file) = self.turns.clone()
+                                && router
+                                    .since_last_typed()
+                                    .is_none_or(|ago| ago >= self.config.pace.person_left)
+                            {
+                                let pause = turn::pause(router.since_last_typed());
+                                let mut overlay = selection::WalkOverlay {
+                                    notice: &mut switch_notice,
+                                    notice_msg: &notice_msg,
+                                    switching_msg: &switching_msg,
+                                    last_osc_status,
+                                };
+                                turn = active.ask_during_walk(
+                                    host_out,
+                                    self.config.answer_status_query,
+                                    router,
+                                    input,
+                                    &mut overlay,
+                                    move |reply| {
+                                        let turn =
+                                            turn::Turn::wait(&file, pause, || reply.wanted());
+                                        reply.send(turn);
+                                    },
+                                )?;
+                                if turn.is_none() {
+                                    outcome = withdraw(rotation);
+                                    continue;
                                 }
-                                Err(err) => {
-                                    self.switch_misses.borrow_mut().push((
-                                        target_account.label.clone(),
-                                        SwitchMiss::DidNotStart,
+                            }
+                            anew |= unopened.len() > 1;
+                            if anew {
+                                exclude.retain(|id| !unopened.contains(id));
+                            }
+                            let tried = exclude.clone();
+                            for id in &walk_signed_out {
+                                if !exclude.contains(id) {
+                                    exclude.push(id.clone());
+                                }
+                            }
+                            if !limited_models.is_empty() {
+                                let pool = Arc::clone(&self.transport);
+                                let mut overlay = selection::WalkOverlay {
+                                    notice: &mut switch_notice,
+                                    notice_msg: &notice_msg,
+                                    switching_msg: &switching_msg,
+                                    last_osc_status,
+                                };
+                                let Some(accounts) = active.ask_during_walk(
+                                    host_out,
+                                    self.config.answer_status_query,
+                                    router,
+                                    input,
+                                    &mut overlay,
+                                    move |reply| {
+                                        reply.send(pool.list_accounts().unwrap_or_default())
+                                    },
+                                )?
+                                else {
+                                    outcome = withdraw(rotation);
+                                    continue;
+                                };
+                                let capped = vapor_providers::claude_usage::model_capped(
+                                    &accounts,
+                                    &limited_models,
+                                    now_secs(),
+                                );
+                                let mut misses = self.switch_misses.borrow_mut();
+                                for account in accounts.iter().filter(|a| capped.contains(&a.id)) {
+                                    if account.id != active.account.id
+                                        && !exclude.contains(&account.id)
+                                        && !misses.iter().any(|(label, _)| *label == account.label)
+                                    {
+                                        misses.push((account.label.clone(), SwitchMiss::Limited));
+                                    }
+                                }
+                            }
+                            if let Some(id) = active.native_id.as_deref() {
+                                self.follow(&active.account, id, u64::MAX);
+                            }
+                            self.note_the_screen(active);
+                            let req = AcquireLeaseRequest {
+                                session_id: self.config.session_id.clone(),
+                                host_id: self.config.host_id.clone(),
+                                provider: active.provider,
+                                tier: self.config.tier,
+                                exclude_accounts: exclude,
+                                allow_model_fallback: self.config.allow_model_fallback,
+                                allow_cross_provider: self.config.allow_cross_provider,
+                                has_queued_images: rotation
+                                    .queued_prompts()
+                                    .iter()
+                                    .any(|p| p.has_images),
+                                ttl_secs: self.config.lease_ttl_secs,
+                            };
+
+                            before_lease.limited_models.clone_from(&limited_models);
+                            let select_started = Instant::now();
+                            let select = self.select_replacement(
+                                active.account.id.clone(),
+                                req,
+                                evidence.use_reserve,
+                                std::mem::take(&mut before_lease),
+                            );
+                            let mut overlay = selection::WalkOverlay {
+                                notice: &mut switch_notice,
+                                notice_msg: &notice_msg,
+                                switching_msg: &switching_msg,
+                                last_osc_status,
+                            };
+                            let Some(selection) = active.ask_during_walk(
+                                host_out,
+                                self.config.answer_status_query,
+                                router,
+                                input,
+                                &mut overlay,
+                                select,
+                            )?
+                            else {
+                                outcome = withdraw(rotation);
+                                continue;
+                            };
+                            before_lease = selection.before;
+                            self.limited.replace(selection.limited);
+                            for id in selection.signed_out {
+                                if walk_signed_out.insert(id.clone()) {
+                                    attempt_seq = attempt_seq.saturating_add(1);
+                                    self.emit_switch_attempt_rejected(make_attempt(
+                                        attempt_seq,
+                                        id,
+                                        ProviderKind::Claude,
+                                        vapor_proto::SwitchAttemptStage::Select,
+                                        vapor_proto::SwitchAttemptReason::SignedOut,
+                                        None,
+                                        elapsed_ms(select_started),
+                                        None,
                                     ));
+                                }
+                            }
+                            // Each login is tried once per walk, even if the pool offers it again.
+                            match selection
+                                .result
+                                .map(|offer| offer.filter(|o| !tried.contains(&o.lease.account_id)))
+                            {
+                                Ok(Some(offer))
+                                    if !anew
+                                        && !unopened.is_empty()
+                                        && offer.account.provider != active.provider =>
+                                {
+                                    // Decline the cross-provider offer without accepting so the
+                                    // selection worker releases its lease, then give unopened
+                                    // same-provider logins a new-conversation handoff attempt first.
+                                    self.track_decline(offer.decline());
+                                    anew = true;
+                                    queue.push_front(RotationEffect::RequestReplacementLease {
+                                        exclude: tried,
+                                    });
+                                }
+                                Ok(Some(offer)) => {
+                                    let target_account = &offer.account;
+                                    self.tried.replace(Some(target_account.id.clone()));
+                                    let stage_started = Instant::now();
+                                    let screen_tail = vapor_core::secrets::redact_secrets(
+                                        &active.screen.tail_text(80),
+                                    );
+                                    let built_handoff = if let Some(prior) = evidence.forward {
+                                        evidence.source.action.forward(
+                                            prior,
+                                            target_account,
+                                            &self.config.handoff_dir,
+                                        )
+                                    } else {
+                                        let build = match active.provider {
+                                        ProviderKind::Codex => codex::build_session_handoff,
+                                        ProviderKind::Claude => {
+                                            claude::ClaudeAdapter::build_session_handoff
+                                        }
+                                        ProviderKind::Antigravity => {
+                                            antigravity::AntigravityAdapter::build_session_handoff
+                                        }
+                                    };
+                                        build(
+                                            &self.config.session_id,
+                                            &self.folder.borrow(),
+                                            &active.account,
+                                            target_account,
+                                            &screen_tail,
+                                            &self.config.handoff_dir,
+                                            evidence.source,
+                                        )
+                                    };
+                                    match built_handoff.and_then(|mut bundle| {
+                                        launch_only = recap::keep_launch_request(
+                                            &mut bundle,
+                                            evidence.launch_request,
+                                            &self.config.handoff_dir,
+                                        )?;
+                                        Ok(bundle)
+                                    }) {
+                                        Ok(handoff) => {
+                                            last_target_label = Some(target_account.label.clone());
+                                            let (next, _) =
+                                                rotation.step(RotationInput::ReplacementLeased {
+                                                    now_secs: now_secs(),
+                                                    lease: offer.accept(),
+                                                    handoff,
+                                                });
+                                            queue.extend(next);
+                                        }
+                                        Err(err) => {
+                                            attempt_seq = attempt_seq.saturating_add(1);
+                                            self.emit_switch_attempt_rejected(make_attempt(
+                                                attempt_seq,
+                                                target_account.id.clone(),
+                                                target_account.provider,
+                                                vapor_proto::SwitchAttemptStage::StageHandoff,
+                                                vapor_proto::SwitchAttemptReason::HandoffFailed,
+                                                None,
+                                                elapsed_ms(stage_started),
+                                                None,
+                                            ));
+                                            self.switch_misses.borrow_mut().push((
+                                                target_account.label.clone(),
+                                                SwitchMiss::DidNotStart,
+                                            ));
+                                            self.track_decline(offer.decline());
+                                            let (next, _) =
+                                                rotation.step(RotationInput::NoAccountAvailable {
+                                                    now_secs: now_secs(),
+                                                    reason: format!(
+                                                        "handoff staging failed: {err}"
+                                                    ),
+                                                });
+                                            queue.extend(next);
+                                        }
+                                    }
+                                }
+                                Ok(None) if !anew && !unopened.is_empty() => {
+                                    anew = true;
+                                    queue.push_front(RotationEffect::RequestReplacementLease {
+                                        exclude: tried,
+                                    });
+                                }
+                                Ok(None) => {
                                     let (next, _) =
                                         rotation.step(RotationInput::NoAccountAvailable {
                                             now_secs: now_secs(),
-                                            reason: format!("handoff staging failed: {err}"),
+                                            reason: "No login has room.".into(),
+                                        });
+                                    // The pane gets one notice with the retry time when we park.
+                                    queue.extend(next.into_iter().filter(|effect| {
+                                        !matches!(effect, RotationEffect::ShowInlineNotice { .. })
+                                    }));
+                                }
+                                Err(err) => {
+                                    delivered = SwitchDelivery::NoAnswer;
+                                    self.note_miss(String::new(), SwitchMiss::NoAnswer);
+                                    let (next, _) =
+                                        rotation.step(RotationInput::NoAccountAvailable {
+                                            now_secs: now_secs(),
+                                            reason: err,
                                         });
                                     queue.extend(next);
                                 }
                             }
                         }
-                        Ok(None) if !anew && !unopened.is_empty() => {
-                            anew = true;
-                            queue.push_front(RotationEffect::RequestReplacementLease {
-                                exclude: tried,
+
+                        RotationEffect::StageAndSpawnReplacement { lease, handoff } => {
+                            looks_again = 0;
+                            admitted_rep_progress = None;
+                            rep_compromised = false;
+                            let same = running
+                                .as_ref()
+                                .filter(|_| lease.provider == active.provider && !launch_only);
+                            let next = match same {
+                                Some(_) if anew => NextConversation::New,
+                                Some(running) => NextConversation::Running(running.clone()),
+                                None => NextConversation::AsNamed,
+                            };
+                            // A handoff leaves to the person what nobody could read. A client that opens
+                            // the conversation itself knows it, and goes on.
+                            let unread = evidence.source.action == stage::HandoffAction::Resume
+                                && stage::left_unread(&handoff);
+                            // A session that has nothing to do stays with its conversation.
+                            let work = unread
+                                || !stage::is_recap_prompt(&handoff.continuation_prompt)
+                                || !rotation.queued_prompts().is_empty()
+                                || !evidence.waiting.is_empty()
+                                || active.keeper.as_ref().is_some_and(|k| k.waits());
+                            let same = matches!(next, NextConversation::Running(_));
+                            goes_on = same && (unread || evidence.source.previous.is_none());
+                            let falls_back = work && same;
+                            last_falls_back = falls_back;
+                            attempt_seq = attempt_seq.saturating_add(1);
+                            let started = Instant::now();
+                            attempt_started = Some(started);
+                            attempt_same_conversation = Some(same);
+                            unopened.retain(|id| *id != lease.account_id);
+                            self.next_conversation.replace(next);
+                            staged = Some(handoff);
+                            self.check_replacement_settings();
+
+                            let mut announced_target = false;
+                            if let Some(target_label) = last_target_label.take() {
+                                let msg = format!("Switching to {}", label(&target_label));
+                                switching_msg = msg.clone();
+                                notice_msg = msg;
+                                emit_osc_force(
+                                    host_out,
+                                    ProgramStatus::Working,
+                                    &switching_msg,
+                                    last_osc_status,
+                                )?;
+                                emitted_switching_osc = Some(switching_msg.clone());
+                                switch_notice
+                                    .show(host_out, &active.screen, active.looks.on(), &notice_msg)
+                                    .map_err(|e| format!("failed to show switch notice: {e}"))?;
+                                announced_target = true;
+                            }
+
+                            // Recheck enrollment after staging. Use this same snapshot for any
+                            // conversation copies the new client needs.
+                            let pool = Arc::clone(&self.transport);
+                            let mut overlay = selection::WalkOverlay {
+                                notice: &mut switch_notice,
+                                notice_msg: &notice_msg,
+                                switching_msg: &switching_msg,
+                                last_osc_status,
+                            };
+                            let listed = active.ask_during_walk(
+                                host_out,
+                                self.config.answer_status_query,
+                                router,
+                                input,
+                                &mut overlay,
+                                move |reply| reply.send(pool.list_accounts()),
+                            );
+                            let Some(accounts) =
+                                listed.inspect_err(|_| self.release_after_switch(lease.token))?
+                            else {
+                                last_falls_back = false;
+                                outcome = WalkOutcome::Withdrawn;
+                                let (next, _) = rotation.step(RotationInput::ReplacementLimited {
+                                    now_secs: now_secs(),
+                                    reason: "Switch canceled".into(),
+                                });
+                                queue.extend(next);
+                                continue;
+                            };
+                            if !announced_target
+                                && let Ok(rows) = &accounts
+                                && let Some(target) = rows.iter().find(|a| a.id == lease.account_id)
+                            {
+                                let msg = format!("Switching to {}", label(&target.label));
+                                switching_msg = msg.clone();
+                                notice_msg = msg;
+                                emit_osc_force(
+                                    host_out,
+                                    ProgramStatus::Working,
+                                    &switching_msg,
+                                    last_osc_status,
+                                )?;
+                                emitted_switching_osc = Some(switching_msg.clone());
+                                switch_notice
+                                    .show(host_out, &active.screen, active.looks.on(), &notice_msg)
+                                    .map_err(|e| format!("failed to show switch notice: {e}"))?;
+                            }
+                            let spawned = accounts.and_then(|accounts| {
+                                self.launch_accounts.replace(Some(accounts));
+                                self.spawn_for_lease(&lease, false)
                             });
-                        }
-                        Ok(None) => {
-                            let (next, _) = rotation.step(RotationInput::NoAccountAvailable {
-                                now_secs: now_secs(),
-                                reason: "No login has room.".into(),
+                            let accounts = self.launch_accounts.take().unwrap_or_default();
+                            let mut rep = match spawned {
+                                Ok(pty) => pty,
+                                Err(reason) => {
+                                    last_falls_back = false;
+                                    let label = accounts
+                                        .into_iter()
+                                        .find(|a| a.id == lease.account_id)
+                                        .map_or_else(|| lease.account_id.0.clone(), |a| a.label);
+                                    if falls_back && !unopened.contains(&lease.account_id) {
+                                        unopened.push(lease.account_id.clone());
+                                    }
+                                    let miss = SwitchMiss::launch_failure(&reason);
+                                    let attempt_reason = match &miss {
+                                        SwitchMiss::CodexRefused(_) => {
+                                            vapor_proto::SwitchAttemptReason::CodexRefused
+                                        }
+                                        _ => vapor_proto::SwitchAttemptReason::StartupFailed,
+                                    };
+                                    self.emit_switch_attempt_rejected(make_attempt(
+                                        attempt_seq,
+                                        lease.account_id.clone(),
+                                        lease.provider,
+                                        vapor_proto::SwitchAttemptStage::Spawn,
+                                        attempt_reason,
+                                        None,
+                                        elapsed_ms(started),
+                                        Some(same),
+                                    ));
+                                    self.note_miss(label, miss);
+                                    let (next, _) =
+                                        rotation.step(RotationInput::ReplacementLimited {
+                                            now_secs: now_secs(),
+                                            reason,
+                                        });
+                                    queue.extend(next);
+                                    continue;
+                                }
+                            };
+
+                            if active.declinable.get() == Some(true) {
+                                self.declinable.set(true);
+                            }
+                            if self.config.auto_approve_folder {
+                                rep.leaves = Some(active.account.clone());
+                            }
+                            // The old client goes on in the pane meanwhile. Typing there ends the start.
+                            let admission = self.admit_replacement(&mut rep, || {
+                                let Ok((drained, reported)) = active.drain_during_walk(
+                                    host_out,
+                                    self.config.answer_status_query,
+                                    &mut switch_notice,
+                                ) else {
+                                    return false;
+                                };
+                                let still_wanted = drained && router.input_current(input);
+                                if still_wanted {
+                                    if reported {
+                                        let _ = emit_osc_force(
+                                            host_out,
+                                            ProgramStatus::Working,
+                                            &switching_msg,
+                                            last_osc_status,
+                                        );
+                                    }
+                                    if !switch_notice.is_shown() {
+                                        let _ = switch_notice.show(
+                                            host_out,
+                                            &active.screen,
+                                            active.looks.on(),
+                                            &notice_msg,
+                                        );
+                                    }
+                                }
+                                still_wanted
                             });
-                            // The pane gets one notice with the retry time when we park.
-                            queue.extend(next.into_iter().filter(|effect| {
-                                !matches!(effect, RotationEffect::ShowInlineNotice { .. })
-                            }));
-                        }
-                        Err(err) => {
-                            delivered = SwitchDelivery::NoAnswer;
-                            self.note_miss(String::new(), SwitchMiss::NoAnswer);
-                            let (next, _) = rotation.step(RotationInput::NoAccountAvailable {
-                                now_secs: now_secs(),
-                                reason: err,
-                            });
+                            if matches!(admission, AdmissionResult::Limited(_)) {
+                                self.note_limited(&rep.account, now_secs());
+                            }
+                            let rejection = match &admission {
+                                AdmissionResult::Admitted | AdmissionResult::Unwanted => None,
+                                AdmissionResult::Limited(_) => {
+                                    Some((vapor_proto::SwitchAttemptReason::Limited, None))
+                                }
+                                AdmissionResult::Exited => {
+                                    Some((vapor_proto::SwitchAttemptReason::StartupFailed, None))
+                                }
+                                AdmissionResult::TimedOut => {
+                                    Some((vapor_proto::SwitchAttemptReason::DidNotStart, None))
+                                }
+                                AdmissionResult::Asks(question) => Some((
+                                    vapor_proto::SwitchAttemptReason::Asks,
+                                    Some(limit::switch_start_question(*question)),
+                                )),
+                            };
+                            if let Some((attempt_reason, question)) = rejection {
+                                let diag = limit::diagnose_rejected_pty(
+                                    &mut rep,
+                                    vapor_proto::SwitchAttemptStage::Admission,
+                                    None,
+                                    None,
+                                );
+                                self.emit_switch_attempt_rejected(diag.apply(make_attempt(
+                                    attempt_seq,
+                                    rep.account.id.clone(),
+                                    rep.provider,
+                                    vapor_proto::SwitchAttemptStage::Admission,
+                                    attempt_reason,
+                                    question,
+                                    elapsed_ms(attempt_started.unwrap_or(started)),
+                                    attempt_same_conversation,
+                                )));
+                            }
+                            let miss = match admission {
+                                AdmissionResult::Admitted | AdmissionResult::Unwanted => None,
+                                AdmissionResult::Limited(_) => Some(SwitchMiss::Limited),
+                                AdmissionResult::Exited => Some(SwitchMiss::StartupFailed),
+                                AdmissionResult::TimedOut => Some(SwitchMiss::DidNotStart),
+                                AdmissionResult::Asks(question) => {
+                                    Some(SwitchMiss::Asks(question, command_to_open(&rep.account)))
+                                }
+                            };
+                            if let Some(miss) = miss {
+                                // Claude Code can also ask something about the conversation itself.
+                                if falls_back
+                                    && matches!(
+                                        miss,
+                                        SwitchMiss::StartupFailed
+                                            | SwitchMiss::DidNotStart
+                                            | SwitchMiss::Asks(StartQuestion::Other, _)
+                                    )
+                                    && !unopened.contains(&rep.account.id)
+                                {
+                                    unopened.push(rep.account.id.clone());
+                                }
+                                self.note_miss(rep.account.label.clone(), miss);
+                            }
+                            if matches!(admission, AdmissionResult::Admitted) {
+                                admitted_rep_progress = Some(rep.progress_seq);
+                            } else {
+                                last_falls_back = false;
+                            }
+                            if matches!(admission, AdmissionResult::Unwanted) {
+                                outcome = WalkOutcome::Withdrawn;
+                            }
+                            *pending_pty = Some(rep);
+
+                            let input = match admission {
+                                AdmissionResult::Admitted => RotationInput::ReplacementAdmitted {
+                                    now_secs: now_secs(),
+                                },
+                                AdmissionResult::Limited(reason) => {
+                                    RotationInput::ReplacementLimited {
+                                        now_secs: now_secs(),
+                                        reason,
+                                    }
+                                }
+                                AdmissionResult::Exited
+                                | AdmissionResult::Unwanted
+                                | AdmissionResult::TimedOut
+                                | AdmissionResult::Asks(_) => RotationInput::ReplacementTimedOut {
+                                    now_secs: now_secs(),
+                                },
+                            };
+                            let (next, _) = rotation.step(input);
                             queue.extend(next);
                         }
-                    }
-                }
 
-                RotationEffect::StageAndSpawnReplacement { lease, handoff } => {
-                    looks_again = 0;
-                    let same = running
-                        .as_ref()
-                        .filter(|_| lease.provider == active.provider && !launch_only);
-                    let next = match same {
-                        Some(_) if anew => NextConversation::New,
-                        Some(running) => NextConversation::Running(running.clone()),
-                        None => NextConversation::AsNamed,
-                    };
-                    // A handoff leaves to the person what nobody could read. A client that opens
-                    // the conversation itself knows it, and goes on.
-                    let unread = evidence.source.action == stage::HandoffAction::Resume
-                        && stage::left_unread(&handoff);
-                    // A session that has nothing to do stays with its conversation.
-                    let work = unread
-                        || !stage::is_recap_prompt(&handoff.continuation_prompt)
-                        || !rotation.queued_prompts().is_empty()
-                        || !evidence.waiting.is_empty()
-                        || active.keeper.as_ref().is_some_and(|k| k.waits());
-                    let same = matches!(next, NextConversation::Running(_));
-                    goes_on = same && (unread || evidence.source.previous.is_none());
-                    let falls_back = work && same;
-                    unopened.retain(|id| *id != lease.account_id);
-                    self.next_conversation.replace(next);
-                    staged = Some(handoff);
-                    self.check_replacement_settings();
-                    // Recheck enrollment after staging. Use this same snapshot for any
-                    // conversation copies the new client needs.
-                    let pool = Arc::clone(&self.transport);
-                    let listed = active.ask_at_limit(
-                        host_out,
-                        self.config.answer_status_query,
-                        router,
-                        input,
-                        move |reply| reply.send(pool.list_accounts()),
-                    );
-                    let Some(accounts) =
-                        listed.inspect_err(|_| self.release_after_switch(lease.token))?
-                    else {
-                        outcome = WalkOutcome::Withdrawn;
-                        let (next, _) = rotation.step(RotationInput::ReplacementLimited {
-                            now_secs: now_secs(),
-                            reason: "Switch canceled".into(),
-                        });
-                        queue.extend(next);
-                        continue;
-                    };
-                    let spawned = accounts.and_then(|accounts| {
-                        self.launch_accounts.replace(Some(accounts));
-                        self.spawn_for_lease(&lease, false)
-                    });
-                    let accounts = self.launch_accounts.take().unwrap_or_default();
-                    let mut rep = match spawned {
-                        Ok(pty) => pty,
-                        Err(reason) => {
-                            let label = accounts
-                                .into_iter()
-                                .find(|a| a.id == lease.account_id)
-                                .map_or_else(|| lease.account_id.0.clone(), |a| a.label);
-                            if falls_back {
-                                unopened.push(lease.account_id.clone());
+                        RotationEffect::CheckOriginalBeforeStop => {
+                            switch_notice
+                                .clear(host_out, &active.screen)
+                                .map_err(|e| format!("failed to clear switch notice: {e}"))?;
+                            if admitted_rep_progress.is_none()
+                                && let Some(rep) = pending_pty.as_ref()
+                            {
+                                admitted_rep_progress = Some(rep.progress_seq);
                             }
-                            self.note_miss(label, SwitchMiss::launch_failure(&reason));
-                            let (next, _) = rotation.step(RotationInput::ReplacementLimited {
+                            let SwapCheck {
+                                mut destination,
+                                switching,
+                                replacement_ready,
+                                replacement_settling,
+                                replacement_current,
+                                original_current,
+                                still_limited,
+                                transcript_advanced,
+                                rewritten,
+                                agy_changed,
+                            } = before.check(
+                                active,
+                                pending_pty.as_mut(),
+                                host_out,
+                                router,
+                                &evidence,
+                                rotation.watermark(),
+                                staged.as_ref().filter(|_| !launch_only),
+                                admitted_rep_progress,
+                                rep_compromised,
+                            )?;
+                            // Recovery or a person's input takes priority over trying another
+                            // harness. Otherwise retire only this unavailable replacement.
+                            let replacement_missing = still_limited
+                                && !transcript_advanced
+                                && !(switching && replacement_ready && replacement_current);
+                            // Either client can print while Vapor looks at it, for example a title,
+                            // a line about a helper, or a synchronized update closing. Then the look
+                            // proves nothing, so look again outside the lock. A client that prints
+                            // without end gets eight looks.
+                            if switching
+                                && (!original_current
+                                    || replacement_missing
+                                        && (replacement_ready || replacement_settling))
+                                && looks_again < 8
+                            {
+                                drop(destination);
+                                looks_again += 1;
+                                let delay = Duration::from_millis(5 * looks_again);
+                                if original_current {
+                                    if replacement_settling && let Some(rep) = pending_pty.as_mut()
+                                    {
+                                        let expected_progress =
+                                            admitted_rep_progress.unwrap_or(rep.progress_seq);
+                                        let wait = rep.pump_while(
+                                            &mut io::sink(),
+                                            true,
+                                            delay,
+                                            |pty| pty.screen.frame_complete(),
+                                            |pty| {
+                                                pty.progress_seq == expected_progress
+                                                    && (!pty.screen.frame_complete()
+                                                        || pty.ready_for_swap_frame())
+                                            },
+                                        )?;
+                                        if wait == prompt::PromptWait::Changed {
+                                            rep_compromised = true;
+                                        }
+                                    } else {
+                                        std::thread::sleep(delay);
+                                    }
+                                } else {
+                                    // A workflow can report again while we draw its last update.
+                                    // Drain the burst between looks without holding the input lock.
+                                    active.pump(host_out, false, delay, |_| false)?;
+                                }
+                                queue.push_front(RotationEffect::CheckOriginalBeforeStop);
+                                continue;
+                            }
+                            if replacement_missing {
+                                drop(destination);
+                                let falls_back = std::mem::take(&mut last_falls_back);
+                                if switching && let Some(rep) = pending_pty.as_mut() {
+                                    if falls_back && !unopened.contains(&rep.account.id) {
+                                        unopened.push(rep.account.id.clone());
+                                    }
+                                    if attempt_seq == 0 {
+                                        attempt_seq = 1;
+                                    }
+                                    let diag = limit::diagnose_rejected_pty(
+                                        rep,
+                                        vapor_proto::SwitchAttemptStage::PreCommit,
+                                        Some(replacement_ready),
+                                        Some(replacement_current),
+                                    );
+                                    self.emit_switch_attempt_rejected(diag.apply(make_attempt(
+                                        attempt_seq,
+                                        rep.account.id.clone(),
+                                        rep.provider,
+                                        vapor_proto::SwitchAttemptStage::PreCommit,
+                                        vapor_proto::SwitchAttemptReason::DidNotStart,
+                                        None,
+                                        attempt_started.map_or(0, elapsed_ms),
+                                        attempt_same_conversation,
+                                    )));
+                                    self.note_miss(
+                                        rep.account.label.clone(),
+                                        SwitchMiss::DidNotStart,
+                                    );
+                                }
+                                let (next, _) = rotation.step(RotationInput::ReplacementTimedOut {
+                                    now_secs: now_secs(),
+                                });
+                                queue.extend(next);
+                                continue;
+                            }
+                            last_falls_back = false;
+                            let (next, _) = rotation.step(RotationInput::OriginalCheckResult {
                                 now_secs: now_secs(),
-                                reason,
+                                still_limited,
+                                transcript_advanced,
+                                quota_renewed: false,
                             });
-                            queue.extend(next);
-                            continue;
-                        }
-                    };
-
-                    if active.declinable.get() == Some(true) {
-                        self.declinable.set(true);
-                    }
-                    if self.config.auto_approve_folder {
-                        rep.leaves = Some(active.account.clone());
-                    }
-                    // The old client goes on in the pane meanwhile. Typing there ends the start.
-                    let admission = self.admit_replacement(&mut rep, || {
-                        active
-                            .drain_before_key(host_out, self.config.answer_status_query)
-                            .is_ok()
-                            && router.input_current(input)
-                    });
-                    if matches!(admission, AdmissionResult::Limited(_)) {
-                        self.note_limited(&rep.account, now_secs());
-                    }
-                    let miss = match admission {
-                        AdmissionResult::Admitted | AdmissionResult::Unwanted => None,
-                        AdmissionResult::Limited(_) => Some(SwitchMiss::Limited),
-                        AdmissionResult::Exited => Some(SwitchMiss::StartupFailed),
-                        AdmissionResult::TimedOut => Some(SwitchMiss::DidNotStart),
-                        AdmissionResult::Asks(question) => {
-                            Some(SwitchMiss::Asks(question, command_to_open(&rep.account)))
-                        }
-                    };
-                    if let Some(miss) = miss {
-                        // Claude Code can also ask something about the conversation itself.
-                        if falls_back
-                            && matches!(
-                                miss,
-                                SwitchMiss::StartupFailed
-                                    | SwitchMiss::DidNotStart
-                                    | SwitchMiss::Asks(StartQuestion::Other, _)
-                            )
-                        {
-                            unopened.push(rep.account.id.clone());
-                        }
-                        self.note_miss(rep.account.label.clone(), miss);
-                    }
-                    *pending_pty = Some(rep);
-
-                    let input = match admission {
-                        AdmissionResult::Admitted => RotationInput::ReplacementAdmitted {
-                            now_secs: now_secs(),
-                        },
-                        AdmissionResult::Limited(reason) => RotationInput::ReplacementLimited {
-                            now_secs: now_secs(),
-                            reason,
-                        },
-                        AdmissionResult::Exited
-                        | AdmissionResult::Unwanted
-                        | AdmissionResult::TimedOut
-                        | AdmissionResult::Asks(_) => RotationInput::ReplacementTimedOut {
-                            now_secs: now_secs(),
-                        },
-                    };
-                    let (next, _) = rotation.step(input);
-                    queue.extend(next);
-                }
-
-                RotationEffect::CheckOriginalBeforeStop => {
-                    let SwapCheck {
-                        mut destination,
-                        switching,
-                        replacement_ready,
-                        replacement_current,
-                        original_current,
-                        still_limited,
-                        transcript_advanced,
-                        rewritten,
-                        agy_changed,
-                    } = before.check(
-                        active,
-                        pending_pty.as_mut(),
-                        host_out,
-                        router,
-                        &evidence,
-                        rotation.watermark(),
-                        staged.as_ref().filter(|_| !launch_only),
-                    )?;
-                    // Recovery or a person's input takes priority over trying another
-                    // harness. Otherwise retire only this unavailable replacement.
-                    let replacement_missing = still_limited
-                        && !transcript_advanced
-                        && !(switching && replacement_ready && replacement_current);
-                    // Either client can print while Vapor looks at it, for example a title or
-                    // a line about a helper. Then the look proves nothing, so look again
-                    // outside the lock. A client that prints without end gets eight looks.
-                    if switching
-                        && (!original_current || replacement_missing && replacement_ready)
-                        && looks_again < 8
-                    {
-                        drop(destination);
-                        looks_again += 1;
-                        let delay = Duration::from_millis(5 * looks_again);
-                        if original_current {
-                            std::thread::sleep(delay);
-                        } else {
-                            // A workflow can report again while we draw its last update.
-                            // Drain the burst between looks without holding the input lock.
-                            active.pump(host_out, false, delay, |_| false)?;
-                        }
-                        queue.push_front(RotationEffect::CheckOriginalBeforeStop);
-                        continue;
-                    }
-                    if replacement_missing {
-                        drop(destination);
-                        if switching && let Some(rep) = pending_pty.as_ref() {
-                            self.note_miss(rep.account.label.clone(), SwitchMiss::DidNotStart);
-                        }
-                        let (next, _) = rotation.step(RotationInput::ReplacementTimedOut {
-                            now_secs: now_secs(),
-                        });
-                        queue.extend(next);
-                        continue;
-                    }
-                    let (next, _) = rotation.step(RotationInput::OriginalCheckResult {
-                        now_secs: now_secs(),
-                        still_limited,
-                        transcript_advanced,
-                        quota_renewed: false,
-                    });
-                    if next
-                        .iter()
-                        .any(|effect| matches!(effect, RotationEffect::CommitInPlaceSwap { .. }))
-                    {
-                        retargeted_at = Some(Instant::now());
-                        if let Some(replacement) = pending_pty.as_ref() {
-                            *destination = Arc::clone(&replacement.writer);
-                        }
-                    } else {
-                        outcome = WalkOutcome::Withdrawn;
-                        if rewritten && still_limited {
-                            self.note_miss(String::new(), SwitchMiss::Changed);
-                            delivered = SwitchDelivery::Changed;
-                        } else if (transcript_advanced
-                            && active.provider != ProviderKind::Antigravity)
-                            || (still_limited && agy_changed)
-                        {
-                            delivered = SwitchDelivery::RecheckLog;
-                        }
-                    }
-                    drop(destination);
-                    queue.extend(next);
-                }
-
-                RotationEffect::RetireUntypedReplacement {
-                    lease_token,
-                    discard_handoff_id,
-                } => {
-                    if let Some(mut rep) = pending_pty.take() {
-                        rep.kill_and_reap();
-                        self.take_back_passed_over(&mut rep);
-                    }
-                    self.pending_carries.borrow_mut().clear();
-                    if !discard_handoff_id.is_empty() {
-                        let path =
-                            stage::handoff_json_path(&self.config.handoff_dir, &discard_handoff_id);
-                        let _ = std::fs::remove_file(path);
-                    }
-                    self.release_after_switch(lease_token);
-                }
-
-                RotationEffect::ReleaseTypedReplacement { lease_token } => {
-                    // KeepTypedReplacement: do not kill a replacement the user typed into.
-                    if pending_pty.take().is_some() {
-                        self.keep_conversation_files();
-                    }
-                    self.release_after_switch(lease_token);
-                }
-
-                RotationEffect::CommitInPlaceSwap {
-                    new_epoch,
-                    new_lease,
-                    mut deliver_prompts,
-                    banner: _,
-                } => {
-                    let from_account = active.account.id.clone();
-                    if let Some(bundle) = staged.take_if(|_| goes_on) {
-                        let dir = &self.config.handoff_dir;
-                        let _ =
-                            std::fs::remove_file(stage::handoff_json_path(dir, &bundle.handoff_id));
-                        let text = recap::go_on(&bundle, evidence.source.action);
-                        deliver_prompts.retain_mut(|prompt| {
-                            let word_to_go_on = prompt.id.starts_with("continuation:");
-                            if word_to_go_on && let Some(text) = &text {
-                                prompt.text.clone_from(text);
+                            if next.iter().any(|effect| {
+                                matches!(effect, RotationEffect::CommitInPlaceSwap { .. })
+                            }) {
+                                retargeted_at = Some(Instant::now());
+                                if let Some(replacement) = pending_pty.as_ref() {
+                                    *destination = Arc::clone(&replacement.writer);
+                                }
+                            } else {
+                                outcome = WalkOutcome::Withdrawn;
+                                if rewritten && still_limited {
+                                    self.note_miss(String::new(), SwitchMiss::Changed);
+                                    delivered = SwitchDelivery::Changed;
+                                } else if (transcript_advanced
+                                    && active.provider != ProviderKind::Antigravity)
+                                    || (still_limited && agy_changed)
+                                {
+                                    delivered = SwitchDelivery::RecheckLog;
+                                }
                             }
-                            !word_to_go_on || text.is_some()
-                        });
-                    }
-                    // Keep a second refusal from bouncing back to the picker.
-                    // This exclusion belongs to this wrapper only, after commit.
-                    if evidence.warning {
-                        self.note_limited(&active.account, now_secs());
-                    }
+                            drop(destination);
+                            queue.extend(next);
+                        }
 
-                    let mut replacement = pending_pty
-                        .take()
-                        .ok_or_else(|| "missing replacement PTY during commit".to_string())?;
-                    if evidence.anew {
-                        replacement.launch_notice = Some(NEW_CONVERSATION);
-                    }
-                    let waiting = active
-                        .keeper
-                        .take()
-                        .map(|k| k.waiting())
-                        .unwrap_or_default();
-                    self.attach_replacement(
-                        active,
-                        replacement,
-                        retargeted_at.unwrap_or_else(Instant::now),
-                        host_out,
-                    )?;
-                    if let Some((enters, _)) = &mut active.opening_history {
-                        *enters = router.enters();
-                    }
-                    turn = None;
+                        RotationEffect::RetireUntypedReplacement {
+                            lease_token,
+                            discard_handoff_id,
+                        } => {
+                            last_falls_back = false;
+                            if let Some(mut rep) = pending_pty.take() {
+                                rep.kill_and_reap();
+                                self.take_back_passed_over(&mut rep);
+                            }
+                            self.pending_carries.borrow_mut().clear();
+                            if !discard_handoff_id.is_empty() {
+                                let path = stage::handoff_json_path(
+                                    &self.config.handoff_dir,
+                                    &discard_handoff_id,
+                                );
+                                let _ = std::fs::remove_file(path);
+                            }
+                            self.release_after_switch(lease_token);
+                        }
 
-                    // The previous client gets no more messages. What reached it after the copy
-                    // was made is only in its own file.
-                    let copy = provider_config_dir(&active.account, ProviderKind::Claude)
-                        .zip(evidence.source.path)
-                        .and_then(|(profile, own)| {
-                            let project = own.parent()?.file_name()?;
-                            Some(
-                                profile
-                                    .join("projects")
-                                    .join(project)
-                                    .join(own.file_name()?),
-                            )
-                        });
-                    let messages = match evidence.checkpoint {
-                        Some(seal) => seal.waiting(evidence.waiting, copy.as_deref()),
-                        None => evidence.waiting.to_vec(),
-                    };
-                    let in_the_handoff: &[_] = if goes_on { &[] } else { evidence.waiting };
-                    deliver_prompts.extend(recap::waiting(&messages, in_the_handoff));
+                        RotationEffect::ReleaseTypedReplacement { lease_token } => {
+                            last_falls_back = false;
+                            // KeepTypedReplacement: do not kill a replacement the user typed into.
+                            if pending_pty.take().is_some() {
+                                self.keep_conversation_files();
+                            }
+                            self.release_after_switch(lease_token);
+                        }
 
-                    let mut prompts = deliver_prompts.into_iter().chain(waiting).peekable();
-                    // Only a finished turn leaves nothing to type, unless the person wants that.
-                    let had_finished = prompts.peek().is_none() && self.config.auto_continue;
-                    // The client's own report came while it was hidden, so it won't repeat it.
-                    let status = match prompts.peek() {
-                        Some(_) => ProgramStatus::Working,
-                        None => ProgramStatus::Idle,
-                    };
+                        RotationEffect::CommitInPlaceSwap {
+                            new_epoch,
+                            new_lease,
+                            mut deliver_prompts,
+                            banner: _,
+                        } => {
+                            last_falls_back = false;
+                            switch_notice
+                                .clear(host_out, &active.screen)
+                                .map_err(|e| format!("failed to clear switch notice: {e}"))?;
+                            let from_account = active.account.id.clone();
+                            if let Some(bundle) = staged.take_if(|_| goes_on) {
+                                let dir = &self.config.handoff_dir;
+                                let _ = std::fs::remove_file(stage::handoff_json_path(
+                                    dir,
+                                    &bundle.handoff_id,
+                                ));
+                                let text = recap::go_on(&bundle, evidence.source.action);
+                                deliver_prompts.retain_mut(|prompt| {
+                                    let word_to_go_on = prompt.id.starts_with("continuation:");
+                                    if word_to_go_on && let Some(text) = &text {
+                                        prompt.text.clone_from(text);
+                                    }
+                                    !word_to_go_on || text.is_some()
+                                });
+                            }
+                            // Keep a second refusal from bouncing back to the picker.
+                            // This exclusion belongs to this wrapper only, after commit.
+                            if evidence.warning {
+                                self.note_limited(&active.account, now_secs());
+                            }
+
+                            let mut replacement = pending_pty.take().ok_or_else(|| {
+                                "missing replacement PTY during commit".to_string()
+                            })?;
+                            if evidence.anew {
+                                replacement.launch_notice = Some(NEW_CONVERSATION);
+                            }
+                            let waiting = active
+                                .keeper
+                                .take()
+                                .map(|k| k.waiting())
+                                .unwrap_or_default();
+                            self.attach_replacement(
+                                active,
+                                replacement,
+                                retargeted_at.unwrap_or_else(Instant::now),
+                                host_out,
+                            )?;
+                            if let Some((enters, _)) = &mut active.opening_history {
+                                *enters = router.enters();
+                            }
+                            turn = None;
+
+                            // The previous client gets no more messages. What reached it after the copy
+                            // was made is only in its own file.
+                            let copy = provider_config_dir(&active.account, ProviderKind::Claude)
+                                .zip(evidence.source.path)
+                                .and_then(|(profile, own)| {
+                                    let project = own.parent()?.file_name()?;
+                                    Some(
+                                        profile
+                                            .join("projects")
+                                            .join(project)
+                                            .join(own.file_name()?),
+                                    )
+                                });
+                            let messages = match evidence.checkpoint {
+                                Some(seal) => seal.waiting(evidence.waiting, copy.as_deref()),
+                                None => evidence.waiting.to_vec(),
+                            };
+                            let in_the_handoff: &[_] = if goes_on { &[] } else { evidence.waiting };
+                            deliver_prompts.extend(recap::waiting(&messages, in_the_handoff));
+
+                            let mut prompts = deliver_prompts.into_iter().chain(waiting).peekable();
+                            // Only a finished turn leaves nothing to type, unless the person wants that.
+                            let had_finished =
+                                prompts.peek().is_none() && self.config.auto_continue;
+                            // The client's own report came while it was hidden, so it won't repeat it.
+                            let status = match prompts.peek() {
+                                Some(_) => ProgramStatus::Working,
+                                None => ProgramStatus::Idle,
+                            };
+                            emit_osc_force(
+                                host_out,
+                                status,
+                                &format!("Continued on {}", active.account.label),
+                                last_osc_status,
+                            )?;
+
+                            if let Some(prompt) = prompts.next() {
+                                let (typed_at, now) = (evidence.input_at_detection, Instant::now());
+                                let mut keep = if prompt.id.starts_with("continuation:") {
+                                    let kind = keeper::Kind::Handoff;
+                                    keeper::Keeper::new(kind, &prompt.text, typed_at, now)
+                                } else {
+                                    keeper::Keeper::message(prompt.clone(), typed_at, now)
+                                };
+                                keep.rest = prompts.collect();
+                                let enters = active.enters_written.get();
+                                let delivery = active.deliver_prompt(
+                                    &prompt.text,
+                                    host_out,
+                                    &self.config.pace,
+                                    self.config.answer_status_query,
+                                    || !router.input_current(evidence.input_at_detection),
+                                )?;
+                                let entered = active.enters_written.get() != enters;
+                                keep.wrote(active.paste_screen.take(), entered, Instant::now());
+                                let paid = active.screen.frame_complete()
+                                    && offers_paid_usage(&active.screen);
+                                let limited = matches!(
+                                    delivery,
+                                    PromptDelivery::Limited { .. } | PromptDelivery::PaidAfterEnter
+                                ) || paid;
+                                let stopped = matches!(
+                                    delivery,
+                                    PromptDelivery::PersonTook { .. }
+                                        | PromptDelivery::Paused { .. }
+                                        | PromptDelivery::Refused(_)
+                                );
+                                if !stopped && let Some(bundle) = staged.take() {
+                                    let submission = if limited || !entered {
+                                        Submission::limited(entered)
+                                    } else {
+                                        Submission::Submitted
+                                    };
+                                    delivered = SwitchDelivery::Handoff {
+                                        bundle: Box::new(bundle),
+                                        submission,
+                                    };
+                                }
+                                if stopped {
+                                    if keep.stopped(delivery, active, Instant::now())
+                                        == keeper::Update::Notice
+                                    {
+                                        active.reported = None;
+                                    }
+                                } else {
+                                    if limited
+                                        && let Some(blocked) =
+                                            delivery.blocked(&active.account.label, paid)
+                                    {
+                                        active.reported = None;
+                                        active.blocked_handoff = Some(blocked);
+                                    }
+                                    active.keeper = Some(Box::new(keep));
+                                }
+                                if stopped && let Some(bundle) = &staged {
+                                    let dir = &self.config.handoff_dir;
+                                    let path = stage::handoff_json_path(dir, &bundle.handoff_id);
+                                    writeln!(
+                                        host_out,
+                                        "\r\n[vapor] Resume from the handoff file at {}\r",
+                                        path.to_string_lossy().escape_debug()
+                                    )
+                                    .and_then(|()| active.paint_screen(host_out))
+                                    .map_err(|e| {
+                                        format!("failed to show the saved handoff: {e}")
+                                    })?;
+                                }
+                            }
+
+                            // The painted screen has no colours, and the host may have been
+                            // resized while the replacement started. Take the host's size as it
+                            // is now and have the client draw every row over it itself.
+                            let previous_size = self.size.get();
+                            if let Some(size) =
+                                self.size_source.as_ref().and_then(|source| source())
+                            {
+                                self.size.set(size);
+                            }
+                            // A synthetic resize invalidates the only visible echo
+                            // on a client that won't repaint until the next key.
+                            if self.size.get() != previous_size
+                                || (active.keeper.is_none()
+                                    && !matches!(
+                                        delivered,
+                                        SwitchDelivery::Handoff {
+                                            submission: Submission::BeforeEnter
+                                                | Submission::LimitedAfterEnter,
+                                            ..
+                                        }
+                                    ))
+                            {
+                                active.force_redraw(self.size.get());
+                            }
+
+                            let receipt = HandoffReceipt {
+                                session_id: self.config.session_id.clone(),
+                                swap_epoch: new_epoch,
+                                from_account,
+                                to_account: new_lease.account_id.clone(),
+                                to_provider: new_lease.provider,
+                                committed_at_secs: now_secs(),
+                                reason: self.switch_reason.borrow().clone(),
+                            };
+                            self.emit_event(PoolEvent::HandoffCommitted(receipt.clone()));
+                            if had_finished {
+                                self.nothing_was_cut_off();
+                            }
+                            // After the handoff, never before: the daemon hears of the switch, and
+                            // then which conversation the next client runs.
+                            self.registers(&active.account, active.native_id.as_deref());
+                            if let Some(cb) = &self.on_handoff {
+                                cb(&receipt);
+                            }
+                            handoff_receipts.push(receipt);
+                            outcome = WalkOutcome::Committed;
+                        }
+                    }
+                }
+
+                if outcome == WalkOutcome::Committed
+                    && let Some(blocked) = &active.blocked_handoff
+                {
                     emit_osc_force(
                         host_out,
-                        status,
-                        &format!("Continued on {}", active.account.label),
+                        ProgramStatus::Blocked,
+                        &blocked.message,
                         last_osc_status,
                     )?;
-
-                    if let Some(prompt) = prompts.next() {
-                        let (typed_at, now) = (evidence.input_at_detection, Instant::now());
-                        let mut keep = if prompt.id.starts_with("continuation:") {
-                            let kind = keeper::Kind::Handoff;
-                            keeper::Keeper::new(kind, &prompt.text, typed_at, now)
-                        } else {
-                            keeper::Keeper::message(prompt.clone(), typed_at, now)
-                        };
-                        keep.rest = prompts.collect();
-                        let enters = active.enters_written.get();
-                        let delivery = active.deliver_prompt(
-                            &prompt.text,
-                            host_out,
-                            &self.config.pace,
-                            self.config.answer_status_query,
-                            || !router.input_current(evidence.input_at_detection),
-                        )?;
-                        let entered = active.enters_written.get() != enters;
-                        keep.wrote(active.paste_screen.take(), entered, Instant::now());
-                        let paid =
-                            active.screen.frame_complete() && offers_paid_usage(&active.screen);
-                        let limited = matches!(
-                            delivery,
-                            PromptDelivery::Limited { .. } | PromptDelivery::PaidAfterEnter
-                        ) || paid;
-                        let stopped = matches!(
-                            delivery,
-                            PromptDelivery::PersonTook { .. }
-                                | PromptDelivery::Paused { .. }
-                                | PromptDelivery::Refused(_)
-                        );
-                        if !stopped && let Some(bundle) = staged.take() {
-                            let submission = if limited || !entered {
-                                Submission::limited(entered)
-                            } else {
-                                Submission::Submitted
-                            };
-                            delivered = SwitchDelivery::Handoff {
-                                bundle: Box::new(bundle),
-                                submission,
-                            };
-                        }
-                        if stopped {
-                            if keep.stopped(delivery, active, Instant::now())
-                                == keeper::Update::Notice
-                            {
-                                active.reported = None;
-                            }
-                        } else {
-                            if limited
-                                && let Some(blocked) = delivery.blocked(&active.account.label, paid)
-                            {
-                                active.reported = None;
-                                active.blocked_handoff = Some(blocked);
-                            }
-                            active.keeper = Some(Box::new(keep));
-                        }
-                        if stopped && let Some(bundle) = &staged {
-                            let dir = &self.config.handoff_dir;
-                            let path = stage::handoff_json_path(dir, &bundle.handoff_id);
-                            writeln!(
-                                host_out,
-                                "\r\n[vapor] Resume from the handoff file at {}\r",
-                                path.to_string_lossy().escape_debug()
-                            )
-                            .and_then(|()| active.paint_screen(host_out))
-                            .map_err(|e| format!("failed to show the saved handoff: {e}"))?;
-                        }
-                    }
-
-                    // The painted screen has no colours, and the host may have been
-                    // resized while the replacement started. Take the host's size as it
-                    // is now and have the client draw every row over it itself.
-                    let previous_size = self.size.get();
-                    if let Some(size) = self.size_source.as_ref().and_then(|source| source()) {
-                        self.size.set(size);
-                    }
-                    // A synthetic resize invalidates the only visible echo
-                    // on a client that won't repaint until the next key.
-                    if self.size.get() != previous_size
-                        || (active.keeper.is_none()
-                            && !matches!(
-                                delivered,
-                                SwitchDelivery::Handoff {
-                                    submission: Submission::BeforeEnter
-                                        | Submission::LimitedAfterEnter,
-                                    ..
-                                }
-                            ))
-                    {
-                        active.force_redraw(self.size.get());
-                    }
-
-                    let receipt = HandoffReceipt {
-                        session_id: self.config.session_id.clone(),
-                        swap_epoch: new_epoch,
-                        from_account,
-                        to_account: new_lease.account_id.clone(),
-                        to_provider: new_lease.provider,
-                        committed_at_secs: now_secs(),
-                        reason: self.switch_reason.borrow().clone(),
-                    };
-                    self.emit_event(PoolEvent::HandoffCommitted(receipt.clone()));
-                    if had_finished {
-                        self.nothing_was_cut_off();
-                    }
-                    // After the handoff, never before: the daemon hears of the switch, and
-                    // then which conversation the next client runs.
-                    self.registers(&active.account, active.native_id.as_deref());
-                    if let Some(cb) = &self.on_handoff {
-                        cb(&receipt);
-                    }
-                    handoff_receipts.push(receipt);
-                    outcome = WalkOutcome::Committed;
                 }
+                before_lease.limited_models = limited_models;
+                // The limit stands, so the session waits for its next try as after any other walk.
+                if matches!(delivered, SwitchDelivery::Changed) {
+                    outcome = WalkOutcome::Exhausted;
+                }
+                Ok((outcome, delivered, before_lease))
+            })();
+
+        // Unconditional cleanup on every walk exit (committed, exhausted, withdrawn, or error).
+        let _ = switch_notice.clear(host_out, &active.screen);
+        tracker.set_switching(false);
+        let withdrawn_or_err = matches!(&result, Ok((WalkOutcome::Withdrawn, ..)) | Err(_));
+        if withdrawn_or_err && !active.eof_seen {
+            let view = ScreenView::read(active);
+            let status = active.supervision_status(&view);
+            if let Some(base) = status.clone() {
+                tracker.set_base(base);
+            }
+            if let Some(event) = tracker.poll(Instant::now(), now_secs(), false) {
+                self.emit_event(event);
+            }
+            if active.native_status && emitted_switching_osc.is_some() {
+                let (osc_state, osc_msg) = match status.as_ref() {
+                    Some(s) => match s.activity {
+                        SessionActivity::Working => (ProgramStatus::Working, ""),
+                        SessionActivity::Idle => (ProgramStatus::Idle, ""),
+                        SessionActivity::NeedsYou => (
+                            ProgramStatus::Blocked,
+                            s.attention.as_ref().map_or("", |(_, msg)| msg.as_str()),
+                        ),
+                    },
+                    None => (ProgramStatus::Idle, ""),
+                };
+                let _ = emit_osc_force(host_out, osc_state, osc_msg, last_osc_status);
             }
         }
-
-        if outcome == WalkOutcome::Committed
-            && let Some(blocked) = &active.blocked_handoff
-        {
-            emit_osc_force(
-                host_out,
-                ProgramStatus::Blocked,
-                &blocked.message,
-                last_osc_status,
-            )?;
-        }
-        before_lease.limited_models = limited_models;
-        // The limit stands, so the session waits for its next try as after any other walk.
-        if matches!(delivered, SwitchDelivery::Changed) {
-            outcome = WalkOutcome::Exhausted;
-        }
-        Ok((outcome, delivered, before_lease))
+        result
     }
 
     fn is_claude_signed_out(&self, account: &AccountRecord, initial: bool) -> bool {
@@ -8688,6 +9339,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             }),
             rx: None,
             deadline: None,
+            active: Arc::clone(&self.active_login_lookups),
         });
         Ok(pty)
     }
@@ -10022,6 +10674,7 @@ struct SwapCheck<'a> {
     destination: std::sync::MutexGuard<'a, SharedPtyWriter>,
     switching: bool,
     replacement_ready: bool,
+    replacement_settling: bool,
     replacement_current: bool,
     /// The original printed nothing during this look, and its last frame is whole.
     original_current: bool,
@@ -10053,14 +10706,25 @@ impl BeforeSwap {
         evidence: &WalkEvidence<'_>,
         watermark: Option<&vapor_proto::TranscriptWatermark>,
         staged: Option<&HandoffBundle>,
+        expected_rep_progress: Option<u64>,
+        rep_compromised: bool,
     ) -> Result<SwapCheck<'a>, String> {
         // The private client can ask about terminal capabilities.
         // Finish that exchange before sampling the original's
         // transcript, pending screen output and watermark.
-        let replacement_ready = match pending_pty.as_deref_mut() {
-            Some(rep) => rep.ready_for_swap()?,
-            None => false,
+        let readiness = if rep_compromised {
+            SwapReadiness::NotReady
+        } else {
+            match pending_pty.as_deref_mut() {
+                Some(rep) => {
+                    let expected = expected_rep_progress.unwrap_or(rep.progress_seq);
+                    rep.check_swap_readiness(expected)?
+                }
+                None => SwapReadiness::NotReady,
+            }
         };
+        let replacement_ready = readiness == SwapReadiness::Ready;
+        let replacement_settling = readiness == SwapReadiness::Settling;
         // The choice can change while the hidden client starts. Read it after
         // its last exchange, before checking the original and locking input.
         let switching = active.switching_allowed(host_out)?;
@@ -10187,6 +10851,7 @@ impl BeforeSwap {
             destination,
             switching,
             replacement_ready,
+            replacement_settling,
             replacement_current,
             original_current,
             still_limited,
@@ -10849,9 +11514,36 @@ struct HeartbeatState {
     sync_seq: u64,
     turn_completed: bool,
     check_conversation: bool,
+    trail_busy: bool,
+    handover_pause: bool,
     token: Option<LeaseToken>,
     renewal: Option<renewal::Renewal>,
     stop: bool,
+}
+
+/// Clears `HeartbeatState::trail_busy` when a trail sample finishes or unwinds.
+struct TrailBusyGuard<'a>(&'a renewal::Shared);
+
+impl Drop for TrailBusyGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.trail_busy = false;
+        self.0.1.notify_all();
+    }
+}
+
+/// Keeps the trail sampler paused across `handover::confirms` and `handover::exec`.
+/// Dropping it after an aborted or failed handover resumes sampling immediately.
+struct HandoverTrailPauseGuard {
+    shared: Arc<renewal::Shared>,
+}
+
+impl Drop for HandoverTrailPauseGuard {
+    fn drop(&mut self) {
+        let mut state = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.handover_pause = false;
+        self.shared.1.notify_all();
+    }
 }
 
 impl HeartbeatState {
@@ -10931,7 +11623,9 @@ impl LeaseHeartbeat {
                 let Ok(mut state) = lock.lock() else { return };
                 loop {
                     let has_work = |s: &HeartbeatState, has_tracker: bool| {
-                        s.conversation_source.is_some() || (has_tracker && s.source.is_some())
+                        !s.handover_pause
+                            && (s.conversation_source.is_some()
+                                || (has_tracker && s.source.is_some()))
                     };
                     let has_tracker = tracker.is_some();
                     let Ok(ready) =
@@ -10943,6 +11637,7 @@ impl LeaseHeartbeat {
                     if state.stop {
                         return;
                     }
+                    state.trail_busy = true;
                     state.turn_completed = false;
                     state.check_conversation = false;
                     let token = state.token;
@@ -10951,15 +11646,18 @@ impl LeaseHeartbeat {
                     let source = state.source.clone();
                     let conv_source = state.conversation_source.clone();
                     drop(state);
-                    let direct_conv = token.zip(conv_source).and_then(|(token, conv)| {
-                        Some((token, conv.pid, metadata.observe(&conv)?))
-                    });
-                    let trail_conv = token.zip(source).and_then(|(token, source)| {
-                        let tracker = tracker.as_mut()?;
-                        tracker.sample(trail_client.as_ref(), lease_token?, &session, &source);
-                        Some((token, source.pid, tracker.take_native_conversation()?))
-                    });
-                    let conversation = direct_conv.or(trail_conv);
+                    let conversation = {
+                        let _busy = TrailBusyGuard(&trail_state);
+                        let direct_conv = token.zip(conv_source).and_then(|(token, conv)| {
+                            Some((token, conv.pid, metadata.observe(&conv)?))
+                        });
+                        let trail_conv = token.zip(source).and_then(|(token, source)| {
+                            let tracker = tracker.as_mut()?;
+                            tracker.sample(trail_client.as_ref(), lease_token?, &session, &source);
+                            Some((token, source.pid, tracker.take_native_conversation()?))
+                        });
+                        direct_conv.or(trail_conv)
+                    };
                     let Ok(mut relocked) = lock.lock() else {
                         return;
                     };
@@ -10978,8 +11676,8 @@ impl LeaseHeartbeat {
                         let Ok((mut next, _)) = wake.wait_timeout_while(relocked, remaining, |s| {
                             !s.stop
                                 && s.token == token
-                                && !s.turn_completed
-                                && !s.check_conversation
+                                && (s.handover_pause
+                                    || (!s.turn_completed && !s.check_conversation))
                         }) else {
                             return;
                         };
@@ -10987,21 +11685,29 @@ impl LeaseHeartbeat {
                             state = next;
                             break;
                         }
+                        if next.handover_pause {
+                            relocked = next;
+                            continue;
+                        }
+                        next.trail_busy = true;
                         let run_turn = std::mem::take(&mut next.turn_completed);
                         let run_conv = std::mem::take(&mut next.check_conversation);
                         let inner_sync = next.sync_seq;
                         let conv_source = next.conversation_source.clone();
                         drop(next);
-                        let refreshed = token.zip(conv_source).and_then(|(token, conv)| {
-                            let id = if run_turn {
-                                metadata.observe(&conv)?
-                            } else if run_conv {
-                                conv.conversation_id()?
-                            } else {
-                                return None;
-                            };
-                            Some((token, conv.pid, id))
-                        });
+                        let refreshed = {
+                            let _busy = TrailBusyGuard(&trail_state);
+                            token.zip(conv_source).and_then(|(token, conv)| {
+                                let id = if run_turn {
+                                    metadata.observe(&conv)?
+                                } else if run_conv {
+                                    conv.conversation_id()?
+                                } else {
+                                    return None;
+                                };
+                                Some((token, conv.pid, id))
+                            })
+                        };
                         let Ok(mut current) = lock.lock() else { return };
                         if current.token == token
                             && current.sync_seq == inner_sync
@@ -11069,6 +11775,19 @@ impl LeaseHeartbeat {
             state.check_conversation = true;
             self.shared.1.notify_all();
         }
+    }
+
+    /// Atomically pauses new trail sampling for handover when no sample is in flight.
+    /// Returns `None` while a trail sample is running.
+    fn try_pause_trail_for_handover(&self) -> Option<HandoverTrailPauseGuard> {
+        let mut state = self.shared.0.lock().ok()?;
+        if state.trail_busy {
+            return None;
+        }
+        state.handover_pause = true;
+        Some(HandoverTrailPauseGuard {
+            shared: Arc::clone(&self.shared),
+        })
     }
 
     /// A withdrawn switch keeps the latest renewal of the original lease.
@@ -11740,6 +12459,7 @@ struct LoginLookup {
     rx: Option<mpsc::Receiver<StatusLogin>>,
     file: Option<String>,
     client: Option<(LoginKey, Duration)>,
+    active: Arc<AtomicUsize>,
 }
 
 impl LoginLookup {
@@ -11766,17 +12486,22 @@ impl LoginLookup {
             let _ = tx.send(login);
             return;
         }
-        std::thread::spawn(move || {
-            let status = vapor_providers::claude_auth::status(&key.program, &key.profile, timeout);
-            let login = vapor_providers::claude_auth::status_login(status.as_ref());
-            // A sign-out is not kept: a person may sign in again any moment.
-            if matches!(login, StatusLogin::SignedIn(_))
-                && let Ok(mut cache) = login_cache().lock()
-            {
-                cache.insert(key, (Instant::now(), login.clone()));
-            }
-            let _ = tx.send(login);
-        });
+        let guard = ActiveCounterGuard::enter(&self.active);
+        let _ = std::thread::Builder::new()
+            .name("vapor-login-lookup".into())
+            .spawn(move || {
+                let _guard = guard;
+                let status =
+                    vapor_providers::claude_auth::status(&key.program, &key.profile, timeout);
+                let login = vapor_providers::claude_auth::status_login(status.as_ref());
+                // A sign-out is not kept: a person may sign in again any moment.
+                if matches!(login, StatusLogin::SignedIn(_))
+                    && let Ok(mut cache) = login_cache().lock()
+                {
+                    cache.insert(key, (Instant::now(), login.clone()));
+                }
+                let _ = tx.send(login);
+            });
     }
 
     /// The login to answer for once the lookup has ended, `Some(None)` when there is none
@@ -12484,6 +13209,8 @@ mod tests {
             sync_seq: 0,
             turn_completed: false,
             check_conversation: false,
+            trail_busy: false,
+            handover_pause: false,
             stop: false,
         };
         assert_eq!(
@@ -12599,6 +13326,7 @@ mod tests {
             client: None,
             rx: None,
             deadline: None,
+            active: Arc::new(AtomicUsize::new(0)),
         };
         let now = Instant::now();
         assert_eq!(lookup.poll(now), None, "not started");
@@ -12613,6 +13341,7 @@ mod tests {
             client: None,
             rx: Some(rx),
             deadline: Some(now + Duration::from_secs(1)),
+            active: Arc::new(AtomicUsize::new(0)),
         };
         assert_eq!(slow.poll(now), None);
         assert_eq!(
@@ -12638,6 +13367,7 @@ mod tests {
             client: Some((key, Duration::from_secs(5))),
             rx: None,
             deadline: None,
+            active: Arc::new(AtomicUsize::new(0)),
         };
         kept.start(now);
         assert_eq!(kept.poll(now), Some(None), "the sources disagree");
@@ -16855,6 +17585,11 @@ mod tests {
             reason: "limit".into(),
         });
         let failures = FailureReader::new(&active, &runner.config.cwd);
+        let mut tracker = StatusTracker::new(
+            runner.config.session_id.clone(),
+            Instant::now(),
+            runner.config.pace,
+        );
         let (outcome, ..) = runner
             .drive_rotation_effects(
                 effects,
@@ -16864,6 +17599,7 @@ mod tests {
                 &mut None,
                 &mut host,
                 &mut None,
+                &mut tracker,
                 &mut Vec::new(),
                 &router,
                 WalkEvidence {
@@ -17161,6 +17897,11 @@ mod tests {
             let before = active.account.id.clone();
             let mut host = Vec::new();
             let mut last_status = None;
+            let mut tracker = StatusTracker::new(
+                runner.config.session_id.clone(),
+                Instant::now(),
+                runner.config.pace,
+            );
             let (outcome, ..) = runner
                 .drive_rotation_effects(
                     effects,
@@ -17170,6 +17911,7 @@ mod tests {
                     &mut Some(rep),
                     &mut host,
                     &mut last_status,
+                    &mut tracker,
                     &mut receipts,
                     &router,
                     WalkEvidence {
@@ -17395,6 +18137,11 @@ mod tests {
             let mut receipts = Vec::new();
             let mut host = Vec::new();
             let mut last_status = None;
+            let mut tracker = StatusTracker::new(
+                runner.config.session_id.clone(),
+                Instant::now(),
+                runner.config.pace,
+            );
             let (outcome, ..) = runner
                 .drive_rotation_effects(
                     effects,
@@ -17404,6 +18151,7 @@ mod tests {
                     &mut Some(rep),
                     &mut host,
                     &mut last_status,
+                    &mut tracker,
                     &mut receipts,
                     &router,
                     WalkEvidence {
@@ -17815,6 +18563,11 @@ mod tests {
             let mut receipts = Vec::new();
             let mut host = Vec::new();
             let mut last_status = None;
+            let mut tracker = StatusTracker::new(
+                runner.config.session_id.clone(),
+                Instant::now(),
+                runner.config.pace,
+            );
             let (outcome, ..) = runner
                 .drive_rotation_effects(
                     effects,
@@ -17824,6 +18577,7 @@ mod tests {
                     &mut Some(rep),
                     &mut host,
                     &mut last_status,
+                    &mut tracker,
                     &mut receipts,
                     &router,
                     WalkEvidence {
@@ -22648,5 +23402,1337 @@ esac
             assert_eq!(level(&["--model=opus", tail]), Elevated, "{tail}");
         }
         assert_eq!(level(&[]), Elevated);
+    }
+
+    #[test]
+    fn pre_commit_mid_sync_frame_retries_and_commits_instead_of_immediate_retire() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("original");
+        fs::write(&path, "limit").unwrap();
+        let mark = stage::capture_watermark(&path).unwrap();
+
+        let (mut active, _orig_tx, _, pace) = idle_handoff_client();
+        active.provider = ProviderKind::Codex;
+        active.account = codex_account("codex:a", "Codex A", dir.path(), false);
+        active.draw(vapor_vt::samples::CODEX_USAGE_LIMIT.as_bytes());
+
+        let (mut rep, rep_tx, _, _) = idle_handoff_client();
+        rep.provider = ProviderKind::Codex;
+        rep.account = codex_account("codex:b", "Codex B", dir.path(), false);
+        rep.draw(vapor_vt::samples::CODEX_IDLE.as_bytes());
+        // Simulate an in-progress synchronized update (e.g. rate-limit / picker redraw)
+        // right as CheckOriginalBeforeStop inspects the replacement.
+        rep.draw(b"\x1b[?2026h");
+        assert!(!rep.screen.frame_complete());
+
+        let router = InputRouter::new(Arc::clone(&active.writer));
+        let mut config = RunnerConfig::new(ProviderKind::Codex, dir.path().to_str().unwrap());
+        config.handoff_dir = dir.path().join("handoffs");
+        config.pace = pace;
+        let lease = |key, account_id| vapor_proto::Lease {
+            token: LeaseToken(key),
+            session_id: config.session_id.clone(),
+            host_id: vapor_proto::HostId("fixture".into()),
+            account_id,
+            provider: ProviderKind::Codex,
+            tier: ModelTier::Frontier,
+            acquired_at_secs: 1,
+            expires_at_secs: 300,
+        };
+        let mut rotation = InPlaceRotation::new(Some(lease(1, active.account.id.clone())));
+        let _ = rotation.step(RotationInput::LimitDetected {
+            now_secs: 2,
+            watermark: Some(mark.clone()),
+            reason: "limit".into(),
+        });
+        let _ = rotation.step(RotationInput::ReplacementLeased {
+            now_secs: 3,
+            lease: lease(2, rep.account.id.clone()),
+            handoff: vapor_proto::HandoffBundle {
+                handoff_id: "fixture".into(),
+                session_id: config.session_id.clone(),
+                cwd: config.cwd.clone(),
+                source_provider: active.provider,
+                target_provider: rep.provider,
+                source_account: active.account.id.clone(),
+                target_account: rep.account.id.clone(),
+                active_prompt: None,
+                recent_turns: vec![],
+                last_final_answer_index: None,
+                background_note: None,
+                redacted_screen_tail: String::new(),
+                staged_transcript_path: None,
+                watermark: Some(mark),
+                continuation_prompt: String::new(),
+            },
+        });
+        let (effects, _) = rotation.step(RotationInput::ReplacementAdmitted { now_secs: 4 });
+        let failures = FailureReader::new(&active, &config.cwd);
+        let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
+
+        let closer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(12));
+            let _ = rep_tx.send(PtyEvent::Output(b"\x1b[?2026l".to_vec()));
+        });
+
+        let mut receipts = Vec::new();
+        let mut host = Vec::new();
+        let mut last_status = None;
+        let mut tracker = StatusTracker::new(
+            runner.config.session_id.clone(),
+            Instant::now(),
+            runner.config.pace,
+        );
+        let (outcome, ..) = runner
+            .drive_rotation_effects(
+                effects,
+                &LeaseHeartbeat::default(),
+                &mut rotation,
+                &mut active,
+                &mut Some(rep),
+                &mut host,
+                &mut last_status,
+                &mut tracker,
+                &mut receipts,
+                &router,
+                WalkEvidence {
+                    launch_request: None,
+                    waiting: &[],
+                    agy_snapshot: None,
+                    forward: None,
+                    checkpoint: None,
+                    source: stage::HandoffSource {
+                        path: None,
+                        action: stage::HandoffAction::Resume,
+                        previous: None,
+                    },
+                    warning: false,
+                    failure_id: None,
+                    reader: &failures,
+                    use_reserve: false,
+                    anew: false,
+                    input_at_detection: router.input_generation(),
+                },
+            )
+            .unwrap();
+        closer.join().unwrap();
+        assert!(outcome == WalkOutcome::Committed);
+        assert_eq!(rotation.swap_epoch(), SwapEpoch(1));
+    }
+
+    #[test]
+    fn pre_commit_replacement_missing_pushes_to_unopened_and_retries_anew() {
+        let dir = unique_temp_dir("pre-commit-unopened-anew");
+        let cfg_a = dir.join("codex-a");
+        let cfg_b = dir.join("codex-b");
+        let sessions_dir = cfg_a.join("sessions/2026/12/26");
+        fs::create_dir_all(&sessions_dir).unwrap();
+        fs::create_dir_all(&cfg_b).unwrap();
+        let rollout = sessions_dir
+            .join("rollout-2026-12-26T00-00-00-11111111-2222-3333-4444-555555555555.jsonl");
+        fs::write(
+            &rollout,
+            concat!(
+                "{\"type\":\"session_meta\",\"payload\":{\"id\":\"11111111-2222-3333-4444-555555555555\",\"cwd\":\"/tmp\"}}\n",
+                "{\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"Fix the bug\"}}\n"
+            ),
+        )
+        .unwrap();
+        let mark = stage::capture_watermark(&rollout).unwrap();
+
+        let idle_file = frame_file(&dir, "codex_idle", vapor_vt::samples::CODEX_IDLE);
+        let working_file = frame_file(&dir, "codex_working", vapor_vt::samples::CODEX_WORKING);
+        // Attempt 1 writes CODEX_IDLE (read #1 -> admitted), then >4 KiB of NUL padding
+        // plus CODEX_WORKING (read #2 -> held by READER_GATE / observed by ready_for_swap),
+        // deterministically failing CheckOriginalBeforeStop with replacement_missing.
+        let s1 = format!(
+            "{MOCK_CLIENT_TIMEOUT}\n\
+             perl -e 'local $/; open my $i, \"<\", $ARGV[0] or die; open my $w, \"<\", $ARGV[1] or die; $|=1; print <$i>, (\"\\0\" x 4200), <$w>;' '{idle_file}' '{working_file}'\n\
+             while IFS= read -r _; do :; done"
+        );
+        let s2 =
+            format!("{MOCK_CLIENT_TIMEOUT}\ncat '{idle_file}'\nwhile IFS= read -r _; do :; done");
+
+        let (mut active, _orig_tx, _, pace) = idle_handoff_client();
+        active.provider = ProviderKind::Codex;
+        active.account = codex_account("codex:a", "Codex A", &cfg_a, false);
+        active.resumed = Some("11111111-2222-3333-4444-555555555555".into());
+        active.draw(vapor_vt::samples::CODEX_USAGE_LIMIT.as_bytes());
+
+        let store = LocalPoolStore::in_memory();
+        store.upsert_account(active.account.clone()).unwrap();
+        store
+            .upsert_account(codex_account("codex:b", "Codex B", &cfg_b, false))
+            .unwrap();
+
+        let mut config = RunnerConfig::new(ProviderKind::Codex, dir.to_str().unwrap());
+        config.handoff_dir = dir.join("handoffs");
+        config.pace = pace;
+        config.admission_timeout = Duration::from_secs(5);
+
+        let (open_gate, gate) = mpsc::channel::<()>();
+        // Permit read #1 (CODEX_IDLE) into admission; hold read #2 (padding + CODEX_WORKING)
+        // after reader_progress increments so CheckOriginalBeforeStop deterministically sees
+        // replacement_missing on Attempt 1.
+        open_gate.send(()).unwrap();
+        READER_GATE.with(|slot| *slot.borrow_mut() = Some(gate));
+
+        let seen_argvs: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_cb = Arc::clone(&seen_argvs);
+        let events: Arc<Mutex<Vec<PoolEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_cb = Arc::clone(&events);
+        let gate_drop = Mutex::new(Some(open_gate));
+        let runner = PtySessionRunner::new(config, store)
+            .with_event_callback(move |ev| {
+                if matches!(
+                    ev,
+                    PoolEvent::SwitchAttemptRejected(vapor_proto::SwitchAttemptRejected {
+                        stage: vapor_proto::SwitchAttemptStage::PreCommit,
+                        ..
+                    })
+                ) {
+                    let _ = gate_drop.lock().unwrap().take();
+                }
+                events_cb.lock().unwrap().push(ev);
+            })
+            .with_spawn_customizer(move |_, mut spec| {
+                let mut log = seen_cb.lock().unwrap();
+                let attempt = log.len();
+                log.push(spec.argv.clone());
+                spec.program = "/bin/sh".into();
+                spec.argv = vec![
+                    "-c".into(),
+                    if attempt == 0 { s1.clone() } else { s2.clone() },
+                    "_".into(),
+                ];
+                spec
+            });
+
+        let lease_a = vapor_proto::Lease {
+            token: LeaseToken(1),
+            session_id: runner.config.session_id.clone(),
+            host_id: HostId("fixture".into()),
+            account_id: active.account.id.clone(),
+            provider: ProviderKind::Codex,
+            tier: ModelTier::Frontier,
+            acquired_at_secs: 1,
+            expires_at_secs: 300,
+        };
+        let mut rotation = InPlaceRotation::new(Some(lease_a));
+        let (effects, _) = rotation.step(RotationInput::LimitDetected {
+            now_secs: 2,
+            watermark: Some(mark),
+            reason: "limit".into(),
+        });
+        let router = InputRouter::new(Arc::clone(&active.writer));
+        let failures = FailureReader::new(&active, &runner.config.cwd);
+        let mut host = Vec::new();
+        let mut last_status = None;
+        let mut receipts = Vec::new();
+        let mut tracker = StatusTracker::new(
+            runner.config.session_id.clone(),
+            Instant::now(),
+            runner.config.pace,
+        );
+        let (outcome, ..) = runner
+            .drive_rotation_effects(
+                effects,
+                &LeaseHeartbeat::default(),
+                &mut rotation,
+                &mut active,
+                &mut None,
+                &mut host,
+                &mut last_status,
+                &mut tracker,
+                &mut receipts,
+                &router,
+                WalkEvidence {
+                    launch_request: None,
+                    waiting: &[],
+                    agy_snapshot: None,
+                    forward: None,
+                    checkpoint: None,
+                    source: stage::HandoffSource {
+                        path: Some(&rollout),
+                        action: stage::HandoffAction::Resume,
+                        previous: None,
+                    },
+                    warning: false,
+                    failure_id: None,
+                    reader: &failures,
+                    use_reserve: false,
+                    anew: false,
+                    input_at_detection: router.input_generation(),
+                },
+            )
+            .unwrap();
+        assert!(outcome == WalkOutcome::Committed);
+        assert_eq!(active.account.id, AccountId("codex:b".into()));
+        let argvs = seen_argvs.lock().unwrap();
+        assert_eq!(
+            argvs.len(),
+            2,
+            "expected resume attempt then new-conversation retry: {argvs:?}"
+        );
+        assert!(argvs[0].iter().any(|a| a == "resume"), "{argvs:?}");
+        assert!(!argvs[1].iter().any(|a| a == "resume"), "{argvs:?}");
+        let recorded = events.lock().unwrap();
+        assert!(
+            recorded.iter().any(|e| matches!(
+                e,
+                PoolEvent::SwitchAttemptRejected(a)
+                    if a.stage == vapor_proto::SwitchAttemptStage::PreCommit
+                        && a.same_conversation == Some(true)
+            )),
+            "expected PreCommit rejection before anew retry: {recorded:?}"
+        );
+        active.kill_and_reap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn single_failed_same_provider_resume_tries_new_conversation_before_crossing_providers() {
+        let dir = unique_temp_dir("anew-before-cross-provider");
+        let cfg_a = dir.join("codex-a");
+        let cfg_b = dir.join("codex-b");
+        let cfg_c = dir.join("claude-c");
+        let sessions_dir = cfg_a.join("sessions/2026/12/26");
+        fs::create_dir_all(&sessions_dir).unwrap();
+        fs::create_dir_all(&cfg_b).unwrap();
+        fs::create_dir_all(&cfg_c).unwrap();
+        let rollout = sessions_dir
+            .join("rollout-2026-12-26T00-00-00-11111111-2222-3333-4444-666666666666.jsonl");
+        fs::write(
+            &rollout,
+            concat!(
+                "{\"type\":\"session_meta\",\"payload\":{\"id\":\"11111111-2222-3333-4444-666666666666\",\"cwd\":\"/tmp\"}}\n",
+                "{\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"Continue work\"}}\n"
+            ),
+        )
+        .unwrap();
+        let mark = stage::capture_watermark(&rollout).unwrap();
+
+        let codex_idle_file = frame_file(&dir, "codex_idle", vapor_vt::samples::CODEX_IDLE);
+        let claude_idle_file = frame_file(&dir, "claude_idle", vapor_vt::samples::CLAUDE_IDLE);
+        let codex_cmd = format!(
+            "{MOCK_CLIENT_TIMEOUT}\ncat '{codex_idle_file}'\nwhile IFS= read -r _; do :; done"
+        );
+        let claude_cmd = format!(
+            "{MOCK_CLIENT_TIMEOUT}\ncat '{claude_idle_file}'\nwhile IFS= read -r _; do :; done"
+        );
+
+        let now = now_secs();
+        let ready_usage = || UsageSnapshot {
+            observed_at_secs: now,
+            five_hour: Some(window(1_000, Some(now + 10_000))),
+            weekly: Some(window(2_000, Some(now + 100_000))),
+            groups: vec![],
+            earned_reset_available: false,
+        };
+        let (mut active, _orig_tx, _, pace) = idle_handoff_client();
+        active.provider = ProviderKind::Codex;
+        active.account = codex_account("codex:a", "Codex A", &cfg_a, false);
+        active.account.usage = Some(ready_usage());
+        active.resumed = Some("11111111-2222-3333-4444-666666666666".into());
+        active.draw(vapor_vt::samples::CODEX_USAGE_LIMIT.as_bytes());
+
+        let store = LocalPoolStore::in_memory();
+        store.upsert_account(active.account.clone()).unwrap();
+        let mut acc_b = codex_account("codex:b", "Codex B", &cfg_b, false);
+        acc_b.usage = Some(ready_usage());
+        store.upsert_account(acc_b).unwrap();
+        let mut acc_c = claude_account("claude:c", &cfg_c, AccountReadiness::Ready);
+        acc_c.usage = Some(ready_usage());
+        store.upsert_account(acc_c).unwrap();
+
+        let mut config = RunnerConfig::new(ProviderKind::Codex, dir.to_str().unwrap());
+        config.handoff_dir = dir.join("handoffs");
+        config.allow_cross_provider = true;
+        config.pace = pace;
+        config.admission_timeout = Duration::from_secs(5);
+
+        type SpawnAttempt = (String, Vec<String>);
+        let seen: Arc<Mutex<Vec<SpawnAttempt>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_cb = Arc::clone(&seen);
+        let runner =
+            PtySessionRunner::new(config, store).with_spawn_customizer(move |acc, mut spec| {
+                let is_resume = spec.argv.iter().any(|a| a == "resume");
+                seen_cb
+                    .lock()
+                    .unwrap()
+                    .push((acc.id.0.clone(), spec.argv.clone()));
+                if acc.id.0 == "codex:b" && is_resume {
+                    spec.program = "/nonexistent/vapor-resume-fail".into();
+                    spec.argv.clear();
+                } else if acc.provider == ProviderKind::Claude {
+                    spec.program = "/bin/sh".into();
+                    spec.argv = vec!["-c".into(), claude_cmd.clone(), "_".into()];
+                } else {
+                    spec.program = "/bin/sh".into();
+                    spec.argv = vec!["-c".into(), codex_cmd.clone(), "_".into()];
+                }
+                spec
+            });
+
+        let lease_a = vapor_proto::Lease {
+            token: LeaseToken(1),
+            session_id: runner.config.session_id.clone(),
+            host_id: HostId("fixture".into()),
+            account_id: active.account.id.clone(),
+            provider: ProviderKind::Codex,
+            tier: ModelTier::Frontier,
+            acquired_at_secs: 1,
+            expires_at_secs: 300,
+        };
+        let mut rotation = InPlaceRotation::new(Some(lease_a));
+        let (effects, _) = rotation.step(RotationInput::LimitDetected {
+            now_secs: 2,
+            watermark: Some(mark),
+            reason: "limit".into(),
+        });
+        let router = InputRouter::new(Arc::clone(&active.writer));
+        let failures = FailureReader::new(&active, &runner.config.cwd);
+        let mut host = Vec::new();
+        let mut last_status = None;
+        let mut receipts = Vec::new();
+        let mut tracker = StatusTracker::new(
+            runner.config.session_id.clone(),
+            Instant::now(),
+            runner.config.pace,
+        );
+        let (outcome, ..) = runner
+            .drive_rotation_effects(
+                effects,
+                &LeaseHeartbeat::default(),
+                &mut rotation,
+                &mut active,
+                &mut None,
+                &mut host,
+                &mut last_status,
+                &mut tracker,
+                &mut receipts,
+                &router,
+                WalkEvidence {
+                    launch_request: None,
+                    waiting: &[],
+                    agy_snapshot: None,
+                    forward: None,
+                    checkpoint: None,
+                    source: stage::HandoffSource {
+                        path: Some(&rollout),
+                        action: stage::HandoffAction::Resume,
+                        previous: None,
+                    },
+                    warning: false,
+                    failure_id: None,
+                    reader: &failures,
+                    use_reserve: false,
+                    anew: false,
+                    input_at_detection: router.input_generation(),
+                },
+            )
+            .unwrap();
+        runner.finish_releases();
+        assert!(outcome == WalkOutcome::Committed);
+        let attempts = seen.lock().unwrap();
+        assert_eq!(
+            active.account.id,
+            AccountId("codex:b".into()),
+            "attempts={attempts:?}"
+        );
+        assert_eq!(
+            attempts.len(),
+            2,
+            "expected codex:b resume then codex:b new before claude:c: {attempts:?}"
+        );
+        assert_eq!(attempts[0].0, "codex:b");
+        assert!(attempts[0].1.iter().any(|a| a == "resume"));
+        assert_eq!(attempts[1].0, "codex:b");
+        assert!(!attempts[1].1.iter().any(|a| a == "resume"));
+        // Verify declined claude:c lease was released cleanly.
+        let leases = runner.transport.snapshot().unwrap().leases;
+        assert_eq!(leases.len(), 1);
+        assert_eq!(leases[0].account_id, AccountId("codex:b".into()));
+        active.kill_and_reap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ultra_guillemet_pasted_content_and_limit_input_trim() {
+        // 1. limit_input::codex_choice_key recognizes Ultra's '»' pointer.
+        let lines = vec![
+            "Would you like to run the following command?".to_string(),
+            "» 1. Yes, proceed (y)".to_string(),
+            "  2. No, and tell Codex what to do differently (esc)".to_string(),
+        ];
+        let menu = vapor_vt::ApprovalRequest {
+            provider: vapor_vt::ProviderKind::Codex,
+            codex_context: None,
+            kind: vapor_vt::ApprovalKind::Command,
+            summary: "cargo test".into(),
+            reason: None,
+            selected: 0,
+            approve_once: 0,
+            choice_count: 2,
+            unclear: None,
+            readings: Vec::new(),
+            shortcut: None,
+            shown: None,
+            part: None,
+        };
+        assert!(limit_input::codex_choice_key(&lines, &menu, b'y'));
+
+        // 2. keeper treats Codex Ultra '» [Pasted Content ...]' as a folded paste,
+        // matching '› [Pasted Content ...]', without giving up as an edited draft.
+        let (mut pty, _tx, _, pace) = idle_handoff_client();
+        pty.provider = ProviderKind::Codex;
+        pty.account = codex_account("codex:u", "Codex Ultra", Path::new("/tmp"), false);
+        pty.draw(
+            concat!(
+                "\x1b[2J\x1b[H",
+                "• Done.\r\n\r\n",
+                "» [Pasted Content 120 chars]\r\n\r\n",
+                "  GPT-6.3-Astra max · ~/work\r\n",
+                "  ← for agents · ? for shortcuts"
+            )
+            .as_bytes(),
+        );
+        assert!(shows_draft(vapor_vt::ProviderKind::Codex, &pty.screen));
+        let now = Instant::now();
+        let mut keeper = keeper::Keeper::new(
+            keeper::Kind::Handoff,
+            "continue working on the rotation fix",
+            0,
+            now,
+        );
+        keeper.wrote(Some(pty.last_change), false, now);
+        pty.keeper = Some(Box::new(keeper));
+        let router = InputRouter::new(Arc::clone(&pty.writer));
+        let mut config = RunnerConfig::new(ProviderKind::Codex, "/tmp");
+        config.pace = pace;
+        let mut reader = FailureReader::new(&pty, "/tmp");
+        let view = ScreenView::read(&pty);
+        let mut host = Vec::new();
+        let update = pty
+            .keep_prompt(
+                &mut host,
+                router.selection(),
+                &config,
+                &mut reader,
+                &view,
+                now + Duration::from_secs(2),
+            )
+            .unwrap();
+        assert!(update == keeper::Update::Waiting);
+        assert!(pty.blocked_handoff.is_none());
+    }
+
+    #[test]
+    fn switch_attempt_rejected_is_emitted_even_when_a_later_harness_commits() {
+        let dir = unique_temp_dir("telemetry-reject-then-commit");
+        let cfg_a = dir.join("claude-a");
+        let cfg_b = dir.join("claude-b");
+        let cfg_c = dir.join("claude-c");
+        fs::create_dir_all(&cfg_a).unwrap();
+        fs::create_dir_all(&cfg_b).unwrap();
+        fs::create_dir_all(&cfg_c).unwrap();
+        let idle_file = frame_file(&dir, "claude_idle", vapor_vt::samples::CLAUDE_IDLE);
+        let limit_file = frame_file(&dir, "claude_limit", vapor_vt::samples::CLAUDE_LIMIT_MENU);
+        let limit_cmd =
+            format!("{MOCK_CLIENT_TIMEOUT}\ncat '{limit_file}'\nwhile IFS= read -r _; do :; done");
+        let idle_cmd =
+            format!("{MOCK_CLIENT_TIMEOUT}\ncat '{idle_file}'\nwhile IFS= read -r _; do :; done");
+
+        let (mut active, _tx, _, pace) = idle_handoff_client();
+        active.account = claude_account("claude:a", &cfg_a, AccountReadiness::Ready);
+        active.draw(vapor_vt::samples::CLAUDE_LIMIT_MENU.as_bytes());
+
+        let store = LocalPoolStore::in_memory();
+        store.upsert_account(active.account.clone()).unwrap();
+        store
+            .upsert_account(claude_account("claude:b", &cfg_b, AccountReadiness::Ready))
+            .unwrap();
+        store
+            .upsert_account(claude_account("claude:c", &cfg_c, AccountReadiness::Ready))
+            .unwrap();
+
+        let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_str().unwrap());
+        config.handoff_dir = dir.join("handoffs");
+        config.pace = pace;
+        config.admission_timeout = Duration::from_secs(5);
+
+        let events: Arc<Mutex<Vec<PoolEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_cb = Arc::clone(&events);
+        let runner = PtySessionRunner::new(config, store)
+            .with_event_callback(move |ev| events_cb.lock().unwrap().push(ev))
+            .with_spawn_customizer(move |acc, mut spec| {
+                spec.program = "/bin/sh".into();
+                spec.argv = vec![
+                    "-c".into(),
+                    if acc.id.0 == "claude:b" {
+                        limit_cmd.clone()
+                    } else {
+                        idle_cmd.clone()
+                    },
+                    "_".into(),
+                ];
+                spec
+            });
+
+        let lease_a = vapor_proto::Lease {
+            token: LeaseToken(1),
+            session_id: runner.config.session_id.clone(),
+            host_id: HostId("fixture".into()),
+            account_id: active.account.id.clone(),
+            provider: ProviderKind::Claude,
+            tier: ModelTier::Frontier,
+            acquired_at_secs: 1,
+            expires_at_secs: 300,
+        };
+        let mut rotation = InPlaceRotation::new(Some(lease_a));
+        let (effects, _) = rotation.step(RotationInput::LimitDetected {
+            now_secs: 2,
+            watermark: None,
+            reason: "limit".into(),
+        });
+        let router = InputRouter::new(Arc::clone(&active.writer));
+        let failures = FailureReader::new(&active, &runner.config.cwd);
+        let mut host = Vec::new();
+        let mut last_status = None;
+        let mut receipts = Vec::new();
+        let mut tracker = StatusTracker::new(
+            runner.config.session_id.clone(),
+            Instant::now(),
+            runner.config.pace,
+        );
+        let (outcome, ..) = runner
+            .drive_rotation_effects(
+                effects,
+                &LeaseHeartbeat::default(),
+                &mut rotation,
+                &mut active,
+                &mut None,
+                &mut host,
+                &mut last_status,
+                &mut tracker,
+                &mut receipts,
+                &router,
+                WalkEvidence {
+                    launch_request: None,
+                    waiting: &[],
+                    agy_snapshot: None,
+                    forward: None,
+                    checkpoint: None,
+                    source: stage::HandoffSource {
+                        path: None,
+                        action: stage::HandoffAction::Resume,
+                        previous: None,
+                    },
+                    warning: false,
+                    failure_id: None,
+                    reader: &failures,
+                    use_reserve: false,
+                    anew: false,
+                    input_at_detection: router.input_generation(),
+                },
+            )
+            .unwrap();
+        assert!(outcome == WalkOutcome::Committed);
+        assert_eq!(active.account.id, AccountId("claude:c".into()));
+
+        let recorded = events.lock().unwrap();
+        let rej_idx = recorded
+            .iter()
+            .position(|e| matches!(e, PoolEvent::SwitchAttemptRejected(_)))
+            .expect("expected SwitchAttemptRejected for claude:b");
+        let commit_idx = recorded
+            .iter()
+            .position(|e| matches!(e, PoolEvent::HandoffCommitted(_)))
+            .expect("expected HandoffCommitted for claude:c");
+        assert!(rej_idx < commit_idx, "{recorded:?}");
+        assert!(
+            !recorded
+                .iter()
+                .any(|e| matches!(e, PoolEvent::SwitchMissed(_))),
+            "{recorded:?}"
+        );
+        let PoolEvent::SwitchAttemptRejected(attempt) = &recorded[rej_idx] else {
+            unreachable!()
+        };
+        assert_eq!(attempt.swap_epoch, SwapEpoch(0));
+        assert_eq!(attempt.attempt, 1);
+        assert_eq!(attempt.from_account, AccountId("claude:a".into()));
+        assert_eq!(attempt.account_id, AccountId("claude:b".into()));
+        assert_eq!(attempt.stage, vapor_proto::SwitchAttemptStage::Admission);
+        assert_eq!(attempt.reason, vapor_proto::SwitchAttemptReason::Limited);
+        assert_eq!(
+            attempt.screen,
+            Some(vapor_proto::SwitchScreenState::LimitDialog)
+        );
+        assert_eq!(attempt.has_text, Some(true));
+        active.kill_and_reap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn switch_attempt_rejected_captures_pre_commit_check_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("original");
+        fs::write(&path, "limit").unwrap();
+        let mark = stage::capture_watermark(&path).unwrap();
+
+        let (mut active, _orig_tx, _, pace) = idle_handoff_client();
+        active.draw(vapor_vt::samples::CLAUDE_LIMIT_MENU.as_bytes());
+        let (mut rep, _rep_tx, _, _) = idle_handoff_client();
+        rep.account.id = AccountId("claude:next".into());
+        // Replacement left empty prompt and started working before pre-commit check.
+        rep.draw(vapor_vt::samples::CLAUDE_WORKING.as_bytes());
+
+        let router = InputRouter::new(Arc::clone(&active.writer));
+        let mut config = RunnerConfig::new(ProviderKind::Claude, dir.path().to_str().unwrap());
+        config.handoff_dir = dir.path().join("handoffs");
+        config.pace = pace;
+        let lease = |key, account_id| vapor_proto::Lease {
+            token: LeaseToken(key),
+            session_id: config.session_id.clone(),
+            host_id: HostId("fixture".into()),
+            account_id,
+            provider: ProviderKind::Claude,
+            tier: ModelTier::Frontier,
+            acquired_at_secs: 1,
+            expires_at_secs: 300,
+        };
+        let mut rotation = InPlaceRotation::new(Some(lease(1, active.account.id.clone())));
+        let _ = rotation.step(RotationInput::LimitDetected {
+            now_secs: 2,
+            watermark: Some(mark.clone()),
+            reason: "limit".into(),
+        });
+        let _ = rotation.step(RotationInput::ReplacementLeased {
+            now_secs: 3,
+            lease: lease(2, rep.account.id.clone()),
+            handoff: vapor_proto::HandoffBundle {
+                handoff_id: "fixture".into(),
+                session_id: config.session_id.clone(),
+                cwd: config.cwd.clone(),
+                source_provider: active.provider,
+                target_provider: rep.provider,
+                source_account: active.account.id.clone(),
+                target_account: rep.account.id.clone(),
+                active_prompt: None,
+                recent_turns: vec![],
+                last_final_answer_index: None,
+                background_note: None,
+                redacted_screen_tail: String::new(),
+                staged_transcript_path: None,
+                watermark: Some(mark),
+                continuation_prompt: String::new(),
+            },
+        });
+        let (effects, _) = rotation.step(RotationInput::ReplacementAdmitted { now_secs: 4 });
+        let events: Arc<Mutex<Vec<PoolEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_cb = Arc::clone(&events);
+        let failures = FailureReader::new(&active, &config.cwd);
+        let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory())
+            .with_event_callback(move |ev| events_cb.lock().unwrap().push(ev));
+
+        let mut host = Vec::new();
+        let mut last_status = None;
+        let mut receipts = Vec::new();
+        let mut tracker = StatusTracker::new(
+            runner.config.session_id.clone(),
+            Instant::now(),
+            runner.config.pace,
+        );
+        let (outcome, ..) = runner
+            .drive_rotation_effects(
+                effects,
+                &LeaseHeartbeat::default(),
+                &mut rotation,
+                &mut active,
+                &mut Some(rep),
+                &mut host,
+                &mut last_status,
+                &mut tracker,
+                &mut receipts,
+                &router,
+                WalkEvidence {
+                    launch_request: None,
+                    waiting: &[],
+                    agy_snapshot: None,
+                    forward: None,
+                    checkpoint: None,
+                    source: stage::HandoffSource {
+                        path: None,
+                        action: stage::HandoffAction::Resume,
+                        previous: None,
+                    },
+                    warning: false,
+                    failure_id: None,
+                    reader: &failures,
+                    use_reserve: false,
+                    anew: false,
+                    input_at_detection: router.input_generation(),
+                },
+            )
+            .unwrap();
+        assert!(outcome == WalkOutcome::Exhausted);
+        let recorded = events.lock().unwrap();
+        let attempt = recorded
+            .iter()
+            .find_map(|e| match e {
+                PoolEvent::SwitchAttemptRejected(a) => Some(a),
+                _ => None,
+            })
+            .expect("expected PreCommit SwitchAttemptRejected");
+        assert_eq!(attempt.account_id, AccountId("claude:next".into()));
+        assert_eq!(attempt.stage, vapor_proto::SwitchAttemptStage::PreCommit);
+        assert_eq!(
+            attempt.reason,
+            vapor_proto::SwitchAttemptReason::DidNotStart
+        );
+        assert_eq!(
+            attempt.screen,
+            Some(vapor_proto::SwitchScreenState::Working)
+        );
+        assert_eq!(
+            attempt.blocker,
+            Some(vapor_proto::SwitchAttemptBlocker::Working)
+        );
+    }
+
+    #[test]
+    fn switch_attempt_rejected_records_both_same_conversation_and_fallback_attempts() {
+        let dir = unique_temp_dir("telemetry-same-and-fallback");
+        let cfg_a = dir.join("codex-a");
+        let cfg_b = dir.join("codex-b");
+        let sessions_dir = cfg_a.join("sessions/2026/12/26");
+        fs::create_dir_all(&sessions_dir).unwrap();
+        fs::create_dir_all(&cfg_b).unwrap();
+        let rollout = sessions_dir
+            .join("rollout-2026-12-26T00-00-00-11111111-2222-3333-4444-777777777777.jsonl");
+        fs::write(
+            &rollout,
+            concat!(
+                "{\"type\":\"session_meta\",\"payload\":{\"id\":\"11111111-2222-3333-4444-777777777777\",\"cwd\":\"/tmp\"}}\n",
+                "{\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"Continue\"}}\n"
+            ),
+        )
+        .unwrap();
+        let mark = stage::capture_watermark(&rollout).unwrap();
+
+        let (mut active, _tx, _, pace) = idle_handoff_client();
+        active.provider = ProviderKind::Codex;
+        active.account = codex_account("codex:a", "Codex A", &cfg_a, false);
+        active.resumed = Some("11111111-2222-3333-4444-777777777777".into());
+        active.draw(vapor_vt::samples::CODEX_USAGE_LIMIT.as_bytes());
+
+        let store = LocalPoolStore::in_memory();
+        store.upsert_account(active.account.clone()).unwrap();
+        store
+            .upsert_account(codex_account("codex:b", "Codex B", &cfg_b, false))
+            .unwrap();
+
+        let mut config = RunnerConfig::new(ProviderKind::Codex, dir.to_str().unwrap());
+        config.handoff_dir = dir.join("handoffs");
+        config.pace = pace;
+
+        let events: Arc<Mutex<Vec<PoolEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_cb = Arc::clone(&events);
+        let runner = PtySessionRunner::new(config, store)
+            .with_event_callback(move |ev| events_cb.lock().unwrap().push(ev))
+            .with_spawn_customizer(|_, mut spec| {
+                spec.program = "/nonexistent/vapor-codex-fail".into();
+                spec.argv.clear();
+                spec
+            });
+
+        let lease_a = vapor_proto::Lease {
+            token: LeaseToken(1),
+            session_id: runner.config.session_id.clone(),
+            host_id: HostId("fixture".into()),
+            account_id: active.account.id.clone(),
+            provider: ProviderKind::Codex,
+            tier: ModelTier::Frontier,
+            acquired_at_secs: 1,
+            expires_at_secs: 300,
+        };
+        let mut rotation = InPlaceRotation::new(Some(lease_a));
+        let (effects, _) = rotation.step(RotationInput::LimitDetected {
+            now_secs: 2,
+            watermark: Some(mark),
+            reason: "limit".into(),
+        });
+        let router = InputRouter::new(Arc::clone(&active.writer));
+        let failures = FailureReader::new(&active, &runner.config.cwd);
+        let mut host = Vec::new();
+        let mut last_status = None;
+        let mut receipts = Vec::new();
+        let mut tracker = StatusTracker::new(
+            runner.config.session_id.clone(),
+            Instant::now(),
+            runner.config.pace,
+        );
+        let (outcome, ..) = runner
+            .drive_rotation_effects(
+                effects,
+                &LeaseHeartbeat::default(),
+                &mut rotation,
+                &mut active,
+                &mut None,
+                &mut host,
+                &mut last_status,
+                &mut tracker,
+                &mut receipts,
+                &router,
+                WalkEvidence {
+                    launch_request: None,
+                    waiting: &[],
+                    agy_snapshot: None,
+                    forward: None,
+                    checkpoint: None,
+                    source: stage::HandoffSource {
+                        path: Some(&rollout),
+                        action: stage::HandoffAction::Resume,
+                        previous: None,
+                    },
+                    warning: false,
+                    failure_id: None,
+                    reader: &failures,
+                    use_reserve: false,
+                    anew: false,
+                    input_at_detection: router.input_generation(),
+                },
+            )
+            .unwrap();
+        assert!(outcome == WalkOutcome::Exhausted);
+        let recorded = events.lock().unwrap();
+        let rejected: Vec<_> = recorded
+            .iter()
+            .filter_map(|e| match e {
+                PoolEvent::SwitchAttemptRejected(a) => Some(a),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rejected.len(), 2, "{rejected:?}");
+        assert_eq!(rejected[0].attempt, 1);
+        assert_eq!(rejected[0].account_id, AccountId("codex:b".into()));
+        assert_eq!(rejected[0].same_conversation, Some(true));
+        assert_eq!(rejected[0].stage, vapor_proto::SwitchAttemptStage::Spawn);
+        assert_eq!(rejected[1].attempt, 2);
+        assert_eq!(rejected[1].account_id, AccountId("codex:b".into()));
+        assert_eq!(rejected[1].same_conversation, Some(false));
+        assert_eq!(rejected[1].stage, vapor_proto::SwitchAttemptStage::Spawn);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn switch_attempt_rejected_captures_signed_out_select_and_spawn_codex_refused() {
+        let dir = unique_temp_dir("telemetry-select-and-codex-refused");
+        let cfg_a = dir.join("claude-a");
+        let cfg_b = dir.join("claude-b");
+        let cfg_c = dir.join("codex-c");
+        fs::create_dir_all(&cfg_a).unwrap();
+        fs::create_dir_all(&cfg_b).unwrap();
+        fs::create_dir_all(&cfg_c).unwrap();
+
+        let (mut active, _tx, _, pace) = idle_handoff_client();
+        active.account = claude_account("claude:a", &cfg_a, AccountReadiness::Ready);
+        active.draw(vapor_vt::samples::CLAUDE_LIMIT_MENU.as_bytes());
+
+        let store = LocalPoolStore::in_memory();
+        store.upsert_account(active.account.clone()).unwrap();
+        store
+            .upsert_account(claude_account("claude:b", &cfg_b, AccountReadiness::Ready))
+            .unwrap();
+        store
+            .upsert_account(codex_account("codex:c", "Codex C", &cfg_c, false))
+            .unwrap();
+
+        let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_str().unwrap());
+        config.handoff_dir = dir.join("handoffs");
+        config.allow_cross_provider = true;
+        config.pace = pace;
+        let events: Arc<Mutex<Vec<PoolEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_cb = Arc::clone(&events);
+        let mut runner = PtySessionRunner::new(config, store)
+            .with_event_callback(move |ev| events_cb.lock().unwrap().push(ev));
+        runner.claude_auth_check = Some(Arc::new(|acc| {
+            if acc.id.0 == "claude:b" {
+                Some(false)
+            } else {
+                Some(true)
+            }
+        }));
+        runner = runner.with_spawn_customizer(|_, mut spec| {
+            spec.program = "/nonexistent/vapor-spawn-fail".into();
+            spec.argv.clear();
+            spec
+        });
+
+        let lease_a = vapor_proto::Lease {
+            token: LeaseToken(1),
+            session_id: runner.config.session_id.clone(),
+            host_id: HostId("fixture".into()),
+            account_id: active.account.id.clone(),
+            provider: ProviderKind::Claude,
+            tier: ModelTier::Frontier,
+            acquired_at_secs: 1,
+            expires_at_secs: 300,
+        };
+        let mut rotation = InPlaceRotation::new(Some(lease_a));
+        let (effects, _) = rotation.step(RotationInput::LimitDetected {
+            now_secs: 2,
+            watermark: None,
+            reason: "limit".into(),
+        });
+        let router = InputRouter::new(Arc::clone(&active.writer));
+        let failures = FailureReader::new(&active, &runner.config.cwd);
+        let mut host = Vec::new();
+        let mut last_status = None;
+        let mut receipts = Vec::new();
+        let mut tracker = StatusTracker::new(
+            runner.config.session_id.clone(),
+            Instant::now(),
+            runner.config.pace,
+        );
+        let (outcome, ..) = runner
+            .drive_rotation_effects(
+                effects,
+                &LeaseHeartbeat::default(),
+                &mut rotation,
+                &mut active,
+                &mut None,
+                &mut host,
+                &mut last_status,
+                &mut tracker,
+                &mut receipts,
+                &router,
+                WalkEvidence {
+                    launch_request: None,
+                    waiting: &[],
+                    agy_snapshot: None,
+                    forward: None,
+                    checkpoint: None,
+                    source: stage::HandoffSource {
+                        path: None,
+                        action: stage::HandoffAction::Resume,
+                        previous: None,
+                    },
+                    warning: false,
+                    failure_id: None,
+                    reader: &failures,
+                    use_reserve: false,
+                    anew: false,
+                    input_at_detection: router.input_generation(),
+                },
+            )
+            .unwrap();
+        assert!(outcome == WalkOutcome::Exhausted);
+        let recorded = events.lock().unwrap();
+        let rejected: Vec<_> = recorded
+            .iter()
+            .filter_map(|e| match e {
+                PoolEvent::SwitchAttemptRejected(a) => Some(a),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            rejected.iter().any(|a| {
+                a.account_id == AccountId("claude:b".into())
+                    && a.stage == vapor_proto::SwitchAttemptStage::Select
+                    && a.reason == vapor_proto::SwitchAttemptReason::SignedOut
+            }),
+            "expected Select/SignedOut for claude:b: {rejected:?}"
+        );
+
+        // Verify Spawn / CodexRefused when a Codex replacement refuses required sandbox options.
+        let fake_codex = dir.join("codex");
+        write_script(
+            &fake_codex,
+            r#"#!/bin/sh
+case "$*" in
+    --version) echo 'codex-cli 0.181.0'; exit 0 ;;
+    *'sandbox_mode='*)
+        echo 'Error: unknown configuration field `sandbox_mode` for -c/--config.' >&2
+        exit 1 ;;
+    *'features list') exit 0 ;;
+esac
+exit 1
+"#,
+        );
+        // Warm script execution once before codex_options's 2s probe deadline.
+        let _ = std::process::Command::new(&fake_codex)
+            .arg("--version")
+            .output();
+        let mut codex_active_cfg = RunnerConfig::new(ProviderKind::Codex, dir.to_str().unwrap());
+        codex_active_cfg.handoff_dir = dir.join("handoffs-codex");
+        codex_active_cfg.approvals.mode = crate::approvals::ApprovalMode::Auto;
+        codex_active_cfg.native_auto_review = true;
+        codex_active_cfg.pace = pace;
+        let store2 = LocalPoolStore::in_memory();
+        let acc_a = codex_account("codex:a", "Codex A", &cfg_a, false);
+        let acc_b = codex_account("codex:b", "Codex B", &cfg_c, false);
+        store2.upsert_account(acc_a.clone()).unwrap();
+        store2.upsert_account(acc_b).unwrap();
+        let (mut codex_active, _tx2, _, _) = idle_handoff_client();
+        codex_active.provider = ProviderKind::Codex;
+        codex_active.account = acc_a;
+        codex_active.cwd_program = (fake_codex.to_string_lossy().into_owned(), None);
+        codex_active.draw(vapor_vt::samples::CODEX_USAGE_LIMIT.as_bytes());
+        let events2: Arc<Mutex<Vec<PoolEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let events2_cb = Arc::clone(&events2);
+        let runner2 = PtySessionRunner::new(codex_active_cfg, store2)
+            .with_event_callback(move |ev| events2_cb.lock().unwrap().push(ev))
+            .with_spawn_customizer(move |_, mut spec| {
+                spec.program = fake_codex.to_string_lossy().into_owned();
+                spec
+            });
+        let lease_a2 = vapor_proto::Lease {
+            token: LeaseToken(1),
+            session_id: runner2.config.session_id.clone(),
+            host_id: HostId("fixture".into()),
+            account_id: codex_active.account.id.clone(),
+            provider: ProviderKind::Codex,
+            tier: ModelTier::Frontier,
+            acquired_at_secs: 1,
+            expires_at_secs: 300,
+        };
+        let mut rotation2 = InPlaceRotation::new(Some(lease_a2));
+        let (effects2, _) = rotation2.step(RotationInput::LimitDetected {
+            now_secs: 2,
+            watermark: None,
+            reason: "limit".into(),
+        });
+        let router2 = InputRouter::new(Arc::clone(&codex_active.writer));
+        let failures2 = FailureReader::new(&codex_active, &runner2.config.cwd);
+        let mut host2 = Vec::new();
+        let mut last_status2 = None;
+        let mut receipts2 = Vec::new();
+        let mut tracker2 = StatusTracker::new(
+            runner2.config.session_id.clone(),
+            Instant::now(),
+            runner2.config.pace,
+        );
+        let _ = runner2
+            .drive_rotation_effects(
+                effects2,
+                &LeaseHeartbeat::default(),
+                &mut rotation2,
+                &mut codex_active,
+                &mut None,
+                &mut host2,
+                &mut last_status2,
+                &mut tracker2,
+                &mut receipts2,
+                &router2,
+                WalkEvidence {
+                    launch_request: None,
+                    waiting: &[],
+                    agy_snapshot: None,
+                    forward: None,
+                    checkpoint: None,
+                    source: stage::HandoffSource {
+                        path: None,
+                        action: stage::HandoffAction::Resume,
+                        previous: None,
+                    },
+                    warning: false,
+                    failure_id: None,
+                    reader: &failures2,
+                    use_reserve: false,
+                    anew: false,
+                    input_at_detection: router2.input_generation(),
+                },
+            )
+            .unwrap();
+        let recorded2 = events2.lock().unwrap();
+        let codex_refused = recorded2
+            .iter()
+            .find_map(|e| match e {
+                PoolEvent::SwitchAttemptRejected(a) => Some(a),
+                _ => None,
+            })
+            .expect("expected Spawn/CodexRefused event");
+        assert_eq!(codex_refused.account_id, AccountId("codex:b".into()));
+        assert_eq!(codex_refused.stage, vapor_proto::SwitchAttemptStage::Spawn);
+        assert_eq!(
+            codex_refused.reason,
+            vapor_proto::SwitchAttemptReason::CodexRefused
+        );
+        let serialized = serde_json::to_string(codex_refused).unwrap();
+        assert!(!serialized.contains("sandbox_mode"), "{serialized}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn switch_attempt_rejected_is_not_emitted_when_person_cancels() {
+        let dir = unique_temp_dir("telemetry-cancel-no-reject");
+        let cfg_a = dir.join("claude-a");
+        let cfg_b = dir.join("claude-b");
+        fs::create_dir_all(&cfg_a).unwrap();
+        fs::create_dir_all(&cfg_b).unwrap();
+        let wait_cmd = format!("{MOCK_CLIENT_TIMEOUT}\nwhile IFS= read -r _; do :; done");
+
+        let (mut active, orig_tx, _, pace) = idle_handoff_client();
+        active.account = claude_account("claude:a", &cfg_a, AccountReadiness::Ready);
+        active.draw(vapor_vt::samples::CLAUDE_LIMIT_MENU.as_bytes());
+
+        let store = LocalPoolStore::in_memory();
+        store.upsert_account(active.account.clone()).unwrap();
+        store
+            .upsert_account(claude_account("claude:b", &cfg_b, AccountReadiness::Ready))
+            .unwrap();
+
+        let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_str().unwrap());
+        config.handoff_dir = dir.join("handoffs");
+        config.pace = pace;
+        config.admission_timeout = Duration::from_secs(5);
+
+        let router = InputRouter::new(Arc::clone(&active.writer));
+        let router_for_spawn = router.clone();
+        let events: Arc<Mutex<Vec<PoolEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_cb = Arc::clone(&events);
+        let runner = PtySessionRunner::new(config, store)
+            .with_event_callback(move |ev| events_cb.lock().unwrap().push(ev))
+            .with_spawn_customizer(move |_, mut spec| {
+                // Simulate the person typing into the original client right as
+                // candidate admission starts so admission returns Unwanted.
+                router_for_spawn.forward(b"draft");
+                spec.program = "/bin/sh".into();
+                spec.argv = vec!["-c".into(), wait_cmd.clone(), "_".into()];
+                spec
+            });
+
+        let lease_a = vapor_proto::Lease {
+            token: LeaseToken(1),
+            session_id: runner.config.session_id.clone(),
+            host_id: HostId("fixture".into()),
+            account_id: active.account.id.clone(),
+            provider: ProviderKind::Claude,
+            tier: ModelTier::Frontier,
+            acquired_at_secs: 1,
+            expires_at_secs: 300,
+        };
+        let mut rotation = InPlaceRotation::new(Some(lease_a));
+        let (effects, _) = rotation.step(RotationInput::LimitDetected {
+            now_secs: 2,
+            watermark: None,
+            reason: "limit".into(),
+        });
+        let _ = orig_tx;
+        let failures = FailureReader::new(&active, &runner.config.cwd);
+        let mut host = Vec::new();
+        let mut last_status = None;
+        let mut receipts = Vec::new();
+        let mut tracker = StatusTracker::new(
+            runner.config.session_id.clone(),
+            Instant::now(),
+            runner.config.pace,
+        );
+        let (outcome, ..) = runner
+            .drive_rotation_effects(
+                effects,
+                &LeaseHeartbeat::default(),
+                &mut rotation,
+                &mut active,
+                &mut None,
+                &mut host,
+                &mut last_status,
+                &mut tracker,
+                &mut receipts,
+                &router,
+                WalkEvidence {
+                    launch_request: None,
+                    waiting: &[],
+                    agy_snapshot: None,
+                    forward: None,
+                    checkpoint: None,
+                    source: stage::HandoffSource {
+                        path: None,
+                        action: stage::HandoffAction::Resume,
+                        previous: None,
+                    },
+                    warning: false,
+                    failure_id: None,
+                    reader: &failures,
+                    use_reserve: false,
+                    anew: false,
+                    input_at_detection: 0,
+                },
+            )
+            .unwrap();
+        assert!(outcome == WalkOutcome::Withdrawn);
+        let recorded = events.lock().unwrap();
+        assert!(
+            !recorded
+                .iter()
+                .any(|e| matches!(e, PoolEvent::SwitchAttemptRejected(_))),
+            "person cancellation must not emit SwitchAttemptRejected: {recorded:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn handover_defers_while_trail_sampler_or_ender_or_cleanup_is_active() {
+        // 1. Trail sampler handover pause blocks when trail_busy is true and resumes on Drop.
+        let heartbeat = LeaseHeartbeat::default();
+        {
+            let mut state = heartbeat.shared.0.lock().unwrap();
+            state.trail_busy = true;
+        }
+        assert!(
+            heartbeat.try_pause_trail_for_handover().is_none(),
+            "handover must defer while a trail sample is in flight"
+        );
+        {
+            let mut state = heartbeat.shared.0.lock().unwrap();
+            state.trail_busy = false;
+        }
+        let pause = heartbeat
+            .try_pause_trail_for_handover()
+            .expect("pause succeeds once trail sampler is idle");
+        assert!(heartbeat.shared.0.lock().unwrap().handover_pause);
+        drop(pause);
+        assert!(
+            !heartbeat.shared.0.lock().unwrap().handover_pause,
+            "dropping HandoverTrailPauseGuard resumes trail sampling"
+        );
+
+        // 2. TrailBusyGuard clears trail_busy on normal drop and lets handover proceed.
+        {
+            heartbeat.shared.0.lock().unwrap().trail_busy = true;
+            let _busy = TrailBusyGuard(&heartbeat.shared);
+            assert!(heartbeat.try_pause_trail_for_handover().is_none());
+        }
+        assert!(!heartbeat.shared.0.lock().unwrap().trail_busy);
+        assert!(heartbeat.try_pause_trail_for_handover().is_some());
+
+        // 3. ActiveCounterGuard blocks handover_helpers_quiet for enders, login lookups, and standby reaps.
+        let runner = PtySessionRunner::new(
+            RunnerConfig::new(ProviderKind::Codex, "/tmp"),
+            LocalPoolStore::in_memory(),
+        );
+        assert!(runner.handover_helpers_quiet());
+        {
+            let _ender = ActiveCounterGuard::enter(&runner.active_enders);
+            assert!(!runner.handover_helpers_quiet());
+        }
+        assert!(runner.handover_helpers_quiet());
+        {
+            let _lookup = ActiveCounterGuard::enter(&runner.active_login_lookups);
+            assert!(!runner.handover_helpers_quiet());
+        }
+        assert!(runner.handover_helpers_quiet());
+        {
+            let _reap = ActiveCounterGuard::enter(&runner.active_standby_reaps);
+            assert!(!runner.handover_helpers_quiet());
+        }
+        assert!(runner.handover_helpers_quiet());
+
+        // 4. JudgeStandby idle check and Antigravity cleanup check report quiet at rest.
+        let standby = vapor_providers::judge::JudgeStandby::default();
+        assert!(standby.is_idle_for_handover());
+        assert!(vapor_providers::judge::cleanup_is_quiet());
     }
 }

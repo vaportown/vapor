@@ -201,13 +201,11 @@ impl ReserveNotice {
 /// Host-only blank-row status overlay while walking candidate logins at a limit.
 /// Writes only to `host_out` and never touches the child PTY or `VtScreen`.
 #[derive(Default)]
-#[allow(dead_code)] // Wired by swap.rs in Phase 2B.
 pub(super) struct SwitchNotice {
     row: Option<usize>,
     text: String,
 }
 
-#[allow(dead_code)] // Wired by swap.rs in Phase 2B.
 impl SwitchNotice {
     pub(super) fn new() -> Self {
         Self::default()
@@ -328,12 +326,10 @@ impl SwitchNotice {
     }
 }
 
-#[allow(dead_code)] // Used by SwitchNotice; wired by swap.rs in Phase 2B.
 fn is_blank_row(line: &[char]) -> bool {
     line.iter().all(|c| *c == ' ')
 }
 
-#[allow(dead_code)] // Used by SwitchNotice; wired by swap.rs in Phase 2B.
 fn blank_notice_row(grid: &[Vec<char>], cursor_row: usize) -> Option<usize> {
     let last_non_blank = grid.iter().rposition(|line| !is_blank_row(line));
     if let Some(last) = last_non_blank

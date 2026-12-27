@@ -66,14 +66,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     }
 
     /// Emits a per-attempt rejection telemetry event for one replacement candidate.
-    #[allow(dead_code)] // Wired by swap.rs in Phase 2B.
     pub(super) fn emit_switch_attempt_rejected(&self, attempt: vapor_proto::SwitchAttemptRejected) {
         self.emit_event(PoolEvent::SwitchAttemptRejected(attempt));
     }
 }
 
 /// Exhaustive mapper from `ScreenClassification` to the wire `SwitchScreenState`.
-#[allow(dead_code)] // Wired by swap.rs in Phase 2B.
 pub(super) fn switch_screen_state(class: ScreenClassification) -> vapor_proto::SwitchScreenState {
     use vapor_proto::SwitchScreenState as Wire;
     match class {
@@ -104,7 +102,6 @@ pub(super) fn switch_screen_state(class: ScreenClassification) -> vapor_proto::S
 }
 
 /// Exhaustive mapper from `StartQuestion` to the wire `SwitchStartQuestion`.
-#[allow(dead_code)] // Wired by swap.rs in Phase 2B.
 pub(super) fn switch_start_question(q: super::StartQuestion) -> vapor_proto::SwitchStartQuestion {
     use vapor_proto::SwitchStartQuestion as Wire;
     match q {
@@ -118,7 +115,6 @@ pub(super) fn switch_start_question(q: super::StartQuestion) -> vapor_proto::Swi
 
 /// Safe, non-text PTY diagnostics captured when a replacement candidate is rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)] // Wired by swap.rs in Phase 2B.
 pub(super) struct AttemptDiagnostics {
     pub(super) opening_history: bool,
     pub(super) screen: vapor_proto::SwitchScreenState,
@@ -129,7 +125,6 @@ pub(super) struct AttemptDiagnostics {
     pub(super) exit_code: Option<i32>,
 }
 
-#[allow(dead_code)] // Wired by swap.rs in Phase 2B.
 impl AttemptDiagnostics {
     /// Applies captured PTY diagnostics onto a `SwitchAttemptRejected` event payload.
     pub(super) fn apply(
@@ -148,7 +143,6 @@ impl AttemptDiagnostics {
 }
 
 /// Reads safe VT and process diagnostics for a rejected replacement PTY.
-#[allow(dead_code)] // Wired by swap.rs in Phase 2B.
 pub(super) fn diagnose_rejected_pty(
     rep: &mut LivePty,
     stage: vapor_proto::SwitchAttemptStage,
