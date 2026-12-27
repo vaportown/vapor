@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! How each tone looks: the terminal's own two colors, grays between them, and four more that
-//! each say one thing. Orange is where the person is and what they chose, green works or is
+//! each say one thing. Purple is where the person is and what they chose, green works or is
 //! ready, amber runs low or waits, and red is empty or asks for the person.
 
 use crate::view::{Ground, Tone};
@@ -69,8 +69,8 @@ impl Rgb {
     }
 }
 
-/// Vapor's orange. It says where the person is and what is chosen, and nothing else.
-pub const ACCENT: Rgb = Rgb([232, 93, 42]);
+/// Vapor's purple. It says where the person is and what is chosen, and nothing else.
+pub const ACCENT: Rgb = Rgb([159, 114, 245]);
 
 /// What works, has passed, or is ready, and what an edit added.
 const GREEN: Rgb = Rgb([62, 152, 87]);
@@ -81,10 +81,8 @@ const RED: Rgb = Rgb([214, 48, 49]);
 /// What an edit removed. It asks for nothing, so it's softer.
 const REMOVED: Rgb = Rgb([205, 84, 90]);
 
-/// What small gray text needs, with a little to spare over the 4.5 of WCAG.
+/// What small text needs, with a little to spare over the 4.5 of WCAG.
 const READABLE: f32 = 4.6;
-/// What a sign, a line, or the ground of a pill needs by the same rules.
-const VISIBLE: f32 = 3.0;
 /// Lines and the empty part of a bar, as a share of the way from the background to the text.
 /// Nobody has to read them.
 const CHROME: f32 = 0.18;
@@ -115,9 +113,9 @@ impl Colors {
         self.paper.toward(self.ink, share)
     }
 
-    /// Orange, for signs and lines.
+    /// Purple, for signs and lines.
     pub fn accent(self) -> Rgb {
-        self.apart(ACCENT, VISIBLE)
+        self.apart(ACCENT, READABLE)
     }
 
     /// The low end gets a quarter of the scale. A yellow-green midpoint keeps
@@ -230,7 +228,7 @@ impl Theme {
         self.paper_of(|c| c.paper)
     }
 
-    /// The warm shade behind the heading of the part with the highlight.
+    /// The shade behind the heading of the part with the highlight.
     pub fn heading(&self) -> Paper {
         self.paper_of(|c| c.paper.toward(ACCENT, 0.06))
     }
@@ -353,18 +351,18 @@ impl Paper {
     /// The sign before the highlight, and the line above the part that has it.
     pub fn mark(&self) -> Look {
         Look {
-            ink: self.accent().map(|(orange, _)| orange),
+            ink: self.accent().map(|(focus, _)| focus),
             ..self.plain()
         }
     }
 
-    /// The orange, and what words need on it. Dark words are easier to read there than white
-    /// ones, whatever the theme is.
+    /// The focus color, with whichever of black and white reads better on it.
     fn accent(&self) -> Option<(Paint, Paint)> {
         let rgb = |c: Rgb| (Paint::Rgb(c), Paint::Rgb(c.opposite()));
         match self.depth {
             Depth::None => None,
-            Depth::Few => Some((Paint::Index(202), Paint::Index(16))),
+            // xterm 98 clears 4.5:1 against both black and white.
+            Depth::Few => Some((Paint::Index(98), Paint::Index(16))),
             Depth::Full => Some(rgb(self.inks.map_or(ACCENT, |i| i.accent))),
         }
     }
@@ -418,9 +416,9 @@ impl Paper {
             // Without colors, the sign before the words says it.
             (Tone::Quiet | Tone::Added | Tone::Removed, None) => plain,
             (Tone::On, _) => match self.accent() {
-                Some((orange, words)) => Look {
+                Some((focus, words)) => Look {
                     ink: Some(words),
-                    paper: Some(orange),
+                    paper: Some(focus),
                     ..plain
                 },
                 None => Look {
@@ -429,8 +427,8 @@ impl Paper {
                 },
             },
             (Tone::Live, _) => match self.accent() {
-                Some((orange, _)) => Look {
-                    ink: Some(orange),
+                Some((focus, _)) => Look {
+                    ink: Some(focus),
                     ..plain
                 },
                 None => plain,
@@ -466,6 +464,48 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
+    // [screen.rows] The focus mark and the selected answer share the focus
+    // color. Warnings and failures keep their own colors.
+    #[test]
+    fn focus_is_purple_on_light_and_dark_rows() {
+        for (ink, paper) in [([236; 3], [10; 3]), ([24; 3], [255; 3])] {
+            let theme = Theme {
+                colors: Some(Colors {
+                    ink: Rgb(ink),
+                    paper: Rgb(paper),
+                }),
+                ..Theme::default()
+            };
+            for row in [
+                theme.paper(),
+                theme.heading(),
+                theme.ground(Ground::None, MARKED),
+            ] {
+                let pill = row.look(Tone::On);
+                let Some(Paint::Rgb(focus @ Rgb([r, g, b]))) = row.mark().ink else {
+                    panic!()
+                };
+                assert!(b > r && r > g, "{focus:?}");
+                assert_eq!(pill.paper, row.mark().ink);
+                for tone in [Tone::Caution, Tone::Low] {
+                    let Some(Paint::Rgb(Rgb([r, _, b]))) = row.look(tone).ink else {
+                        panic!()
+                    };
+                    assert!(r > b);
+                }
+            }
+        }
+        let few = Theme {
+            depth: Depth::Few,
+            ..Theme::default()
+        };
+        assert_eq!(few.paper().mark().ink, Some(Paint::Index(98)));
+        for ground in [Rgb([0; 3]), Rgb([255; 3])] {
+            assert!(Rgb([135, 95, 215]).contrast(ground) >= 4.5);
+        }
+        assert_eq!(few.look(Tone::On).paper, few.paper().mark().ink);
+    }
+
     #[test]
     fn it_reads_the_forms_that_terminals_send() {
         for (text, color) in [
@@ -496,13 +536,13 @@ mod tests {
             depth: Depth::Few,
             ..unknown
         };
-        for (theme, orange, black) in [
+        for (theme, focus, black) in [
             (unknown, Paint::Rgb(ACCENT), Paint::Rgb(Rgb([0; 3]))),
-            (few, Paint::Index(202), Paint::Index(16)),
+            (few, Paint::Index(98), Paint::Index(16)),
         ] {
             let on = theme.look(Tone::On);
-            assert_eq!((on.paper, on.ink), (Some(orange), Some(black)));
-            assert_eq!(theme.paper().mark().ink, Some(orange));
+            assert_eq!((on.paper, on.ink), (Some(focus), Some(black)));
+            assert_eq!(theme.paper().mark().ink, Some(focus));
             // The terminal's own green, yellow, and red fit its background.
             let own = [Tone::Good, Tone::Caution, Tone::Low].map(|tone| theme.look(tone).ink);
             assert_eq!(own, [2, 3, 1].map(|n| Some(Paint::Index(n))));
@@ -529,8 +569,12 @@ mod tests {
     }
 
     #[test]
-    fn orange_stays_as_it_is_on_common_backgrounds_with_dark_words_on_it() {
-        for (ink, paper) in [([230; 3], [20; 3]), ([28; 3], [255; 3]), ([200; 3], [0; 3])] {
+    fn focus_adapts_to_the_terminal_background() {
+        for (ink, paper, focus, words) in [
+            ([230; 3], [20; 3], ACCENT, [0; 3]),
+            ([28; 3], [255; 3], Rgb([127, 91, 196]), [255; 3]),
+            ([200; 3], [0; 3], ACCENT, [0; 3]),
+        ] {
             let theme = Theme {
                 colors: Some(Colors {
                     ink: Rgb(ink),
@@ -539,8 +583,10 @@ mod tests {
                 ..Theme::default()
             };
             let on = theme.look(Tone::On);
-            assert_eq!(on.paper, Some(Paint::Rgb(ACCENT)), "{paper:?}");
-            assert_eq!(on.ink, Some(Paint::Rgb(Rgb([0; 3]))), "{paper:?}");
+            assert_eq!(on.paper, Some(Paint::Rgb(focus)), "{paper:?}");
+            assert_eq!(on.ink, Some(Paint::Rgb(Rgb(words))), "{paper:?}");
+            assert!(focus.contrast(Rgb(paper)) >= READABLE);
+            assert!(Rgb(words).contrast(focus) >= 4.5);
         }
         assert!(Rgb([0; 3]).contrast(ACCENT) > 6.0);
     }
@@ -589,10 +635,10 @@ mod tests {
                 }
                 // A pill stands out from what is around it, and its words from the pill.
                 let pill = on.look(Tone::On);
-                let (Some(Paint::Rgb(words)), Some(Paint::Rgb(orange))) = (pill.ink, pill.paper)
+                let (Some(Paint::Rgb(words)), Some(Paint::Rgb(focus))) = (pill.ink, pill.paper)
                 else { panic!() };
-                prop_assert!(orange.contrast(paper) >= 3.0, "{orange:?}");
-                prop_assert!(words.contrast(orange) >= 4.5, "{words:?} on {orange:?}");
+                prop_assert!(focus.contrast(paper) >= 4.5, "{focus:?}");
+                prop_assert!(words.contrast(focus) >= 4.5, "{words:?} on {focus:?}");
                 prop_assert_eq!(on.mark().ink, pill.paper);
                 prop_assert_eq!(on.mark().paper, on.fill.map(Paint::Rgb));
             }

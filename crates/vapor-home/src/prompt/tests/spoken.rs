@@ -95,7 +95,7 @@ fn the_words_appear_where_the_cursor_is() {
     assert!(t.head().starts_with("● Voice  "), "{}", t.head());
     voice.say(LISTENS);
     assert!(t.head().starts_with("● Voice · 0:0"), "{}", t.head());
-    assert!(t.head().ends_with("cla 62% lasts"), "{}", t.head());
+    assert!(t.head().ends_with("cla 62% to reset"), "{}", t.head());
     assert!(t.foot().ends_with("Space pause · Esc cancel · Enter start"));
 
     // What may still change is dim, and it isn't in the text yet.
@@ -662,7 +662,7 @@ fn a_prompt_that_did_not_start_waits_until_nobody_speaks() {
 #[test]
 fn no_width_cuts_a_word_of_the_voice() {
     let words = "● Voice ♨︎ · Space pause resume Esc cancel ↵ Enter start download paused listening \
-                 claude-opus-5-6 Opus 5.6 max with Ultra Claude A cla 62% lasts";
+                 claude-opus-5-6 Opus 5.6 max with Ultra Claude A cla 62% to reset";
     let whole: HashSet<&str> = words.split_whitespace().collect();
     for motion in [true, false] {
         for line in [None, Some(LISTENS), Some(ASKS)] {

@@ -158,6 +158,12 @@ private func currentPhysicalFootprintBytes() -> UInt64 {
 // MARK: - Tests
 
 final class VaporAppTests: XCTestCase {
+    func testTerminalFocusUsesPurple() {
+        for palette in [TerminalPalette.dark, .light] {
+            XCTAssertGreaterThan(palette.cursor.b, palette.cursor.r)
+            XCTAssertGreaterThan(palette.cursor.r, palette.cursor.g)
+        }
+    }
 
     // MARK: Endpoint & Wire Models
 

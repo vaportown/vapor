@@ -417,7 +417,7 @@ impl Frame {
         });
     }
 
-    /// The row with the orange mark: the one with the text cursor, or else the highlight.
+    /// The row with the focus mark: the one with the text cursor, or else the highlight.
     pub fn main(&self) -> Option<usize> {
         self.rows
             .iter()

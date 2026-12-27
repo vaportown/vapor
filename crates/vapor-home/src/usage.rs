@@ -18,7 +18,7 @@ mod rows;
 
 use crate::curve;
 use crate::fit::{self, Token};
-use crate::forecast::{self, Lasts, about, until, when};
+use crate::forecast::{self, Lasts, until, when};
 use crate::layout::is_blank;
 use crate::picker::Hit;
 use crate::run::Event;
@@ -271,7 +271,7 @@ fn rate(tenths: u32) -> String {
     match tenths {
         0 => "none".into(),
         1..10 => "<1%/h".into(),
-        _ => format!("{}%/h", (tenths + 5) / 10),
+        _ => format!("{}%/h", (u64::from(tenths) + 5) / 10),
     }
 }
 
@@ -325,20 +325,17 @@ fn summary(login: &Login, cx: &Cx) -> String {
     };
     let says = match &login.state {
         LoginState::Ready => {
-            let empty = limit.and_then(|limit| match forecast::limit(login, limit, cx.now).lasts {
-                Lasts::Until(at) if at > cx.now => Some(at),
+            let outlook = limit.map(|window| forecast::limit(login, window, cx.now).lasts);
+            let forecast = match outlook {
+                Some(lasts @ Lasts::Until(at)) if at > cx.now => {
+                    lasts.word(cx.now).map(|time| format!("Empty in {time}"))
+                }
+                Some(Lasts::PastReset) if limit.is_some_and(|window| window.resets.is_some()) => {
+                    Some("Should last until reset".into())
+                }
                 _ => None,
-            });
-            let empty = empty.map(|at| {
-                let about = about(at, cx.now, cx.utc_offset);
-                let word = if about.starts_with("in ") {
-                    ""
-                } else {
-                    "about "
-                };
-                format!(", empty {word}{about}")
-            });
-            [left.map(|left| left + &empty.unwrap_or_default()), None]
+            };
+            [left, forecast]
         }
         LoginState::Kept => {
             let last = "Missions keep the last 10%, and a session uses it only after you press \
@@ -384,6 +381,37 @@ fn summary(login: &Login, cx: &Cx) -> String {
         ..=1 => says.concat(),
         _ => says.join(". ") + ".",
     }
+}
+
+/// Keep the open session count beside the measurement that explains the rate.
+/// The second line can wrap before the longer-term comparison.
+fn details(login: &Login, cx: &Cx, width: usize) -> Vec<Line> {
+    let count = rows::session_label(login);
+    let mut used = count.width();
+    let mut lines = vec![Line::new("", vec![count])];
+    if let Some(recent) = login.speed.filter(|_| late(login, cx.now).is_none()) {
+        let (recent, usual) = match (recent, login.usual_speed) {
+            (0, None) => ("No usage in 3h".into(), None),
+            (0, Some(0)) => ("No usage in 2 days".into(), None),
+            (_, usual) => (
+                format!("{} over 3h", rate(recent)),
+                usual.map(|n| format!("{} over 2 days", rate(n))),
+            ),
+        };
+        for value in [Some(recent), usual].into_iter().flatten() {
+            if used + 3 + value.width() <= width {
+                let row = lines.last_mut().unwrap();
+                used += 3 + value.width();
+                row.left.push(Piece::new(Tone::Dim, " · "));
+                row.left.push(Piece::new(Tone::Quiet, value));
+            } else {
+                used = value.width();
+                lines.extend(words(Tone::Quiet, &value, width));
+            }
+        }
+    }
+    lines.extend(words(Tone::Text, &summary(login, cx), width));
+    lines
 }
 
 fn files(login: &Login) -> Option<Files> {
@@ -501,11 +529,11 @@ fn facts(login: &Login, home: &Home, has_curve: bool, width: usize, cx: &Cx) -> 
         "now" => "a moment ago".to_owned(),
         age => format!("{age} ago"),
     };
-    let mut facts: Vec<(&str, String)> = Vec::new();
+    let mut facts: Vec<(&str, String, Tone)> = Vec::new();
     if login.by_name {
         let says = "each token can cost money, because this login shows no limits. No session \
                     starts or moves here by itself.";
-        facts.push(("Cost", says.into()));
+        facts.push(("Cost", says.into(), Tone::Text));
     }
     let others = login.windows.iter().skip(limit(login).is_some().into());
     for window in others
@@ -516,10 +544,15 @@ fn facts(login: &Login, home: &Home, has_curve: bool, width: usize, cx: &Cx) -> 
             0 => "empty".into(),
             left => format!("{left}% left"),
         };
-        facts.push((window.name.as_str(), left + &resets.unwrap_or_default()));
+        facts.push((
+            window.name.as_str(),
+            left + &resets.unwrap_or_default(),
+            Tone::Text,
+        ));
         if !window.families.is_empty()
             && !window.is_five_hours()
             && let Some(recent) = window.speed
+            && late(login, cx.now).is_none()
             && (recent > 0 || window.usual_speed.is_some_and(|u| u > 0))
         {
             let says = match (recent, window.usual_speed) {
@@ -529,20 +562,8 @@ fn facts(login: &Login, home: &Home, has_curve: bool, width: usize, cx: &Cx) -> 
                     format!("{recent} over 3h, {usual} over 2 days")
                 }
             };
-            facts.push(("Claude speed", says));
+            facts.push(("Claude rate", says, Tone::Quiet));
         }
-    }
-    if let Some(recent) = login.speed {
-        let says = match (recent, login.usual_speed) {
-            (0, None) => "none in 3h".into(),
-            (0, Some(0)) => "none in 2 days".into(),
-            (_, None) => format!("{} over 3h", rate(recent)),
-            (_, Some(usual)) => {
-                let (recent, usual) = (rate(recent), rate(usual));
-                format!("{recent} over 3h, {usual} over 2 days")
-            }
-        };
-        facts.push(("Speed", says));
     }
     if login.to_claim > 0 {
         let first = match login.to_claim {
@@ -556,16 +577,17 @@ fn facts(login: &Login, home: &Home, has_curve: bool, width: usize, cx: &Cx) -> 
             false => "",
         };
         let says = format!("{}{}{itself}", login.to_claim, by.unwrap_or_default());
-        facts.push(("Free reset", says));
+        facts.push(("Free reset", says, Tone::Text));
     }
     let read = login.read.map_or_else(|| "not yet".into(), ago);
     let why = login.trouble.as_ref().map(|why| format!(". {why}."));
-    facts.push(("Read", read + &why.unwrap_or_default()));
+    let tone = if why.is_some() { Tone::Text } else { Tone::Dim };
+    facts.push(("Read", read + &why.unwrap_or_default(), tone));
     if let Some(at) = login.sign_in_expires {
-        facts.push(("Sign-in", format!("expires {}", when(at))));
+        facts.push(("Sign-in", format!("expires {}", when(at)), Tone::Text));
     }
     if let Some(says) = uses(login, home) {
-        facts.push(("Uses", says));
+        facts.push(("Uses", says, Tone::Text));
     }
     if let Some(change) = &login.changed {
         let what = match change.what {
@@ -581,14 +603,14 @@ fn facts(login: &Login, home: &Home, has_curve: bool, width: usize, cx: &Cx) -> 
                 None => "a session".into(),
             },
         };
-        facts.push((what, format!("{}, by {by}", ago(change.at))));
+        facts.push((what, format!("{}, by {by}", ago(change.at)), Tone::Dim));
     }
-    let rows = facts.into_iter().flat_map(|(label, says)| {
+    let rows = facts.into_iter().flat_map(|(label, says, tone)| {
         let rows = phrases(&says, width.saturating_sub(LABEL)).into_iter();
         let labels = std::iter::once(label.to_owned()).chain(std::iter::repeat(String::new()));
-        labels.zip(rows).map(|(label, row)| {
+        labels.zip(rows).map(move |(label, row)| {
             let label = Piece::new(Tone::Dim, format!("{label:<LABEL$}"));
-            Line::new("", vec![label, Piece::new(Tone::Text, row)])
+            Line::new("", vec![label, Piece::new(tone, row)])
         })
     });
     rows.collect()
@@ -644,7 +666,7 @@ fn more(login: &Login, home: &Home, cx: &Cx) -> Vec<Line> {
         };
         lines.extend(blank(space));
         let name = Piece::new(Tone::Text, window.name.as_str());
-        let left = Piece::new(Tone::Remaining(window.left), format!("{}%", window.left));
+        let left = Piece::new(Tone::Text, format!("{}%", window.left));
         lines.push(Line::new("", vec![name]).right(vec![left]));
         lines.extend(curve);
         space = gap;
@@ -760,18 +782,6 @@ fn words(tone: Tone, text: &str, width: usize) -> Vec<Line> {
 
 // ---- The list ----
 
-/// A row of the table in a column that is wider. What stands at the right end of the table
-/// goes before the empty cells there.
-fn narrowed(mut row: Line, cells: u16) -> Line {
-    let used: usize = row.left.iter().chain(&row.right).map(Piece::width).sum();
-    let space = usize::from(cells).saturating_sub(used);
-    if !row.right.is_empty() {
-        row.left.push(Piece::new(Tone::Dim, " ".repeat(space)));
-        row.left.append(&mut row.right);
-    }
-    row
-}
-
 /// The forecast for all logins, in rows of this many cells. What happens first comes first, and
 /// a part that needs more than these rows goes as a whole. Nothing, when the heading says it.
 fn dates(home: &Home, (cells, most): (u16, usize), cx: &Cx) -> Vec<Line> {
@@ -784,7 +794,7 @@ fn dates(home: &Home, (cells, most): (u16, usize), cx: &Cx) -> Vec<Line> {
         Outlook::NoneUsable => Tone::Low,
         _ => Tone::Title,
     };
-    let tones = std::iter::once(first).chain(std::iter::repeat(Tone::Dim));
+    let tones = std::iter::once(first).chain(std::iter::repeat(Tone::Quiet));
     let fits = |text: &str| text.width() <= usize::from(cells);
     let parts: Vec<_> = match fits(&says) {
         true => vec![says.as_str()],
@@ -1239,7 +1249,7 @@ impl Usage {
         let mut lines = Vec::new();
         if alone {
             lines.push(head::who(login, width));
-            lines.extend(words(Tone::Dim, &summary(login, cx), room));
+            lines.extend(details(login, cx, room));
         } else if !menu {
             lines.extend(words(Tone::Text, &question(step, login, home), room));
         }
@@ -1557,18 +1567,37 @@ impl Part for Usage {
         } else {
             usize::from(more > 0)
         };
-        let rows = rows::list(&groups, &usage.clients, width, cx);
+        // A heading can use a spare line, never the last visible login or action.
+        let needed: usize = groups
+            .iter()
+            .map(|group| {
+                let extra = match *group {
+                    [login] => {
+                        let cells = usize::from(width.saturating_sub(rows::indent(width)));
+                        usize::from(offer(login, cells, cx).is_some())
+                            + shares(login, cells, cx).len()
+                    }
+                    _ => 0,
+                };
+                rows::count(group, cx.now) + extra
+            })
+            .sum();
+        let columns = !groups.is_empty()
+            && width >= 27
+            && more == 0
+            && limit.is_none_or(|room| needed + last.len() < room);
+        let (header, rows) = rows::list(&groups, &usage.clients, width, columns, cx);
         let mut rows = rows.into_iter().peekable();
         let mut blocks = Vec::new();
         for (n, group) in groups.iter().enumerate() {
             let own = std::iter::from_fn(|| rows.next_if(|(of, _)| *of == n));
-            let own = own.map(|(_, row)| if wide { narrowed(row, TABLE) } else { row });
+            let own = own.map(|(_, row)| row);
             let own: Vec<_> = own.collect();
             blocks.push((own.len(), self.group(group, (own, width), home, cx)));
         }
         if let Some(room) = limit {
             let count: usize = blocks.iter().map(|(_, rows)| rows.len()).sum();
-            let mut over = (count + after).saturating_sub(room);
+            let mut over = (count + after + usize::from(columns)).saturating_sub(room);
             // What the person can claim goes first, then a tight five hours, and no login does.
             for alone in [false, true] {
                 for (own, rows) in blocks.iter_mut().rev() {
@@ -1579,7 +1608,8 @@ impl Part for Usage {
                 }
             }
         }
-        let mut lines: Vec<_> = blocks.into_iter().flat_map(|(_, rows)| rows).collect();
+        let blocks = blocks.into_iter().flat_map(|(_, rows)| rows);
+        let mut lines: Vec<_> = header.into_iter().chain(blocks).collect();
         if more > 0 && !lines.is_empty() {
             let words = Piece::new(Tone::Dim, format!("↓ {more} more"));
             let mut line = Line::new("more", vec![words]);
@@ -1768,12 +1798,12 @@ impl Part for Usage {
             }
         };
         let head = Head::about(Head::of(Which::Usage).sign, vec![title]);
-        let plan = Token::new(Tone::Dim, plan).or(20, "");
+        let plan = Token::new(Tone::Quiet, plan).or(20, "");
         Some(head.right(vec![plan]).tap(format!("login {key}")))
     }
 
     fn preview(&self, key: &str, home: &Home, cx: &Cx) -> Vec<Line> {
-        let says = |login: &Login| words(Tone::Dim, &summary(login, cx), cx.width.into());
+        let says = |login: &Login| details(login, cx, cx.width.into());
         let mut lines = match self.in_row(key, home) {
             [login] => [says(login), more(login, home, cx)].concat(),
             logins => {
@@ -1892,11 +1922,19 @@ fn a_single_reading_shows_its_age_without_claiming_inactivity() {
         let head = part.head(&home, &cx).unwrap();
         let says = head.rows(width, false, false)[0].text();
         assert_eq!(says, "◔ Usage  Usage last read 2m ago");
-        let row = part.lines(&home, &cx)[0].text();
+        let row = part
+            .lines(&home, &cx)
+            .into_iter()
+            .find(|line| line.key == home.usage.logins[0].id)
+            .unwrap()
+            .text();
         assert!(row.contains("59%") && !row.contains("%/h"), "{row}");
         let preview = part.preview(&home.usage.logins[0].id, &home, &cx);
         assert!(preview.iter().any(|line| line.text().contains("2m ago")));
-        assert!(!preview.iter().any(|line| line.text().contains("Speed")));
+        assert!(!preview.iter().any(|line| {
+            let text = line.text();
+            text.contains("%/h") || text.contains("No usage")
+        }));
     }
 }
 
@@ -1922,7 +1960,12 @@ fn the_row_shows_what_missions_keep_and_the_line_says_when_sessions_resume() {
         let part = Usage::default();
         let says = part.head(&home, &cx).unwrap().rows(width, false, false);
         assert_eq!(says[0].text(), "◔ Usage  Sessions paused until 3pm");
-        let row = part.lines(&home, &cx)[0].text();
+        let row = part
+            .lines(&home, &cx)
+            .into_iter()
+            .find(|line| line.key == home.usage.logins[0].id)
+            .unwrap()
+            .text();
         assert!(row.contains("5%") && row.contains("missions"), "{row}");
     }
     home.usage.logins[0].state = LoginState::Ready;
