@@ -36,6 +36,8 @@ pub enum Tone {
     Name,
     /// Labels, ages, and anything that can wait.
     Dim,
+    /// Share of a quota left, from empty to full.
+    Remaining(u8),
     /// What works, has passed, or is ready: `✓`, `ready`, `100%`. Green.
     Good,
     /// What runs low, waits, or counts down: under a quarter left, a login on hold. Amber.

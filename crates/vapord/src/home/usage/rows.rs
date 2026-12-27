@@ -17,7 +17,7 @@ use vapor_core::ranking::{
 };
 use vapor_core::usage_outlook::{Meter, RECENT, USUAL, curves, forecast, left, speed};
 use vapor_proto::home::{
-    Change, ClientUse, FIVE_HOURS, Family, Login, LoginState, Secs, Usage, Uses, Window,
+    Change, ClientUse, Curve, FIVE_HOURS, Family, Login, LoginState, Secs, Usage, Uses, Window,
 };
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, BasisPoints, ExclusiveSlotMeta, ExclusiveSlotState,
@@ -134,19 +134,25 @@ impl Facts {
             };
             // Those with room first, then the empty ones as they reset.
             let back = (state == LoginState::Empty).then(|| empty_until(row, now));
-            let tenths = |look| speed(&meter, now, look).map(|speed| (speed * 10.0).round() as u32);
+            let tenths = |m: &Meter, look| speed(m, now, look).map(|s| (s * 10.0).round() as u32);
             // Two days without use are only known after two days.
             let first = meter.readings.first();
             let two_days = first.is_some_and(|first| first.from_secs + USUAL <= now);
+            let tp_stats = third_party_stats(row, history, &meter, now);
             let login = Login {
                 id: row.id.0.clone(),
                 client: client(row.provider),
                 name: row.display_name().to_owned(),
                 code: codes.get(row.id.0.as_str()).cloned().unwrap_or_default(),
                 plan: row.login_plan().map(str::to_owned),
-                windows: windows(row, meter.readings.last().filter(|_| codex), now),
-                speed: tenths(RECENT),
-                usual_speed: tenths(USUAL).filter(|_| two_days),
+                windows: windows(
+                    row,
+                    meter.readings.last().filter(|_| codex),
+                    tp_stats.as_ref(),
+                    now,
+                ),
+                speed: tenths(&meter, RECENT),
+                usual_speed: tenths(&meter, USUAL).filter(|_| two_days),
                 sessions: row.active_sessions,
                 read: row.usage.as_ref().map(|usage| usage.observed_at_secs),
                 trouble: self.trouble(row, &state),
@@ -206,6 +212,7 @@ impl Facts {
             clients: clients.collect(),
             logins: grouped,
             curve: forecast.curve,
+            rates: None,
         }
     }
 
@@ -342,9 +349,76 @@ fn empty_until(row: &AccountRecord, now: Secs) -> Option<Secs> {
     account_limit_until(row, now).max(lifts_at(&row.readiness))
 }
 
+/// Velocity and curves for Antigravity's independent third-party (`3p`) quota pool.
+struct ThirdPartyStats {
+    speed: Option<u32>,
+    usual_speed: Option<u32>,
+    week: Option<Curve>,
+    day: Option<Curve>,
+}
+
+fn third_party_stats(
+    row: &AccountRecord,
+    history: &History,
+    base: &Meter,
+    now: Secs,
+) -> Option<ThirdPartyStats> {
+    if row.provider != ProviderKind::Antigravity {
+        return None;
+    }
+    let usage = row.usage.as_ref()?;
+    let group = usage
+        .groups
+        .iter()
+        .find(|g| vapor_providers::antigravity::is_third_party_group(g))?;
+    let tp_key = vapor_store::usage_readings::group_reading_key(
+        &row.id,
+        vapor_store::usage_readings::THIRD_PARTY_GROUP,
+    );
+    let known = history.get(&tp_key).map(Vec::as_slice).unwrap_or_default();
+    let latest = vapor_store::usage_readings::latest_reading_time(now);
+    let mut tp_readings = known[..known.partition_point(|r| r.from_secs <= latest)].to_vec();
+    if let Some(last) = tp_readings.last_mut().filter(|r| r.to_secs > latest) {
+        last.to_secs = last.from_secs;
+    }
+    if usage.observed_at_secs <= latest
+        && tp_readings
+            .last()
+            .is_none_or(|last| last.to_secs < usage.observed_at_secs)
+        && let Some(weekly) = &group.weekly
+    {
+        tp_readings.push(UsageReading {
+            from_secs: usage.observed_at_secs,
+            to_secs: usage.observed_at_secs,
+            weekly: weekly.clone(),
+            five_hour: group.five_hour.clone(),
+        });
+    }
+    let tp_meter = Meter {
+        readings: tp_readings,
+        ..base.clone()
+    };
+    let tenths = |look| speed(&tp_meter, now, look).map(|s| (s * 10.0).round() as u32);
+    let two_days = tp_meter
+        .readings
+        .first()
+        .is_some_and(|first| first.from_secs + USUAL <= now);
+    Some(ThirdPartyStats {
+        speed: tenths(RECENT),
+        usual_speed: tenths(USUAL).filter(|_| two_days),
+        week: curves::week(&tp_meter, now),
+        day: curves::day(&tp_meter, now),
+    })
+}
+
 /// The limits that every model shares come first. The five hours can be read alone, and the
 /// week is the one from the reading before then.
-fn windows(row: &AccountRecord, before: Option<&UsageReading>, now: Secs) -> Vec<Window> {
+fn windows(
+    row: &AccountRecord,
+    before: Option<&UsageReading>,
+    third_party: Option<&ThirdPartyStats>,
+    now: Secs,
+) -> Vec<Window> {
     let Some(usage) = &row.usage else {
         return Vec::new();
     };
@@ -358,6 +432,11 @@ fn windows(row: &AccountRecord, before: Option<&UsageReading>, now: Secs) -> Vec
             left: whole(used),
             resets: window.resets_at_secs.filter(|_| !over && !waits),
             only,
+            families: Vec::new(),
+            short: false,
+            speed: None,
+            usual_speed: None,
+            curve: None,
         }
     };
     let (week, five_hours) = limits(usage);
@@ -380,7 +459,41 @@ fn windows(row: &AccountRecord, before: Option<&UsageReading>, now: Secs) -> Vec
         let week = group.weekly.as_ref()?;
         Some(show(format!("{} week", family.name()), Some(family), week))
     });
-    week.into_iter().chain(five_hours).chain(models).collect()
+    let mut agy_third_party = Vec::new();
+    if row.provider == ProviderKind::Antigravity
+        && let Some(group) = usage
+            .groups
+            .iter()
+            .find(|g| vapor_providers::antigravity::is_third_party_group(g))
+    {
+        let families = vec![Family::AntigravityOpus, Family::AntigravitySonnet];
+        if let Some(w) = group.weekly.as_ref() {
+            let mut win = show("Claude week".into(), None, w);
+            win.families = families.clone();
+            if let Some(stats) = third_party {
+                win.speed = stats.speed;
+                win.usual_speed = stats.usual_speed;
+                win.curve = stats.week.clone();
+            }
+            agy_third_party.push(win);
+        }
+        if let Some(w) = group.five_hour.as_ref() {
+            let mut win = show("Claude 5h".into(), None, w);
+            win.families = families;
+            win.short = true;
+            if let Some(stats) = third_party {
+                win.speed = stats.speed;
+                win.usual_speed = stats.usual_speed;
+                win.curve = stats.day.clone();
+            }
+            agy_third_party.push(win);
+        }
+    }
+    week.into_iter()
+        .chain(five_hours)
+        .chain(models)
+        .chain(agy_third_party)
+        .collect()
 }
 
 /// Percent left. `0%` says that nothing is left, so a rest below one percent shows as 1%.
@@ -634,7 +747,7 @@ mod tests {
                 weekly: Some(window(0, DAY)),
             });
         }
-        let seen = windows(&row, None, NOW);
+        let seen = windows(&row, None, None, NOW);
         let seen: Vec<_> = seen
             .iter()
             .map(|w| (w.name.as_str(), w.left, w.resets, w.only))
@@ -1336,5 +1449,104 @@ mod tests {
             // Its room doesn't count either.
             assert_eq!(usage.outlook == alone, reason.is_some());
         }
+    }
+
+    #[test]
+    fn antigravity_third_party_windows_have_independent_usage_and_velocity() {
+        let mut agy = row("antigravity:a", ProviderKind::Antigravity, 6_300, HOUR);
+        let tp_reset = NOW + 6 * DAY;
+        agy.usage.as_mut().unwrap().groups = vec![
+            QuotaGroup {
+                name: "gemini".into(),
+                models: vec!["Gemini Neon".into()],
+                weekly: Some(window(6_300, HOUR)),
+                five_hour: Some(QuotaWindow {
+                    used: BasisPoints(2_400),
+                    resets_at_secs: Some(NOW + HOUR),
+                    window_secs: 5 * HOUR,
+                }),
+            },
+            QuotaGroup {
+                name: "3p".into(),
+                models: vec!["Claude Opus 5.5".into(), "Claude Sonnet 5.5".into()],
+                weekly: Some(window(9_000, 6 * DAY)),
+                five_hour: Some(QuotaWindow {
+                    used: BasisPoints(1_000),
+                    resets_at_secs: Some(NOW + 4 * HOUR),
+                    window_secs: 5 * HOUR,
+                }),
+            },
+        ];
+        let mut history = History::new();
+        // Gemini stays flat at 63% left over 3 hours.
+        history.insert(
+            agy.id.clone(),
+            vec![
+                UsageReading {
+                    from_secs: NOW - 3 * HOUR,
+                    to_secs: NOW - 3 * HOUR,
+                    weekly: window(6_300, HOUR),
+                    five_hour: None,
+                },
+                UsageReading {
+                    from_secs: NOW,
+                    to_secs: NOW,
+                    weekly: window(6_300, HOUR),
+                    five_hour: None,
+                },
+            ],
+        );
+        // 3p burns 9% over 3 hours (3.0%/h => 30 tenths).
+        let tp_key = vapor_store::usage_readings::group_reading_key(
+            &agy.id,
+            vapor_store::usage_readings::THIRD_PARTY_GROUP,
+        );
+        history.insert(
+            tp_key,
+            vec![
+                UsageReading {
+                    from_secs: NOW - 3 * HOUR,
+                    to_secs: NOW - 3 * HOUR,
+                    weekly: window(9_900, 6 * DAY),
+                    five_hour: None,
+                },
+                UsageReading {
+                    from_secs: NOW,
+                    to_secs: NOW,
+                    weekly: window(9_000, 6 * DAY),
+                    five_hour: None,
+                },
+            ],
+        );
+        let facts = Facts {
+            rows: vec![agy],
+            ..Default::default()
+        };
+        let usage = facts.read(&history, NOW);
+        let login = &usage.logins[0];
+        // Primary Gemini velocity is 0, and client left stays 63% (not averaged with 3p).
+        assert_eq!(login.speed, Some(0));
+        assert_eq!(usage.clients[0].left, Some(63));
+        let tp_week = login
+            .windows
+            .iter()
+            .find(|w| w.name == "Claude week")
+            .expect("Claude week window");
+        assert_eq!(tp_week.left, 90);
+        assert_eq!(tp_week.resets, Some(tp_reset));
+        assert_eq!(
+            tp_week.families,
+            vec![Family::AntigravityOpus, Family::AntigravitySonnet]
+        );
+        assert_eq!(tp_week.speed, Some(30));
+        assert!(tp_week.curve.is_some());
+        let tp_5h = login
+            .windows
+            .iter()
+            .find(|w| w.name == "Claude 5h")
+            .expect("Claude 5h window");
+        assert_eq!(tp_5h.left, 90);
+        assert!(tp_5h.short);
+        assert_eq!(tp_5h.speed, Some(30));
     }
 }

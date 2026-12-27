@@ -8946,8 +8946,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             use vapor_proto::home::Family;
             req.tier = match started.family {
                 Family::Fable | Family::Astra | Family::Carbon => ModelTier::Frontier,
-                Family::Opus | Family::Sol | Family::Neon => ModelTier::Standard,
-                Family::Sonnet | Family::Terra | Family::Helium => ModelTier::Hydrogen,
+                Family::Opus | Family::Sol | Family::Neon | Family::AntigravityOpus => {
+                    ModelTier::Standard
+                }
+                Family::Sonnet | Family::Terra | Family::Helium | Family::AntigravitySonnet => {
+                    ModelTier::Hydrogen
+                }
                 // OpenCode runs outside the pool.
                 Family::Kimi
                 | Family::DeepSeek
@@ -9221,7 +9225,21 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             only.allow_cross_provider &= group.is_empty();
             let others = logins.clone().filter(|a| !group.contains(&a.id));
             only.exclude_accounts.extend(others.map(|a| a.id.clone()));
-            if let Some(lease) = self.acquire_with_room(only, accounts, acquire)? {
+            let lease = match self.acquire_with_room(only.clone(), accounts, acquire)? {
+                Some(lease) => Some(lease),
+                // Antigravity's third-party Claude models use an independent `3p` quota pool.
+                // When Gemini is meter-limited (`METER_LIMIT`), `lists.takes` has already
+                // verified that the logins in `group` have `3p` room and are not held or signed
+                // out, so fall back to `acquire_at_limit` for those logins.
+                None if started.family.is_antigravity_third_party()
+                    && !group.is_empty()
+                    && current() =>
+                {
+                    self.transport.acquire_at_limit(only)?
+                }
+                None => None,
+            };
+            if let Some(lease) = lease {
                 // A stale pool can offer a login we have already left.
                 if req.exclude_accounts.contains(&lease.account_id)
                     || (lease.provider == self.config.provider

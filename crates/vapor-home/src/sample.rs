@@ -974,6 +974,11 @@ fn made(rows: impl IntoIterator<Item = Made>) -> Vec<Login> {
             left,
             resets,
             only,
+            families: Vec::new(),
+            short: false,
+            speed: None,
+            usual_speed: None,
+            curve: None,
         };
         let resets = on(week.0, week.1);
         let soon = Some(NOW + five.1 * MINUTE).filter(|at| *at > NOW);

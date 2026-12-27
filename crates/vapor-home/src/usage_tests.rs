@@ -2113,3 +2113,105 @@ fn hidden_logins_and_their_session_models_use_the_client_mark() {
     assert!(!rows.is_empty());
     assert!(rows.iter().all(|row| row.right.contains(&mark)));
 }
+
+// [usage.login] An icon leads each group, including a collapsed group. The
+// same login codes and numbers work in a terminal that declines pictures.
+#[test]
+fn usage_groups_keep_their_marks_and_their_remaining_capacity() {
+    use crate::view::Mark;
+    let home = busy();
+    for width in [40, 50, 60, 80] {
+        let pane = Cx {
+            pictures: true,
+            ..tall(width, 24)
+        };
+        let lines = Usage::default().lines(&home, &pane);
+        let marks: Vec<_> = lines
+            .iter()
+            .flat_map(|l| &l.left)
+            .filter_map(|piece| match piece {
+                Piece::Mark(Mark::Client(client)) => Some(*client),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(marks, [Client::Codex, Client::Claude, Client::Antigravity]);
+        for left in [39, 43, 59, 71] {
+            let bar = lines
+                .iter()
+                .flat_map(|l| &l.left)
+                .find_map(|piece| match piece {
+                    Piece::Bar {
+                        left: share, tone, ..
+                    } if *share == left => Some(*tone),
+                    _ => None,
+                })
+                .unwrap();
+            let theme = crate::theme::Theme {
+                colors: Some(crate::theme::Colors {
+                    ink: crate::theme::Rgb([230; 3]),
+                    paper: crate::theme::Rgb([20; 3]),
+                }),
+                ..Default::default()
+            };
+            assert_ne!(theme.look(bar), theme.look(Tone::Text), "{left}%");
+        }
+        let plain = Cx {
+            pictures: false,
+            ..pane
+        };
+        let fallback = text(&Usage::default().lines(&home, &plain));
+        assert!(fallback.contains("coa") && fallback.contains("43%"));
+    }
+}
+
+// [usage.line] Depletion and reset dates take priority. Each rate takes
+// one row and stays beside the curve when a live update changes its width.
+#[test]
+fn rates_fit_below_the_forecast_without_displacing_a_login() {
+    use vapor_proto::home::{TokenRate, Trend::*};
+    let mut home = busy();
+    let before = Usage::default().lines(&home, &tall(48, 20));
+    home.usage.rates = Some([
+        TokenRate {
+            tokens: 84_200,
+            trend: Some(Up),
+        },
+        TokenRate {
+            tokens: 1_730_000,
+            trend: Some(Down),
+        },
+        TokenRate {
+            tokens: 12_000_000,
+            trend: Some(Record),
+        },
+    ]);
+    let lines = Usage::default().lines(&home, &tall(48, 20));
+    let keys = |rows: &[Line]| rows.iter().map(|l| l.key.clone()).collect::<Vec<_>>();
+    assert_eq!(keys(&lines), keys(&before));
+    let shown = text(&lines);
+    for words in [
+        "Depleted Sat 10pm",
+        "resets Sun 5am",
+        "84.2k",
+        "tok/hr",
+        "tok/day",
+        "tok/wk",
+        "▲",
+        "▼",
+        "★",
+    ] {
+        assert!(shown.contains(words), "{words} missing in {shown}");
+    }
+    assert_eq!(text(&lines[..2]), text(&before[..2]));
+    for width in [40, 48, 60, 80, 92] {
+        let pane = tall(width, 22);
+        for rate in home.usage.rates.as_mut().unwrap() {
+            rate.tokens = u64::MAX;
+        }
+        let rows = Usage::default().lines(&home, &pane);
+        for line in &rows {
+            let cells: usize = line.left.iter().chain(&line.right).map(Piece::width).sum();
+            assert!(cells <= usize::from(width), "{width}: {line:?}");
+        }
+    }
+}

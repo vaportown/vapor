@@ -107,7 +107,7 @@ impl Command {
 /// The order in which letters find a name: the model that each client starts with, the other
 /// models, a mission, and then the rest. It never follows what the person chose before, so a
 /// letter never changes its meaning.
-const MODELS: [Family; 12] = [
+const MODELS: [Family; 14] = [
     Family::Opus,
     Family::Sol,
     Family::Neon,
@@ -118,6 +118,8 @@ const MODELS: [Family; 12] = [
     Family::Terra,
     Family::Carbon,
     Family::Helium,
+    Family::AntigravityOpus,
+    Family::AntigravitySonnet,
     Family::Kimi,
     Family::Glm,
 ];
@@ -177,9 +179,21 @@ impl Word {
     pub(crate) fn typed(&self) -> String {
         match self {
             Self::Again(choice) => {
-                let words = words(choice).to_lowercase();
-                format!("@{}", words.replace(' ', " @"))
+                let mut parts = vec![if let Some(id) = &choice.openrouter_model {
+                    format!("@{}", id.as_str().to_lowercase())
+                } else {
+                    Self::Target(choice.target).typed()
+                }];
+                if let Some(effort) = choice.effort {
+                    parts.push(format!("@{}", effort.name()));
+                }
+                if choice.ultra {
+                    parts.push("@ultra".into());
+                }
+                parts.join(" ")
             }
+            Self::Target(Target::Model(Family::AntigravityOpus)) => "@agy-opus".into(),
+            Self::Target(Target::Model(Family::AntigravitySonnet)) => "@agy-sonnet".into(),
             Self::Folder(path) => format!("@{}", last(path)),
             Self::File(path) => format!("@{path}"),
             Self::Command(command) => format!("/{}", command.name()),
@@ -190,18 +204,25 @@ impl Word {
     /// These letters are the whole name.
     pub(crate) fn is(&self, letters: &str) -> bool {
         let letters = letters.to_lowercase();
-        self.theirs() == Some(&*letters) || self.text().to_lowercase() == letters
+        self.theirs().contains(&letters.as_str()) || self.text().to_lowercase() == letters
     }
 
     /// A name begins with these letters, which are lowercase.
     fn begins(&self, letters: &str) -> bool {
         let name = self.text().to_lowercase();
-        name.starts_with(letters) || self.theirs().is_some_and(|n| n.starts_with(letters))
+        name.starts_with(letters) || self.theirs().iter().any(|n| n.starts_with(letters))
     }
 
-    /// Claude Code calls it ultracode, and people who know it from there type that.
-    fn theirs(&self) -> Option<&'static str> {
-        (*self == Self::Effort(Effort::Ultra)).then_some("ultracode")
+    /// Extra typed names people use for a choice.
+    fn theirs(&self) -> &'static [&'static str] {
+        match self {
+            Self::Effort(Effort::Ultra) => &["ultracode"],
+            Self::Target(Target::Model(Family::AntigravityOpus)) => &["agy-opus", "claude-opus"],
+            Self::Target(Target::Model(Family::AntigravitySonnet)) => {
+                &["agy-sonnet", "claude-sonnet"]
+            }
+            _ => &[],
+        }
     }
 }
 

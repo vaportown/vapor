@@ -244,15 +244,20 @@ impl Canvas {
             }
             (What::Curve(slice), art) => {
                 if let Some(colors) = art.filter(|_| spot.width > 0) {
-                    let (slice, ink) = (slice.clone(), colors.ink);
-                    show(spot.x, Picture::Curve { slice, ink });
+                    show(
+                        spot.x,
+                        Picture::Curve {
+                            slice: slice.clone(),
+                            colors,
+                        },
+                    );
                 } else {
                     for (x, text, look) in slice.cells(paper) {
                         put(x, &text, look);
                     }
                 }
                 if let Some((x, words)) = slice.label() {
-                    let look = paper.look(Tone::Text);
+                    let look = paper.look(slice.label_tone());
                     put(x, &Safe::new(&words), look);
                 }
             }
