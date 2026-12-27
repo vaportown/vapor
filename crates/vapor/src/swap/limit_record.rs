@@ -176,7 +176,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 current.reading = None;
                 current.options(self.used(receipt.to_provider));
             }
-            PoolEvent::SessionStatus { .. } => current.status = Some(event.clone()),
+            PoolEvent::SessionStatus { detail, .. } => {
+                // Wrapper-owned switching status is not a client report, so never cache
+                // it for replay in `observe_limit` after the walk ends.
+                if detail.as_deref() != Some(vapor_proto::SWITCHING_LOGIN) {
+                    current.status = Some(event.clone());
+                }
+            }
             PoolEvent::SessionEnded { .. } => {}
             _ => return None,
         }
@@ -236,5 +242,83 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             drop(watch);
             self.emit_event(status);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn runner_with_limit() -> PtySessionRunner<crate::client::LocalPoolStore> {
+        let config = RunnerConfig::new(ProviderKind::Claude, "/tmp/example");
+        let runner = PtySessionRunner::new(config, crate::client::LocalPoolStore::in_memory());
+        let writer: SharedPtyWriter = Arc::new(Mutex::new(Box::new(io::sink())));
+        let router = InputRouter::new(writer);
+        let since_ms = 1_000;
+        runner.limit_record.replace(Some(Current {
+            router,
+            deadline: None,
+            facts: LimitProgress {
+                seen_at_secs: 1,
+                from_account: Some(AccountId("claude:a".into())),
+                ..Default::default()
+            },
+            since_ms,
+            generation: 0,
+            first_key_ms: None,
+            status: None,
+            next: Instant::now(),
+            checked: None,
+            reading: None,
+        }));
+        runner
+    }
+
+    #[test]
+    fn switching_status_is_not_cached_for_limit_replay() {
+        let runner = runner_with_limit();
+        let switching = PoolEvent::SessionStatus {
+            session_id: SessionId("example".into()),
+            activity: SessionActivity::Working,
+            attention: None,
+            detail: Some(vapor_proto::SWITCHING_LOGIN.into()),
+        };
+        let idle = PoolEvent::SessionStatus {
+            session_id: SessionId("example".into()),
+            activity: SessionActivity::Idle,
+            attention: None,
+            detail: None,
+        };
+        let working = PoolEvent::SessionStatus {
+            session_id: SessionId("example".into()),
+            activity: SessionActivity::Working,
+            attention: None,
+            detail: Some("Working".into()),
+        };
+
+        // Before any client status is cached, switching status leaves current.status empty.
+        assert!(runner.limit_progress(&switching).is_some());
+        assert_eq!(runner.limit_record.borrow().as_ref().unwrap().status, None);
+
+        // Real client statuses are cached.
+        assert!(runner.limit_progress(&idle).is_some());
+        assert_eq!(
+            runner.limit_record.borrow().as_ref().unwrap().status,
+            Some(idle.clone())
+        );
+
+        // Switching status must not overwrite the cached real client status.
+        assert!(runner.limit_progress(&switching).is_some());
+        assert_eq!(
+            runner.limit_record.borrow().as_ref().unwrap().status,
+            Some(idle)
+        );
+
+        // A later non-switching client status still replaces the cached status.
+        assert!(runner.limit_progress(&working).is_some());
+        assert_eq!(
+            runner.limit_record.borrow().as_ref().unwrap().status,
+            Some(working)
+        );
     }
 }

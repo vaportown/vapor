@@ -63,7 +63,6 @@ impl VaporStore {
         host: &str,
         task_id: &str,
     ) -> Result<Option<ChapterBinding>, String> {
-        let db = self.lock();
-        chapter_binding_from(&db.conn, db.clock.device_hex16(), host, task_id)
+        self.read(|conn| chapter_binding_from(conn, self.device_hex16(), host, task_id))
     }
 }

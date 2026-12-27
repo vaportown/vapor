@@ -255,7 +255,14 @@ pub fn offers_paid_usage_lines(lines: &[String]) -> bool {
 /// and neither does one without an editor this crate recognises.
 #[must_use]
 pub fn shows_draft(provider: ProviderKind, screen: &VtScreen) -> bool {
-    settled(screen) && shows_draft_lines(provider, &client_rows(provider, screen))
+    if !settled(screen) {
+        return false;
+    }
+    let lines = client_rows(provider, screen);
+    match provider {
+        ProviderKind::Codex => codex_screen::shows_draft_at_width(&lines, Some(screen.cols())),
+        ProviderKind::ClaudeCode | ProviderKind::Antigravity => shows_draft_lines(provider, &lines),
+    }
 }
 
 /// [`shows_draft`] for screen lines read directly.

@@ -1129,7 +1129,7 @@ impl Job<'_> {
         history_op(&self.history, move |db| {
             store
                 .with_summary_approval(&approval, DaemonState::now_secs(), || {
-                    db.commit_digest(&host, &record, generation, prev, text)
+                    db.try_commit_digest(&host, &record, generation, prev, text)
                 })?
                 .unwrap_or(Ok(DigestCommit::Withheld))
         })
@@ -1885,7 +1885,7 @@ esac
                 },
                 finalized: None,
             };
-            index.commit_digest(HOST, &source, lineage.0, lineage.1, text)
+            index.try_commit_digest(HOST, &source, lineage.0, lineage.1, text)
         })
         .unwrap()
         .expect("the person's permission still holds")
@@ -1981,7 +1981,7 @@ esac
     };
     let commit = db
         .with_summary_approval(&approval, 19, || {
-            index.commit_digest(HOST, &next, generation, expected_previous_revision, text)
+            index.try_commit_digest(HOST, &next, generation, expected_previous_revision, text)
         })
         .unwrap()
         .unwrap()

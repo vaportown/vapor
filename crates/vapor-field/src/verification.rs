@@ -6,7 +6,7 @@
 
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     io::Read,
     path::{Path, PathBuf},
@@ -17,7 +17,8 @@ use vapor_os::{command_output::capture, time::now_secs};
 use vapor_proto::{
     field::{Query, valid_topic},
     verification::{
-        Action, Attempt, Catalog, Check, CheckOutcome, Finding, Report, Requirement, Runner, State,
+        Action, Attempt, Catalog, Check, CheckOutcome, Finding, ReplayImpact, Report, Requirement,
+        Runner, State,
     },
 };
 use vapor_store::{VaporStore, verification::Fence};
@@ -147,7 +148,13 @@ fn catalog(root: &Path) -> Result<Vec<Check>, String> {
 
 fn digest(root: &Path, check: &Check) -> Result<String, String> {
     let mut hash = Sha256::new();
-    hash.update(b"vapor-field-check-v1\0");
+    // An older reader could accept an escaped spelling as a literal case.
+    // Refresh only pins whose meaning depends on TAP name escaping.
+    if check.runner == Runner::Node && check.cases.iter().any(|name| name.contains(['#', '\\'])) {
+        hash.update(b"vapor-field-check-node-tap-v2\0");
+    } else {
+        hash.update(b"vapor-field-check-v1\0");
+    }
     hash.update(serde_json::to_vec(check).map_err(|_| INVALID)?);
     for path in &check.tests {
         hash.update(Sha256::digest(read(root, path, 1024 * 1024)?));
@@ -283,6 +290,7 @@ impl Snapshot {
             decision,
             state,
             attempts,
+            replay_impact: None,
         })
     }
 }
@@ -438,16 +446,59 @@ pub fn answer(
             });
         }
     }
-    let checks = selected
+    let mut checks = selected
         .into_iter()
         .map(|check| snapshot.finding(db, check, all))
-        .collect::<Result<_, _>>()?;
+        .collect::<Result<Vec<_>, _>>()?;
+    preview(db, &snapshot, &mut checks, author);
     snapshot.confirm()?;
     Ok(Report {
         revision: snapshot.revision,
         clean: snapshot.clean,
         checks,
     })
+}
+
+// Field shares the latest start by project and check ID, even when the
+// definition changed. A preview never decides whether a check counts.
+fn preview(db: &VaporStore, snapshot: &Snapshot, checks: &mut [Finding], author: Option<&str>) {
+    if checks.is_empty() {
+        return;
+    }
+    let tree = worktree(&snapshot.dir);
+    let mut folders = HashMap::new();
+    let mut counts = HashMap::<String, (usize, usize)>::new();
+    // A missing dependency list must not prevent inspection of the replay history.
+    for (folder, id) in db.check_dependents(&snapshot.project).unwrap_or_default() {
+        if !checks.iter().any(|f| f.check.id == id) {
+            continue;
+        }
+        let (missions, requests) = counts.entry(id).or_default();
+        match folder {
+            Some(folder) => {
+                if *folders.entry(folder).or_insert_with_key(|path| {
+                    crate::project(path).as_ref() == Some(&snapshot.project)
+                }) {
+                    *missions += 1;
+                }
+            }
+            None => *requests += 1,
+        }
+    }
+    for finding in checks {
+        let latest = finding.attempts.first();
+        let other_revision = latest.is_some_and(|a| a.revision != snapshot.revision);
+        let other_worktree = latest.is_some_and(|a| a.worktree != tree);
+        let (missions, requests) = counts.remove(&finding.check.id).unwrap_or_default();
+        finding.replay_impact = (other_revision || other_worktree || missions + requests > 0)
+            .then_some(ReplayImpact {
+                other_revision,
+                other_worktree,
+                missions,
+                requests,
+                in_session: author.is_some(),
+            });
+    }
 }
 
 fn label(state: State) -> &'static str {
@@ -713,6 +764,36 @@ pub fn display(report: &Report, opts: &Options, cli: &str) -> Result<String, Str
         for name in &c.cases {
             let _ = writeln!(out, "  • {name}");
         }
+        if let Some(impact) = &f.replay_impact {
+            if let Some(latest) = f.attempts.first() {
+                let elsewhere = if impact.other_worktree {
+                    " in another worktree"
+                } else {
+                    ""
+                };
+                let _ = writeln!(
+                    out,
+                    "Starting a replay supersedes #{} at {}{elsewhere}.",
+                    latest.number,
+                    short(&latest.revision)
+                );
+            }
+            let mut needs = Vec::new();
+            for (n, noun) in [(impact.missions, "mission"), (impact.requests, "request")] {
+                if n > 0 {
+                    needs.push(format!("{n} {noun}{}", if n == 1 { "" } else { "s" }));
+                }
+            }
+            if !needs.is_empty() {
+                let _ = write!(out, "Required by {}.", needs.join(" and "));
+                if impact.in_session || cli.starts_with("vapor-field") {
+                    out.push_str(
+                        " Only a replay with vapor field outside a session can satisfy it.",
+                    );
+                }
+                out.push('\n');
+            }
+        }
         let _ = writeln!(out, "{cli} replay {} -- {}", c.id, c.command.join(" "));
         for a in &f.attempts {
             let outcome = outcome_name(a.outcome);
@@ -759,6 +840,36 @@ pub fn exit_ok(action: &Action, report: &Report) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // [field.project]
+    #[test]
+    fn only_node_names_with_tap_escapes_need_a_new_pin() {
+        let mut check: Check =
+            serde_json::from_str::<Catalog>(include_str!("../../../.vapor/checks.json"))
+                .unwrap()
+                .checks
+                .remove(0);
+        let temp = tempfile::tempdir().unwrap();
+        check.tests = vec!["fixture".into()];
+        fs::write(temp.path().join("fixture"), "source").unwrap();
+        for (runner, case, unchanged) in [
+            (Runner::Node, "abc", true),
+            (Runner::Rust, r"issue \#42", true),
+            (Runner::Node, "issue #42", false),
+            (Runner::Node, r"a\b", false),
+        ] {
+            check.runner = runner;
+            check.cases = vec![case.into()];
+            let mut old = Sha256::new();
+            old.update(b"vapor-field-check-v1\0");
+            old.update(serde_json::to_vec(&check).unwrap());
+            old.update(Sha256::digest(b"source"));
+            assert_eq!(
+                digest(temp.path(), &check).unwrap() == format!("{:x}", old.finalize()),
+                unchanged
+            );
+        }
+    }
 
     // [field.project]
     #[test]
@@ -847,6 +958,7 @@ mod tests {
                 decision: current.decision,
                 state: State::Passed,
                 attempts: vec![current, previous],
+                replay_impact: None,
             }],
         };
         let summary = review(&report);
@@ -860,6 +972,122 @@ mod tests {
         assert!(!summary.contains("failed"));
         report.checks[0].attempts[1].decision = Some(8);
         assert!(review(&report).contains("Earlier  first  failed (terminal)"));
+    }
+
+    // [field.project]
+    #[test]
+    fn inspection_warns_only_about_the_latest_start_and_matching_project_pins() {
+        use vapor_proto::missions::Author;
+        use vapor_store::missions::NewMission;
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        fs::create_dir(dir.join(".git")).unwrap();
+        let folder = dir.to_str().unwrap();
+        let mut catalog: Catalog =
+            serde_json::from_str(include_str!("../../../.vapor/checks.json")).unwrap();
+        let snapshot = Snapshot {
+            dir: dir.to_owned(),
+            project: crate::project(folder).unwrap(),
+            revision: "a".repeat(40),
+            clean: true,
+            checks: vec![],
+        };
+        let mut latest = Attempt {
+            number: 2,
+            worktree: worktree(dir),
+            revision: snapshot.revision.clone(),
+            clean: true,
+            digest: "b".repeat(64),
+            decision: None,
+            author: None,
+            started: 9,
+            finished: None,
+            outcome: CheckOutcome::Incomplete,
+            failed_case: None,
+        };
+        let older = Attempt {
+            number: 1,
+            worktree: "peer".into(),
+            revision: "c".repeat(40),
+            ..latest.clone()
+        };
+        let mut checks = vec![Finding {
+            check: catalog.checks.remove(0),
+            digest: latest.digest.clone(),
+            decision: None,
+            state: State::Incomplete,
+            attempts: vec![latest.clone(), older],
+            replay_impact: None,
+        }];
+        let standalone = VaporStore::field_open(&dir.join("board.db")).unwrap();
+        assert!(
+            standalone
+                .check_dependents(&snapshot.project)
+                .unwrap()
+                .is_empty()
+        );
+        preview(&standalone, &snapshot, &mut checks, None);
+        assert!(checks[0].replay_impact.is_none());
+        checks[0].attempts[0].worktree = "peer".into();
+        preview(&standalone, &snapshot, &mut checks, None);
+        let impact = checks[0].replay_impact.as_ref().unwrap();
+        assert!(impact.other_worktree && !impact.other_revision);
+        latest.revision = "d".repeat(40);
+        checks[0].attempts[0] = latest.clone();
+        preview(&standalone, &snapshot, &mut checks, None);
+        let impact = checks[0].replay_impact.as_ref().unwrap();
+        assert!(impact.other_revision && !impact.other_worktree);
+
+        checks[0].attempts[0]
+            .revision
+            .clone_from(&snapshot.revision);
+        let db = VaporStore::open_in_memory("fixture").unwrap();
+        let pin = Requirement {
+            id: checks[0].check.id.clone(),
+            digest: latest.digest,
+        };
+        let unrelated = tempfile::tempdir().unwrap();
+        for (key, path) in [
+            ("same", folder),
+            ("other", unrelated.path().to_str().unwrap()),
+        ] {
+            let new = NewMission {
+                key: key.into(),
+                title: "Private title".into(),
+                brief: "Recheck the upload.".into(),
+                folder: path.into(),
+                by: Author::Person,
+                auto_stop: None,
+            };
+            db.create_mission_with_checks(&new, 10, None, std::slice::from_ref(&pin))
+                .unwrap();
+        }
+        let mut other = checks[0].clone();
+        other.check.id = "unrelated".into();
+        checks.push(other);
+        preview(&db, &snapshot, &mut checks, Some("caller"));
+        assert!(checks[1].replay_impact.is_none());
+        let report = Report {
+            revision: snapshot.revision,
+            clean: true,
+            checks,
+        };
+        let opts = options(&["checks".into()]).unwrap().unwrap();
+        let text = display(&report, &opts, "vapor field").unwrap();
+        assert_eq!(text.matches("supersedes #2").count(), 1);
+        assert!(text.contains("Required by 1 mission.") && text.contains("outside a session"));
+        assert!(!review(&report).contains("Required by"));
+        let json = serde_json::to_string(&report).unwrap();
+        assert_eq!(json.matches("replay_impact").count(), 1);
+        assert!(
+            !json.contains("Private title") && !json.contains("caller") && !json.contains(folder)
+        );
+        assert!(
+            db.check_history(&snapshot.project, &pin.id, true)
+                .unwrap()
+                .1
+                .is_empty()
+        );
     }
 
     // [field.project]

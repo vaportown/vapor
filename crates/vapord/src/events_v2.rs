@@ -37,11 +37,18 @@ const RETENTION_INTERVAL: Duration = Duration::from_secs(60 * 60);
 /// How many events the stream sends per read of the log.
 const STREAM_BATCH: usize = 256;
 
+/// How often the background WAL checkpointer checks for uncheckpointed commits.
+const WAL_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Commit count delta that triggers a passive checkpoint immediately when the
+/// event log head advances, without waiting for the periodic tick.
+const WAL_CHECKPOINT_COMMITS: u64 = 256;
+
 /// How long recording a broadcast waits on the store in all: for the lookup of the
 /// session's origin and the append together, from when the event enters the log's
 /// path. The broadcast goes out either way; past this the event is counted as lost
 /// instead of holding up the caller.
-pub(crate) const APPEND_BUSY: Duration = Duration::from_millis(50);
+pub(crate) const APPEND_BUSY: Duration = Duration::from_millis(250);
 
 /// The start of every producer id the daemon gives a wrapper report's event.
 pub(crate) const REPORT_ID_PREFIX: &str = "report/";
@@ -212,7 +219,7 @@ impl EventLogNotes {
         }
     }
 
-    /// Wakes readers after a write outside [`append_drafts`] recorded `seq`.
+    /// Advances the head position monotonically and wakes readers when `seq` is newer.
     pub(crate) fn note_head(&self, seq: u64) {
         self.head.send_if_modified(|head| {
             let newer = seq > *head;
@@ -320,7 +327,7 @@ pub(crate) fn append_drafts(
         Ok(events) => {
             let last = events.into_iter().flatten().map(|event| event.seq).max();
             if let Some(seq) = last {
-                state.event_log().head.send_replace(seq);
+                state.event_log().note_head(seq);
             }
             last
         }
@@ -519,6 +526,76 @@ pub async fn reconcile_at_start(state: &DaemonState) -> Result<usize, String> {
         return Err("the correcting events were not recorded".into());
     }
     Ok(count)
+}
+
+/// Enables off-mutex WAL checkpointing on the daemon store and runs periodic
+/// `PASSIVE` checkpoints on the blocking pool until daemon shutdown, finishing
+/// with one final `PASSIVE` checkpoint when `closing` signals.
+pub fn spawn_wal_checkpoint(state: DaemonState) -> tokio::task::JoinHandle<()> {
+    if let Ok(db) = state.vapor_store()
+        && let Err(err) = db.enable_background_checkpoint()
+    {
+        eprintln!("vapord: failed to enable background WAL checkpointing: {err}");
+    }
+    crate::spawn_background(async move {
+        let mut tick = tokio::time::interval(WAL_CHECKPOINT_INTERVAL);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        tick.tick().await;
+        let mut head = state.event_log().follow();
+        let closed = state.event_log().closing();
+        let mut last_commits = state
+            .vapor_store_if_open()
+            .map_or(0, |db| db.commit_count());
+        let checkpoint = |state: &DaemonState| {
+            let state = state.clone();
+            async move {
+                let res = crate::blocking::run(move || {
+                    let Some(db) = state.vapor_store_if_open() else {
+                        return Ok(None);
+                    };
+                    let commits = db.commit_count();
+                    db.checkpoint_passive().map(|_| Some(commits))
+                })
+                .await;
+                match res {
+                    Ok(Ok(commits)) => commits,
+                    Ok(Err(err)) => {
+                        eprintln!("vapord: WAL checkpoint failed: {err}");
+                        None
+                    }
+                    Err(err) => {
+                        eprintln!("vapord: WAL checkpoint task failed: {err}");
+                        None
+                    }
+                }
+            }
+        };
+        loop {
+            let should_run = tokio::select! {
+                () = closing(closed.clone()) => {
+                    let _ = checkpoint(&state).await;
+                    return;
+                }
+                _ = tick.tick() => {
+                    state
+                        .vapor_store_if_open()
+                        .is_some_and(|db| db.commit_count() != last_commits)
+                }
+                changed = head.changed() => {
+                    if changed.is_err() {
+                        let _ = checkpoint(&state).await;
+                        return;
+                    }
+                    state.vapor_store_if_open().is_some_and(|db| {
+                        db.commit_count().saturating_sub(last_commits) >= WAL_CHECKPOINT_COMMITS
+                    })
+                }
+            };
+            if should_run && let Some(commits) = checkpoint(&state).await {
+                last_commits = commits;
+            }
+        }
+    })
 }
 
 /// Runs retention at start and then every hour, on a blocking thread and in
@@ -1563,9 +1640,9 @@ pub(crate) mod tests {
         }
     }
 
-    // A session update waits more than 50 ms behind another publish for its place
-    // in the publish order. That wait is not the log's: the append still gets the
-    // whole deadline, and the event is recorded.
+    // A session update waits more than `APPEND_BUSY` behind another publish for its
+    // place in the publish order. That wait is not the log's: the append still gets
+    // the whole deadline, and the event is recorded.
     #[test]
     fn a_wait_for_the_publish_order_does_not_spend_the_deadline() {
         let (_dir, state, task) = with_session("ordered");
@@ -1578,7 +1655,7 @@ pub(crate) mod tests {
             std::thread::spawn(move || state.emit_event(PoolEvent::TaskUpdated(task)))
         };
         held_at(&state, "order");
-        clock.advance(Duration::from_millis(60));
+        clock.advance(APPEND_BUSY + Duration::from_millis(10));
         drop(order);
         emitter.join().unwrap();
         assert_eq!(granted(&state), vec![APPEND_BUSY]);
@@ -1586,9 +1663,9 @@ pub(crate) mod tests {
         assert!(state.vapor_store().unwrap().event_head().unwrap() > head);
     }
 
-    // A wrapper report waits more than 50 ms for the session table, which a save of
-    // it holds while `vapor.db` is busy. That wait is not the log's: the append still
-    // gets the whole deadline, and the event is recorded.
+    // A wrapper report waits more than `APPEND_BUSY` for the session table, which a
+    // save of it holds while `vapor.db` is busy. That wait is not the log's: the
+    // append still gets the whole deadline, and the event is recorded.
     #[test]
     fn a_wait_for_the_session_table_does_not_spend_the_deadline() {
         let (_dir, state, _) = with_session("table");
@@ -1610,10 +1687,60 @@ pub(crate) mod tests {
             })
         };
         held_at(&state, "tasks");
-        clock.advance(Duration::from_millis(60));
+        clock.advance(APPEND_BUSY + Duration::from_millis(10));
         drop(table);
         let (seq, _) = emitter.join().unwrap();
         assert_eq!(granted(&state), vec![APPEND_BUSY]);
         assert!(seq.is_some_and(|seq| seq > head));
+    }
+
+    #[tokio::test]
+    async fn wal_checkpointer_enables_background_mode_and_checkpoints_on_shutdown() {
+        let (_dir, state, task) = with_session("wal-ckpt");
+        let handle = spawn_wal_checkpoint(state.clone());
+        state.emit_event(PoolEvent::TaskUpdated(task));
+        state.event_log().close();
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("wal checkpointer exits promptly on shutdown")
+            .unwrap();
+        let (busy, log, checkpointed) = state.vapor_store().unwrap().checkpoint_passive().unwrap();
+        assert_eq!(busy, 0);
+        assert_eq!(checkpointed, log);
+    }
+
+    #[test]
+    fn append_drafts_never_moves_event_log_head_backwards() {
+        let (_dir, state, _) = with_session("monotonic-head");
+        state.event_log().note_head(100);
+        let rx = state.event_log().follow();
+        assert_eq!(*rx.borrow(), 100);
+        assert!(!rx.has_changed().unwrap());
+
+        let (subject, refs) = harness_target("claude:work").unwrap();
+        let seq = append_drafts(
+            &state,
+            vec![Draft {
+                event_type: "harness.updated",
+                subject,
+                refs,
+                time: None,
+                data: serde_json::json!({}),
+            }],
+            Origin::INTERNAL,
+            None,
+            None,
+        )
+        .expect("event recorded");
+        assert!(seq < 100, "test expects recorded seq {seq} < 100");
+        assert_eq!(
+            *rx.borrow(),
+            100,
+            "an earlier-seq append completing later must never regress head"
+        );
+        assert!(
+            !rx.has_changed().unwrap(),
+            "non-advancing seq must not trigger redundant wakeups"
+        );
     }
 }

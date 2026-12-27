@@ -3,7 +3,7 @@
 
 //! What Vapor's one screen shows, and what a person can ask it to do.
 //!
-//! `GET /v1/home/feed?format=7` answers with one JSON object per line: [`HomeEvent::All`]
+//! `GET /v1/home/feed?format=8` answers with one JSON object per line: [`HomeEvent::All`]
 //! first, then a [`HomeEvent::Change`] whenever something changes. A quiet feed sends
 //! nothing. `POST /v1/home/act` takes one [`HomeRequest`] and answers with a [`HomeReply`].
 //! Only the person's own token may use either route. A session never can.
@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 
 /// Raise this for an incompatible feed and in each release that changes the screen.
 /// Older screens rely on a 426 response to start the installed program.
-pub const FORMAT: u32 = 7;
+pub const FORMAT: u32 = 8;
 
 /// [queue.first] Minimum age of a request and of the last local input.
 pub const IDLE_MS: u64 = 6_000;
@@ -553,6 +553,9 @@ pub struct Session {
     /// The [`Login::id`] of the login that it runs on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub login: Option<String>,
+    /// The repository of the tracked pull request or the main checkout, for display only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
     /// The branch that is checked out in its folder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
@@ -588,6 +591,25 @@ pub struct Recent {
     /// Older moments may follow soon and stand before these. The preview leaves them room.
     #[serde(default, skip_serializing_if = "is_false")]
     pub more: bool,
+}
+
+impl Recent {
+    /// A preview has room for this many characters of each message.
+    pub const PREVIEW: usize = 4_000;
+
+    /// Keep only preview-sized messages after leaving the full conversation.
+    pub fn keep_preview(&mut self) {
+        for moment in &mut self.moments {
+            let text = &mut moment.text;
+            if text.len() > Self::PREVIEW
+                && let Some((end, _)) = text.char_indices().nth(Self::PREVIEW)
+            {
+                text.truncate(end);
+                text.push('…');
+                text.shrink_to_fit();
+            }
+        }
+    }
 }
 
 /// What goes on at this moment. The daemon sends it for what a screen shows, also for what has
@@ -640,6 +662,8 @@ pub enum Live {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Changing {
+    /// Vapor looks for another login with room.
+    Switching,
     /// It moves to the login with this [`Login::id`].
     Login(String),
     /// The client shortens its conversation.
@@ -1233,6 +1257,9 @@ pub struct Home {
     /// Only a short preview travels with the screen.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub views: Vec<crate::views::Card>,
+    /// Open work, oldest first. A session and a mission can share an id.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub work: Vec<crate::work::Card>,
     pub missions: Vec<Mission>,
     pub usage: Usage,
     pub models: Vec<ModelRow>,
@@ -1281,6 +1308,8 @@ pub struct HomeChange {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub views: Option<Vec<crate::views::Card>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub work: Option<Vec<crate::work::Card>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub usage: Option<Usage>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub models: Option<Vec<ModelRow>>,
@@ -1322,6 +1351,7 @@ impl Home {
             needs: Vec::new(),
             missions: Vec::new(),
             views: Vec::new(),
+            work: Vec::new(),
             usage: Usage {
                 outlook: Outlook::NotSetUp,
                 logins: Vec::new(),
@@ -1403,6 +1433,7 @@ impl Home {
         put(&mut self.needs, change.needs);
         put(&mut self.missions, change.missions);
         put(&mut self.views, change.views);
+        put(&mut self.work, change.work);
         put(&mut self.usage, change.usage);
         put(&mut self.models, change.models);
         put(&mut self.choices, change.choices);
@@ -1453,6 +1484,7 @@ impl Home {
             needs: new(&self.needs, &next.needs),
             missions: new(&self.missions, &next.missions),
             views: new(&self.views, &next.views),
+            work: new(&self.work, &next.work),
             usage: new(&self.usage, &next.usage),
             models: new(&self.models, &next.models),
             choices: new(&self.choices, &next.choices),
@@ -1653,7 +1685,7 @@ pub enum HomeRequest {
     /// The daemon forgets it with the feed, so a screen sends it again after each
     /// [`HomeEvent::All`]. An earlier daemon refuses it, which a screen needn't mention.
     Look {
-        /// Only one selected conversation gets the full text of its latest exchange.
+        /// Only the first session gets the full text of its latest exchange.
         #[serde(default, skip_serializing_if = "is_false")]
         detail: bool,
         /// Their tile or preview is in view. The feed has a [`Recent`] and a [`Now`] for each.
@@ -1871,6 +1903,7 @@ mod tests {
             turn_end: None,
             uses_current_settings: false,
             ultra: false,
+            repository: None,
             branch: None,
         }
     }
@@ -1920,6 +1953,37 @@ mod tests {
         next.version = 1;
         assert_eq!(old, next);
         assert!(old.change_to(&next).is_none());
+    }
+
+    // [work.request] An omitted list keeps the work. An empty list removes it.
+    #[test]
+    fn work_alone_can_change_a_screen_in_either_direction() {
+        let mut home = Home::empty();
+        let empty = serde_json::to_value(&home).unwrap();
+        assert!(empty.get("work").is_none());
+        assert_eq!(serde_json::from_value::<Home>(empty).unwrap(), home);
+        let mut next = home.clone();
+        next.work.push(crate::work::Card {
+            id: 1,
+            owner: crate::work::Subject::Session("a".into()),
+            title: "Prepare release".into(),
+            status: "Waiting".into(),
+            next: "Review changes".into(),
+        });
+        home.apply(home.change_to(&next).unwrap()).unwrap();
+        assert_eq!(home.work, next.work);
+        next.rex = Rex::Connected;
+        let change = home.change_to(&next).unwrap();
+        assert!(change.work.is_none());
+        home.apply(change).unwrap();
+        assert_eq!(home.work, next.work);
+        next.work.clear();
+        let change = home.change_to(&next).unwrap();
+        let change = serde_json::to_value(change).unwrap();
+        assert_eq!(change["work"], serde_json::json!([]));
+        home.apply(serde_json::from_value(change).unwrap()).unwrap();
+        assert!(home.work.is_empty());
+        assert!(home.change_to(&next).is_none());
     }
 
     #[test]
@@ -2188,6 +2252,20 @@ mod tests {
         home.sessions = vec![session("a", "One"), session("b", "Two")];
         home.apply(*change).unwrap();
         assert_eq!((home.version, home.sessions.len()), (1, 1));
+    }
+
+    #[test]
+    fn changing_switching_wire_shape_is_stable() {
+        let now = Now {
+            id: "s0".into(),
+            live: vec![Live::Changing(Changing::Switching)],
+        };
+        let encoded = serde_json::to_value(&now).unwrap();
+        assert_eq!(
+            encoded,
+            serde_json::json!({"id": "s0", "live": [{"changing": "switching"}]})
+        );
+        assert_eq!(serde_json::from_value::<Now>(encoded).unwrap(), now);
     }
 
     #[test]

@@ -45,17 +45,7 @@ pub const SESSION_MISSING_GRACE_SECS: u64 = 120;
 /// Upper-bound sample ID matching `mon-{u64_hex}-{8_hex}` (29 chars).
 const MAX_ID_SAMPLE: &str = "mon-ffffffffffffffff-ffffffff";
 
-/// Validated, canonical fields ready for storage by `vapord`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ValidatedCreate {
-    pub target: MonitorTarget,
-    pub interval_secs: u64,
-    pub max_checks: u32,
-    pub ttl_secs: u64,
-    pub label: String,
-    pub prompt: String,
-    pub key: Option<String>,
-}
+pub use vapor_proto::monitors::MonitorRegistration as ValidatedCreate;
 
 /// One poll observation for a GitHub Actions workflow run monitor.
 #[derive(Debug, Clone, PartialEq, Eq)]

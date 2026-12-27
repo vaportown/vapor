@@ -2636,6 +2636,7 @@ impl DaemonState {
         // Close registration before publishing the cancellation, including
         // when this task can finish it without waiting for the supervisor.
         db.landing_cancel(id, now).map_err(store_error)?;
+        crate::home::touch(self);
         let later = || -> Result<LandingRecord, LandError> {
             notes.wake.notify_one();
             self.landing_record(&db, &find()?)
@@ -3249,6 +3250,11 @@ impl DaemonState {
             next_poll: wait.map(|secs| at.saturating_add(secs)),
         };
         db.landing_save_with_waiters(&save, at, seq, waiting)?;
+        // [work.request] A new head or a change to required checks can
+        // invalidate work without changing the session's landing counts.
+        if row.state_json != state_json {
+            crate::home::touch(self);
+        }
         Ok(wait.is_none())
     }
 

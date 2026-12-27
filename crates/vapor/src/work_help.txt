@@ -1,0 +1,27 @@
+Follow a request in a session or mission.
+
+  vapor work [list]                       See the first blocker and next step
+  vapor work show ID [BEFORE_REV]         Read current details and 32 earlier edits
+  vapor work start KEY "TITLE" "NEXT"     Reuse the same key for a retry
+
+Use the ID and revision (REV) you read. Quote each value that contains spaces.
+  vapor work progress ID REV NEXT
+  vapor work wait ID REV REASON NEXT
+  vapor work target ID REV HEAD REVIEWER [URL]
+  vapor work review ID REV HEAD pass|changes FINDING
+  vapor work rely ID REV TOPIC NUMBER
+  vapor work pending ID REV KEY EFFECT
+  vapor work resolve ID REV KEY RECEIPT
+  vapor work finish ID REV RESULT
+  vapor work cancel ID REV
+
+From your own terminal, add --session ID or --mission ID to start a request
+or narrow the list. Only you can change these controls.
+  vapor work hold ID REV REASON
+  vapor work release ID REV
+  vapor work require ID REV CHECK[,CHECK]  (or --none to remove them)
+  vapor work transfer ID REV session|mission DESTINATION_ID
+
+Use lowercase keys, a full commit ID for HEAD, and a task ID for REVIEWER.
+Only you can cancel work with a hold, review, or Field requirement.
+Add --json for the full reply. Keep secrets out. See vapor guide for examples.

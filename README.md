@@ -17,9 +17,13 @@ You need a Mac with Apple silicon, or Linux on x86-64 or ARM64. Install [Rex](ht
 
 If you use Vapor 0.7, [read the migration steps](https://vapor.town/docs/mac-app) before upgrading.
 
+The installer includes [Vapor Field](#share-a-decision-between-agents) and [Vapor Trail](https://vapor.town/trail). The Homebrew formula for Vapor omits Trail. On a Mac, [Vapor Browser](#finish-a-step-in-browser) and [Vapor Grid](#queue-builds-on-a-busy-mac) are separate installs.
+
 ### Ask your agent
 
-> Check whether Rex, Vapor, and my coding client are installed on this machine. Show me what is missing. Ask before installing software or starting a service. Leave sign-in to me. Then run `vapor harness status` and tell me which logins are ready.
+```text
+Use https://vapor.town/docs#install to check for Rex, Vapor, and my coding client on this machine. Reuse working installations. Show me what is missing and the next step. Ask before installing software or starting a service. Leave sign-in to me.
+```
 
 ### Install by hand
 
@@ -47,6 +51,8 @@ If setup did not open, run `vapor` in your project folder. Use the command the i
 
 After you add a login, review [what Vapor does by itself](docs/settings.md). If the choices are out of view, Enter shows them. Press Enter on **Keep these** to save them. To change them later, open **Settings** under **Usage** or run `vapor settings` outside an agent session.
 
+In [Vapor 0.8.13](https://github.com/vaportown/vapor/releases/tag/v0.8.13), setup selects **Run Vapor Shepherd**. Keeping it starts scheduled health checks that use your login allowance. Turn it off before confirming if you only want to run checks by hand.
+
 Before you send a prompt, check [which requests Vapor can approve](#permission-requests). Routine approvals can include a push or deployment.
 
 ## Start a session
@@ -63,6 +69,7 @@ Run `vapor` to return to the screen in Rex. Use `vapor --here` for the current t
 
 - **Answer an agent.** Vapor checks that the pane shows the same request before sending your answer.
 - **Find a session.** Search titles and [chapter summaries](docs/prompt-history.md), including those of closed sessions. After a Rex restart, Vapor offers to reopen sessions that ended with it.
+- **Find unfinished work.** [Vapor Shepherd](docs/missions.md#find-unfinished-work-with-vapor-shepherd) can flag a closed Rex pane with uncommitted changes. In a trusted project, run `vapor shepherd sweep --dir .` once without starting a mission.
 - **Check usage.** A forecast such as `Codex ~Sat 11am` estimates when you’ll run out. [At a limit](#at-a-usage-limit), Vapor can switch logins or wait in the same pane.
 - **Keep a job running.** Give a [mission](docs/missions.md) a brief. Its manager starts agents, checks their work, and tries another approach when a worker fails.
 
@@ -158,6 +165,15 @@ In builds with the shortcut, `vapor bug` prints the draft link even if the servi
 
 Run `vapor guide` for [the instructions available inside a session](docs/agents.md). Use `vapor land --no-merge` to [watch GitHub checks](docs/landing.md) without authorizing a merge. The [event log](docs/events.md) distinguishes a request someone saw from one they answered.
 
+### Watch a schedule or GitHub run across switches
+
+Client-side timers and loops stop when a session switches logins or clients at a usage limit. Register a workflow run or recurring check with [`vapor monitor`](docs/monitors.md) so `vapord` keeps watching across switches and restarts, then wakes whichever harness runs the session next.
+
+```sh
+vapor monitor add --github-run owner/repo#123456 "Report any failed job."
+vapor monitor add --every 10m --max-checks 24 --key release-review "Check release status."
+```
+
 ### Share a decision between agents
 
 Look up a file before a second agent edits it. [Vapor Field](https://vapor.town/field) shows the work in progress, the current decision, and any session chapters that explain it.
@@ -173,13 +189,21 @@ Git worktrees share one board on this computer. Check suggestions against your b
 
 ### Queue builds on a busy Mac
 
-[Vapor Grid](https://vapor.town/grid) queues jobs across terminals. On an Apple silicon Mac, [install Grid separately](https://github.com/vaportown/vapor-grid) and check the queue before launching another build.
+On an Apple silicon Mac, [Vapor Grid](https://vapor.town/grid#install) queues builds across terminals. If you already have Grid, skip the install. Otherwise, use [Homebrew](https://brew.sh) to install Grid and Python.
 
 ```sh
-vapor-grid status
+brew install vaportown/tap/vapor-grid
 ```
 
-With Vapor built from this source, use `vapor grid status` or `vapor grid run -- cargo test`. Grid uses this Mac by default. [Configure a trusted Mac](https://vapor.town/docs/grid) to run eligible checks over SSH when this one is busy.
+Check the queue before starting a build. Vapor looks for `vapor-grid` on your path.
+
+```sh
+vapor grid status
+```
+
+Run `vapor grid run -- cargo test` in a Rust project. Grid uses this Mac by default. [Choose a trusted Mac](https://vapor.town/docs/grid#remote) to run eligible checks over SSH when this one is busy.
+
+Without Vapor, run `vapor-grid status`. The [Grid repository on GitHub](https://github.com/vaportown/vapor-grid) covers shell wrappers and installation from source.
 
 ## Update
 

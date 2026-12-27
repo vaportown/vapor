@@ -21,6 +21,7 @@ pub mod session_input;
 pub mod settings;
 pub mod shepherd_sweep;
 pub mod views;
+pub mod work;
 
 pub use messaging_shepherd::{
     ForgeKind, MessageDeliveryMode, PrFollowupObligation, RegisterTrackedPrRequest,
@@ -103,7 +104,9 @@ impl SessionId {
 pub struct LeaseToken(pub u64);
 
 /// Monotonic epoch incremented on every in-place child swap within a session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 pub struct SwapEpoch(pub u64);
 
 /// Logical model tier used for fallback decisions.
@@ -425,6 +428,138 @@ impl SwitchMissedWhy {
     }
 }
 
+/// One replacement harness tried during a rotation walk that did not take over.
+/// Emitted for every rejected candidate attempt, including when a later candidate succeeds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwitchAttemptRejected {
+    pub session_id: SessionId,
+    /// The session's swap epoch before this walk commits (`0` before the first switch).
+    #[serde(default)]
+    pub swap_epoch: SwapEpoch,
+    /// One-based attempt counter within this rotation walk.
+    #[serde(default)]
+    pub attempt: u32,
+    /// The harness the session was trying to leave.
+    pub from_account: AccountId,
+    pub from_provider: ProviderKind,
+    /// The rejected replacement harness.
+    pub account_id: AccountId,
+    pub provider: ProviderKind,
+    /// Pipeline stage where the candidate was rejected.
+    pub stage: SwitchAttemptStage,
+    /// Structured reason the candidate was rejected.
+    pub reason: SwitchAttemptReason,
+    /// Startup prompt that stopped the replacement when `reason == Asks`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<SwitchStartQuestion>,
+    /// Elapsed milliseconds spent on this attempt before rejection.
+    pub elapsed_ms: u64,
+    /// Unix timestamp in seconds when the attempt was rejected.
+    pub at_secs: u64,
+    /// Whether this attempt tried to resume the running conversation in place
+    /// rather than starting a new conversation with a handoff.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub same_conversation: Option<bool>,
+    /// Whether `opening_history` was active on the replacement PTY at rejection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opening_history: Option<bool>,
+    /// Last effective VT screen classification of the replacement PTY, when spawned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen: Option<SwitchScreenState>,
+    /// Specific startup or pre-commit blocker observed on the replacement PTY, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocker: Option<SwitchAttemptBlocker>,
+    /// Safe VT frame and output flags on the replacement PTY at rejection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_text: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_complete: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drawn_since_resize: Option<bool>,
+    /// Child process exit code if the replacement had already exited at rejection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwitchAttemptStage {
+    Select,
+    StageHandoff,
+    Spawn,
+    Admission,
+    PreCommit,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwitchAttemptReason {
+    Limited,
+    StartupFailed,
+    CodexRefused,
+    DidNotStart,
+    Asks,
+    SignedOut,
+    HandoffFailed,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwitchStartQuestion {
+    Hooks,
+    Folder,
+    Imports,
+    Model,
+    Other,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Lossless mirror of `vapor_vt::ScreenClassification` states without adding a `vapor-vt`
+/// dependency to `vapor-proto` (paired with `provider` on `SwitchAttemptRejected`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwitchScreenState {
+    Unknown,
+    EmptyInputBox,
+    Working,
+    LimitDialog,
+    ClientResetWait,
+    FolderTrustDialog,
+    UsageLimitRefusal,
+    RateLimitWarning,
+    CommandApprovalPrompt,
+    WorkspaceTrustDialog,
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwitchAttemptBlocker {
+    Exited,
+    NoOutput,
+    IncompleteFrame,
+    AccountCopy,
+    FolderQuestion,
+    ApprovalPrompt,
+    Dialog,
+    RecapCard,
+    Menu,
+    PaidUsageOffer,
+    DraftVisible,
+    NeedsYou,
+    Working,
+    OutputBehind,
+    NotReady,
+    #[serde(other)]
+    Unknown,
+}
+
 /// Vapor's picture of a client's screen contradicted the client, so Vapor had the client draw
 /// everything again.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -532,6 +667,7 @@ pub enum PoolEvent {
     /// apps do not know this event and pass over it.
     NativeSessionCopied(NativeSessionCopy),
     SwitchMissed(SwitchMissed),
+    SwitchAttemptRejected(SwitchAttemptRejected),
     ScreenRedrawn(ScreenRedrawn),
 }
 
@@ -721,6 +857,9 @@ impl TaskAttention {
 /// remains active, but this does not establish work or a successful switch.
 pub const AWAITING_CLIENT: &str = "Waiting for client status";
 
+/// Wrapper status reported while walking candidate logins at a limit.
+pub const SWITCHING_LOGIN: &str = "Looking for a login with room";
+
 /// Coarse live activity of a wrapped session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -745,6 +884,7 @@ pub enum LiveActivity {
     Searching,
     CallingTools,
     Compacting,
+    Switching,
 }
 
 impl LiveActivity {
@@ -759,6 +899,7 @@ impl LiveActivity {
             Self::Searching => "Searching",
             Self::CallingTools => "Calling tools",
             Self::Compacting => "Compacting the conversation",
+            Self::Switching => SWITCHING_LOGIN,
         }
     }
 }
@@ -2251,6 +2392,125 @@ mod tests {
         for other in ["", "vapor-", "vapor-25047", "vapor-25047-", "mission-1-2"] {
             assert_eq!(SessionId(other.into()).began(), None);
         }
+    }
+
+    #[test]
+    fn switch_attempt_rejected_has_a_stable_wire_shape() {
+        let full = SwitchAttemptRejected {
+            session_id: SessionId("sess-01".into()),
+            swap_epoch: SwapEpoch(2),
+            attempt: 3,
+            from_account: AccountId("codex:work".into()),
+            from_provider: ProviderKind::Codex,
+            account_id: AccountId("codex:backup".into()),
+            provider: ProviderKind::Codex,
+            stage: SwitchAttemptStage::Admission,
+            reason: SwitchAttemptReason::Asks,
+            question: Some(SwitchStartQuestion::Folder),
+            elapsed_ms: 4_250,
+            at_secs: 1_800_000_001,
+            same_conversation: Some(true),
+            opening_history: Some(true),
+            screen: Some(SwitchScreenState::WorkspaceTrustDialog),
+            blocker: Some(SwitchAttemptBlocker::FolderQuestion),
+            has_text: Some(true),
+            frame_complete: Some(true),
+            drawn_since_resize: Some(false),
+            exit_code: Some(0),
+        };
+        let event = PoolEvent::SwitchAttemptRejected(full.clone());
+        assert!(!event.is_host_local());
+        let encoded = serde_json::to_value(&event).unwrap();
+        assert_eq!(
+            encoded,
+            serde_json::json!({
+                "type": "switch_attempt_rejected",
+                "session_id": "sess-01",
+                "swap_epoch": 2,
+                "attempt": 3,
+                "from_account": "codex:work",
+                "from_provider": "codex",
+                "account_id": "codex:backup",
+                "provider": "codex",
+                "stage": "admission",
+                "reason": "asks",
+                "question": "folder",
+                "elapsed_ms": 4250,
+                "at_secs": 1800000001u64,
+                "same_conversation": true,
+                "opening_history": true,
+                "screen": "workspace_trust_dialog",
+                "blocker": "folder_question",
+                "has_text": true,
+                "frame_complete": true,
+                "drawn_since_resize": false,
+                "exit_code": 0
+            })
+        );
+        assert_eq!(serde_json::from_value::<PoolEvent>(encoded).unwrap(), event);
+
+        let minimal = SwitchAttemptRejected {
+            session_id: SessionId("sess-01".into()),
+            swap_epoch: SwapEpoch(0),
+            attempt: 1,
+            from_account: AccountId("claude:a".into()),
+            from_provider: ProviderKind::Claude,
+            account_id: AccountId("claude:b".into()),
+            provider: ProviderKind::Claude,
+            stage: SwitchAttemptStage::Select,
+            reason: SwitchAttemptReason::SignedOut,
+            question: None,
+            elapsed_ms: 15,
+            at_secs: 1_800_000_002,
+            same_conversation: None,
+            opening_history: None,
+            screen: None,
+            blocker: None,
+            has_text: None,
+            frame_complete: None,
+            drawn_since_resize: None,
+            exit_code: None,
+        };
+        let encoded_min = serde_json::to_value(&minimal).unwrap();
+        for omitted in [
+            "question",
+            "same_conversation",
+            "opening_history",
+            "screen",
+            "blocker",
+            "has_text",
+            "frame_complete",
+            "drawn_since_resize",
+            "exit_code",
+        ] {
+            assert_eq!(encoded_min.get(omitted), None, "{omitted}");
+        }
+        assert_eq!(
+            serde_json::from_value::<SwitchAttemptRejected>(encoded_min).unwrap(),
+            minimal
+        );
+
+        let future: SwitchAttemptRejected = serde_json::from_value(serde_json::json!({
+            "session_id": "sess-01",
+            "from_account": "codex:a",
+            "from_provider": "codex",
+            "account_id": "codex:b",
+            "provider": "codex",
+            "stage": "future_stage",
+            "reason": "future_reason",
+            "question": "future_question",
+            "elapsed_ms": 10,
+            "at_secs": 10,
+            "screen": "future_screen",
+            "blocker": "future_blocker"
+        }))
+        .unwrap();
+        assert_eq!(future.stage, SwitchAttemptStage::Unknown);
+        assert_eq!(future.reason, SwitchAttemptReason::Unknown);
+        assert_eq!(future.question, Some(SwitchStartQuestion::Unknown));
+        assert_eq!(future.screen, Some(SwitchScreenState::Other));
+        assert_eq!(future.blocker, Some(SwitchAttemptBlocker::Unknown));
+        assert_eq!(LiveActivity::Switching.label(), SWITCHING_LOGIN);
     }
 
     #[test]

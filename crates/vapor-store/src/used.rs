@@ -73,24 +73,13 @@ fn tokens(row: &SqlRow, from: usize) -> Tokens {
 impl VaporStore {
     /// Every mission, the oldest first, and since when this computer counts what they use.
     pub fn counted_missions(&self, now: Secs) -> Result<(Vec<Counted>, Secs), String> {
-        let guard = self.lock();
-        let conn = &guard.conn;
-        let since = "SELECT CAST(value AS INTEGER) FROM _vapor_meta WHERE key='used_since'";
-        let mut began = conn.query_cached(since, &[])?;
-        if began.is_empty() {
-            conn.execute(
-                "INSERT INTO _vapor_meta(key,value) VALUES('used_since',?1)",
-                &[now.to_string().into()],
-            )?;
-            began = conn.query_cached(since, &[])?;
-        }
-        let rows = conn.query_cached(
+        const SINCE_SQL: &str =
+            "SELECT CAST(value AS INTEGER) FROM _vapor_meta WHERE key='used_since'";
+        const MISSIONS_SQL: &str =
             "SELECT m.id,m.folder,m.created,m.revision,m.status='archived' AND m.busy=0,
                     s.revision IS m.revision,c.folder,c.repository,c.code
              FROM missions m LEFT JOIN used_settled s ON s.mission_id=m.id
-             LEFT JOIN mission_codes c ON c.mission_id=m.id ORDER BY m.created,m.id",
-            &[],
-        )?;
+             LEFT JOIN mission_codes c ON c.mission_id=m.id ORDER BY m.created,m.id";
         let mission = |row: &SqlRow| Counted {
             id: row.get_string(0),
             folder: row.get_string(1),
@@ -102,13 +91,36 @@ impl VaporStore {
                 .get_opt_string(6)
                 .map(|folder| (folder, row.get_string(7), row.get_string(8))),
         };
-        let since = began.first().map_or(now, |row| row.get_u64(0));
-        Ok((rows.iter().map(mission).collect(), since))
+        if let Some(found) = self.read(|conn| {
+            conn.with_snapshot(|conn| {
+                let began = conn.query_cached(SINCE_SQL, &[])?;
+                let Some(first) = began.first() else {
+                    return Ok(None);
+                };
+                let rows = conn.query_cached(MISSIONS_SQL, &[])?;
+                Ok(Some((rows.iter().map(mission).collect(), first.get_u64(0))))
+            })
+        })? {
+            return Ok(found);
+        }
+        self.write_tx(|conn| {
+            let mut began = conn.query_cached(SINCE_SQL, &[])?;
+            if began.is_empty() {
+                conn.execute(
+                    "INSERT OR IGNORE INTO _vapor_meta(key,value) VALUES('used_since',?1)",
+                    &[now.to_string().into()],
+                )?;
+                began = conn.query_cached(SINCE_SQL, &[])?;
+            }
+            let rows = conn.query_cached(MISSIONS_SQL, &[])?;
+            let since = began.first().map_or(now, |row| row.get_u64(0));
+            Ok((rows.iter().map(mission).collect(), since))
+        })
     }
 
     pub fn used_files(&self, mission: &str) -> Result<Vec<UsedFile>, String> {
         let sql = "SELECT path,since,reader FROM used_files WHERE mission_id=?1";
-        let rows = self.lock().conn.query_cached(sql, &[mission.into()])?;
+        let rows = self.read(|conn| conn.query_cached(sql, &[mission.into()]))?;
         let file = |row: &SqlRow| UsedFile {
             path: row.get_string(0),
             since: row.get_u64(1),
@@ -124,7 +136,7 @@ impl VaporStore {
         file: Option<&UsedFile>,
         answers: &[UsedAnswer],
     ) -> Result<(), String> {
-        self.lock().conn.with_tx(|conn| {
+        self.write_tx(|conn| {
             let mut days = BTreeMap::<_, UsedDay>::new();
             for answer in answers {
                 let seen = conn.query_cached(
@@ -188,12 +200,14 @@ impl VaporStore {
     }
 
     pub fn used_days(&self, mission: &str) -> Result<Vec<UsedDay>, String> {
-        let rows = self.lock().conn.query_cached(
-            "SELECT day,client,model,input,cache_read,cache_write,cache_write_hour,output,
-                    largest,unknown
-             FROM used_days WHERE mission_id=?1",
-            &[mission.into()],
-        )?;
+        let rows = self.read(|conn| {
+            conn.query_cached(
+                "SELECT day,client,model,input,cache_read,cache_write,cache_write_hour,output,
+                        largest,unknown
+                 FROM used_days WHERE mission_id=?1",
+                &[mission.into()],
+            )
+        })?;
         let day = |row: &SqlRow| UsedDay {
             day: row.get_i64(0),
             client: row.get_string(1),
@@ -210,14 +224,18 @@ impl VaporStore {
     pub fn settle_used(&self, mission: &str, revision: u64) -> Result<(), String> {
         let sql = "INSERT OR REPLACE INTO used_settled(mission_id,revision) VALUES(?1,?2)";
         let row = [mission.into(), revision.into()];
-        self.lock().conn.execute_cached(sql, &row).map(drop)
+        self.lock().conn.execute_cached(sql, &row)?;
+        self.record_commit();
+        Ok(())
     }
 
     /// Forgets the answers from before `day`. The sums stay. Whoever counts must then pass over
     /// older answers, because they would count again.
     pub fn forget_used(&self, day: i64) -> Result<(), String> {
         let sql = "DELETE FROM used_answers WHERE day<?1";
-        self.lock().conn.execute(sql, &[day.into()]).map(drop)
+        self.lock().conn.execute(sql, &[day.into()])?;
+        self.record_commit();
+        Ok(())
     }
 
     /// Keeps the letters of a mission's repository, and for which folder they are.
@@ -236,6 +254,8 @@ impl VaporStore {
             repository.into(),
             code.into(),
         ];
-        self.lock().conn.execute_cached(sql, &row).map(drop)
+        self.lock().conn.execute_cached(sql, &row)?;
+        self.record_commit();
+        Ok(())
     }
 }

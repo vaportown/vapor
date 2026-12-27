@@ -5104,10 +5104,13 @@ exit 0
         let captured = run_blocked_handoff(&dir, ProviderKind::Claude, ANSWER_STEP, None, sink);
         let events = events.lock().unwrap();
         let statuses = handoff_statuses(&events);
-        // The replacement's limit walks the pool again; with no harness left the session
-        // reports the limit, or the paid choices if it reported them first.
+        // The replacement's limit walks the pool again (reporting switching Working first),
+        // and with no harness left reports the limit, or the paid choices if reported first.
+        let first_non_switching = statuses.iter().find(|(activity, message)| {
+            !(*activity == SessionActivity::Working && message.is_none())
+        });
         assert!(
-            matches!(statuses.first(), Some((SessionActivity::NeedsYou, Some(message)))
+            matches!(first_non_switching, Some((SessionActivity::NeedsYou, Some(message)))
                 if message.contains("paid usage") || message.contains("limit reached")),
             "status after the swap: {statuses:?}"
         );
@@ -5140,12 +5143,10 @@ exit 0
             .any(|keys| after.contains(keys)),
             "a key other than the way to the wait choice reached the menu: {after}"
         );
-        if statuses[0]
-            .1
-            .is_some_and(|message| message.contains("paid usage"))
+        if let Some((_, Some(message))) = first_non_switching
+            && message.contains("paid usage")
         {
-            let blocked =
-                vapor_vt::encode_osc_7501(vapor_vt::ProgramStatus::Blocked, statuses[0].1.unwrap());
+            let blocked = vapor_vt::encode_osc_7501(vapor_vt::ProgramStatus::Blocked, message);
             assert!(captured.contains(&blocked));
         }
         let before_exit = captured.split("AFTER_MENU=").next().unwrap();
@@ -7257,6 +7258,73 @@ dd bs=1 count={size} of=$name-words 2>/dev/null
             Duration::from_secs(60),
             message,
             Some(("type notes here", b"my notes")),
+        );
+    }
+
+    // [sessions.open] Codex drops the empty-editor shortcuts as soon as the text arrives.
+    // Hold the redraw open across a read, then require one Enter and a confirmed turn.
+    fn real_pty_inbox_submits_a_wrapped_notice_when_codex_changes_shortcuts() {
+        let dir = unique_temp_dir("inbox-codex-shortcuts");
+        let message = InboxMessage::simple(
+            INBOX_E2E_ID,
+            "The check build failed on pull request example/repo#7 at commit abc1234. \
+             Read the log in /tmp/build.log. Fix it and push.",
+        );
+        let expected = format!("Vapor: {}", message.text);
+        let (first, rest) = expected.split_once(" Read").unwrap();
+        let frame = |draft: &str, hint: &str| {
+            format!(
+                "\x1b[2J\x1b[H• Completed review\r\n\r\n» {draft}\r\n\r\n  \
+                 GPT-6.3 Astra ultra · ~/work · Review build · Main [default]\r\n  \
+                 {hint:<64}⚠ 3 warnings · f2 to view"
+            )
+        };
+        let idle = frame_file(
+            &dir,
+            "idle",
+            &frame(
+                "Ask Codex to do anything",
+                "← for agents · ? for shortcuts · ⌃/ for side",
+            ),
+        );
+        let draft = frame_file(
+            &dir,
+            "draft",
+            &frame(&format!("{first}\r\n  Read{rest}"), "⌃/ for side"),
+        );
+        let working = frame_file(&dir, "working", samples::CODEX_WORKING);
+        let script = format!(
+            "#!/bin/sh\n\
+             {WATCHDOG}\n\
+             stty raw -echo min 0 time 40\n\
+             cat '{idle}'\n\
+             {READ_TEXT}\n\
+             [ \"$text\" = '{expected}' ] || exit 2\n\
+             printf '\\033[?2026h'\n\
+             cat '{draft}'\n\
+             stty raw -echo min 0 time 1\n\
+             {READ_TEXT}\n\
+             test -z \"$text\" || exit 3\n\
+             stty raw -echo min 0 time 12\n\
+             printf '\\033[?2026l'\n\
+             {READ_ENTER}\n\
+             cat '{working}'\n\
+             {READ_TEXT}\n\
+             test -z \"$text\"\n"
+        );
+        let (_, settled) = run_inbox_message(
+            &dir,
+            &script,
+            (ProviderKind::Codex, None),
+            96,
+            Duration::from_millis(60),
+            message,
+            None,
+        );
+        let id = INBOX_E2E_ID.to_owned();
+        assert_eq!(
+            settled,
+            [(id.clone(), InboxSettle::SENT), (id, InboxSettle::SENT)]
         );
     }
 
@@ -17341,6 +17409,489 @@ exit 8
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
+    fn real_pty_rotation_records_rejected_attempt_before_later_harness_commits() {
+        let dir = unique_temp_dir("e2e-rejected-then-commit");
+        let cfg_a = dir.join("claude-a");
+        let cfg_b = dir.join("claude-b");
+        let cfg_c = dir.join("claude-c");
+        fs::create_dir_all(&cfg_a).unwrap();
+        fs::create_dir_all(&cfg_b).unwrap();
+        fs::create_dir_all(&cfg_c).unwrap();
+
+        let idle_file = frame_file(&dir, "idle", samples::CLAUDE_IDLE);
+        let limit_file = frame_file(&dir, "limit", samples::CLAUDE_LIMIT_MENU);
+
+        let cmd_a =
+            format!("{WATCHDOG}\nstty -echo\ncat '{limit_file}'\nwhile IFS= read -r _; do :; done");
+        let cmd_b =
+            format!("{WATCHDOG}\nstty -echo\ncat '{limit_file}'\nwhile IFS= read -r _; do :; done");
+        let cmd_c = format!(
+            "{WATCHDOG}\nstty -echo\ncat '{idle_file}'\n\
+             IFS= read -r line || exit 1\n\
+             printf '\\033[2J\\033[HCOMMITTED_ON_C: %s\\r\\n' \"$line\"\n\
+             exit 0"
+        );
+
+        let store = LocalPoolStore::in_memory();
+        store
+            .upsert_account(make_claude_account("claude:a", "Account A", &cfg_a))
+            .unwrap();
+        store
+            .upsert_account(make_claude_account("claude:b", "Account B", &cfg_b))
+            .unwrap();
+        store
+            .upsert_account(make_claude_account("claude:c", "Account C", &cfg_c))
+            .unwrap();
+
+        let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().as_ref());
+        config.session_id = SessionId("e2e-reject-then-commit".into());
+        config.pace = fast_pace();
+        config.handoff_dir = dir.join("handoffs");
+        config.admission_timeout = Duration::from_secs(10);
+
+        let (events, sink) = event_log();
+        let host_out = SharedBuf::default();
+        let runner = PtySessionRunner::new(config, store)
+            .with_event_callback(sink)
+            .with_spawn_customizer(move |account, mut spec| {
+                spec.program = "/bin/sh".into();
+                spec.argv = vec![
+                    "-c".into(),
+                    match account.id.0.as_str() {
+                        "claude:a" => cmd_a.clone(),
+                        "claude:b" => cmd_b.clone(),
+                        _ => cmd_c.clone(),
+                    },
+                    "_".into(),
+                ];
+                spec
+            });
+
+        let outcome = runner
+            .run_with_writer(host_out.clone(), None)
+            .expect("session should rotate past rejected B and commit on C");
+        let captured = host_out.as_string();
+        assert_eq!(outcome.exit_code, 0, "captured:\n{captured}");
+        assert_eq!(outcome.swap_epoch, SwapEpoch(1));
+        assert_eq!(outcome.active_account_id, AccountId("claude:c".into()));
+        assert!(captured.contains("COMMITTED_ON_C:"), "{captured}");
+
+        let events = events.lock().unwrap();
+        let rej_idx = events
+            .iter()
+            .position(|e| matches!(e, PoolEvent::SwitchAttemptRejected(_)))
+            .expect("expected SwitchAttemptRejected for claude:b");
+        let commit_idx = events
+            .iter()
+            .position(|e| matches!(e, PoolEvent::HandoffCommitted(_)))
+            .expect("expected HandoffCommitted for claude:c");
+        assert!(rej_idx < commit_idx, "events: {events:?}");
+        assert!(missed(&events).is_empty(), "events: {events:?}");
+
+        let PoolEvent::SwitchAttemptRejected(attempt) = &events[rej_idx] else {
+            unreachable!()
+        };
+        assert_eq!(attempt.swap_epoch, SwapEpoch(0));
+        assert_eq!(attempt.attempt, 1);
+        assert_eq!(attempt.from_account, AccountId("claude:a".into()));
+        assert_eq!(attempt.account_id, AccountId("claude:b".into()));
+        assert_eq!(attempt.stage, vapor_proto::SwitchAttemptStage::Admission);
+        assert_eq!(attempt.reason, vapor_proto::SwitchAttemptReason::Limited);
+        assert_eq!(
+            attempt.screen,
+            Some(vapor_proto::SwitchScreenState::LimitDialog)
+        );
+
+        let switching_idx = events
+            .iter()
+            .position(|e| {
+                matches!(
+                    e,
+                    PoolEvent::SessionStatus {
+                        activity: SessionActivity::Working,
+                        attention: None,
+                        detail: Some(detail),
+                        ..
+                    } if detail == vapor_proto::SWITCHING_LOGIN
+                )
+            })
+            .expect("expected SessionStatus(Working, SWITCHING_LOGIN) during walk");
+        assert!(switching_idx < commit_idx, "events: {events:?}");
+
+        let osc_b =
+            vapor_vt::encode_osc_7501(vapor_vt::ProgramStatus::Working, "Switching to Account B");
+        let osc_c =
+            vapor_vt::encode_osc_7501(vapor_vt::ProgramStatus::Working, "Switching to Account C");
+        let pos_b = captured
+            .find(&osc_b)
+            .unwrap_or_else(|| panic!("missing per-candidate OSC for B in:\n{captured}"));
+        let pos_c = captured
+            .find(&osc_c)
+            .unwrap_or_else(|| panic!("missing per-candidate OSC for C in:\n{captured}"));
+        assert!(pos_b < pos_c, "OSC order wrong:\n{captured}");
+    }
+
+    // [limit.safe]
+    fn real_pty_withdrawn_walk_restores_idle_status_and_osc_7501_and_clears_overlay() {
+        let dir = unique_temp_dir("e2e-withdrawn-walk-restore");
+        let cfg_a = dir.join("codex-a");
+        let cfg_b = dir.join("codex-b");
+        fs::create_dir_all(&cfg_a).unwrap();
+        fs::create_dir_all(&cfg_b).unwrap();
+
+        let (refusal, editor) = samples::CODEX_USAGE_LIMIT
+            .split_once(" Try again at 3:13 PM.")
+            .expect("Codex sample reset time");
+        let limit_frame = format!("\x1b]7501;state=idle:app=codex\x07{refusal}{editor}");
+        let limit_file = frame_file(&dir, "codex_limit_native", &limit_frame);
+
+        let cmd_a = format!(
+            "{WATCHDOG}\nstty -echo\ncat '{limit_file}'\n\
+             IFS= read -r line || exit 1\n\
+             printf '\\r\\nDRAFT_RECEIVED:%s\\r\\n' \"$line\"\n\
+             IFS= read -r _ || exit 0\n\
+             exit 0"
+        );
+        // Candidate B stays silent in admission so the person can type mid-walk.
+        let cmd_b = format!("{WATCHDOG}\nstty -echo\nwhile IFS= read -r _; do :; done");
+
+        let mut acc_a = make_claude_account("codex:a", "Codex A", &cfg_a);
+        acc_a.provider = ProviderKind::Codex;
+        let mut acc_b = make_claude_account("codex:b", "Codex B", &cfg_b);
+        acc_b.provider = ProviderKind::Codex;
+        let store = LocalPoolStore::in_memory();
+        store.upsert_account(acc_a).unwrap();
+        store.upsert_account(acc_b).unwrap();
+
+        let mut config = RunnerConfig::new(ProviderKind::Codex, dir.to_string_lossy().as_ref());
+        config.session_id = SessionId("e2e-withdrawn-restore".into());
+        config.pace = fast_pace();
+        config.handoff_dir = dir.join("handoffs");
+        config.admission_timeout = Duration::from_secs(10);
+
+        let (events, sink) = event_log();
+        let host_out = SharedBuf::default();
+        let host_watch = host_out.clone();
+        let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>();
+        let osc_b =
+            vapor_vt::encode_osc_7501(vapor_vt::ProgramStatus::Working, "Switching to Codex B");
+        let restored_osc = vapor_vt::encode_osc_7501(vapor_vt::ProgramStatus::Idle, "");
+        let osc_b_watch = osc_b.clone();
+        let restored_watch = restored_osc.clone();
+        let typer = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while std::time::Instant::now() < deadline {
+                if host_watch.as_string().contains(&osc_b_watch) {
+                    let _ = in_tx.send(b"keep my draft\r".to_vec());
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            // Wait for the live session to restore Idle OSC 7501 and echo the draft
+            // before asking cmd_a to exit cleanly.
+            while std::time::Instant::now() < deadline {
+                let seen = host_watch.as_string();
+                if let Some(pos) = seen.find(&osc_b_watch)
+                    && seen[pos..].contains(&restored_watch)
+                    && seen.contains("DRAFT_RECEIVED:keep my draft")
+                {
+                    let _ = in_tx.send(b"quit\r".to_vec());
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            let _ = in_tx.send(b"quit\r".to_vec());
+        });
+
+        let runner = PtySessionRunner::new(config, store)
+            .with_event_callback(sink)
+            .with_spawn_customizer(move |account, mut spec| {
+                spec.program = "/bin/sh".into();
+                spec.argv = vec![
+                    "-c".into(),
+                    if account.id.0 == "codex:a" {
+                        cmd_a.clone()
+                    } else {
+                        cmd_b.clone()
+                    },
+                    "_".into(),
+                ];
+                spec
+            });
+
+        let outcome = runner
+            .run_with_writer(host_out.clone(), Some(in_rx))
+            .expect("withdrawn walk should keep original session alive");
+        typer.join().unwrap();
+
+        let captured = host_out.as_string();
+        assert_eq!(outcome.exit_code, 0, "captured:\n{captured}");
+        assert_eq!(outcome.swap_epoch, SwapEpoch(0));
+        assert_eq!(outcome.active_account_id, AccountId("codex:a".into()));
+        assert!(
+            captured.contains("DRAFT_RECEIVED:keep my draft"),
+            "draft must remain intact in original client:\n{captured}"
+        );
+
+        let events = events.lock().unwrap();
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, PoolEvent::SwitchAttemptRejected(_))),
+            "withdrawn walk must not emit SwitchAttemptRejected: {events:?}"
+        );
+        let switching_idx = events
+            .iter()
+            .position(|e| {
+                matches!(
+                    e,
+                    PoolEvent::SessionStatus {
+                        activity: SessionActivity::Working,
+                        attention: None,
+                        detail: Some(detail),
+                        ..
+                    } if detail == vapor_proto::SWITCHING_LOGIN
+                )
+            })
+            .expect("expected switching Working status during walk");
+        let restored_idle = events[switching_idx + 1..].iter().any(|e| {
+            matches!(
+                e,
+                PoolEvent::SessionStatus {
+                    activity: SessionActivity::Idle,
+                    attention: None,
+                    detail: None,
+                    ..
+                }
+            )
+        });
+        assert!(
+            restored_idle,
+            "withdrawn walk must restore Idle SessionStatus after switching: {events:?}"
+        );
+
+        let osc_b_pos = captured
+            .find(&osc_b)
+            .unwrap_or_else(|| panic!("missing switching OSC for B in:\n{captured}"));
+        let draft_pos = captured
+            .find("DRAFT_RECEIVED:keep my draft")
+            .expect("draft marker");
+        assert!(
+            captured[osc_b_pos..].contains(&restored_osc),
+            "expected restored Idle OSC 7501 after withdrawal:\n{captured}"
+        );
+        // Feed host output both up to the draft echo and to completion into a mirror
+        // VT screen and verify the SwitchNotice blank-row overlay left zero ghost text.
+        for slice in [&captured[..draft_pos], captured.as_str()] {
+            let mut mirror = vapor_vt::VtScreen::new(24, 100, 0);
+            mirror.feed(slice.as_bytes());
+            let visible = mirror.visible_lines().join("\n");
+            assert!(
+                !visible.contains("Switching to ") && !visible.contains("Looking for a login"),
+                "overlay ghost text remained after withdrawal:\n{visible}"
+            );
+        }
+    }
+
+    fn real_pty_handover_reaps_legacy_orphan_and_defers_for_active_helpers() {
+        use portable_pty::{PtySize, native_pty_system};
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::process::Command;
+
+        let vapor = env!("CARGO_BIN_EXE_vapor");
+        let home = unique_temp_dir("handover-reaps-orphans");
+        let store = LocalPoolStore::open(home.join(".config/vapor/pool.json")).unwrap();
+        let mut account = make_claude_account("codex:work", "Work", &home);
+        account.provider = ProviderKind::Codex;
+        store.upsert_account(account).unwrap();
+
+        let orphans_file = home.join("orphans.pids");
+        let stand_in = home.join("release-with-orphans");
+        write_executable_script(
+            &stand_in,
+            &format!(
+                r#"#!/bin/sh
+[ "$1" = __handover-check ] && exit 0
+exec perl -MPOSIX -e '
+  $^F = 255;
+  my $zpid = fork();
+  die "fork failed: $!" unless defined $zpid;
+  if ($zpid == 0) {{ POSIX::_exit(0); }}
+  my $dpid = fork();
+  die "fork failed: $!" unless defined $dpid;
+  if ($dpid == 0) {{ select(undef, undef, undef, 0.25); POSIX::_exit(0); }}
+  open my $f, ">", $ARGV[0] or die $!;
+  print $f "$zpid $dpid\n";
+  close $f;
+  select(undef, undef, undef, 0.08);
+  shift @ARGV;
+  exec @ARGV;
+' '{}' '{}' "$@"
+"#,
+                orphans_file.display(),
+                vapor
+            ),
+        );
+        // Warm script execution once before handover::confirms's timeout.
+        let _ = Command::new(&stand_in).arg("__handover-check").status();
+
+        let idle = frame_file(&home, "idle", samples::CODEX_IDLE);
+        write_executable_script(
+            &home.join("codex"),
+            &format!(
+                r#"#!/bin/sh
+stty -echo || exit 2
+exec perl -e '
+  use IO::Select;
+  $| = 1;
+  alarm 20;
+  my $idle = do {{ local $/; <> }};
+  $SIG{{WINCH}} = sub {{
+    ioctl STDIN, $^O eq "darwin" ? 0x40087468 : 0x5413, my $size = "\0" x 256;
+    print "REDRAW ", unpack("S", $size), "\r\n$idle";
+  }};
+  print "\e[?2004hpid=$$ ready\r\n$idle";
+  my $input = IO::Select->new(\*STDIN);
+  my $line = "";
+  while (1) {{
+    next unless $input->can_read(0.25);
+    my $n = sysread(STDIN, $line, 256, length $line);
+    next if !defined($n) && $!{{EINTR}};
+    exit 4 unless $n;
+    next unless chomp $line;
+    print "GOT:$line pid=$$\r\n";
+    exit 3 if $line eq "quit";
+    print $idle;
+    $line = "";
+  }}
+' '{idle}'
+"#
+            ),
+        );
+
+        let pair = native_pty_system().openpty(PtySize::default()).unwrap();
+        let terminal = || {
+            fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NOCTTY)
+                .open(pair.master.tty_name().unwrap())
+                .unwrap()
+        };
+        let work = home.join("work");
+        fs::create_dir_all(&work).unwrap();
+        let mut cmd = Command::new(vapor);
+        cmd.stdin(terminal()).stdout(terminal()).stderr(terminal());
+        cmd.current_dir(&work);
+        cmd.env_clear();
+        cmd.env("HOME", &*home);
+        cmd.env("PATH", format!("{}:/usr/bin:/bin", home.display()));
+        cmd.env(
+            "VAPOR_DAEMON_URL",
+            format!("unix://{}/absent.sock", home.display()),
+        );
+        cmd.env("VAPOR_HANDOVER_PROGRAM", &stand_in);
+        cmd.args(["codex", "--no-primer", "--approvals", "off"]);
+
+        let seen = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let mut reader = pair.master.try_clone_reader().unwrap();
+        let sink = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = reader.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                sink.lock().unwrap().extend_from_slice(&buf[..n]);
+            }
+        });
+        let shown = || String::from_utf8_lossy(&seen.lock().unwrap()).into_owned();
+        let wait_for = |what: &str| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(15);
+            while !shown().contains(what) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "no {what:?} in {:?}",
+                    shown()
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+
+        let mut wrapper = cmd.spawn().unwrap();
+        let wrapper_pid = wrapper.id();
+        drop(cmd);
+        drop(pair.slave);
+        let shell = terminal();
+        let mut keys = pair.master.take_writer().unwrap();
+
+        wait_for(" ready\r");
+        let child_pid = shown()
+            .split_once("pid=")
+            .and_then(|(_, rest)| rest.split_once(" ready\r"))
+            .and_then(|(pid, _)| pid.parse::<u32>().ok())
+            .expect("complete client PID");
+
+        // Wait for handover to complete (adopted wrapper nudges redraw).
+        wait_for("REDRAW 24\r");
+        keys.write_all(b"ping\r").unwrap();
+        wait_for(&format!("GOT:ping pid={child_pid}\r"));
+
+        let orphan_text = fs::read_to_string(&orphans_file)
+            .expect("stand-in should have recorded pre-exec orphan PIDs");
+        let orphan_pids: Vec<u32> = orphan_text
+            .split_whitespace()
+            .map(|s| s.parse::<u32>().expect("numeric orphan PID"))
+            .collect();
+        assert_eq!(orphan_pids.len(), 2, "{orphan_text:?}");
+
+        // Poll until both the immediate pre-exec zombie and the 250ms delayed orphan
+        // have been reaped by adopt_with_orphans + LegacyOrphans::reap_ready(), leaving
+        // zero Z children and only the live PTY child under wrapper_pid.
+        let children_of = |ppid: u32| -> Vec<(u32, String)> {
+            let out = Command::new("ps")
+                .args(["-axo", "pid=,ppid=,stat="])
+                .output()
+                .expect("ps should succeed");
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter_map(|line| {
+                    let mut parts = line.split_whitespace();
+                    let pid = parts.next()?.parse::<u32>().ok()?;
+                    let parent = parts.next()?.parse::<u32>().ok()?;
+                    let stat = parts.next()?.to_owned();
+                    (parent == ppid).then_some((pid, stat))
+                })
+                .collect()
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut children = children_of(wrapper_pid);
+        while std::time::Instant::now() < deadline
+            && (children.iter().any(|(_, stat)| stat.starts_with('Z'))
+                || children.iter().any(|(pid, _)| orphan_pids.contains(pid)))
+        {
+            std::thread::sleep(Duration::from_millis(50));
+            children = children_of(wrapper_pid);
+        }
+        assert!(
+            !children.iter().any(|(_, stat)| stat.starts_with('Z')),
+            "wrapper {wrapper_pid} kept defunct children after handover: {children:?}"
+        );
+        assert!(
+            !children.iter().any(|(pid, _)| orphan_pids.contains(pid)),
+            "pre-exec orphans {orphan_pids:?} were not reaped: {children:?}"
+        );
+        assert!(
+            children.iter().any(|(pid, _)| *pid == child_pid),
+            "live PTY child {child_pid} missing from wrapper children: {children:?}"
+        );
+
+        keys.write_all(b"quit\r").unwrap();
+        let status = wrapper.wait().unwrap();
+        assert_eq!(status.code(), Some(3), "{}", shown());
+        drop(shell);
+    }
+
     /// Every `real_pty_` test belongs here or in `LONG_RUN`. The runner checks both lists.
     /// Start the longest waits first so the shorter cases can fill slots as they open.
     /// When adding a case, compare `--report-time` across several runs to place it.
@@ -17541,6 +18092,7 @@ exit 8
         real_pty_walks_again_when_the_harness_it_moved_to_reaches_a_limit,
         real_pty_reports_a_model_limit_on_every_harness_and_the_way_to_another_model,
         real_pty_a_split_working_redraw_keeps_the_persons_unsubmitted_draft,
+        real_pty_inbox_submits_a_wrapped_notice_when_codex_changes_shortcuts,
         real_pty_inbox_uses_a_free_working_codex_editor_without_an_idle_wait,
         real_pty_inbox_confirms_the_codex_side_question_without_typing_into_it,
         real_pty_inbox_types_a_queued_message_at_the_empty_prompt_and_not_into_a_menu,
@@ -17694,5 +18246,8 @@ exit 8
         real_pty_claude_recaps_a_limit_until_the_person_answers_every_question,
         real_pty_claude_rechecks_an_unnamed_resume_using_only_its_own_session,
         real_pty_claude_limit_dialog_rotates_after_grace_while_quiet,
+        real_pty_rotation_records_rejected_attempt_before_later_harness_commits,
+        real_pty_withdrawn_walk_restores_idle_status_and_osc_7501_and_clears_overlay,
+        real_pty_handover_reaps_legacy_orphan_and_defers_for_active_helpers,
     ];
 }

@@ -78,11 +78,11 @@ impl VaporStore {
     /// everything back. A daemon whose database file was replaced takes nothing, because the
     /// new file doesn't know what this one has typed already.
     fn input_tx<T>(&self, host: &str, work: impl FnOnce(&SqliteConn) -> Result<T>) -> Result<T> {
-        let db = self.lock();
-        if normalize_device_hex16(host) != db.clock.device_hex16() {
+        if normalize_device_hex16(host) != self.device_hex16() {
             return Err(Refusal::Unavailable);
         }
-        db.conn.with_tx(|tx| {
+        let db = self.lock();
+        let res = db.conn.with_tx(|tx| {
             if !tx.file_current()? {
                 return Ok(Err(Refusal::Unavailable));
             }
@@ -90,7 +90,9 @@ impl VaporStore {
                 Err(Refusal::Storage) => Err("the database refused a session's input".to_owned()),
                 result => Ok(result),
             }
-        })?
+        })?;
+        self.record_commit();
+        res
     }
 
     /// Retire undeliverable turns when a replacement first registers, even

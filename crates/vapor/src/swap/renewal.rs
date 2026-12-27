@@ -198,6 +198,154 @@ impl ReserveNotice {
     }
 }
 
+/// Host-only blank-row status overlay while walking candidate logins at a limit.
+/// Writes only to `host_out` and never touches the child PTY or `VtScreen`.
+#[derive(Default)]
+pub(super) struct SwitchNotice {
+    row: Option<usize>,
+    text: String,
+}
+
+impl SwitchNotice {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(super) fn is_shown(&self) -> bool {
+        self.row.is_some()
+    }
+
+    pub(super) fn show(
+        &mut self,
+        host_out: &mut (impl Write + ?Sized),
+        screen: &VtScreen,
+        looks_on: bool,
+        text: &str,
+    ) -> io::Result<()> {
+        if !screen.frame_complete() || looks_on || screen.rows() < 2 {
+            return Ok(());
+        }
+        // Two leading spaces plus the text must stay strictly within cols - 1 cells
+        // so the terminal never triggers auto-wrap on the last column.
+        let max_text_cells = screen.cols().saturating_sub(1).saturating_sub(2);
+        if max_text_cells == 0 {
+            return Ok(());
+        }
+        let clean = label(text);
+        let trimmed = clean.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let display = vapor_home::view::cut(trimmed, max_text_cells);
+        let grid = screen.grid();
+        let (cursor_row, cursor_col) = screen.cursor();
+
+        if let Some(prev) = self.row {
+            if prev < grid.len() && prev != cursor_row && is_blank_row(&grid[prev]) {
+                if self.text == display {
+                    return Ok(());
+                }
+                write!(
+                    host_out,
+                    "\x1b[?2026h\x1b[{};1H\x1b[0m\x1b[2K\x1b[0;2m  {display}\x1b[0m\x1b[{};{}H\x1b[?2026l",
+                    prev + 1,
+                    cursor_row + 1,
+                    cursor_col + 1,
+                )?;
+                self.text = display;
+                return host_out.flush();
+            }
+            let erase_prev = prev < grid.len() && is_blank_row(&grid[prev]);
+            let next = blank_notice_row(grid, cursor_row);
+            if !erase_prev && next.is_none() {
+                self.row = None;
+                self.text.clear();
+                return Ok(());
+            }
+            write!(host_out, "\x1b[?2026h")?;
+            if erase_prev {
+                write!(host_out, "\x1b[{};1H\x1b[0m\x1b[2K", prev + 1)?;
+            }
+            if let Some(row) = next {
+                write!(
+                    host_out,
+                    "\x1b[{};1H\x1b[0m\x1b[2K\x1b[0;2m  {display}\x1b[0m",
+                    row + 1,
+                )?;
+                self.row = Some(row);
+                self.text = display;
+            } else {
+                self.row = None;
+                self.text.clear();
+            }
+            write!(
+                host_out,
+                "\x1b[{};{}H\x1b[?2026l",
+                cursor_row + 1,
+                cursor_col + 1,
+            )?;
+            return host_out.flush();
+        }
+
+        let Some(row) = blank_notice_row(grid, cursor_row) else {
+            return Ok(());
+        };
+        write!(
+            host_out,
+            "\x1b[?2026h\x1b[{};1H\x1b[0m\x1b[2K\x1b[0;2m  {display}\x1b[0m\x1b[{};{}H\x1b[?2026l",
+            row + 1,
+            cursor_row + 1,
+            cursor_col + 1,
+        )?;
+        self.row = Some(row);
+        self.text = display;
+        host_out.flush()
+    }
+
+    pub(super) fn clear(
+        &mut self,
+        host_out: &mut (impl Write + ?Sized),
+        screen: &VtScreen,
+    ) -> io::Result<()> {
+        let Some(row) = self.row.take() else {
+            return Ok(());
+        };
+        self.text.clear();
+        let grid = screen.grid();
+        if row >= grid.len() || !is_blank_row(&grid[row]) {
+            return Ok(());
+        }
+        let (cursor_row, cursor_col) = screen.cursor();
+        write!(
+            host_out,
+            "\x1b[?2026h\x1b[{};1H\x1b[0m\x1b[2K\x1b[{};{}H\x1b[?2026l",
+            row + 1,
+            cursor_row + 1,
+            cursor_col + 1,
+        )?;
+        host_out.flush()
+    }
+}
+
+fn is_blank_row(line: &[char]) -> bool {
+    line.iter().all(|c| *c == ' ')
+}
+
+fn blank_notice_row(grid: &[Vec<char>], cursor_row: usize) -> Option<usize> {
+    let last_non_blank = grid.iter().rposition(|line| !is_blank_row(line));
+    if let Some(last) = last_non_blank
+        && let Some(below) =
+            ((last + 1)..grid.len()).find(|&row| row != cursor_row && is_blank_row(&grid[row]))
+    {
+        return Some(below);
+    }
+    grid.iter()
+        .enumerate()
+        .rev()
+        .find(|(row, line)| *row != cursor_row && is_blank_row(line))
+        .map(|(row, _)| row)
+}
+
 fn reacquire(
     transport: &impl PoolTransport,
     old: &Lease,
@@ -285,4 +433,204 @@ fn the_reserve_notice_waits_for_idle_and_preserves_the_editor() {
         assert_eq!(host.grid(), screen.grid());
         assert_eq!(host.cursor(), screen.cursor());
     }
+}
+
+#[test]
+fn switch_notice_uses_blank_row_only_restores_cursor_and_never_touches_vt_screen() {
+    for cols in [40usize, 60, 80] {
+        // 1. Blank row below the last non-blank row is preferred, cursor restored, VtScreen untouched.
+        let mut screen = VtScreen::new(8, cols, 0);
+        screen.feed(b"Last result\r\n\r\n> unsent draft");
+        let before_grid = screen.grid().to_vec();
+        let before_cursor = screen.cursor();
+        let mut host = VtScreen::new(8, cols, 0);
+        host.feed(b"Last result\r\n\r\n> unsent draft");
+
+        let mut notice = SwitchNotice::new();
+        assert!(!notice.is_shown());
+
+        // Never writes when looks_on is true.
+        let mut out = Vec::new();
+        notice
+            .show(&mut out, &screen, true, "Looking for a login with room")
+            .unwrap();
+        assert!(out.is_empty());
+        assert!(!notice.is_shown());
+
+        // Never writes during an incomplete synchronized frame.
+        let mut mid_frame = VtScreen::new(8, cols, 0);
+        mid_frame.feed(b"Last result\r\n\r\n> unsent draft\x1b[?2026h");
+        assert!(!mid_frame.frame_complete());
+        notice
+            .show(&mut out, &mid_frame, false, "Looking for a login with room")
+            .unwrap();
+        assert!(out.is_empty());
+        assert!(!notice.is_shown());
+
+        // Normal show picks row 3 (first blank row below row 2).
+        notice
+            .show(&mut out, &screen, false, "Looking for a login with room")
+            .unwrap();
+        assert!(notice.is_shown());
+        let wire = String::from_utf8(out.clone()).unwrap();
+        assert!(
+            !wire.contains("\x1b7") && !wire.contains("\x1b8"),
+            "{wire:?}"
+        );
+        assert!(!wire.contains("[vapor] "), "{wire:?}");
+        assert!(wire.starts_with("\x1b[?2026h") && wire.ends_with("\x1b[?2026l"));
+        assert!(wire.contains("\x1b[0;2m  Looking for a login with room\x1b[0m"));
+        // Original VtScreen is untouched.
+        assert_eq!(screen.grid(), before_grid.as_slice());
+        assert_eq!(screen.cursor(), before_cursor);
+
+        // Mirror host VtScreen shows the notice on row 3 only and restores cursor.
+        host.feed(&out);
+        assert!(host.frame_complete());
+        assert_eq!(host.cursor(), screen.cursor());
+        assert_eq!(host.visible_lines()[3], "  Looking for a login with room");
+        for r in 0..8 {
+            if r != 3 {
+                assert_eq!(host.grid()[r], screen.grid()[r], "cols={cols} row={r}");
+            }
+        }
+
+        // Updating text replaces row 3 in place and truncates strictly within cols - 1.
+        out.clear();
+        let long_text = format!(
+            "Switching to a-very-long-account-label-exceeding-width-{}",
+            "x".repeat(cols)
+        );
+        notice.show(&mut out, &screen, false, &long_text).unwrap();
+        assert!(notice.is_shown());
+        host.feed(&out);
+        assert_eq!(host.cursor(), screen.cursor());
+        // Last column must remain untouched (no wrap onto row 4).
+        assert_eq!(host.grid()[3][cols - 1], ' ');
+        assert!(host.visible_lines()[3].starts_with("  Switching to "));
+        for r in 0..8 {
+            if r != 3 {
+                assert_eq!(host.grid()[r], screen.grid()[r], "cols={cols} row={r}");
+            }
+        }
+
+        // Duplicate show with identical text writes zero bytes.
+        out.clear();
+        notice.show(&mut out, &screen, false, &long_text).unwrap();
+        assert!(out.is_empty());
+
+        // Wide Unicode text and embedded control characters are sanitized and never wrap.
+        out.clear();
+        let wide_text = format!("Switching to \x1b[31m{}", "中".repeat(cols));
+        notice.show(&mut out, &screen, false, &wide_text).unwrap();
+        host.feed(&out);
+        assert_eq!(host.cursor(), screen.cursor());
+        assert_eq!(host.grid()[3][cols - 1], ' ');
+        for r in 0..8 {
+            if r != 3 {
+                assert_eq!(host.grid()[r], screen.grid()[r], "cols={cols} row={r}");
+            }
+        }
+
+        // If the cursor moves onto the previously drawn row, the old row is cleared and
+        // the notice moves to another blank row without leaving ghost text behind.
+        let mut moved_screen = screen.clone();
+        moved_screen.feed(b"\x1b[4;1H");
+        assert_eq!(moved_screen.cursor(), (3, 0));
+        host.feed(b"\x1b[4;1H");
+        out.clear();
+        notice
+            .show(&mut out, &moved_screen, false, "Trying another login")
+            .unwrap();
+        assert!(notice.is_shown());
+        host.feed(&out);
+        assert_eq!(host.cursor(), moved_screen.cursor());
+        assert_eq!(host.visible_lines()[3], "");
+        assert_eq!(host.visible_lines()[4], "  Trying another login");
+
+        // Clear restores the host screen bit-for-bit and resets shown state.
+        out.clear();
+        notice.clear(&mut out, &moved_screen).unwrap();
+        assert!(!notice.is_shown());
+        let clear_wire = String::from_utf8(out.clone()).unwrap();
+        assert!(
+            !clear_wire.contains("\x1b7") && !clear_wire.contains("\x1b8"),
+            "{clear_wire:?}"
+        );
+        host.feed(&out);
+        assert_eq!(host.grid(), moved_screen.grid());
+        assert_eq!(host.cursor(), moved_screen.cursor());
+
+        // Second clear writes zero bytes.
+        out.clear();
+        notice.clear(&mut out, &screen).unwrap();
+        assert!(out.is_empty());
+
+        // 2. When no blank row exists below the last non-blank row, fallback picks
+        // the bottom-most blank row != cursor_row.
+        let mut with_footer = VtScreen::new(6, cols, 0);
+        with_footer.feed(b"Row 0\r\n\r\nRow 2\r\n\r\nFooter 4\r\nFooter 5\x1b[3;6H");
+        assert_eq!(with_footer.cursor(), (2, 5));
+        let mut host_footer = VtScreen::new(6, cols, 0);
+        host_footer.feed(b"Row 0\r\n\r\nRow 2\r\n\r\nFooter 4\r\nFooter 5\x1b[3;6H");
+        let mut footer_notice = SwitchNotice::new();
+        out.clear();
+        footer_notice
+            .show(&mut out, &with_footer, false, "Trying another login")
+            .unwrap();
+        assert!(footer_notice.is_shown());
+        host_footer.feed(&out);
+        assert_eq!(host_footer.visible_lines()[3], "  Trying another login");
+        assert_eq!(host_footer.cursor(), with_footer.cursor());
+
+        // 3. Dense fullscreen TUI with zero blank rows != cursor writes zero bytes.
+        let mut dense = VtScreen::new(4, cols, 0);
+        dense.feed(b"Row 0\r\nRow 1\r\nRow 2\r\nRow 3");
+        let mut dense_notice = SwitchNotice::new();
+        out.clear();
+        dense_notice
+            .show(&mut out, &dense, false, "Looking for a login with room")
+            .unwrap();
+        assert!(out.is_empty());
+        assert!(!dense_notice.is_shown());
+
+        // Only blank row is cursor_row: still writes zero bytes.
+        let mut only_cursor_blank = VtScreen::new(4, cols, 0);
+        only_cursor_blank.feed(b"Row 0\r\nRow 1\r\nRow 2\r\n");
+        assert_eq!(only_cursor_blank.cursor().0, 3);
+        out.clear();
+        dense_notice
+            .show(
+                &mut out,
+                &only_cursor_blank,
+                false,
+                "Looking for a login with room",
+            )
+            .unwrap();
+        assert!(out.is_empty());
+        assert!(!dense_notice.is_shown());
+    }
+}
+
+#[test]
+fn switch_notice_clear_skips_non_blank_row() {
+    let mut screen = VtScreen::new(6, 60, 0);
+    screen.feed(b"Row 0\r\nRow 1\x1b[2;6H");
+    let mut notice = SwitchNotice::new();
+    let mut out = Vec::new();
+    notice
+        .show(&mut out, &screen, false, "Looking for a login with room")
+        .unwrap();
+    assert!(notice.is_shown());
+    assert_eq!(notice.row, Some(2));
+
+    // The client writes content onto row 2 before clear runs.
+    screen.feed(b"\x1b[3;1HClient output\x1b[2;6H");
+    out.clear();
+    notice.clear(&mut out, &screen).unwrap();
+    assert!(
+        out.is_empty(),
+        "clear must not erase a non-blank row: {out:?}"
+    );
+    assert!(!notice.is_shown());
 }

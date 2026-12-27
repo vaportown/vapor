@@ -185,11 +185,14 @@ final class VaporAppTests: XCTestCase {
         let sample = try JSONDecoder().decode(Sample.self, from: Data(contentsOf: source))
         XCTAssertEqual(homeWireFormat, sample.format)
         let expected = [["a", "b"], ["a", "b"], [], [], ["c", "d"]]
+        // [work.visible] The second event omits work. The third clears it.
+        let owners: [[WorkSummary.Owner]] = [[.session("a")], [.session("a")], [], [], [.mission("m")]]
         XCTAssertEqual(sample.events.count, expected.count)
         var state = HomeFeedState()
         for (index, pair) in zip(sample.events, expected).enumerated() {
             XCTAssertEqual(state.apply(pair.0), index != 3)
             XCTAssertEqual(state.needs.map(\.id), pair.1)
+            XCTAssertEqual(state.work.map(\.owner), owners[index])
             XCTAssertEqual(state.version, [1, 2, 3, 3, 1][index])
         }
         XCTAssertEqual(state.rex, .connected)

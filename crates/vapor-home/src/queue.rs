@@ -664,7 +664,7 @@ fn whole<'a>(need: &Need, home: &'a Home, cx: &Cx) -> (Vec<Line>, Cow<'a, [Momen
     let mut past: &[Moment] = &[];
     let session = need.session.as_ref().and_then(|id| home.session(id));
     if let Some(session) = session {
-        lines.extend(tiles::facts(session, home, width));
+        lines.extend(tiles::facts(session, home, cx, width));
         past = tiles::past(session, home.recent(&session.id));
     }
     if !lines.is_empty() {

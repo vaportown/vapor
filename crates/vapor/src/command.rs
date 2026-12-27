@@ -88,6 +88,7 @@ enum Command {
     Settings(Vec<String>),
     Mission(Vec<String>),
     Field(Vec<String>),
+    Work(crate::work::Plan),
     Search {
         query: String,
         project: Option<String>,
@@ -278,6 +279,7 @@ where
         "approve-hook" => Ok(Command::ApproveHook(iter.collect())),
         "forum" => Err(FORUM_GONE.into()),
         "field" | "board" => Ok(Command::Field(iter.collect())),
+        "work" => crate::work::parse(iter.as_slice()).map(Command::Work),
         "files" => Err(FILES_GONE.into()),
         "login" | "logout" => Err("Run `vapor harness login` to sign a login in.".into()),
         gone @ ("links" | "notes" | "panel" | "trigger" | "workflow" | "health" | "routing"
@@ -1441,9 +1443,19 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
         Command::SessionApproval(args) => crate::session_approval::run(&args).await,
         Command::SessionInput(args) => crate::session_approval::input(&args).await,
         Command::Grid(args) => {
+            const INSTALL: &str = "On an Apple silicon Mac, install Grid separately with Homebrew.
+  brew install vaportown/tap/vapor-grid
+  vapor grid hosts
+https://vapor.town/grid#install";
             if args.is_empty() || asks_for_help(&args) || args == ["help"] {
                 println!(
-                    "vapor grid status | hosts | jobs\nvapor grid files cargo|swift\nvapor grid run [--mem GB] [--lane NAME] [--verify-only] -- COMMAND\nQueue a build with Vapor Grid on macOS. Install it separately from https://vapor.town/grid"
+                    "Queue builds across terminals with Vapor Grid.
+
+vapor grid status | hosts | jobs
+vapor grid files cargo|swift
+vapor grid run [--mem GB] [--lane NAME] [--verify-only] -- COMMAND
+
+{INSTALL}"
                 );
                 return Ok(0);
             }
@@ -1455,9 +1467,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                         })
                         .map(|dir| dir.join("vapor-grid"))
                 })
-                .ok_or(
-                    "Install Vapor Grid from https://vapor.town/grid and put `vapor-grid` on PATH.",
-                )?;
+                .ok_or_else(|| format!("Vapor couldn't find `vapor-grid` on PATH.\n{INSTALL}"))?;
             let error = vapor_os::update::exec(std::process::Command::new(path).args(args));
             Err(format!("Vapor couldn't start `vapor-grid`: {error}"))
         }
@@ -1486,6 +1496,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
         Command::Desktop(args) => desktop::run(&args),
         Command::Settings(args) => settings::run(&args).await,
         Command::Field(args) => crate::field::run(&args).await,
+        Command::Work(plan) => crate::work::run(plan).await,
         Command::Mission(args) => crate::mission::run(&args).await,
         Command::Help => {
             println!("{}", crate::embedded_text::help()?);
@@ -5173,6 +5184,7 @@ mod tests {
         let guide = crate::embedded_text::guide().unwrap();
         assert!(guide.starts_with("# Working in a Vapor session"));
         assert!(guide.contains("vapor land --no-merge"));
+        assert!(guide.contains("`vapor work`") && guide.contains("vapor work show"));
         assert!(guide.contains("vapor ask \"<question>\""));
         assert!(guide.contains("vapor msg send"));
         assert!(!guide.contains("Forum") && !guide.contains("vapor files"));

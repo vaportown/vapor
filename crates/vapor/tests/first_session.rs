@@ -273,6 +273,7 @@ impl Daemon {
             turn_end: None,
             uses_current_settings: false,
             ultra: false,
+            repository: None,
             branch: None,
         };
         state.sessions = self.started.lock().unwrap().iter().map(session).collect();

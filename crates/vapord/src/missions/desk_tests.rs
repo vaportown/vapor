@@ -3778,3 +3778,101 @@ fn a_mission_requires_the_latest_field_pass_across_a_restart() {
         Some(vapor_core::missions::StopOutcome::Finished)
     );
 }
+
+// [work.request]
+#[test]
+fn open_work_defers_completion_until_one_wake_when_it_closes() {
+    use vapor_proto::missions::{AutoStop, Edit, ManagerAnswer, StopPolicy};
+    use vapor_proto::work;
+
+    let mut bed = Bed::new();
+    let id = bed.start("Uploads");
+    bed.db()
+        .edit_mission(
+            &id,
+            &Edit {
+                auto_stop: Some(AutoStop::when_done(StopPolicy::default())),
+                ..Edit::default()
+            },
+            Author::Person,
+            None,
+            bed.now(),
+        )
+        .unwrap();
+    let owner = work::Subject::Mission(id.clone());
+    let folder = bed.mission(&id).0.folder;
+    let project = vapor_field::project(&folder).unwrap();
+    let request = bed
+        .db()
+        .work_start(
+            &owner,
+            &project,
+            "a",
+            "Check uploads",
+            "Inspect",
+            bed.now(),
+            &folder,
+        )
+        .unwrap();
+    bed.restart();
+
+    let finish = |bed: &Bed| {
+        bed.desk.look(bed.clock()).unwrap();
+        let turn = bed.mission(&id).1.turn.unwrap().id;
+        let answer = ManagerAnswer {
+            status: "The upload succeeded.".into(),
+            next_check: String::new(),
+            done: true,
+            actions: Vec::new(),
+        };
+        bed.desk.hear(
+            News::Thought {
+                mission: id.clone(),
+                turn,
+                outcome: Some(Outcome::Answer(answer, T0 + DAY)),
+            },
+            bed.clock(),
+        );
+        bed.mission(&id)
+    };
+    *lock(&bed.stand.now) += 120;
+    let (blocked, manager) = finish(&bed);
+    assert!(!blocked.done && blocked.status_line.contains("open work"));
+    assert_eq!(blocked.status, Status::Active);
+    assert!(blocked.checks.is_none());
+    assert!(manager.stop.outcome.is_none());
+    assert_eq!(manager.stop.checks, 1);
+    assert!(blocked.check_at.is_some_and(|when| when > bed.now()));
+    for _ in 0..2 {
+        bed.desk.look(bed.clock()).unwrap();
+        assert!(bed.mission(&id).1.turn.is_none());
+    }
+
+    let edit = work::Edit::Finish {
+        result: "Uploaded".into(),
+    };
+    for _ in 0..2 {
+        bed.db()
+            .work_change(
+                request.id,
+                request.revision,
+                "person",
+                &edit,
+                bed.now(),
+                None,
+                None,
+                |r| {
+                    r.result = Some("Uploaded".into());
+                    Ok(())
+                },
+            )
+            .unwrap();
+    }
+    assert_eq!(bed.log(&id, EntryKind::Message).len(), 2);
+    let (passed, manager) = finish(&bed);
+    assert!(passed.done && passed.status == Status::Paused);
+    assert_eq!(
+        manager.stop.outcome,
+        Some(vapor_core::missions::StopOutcome::Finished)
+    );
+}

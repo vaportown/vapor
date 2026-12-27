@@ -164,7 +164,33 @@ pub struct MonitorRecord {
     pub detail: Option<String>,
 }
 
+/// Canonical registration fields for an active key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MonitorRegistration {
+    pub target: MonitorTarget,
+    pub interval_secs: u64,
+    pub max_checks: u32,
+    pub ttl_secs: u64,
+    pub label: String,
+    pub prompt: String,
+    pub key: Option<String>,
+}
+
 impl MonitorRecord {
+    /// Compare effective settings without generated IDs, absolute times, or progress.
+    #[must_use]
+    pub fn registration(&self) -> MonitorRegistration {
+        MonitorRegistration {
+            target: self.target.clone(),
+            interval_secs: self.interval_secs,
+            max_checks: self.max_checks,
+            ttl_secs: self.expires_at_secs.saturating_sub(self.created_at_secs),
+            label: self.label.clone(),
+            prompt: self.prompt.clone(),
+            key: self.key.clone(),
+        }
+    }
+
     #[must_use]
     pub const fn kind(&self) -> MonitorKind {
         self.target.kind()
