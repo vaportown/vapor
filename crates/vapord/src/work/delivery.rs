@@ -25,7 +25,12 @@ pub(super) fn recipient(
         Edit::Transfer {
             to: Subject::Session(id),
         } if matches!(scope.actor, Actor::Person) => id,
-        Edit::Review { .. } => {
+        Edit::Review { .. }
+        | Edit::Upgrade {
+            change:
+                vapor_proto::work::UpgradeEdit::Receipt { .. }
+                | vapor_proto::work::UpgradeEdit::Inconclusive { .. },
+        } => {
             return Ok(match &record.owner {
                 Subject::Session(id) => live(scope, record, id),
                 Subject::Mission(_) => None,
@@ -107,6 +112,7 @@ pub(super) fn reports(
         let label = match receipt.notice {
             Notice::Review => "Review",
             Notice::Transfer => "Transfer",
+            Notice::Result if record.upgrade.is_some() => "Work update",
             Notice::Result => "Review result",
         };
         let status = if receipt.opened {

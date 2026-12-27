@@ -54,3 +54,30 @@ WHEN json_extract(OLD.state,'$.until') IS NOT json_extract(NEW.state,'$.until')
 BEGIN
     SELECT RAISE(ABORT, 'Use the matching daemon to update this request.');
 END;
+
+-- A daemon that predates upgrade claims must not lose a running job.
+CREATE TRIGGER IF NOT EXISTS work_preserve_upgrade BEFORE UPDATE OF state ON work_records
+WHEN json_type(OLD.state,'$.upgrade')='object' AND json_type(NEW.state,'$.upgrade') IS NULL
+BEGIN
+    SELECT RAISE(ABORT, 'Use the matching daemon to update this upgrade.');
+END;
+
+-- Retire queued starts at the pause itself, even when an immediate resume
+-- happens before the next worker poll. Preserve already claimed jobs.
+CREATE TRIGGER IF NOT EXISTS work_pause_upgrade
+AFTER UPDATE OF status,brief_revision ON missions
+WHEN NEW.status<>OLD.status OR NEW.brief_revision<>OLD.brief_revision
+BEGIN
+    INSERT INTO work_events(work,revision,at,actor,edit)
+    SELECT id,json_extract(state,'$.revision')+1,max(NEW.updated,json_extract(state,'$.updated')),
+           'vapor','{"upgrade":{"change":"revoke"}}'
+    FROM work_records WHERE owner='mission/'||OLD.id AND open=1
+      AND json_extract(state,'$.upgrade.phase') IN ('proposed','authorized');
+    UPDATE work_records SET state=json_set(state,
+      '$.revision',json_extract(state,'$.revision')+1,
+      '$.updated',max(NEW.updated,json_extract(state,'$.updated')),
+      '$.upgrade.phase','revoked',
+      '$.upgrade.changed',max(NEW.updated,json_extract(state,'$.updated')))
+    WHERE owner='mission/'||OLD.id AND open=1
+      AND json_extract(state,'$.upgrade.phase') IN ('proposed','authorized');
+END;

@@ -53,6 +53,7 @@ Use --follow for new log entries and Field results. Press Ctrl+C to leave the st
 
 MISSION is an ID or a title. Without it, a command acts on the mission of the session that
 runs it. You and a mission's own chat can change it. Its workers write to its log.
+After an edit or resume, the mission ID and status identify which mission changed.
 From a session outside a mission, edit asks you in Needs you before changing a title,
 brief, schedule, worker count, or auto-stop. Each approval applies once.
 Use edit with --keep-going to remove auto-stop and its bounds. A separate --for deadline

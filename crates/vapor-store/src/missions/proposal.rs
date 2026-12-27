@@ -62,18 +62,21 @@ fn utc(conn: &SqliteConn, at: Secs) -> Result<String, String> {
 }
 
 fn stop(conn: &SqliteConn, policy: Option<StopPolicy>) -> Result<String, String> {
+    use std::fmt::Write;
+
     let Some(policy) = policy else {
         return Ok("off".into());
     };
-    let mut words = vec!["when done".to_owned()];
+    let mut words = String::from("when done");
     if let Some(n) = policy.max_checks {
         let unit = if n == 1 { "check" } else { "checks" };
-        words.push(format!("at most {n} {unit}"));
+        write!(words, ", at most {n} {unit}").unwrap();
     }
     if let Some(at) = policy.until {
-        words.push(format!("until {}", utc(conn, at)?));
+        words.push_str(", until ");
+        words.push_str(&utc(conn, at)?);
     }
-    Ok(words.join(", "))
+    Ok(words)
 }
 
 fn schedule(conn: &SqliteConn, when: Schedule) -> Result<String, String> {
@@ -329,7 +332,7 @@ pub(super) fn settle(
     now: Secs,
 ) -> Result<(), String> {
     let pending = conn.query_cached(
-        "DELETE FROM mission_edits WHERE mission_id=?1 AND notification=?2 RETURNING session,edit,base",
+        "DELETE FROM mission_edits WHERE mission_id=?1 AND notification=?2 RETURNING session,edit,base,host",
         &[id.into(),row.id.as_str().into()])?;
     if end.reason != Reason::Answered || end.action.as_deref() != Some("allow_once") {
         return Ok(());
@@ -343,6 +346,7 @@ pub(super) fn settle(
     }
     VaporStore::validate_edit(&edit, now)?;
     preview(conn, &old, &edit)?;
+    let at = (pending.text(3), now);
     // Only the approved stop policy is a personal decision. The manager uses
     // that distinction to reset its check count. Keep the brief and other
     // edits attributed to the session in the same transaction.
@@ -351,16 +355,20 @@ pub(super) fn settle(
             auto_stop: Some(change),
             ..Edit::default()
         };
-        VaporStore::edit_in(conn, id, &policy, Author::Person, Some(session), now, None)?;
+        VaporStore::edit_in(conn, id, &policy, Author::Person, Some(session), at, None)?;
     }
-    if edit != Edit::default() {
+    if edit.title.is_some()
+        || edit.brief.is_some()
+        || edit.schedule.is_some()
+        || edit.max_workers.is_some()
+    {
         VaporStore::edit_in(
             conn,
             id,
             &edit,
             Author::Agent(session.into()),
             Some(session),
-            now,
+            at,
             None,
         )?;
     }

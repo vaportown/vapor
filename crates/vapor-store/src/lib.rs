@@ -9,6 +9,7 @@ mod chapter_segments;
 pub mod disk_watch;
 pub mod events;
 pub mod field;
+pub mod guidance;
 pub mod harness_health;
 pub mod harness_quota_history;
 mod history;

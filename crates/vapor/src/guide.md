@@ -33,13 +33,17 @@ Vapor checks possible questions on this machine. To let a running Muse Glimmer 1
 
 Interrupt only for what blocks your work: a sign-in, a decision, or an approval. Keep working where you can while you wait, and ask your questions together.
 
+## Read standing instructions
+
+Run `vapor guidance` before work and after a login or project change. It lists the instructions shared with this client for its starting project and for all projects on this computer. Read both scopes. Ask about conflicts. Guidance never answers a permission prompt. The person can run `vapor guidance set release.tests 0 claude,codex,agy "Use disposable guests for upgrades."` outside a session. Use the listed revision to replace or revoke the topic with `vapor guidance revoke release.tests 1`. Add `--global` to either edit for all projects. Every login of each selected client can read it. Revocation stops future reads. It cannot erase text a session has read.
+
 ## Pick up a request after a wait
 
 Answer ordinary questions directly. For a review, wait, or handoff, run `vapor work`. Reuse the request if you find it. A mission chat or worker acts for its mission by default. Add `--session ID` with your own task ID for separate session work.
 
 1. Run `vapor work find upload.retry` for related open or closed requests you can see. You can also look up the exact pull request URL or the full commit ID. To start a request, run `vapor work start upload.retry "Prevent duplicate uploads" "Reproduce a lost reply"`. A key prevents duplicate starts by the same owner. Another owner can have independent work on the same topic. Use a lowercase key like a Field topic. Leave out credentials and private text.
 2. Use the returned ID and revision in each edit. For example, `vapor work wait 8 1 "Waiting for CI" "Test a second timeout"` names what can proceed independently. Use `vapor work progress 8 2 "Compare the results"` when the wait ends.
-3. Run `vapor work show 8` for blockers, required checks, and the latest 32 edits. Add the oldest revision you read to see earlier edits, as in `vapor work show 8 12`. Add `--json` for scripts. After a lost reply, repeat the same Vapor command from the same session. If the revision changed, read again before editing.
+3. Run `vapor work show 8` for blockers, required checks, and the latest 32 edits. Add the oldest revision you read to see earlier edits, as in `vapor work show 8 12`. Add `--json` for scripts. After a lost reply, check the original job for an upgrade claim. For other edits, repeat the same Vapor command from the same session. If the revision changed, read again before editing.
 
 When the person asks for a reviewed draft, append `--until reviewed` to `start`. Assign the review and stop with the draft. For passing pull request checks use `--until checks`. For a confirmed merge use `--until merged`. Both require an assigned review with a tracked URL. The latter also needs a merge commit from the forge for that reviewed head. Choose the stopping point at the start. A change in owner preserves it. A missing observation means you need to check the landing. Authorization to merge is separate.
 
@@ -112,11 +116,21 @@ Client-side timers and background loops stop when Vapor switches a session to an
 
 On macOS, Vapor can show a new question or permission in Needs you after six seconds without input in the foreground Rex session that asked. The screen must already be open. Only the person can choose an answer. The person can turn the switch off with `vapor settings focus-needs off`.
 
+## Follow an upgrade test
+
+Read `vapor work show ID` before proposing a test. Use `vapor work upgrade ID REV RUNNER FROM TO IMAGE PLAN` with a runner name and the four lowercase SHA-256 digests of the old build, new build, guest image, and test plan. Vapor tracks the job. A separate trusted runner must enforce those inputs and guest isolation.
+
+Only the person can run `vapor work authorize ID REV PUBLIC_KEY` from their terminal after verifying the runner’s Ed25519 public key independently. They can withdraw unused permission with `vapor work revoke ID REV`. A signed claim spends it once. If the reply is lost, query the runner by job ID. Never start another test on the strength of a status record. A transfer carries an outstanding job to its next owner. Check the receipt with `vapor work show ID`. A runner result leaves release permissions, reviews, and required Field replays unchanged.
+
+The source tree includes an adapter for runner operators. Read `python3 -IB scripts/run-work-upgrade.py --help` from a trusted checkout for the driver contract and recovery steps. The operator supplies a reviewed driver, a prepared guest image, and a separate signing key.
+
+Shepherd reports `stalled_upgrade` for a claimed test missing its result past the stale threshold and `expired_upgrade` for unused permission past its deadline. Check the current request. Never infer success or retry from a sweep. Run `vapor work --help` for the statement, claim, and receipt formats.
+
 ## Missions
 
 A mission is a piece of work that goes on until it is done. It has a brief, a log, a chat with the person, and workers. Vapor starts the workers and checks on the mission until its brief is met.
 
-- `vapor mission list` and `vapor mission show [<mission>]` read missions. In a mission's own session, leave the mission out. `[redacted]` in a log stands for a password, key, or token that Vapor left out.
+- `vapor mission list` and `vapor mission show [<mission>]` read missions. In a mission's own session, leave the mission out. After an edit takes effect or a mission resumes, the terminal shows the mission ID and status. `[redacted]` in a log stands for a password, key, or token that Vapor left out.
 - A mission can use subscription capacity after the session ends. `vapor mission create` defaults to the current folder. Use `-` for a brief on standard input. If the reply is lost, repeat the same command in the same session. Use a different `--key` only for an intentional second mission with the same brief and folder.
 - Before you leave a mission unattended, resolve the scope, permitted actions, evidence of success, report timing, and which exceptions need the person. Bundle missing decisions in the creation conversation. Run the creation command with `--preview`, verify access in the project, and test a representative read or check. The preview cannot prove future tool permissions. Reuse the same brief without `--preview` to start. Inspect the first result and fix setup problems while you have the context.
 - For scheduled work, use `--every 6h` and optionally `--next` with a future RFC3339 timestamp. Add `--judge` to check available evidence before spending a worker turn. Defaults are Sonnet or Sol at low effort. Choose with `--judge-model` and `--judge-effort`. For a workflow that outlives the session use `--github-run owner/repo#ID`, adding `--notify-only` for a report without a manager turn.
