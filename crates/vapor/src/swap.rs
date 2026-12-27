@@ -23584,14 +23584,17 @@ esac
         let mark = stage::capture_watermark(&rollout).unwrap();
 
         let idle_file = frame_file(&dir, "codex_idle", vapor_vt::samples::CODEX_IDLE);
-        let working_file = frame_file(&dir, "codex_working", vapor_vt::samples::CODEX_WORKING);
-        // Attempt 1 writes CODEX_IDLE (read #1 -> admitted), then >4 KiB of NUL padding
-        // plus CODEX_WORKING (read #2 -> held by READER_GATE / observed by ready_for_swap),
-        // deterministically failing CheckOriginalBeforeStop with replacement_missing.
+        let eof_ready = dir.join("attempt1-eof-ready");
+        // Attempt 1 prints CODEX_IDLE (read #1 -> held by READER_GATE until slave FDs close),
+        // closes all PTY FDs, creates `eof_ready`, and exits. Releasing 1 gate token lets
+        // admission read CODEX_IDLE while EOF is held behind the gate, so admission admits and
+        // CheckOriginalBeforeStop deterministically sees replacement_missing (exited + unread EOF).
         let s1 = format!(
-            "{MOCK_CLIENT_TIMEOUT}\n\
-             perl -e 'local $/; open my $i, \"<\", $ARGV[0] or die; open my $w, \"<\", $ARGV[1] or die; $|=1; print <$i>, (\"\\0\" x 4200), <$w>;' '{idle_file}' '{working_file}'\n\
-             while IFS= read -r _; do :; done"
+            "cat '{idle_file}'\n\
+             exec </dev/null >/dev/null 2>&1\n\
+             touch '{}'\n\
+             exit 0",
+            eof_ready.display()
         );
         let s2 =
             format!("{MOCK_CLIENT_TIMEOUT}\ncat '{idle_file}'\nwhile IFS= read -r _; do :; done");
@@ -23614,17 +23617,25 @@ esac
         config.admission_timeout = Duration::from_secs(5);
 
         let (open_gate, gate) = mpsc::channel::<()>();
-        // Permit read #1 (CODEX_IDLE) into admission; hold read #2 (padding + CODEX_WORKING)
-        // after reader_progress increments so CheckOriginalBeforeStop deterministically sees
-        // replacement_missing on Attempt 1.
-        open_gate.send(()).unwrap();
         READER_GATE.with(|slot| *slot.borrow_mut() = Some(gate));
+        let release_gate = Arc::new(Mutex::new(Some(open_gate)));
+        let releaser_gate = Arc::clone(&release_gate);
+        let eof_marker = eof_ready.clone();
+        let releaser = std::thread::spawn(move || {
+            let until = Instant::now() + Duration::from_secs(5);
+            while !eof_marker.exists() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if let Some(tx) = releaser_gate.lock().unwrap().as_ref() {
+                let _ = tx.send(());
+            }
+        });
 
         let seen_argvs: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
         let seen_cb = Arc::clone(&seen_argvs);
         let events: Arc<Mutex<Vec<PoolEvent>>> = Arc::new(Mutex::new(Vec::new()));
         let events_cb = Arc::clone(&events);
-        let gate_drop = Mutex::new(Some(open_gate));
+        let gate_drop = Arc::clone(&release_gate);
         let runner = PtySessionRunner::new(config, store)
             .with_event_callback(move |ev| {
                 if matches!(
@@ -23730,6 +23741,7 @@ esac
             "expected PreCommit rejection before anew retry: {recorded:?}"
         );
         active.kill_and_reap();
+        let _ = releaser.join();
         let _ = fs::remove_dir_all(&dir);
     }
 
