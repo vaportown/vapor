@@ -182,6 +182,7 @@ USAGE:
   vapor shepherd sweep [--since 7d] [--stale 30m] [--dir <folder>] [--no-missions] [--json]
       Sweep sessions, Rex panes, worktrees, pull requests, and landings for lost or unmerged work.
   vapor bug [--json]                      Print a link to a GitHub issue draft
+  vapor presence network [--json]         Check the local network route
   vapor doctor [--json]                   Check services, logins, and settings files
   vapor doctor codex [--json]              Check for the Codex helper without running it
   vapor telemetry [status | enable | disable | reset]

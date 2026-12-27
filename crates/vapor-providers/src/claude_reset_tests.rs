@@ -474,7 +474,7 @@ fn a_slow_profile_never_spends_another_members_reset() {
         visit.login = "claude:b";
         visit.claim(&scene.journal(), None, ClaimRequester::Unattended, None)
     };
-    assert_eq!(claim(&browser), Err(NOT_LOADED));
+    assert_eq!(claim(&browser), Err(Problem::NotLoaded));
     assert_eq!(browser.log(), ["account claude:b"]);
     assert!(!scene.journal().exists());
 
@@ -662,10 +662,10 @@ fn an_incomplete_account_page_is_no_sign_out() {
         let (scene, mut browser) = (Scene::new(), Fake::new(&[ROW]));
         browser.profiles = vec![("claude:b", Some(org))];
         let visit = scene.visit(&browser, now());
-        assert_eq!(visit.look(), Err(NOT_LOADED));
+        assert_eq!(visit.look(), Err(Problem::NotLoaded));
         assert_eq!(
             scene.claim(&browser, now(), ClaimRequester::Unattended),
-            Err(NOT_LOADED)
+            Err(Problem::NotLoaded)
         );
         // Vapor asks this profile again each time.
         assert_eq!(browser.log(), ["account claude:b", "account claude:b"]);
@@ -677,9 +677,9 @@ fn a_usage_page_without_the_list_is_still_loading() {
     let (scene, mut browser) = (Scene::new(), Fake::new(&[CARD, ROW]));
     browser.changed = true;
     let look = scene.visit(&browser, now()).look();
-    assert_eq!(look, Err(NOT_LOADED));
+    assert_eq!(look, Err(Problem::NotLoaded));
     let claimed = scene.claim(&browser, now(), ClaimRequester::Unattended);
-    assert_eq!(claimed, Err(NOT_LOADED));
+    assert_eq!(claimed, Err(Problem::NotLoaded));
     assert!(!browser.log().iter().any(|did| did.starts_with("press")));
     assert!(!scene.journal().exists(), "nothing was tried");
 }

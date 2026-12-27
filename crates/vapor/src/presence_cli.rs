@@ -1,16 +1,21 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! `vapor presence` and `vapor attention`. Vapor doesn't watch whether the person is free,
-//! and keeps no line for their attention. Both commands stay for one release, because agents
-//! in running sessions were told to run them before they interrupt the person. They answer
-//! at once and never ask the daemon.
+//! Network presence comes from this machine's daemon. Older commands
+//! about the person's availability answer immediately without a request.
 
+use crate::client::VaporClient;
 use serde_json::{Value, json};
+use std::time::Duration;
+use vapor_proto::network::{CODEX_ROUTE, ROUTE, Reading, State};
 
-const PRESENCE_HELP: &str =
-    "Vapor can't tell whether the person is free, so the state is always unknown. Ask them
-in the usual way.
+const PRESENCE_HELP: &str = "Check whether this machine has a network route.
+
+  vapor presence network [--json]
+
+Use `--json` for the last return from offline, in Unix seconds.
+
+The person's availability is always unknown. Ask them in the usual way.
 
   vapor presence [--json]
   vapor presence wait [--json]
@@ -26,6 +31,48 @@ const ATTENTION_HELP: &str =
 
 /// The exit code of `wait`, because waiting would not help.
 const UNKNOWN: i32 = 3;
+
+pub(crate) async fn network(args: &[String]) -> Result<i32, String> {
+    if matches!(args, [arg] if matches!(arg.as_str(), "--help" | "-h")) {
+        println!("{PRESENCE_HELP}");
+        return Ok(0);
+    }
+    if !args.is_empty() && args != ["--json"] {
+        return Err("Use `vapor presence network [--json]`.".into());
+    }
+    let client = VaporClient::local_from_env()?;
+    let (status, body) = client.v2_get(ROUTE, Duration::from_secs(3)).await?;
+    if status != 200 {
+        return Err(format!(
+            "The local service returned HTTP {status} for network presence. Run `vapor doctor`."
+        ));
+    }
+    let reading: Reading = serde_json::from_slice(&body)
+        .map_err(|_| "Vapor couldn't read network presence. Run `vapor doctor`.")?;
+    if args.is_empty() {
+        println!("{}", reading.state.as_str());
+    } else {
+        println!("{}", json!(reading));
+    }
+    Ok(0)
+}
+
+/// The authenticated check is separate from the route reading. An older
+/// or unreachable daemon never authorizes a key.
+pub(crate) async fn codex(client: &VaporClient) -> State {
+    let Ok((200, body)) = crate::shared::send_authenticated(
+        client,
+        "POST",
+        CODEX_ROUTE,
+        Some(b"{}"),
+        Duration::from_secs(6),
+    )
+    .await
+    else {
+        return State::Unknown;
+    };
+    serde_json::from_slice(&body).unwrap_or_default()
+}
 
 /// Runs `vapor presence ...` or `vapor attention ...`, and returns the exit code.
 pub fn run(command: &str, args: &[String]) -> i32 {
@@ -92,6 +139,16 @@ fn answer(command: &str, args: &[String]) -> (String, i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn network_rejects_unknown_options_before_consulting_the_daemon() {
+        assert!(
+            network(&["--host".into(), "example.invalid".into()])
+                .await
+                .is_err()
+        );
+        assert_eq!(network(&["--help".into()]).await.unwrap(), 0);
+    }
 
     fn run(line: &str) -> (String, i32) {
         let words: Vec<String> = line.split(' ').map(str::to_owned).collect();

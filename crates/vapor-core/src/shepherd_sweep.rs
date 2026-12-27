@@ -53,6 +53,7 @@ pub struct SessionFact {
     pub canonical_worktree: Option<String>,
     pub folder_missing: bool,
     pub state: TaskState,
+    pub waiting_for_network: bool,
     pub ended_reason: Option<SessionEndKind>,
     pub exit_code: Option<i32>,
     pub cut_off: bool,
@@ -168,6 +169,7 @@ pub struct SweepInput {
     pub exclude_session: Option<String>,
     pub include_missions: bool,
     pub rex_status: SweepRexStatus,
+    pub network: vapor_proto::network::Reading,
     pub sessions: Vec<SessionFact>,
     pub worktrees: Vec<WorktreeFact>,
     pub prs: Vec<PrFact>,
@@ -618,6 +620,7 @@ pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
         .collect();
 
     let mut sessions_scanned = 0usize;
+    let mut network_waits = Vec::new();
     let mut active_healthy = 0usize;
     let mut superseded_skipped = 0usize;
 
@@ -744,6 +747,13 @@ pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
                 });
             }
             Some(LiveHealth::Healthy) => {
+                // A live wait can outlast the outage. Report the client and host
+                // independently, even before the ordinary stall threshold.
+                if s.state == TaskState::Working && s.waiting_for_network && !s.is_shepherd_session
+                {
+                    network_waits.push(sanitize(&s.id, 120));
+                    continue;
+                }
                 let working_stall = input.stale_after_secs.saturating_mul(4);
                 let idle_or_waiting_stale =
                     input.stale_after_secs > 0 && state_age >= input.stale_after_secs;
@@ -1240,6 +1250,8 @@ pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
         since_secs: input.since_secs,
         stale_after_secs: input.stale_after_secs,
         rex_status: input.rex_status,
+        network: input.network,
+        network_waits,
         summary: SweepSummary {
             sessions_scanned,
             active_healthy,
@@ -1313,6 +1325,7 @@ mod tests {
             exclude_session: None,
             include_missions: true,
             rex_status: SweepRexStatus::Connected { panes: 2 },
+            network: Default::default(),
             sessions: Vec::new(),
             worktrees: Vec::new(),
             prs: Vec::new(),
@@ -1372,6 +1385,7 @@ mod tests {
             canonical_worktree: Some("/repo".into()),
             folder_missing: false,
             state,
+            waiting_for_network: false,
             ended_reason: None,
             exit_code: None,
             cut_off: false,
@@ -1396,6 +1410,47 @@ mod tests {
             is_shepherd_session: false,
             in_scope: true,
         }
+    }
+
+    // [shepherd.disk]
+    #[test]
+    fn network_waits_respect_scope_and_take_the_place_of_generic_stalls() {
+        let mut input = base_input();
+        input.exclude_session = Some("vapor-self".into());
+        input.include_missions = false;
+        input.network = vapor_proto::network::Reading {
+            state: vapor_proto::network::State::Online,
+            since_secs: input.now_secs - 5,
+            sampled_at_secs: input.now_secs,
+            last_online_secs: Some(input.now_secs - 5),
+        };
+        let waiting = |id| {
+            let mut s = session(id, TaskState::Working);
+            s.waiting_for_network = true;
+            s
+        };
+        let mut old = waiting("old");
+        old.updated_at_secs = 90_000;
+        let mut mission = waiting("mission");
+        mission.mission_id = Some("m1".into());
+        let mut elsewhere = waiting("elsewhere");
+        elsewhere.in_scope = false;
+        let mut gone = waiting("gone");
+        gone.pid_alive = Some(false);
+        input.sessions = vec![
+            old,
+            mission,
+            elsewhere,
+            gone,
+            waiting("fresh"),
+            waiting("self"),
+        ];
+        let report = evaluate_session_sweep(&input);
+        assert_eq!(report.network, input.network);
+        assert_eq!(report.network_waits, ["fresh", "old"]);
+        assert_eq!(report.summary.active_healthy, 0);
+        assert_eq!(report.findings.len(), 1);
+        assert_eq!(report.findings[0].kind, SweepKind::OrphanedLiveProcess);
     }
 
     fn dirty_wt(root: &str) -> WorktreeFact {

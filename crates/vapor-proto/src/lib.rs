@@ -16,6 +16,7 @@ pub use login::{FIRST_LOGIN, NATIVE_LOGIN, SHARING, Sharing, login_address, logi
 pub mod messaging_shepherd;
 pub mod missions;
 pub mod monitors;
+pub mod network;
 pub mod pool_governor;
 pub mod selection_effects;
 pub mod session_approval;
@@ -885,6 +886,7 @@ pub enum LiveActivity {
     RunningCommands,
     Searching,
     CallingTools,
+    WaitingForNetwork,
     Compacting,
     Switching,
 }
@@ -900,6 +902,7 @@ impl LiveActivity {
             Self::RunningCommands => "Running commands",
             Self::Searching => "Searching",
             Self::CallingTools => "Calling tools",
+            Self::WaitingForNetwork => "Waiting for network",
             Self::Compacting => "Compacting the conversation",
             Self::Switching => SWITCHING_LOGIN,
         }

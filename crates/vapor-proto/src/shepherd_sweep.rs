@@ -614,6 +614,12 @@ pub struct SessionSweepReport {
     pub since_secs: u64,
     pub stale_after_secs: u64,
     pub rex_status: SweepRexStatus,
+    /// Host connectivity at the start of the sweep.
+    #[serde(default)]
+    pub network: crate::network::Reading,
+    /// Live Codex sessions reporting a network wait, even if the host is back online.
+    #[serde(default)]
+    pub network_waits: Vec<String>,
     pub summary: SweepSummary,
     pub findings: Vec<SweepFinding>,
     pub unknowns: Vec<SweepUnknown>,
@@ -640,6 +646,13 @@ mod tests {
             since_secs: DEFAULT_SWEEP_SINCE_SECS,
             stale_after_secs: DEFAULT_SWEEP_STALE_SECS,
             rex_status: SweepRexStatus::Connected { panes: 3 },
+            network: crate::network::Reading {
+                state: crate::network::State::Offline,
+                since_secs: 1_699_999_995,
+                sampled_at_secs: 1_700_000_000,
+                last_online_secs: None,
+            },
+            network_waits: vec!["task-2".into()],
             summary: SweepSummary {
                 sessions_scanned: 4,
                 active_healthy: 2,
@@ -680,6 +693,14 @@ mod tests {
         let encoded = serde_json::to_string(&report).unwrap();
         let decoded: SessionSweepReport = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, report);
+
+        let mut older = serde_json::to_value(report).unwrap();
+        let fields = older.as_object_mut().unwrap();
+        fields.remove("network");
+        fields.remove("network_waits");
+        let decoded: SessionSweepReport = serde_json::from_value(older).unwrap();
+        assert_eq!(decoded.network.state, crate::network::State::Unknown);
+        assert!(decoded.network_waits.is_empty());
     }
 
     #[test]

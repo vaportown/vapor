@@ -45,6 +45,7 @@ struct Account {
     changed: bool,
     disabled: bool,
     presses: usize,
+    visits: usize,
 }
 
 struct Browser {
@@ -80,6 +81,7 @@ impl BrowserTransport for Browser {
     }
 
     fn open_tab(&self, url: &str, _: &str, _: Instant) -> Result<String, String> {
+        lock(&self.account).visits += 1;
         Ok(url.into())
     }
 
@@ -166,6 +168,7 @@ impl Scene {
             changed: false,
             disabled: false,
             presses: 0,
+            visits: 0,
         }));
         let (page, meter) = (Arc::clone(&account), Arc::clone(&account));
         *lock(&state.resets().stand_in) = Some(StandIn {
@@ -536,10 +539,12 @@ async fn an_unpressed_offer_gets_another_look_before_it_expires() {
         let start = DaemonState::now_secs();
         scene.pass().await;
         let notes = scene.state.resets();
-        let retry = notes.seen(&scene.id).look;
-        if disabled {
-            assert!(scene.items().is_empty());
+        assert!(scene.items().is_empty());
+        if !disabled {
+            scene.pass().await;
+            assert_eq!(scene.items().len(), 1);
         }
+        let retry = notes.seen(&scene.id).look;
         assert!((start + 900..=DaemonState::now_secs() + 900).contains(&retry));
         scene.change(|account| {
             account.disabled = false;
@@ -567,19 +572,12 @@ async fn a_slow_page_at_the_limit_gets_another_look_soon() {
         account.used = BasisPoints::FULL;
         account.changed = true;
     });
-    let start = DaemonState::now_secs();
     scene.state.note_login_limit(&scene.id).await;
     scene.rest().await;
-    let notes = scene.state.resets();
-    let retry = notes.seen(&scene.id).look;
-    assert_eq!(scene.presses(), 0);
-    assert!((start + 900..=DaemonState::now_secs() + 900).contains(&retry));
+    assert_eq!((scene.presses(), scene.items()), (0, vec![]));
 
     scene.change(|account| account.changed = false);
     scene.read(1).await;
-    scene.pass().await;
-    assert_eq!(scene.presses(), 0);
-    notes.note(&scene.id, |seen| seen.look = 0);
     scene.pass().await;
     scene.rest().await;
     assert_eq!(
@@ -770,14 +768,111 @@ async fn an_unfamiliar_button_gets_one_more_look_at_the_last_call() {
     assert_eq!((scene.items(), scene.presses()), (vec![], 1));
 }
 
+// [limit.claim] A missed read is safe to repeat. A press with no reply is not.
+#[tokio::test(start_paused = true)]
+async fn a_missed_usage_page_gets_one_quiet_retry() {
+    let scene = Scene::new(9_900).await;
+    scene.change(|account| account.changed = true);
+    scene.pass().await;
+    assert_eq!((scene.presses(), scene.items()), (0, vec![]));
+    assert!(!scene.state.reset_journal().exists());
+    scene.change(|account| account.changed = false);
+    scene.pass().await;
+    scene.rest().await;
+    assert_eq!((scene.presses(), scene.items()), (1, vec![]));
+}
+
+// [limit.claim] Each look succeeds, but both visits to claim fail before the press.
+#[tokio::test(start_paused = true)]
+async fn the_second_failed_claim_page_needs_the_person() {
+    let scene = Scene::new(9_900).await;
+    let account = Arc::clone(&scene.account);
+    // The first read finds the offer and the second checks the week before pressing.
+    scene.change(|account| account.changed = true);
+    lock(&scene.state.resets().stand_in)
+        .as_mut()
+        .unwrap()
+        .reading = Arc::new(move || {
+        let mut account = lock(&account);
+        account.changed = !account.changed;
+        (ORG.into(), reading(&account))
+    });
+    scene.pass().await;
+    assert_eq!((scene.presses(), scene.items().len()), (0, 0));
+    scene.pass().await;
+    assert_eq!((scene.presses(), scene.items().len()), (0, 1));
+    assert!(!scene.state.reset_journal().exists());
+}
+
+// [limit.claim] Going offline must not open more tabs or turn one missed read into a request.
+#[tokio::test(start_paused = true)]
+async fn the_usage_page_waits_until_the_network_returns() {
+    let scene = Scene::new(9_900).await;
+    let network = scene.state.network();
+    network.set_route(State::Offline);
+    scene.pass().await;
+    assert_eq!(lock(&scene.account).visits, 0);
+
+    network.set_route(State::Unknown);
+    scene.change(|account| account.changed = true);
+    scene.pass().await;
+    let visits = lock(&scene.account).visits;
+    assert!(visits > 0);
+    network.set_route(State::Offline);
+    scene.change(|account| account.changed = false);
+    for _ in 0..2 {
+        scene.pass_after(TRY_AGAIN).await;
+        assert_eq!(lock(&scene.account).visits, visits);
+        assert_eq!((scene.presses(), scene.items()), (0, vec![]));
+    }
+    network.set_route(State::Online);
+    scene.pass().await;
+    scene.rest().await;
+    assert_eq!((scene.presses(), scene.items()), (1, vec![]));
+}
+
+// [limit.claim] A session can ask about a known offer while the computer is offline.
+#[tokio::test(start_paused = true)]
+async fn a_known_offer_waits_for_a_connection_without_losing_the_persons_choice() {
+    let scene = Scene::new(9_800).await;
+    scene.pass().await;
+    let visits = lock(&scene.account).visits;
+    scene.change(|account| account.used = BasisPoints::FULL);
+    scene.state.network().set_route(State::Offline);
+    let answer = scene
+        .state
+        .claim_reset(&scene.id, ClaimRequester::Unattended)
+        .await
+        .unwrap();
+    assert_eq!(answer.status, ClaimResetStatus::Unavailable);
+    assert_eq!(lock(&scene.account).visits, visits);
+    scene.turn_off_claims().await;
+    scene.read(1).await;
+    scene.state.network().set_route(State::Online);
+    scene.pass().await;
+    assert_eq!((scene.presses(), scene.items().len()), (0, 1));
+    assert!(scene.items()[0].0.contains("Automatic claims are off"));
+    scene.change(|account| account.changed = true);
+    scene.state.resets().look_again();
+    let request = scene.items();
+    scene.pass().await;
+    assert_eq!(scene.items(), request);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_page_that_vapor_cant_read_matters_only_at_the_limit() {
     let scene = Scene::new(9_800).await;
+    scene.state.network().set_route(State::Online);
     scene.change(|account| account.changed = true);
+    scene.pass().await;
     scene.pass().await;
     assert_eq!(scene.items(), vec![]);
     scene.change(|account| account.used = BasisPoints(9_900));
     scene.read(1).await;
+    scene.state.network().set_route(State::Offline);
+    scene.pass().await;
+    assert_eq!(scene.items(), vec![]);
+    scene.state.network().set_route(State::Online);
     let words = format!(
         "Claude work@example.test may have a free reset\nClaude's usage page didn't load. \
          Look at {USAGE_PAGE}."
@@ -791,6 +886,7 @@ async fn a_page_that_vapor_cant_read_matters_only_at_the_limit() {
     scene.pass().await;
     assert_eq!(scene.items(), vec![]);
     lock(&scene.state.resets().logins).clear();
+    scene.pass().await;
     scene.pass().await;
     assert_eq!(scene.items(), vec![]);
 }
