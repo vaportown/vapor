@@ -949,15 +949,14 @@ impl VaporStore {
         &self,
         work: impl FnOnce(&SqliteConn) -> Result<T, String>,
     ) -> Result<T, String> {
-        work(&self.inner.lock().unwrap_or_else(|e| e.into_inner()).conn)
+        self.read(|conn| conn.with_snapshot(work))
     }
 
     fn write_missions<T>(
         &self,
         work: impl FnOnce(&SqliteConn) -> Result<T, String>,
     ) -> Result<T, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.conn.with_tx(work)
+        self.write_tx(work)
     }
 
     /// Looks up a start by its original key, even if the folder has since moved.

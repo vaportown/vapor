@@ -201,8 +201,7 @@ pub(crate) fn get_inbox_meta(
 impl VaporStore {
     /// Reads messaging v2 metadata for one inbox message id, if stored.
     pub fn inbox_meta_get(&self, message_id: &str) -> Result<Option<InboxMessageMeta>, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        get_inbox_meta(&guard.conn, message_id)
+        self.read(|conn| get_inbox_meta(conn, message_id))
     }
 
     /// Finds the original message metadata for a `correlation_id` (earliest row)
@@ -211,17 +210,17 @@ impl VaporStore {
         &self,
         correlation_id: &str,
     ) -> Result<Option<InboxMessageMeta>, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let conn = &guard.conn;
-        let rows = conn.query(
-            "SELECT message_id, from_session, correlation_id, delivery_mode, expects_reply, reply_to_id, created
-             FROM session_inbox_meta
-             WHERE correlation_id = ?1 AND reply_to_id IS NULL
-             ORDER BY created ASC
-             LIMIT 1",
-            &[SqlVal::Text(correlation_id.to_owned())],
-        )?;
-        Ok(rows.first().map(parse_meta_row))
+        self.read(|conn| {
+            let rows = conn.query(
+                "SELECT message_id, from_session, correlation_id, delivery_mode, expects_reply, reply_to_id, created
+                 FROM session_inbox_meta
+                 WHERE correlation_id = ?1 AND reply_to_id IS NULL
+                 ORDER BY created ASC
+                 LIMIT 1",
+                &[SqlVal::Text(correlation_id.to_owned())],
+            )?;
+            Ok(rows.first().map(parse_meta_row))
+        })
     }
 
     /// Inserts or updates a tracked pull/merge request for `(host, forge, forge_host, repo, pr)`
@@ -231,7 +230,7 @@ impl VaporStore {
         host: &str,
         record: &TrackedPrRecord,
     ) -> Result<TrackedPrRecord, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.lock();
         let conn = &guard.conn;
         let repo = record.repo.to_ascii_lowercase();
         let forge_str = record.forge.as_str().to_owned();
@@ -287,6 +286,7 @@ impl VaporStore {
                 &format!("SELECT {TRACKED_PR_COLS} FROM tracked_prs WHERE id = ?1 LIMIT 1"),
                 &[SqlVal::Text(current.id)],
             )?;
+            self.record_commit();
             return updated
                 .first()
                 .map(parse_tracked_pr_row)
@@ -331,6 +331,7 @@ impl VaporStore {
             &format!("SELECT {TRACKED_PR_COLS} FROM tracked_prs WHERE id = ?1 LIMIT 1"),
             &[SqlVal::Text(record.id.clone())],
         )?;
+        self.record_commit();
         inserted
             .first()
             .map(parse_tracked_pr_row)
@@ -344,7 +345,7 @@ impl VaporStore {
         host: &str,
         record: &TrackedPrRecord,
     ) -> Result<bool, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.lock();
         let conn = &guard.conn;
         let repo = record.repo.to_ascii_lowercase();
         let forge_str = record.forge.as_str().to_owned();
@@ -390,12 +391,13 @@ impl VaporStore {
                 SqlVal::Int(i64::try_from(record.updated_at_secs).unwrap_or(i64::MAX)),
             ],
         )?;
+        self.record_commit();
         Ok(inserted > 0)
     }
 
     /// Saves the updated sweep state of an existing tracked pull request by `id`.
     pub fn tracked_pr_save(&self, record: &TrackedPrRecord) -> Result<(), String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.lock();
         let conn = &guard.conn;
         let followup_json = record
             .followup
@@ -426,6 +428,7 @@ impl VaporStore {
                 SqlVal::Int(i64::try_from(record.updated_at_secs).unwrap_or(i64::MAX)),
             ],
         )?;
+        self.record_commit();
         Ok(())
     }
 
@@ -435,28 +438,28 @@ impl VaporStore {
         host: &str,
         limit: usize,
     ) -> Result<Vec<TrackedPrRecord>, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let conn = &guard.conn;
-        let rows = conn.query(
-            &format!(
-                "SELECT {TRACKED_PR_COLS} FROM tracked_prs
-                 WHERE host = ?1
-                 ORDER BY updated_at_secs DESC, created_at_secs DESC
-                 LIMIT ?2"
-            ),
-            &[
-                SqlVal::Text(host.to_owned()),
-                SqlVal::Int(i64::try_from(limit).unwrap_or(200)),
-            ],
-        )?;
-        Ok(rows.iter().map(parse_tracked_pr_row).collect())
+        self.read(|conn| {
+            let rows = conn.query(
+                &format!(
+                    "SELECT {TRACKED_PR_COLS} FROM tracked_prs
+                     WHERE host = ?1
+                     ORDER BY updated_at_secs DESC, created_at_secs DESC
+                     LIMIT ?2"
+                ),
+                &[
+                    SqlVal::Text(host.to_owned()),
+                    SqlVal::Int(i64::try_from(limit).unwrap_or(200)),
+                ],
+            )?;
+            Ok(rows.iter().map(parse_tracked_pr_row).collect())
+        })
     }
 
     /// Deletes a tracked change request by `id`, full `url`, `group/project!number`
     /// (GitLab), or unambiguous `repo#number` for `host`.
     /// Returns `true` if a row was removed.
     pub fn tracked_pr_delete(&self, host: &str, id_or_ref: &str) -> Result<bool, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.lock();
         let conn = &guard.conn;
         let removed = conn.execute(
             "DELETE FROM tracked_prs WHERE host = ?1 AND (id = ?2 OR url = ?2)",
@@ -466,6 +469,7 @@ impl VaporStore {
             ],
         )?;
         if removed > 0 {
+            self.record_commit();
             return Ok(true);
         }
         if let Some((repo, num)) = id_or_ref.rsplit_once('!')
@@ -493,6 +497,9 @@ impl VaporStore {
                         SqlVal::Text(row.get_string(0)),
                     ],
                 )?;
+                if by_id > 0 {
+                    self.record_commit();
+                }
                 return Ok(by_id > 0);
             }
             return Ok(false);
@@ -541,6 +548,9 @@ impl VaporStore {
                         SqlVal::Text(row.get_string(0)),
                     ],
                 )?;
+                if by_id > 0 {
+                    self.record_commit();
+                }
                 return Ok(by_id > 0);
             }
         }
@@ -555,7 +565,7 @@ impl VaporStore {
         packet: &RevivalPacket,
         now: u64,
     ) -> Result<bool, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.lock();
         let conn = &guard.conn;
         let event_key = if packet.event_key.is_empty() {
             format!("revival/{}/{}/{}", packet.repo, packet.pr, now)
@@ -577,32 +587,33 @@ impl VaporStore {
                 SqlVal::Int(i64::try_from(now).unwrap_or(i64::MAX)),
             ],
         )?;
+        self.record_commit();
         Ok(inserted > 0)
     }
 
     /// Lists unacknowledged [`RevivalPacket`]s for `host`, oldest first.
     pub fn pr_revivals_list(&self, host: &str, limit: usize) -> Result<Vec<RevivalPacket>, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let conn = &guard.conn;
-        let rows = conn.query(
-            "SELECT packet_json FROM pr_revivals
-             WHERE host = ?1 AND acked_at_secs IS NULL
-             ORDER BY created_at_secs ASC
-             LIMIT ?2",
-            &[
-                SqlVal::Text(host.to_owned()),
-                SqlVal::Int(i64::try_from(limit).unwrap_or(200)),
-            ],
-        )?;
-        Ok(rows
-            .iter()
-            .filter_map(|row| serde_json::from_str::<RevivalPacket>(&row.get_string(0)).ok())
-            .collect())
+        self.read(|conn| {
+            let rows = conn.query(
+                "SELECT packet_json FROM pr_revivals
+                 WHERE host = ?1 AND acked_at_secs IS NULL
+                 ORDER BY created_at_secs ASC
+                 LIMIT ?2",
+                &[
+                    SqlVal::Text(host.to_owned()),
+                    SqlVal::Int(i64::try_from(limit).unwrap_or(200)),
+                ],
+            )?;
+            Ok(rows
+                .iter()
+                .filter_map(|row| serde_json::from_str::<RevivalPacket>(&row.get_string(0)).ok())
+                .collect())
+        })
     }
 
     /// Marks a persisted [`RevivalPacket`] acknowledged by `event_key`.
     pub fn pr_revival_ack(&self, host: &str, event_key: &str, now: u64) -> Result<bool, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.lock();
         let conn = &guard.conn;
         let updated = conn.execute(
             "UPDATE pr_revivals SET acked_at_secs = ?3
@@ -613,6 +624,7 @@ impl VaporStore {
                 SqlVal::Int(i64::try_from(now).unwrap_or(i64::MAX)),
             ],
         )?;
+        self.record_commit();
         Ok(updated > 0)
     }
 }

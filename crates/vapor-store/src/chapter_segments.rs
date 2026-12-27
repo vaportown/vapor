@@ -129,9 +129,8 @@ impl VaporStore {
         {
             return Ok(());
         }
-        let guard = self.inner.lock().map_err(|_| "chapter store unavailable")?;
-        let device = guard.clock.device_hex16();
-        guard.conn.with_tx(|db| {
+        let device = self.device_hex16();
+        self.write_tx(|db| {
             let Some(current) = get_task_locked(db, &task.id)? else {
                 return Ok(());
             };
@@ -193,59 +192,67 @@ impl VaporStore {
         wrapper: &str,
         sid: &str,
     ) -> Result<Vec<String>, String> {
-        let guard = self.inner.lock().map_err(|_| "chapter store unavailable")?;
-        let db = &guard.conn;
-        if !has_table(db)? {
-            return Ok(vec![]);
-        }
-        let Some(stamp) = receipt(db, host, task)? else {
-            return Ok(vec![]);
-        };
-        if stamp.trail != sid || stamp.earlier.is_empty() {
-            return Ok(vec![]);
-        }
-        let Some(current) = get_task_locked(db, task)? else {
-            return Ok(vec![]);
-        };
-        let Some((account, native)) = identity(host, &current) else {
-            return Ok(vec![]);
-        };
-        if account != stamp.account
-            || native != stamp.native
-            || scope(&current)? != stamp.scope
-            || current.session_id.as_ref().is_none_or(|id| id.0 != wrapper)
-            || chapter_binding_from(db, guard.clock.device_hex16(), host, task)?.is_none()
-        {
-            return Ok(vec![]);
-        }
-        Ok(stamp.earlier)
+        let device = self.device_hex16();
+        self.read(|conn| {
+            conn.with_snapshot(|db| {
+                if !has_table(db)? {
+                    return Ok(vec![]);
+                }
+                let Some(stamp) = receipt(db, host, task)? else {
+                    return Ok(vec![]);
+                };
+                if stamp.trail != sid || stamp.earlier.is_empty() {
+                    return Ok(vec![]);
+                }
+                let Some(current) = get_task_locked(db, task)? else {
+                    return Ok(vec![]);
+                };
+                let Some((account, native)) = identity(host, &current) else {
+                    return Ok(vec![]);
+                };
+                if account != stamp.account
+                    || native != stamp.native
+                    || scope(&current)? != stamp.scope
+                    || current.session_id.as_ref().is_none_or(|id| id.0 != wrapper)
+                    || chapter_binding_from(db, device, host, task)?.is_none()
+                {
+                    return Ok(vec![]);
+                }
+                Ok(stamp.earlier)
+            })
+        })
     }
 
     /// The sessions that had this conversation until they went on in another client. What came
     /// before `/clear` or `/new` is complete, so a session that only did that isn't one.
     pub fn sessions_that_left(&self, host: &str, sid: &str) -> Result<Vec<String>, String> {
-        let guard = self.inner.lock().map_err(|_| "chapter store unavailable")?;
-        let db = &guard.conn;
-        if !valid_trail_id(sid) || !has_table(db)? {
+        if !valid_trail_id(sid) {
             return Ok(vec![]);
         }
-        let rows = db.query_cached(
-            "SELECT task FROM _vapor_chapter_sources WHERE host=?1 AND instr(receipt,?2)>0",
-            &[host.into(), sid.into()],
-        )?;
-        let client = |id: &str| id.split_once(':').map(|(client, _)| client.to_owned());
-        let mut left = Vec::new();
-        for task in rows.iter().map(|row| row.get_string(0)) {
-            let Some(stamp) = receipt(db, host, &task)? else {
-                continue;
-            };
-            let all = stamp.earlier.iter().chain([&stamp.trail]);
-            let mut since = all.skip_while(|id| *id != sid);
-            if since.any(|id| client(id) != client(sid)) {
-                left.push(task);
-            }
-        }
-        Ok(left)
+        self.read(|conn| {
+            conn.with_snapshot(|db| {
+                if !has_table(db)? {
+                    return Ok(vec![]);
+                }
+                let rows = db.query_cached(
+                    "SELECT task FROM _vapor_chapter_sources WHERE host=?1 AND instr(receipt,?2)>0",
+                    &[host.into(), sid.into()],
+                )?;
+                let client = |id: &str| id.split_once(':').map(|(client, _)| client.to_owned());
+                let mut left = Vec::new();
+                for task in rows.iter().map(|row| row.get_string(0)) {
+                    let Some(stamp) = receipt(db, host, &task)? else {
+                        continue;
+                    };
+                    let all = stamp.earlier.iter().chain([&stamp.trail]);
+                    let mut since = all.skip_while(|id| *id != sid);
+                    if since.any(|id| client(id) != client(sid)) {
+                        left.push(task);
+                    }
+                }
+                Ok(left)
+            })
+        })
     }
 }
 

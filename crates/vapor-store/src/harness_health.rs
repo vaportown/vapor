@@ -45,7 +45,7 @@ impl VaporStore {
         event: &HarnessHealthEvent,
         prune_now_secs: u64,
     ) -> Result<(), String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.lock();
         guard.conn.execute(
             "INSERT INTO harness_health_events (account_id, provider, recorded_at_secs, kind, value)
              VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -64,6 +64,7 @@ impl VaporStore {
                 &[SqlVal::from(prune_before)],
             );
         }
+        self.record_commit();
         Ok(())
     }
 
@@ -77,18 +78,19 @@ impl VaporStore {
         &self,
         since_secs: u64,
     ) -> Result<Vec<HarnessHealthEvent>, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let rows = guard.conn.query(
-            "SELECT account_id, provider, recorded_at_secs, kind, value
-             FROM harness_health_events
-             WHERE recorded_at_secs >= ?1
-             ORDER BY recorded_at_secs DESC, id DESC
-             LIMIT ?2",
-            &[
-                SqlVal::from(since_secs),
-                SqlVal::from(MAX_HEALTH_EVENTS_PER_QUERY as i64),
-            ],
-        )?;
+        let rows = self.read(|conn| {
+            conn.query(
+                "SELECT account_id, provider, recorded_at_secs, kind, value
+                 FROM harness_health_events
+                 WHERE recorded_at_secs >= ?1
+                 ORDER BY recorded_at_secs DESC, id DESC
+                 LIMIT ?2",
+                &[
+                    SqlVal::from(since_secs),
+                    SqlVal::from(MAX_HEALTH_EVENTS_PER_QUERY as i64),
+                ],
+            )
+        })?;
         let mut events: Vec<HarnessHealthEvent> = rows.iter().filter_map(row_to_event).collect();
         events.reverse();
         Ok(events)
@@ -100,19 +102,20 @@ impl VaporStore {
         account_id: &AccountId,
         since_secs: u64,
     ) -> Result<Vec<HarnessHealthEvent>, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let rows = guard.conn.query(
-            "SELECT account_id, provider, recorded_at_secs, kind, value
-             FROM harness_health_events
-             WHERE account_id = ?1 AND recorded_at_secs >= ?2
-             ORDER BY recorded_at_secs DESC, id DESC
-             LIMIT ?3",
-            &[
-                SqlVal::from(account_id.0.as_str()),
-                SqlVal::from(since_secs),
-                SqlVal::from(MAX_HEALTH_EVENTS_PER_QUERY as i64),
-            ],
-        )?;
+        let rows = self.read(|conn| {
+            conn.query(
+                "SELECT account_id, provider, recorded_at_secs, kind, value
+                 FROM harness_health_events
+                 WHERE account_id = ?1 AND recorded_at_secs >= ?2
+                 ORDER BY recorded_at_secs DESC, id DESC
+                 LIMIT ?3",
+                &[
+                    SqlVal::from(account_id.0.as_str()),
+                    SqlVal::from(since_secs),
+                    SqlVal::from(MAX_HEALTH_EVENTS_PER_QUERY as i64),
+                ],
+            )
+        })?;
         let mut events: Vec<HarnessHealthEvent> = rows.iter().filter_map(row_to_event).collect();
         events.reverse();
         Ok(events)
