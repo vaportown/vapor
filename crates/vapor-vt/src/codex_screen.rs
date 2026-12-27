@@ -467,15 +467,22 @@ fn wrapped_model_end(
 
     let anchored = ruled && next.is_some();
     let has_known_footer = next.is_some();
+    let previous = below[model].trim_end();
 
-    // A badge with extra text is not a truncated title, even if it ends in an ellipsis.
+    // Codex can break at either space in the badge or before its separator.
+    // A badge with extra text is never a truncated title.
     if cont.len() == 1 {
         let title = cont[0].strip_prefix(INDENT)?.trim_end();
-        if title.trim_start().starts_with("[default]") {
-            return (anchored
-                && title == "[default]"
-                && below[model].trim_end().ends_with(" · Main"))
-            .then_some(last);
+        if title.contains("[default]") {
+            match title {
+                "[default]" => return (anchored && previous.ends_with(" · Main")).then_some(last),
+                "Main [default]" => return (anchored && previous.ends_with(" ·")).then_some(last),
+                "· Main [default]" => {
+                    return (anchored && !previous.ends_with(" ·")).then_some(last);
+                }
+                _ if !title.ends_with(" · Main [default]") => return None,
+                _ => {}
+            }
         }
     }
 
@@ -492,10 +499,15 @@ fn wrapped_model_end(
     } else {
         cont
     };
-    for line in body_cont {
+    for (idx, line) in body_cont.iter().enumerate() {
         let text = line.strip_prefix(INDENT)?.trim_end();
+        let is_last_body = idx + 1 == body_cont.len();
+        let bad_default = text.contains("[default]")
+            && !(is_last_body
+                && !has_trailing_default_row
+                && (text == "· Main [default]" || text.ends_with(" · Main [default]")));
         if text.is_empty()
-            || text.trim_start().starts_with("[default]")
+            || bad_default
             || text.trim_start().starts_with(PROMPTS)
             || menu_option(text).is_some()
             || is_dialog_hint(text)
@@ -515,12 +527,28 @@ fn wrapped_model_end(
     let (_, after_model) = split_once_hint_sep(model_row)?;
     let after_model = after_model.trim();
 
+    // An unfocused side tab has no shortcut row. Its title can span two rows too.
+    // Require the title to repeat the question in that tab.
+    if !has_known_footer
+        && cont.len() == 1
+        && let Some((path, rest)) = split_once_hint_sep(after_model)
+    {
+        let path = path.trim();
+        let start = rest.trim();
+        if path.starts_with(['~', '/'])
+            && !start.contains(is_hint_separator)
+            && let Some(title) = cont[0].strip_prefix(INDENT).map(str::trim_end)
+            && repeats_side_question(through_editor, start, title)
+        {
+            return Some(last);
+        }
+    }
+
     enum Phase<'a> {
         InPath(&'a str),
         NeedTitle,
         InTitle,
     }
-    let mut title_start_on_model: Option<&str> = None;
     let mut phase = if let Some((path, rest)) = split_once_hint_sep(after_model) {
         let path = path.trim();
         let rest = rest.trim();
@@ -528,12 +556,10 @@ fn wrapped_model_end(
             return None;
         }
         if rest.is_empty() {
-            title_start_on_model = Some("");
             Phase::NeedTitle
         } else if rest.contains(is_hint_separator) || matches!(rest, "Main" | "Side" | "Agent") {
             return None;
         } else {
-            title_start_on_model = Some(rest);
             Phase::InTitle
         }
     } else {
@@ -543,7 +569,7 @@ fn wrapped_model_end(
         Phase::InPath(after_model)
     };
 
-    let mut prev_line = below[model].trim_end();
+    let mut prev_line = previous;
     let mut all_breaks_wrapped = columns.is_some();
     let mut ended_with_main_badge = false;
     let mut ended_with_ellipsis = false;
@@ -639,6 +665,10 @@ fn wrapped_model_end(
         prev_line = line.trim_end();
     }
 
+    if has_trailing_default_row && let Some(width) = columns {
+        all_breaks_wrapped &= wraps_at_margin(prev_line, "[default]", width);
+    }
+
     if !matches!(phase, Phase::InTitle) {
         return None;
     }
@@ -649,15 +679,6 @@ fn wrapped_model_end(
     if anchored
         && ended_with_ellipsis
         && (body_cont.len() == 1 || (columns.is_some() && all_breaks_wrapped))
-    {
-        return Some(last);
-    }
-    if !has_known_footer
-        && !has_trailing_default_row
-        && body_cont.len() == 1
-        && let Some(start) = title_start_on_model
-        && let Some(title) = body_cont[0].strip_prefix(INDENT).map(str::trim_end)
-        && repeats_side_question(through_editor, start, title)
     {
         return Some(last);
     }
@@ -796,12 +817,13 @@ pub fn codex_logo_frame(screen: &crate::VtScreen) -> Option<Vec<String>> {
         return None;
     }
     let mut lines = screen.visible_lines();
-    let input = editor(&lines)?;
+    let columns = Some(screen.cols());
+    let input = editor_at_width(&lines, columns)?;
     if !input.model_footer
-        || split_side_panes(&lines).is_some()
+        || split_side_panes_at_width(&lines, columns).is_some()
         || working_above(&lines, input.row)
         || input.at_limit(&lines)
-        || pane_has_dialog(&lines)
+        || pane_has_dialog_at_width(&lines, columns)
     {
         return None;
     }
@@ -825,10 +847,6 @@ pub fn codex_logo_frame(screen: &crate::VtScreen) -> Option<Vec<String>> {
 }
 
 /// The editor holds a draft and no turn is in progress.
-fn shows_draft_pane(lines: &[String]) -> bool {
-    shows_draft_pane_at_width(lines, None)
-}
-
 fn shows_draft_pane_at_width(lines: &[String], columns: Option<usize>) -> bool {
     folder_question(lines).is_none()
         && editor_at_width(lines, columns).is_some_and(|editor| {
@@ -846,7 +864,7 @@ fn empty_working_pane(lines: &[String], columns: Option<usize>) -> bool {
             && !dialog_above(lines, editor.row)
             && !editor.at_limit(lines)
     }) && folder_question(lines).is_none()
-        && !pane_has_dialog(lines)
+        && !pane_has_dialog_at_width(lines, columns)
 }
 
 /// A draft in either pane protects the session from rotation. Only Main's
@@ -925,8 +943,17 @@ pub enum CodexEditor {
 /// screen cannot confirm that a shortcut left a single empty editor.
 #[must_use]
 pub fn codex_editor(lines: &[String]) -> Option<CodexEditor> {
-    let input = editor(lines)?;
-    if full_screen_side_tab(lines) || split_side_panes(lines).is_some() || pane_has_dialog(lines) {
+    codex_editor_at_width(lines, None)
+}
+
+/// Width-aware variant of [`codex_editor`].
+#[must_use]
+pub fn codex_editor_at_width(lines: &[String], columns: Option<usize>) -> Option<CodexEditor> {
+    let input = editor_at_width(lines, columns)?;
+    if full_screen_side_tab(lines)
+        || split_side_panes_at_width(lines, columns).is_some()
+        || pane_has_dialog_at_width(lines, columns)
+    {
         return None;
     }
     Some(if !input.model_footer {
@@ -1001,12 +1028,21 @@ pub fn codex_working_session(lines: &[String]) -> Option<&str> {
 
 /// The editor holds a draft and no turn is in progress, across single-pane and side-pane layouts.
 pub(crate) fn shows_draft(lines: &[String]) -> bool {
-    if let Some((left, right, divider)) = split_side_panes(lines) {
+    shows_draft_at_width(lines, None)
+}
+
+/// Width-aware variant of [`shows_draft`].
+pub(crate) fn shows_draft_at_width(lines: &[String], columns: Option<usize>) -> bool {
+    if let Some((left, right, divider)) = split_side_panes_at_width(lines, columns) {
         let left_cols = Some(divider);
-        let (l_read, r_read) = (read_pane_at_width(&left, left_cols), read_pane(&right));
+        let right_cols = columns.map(|c| c.saturating_sub(divider + 1));
+        let (l_read, r_read) = (
+            read_pane_at_width(&left, left_cols),
+            read_pane_at_width(&right, right_cols),
+        );
         let (l_draft, r_draft) = (
             shows_draft_pane_at_width(&left, left_cols),
-            shows_draft_pane(&right),
+            shows_draft_pane_at_width(&right, right_cols),
         );
         if l_read != Reading::Unknown || r_read != Reading::Unknown || l_draft || r_draft {
             return l_read != Reading::Working
@@ -1014,7 +1050,7 @@ pub(crate) fn shows_draft(lines: &[String]) -> bool {
                 && (l_draft || r_draft);
         }
     }
-    shows_draft_pane(lines)
+    shows_draft_pane_at_width(lines, columns)
 }
 
 /// `• Working (12s • esc to interrupt)`: the status row of a turn in progress, at the
@@ -1619,7 +1655,7 @@ fn pane_has_dialog_at_width(lines: &[String], columns: Option<usize>) -> bool {
         || crate::read_approval_request_lines(
             crate::ProviderKind::Codex,
             lines,
-            lines.iter().map(|line| text_width(line)).max().unwrap_or(0),
+            columns.unwrap_or_else(|| lines.iter().map(|line| text_width(line)).max().unwrap_or(0)),
         )
         .is_some()
 }
@@ -1985,10 +2021,6 @@ fn main_holds_focus_at_width(
 }
 
 /// Reads the bottom of a single Codex pane.
-fn read_pane(lines: &[String]) -> Reading {
-    read_pane_at_width(lines, None)
-}
-
 fn read_pane_at_width(lines: &[String], columns: Option<usize>) -> Reading {
     // The folder question is a screen of its own. `CodexState` has no state for it.
     if folder_question(lines).is_some() {
@@ -4377,6 +4409,15 @@ mod tests {
                     CodexState::EmptyInputBox,
                     "{effort} {keys}"
                 );
+                assert!(
+                    !crate::shows_draft(ProviderKind::Codex, &screen),
+                    "{effort} {keys}"
+                );
+                assert_eq!(
+                    crate::codex_editor_at_width(&screen.visible_lines(), Some(80)),
+                    Some(CodexEditor::Empty),
+                    "{effort} {keys}"
+                );
                 assert!(!codex_limit_in_history_at_width(
                     &screen.visible_lines(),
                     Some(80)
@@ -4398,6 +4439,11 @@ mod tests {
                     CodexState::UsageLimitRefusal,
                     "{effort} {keys}"
                 );
+                assert_eq!(
+                    crate::codex_editor_at_width(&limited.visible_lines(), Some(80)),
+                    Some(CodexEditor::EmptyAtLimit),
+                    "{effort} {keys}"
+                );
                 assert!(
                     codex_limit_in_history_at_width(&limited.visible_lines(), Some(80)),
                     "{effort} {keys}"
@@ -4413,6 +4459,15 @@ mod tests {
                 ];
                 let drafted = draw(&draft_rows, 80);
                 assert_eq!(classify_codex(&drafted), CodexState::Unknown);
+                assert!(
+                    crate::shows_draft(ProviderKind::Codex, &drafted),
+                    "{effort} {keys}"
+                );
+                assert_eq!(
+                    crate::codex_editor_at_width(&drafted.visible_lines(), Some(80)),
+                    Some(CodexEditor::Draft),
+                    "{effort} {keys}"
+                );
                 assert_eq!(
                     prompt_echo(ProviderKind::Codex, &drafted, "keep my unsent draft"),
                     Some(PromptEcho::Complete),
@@ -4598,5 +4653,439 @@ mod tests {
                 assert!(!codex_limit_in_history(&drafted));
             }
         }
+    }
+
+    #[test]
+    fn wrapped_main_badge_breaks_preserve_prompt_echo_and_reject_trailing_ellipsis() {
+        use crate::{CodexState, PromptEcho, ProviderKind, VtScreen, classify_codex, prompt_echo};
+
+        let draw = |text: &str, width: usize| {
+            let mut screen = VtScreen::new(16, width, 0);
+            screen.feed(text.as_bytes());
+            screen
+        };
+        let rule = "─".repeat(60);
+        let prompt = "Check the build";
+        let keys = "  ← for agents · ? for shortcuts";
+
+        for (first, last) in [
+            (" · Test · Main", "[default]"),
+            (" · Test ·", "Main [default]"),
+            (" · Test", "· Main [default]"),
+            (" ·", "Test · Main [default]"),
+        ] {
+            let idle = format!(
+                "{rule}\r\n» Ask Codex to do anything\r\n{rule}\r\n  GPT-6 high · ~/work{first}\r\n  {last}\r\n{keys}"
+            );
+            assert_eq!(
+                classify_codex(&draw(&idle, 60)),
+                CodexState::EmptyInputBox,
+                "{first} / {last}"
+            );
+
+            let drafted = idle.replace("Ask Codex to do anything", prompt);
+            assert_eq!(
+                prompt_echo(ProviderKind::Codex, &draw(&drafted, 60), prompt),
+                Some(PromptEcho::Complete),
+                "{first} / {last}"
+            );
+
+            // A badge with extra trailing words (even ending in an ellipsis) is never a footer.
+            let trailing_ellipsis = format!(
+                "{rule}\r\n» {prompt}\r\n{rule}\r\n  GPT-6 high · ~/work{first}\r\n  {last} extra…\r\n{keys}"
+            );
+            assert_eq!(
+                prompt_echo(ProviderKind::Codex, &draw(&trailing_ellipsis, 60), prompt),
+                None,
+                "{first} / {last}"
+            );
+            let idle_ellipsis = trailing_ellipsis.replace(prompt, "Ask Codex to do anything");
+            assert_eq!(
+                classify_codex(&draw(&idle_ellipsis, 60)),
+                CodexState::Unknown,
+                "{first} / {last}"
+            );
+        }
+
+        // An unfocused side tab whose question starts with "Main" still matches its own question.
+        let left = [
+            "• Done.",
+            "",
+            "",
+            "",
+            "",
+            "» Vapor: Check the build.",
+            "",
+            "  GPT-6.3 Astra xhigh · ~/work · Test. · Main [default]",
+            "  ⌃/ for side",
+        ];
+        let right = [
+            " Main bui… ×                      +  ›",
+            "",
+            "› Main build check.",
+            "",
+            "• Done.",
+            "›",
+            "",
+            "  GPT-6.3 Astra xhigh · ~/work · Main",
+            "  build check.",
+        ];
+        let frame = join_side_by_side(&left, &right, 79).join("\r\n");
+        assert_eq!(
+            prompt_echo(
+                ProviderKind::Codex,
+                &draw(&frame, 120),
+                "Vapor: Check the build."
+            ),
+            Some(PromptEcho::Complete)
+        );
+    }
+
+    #[test]
+    fn unwrapped_multi_row_main_badge_does_not_match_without_columns() {
+        use crate::{CodexState, classify_codex_lines};
+
+        let rule = "─".repeat(80);
+        let shortcuts = "  ← for agents · ? for shortcuts";
+        let continuations: [&[&str]; 6] = [
+            &["  short line one", "  short line two · Main"],
+            &[
+                "  short line one",
+                "  short line two",
+                "  short three · Main",
+            ],
+            &[
+                "  short line one",
+                "  short line two",
+                "  short line three",
+                "  short four · Main",
+            ],
+            &["  short line one", "  short line two · Main [default]"],
+            &["  short line one", "  short line two", "  · Main"],
+            &["  short line one", "  short line two · Main", "  [default]"],
+        ];
+
+        for cont in continuations {
+            for border in ["", rule.as_str()] {
+                for footer in [None, Some(shortcuts)] {
+                    let mut idle = vec![
+                        "› Ask Codex to do anything",
+                        border,
+                        "  GPT-6.3 Astra max · ~/work · Fix",
+                    ];
+                    idle.extend_from_slice(cont);
+                    if let Some(keys) = footer {
+                        idle.push(keys);
+                    }
+                    let idle_rows = screen(&idle);
+                    assert_eq!(
+                        classify_codex_lines(&idle_rows),
+                        CodexState::Unknown,
+                        "{idle_rows:?}"
+                    );
+                    assert!(!codex_limit_in_history(&idle_rows), "{idle_rows:?}");
+                    assert_eq!(
+                        read_at_width(&idle_rows, Some(80)),
+                        Reading::Unknown,
+                        "{idle_rows:?}"
+                    );
+
+                    let mut limited =
+                        vec!["■ You’ve hit your usage limit. Try again at 3:13 PM.", ""];
+                    limited.extend_from_slice(&idle);
+                    let limited_rows = screen(&limited);
+                    assert_eq!(
+                        classify_codex_lines(&limited_rows),
+                        CodexState::Unknown,
+                        "{limited_rows:?}"
+                    );
+                    assert!(!codex_limit_in_history(&limited_rows), "{limited_rows:?}");
+                    assert!(
+                        !codex_limit_in_history_at_width(&limited_rows, Some(80)),
+                        "{limited_rows:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shows_draft_preserves_width_in_split_side_panes_with_wrapped_titles() {
+        use crate::{ProviderKind, VtScreen};
+
+        let draw_split = |left: &[&str], right: &[&str]| {
+            let mut screen = VtScreen::new(24, 80, 0);
+            screen.feed(join_side_by_side(left, right, 35).join("\r\n").as_bytes());
+            screen
+        };
+
+        let left_rule = "─".repeat(35);
+        let right_rule = "─".repeat(44);
+        let keys = "  ← for agents · ? for shortcuts";
+
+        let left_idle = [
+            "• Done.",
+            "",
+            &left_rule,
+            "» Ask Codex to do anything",
+            &left_rule,
+            "  GPT-6.3 Astra max · ~/work · Fix",
+            "  rotation",
+            keys,
+        ];
+        let left_draft = [
+            "• Done.",
+            "",
+            &left_rule,
+            "» keep main draft",
+            &left_rule,
+            "  GPT-6.3 Astra max · ~/work · Fix",
+            "  rotation",
+            keys,
+        ];
+        let right_idle = [
+            "  Worked for 5s",
+            "",
+            &right_rule,
+            "›",
+            &right_rule,
+            "  GPT-6.3 Astra max · ~/work · Fix rotation",
+            "  reliability",
+            keys,
+        ];
+        let right_draft = [
+            "  Worked for 5s",
+            "",
+            &right_rule,
+            "› keep side draft",
+            &right_rule,
+            "  GPT-6.3 Astra max · ~/work · Fix rotation",
+            "  reliability",
+            keys,
+        ];
+        let right_working = [
+            "• Working (6s • esc to interrupt)",
+            "",
+            &right_rule,
+            "›",
+            &right_rule,
+            "  GPT-6.3 Astra max · ~/work · Fix rotation",
+            "  reliability",
+            keys,
+        ];
+
+        assert!(!crate::shows_draft(
+            ProviderKind::Codex,
+            &draw_split(&left_idle, &right_idle)
+        ));
+        assert!(crate::shows_draft(
+            ProviderKind::Codex,
+            &draw_split(&left_idle, &right_draft)
+        ));
+        assert!(crate::shows_draft(
+            ProviderKind::Codex,
+            &draw_split(&left_draft, &right_idle)
+        ));
+        assert!(!crate::shows_draft(
+            ProviderKind::Codex,
+            &draw_split(&left_draft, &right_working)
+        ));
+    }
+
+    #[test]
+    fn working_wrapped_footer_checks_dialog_at_width() {
+        use crate::{ProviderKind, VtScreen, has_empty_working_composer};
+
+        let draw_bottom = |rows: &[&str]| {
+            let mut screen = VtScreen::new(rows.len(), 80, 0);
+            screen.feed(rows.join("\r\n").as_bytes());
+            screen
+        };
+
+        let rule80 = "─".repeat(80);
+        // The wrapped title mentions "Enter to confirm", which must not look like a dialog
+        // above the composer when `pane_has_dialog_at_width` resolves the editor row at width 80.
+        let working = [
+            "• Ran cargo test",
+            "• Working (6s • esc to interrupt)",
+            &rule80,
+            "› Ask Codex to do anything",
+            &rule80,
+            "  GPT-6.3 Astra max · /Users/dev/work/codex-fixture/work · Fix Enter to confirm",
+            "  handling",
+            "  ← for agents · ? for shortcuts",
+        ];
+        assert!(has_empty_working_composer(
+            ProviderKind::Codex,
+            &draw_bottom(&working)
+        ));
+
+        // A live dialog above the composer still blocks `has_empty_working_composer`.
+        let with_dialog = [
+            "• Working (6s • esc to interrupt)",
+            "Approve command?",
+            "› 1. Yes",
+            "  2. No",
+            &rule80,
+            "› Ask Codex to do anything",
+            &rule80,
+            "  GPT-6.3 Astra max · /Users/dev/work/codex-fixture/work · Fix Enter to confirm",
+            "  handling",
+            "  ← for agents · ? for shortcuts",
+        ];
+        assert!(!has_empty_working_composer(
+            ProviderKind::Codex,
+            &draw_bottom(&with_dialog)
+        ));
+
+        // Split side pane: Main working with a wrapped footer mentioning "[y/n]" stays valid,
+        // while a dialog above Main's composer still blocks it.
+        let left_rule = "─".repeat(35);
+        let right_rule = "─".repeat(44);
+        let keys = "  ← for agents · ? for shortcuts";
+        let left_working = [
+            "• Ran cargo test",
+            "• Working (6s • esc to interrupt)",
+            &left_rule,
+            "» Ask Codex to do anything",
+            &left_rule,
+            "  GPT-6.3 Astra max · ~ · Fix [y/n]",
+            "  handling",
+            keys,
+        ];
+        let right_idle = [
+            "  Worked for 5s",
+            "",
+            &right_rule,
+            "›",
+            &right_rule,
+            "  GPT-6.3 Astra max · ~/work · Fix rotation",
+            "  reliability",
+            keys,
+        ];
+        let split_working = join_side_by_side(&left_working, &right_idle, 35);
+        let mut split_screen = VtScreen::new(split_working.len(), 80, 0);
+        split_screen.feed(split_working.join("\r\n").as_bytes());
+        assert!(has_empty_working_composer(
+            ProviderKind::Codex,
+            &split_screen
+        ));
+
+        let left_with_dialog = [
+            "• Working (6s • esc to interrupt)",
+            "Approve command?",
+            "› 1. Yes",
+            "  2. No",
+            &left_rule,
+            "» Ask Codex to do anything",
+            &left_rule,
+            "  GPT-6.3 Astra max · ~ · Fix [y/n]",
+            "  handling",
+            keys,
+        ];
+        let right_idle_tall = [
+            "  Worked for 5s",
+            "",
+            "",
+            "",
+            &right_rule,
+            "›",
+            &right_rule,
+            "  GPT-6.3 Astra max · ~/work · Fix rotation",
+            "  reliability",
+            keys,
+        ];
+        let split_dialog = join_side_by_side(&left_with_dialog, &right_idle_tall, 35);
+        let mut split_dialog_screen = VtScreen::new(split_dialog.len(), 80, 0);
+        split_dialog_screen.feed(split_dialog.join("\r\n").as_bytes());
+        assert!(!has_empty_working_composer(
+            ProviderKind::Codex,
+            &split_dialog_screen
+        ));
+    }
+
+    #[test]
+    fn codex_logo_frame_preserves_width_on_wrapped_session_titles() {
+        let rule80 = "─".repeat(80);
+        let draw = |logo: &str| {
+            let mut screen = crate::VtScreen::new(24, 80, 0);
+            let rows = [
+                logo,
+                "",
+                "› Ask Codex to do anything",
+                &rule80,
+                "  GPT-6.3 Astra max · /Users/dev/work/codex-fixture/work · Fix rotation",
+                "  reliability",
+                "  ← for agents · ? for shortcuts",
+            ];
+            screen.feed(rows.join("\r\n").as_bytes());
+            codex_logo_frame(&screen)
+        };
+        let first = draw("  ⣀⣤⣶⣿");
+        assert!(first.is_some());
+        assert_eq!(first, draw("  ⣿⠿⠋⠉"));
+    }
+
+    #[test]
+    fn codex_editor_at_width_reads_wrapped_titles_and_rejects_dialogs_and_splits() {
+        let rule80 = "─".repeat(80);
+        let title_with_dialog_words = [
+            "• Done.",
+            &rule80,
+            "› Ask Codex to do anything",
+            &rule80,
+            "  GPT-6.3 Astra max · /Users/dev/work/codex-fixture/work · Fix Enter to confirm",
+            "  handling",
+            "  ← for agents · ? for shortcuts",
+        ];
+        let rows = screen(&title_with_dialog_words);
+        assert_eq!(codex_editor(&rows), None);
+        assert_eq!(
+            crate::codex_editor_at_width(&rows, Some(80)),
+            Some(CodexEditor::Empty)
+        );
+        assert_eq!(crate::codex_editor_at_width(&rows, Some(120)), None);
+
+        let with_dialog = [
+            "Approve command?",
+            "› 1. Yes",
+            "  2. No",
+            &rule80,
+            "› Ask Codex to do anything",
+            &rule80,
+            "  GPT-6.3 Astra max · /Users/dev/work/codex-fixture/work · Fix Enter to confirm",
+            "  handling",
+            "  ← for agents · ? for shortcuts",
+        ];
+        assert_eq!(
+            crate::codex_editor_at_width(&screen(&with_dialog), Some(80)),
+            None
+        );
+
+        let left_rule = "─".repeat(35);
+        let right_rule = "─".repeat(44);
+        let keys = "  ← for agents · ? for shortcuts";
+        let left_idle = [
+            "• Done.",
+            "",
+            &left_rule,
+            "» Ask Codex to do anything",
+            &left_rule,
+            "  GPT-6.3 Astra max · ~/work · Fix",
+            "  rotation",
+            keys,
+        ];
+        let right_idle = [
+            "  Worked for 5s",
+            "",
+            &right_rule,
+            "›",
+            &right_rule,
+            "  GPT-6.3 Astra max · ~/work · Fix rotation",
+            "  reliability",
+            keys,
+        ];
+        let split = join_side_by_side(&left_idle, &right_idle, 35);
+        assert_eq!(crate::codex_editor_at_width(&split, Some(80)), None);
     }
 }
