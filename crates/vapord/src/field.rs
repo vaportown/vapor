@@ -169,6 +169,7 @@ fn answer(
                 entries: page.entries,
                 more: page.more,
                 chapters: Vec::new(),
+                request_impact: page.request_impact,
             };
             if q.chapters && q.kind.is_none() && q.source.as_deref().is_none_or(chapter_id) {
                 let linked = q.topic.is_some() || q.file.is_some();
@@ -202,14 +203,14 @@ fn answer(
                     return Err("That chapter changed or is unavailable. Search again with vapor field find.".into());
                 }
             }
-            let entry = db.field_write(project, author, &draft, now)?;
+            let reply = db.field_write_board(project, author, &draft, now)?;
             if draft.kind == vapor_proto::field::Kind::Decision {
                 crate::home::touch(state);
                 state
                     .mission_memory()
                     .invalidate_checks(state, Some(project), &draft.topic);
             }
-            entry
+            return Ok(reply);
         }
         Action::Done(id) => db.field_done(project, author, id, now)?,
     };

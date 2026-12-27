@@ -9,7 +9,7 @@ use vapor_proto::{
     field::{valid_id, valid_topic},
     verification::Requirement,
     views::valid_text,
-    work::{Card, Dependency, Edit, Record, Review, Subject, Target},
+    work::{Card, Dependency, Edit, Goal, Record, Review, Subject, Target},
 };
 
 /// The person's authority never follows from a string supplied with an edit.
@@ -53,7 +53,7 @@ pub fn subject_id(id: &str) -> Result<(), String> {
     )
 }
 
-fn key(value: &str) -> Result<(), String> {
+pub fn key(value: &str) -> Result<(), String> {
     check(
         valid_topic(value),
         "Use a short lowercase key like timeout-fix.",
@@ -139,6 +139,13 @@ pub fn blockers(record: &Record) -> Vec<String> {
             _ => {}
         }
     }
+    match (&record.until, &record.target) {
+        (Some(_), None) => reasons.push("Assign a commit for independent review.".into()),
+        (Some(Goal::Checks | Goal::Merged), Some(target)) if target.url.is_none() => {
+            reasons.push("Attach the tracked pull request for this commit.".into())
+        }
+        _ => {}
+    }
     if let Some(reason) = &record.wait {
         reasons.push(format!("Waiting · {reason}"));
     }
@@ -207,6 +214,10 @@ pub fn update(
                 !matches!(actor, Actor::Session(id) if id == reviewer)
                     && record.owner != Subject::Session(reviewer.clone()),
                 "Choose another session to review this commit.",
+            )?;
+            check(
+                !matches!(record.until, Some(Goal::Checks | Goal::Merged)) || url.is_some(),
+                "Give the URL of the tracked pull request for this request.",
             )?;
             if let Some(old) = &record.target {
                 check(
@@ -327,7 +338,8 @@ pub fn update(
             )?;
             check(
                 person
-                    || (record.hold.is_none()
+                    || (record.until.is_none()
+                        && record.hold.is_none()
                         && record.checks.is_empty()
                         && record.target.is_none()
                         && record.dependencies.is_empty()),

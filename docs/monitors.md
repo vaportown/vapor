@@ -68,7 +68,7 @@ Every subcommand accepts `--json` for machine-readable output. Pass `--all` to `
 
 ## Choose the right watch
 
-Different watches solve different jobs. Pick the narrowest tool that fits your workflow:
+If you need to remember why a build matters, [track a request](work.md) in Vapor 0.8.14. A recorded wait keeps the next step visible. To wake a session when the build finishes, add a monitor in that session. Transferring a request leaves the monitor with the original session.
 
 | Tool | Best for | Better than `vapor monitor` at |
 | --- | --- | --- |

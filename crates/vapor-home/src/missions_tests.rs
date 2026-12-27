@@ -1715,7 +1715,7 @@ fn mission_work_leaves_the_list_and_actions_alone() {
         let drawn = draw(&part, &home, width);
         for detail in [&drawn, &text(&part.preview("m", &home, &cx))] {
             for words in [
-                "Work #5",
+                "Request #5",
                 "Waiting for review",
                 "Next · Test recovery",
                 "Deploy",
@@ -1725,12 +1725,12 @@ fn mission_work_leaves_the_list_and_actions_alone() {
             assert!(!detail.contains("Wrong owner"));
         }
         assert!(
-            drawn.find("Pause").unwrap() < drawn.find("Work #5").unwrap(),
+            drawn.find("Pause").unwrap() < drawn.find("Request #5").unwrap(),
             "{drawn}"
         );
         home.work.clear();
         part.changed(&home, &cx);
-        assert!(!draw(&part, &home, width).contains("Work #"));
+        assert!(!draw(&part, &home, width).contains("Request #"));
         let action = press_in(&mut part, &home, &cx, &[Code::Enter]);
         assert_eq!(asks(action), ("m".into(), MissionAct::Pause));
     }

@@ -4,6 +4,8 @@
 //! Local work requests. The authenticated conversation selects its own
 //! project. Reading a review assignment gives no rights over the owner.
 
+pub(crate) mod delivery;
+
 use crate::{DaemonState, http::PrivateJson, prompt_history::Origin, tokens::Writer};
 use axum::{
     Extension, Json,
@@ -17,7 +19,7 @@ use vapor_proto::{
     TaskState,
     field::valid_id,
     missions::mission_of,
-    work::{Action, Card, Edit, Record, Reply, Report, Request, Subject},
+    work::{Action, Card, Edit, Goal, Record, Reply, Report, Request, Subject},
 };
 use vapor_store::VaporStore;
 
@@ -74,6 +76,7 @@ struct Scope<'a> {
     actor: Actor<'a>,
     owner: Option<Subject>,
     project: Option<String>,
+    both: bool,
 }
 
 fn session_folder(state: &DaemonState, id: &str, live: bool) -> Result<String, String> {
@@ -106,11 +109,13 @@ impl<'a> Scope<'a> {
                 actor: Actor::Person,
                 owner: selected,
                 project: None,
+                both: false,
             });
         };
         let task = state.get_task(id).ok_or(DENIED)?;
         let own = Subject::Session(id.into());
         let mission = mission_of(&task).map(|(id, _)| Subject::Mission(id.into()));
+        let both = selected.is_none() && mission.is_some();
         let owner = match selected {
             Some(s) if s == own || mission.as_ref() == Some(&s) => s,
             Some(_) => return Err(DENIED.into()),
@@ -121,6 +126,7 @@ impl<'a> Scope<'a> {
             db,
             actor: Actor::Session(id),
             owner: Some(owner),
+            both,
             project: Some(project(folder).ok_or(FOLDER)?),
         })
     }
@@ -150,6 +156,8 @@ impl<'a> Scope<'a> {
                 .owner
                 .as_ref()
                 .is_none_or(|owner| owner == &record.owner)
+                || (self.both
+                    && matches!(self.actor, Actor::Session(id) if record.owner==Subject::Session(id.into())))
                 || self.reviewer(record))
     }
 
@@ -226,7 +234,8 @@ impl<'a> Scope<'a> {
                 _ => {}
             }
         }
-        self.db.work_change(
+        let recipient = delivery::recipient(self, &record, revision, edit)?;
+        self.db.work_change_with_delivery(
             id,
             revision,
             &self.actor.name(),
@@ -234,6 +243,7 @@ impl<'a> Scope<'a> {
             DaemonState::now_secs(),
             fence.as_ref(),
             destination.as_deref(),
+            recipient.as_ref(),
             |current| {
                 if current.revision != record.revision || current.owner != record.owner {
                     return Err("The request changed. Read it again.".into());
@@ -244,7 +254,11 @@ impl<'a> Scope<'a> {
     }
 
     fn answer(&self, action: Action) -> Result<Reply, String> {
-        let list = matches!(action, Action::List);
+        let opening = matches!(action, Action::Show { .. });
+        let list = matches!(
+            action,
+            Action::List | Action::Find { .. } | Action::Share { .. }
+        );
         let through = match action {
             Action::Show {
                 before: Some(n), ..
@@ -254,7 +268,13 @@ impl<'a> Scope<'a> {
             } => return Err("Give a positive revision.".into()),
             _ => u64::MAX,
         };
-        let writing = !matches!(action, Action::List | Action::Show { .. });
+        let writing = matches!(action, Action::Start { .. } | Action::Change { .. });
+        let project_for = |folder: &str| {
+            self.project
+                .clone()
+                .or_else(|| project(folder))
+                .ok_or_else(|| FOLDER.to_string())
+        };
         if writing
             && vapor_store::scrub_text_secrets(&serde_json::to_string(&action).map_err(|_| DENIED)?)
                 .1
@@ -263,22 +283,73 @@ impl<'a> Scope<'a> {
             return Err("Leave private values out of shared records.".into());
         }
         let records = match action {
+            Action::Stats { folder, days } => {
+                if !matches!(self.actor, Actor::Person) {
+                    return Err(DENIED.into());
+                }
+                return Ok(Reply {
+                    items: vec![],
+                    flow: Some(self.db.work_flow(
+                        &project_for(&folder)?,
+                        self.owner.as_ref(),
+                        DaemonState::now_secs(),
+                        days,
+                    )?),
+                });
+            }
+            Action::Share { id } => {
+                if !matches!(self.actor, Actor::Person) {
+                    return Err(DENIED.into());
+                }
+                vec![self.read(id)?]
+            }
+            Action::Find {
+                key,
+                folder,
+                before,
+            } => {
+                work::key(&key)?;
+                if before.is_some_and(|n| !valid_id(n)) {
+                    return Err("Give a positive request number.".into());
+                }
+                let project = project_for(&folder)?;
+                let mut rows = self
+                    .db
+                    .work_find(&project, self.owner.as_ref(), &key, before)?;
+                if let Actor::Session(id) = self.actor
+                    && self.both
+                {
+                    rows.extend(self.db.work_find(
+                        &project,
+                        Some(&Subject::Session(id.into())),
+                        &key,
+                        before,
+                    )?);
+                    rows.sort_by_key(|r| std::cmp::Reverse(r.id));
+                    rows.truncate(32);
+                }
+                rows.retain(|r| self.allowed(r) && !self.reviewer(r));
+                rows
+            }
             Action::List => {
                 let mut rows = self.db.work_list(self.owner.as_ref())?;
                 if let (Actor::Session(id), Some(Subject::Mission(_))) = (self.actor, &self.owner) {
                     let assigned = self.db.work_list(Some(&Subject::Session(id.into())))?;
-                    rows.extend(
-                        assigned
-                            .into_iter()
-                            .filter(|r| self.reviewer(r) && self.owner.as_ref() != Some(&r.owner)),
-                    );
+                    rows.extend(assigned.into_iter().filter(|r| {
+                        (self.both || self.reviewer(r)) && self.owner.as_ref() != Some(&r.owner)
+                    }));
                     rows.sort_by_key(|r| r.id);
                 }
                 rows.retain(|r| self.allowed(r));
                 rows
             }
             Action::Show { id, .. } => vec![self.read(id)?],
-            Action::Start { key, title, next } => {
+            Action::Start {
+                key,
+                title,
+                next,
+                until,
+            } => {
                 work::start(&key, &title, &next)?;
                 let owner = self
                     .owner
@@ -289,7 +360,7 @@ impl<'a> Scope<'a> {
                 if self.project.as_ref().is_some_and(|p| p != &project) {
                     return Err(FOLDER.into());
                 }
-                vec![self.db.work_start(
+                vec![self.db.work_start_until(
                     owner,
                     &project,
                     &key,
@@ -297,6 +368,7 @@ impl<'a> Scope<'a> {
                     &next,
                     DaemonState::now_secs(),
                     &folder,
+                    until,
                 )?]
             }
             Action::Change { id, revision, edit } => vec![self.change(id, revision, &edit)?],
@@ -311,6 +383,11 @@ impl<'a> Scope<'a> {
             if !person && !self.allowed(&record) {
                 return Err(DENIED.into());
             }
+            let delivery = if opening || !list {
+                delivery::reports(self, &record, opening)?
+            } else {
+                Vec::new()
+            };
             let mut history = Vec::new();
             let mut blockers;
             if self.reviewer(&record) {
@@ -333,7 +410,7 @@ impl<'a> Scope<'a> {
                 }
                 blockers = work::blockers(&record);
             } else {
-                blockers = conditions(self.db, &record);
+                blockers = conditions(self.db, &record, list);
                 if !list {
                     history = self
                         .db
@@ -354,17 +431,18 @@ impl<'a> Scope<'a> {
             record.project.clear();
             let card = work::card(&record, &blockers);
             items.push(Report {
+                delivery,
                 record,
                 card,
                 blockers,
                 history,
             });
         }
-        Ok(Reply { items })
+        Ok(Reply { items, flow: None })
     }
 }
 
-fn conditions(db: &VaporStore, record: &Record) -> Vec<String> {
+fn conditions(db: &VaporStore, record: &Record, fast: bool) -> Vec<String> {
     let mut reasons = work::blockers(record);
     if record.open() {
         for dep in &record.dependencies {
@@ -375,9 +453,15 @@ fn conditions(db: &VaporStore, record: &Record) -> Vec<String> {
                 ));
             }
         }
+        if fast && !record.checks.is_empty() {
+            reasons.push(db.work_evidence_hint(record).err().unwrap_or_else(|| {
+                format!("Verify the worktree with vapor work show {}.", record.id)
+            }));
+        }
         if let Some(target) = &record.target
             && let Some(url) = &target.url
-            && let Err(message) = db.work_landing(url, &target.head)
+            && let Err(message) =
+                db.work_landing_goal(url, &target.head, record.until == Some(Goal::Merged))
         {
             reasons.push(message);
         }
@@ -393,7 +477,7 @@ pub(crate) fn cards(state: &DaemonState) -> Vec<Card> {
     db.work_list(None)
         .unwrap_or_default()
         .into_iter()
-        .map(|r| work::card(&r, &conditions(&db, &r)))
+        .map(|r| work::card(&r, &conditions(&db, &r, true)))
         .collect()
 }
 

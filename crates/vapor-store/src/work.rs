@@ -5,6 +5,9 @@
 //! commit together. The daemon authorizes the caller and prepares Field
 //! results before entering the write transaction.
 
+pub mod delivery;
+mod history;
+
 use crate::{
     VaporStore, missions,
     sqlite_ffi::{SqlRow, SqliteConn},
@@ -12,7 +15,7 @@ use crate::{
 };
 use vapor_proto::{
     LandingPhase,
-    work::{Edit, Event, Record, Subject},
+    work::{Edit, Event, Goal, Record, Subject},
 };
 
 const STALE: &str = "The work changed. Read it again before editing.";
@@ -54,12 +57,19 @@ struct Landing {
     phase: LandingPhase,
     head_sha: String,
     merged_head: Option<String>,
+    merge_commit: Option<String>,
     failed_check: Option<serde::de::IgnoredAny>,
     #[serde(default)]
     required_ready: bool,
 }
 
-fn landing(conn: &SqliteConn, host: &str, url: &str, head: &str) -> Result<(), String> {
+fn landing(
+    conn: &SqliteConn,
+    host: &str,
+    url: &str,
+    head: &str,
+    merged: bool,
+) -> Result<Option<String>, String> {
     let rows = conn.query_cached(
         "SELECT repo,pr,phase,head_sha,state_json FROM landings
          WHERE host=?1 AND url=?2 AND cancel_requested IS NULL LIMIT 2",
@@ -81,6 +91,12 @@ fn landing(conn: &SqliteConn, host: &str, url: &str, head: &str) -> Result<(), S
     {
         return Err("The tracked pull request changed. Check its latest commit.".into());
     }
+    if merged
+        && (!matches!(state.phase, LandingPhase::Merged | LandingPhase::Advisory)
+            || state.merged_head.as_deref() != Some(head))
+    {
+        return Err("Waiting for the tracked pull request to merge at the reviewed commit.".into());
+    }
     let ready = match state.phase {
         LandingPhase::Checking | LandingPhase::Merging => state.required_ready,
         LandingPhase::Merged | LandingPhase::Advisory => state.merged_head.as_deref() == Some(head),
@@ -91,7 +107,16 @@ fn landing(conn: &SqliteConn, host: &str, url: &str, head: &str) -> Result<(), S
     if !ready || state.failed_check.is_some() {
         return Err("The landing has no passing result for this commit.".into());
     }
-    Ok(())
+    if merged {
+        let commit = state
+            .merge_commit
+            .filter(|s| {
+                matches!(s.len(), 40 | 64) && s.bytes().all(|b| matches!(b,b'0'..=b'9'|b'a'..=b'f'))
+            })
+            .ok_or("No merge commit was recorded. Verify the landing on the forge.")?;
+        return Ok(Some(commit));
+    }
+    Ok(None)
 }
 
 fn verify(
@@ -99,7 +124,7 @@ fn verify(
     host: &str,
     work: &Record,
     fence: Option<&Fence>,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     for dep in &work.dependencies {
         if decision(conn, &work.project, &dep.topic)? != Some(dep.number) {
             return Err(format!(
@@ -116,9 +141,18 @@ fn verify(
     if let Some(target) = &work.target
         && let Some(url) = &target.url
     {
-        landing(conn, host, url, &target.head)?;
+        return landing(
+            conn,
+            host,
+            url,
+            &target.head,
+            work.until == Some(Goal::Merged),
+        );
     }
-    Ok(())
+    if matches!(work.until, Some(Goal::Checks | Goal::Merged)) {
+        return Err("The tracked pull request is missing.".into());
+    }
+    Ok(None)
 }
 
 impl VaporStore {
@@ -137,8 +171,12 @@ impl VaporStore {
     }
 
     pub fn work_landing(&self, url: &str, head: &str) -> Result<(), String> {
+        self.work_landing_goal(url, head, false)
+    }
+
+    pub fn work_landing_goal(&self, url: &str, head: &str, merged: bool) -> Result<(), String> {
         let db = self.lock();
-        landing(&db.conn, &db.host, url, head)
+        landing(&db.conn, &db.host, url, head, merged).map(|_| ())
     }
 
     /// Creation order also holds after a clock correction. A session sees its
@@ -191,6 +229,21 @@ impl VaporStore {
         now: u64,
         folder: &str,
     ) -> Result<Record, String> {
+        self.work_start_until(owner, project, key, title, next, now, folder, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn work_start_until(
+        &self,
+        owner: &Subject,
+        project: &str,
+        key: &str,
+        title: &str,
+        next: &str,
+        now: u64,
+        folder: &str,
+        until: Option<Goal>,
+    ) -> Result<Record, String> {
         self.lock().conn.with_tx(|conn| {
             let origin = owner.key();
             let rows = conn.query_cached(
@@ -199,7 +252,11 @@ impl VaporStore {
             )?;
             if let Some(row) = rows.first() {
                 let current = record(row)?;
-                if current.project != project || current.title != title || row.text(1) != next {
+                if current.until != until
+                    || current.project != project
+                    || current.title != title
+                    || row.text(1) != next
+                {
                     return Err("That key started different work. Choose another key.".into());
                 }
                 return Ok(current);
@@ -216,6 +273,8 @@ impl VaporStore {
                 .checked_add(1)
                 .ok_or("No work numbers left.")?;
             let current = Record {
+                until,
+                merge_commit: None,
                 id: id as u64,
                 key: key.into(),
                 revision: 1,
@@ -268,6 +327,33 @@ impl VaporStore {
         destination: Option<&str>,
         change: impl FnOnce(&mut Record) -> Result<(), String>,
     ) -> Result<Record, String> {
+        self.work_change_with_delivery(
+            id,
+            revision,
+            actor,
+            edit,
+            now,
+            fence,
+            destination,
+            None,
+            change,
+        )
+    }
+
+    /// Queue the assigned session's notice in the transaction that assigns it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn work_change_with_delivery(
+        &self,
+        id: u64,
+        revision: u64,
+        actor: &str,
+        edit: &Edit,
+        now: u64,
+        fence: Option<&Fence>,
+        destination: Option<&str>,
+        recipient: Option<&delivery::Recipient>,
+        change: impl FnOnce(&mut Record) -> Result<(), String>,
+    ) -> Result<Record, String> {
         let db = self.lock();
         db.conn.with_tx(|conn| {
             let mut current = read(conn, id)?;
@@ -292,7 +378,7 @@ impl VaporStore {
                 return Err("This work has closed.".into());
             }
             if matches!(edit, Edit::Finish { .. }) {
-                verify(conn, &db.host, &current, fence)?;
+                current.merge_commit = verify(conn, &db.host, &current, fence)?;
             }
             if let Edit::Rely { topic, number } = edit
                 && decision(conn, &current.project, topic)? != Some(*number)
@@ -356,6 +442,7 @@ impl VaporStore {
                     effect_key.into(),
                 ],
             )?;
+            delivery::record(conn, &current, edit, recipient, at)?;
             if !current.open() || current.owner != owner {
                 if let Subject::Mission(from) = &owner {
                     missions::work_changed(conn, from, id, None, at)?;

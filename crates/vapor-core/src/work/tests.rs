@@ -7,6 +7,8 @@ use proptest::prelude::*;
 fn request() -> Record {
     let owner = Subject::Session("writer".into());
     Record {
+        until: None,
+        merge_commit: None,
         id: 1,
         key: "retry".into(),
         revision: 1,
@@ -170,4 +172,38 @@ fn reassigning_a_review_cannot_make_the_author_independent() {
     assert!(update(&mut r, Actor::Person, &assign("writer"), &[]).is_err());
     update(&mut r, Actor::Person, &assign("backup"), &[]).unwrap();
     assert_eq!(r.target.unwrap().author, OWNER.name());
+}
+
+// [work.request] The goal is a condition, never a grant or a substitute for review.
+#[test]
+fn a_stopping_point_travels_with_the_request() {
+    for goal in [Goal::Reviewed, Goal::Checks, Goal::Merged] {
+        let mut work = request();
+        work.until = Some(goal.clone());
+        assert!(update(&mut work, OWNER, &finish(), &[]).is_err());
+        assert!(update(&mut work, OWNER, &Edit::Cancel, &[]).is_err());
+        if goal != Goal::Reviewed {
+            assert!(update(&mut work, OWNER, &target("a"), &[]).is_err());
+        }
+        let mut assign = target("a");
+        if let Edit::Target { url, .. } = &mut assign
+            && goal != Goal::Reviewed
+        {
+            *url = Some("https://github.com/example/app/pull/1".into());
+        }
+        update(&mut work, OWNER, &assign, &[]).unwrap();
+        update(
+            &mut work,
+            Actor::Person,
+            &Edit::Transfer {
+                to: Subject::Mission("team".into()),
+            },
+            &[],
+        )
+        .unwrap();
+        assert_eq!(work.until, Some(goal));
+        assert!(update(&mut work, OWNER, &finish(), &[]).is_err());
+        update(&mut work, PEER, &verdict("a", true), &[]).unwrap();
+        assert!(blockers(&work).is_empty());
+    }
 }

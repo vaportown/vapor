@@ -31,6 +31,7 @@ const SCRIPTS: &[&str] = &[
     include_str!("verification.sql"),
     include_str!("views.sql"),
     include_str!("work.sql"),
+    include_str!("work/delivery.sql"),
     include_str!("monitors.sql"),
 ];
 

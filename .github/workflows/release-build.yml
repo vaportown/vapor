@@ -156,6 +156,25 @@ jobs:
             approval_menu_ms_p95 approval_fast_allow_ms_p95 \
             event_append_us_p95 event_append_memory_us_p95 vt_parse_mb_per_sec
 
+      - name: Test work handoffs with the packaged programs
+        env:
+          TAG: ${{ steps.tag.outputs.value }}
+          VAPOR_TRIAL_CACHE: ${{ runner.temp }}/work-rex
+        shell: bash
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" != pull_request ]] || ! git diff --quiet HEAD^1 HEAD -- \
+            Cargo.toml .github/workflows/release-build.yml scripts/trial 'crates/*/src/work*' \
+            'crates/*/src/field*' crates/vapor-field 'crates/*/src/mission*' 'crates/*/src/landing*' \
+            'crates/*/src/verification*' 'crates/*/src/messaging*' 'crates/vapord/src/tasks*' \
+            crates/vapord/src/inbox.rs crates/vapor-store/src/schema.rs; then
+            python3 -B scripts/trial/test_run.py
+            # Require three consecutive passes on each target before promoting these trials.
+            for pass in 1 2 3; do
+              python3 -B scripts/trial/run.py --bins "dist/vapor-$TAG-$TARGET" \
+                --out "$RUNNER_TEMP/work-$pass" --require work.transfer work.round-trip
+            done
+          fi
+
       # Also after a slow measurement, so one run shows both. Nothing is kept or published then.
       - name: Smoke-test the packaged native binaries
         if: ${{ !cancelled() }}

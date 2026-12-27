@@ -512,6 +512,22 @@ pub(crate) fn work_changed(
     } else {
         format!("Work {work} left this mission's open list.")
     };
+    work_message(conn, id, text, now)
+}
+
+pub(crate) fn work_reviewed(
+    conn: &SqliteConn,
+    id: &str,
+    work: u64,
+    now: Secs,
+) -> Result<(), String> {
+    let text = format!(
+        "Work {work} has a review. Ask a worker to run vapor work show {work} for the current result. The request grants no permission."
+    );
+    work_message(conn, id, text, now)
+}
+
+fn work_message(conn: &SqliteConn, id: &str, text: String, now: Secs) -> Result<(), String> {
     append(
         conn,
         id,

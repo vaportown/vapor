@@ -61,6 +61,33 @@ fn history(
         .collect()
 }
 
+// A summary can rule out a replay from the database alone. Only the finish
+// path also pins the attempt number after inspecting the current worktree.
+fn check_latest(
+    conn: &SqliteConn,
+    project: &str,
+    pin: &Requirement,
+    head: Option<&str>,
+    number: Option<u64>,
+) -> Result<(), String> {
+    let rows = history(conn, project, &pin.id, 1)?;
+    let why = match rows.first() {
+        None => "is missing",
+        Some(a) if number.is_some_and(|n| n != a.number) => "changed during verification",
+        Some(a) if a.digest != pin.digest => "uses a different test definition",
+        Some(a) if head.is_some_and(|sha| sha != a.revision) => "ran on another commit",
+        Some(a) if a.decision != decision(conn, project, &pin.id)? => {
+            "predates the current decision"
+        }
+        Some(a) if !a.clean => "ran with uncommitted changes",
+        Some(a) if a.finished.is_none() || a.outcome == CheckOutcome::Incomplete => "is incomplete",
+        Some(a) if a.outcome == CheckOutcome::Failed => "failed",
+        Some(a) if a.author.is_some() => "is advisory",
+        Some(_) => return Ok(()),
+    };
+    Err(format!("Field replay for {} {why}.", pin.id))
+}
+
 impl Fence {
     pub fn matches(&self, folder: &str, pins: &[Requirement]) -> bool {
         (pins.is_empty() || folder == self.folder)
@@ -93,29 +120,28 @@ impl Fence {
 
     fn validate_at(&self, conn: &SqliteConn, head: Option<&str>) -> Result<(), String> {
         for (pin, number) in self.pins.iter().zip(&self.attempts) {
-            let rows = history(conn, &self.project, &pin.id, 1)?;
-            let current = decision(conn, &self.project, &pin.id)?;
-            if !rows.first().is_some_and(|a| {
-                a.number == *number
-                    && head.is_none_or(|sha| sha == a.revision)
-                    && a.clean
-                    && a.digest == pin.digest
-                    && a.decision == current
-                    && a.finished.is_some()
-                    && a.author.is_none()
-                    && a.outcome == CheckOutcome::Passed
-            }) {
-                return Err(format!(
-                    "Replay {} from a terminal outside a session before finishing.",
-                    pin.id
-                ));
-            }
+            check_latest(conn, &self.project, pin, head, Some(*number))?;
         }
         Ok(())
     }
 }
 
 impl VaporStore {
+    /// [work.request] A missing or stale replay can block work immediately.
+    /// Success leaves Git and the pinned tests to the completion check.
+    pub fn work_evidence_hint(&self, work: &vapor_proto::work::Record) -> Result<(), String> {
+        if work.checks.is_empty() {
+            return Ok(());
+        }
+        let head = work.target.as_ref().map(|t| t.head.as_str());
+        self.lock().conn.with_snapshot(|conn| {
+            for pin in &work.checks {
+                check_latest(conn, &work.project, pin, head, None)?;
+            }
+            Ok(())
+        })
+    }
+
     pub fn field_open(path: &std::path::Path) -> Result<Self, String> {
         let conn = SqliteConn::open_durable(path)?;
         if conn
@@ -294,6 +320,97 @@ mod tests {
             id: "retry".into(),
             digest: attempt().digest,
         }
+    }
+    // [work.request] [field.project]
+    #[test]
+    fn request_hints_explain_only_known_defects_in_the_latest_attempt() {
+        use vapor_proto::work::{Subject, Target};
+        let db = VaporStore::open_in_memory("local").unwrap();
+        let mut work = db
+            .work_start(
+                &Subject::Session("worker".into()),
+                "app",
+                "test",
+                "Test",
+                "Retry",
+                1,
+                "/app",
+            )
+            .unwrap();
+        assert!(db.work_evidence_hint(&work).is_ok());
+        work.checks.push(pin());
+        let reason = |work: &vapor_proto::work::Record| db.work_evidence_hint(work).unwrap_err();
+        assert!(reason(&work).contains("missing"));
+        let mut good = attempt();
+        good.number = db.begin_check("app", "retry", &good).unwrap();
+        assert!(reason(&work).contains("incomplete"));
+        db.finish_check("app", "retry", &good).unwrap();
+        assert!(db.work_evidence_hint(&work).is_ok());
+        work.target = Some(Target {
+            head: "c".repeat(40),
+            reviewer: "reviewer".into(),
+            author: "worker".into(),
+            url: None,
+            review: None,
+        });
+        assert!(reason(&work).contains("commit"));
+        work.target
+            .as_mut()
+            .unwrap()
+            .head
+            .clone_from(&good.revision);
+        for (mut changed, why) in [
+            (
+                Attempt {
+                    clean: false,
+                    ..attempt()
+                },
+                "uncommitted",
+            ),
+            (
+                Attempt {
+                    digest: "d".repeat(64),
+                    ..attempt()
+                },
+                "definition",
+            ),
+            (
+                Attempt {
+                    outcome: CheckOutcome::Failed,
+                    ..attempt()
+                },
+                "failed",
+            ),
+            (
+                Attempt {
+                    author: Some("session".into()),
+                    ..attempt()
+                },
+                "advisory",
+            ),
+        ] {
+            changed.number = db.begin_check("app", "retry", &changed).unwrap();
+            db.finish_check("app", "retry", &changed).unwrap();
+            assert!(reason(&work).contains(why));
+        }
+        good.number = db.begin_check("app", "retry", &good).unwrap();
+        db.finish_check("app", "retry", &good).unwrap();
+        assert!(db.work_evidence_hint(&work).is_ok());
+        db.field_write(
+            "app",
+            crate::field::Author::Person,
+            &Draft {
+                topic: "retry".into(),
+                text: "Wait".into(),
+                kind: Kind::Decision,
+                file: None,
+                replaces: None,
+                source: None,
+            },
+            || 110,
+        )
+        .unwrap();
+        assert!(reason(&work).contains("decision"));
     }
     // [field.project] [missions.turn]
     #[test]
