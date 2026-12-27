@@ -640,6 +640,8 @@ pub enum Live {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Changing {
+    /// Vapor looks for another login with room.
+    Switching,
     /// It moves to the login with this [`Login::id`].
     Login(String),
     /// The client shortens its conversation.
@@ -2186,6 +2188,20 @@ mod tests {
         home.sessions = vec![session("a", "One"), session("b", "Two")];
         home.apply(*change).unwrap();
         assert_eq!((home.version, home.sessions.len()), (1, 1));
+    }
+
+    #[test]
+    fn changing_switching_wire_shape_is_stable() {
+        let now = Now {
+            id: "s0".into(),
+            live: vec![Live::Changing(Changing::Switching)],
+        };
+        let encoded = serde_json::to_value(&now).unwrap();
+        assert_eq!(
+            encoded,
+            serde_json::json!({"id": "s0", "live": [{"changing": "switching"}]})
+        );
+        assert_eq!(serde_json::from_value::<Now>(encoded).unwrap(), now);
     }
 
     #[test]

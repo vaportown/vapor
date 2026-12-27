@@ -97,6 +97,7 @@ pub const FAMILIES: &[Family] = &[
         producer: "The switch flow",
         types: &[
             fact("session.switch.requested"),
+            live(fact("session.switch.attempt.rejected")),
             live(fact("session.switch.committed")),
             live(fact("session.switch.failed")),
             live(fact("session.switch.cancelled")),
@@ -321,6 +322,10 @@ pub const V1_ALIASES: &[(&str, &[&str])] = &[
     (
         "switch_missed",
         &["session.switch.failed", "session.switch.cancelled"],
+    ),
+    (
+        "switch_attempt_rejected",
+        &["session.switch.attempt.rejected"],
     ),
     ("screen_redrawn", &["session.screen.redrawn"]),
     (

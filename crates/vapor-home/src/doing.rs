@@ -177,6 +177,7 @@ fn told(live: &Live, nth: usize) -> Option<Token> {
 
 pub(crate) fn changing(change: &Changing, home: &Home) -> String {
     match change {
+        Changing::Switching => vapor_proto::SWITCHING_LOGIN.into(),
         Changing::Login(id) => {
             let login = home.usage.logins.iter().find(|login| login.id == *id);
             let name = login.map(|login| format!("{} {}", login.client.name(), ends::code(login)));
