@@ -683,6 +683,7 @@ fn apply_mutation(home: &mut Home, m: &HomeMutation) {
                     models: Vec::new(),
                     every: None,
                     auto_stop: None,
+                    checks: None,
                     failed: r == 2,
                 }],
             };
