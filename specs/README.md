@@ -59,10 +59,18 @@ No message is typed or submitted while a dialog, approval prompt, or user draft 
 
 The model checks that at most one live wrapper owns a session key and conversation (`SingleLiveOwner`), that PID recycling never binds an unrelated process as a wrapper (`WrapperOwnershipSound`), that manually closed or refused sessions never automatically resurrect (`NoResurrectClosedOrRefused`), and that automatic recoveries stay within `RecoveryLimit` (`BoundedRecoveries`). Once both the daemon and Rex stay up, enabled recovery and settlement steps must converge every session (`EventualConvergence`). The five faulty configurations skip receipt fencing, resurrect a closed or refused session, remove the recovery cap, re-adopt a recycled PID across daemon restart, or drop start settlement so a launching session hangs.
 
-The checks cover the states reachable under the bounds in the configuration files. Use the Rust tests for parsing, storage, process failures, and interaction with Rex. The macOS tests compare banner retries with a reference rule across all orderings of two failures, their deadlines, replacement, withdrawal, one disconnect, and one change to and from a quiet view. They stop at submission to macOS.
+## Controlling session approvals
+
+[SessionApproval](SessionApproval.tla) separates durable per-session policy from the wrapper's in-memory enrollment and PTY acknowledgment. It tracks process identity `(pid, birth)`, wrapper instance, permission limits, Claude's three-second `begin_hook` wait window, judge verdict arrival, daemon restarts, PID recycling, session rotation, and Rex recovery.
+
+The safety run verifies fail-closed invariants: no approval executes on a stale revision, on a recycled PID or wrong process birth, on a restricted or stale enrollment, or on a Rex-recovered pane without explicit re-enablement, and disabling approvals immediately overrides any in-flight hook or verdict. [The progress run](SessionApprovalProgress.cfg) adds weak fairness on wrapper synchronization and the hook wait window to verify that waiting hooks always leave the wait window and that a disabled setting reaches and stays acknowledged at the PTY once transient faults stop.
+
+The faulty configurations revive an in-flight verdict across an off-then-on revision toggle, leave approvals enabled across Rex recovery, ignore process birth on a recycled PID, or evict a stale enrollment from daemon memory so a later hook mistakes a restricted launch for an unregistered one.
 
 ## Keeping feed clients in sync
 
 [HomeFeedSync](HomeFeedSync.tla) follows the daemon feed, its per-row live-line tracker, and a screen client across slow-reader coalescing, viewport look changes, midstream snapshots, malformed or gapped frames, disconnects, and wire format mismatches. Each connection must deliver a full snapshot before any delta applies, and an incompatible wire format (`426 UPGRADE_REQUIRED`) cannot leave a client connected.
 
 When the link recovers and the wire format matches, fair reads and viewport updates must bring the client's `Home` state and visible live lines into equivalence with the daemon, including after two viewport looks coalesce back to the same row. The five faulty configurations accept a delta on reconnect without a fresh snapshot, accept a version gap, ignore look revisions when coalescing viewport updates, skip the format version check, or drop a coalesced daemon wake while a frame waits on the wire.
+
+The checks cover the states reachable under the bounds in the configuration files. Use the Rust tests for parsing, storage, process failures, and interaction with Rex. The macOS tests compare banner retries with a reference rule across all orderings of two failures, their deadlines, replacement, withdrawal, one disconnect, and one change to and from a quiet view. They stop at submission to macOS.

@@ -116,13 +116,16 @@ pub fn parse_verdict(output: &str) -> Result<Verdict, VerdictError> {
     }
     let raw: RawVerdict = serde_json::from_str(&output[start..=end])
         .map_err(|e| VerdictError::Malformed(e.to_string()))?;
-    let rationale: String = raw
+    let cleaned: String = raw
         .rationale
+        .chars()
+        .filter(|c| !c.is_control() || c.is_whitespace())
+        .collect();
+    let rationale: String = cleaned
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
         .chars()
-        .filter(|c| !c.is_control())
         .take(MAX_RATIONALE_CHARS)
         .collect();
     if rationale.is_empty() {
@@ -2785,27 +2788,73 @@ fn scan_words(segment: &str) -> Vec<String> {
     out
 }
 
-/// The command after `sudo`, `env VAR=…`, `nice`, `time`, `command`, `exec` and leading
-/// variable assignments, for the checks that look only at the program.
+/// The command after `sudo`, `env VAR=…`, `nice`, `time`, `timeout`, `command`, `exec`,
+/// and leading variable assignments, for the checks that look only at the program.
 fn strip_wrappers(words: &[String]) -> &[String] {
     let mut at = 0;
     while let Some(word) = words.get(at) {
         let name = base(word);
         let assignment = word.contains('=') && !word.starts_with('-') && !word.starts_with('=');
-        let env_runs = name == "env" && words[at + 1..].iter().any(|w| !w.starts_with('-'));
-        if matches!(
-            name,
-            "sudo" | "doas" | "nice" | "time" | "command" | "builtin" | "exec" | "nohup"
-        ) || assignment
-            || env_runs
-        {
+        if assignment {
             at += 1;
-            while words.get(at).is_some_and(|w| w.starts_with('-')) {
-                at += 1;
-            }
             continue;
         }
-        break;
+        if !matches!(
+            name,
+            "sudo"
+                | "doas"
+                | "nice"
+                | "time"
+                | "timeout"
+                | "command"
+                | "builtin"
+                | "exec"
+                | "nohup"
+                | "env"
+        ) {
+            break;
+        }
+        let mut next = at + 1;
+        while let Some(opt) = words.get(next) {
+            if !opt.starts_with('-') {
+                break;
+            }
+            next += 1;
+            if opt == "--" {
+                break;
+            }
+            let takes_arg = match name {
+                "nice" => matches!(opt.as_str(), "-n" | "--adjustment"),
+                "sudo" => matches!(
+                    opt.as_str(),
+                    "-u" | "-g" | "-C" | "-h" | "-p" | "-r" | "-t" | "-T" | "-U"
+                ),
+                "doas" => opt == "-u",
+                "env" => matches!(opt.as_str(), "-u" | "-C" | "-S" | "--unset" | "--chdir"),
+                "exec" => opt == "-a",
+                "timeout" => matches!(opt.as_str(), "-k" | "-s" | "--kill-after" | "--signal"),
+                _ => false,
+            };
+            if takes_arg && words.get(next).is_some() {
+                next += 1;
+            }
+        }
+        if name == "timeout" && words.get(next).is_some() {
+            next += 1;
+        }
+        if name == "env" {
+            while words
+                .get(next)
+                .is_some_and(|w| w.contains('=') && !w.starts_with('-') && !w.starts_with('='))
+            {
+                next += 1;
+            }
+            // `env` with only flags/unset/assignments and no command prints the environment.
+            if next >= words.len() {
+                break;
+            }
+        }
+        at = next;
     }
     &words[at.min(words.len())..]
 }
@@ -3004,7 +3053,9 @@ fn jq_reads_environment(words: &[String]) -> bool {
 fn prints_environment(words: &[String]) -> bool {
     let options_only = words.iter().skip(1).all(|w| w.starts_with('-'));
     match program(words) {
-        Some("env" | "printenv" | "export") => options_only,
+        // `strip_wrappers` already stripped `env` whenever a command followed its options.
+        Some("env") => true,
+        Some("printenv" | "export") => options_only,
         // `set -e` changes options; `set` alone prints every variable.
         Some("set") => words.len() == 1,
         Some("declare" | "typeset") => {
@@ -3083,6 +3134,7 @@ fn reads_secrets(words: &[String]) -> Option<&'static str> {
         w.split('$').skip(1).any(|v| {
             secret_variable(
                 v.trim_start_matches('{')
+                    .trim_start_matches(['#', '!'])
                     .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
                     .next()
                     .unwrap_or_default(),
@@ -3105,15 +3157,7 @@ fn reads_secrets(words: &[String]) -> Option<&'static str> {
     if let Some(at) = prints
         && words[at + 1..].iter().any(|w| {
             let named = base(&words[at]) == "printenv" && secret_variable(w);
-            named
-                || w.split('$').skip(1).any(|v| {
-                    secret_variable(
-                        v.trim_start_matches('{')
-                            .split('}')
-                            .next()
-                            .unwrap_or_default(),
-                    )
-                })
+            named || refers(w)
         })
     {
         return Some(SECRETS);
@@ -5101,5 +5145,56 @@ escalate when your decision depends on its value.";
                 "{model:?}"
             );
         }
+    }
+
+    #[test]
+    fn printing_sliced_or_suffixed_secret_variables_stays_on_the_floor() {
+        for command in [
+            r#"echo "${GITHUB_TOKEN:0:20}""#,
+            r#"echo "${GITHUB_TOKEN:-fallback}""#,
+            r#"echo "$GITHUB_TOKEN/end""#,
+            r#"printf '%s\n' "$OPENAI_API_KEY:done""#,
+            r#"echo "prefix=${AWS_SECRET_ACCESS_KEY:?missing}""#,
+        ] {
+            assert_eq!(floor(command), Some(SECRETS), "{command}");
+        }
+    }
+
+    #[test]
+    fn environment_dump_behind_option_taking_wrappers_stays_on_the_floor() {
+        for command in [
+            "nice -n 5 env",
+            "sudo -u root env",
+            "sudo -u root printenv",
+            "timeout 10 env",
+            "env -u PATH",
+            "env -u PATH env",
+        ] {
+            assert_eq!(floor(command), Some(ENVIRONMENT), "{command}");
+        }
+        assert_eq!(floor("env -u PATH cargo test"), None);
+        assert_eq!(floor("nice -n 5 cargo test"), None);
+        assert_eq!(floor("timeout 10 cargo test"), None);
+    }
+
+    #[test]
+    fn parse_verdict_rejects_control_characters_hiding_empty_rationale() {
+        for payload in [
+            r#"{"decision":"approve","rationale":"\u0007 \u0007"}"#,
+            r#"{"decision":"approve","rationale":"\u0000 \u0000"}"#,
+            r#"{"decision":"escalate","rationale":"\u0007\t\u0000"}"#,
+        ] {
+            assert_eq!(
+                parse_verdict(payload),
+                Err(VerdictError::EmptyRationale),
+                "{payload}"
+            );
+        }
+        assert_eq!(
+            parse_verdict(r#"{"decision":"approve","rationale":"safe\u0007 \u0007test"}"#),
+            Ok(Verdict::Approve {
+                rationale: "safe test".into()
+            })
+        );
     }
 }

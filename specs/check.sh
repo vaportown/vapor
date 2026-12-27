@@ -54,6 +54,8 @@ passes InboxDelivery InboxDelivery
 passes HomeFeedSync HomeFeedSync
 passes HomeFeedSync HomeFeedSyncMultiRow
 passes SessionRecovery SessionRecovery
+passes SessionApproval SessionApproval
+passes SessionApproval SessionApprovalProgress
 
 fails InPlaceRotation InPlaceRotationMutantRetire KeepTypedReplacement \
   '<ReplacementUserTyped.*last_replacement_disposition = "retired"'
@@ -114,3 +116,11 @@ fails SessionRecovery SessionRecoveryMutantPidHijack WrapperOwnershipSound \
   '<(WrapperCrash|RexCrash).*<OsRecyclePid\(.*<DaemonStart'
 fails SessionRecovery SessionRecoveryMutantStuckStart EventualConvergence \
   '<DaemonCrash.*<DaemonStart|<SettleTimeout.*<WrapperCrash\('
+fails SessionApproval SessionApprovalMutantStaleRev NoStaleRevision \
+  '<HookBegin.*<PersonChange\(FALSE\).*<PersonChange\(TRUE\).*<JudgeApproveCommit'
+fails SessionApproval SessionApprovalMutantRexLeak NoRexRecoveryLeak \
+  '<RexRecover.*<HookBegin.*<JudgeApproveCommit'
+fails SessionApproval SessionApprovalMutantRecycledPid NoIdentityOrBirthMismatch \
+  '<HookBegin.*<ProcessRecycle.*<JudgeApproveCommit'
+fails SessionApproval SessionApprovalMutantEvictStale NoRestrictedOrStaleExecution \
+  '<WrapperOfferSync.*<WrapperGoStale.*<HookBegin.*<HookWaitExpire.*<JudgeApproveCommit'

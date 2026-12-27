@@ -69,15 +69,19 @@ impl Sessions {
         pid: Option<u32>,
         provider: vapor_proto::ProviderKind,
     ) -> Result<HookPolicy, Error> {
-        let mut joined = self.1.notified();
+        let mut joined = std::pin::pin!(self.1.notified());
+        joined.as_mut().enable();
         let first = self.hook_policy(db, subject, pid)?;
         if first.instance.is_some() || provider != vapor_proto::ProviderKind::Claude {
             return Ok(first);
         }
         let until = tokio::time::Instant::now() + Duration::from_secs(3);
         loop {
-            let expired = tokio::time::timeout_at(until, joined).await.is_err();
-            joined = self.1.notified();
+            let expired = tokio::time::timeout_at(until, joined.as_mut())
+                .await
+                .is_err();
+            joined.set(self.1.notified());
+            joined.as_mut().enable();
             let current = self.hook_policy(db, subject, pid)?;
             if current.birth != first.birth || current.revision != first.revision {
                 return Err(Error::CONFLICT);
@@ -337,7 +341,8 @@ fn synchronize(
         .vapor_store()
         .map_err(|_| Error::SERVICE_UNAVAILABLE)?;
     state
-        .with_approval_task(&id, |task| {
+        .with_tasks(|tasks| {
+            let task = tasks.by_id(&id).ok_or(Error::NOT_FOUND)?;
             let (subject, pid) = binding(state, task)?;
             if pid != caller || !subject.valid() || subject.session_id != req.session_id {
                 return Err(Error::FORBIDDEN);
@@ -352,16 +357,33 @@ fn synchronize(
             // A wrapper that moves to a new release stays the same process. The program that
             // reported before is gone, so the new one doesn't wait until its report is old.
             let moved = |p: &Presence| {
-                new_request && p.instance != req.instance && p.matches(&subject, pid, &birth)
+                new_request
+                    && p.instance != req.instance
+                    && p.subject == subject
+                    && p.pid == pid
+                    && p.process_birth.as_deref() == Some(&birth)
             };
-            sessions.retain(|_, p| now.duration_since(p.seen) < FRESH && !moved(p));
+            // Keep stale enrollments while their task is still bound so hook_policy and
+            // synchronize never mistake a stale, restricted, or PID-recycled session for an
+            // unregistered launch. Prune stale entries once the task exits or rebinds.
+            let still_bound = |p: &Presence| {
+                tasks
+                    .by_id(&p.subject.task_id)
+                    .is_some_and(|t| binding(state, t).is_ok_and(|(s, _)| s == p.subject))
+            };
+            sessions
+                .retain(|_, p| (now.duration_since(p.seen) < FRESH || still_bound(p)) && !moved(p));
             if sessions.len() >= MAX_LIVE && !sessions.contains_key(&subject.session_id) {
                 return Err(Error::TOO_MANY_REQUESTS);
             }
             let (revision, enabled) = db
                 .session_approval(&subject)
                 .map_err(|_| Error::SERVICE_UNAVAILABLE)?;
-            if !new_request && !sessions.contains_key(&subject.session_id) {
+            if !new_request
+                && sessions
+                    .get(&subject.session_id)
+                    .is_none_or(|p| now.duration_since(p.seen) >= FRESH)
+            {
                 return Err(Error::NOT_FOUND);
             }
             let slot = sessions.entry(subject.session_id.clone());
@@ -845,5 +867,169 @@ mod tests {
                 (confirmed.revision, true)
             );
         }
+    }
+
+    #[tokio::test]
+    async fn stale_or_restricted_enrollment_is_not_evicted_by_another_sessions_sync() {
+        let state = DaemonState::new(RoutingPolicy::default(), None, None);
+        let pid = std::process::id();
+        let owner = Some(Peer::Process(pid));
+        let store = state.vapor_store().unwrap();
+
+        // Restricted (Review) session enrolls, then goes stale (> FRESH).
+        let restricted_task = adopted(&state, "restricted-stale").await;
+        let (restricted_subject, _) = binding(&state, &restricted_task).unwrap();
+        let restricted_req = Synchronize {
+            sequence: 5,
+            session_id: restricted_subject.session_id.clone(),
+            instance: "1".repeat(32),
+            limits: Limits {
+                permissions: PermissionMode::Review,
+                launch_questions: false,
+                transient_retries: true,
+            },
+            applied_revision: None,
+        };
+        synchronize(&state, owner, &restricted_req, true).unwrap();
+        assert_eq!(
+            state
+                .approval_controls()
+                .hook_policy(&store, &restricted_subject, restricted_task.pid),
+            Err(Error::CONFLICT)
+        );
+
+        // Auto session enrolls with an older process birth (simulating PID recycling) and goes stale.
+        let recycled_task = adopted(&state, "recycled-stale").await;
+        let (recycled_subject, _) = binding(&state, &recycled_task).unwrap();
+        let recycled_req = Synchronize {
+            sequence: 3,
+            session_id: recycled_subject.session_id.clone(),
+            instance: "2".repeat(32),
+            limits: Limits {
+                permissions: PermissionMode::Auto,
+                launch_questions: true,
+                transient_retries: true,
+            },
+            applied_revision: None,
+        };
+        synchronize(&state, owner, &recycled_req, true).unwrap();
+
+        // Backdate both enrollments past FRESH and simulate PID recycling on recycled_task.
+        {
+            let mut sessions = state.approval_controls().0.lock().unwrap();
+            let old = Instant::now() - FRESH - Duration::from_secs(1);
+            sessions
+                .get_mut(&restricted_subject.session_id)
+                .unwrap()
+                .seen = old;
+            let recycled = sessions.get_mut(&recycled_subject.session_id).unwrap();
+            recycled.seen = old;
+            recycled.process_birth = Some("earlier-process-birth".into());
+        }
+
+        // An unrelated session syncs; this must NOT evict still-live stale/restricted entries.
+        let other_task = adopted(&state, "other-active").await;
+        let (other_subject, _) = binding(&state, &other_task).unwrap();
+        let other_req = Synchronize {
+            sequence: 1,
+            session_id: other_subject.session_id.clone(),
+            instance: "3".repeat(32),
+            limits: Limits {
+                permissions: PermissionMode::Auto,
+                launch_questions: true,
+                transient_retries: true,
+            },
+            applied_revision: None,
+        };
+        synchronize(&state, owner, &other_req, true).unwrap();
+
+        // Restricted stale session must STILL fail closed (never mistaken for unregistered launch).
+        assert_eq!(
+            state
+                .approval_controls()
+                .hook_policy(&store, &restricted_subject, restricted_task.pid),
+            Err(Error::CONFLICT)
+        );
+        // Replaying an older sequence number on the stale session must still be rejected.
+        let replay = Synchronize {
+            sequence: 1,
+            ..restricted_req.clone()
+        };
+        assert_eq!(
+            synchronize(&state, owner, &replay, true).err(),
+            Some(Error::CONFLICT)
+        );
+        // A delayed long-poll continuation on a stale session must be rejected with NOT_FOUND.
+        assert_eq!(
+            synchronize(&state, owner, &restricted_req, false).err(),
+            Some(Error::NOT_FOUND)
+        );
+
+        // Recycled PID must STILL fail closed for BOTH hook_policy AND fresh synchronize.
+        assert_eq!(
+            state
+                .approval_controls()
+                .hook_policy(&store, &recycled_subject, recycled_task.pid),
+            Err(Error::CONFLICT)
+        );
+        let hijack = Synchronize {
+            sequence: 4,
+            ..recycled_req.clone()
+        };
+        assert_eq!(
+            synchronize(&state, owner, &hijack, true).err(),
+            Some(Error::CONFLICT)
+        );
+
+        // The genuine live restricted wrapper can still reconnect with a higher sequence.
+        let resume = Synchronize {
+            sequence: 6,
+            ..restricted_req
+        };
+        assert!(synchronize(&state, owner, &resume, true).is_ok());
+        // Still restricted, so hook_policy remains CONFLICT.
+        assert_eq!(
+            state
+                .approval_controls()
+                .hook_policy(&store, &restricted_subject, restricted_task.pid),
+            Err(Error::CONFLICT)
+        );
+
+        // Once a task is rebound (session replaced), its old stale entry IS pruned on next sync.
+        {
+            let mut sessions = state.approval_controls().0.lock().unwrap();
+            sessions
+                .get_mut(&restricted_subject.session_id)
+                .unwrap()
+                .seen = Instant::now() - FRESH - Duration::from_secs(1);
+        }
+        state
+            .attach_task(
+                &restricted_task.id,
+                vapor_proto::AttachTaskRequest {
+                    pid,
+                    host_id: Some(state.host_id().clone()),
+                    session_id: SessionId("restricted-replaced".into()),
+                    account_id: AccountId("claude:fixture".into()),
+                    rex_block: None,
+                    native_session_id: None,
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let other_next = Synchronize {
+            sequence: 2,
+            ..other_req
+        };
+        synchronize(&state, owner, &other_next, true).unwrap();
+        assert!(
+            !state
+                .approval_controls()
+                .0
+                .lock()
+                .unwrap()
+                .contains_key(&restricted_subject.session_id)
+        );
     }
 }

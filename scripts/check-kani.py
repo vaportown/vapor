@@ -24,6 +24,28 @@ EXPECTED = {
     "approval::kani_proofs::proof_contains_single_active_subcommand_bytes_no_panic": (
         "accepted active subcommand", "rejected nonempty subcommand",
     ),
+    "approval::kani_proofs::proof_active_subcommand_rejects_comments_quotes_and_missing_bytes": (
+        "accepted subcommand with context",
+        "comment line hides subcommand",
+        "single quote hides subcommand",
+    ),
+    "approval::kani_proofs::proof_hides_text_blocks_bidi_and_control_keeps_printable_ascii": (
+        "bidi override rejected",
+        "control byte rejected",
+        "printable ascii accepted",
+    ),
+    "approval::kani_proofs::proof_approval_navigation_and_once_choice_invariants": (
+        "clear menu offers once choice",
+        "unclear menu blocks once choice",
+        "turn grant blocks once choice",
+        "pointer moves down toward choice",
+        "pointer moves up toward choice",
+    ),
+    "approval::kani_proofs::proof_leading_control_keyword_bounds": (
+        "matched bang control keyword",
+        "matched five-byte control keyword",
+        "rejected non-keyword prefix",
+    ),
     "screen::kani_proofs::proof_arbitrary_byte_feed_invariants": (
         "byte input advances epoch",
     ),
@@ -110,6 +132,33 @@ SCREEN_ASSERTIONS = {
     "row[0] != WIDE_END", "state.marks.iter().all(|(col, _)| *col < cols)",
 }
 
+APPROVAL_ASSERTIONS = {
+    "approval::kani_proofs::proof_active_subcommand_rejects_comments_quotes_and_missing_bytes": (
+        "!found || s_len > 0",
+        "!found || s_len <= f_len",
+        "!(single_line_comment && found)",
+        "!(unclosed_single_quote && sub_unquoted && found)",
+        "!found || has_slice",
+    ),
+    "approval::kani_proofs::proof_hides_text_blocks_bidi_and_control_keeps_printable_ascii": (
+        "!printable_or_tab_nl || !hidden",
+        "!bidi || hidden",
+        "!zero_width || hidden",
+        "!bad_c0 || hidden",
+    ),
+    "approval::kani_proofs::proof_approval_navigation_and_once_choice_invariants": (
+        "req.unclear.is_none() || once.is_none()",
+        "!has_codex_ctx || !turn_grant || once.is_none()",
+        "has_shortcut || (step == FolderStep::Confirm) == (selected == approve_once)",
+        "choice_count == 0 || reject_idx < choice_count",
+        "choice_count > 0 || reject_idx == 0",
+    ),
+    "approval::kani_proofs::proof_leading_control_keyword_bounds": (
+        "kw_len > 0 && kw_len < len",
+        r"matches!(buf[kw_len], b' ' | b'\t')",
+    ),
+}
+
 
 def check_totals(name, body):
     # The verifier numbers assertions and covers together, but reports their
@@ -176,6 +225,12 @@ def check(report, status, selected=tuple(EXPECTED)):
             required = {(name, f"assertion failed: {expr}") for expr in REFUSAL_ASSERTIONS}
         elif name == CHECK_HARNESS:
             required = {(name, f"assertion failed: {expr}") for expr in CHECK_ASSERTIONS}
+        elif name in APPROVAL_ASSERTIONS:
+            required = {(name, f"assertion failed: {expr}") for expr in APPROVAL_ASSERTIONS[name]}
+            if name == "approval::kani_proofs::proof_active_subcommand_rejects_comments_quotes_and_missing_bytes":
+                if not any(owner == "approval::contains_single_active_subcommand_bytes"
+                           for owner, _ in assertions):
+                    raise ValueError(f"{name} has no successful subcommand checks")
         elif not any(owner == "approval::contains_single_active_subcommand_bytes"
                      for owner, _ in assertions):
             raise ValueError(f"{name} has no successful subcommand checks")

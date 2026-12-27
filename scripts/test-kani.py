@@ -35,6 +35,11 @@ def sample(unreachable=False, selected=names):
             checks = [(name, "assertion failed: " + expr) for expr in sorted(runner["REFUSAL_ASSERTIONS"])]
         elif name == runner["CHECK_HARNESS"]:
             checks = [(name, "assertion failed: " + expr) for expr in sorted(runner["CHECK_ASSERTIONS"])]
+        elif name in runner["APPROVAL_ASSERTIONS"]:
+            checks = [(name, "assertion failed: " + expr)
+                      for expr in runner["APPROVAL_ASSERTIONS"][name]]
+            if name == "approval::kani_proofs::proof_active_subcommand_rejects_comments_quotes_and_missing_bytes":
+                checks.append(("approval::contains_single_active_subcommand_bytes", "bounds"))
         else:
             checks = [("approval::contains_single_active_subcommand_bytes", "bounds")]
         # Kani reports library checks alongside the protected assertions.
@@ -131,6 +136,21 @@ class ResultTests(unittest.TestCase):
                 self.assertIn(text, good)
                 with self.assertRaises(ValueError):
                     check(good.replace(text, "unrelated", 1), 0)
+
+    def test_approval_assertions_and_witnesses(self):
+        good = sample()
+        for name, exprs in runner["APPROVAL_ASSERTIONS"].items():
+            self.assertIn(name, names)
+            for expr in exprs:
+                with self.subTest(name=name, expr=expr):
+                    self.assertIn(expr, good)
+                    with self.assertRaises(ValueError):
+                        check(good.replace(expr, "unrelated", 1), 0)
+            for witness in runner["EXPECTED"][name]:
+                with self.subTest(name=name, witness=witness):
+                    self.assertIn(witness, good)
+                    with self.assertRaises(ValueError):
+                        check(good.replace(witness, "unrelated", 1), 0)
 
     def test_parallel_results_belong_to_the_selected_proof(self):
         for index, name in enumerate(names):
