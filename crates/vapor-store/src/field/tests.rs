@@ -24,14 +24,17 @@ fn a_correction_names_the_current_decision_and_preserves_the_previous_answer() {
     let mut old = draft(Decision, "Try twice");
     let source = format!("ch-{}", "a".repeat(32));
     old.source = Some(source.clone());
-    let first = add(None, &old, 20).unwrap();
-    assert!(add(None, &draft(Decision, "Try once"), 30).is_err());
+    let first = add(Author::Person, &old, 20).unwrap();
+    assert!(add(Author::Person, &draft(Decision, "Try once"), 30).is_err());
     let mut next = draft(Decision, "Try four times");
     next.replaces = Some(first.id);
-    assert!(add(Some("session"), &next, 30).is_err());
-    assert!(db.field_write("other", None, &next, || 30).is_err());
-    let second = add(None, &next, 30).unwrap();
-    assert!(add(None, &next, 31).is_err());
+    assert!(add(Author::Session("session"), &next, 30).is_err());
+    assert!(
+        db.field_write("other", Author::Person, &next, || 30)
+            .is_err()
+    );
+    let second = add(Author::Person, &next, 30).unwrap();
+    assert!(add(Author::Person, &next, 31).is_err());
     let query = |q| db.field_read("app", &q, 40).unwrap().entries;
     let pins = |until, history| {
         db.field_read(
@@ -73,22 +76,32 @@ fn a_correction_names_the_current_decision_and_preserves_the_previous_answer() {
 fn two_sessions_cannot_take_the_same_file_or_close_a_later_claim() {
     let db = VaporStore::open_in_memory("host").unwrap();
     let work = draft(Work, "Change retry limit");
-    let claim = |worker, at| db.field_write("app", Some(worker), &work, || at);
+    let claim = |worker, at| db.field_write("app", Author::Session(worker), &work, || at);
     let first = claim("a", 10).unwrap();
     let mut other = draft(Work, "Update the docs");
     other.topic = "docs".into();
-    assert!(db.field_write("app", Some("b"), &other, || 11).is_err());
-    assert!(db.field_done("app", Some("b"), first.id, || 12).is_err());
+    assert!(
+        db.field_write("app", Author::Session("b"), &other, || 11)
+            .is_err()
+    );
+    assert!(
+        db.field_done("app", Author::Session("b"), first.id, || 12)
+            .is_err()
+    );
     assert!(claim("b", 3609).is_err());
     let second = claim("b", 3610).unwrap();
-    assert!(db.field_done("app", Some("a"), first.id, || 3611).is_err());
+    assert!(
+        db.field_done("app", Author::Session("a"), first.id, || 3611)
+            .is_err()
+    );
     assert_eq!(
         db.field_read("app", &Query::default(), 3611)
             .unwrap()
             .entries,
         from_ref(&second)
     );
-    db.field_done("app", Some("b"), second.id, || 3612).unwrap();
+    db.field_done("app", Author::Session("b"), second.id, || 3612)
+        .unwrap();
     assert!(claim("a", 3612).is_ok());
 }
 
@@ -96,7 +109,7 @@ fn two_sessions_cannot_take_the_same_file_or_close_a_later_claim() {
 #[test]
 fn an_earlier_clock_cannot_reopen_a_decision_or_finished_work() {
     let db = VaporStore::open_in_memory("host").unwrap();
-    let save = |d: &Draft, at| db.field_write("app", None, d, || at).unwrap();
+    let save = |d: &Draft, at| db.field_write("app", Author::Person, d, || at).unwrap();
     let mut choice = draft(Decision, "Try immediately.");
     let first = save(&choice, 10);
     choice.replaces = Some(first.id);
@@ -104,7 +117,7 @@ fn an_earlier_clock_cannot_reopen_a_decision_or_finished_work() {
     let second = save(&choice, 50);
     let work = draft(Work, "Add a test.");
     let job = save(&work, 50);
-    db.field_done("app", None, job.id, || 60).unwrap();
+    db.field_done("app", Author::Person, job.id, || 60).unwrap();
     let current = |until| {
         db.field_read(
             "app",
@@ -127,7 +140,9 @@ fn an_earlier_clock_cannot_reopen_a_decision_or_finished_work() {
     let next = save(&work, 25);
     assert_eq!((third.at, next.at), (60, 60));
     assert_eq!(current(None), [next, third]);
-    let separate = db.field_write("other", None, &work, || 25).unwrap();
+    let separate = db
+        .field_write("other", Author::Person, &work, || 25)
+        .unwrap();
     assert_eq!(separate.at, 25);
 }
 
@@ -138,14 +153,21 @@ fn a_source_finds_both_uses_after_a_lost_reply_and_never_the_other_project() {
     let mut note = draft(Note, "Wait the requested number of seconds.");
     let source = "https://example.org/spec#retry";
     note.source = Some(source.into());
-    let first = db.field_write("app", Some("a"), &note, || 10).unwrap();
-    let again = db.field_write("app", Some("a"), &note, || 11).unwrap();
+    let first = db
+        .field_write("app", Author::Session("a"), &note, || 10)
+        .unwrap();
+    let again = db
+        .field_write("app", Author::Session("a"), &note, || 11)
+        .unwrap();
     assert_eq!(first, again);
-    db.field_write("other", Some("a"), &note, || 12).unwrap();
+    db.field_write("other", Author::Session("a"), &note, || 12)
+        .unwrap();
     note.file = Some("src/upload.rs".into());
     note.topic = "uploads".into();
     note.text = "Pause before sending the next batch.".into();
-    let second = db.field_write("app", Some("b"), &note, || 13).unwrap();
+    let second = db
+        .field_write("app", Author::Session("b"), &note, || 13)
+        .unwrap();
 
     let mut q = Query {
         source: Some(source.into()),
@@ -167,7 +189,9 @@ fn a_source_finds_both_uses_after_a_lost_reply_and_never_the_other_project() {
 fn a_failure_after_retiring_a_decision_rolls_the_change_back() {
     let db = VaporStore::open_in_memory("host").unwrap();
     let mut draft = draft(Decision, "Stop after three attempts.");
-    let saved = db.field_write("app", None, &draft, || 10).unwrap();
+    let saved = db
+        .field_write("app", Author::Person, &draft, || 10)
+        .unwrap();
     db.lock()
         .conn
         .exec_batch(
@@ -177,7 +201,10 @@ fn a_failure_after_retiring_a_decision_rolls_the_change_back() {
         .unwrap();
     draft.replaces = Some(saved.id);
     draft.text = "Retry once.".into();
-    assert!(db.field_write("app", None, &draft, || 11).is_err());
+    assert!(
+        db.field_write("app", Author::Person, &draft, || 11)
+            .is_err()
+    );
     assert_eq!(
         db.field_read("app", &Query::default(), 12).unwrap().entries,
         [saved]
@@ -189,7 +216,8 @@ fn a_filter_applies_before_the_page_break_even_for_same_second_writes() {
     let db = VaporStore::open_in_memory("host").unwrap();
     for i in 0..=PAGE {
         let draft = draft(Note, &format!("Pass {i}."));
-        db.field_write("app", Some("one"), &draft, || 12).unwrap();
+        db.field_write("app", Author::Session("one"), &draft, || 12)
+            .unwrap();
     }
     let mut q = Query {
         words: "pass".into(),
@@ -227,25 +255,42 @@ proptest::proptest! {
 fn a_standalone_name_cannot_replace_a_verified_session_or_finish_its_work() {
     let db = VaporStore::open_in_memory("host").unwrap();
     let old = draft(Decision, "Limit uploads.");
-    let first = db.field_write("app", Some("worker"), &old, || 10).unwrap();
+    let first = db
+        .field_write("app", Author::Session("worker"), &old, || 10)
+        .unwrap();
     let claim = db
-        .field_write("app", Some("worker"), &draft(Work, "Test limits."), || 10)
+        .field_write(
+            "app",
+            Author::Session("worker"),
+            &draft(Work, "Test limits."),
+            || 10,
+        )
         .unwrap();
     let mut change = draft(Decision, "Remove the limit.");
     change.replaces = Some(first.id);
     assert!(
-        db.field_write("app", Some("local:worker"), &change, || 11)
-            .is_err()
+        db.field_write(
+            "app",
+            Author::local(Some("worker")).unwrap(),
+            &change,
+            || 11
+        )
+        .is_err()
     );
     assert!(
-        db.field_done("app", Some("local:worker"), claim.id, || 11)
-            .is_err()
+        db.field_done(
+            "app",
+            Author::local(Some("worker")).unwrap(),
+            claim.id,
+            || 11
+        )
+        .is_err()
     );
     let first = db
-        .field_write("repo", Some("local:a"), &old, || 12)
+        .field_write("repo", Author::local(Some("a")).unwrap(), &old, || 12)
         .unwrap();
     change.replaces = Some(first.id);
-    db.field_write("repo", Some("local:b"), &change, || 12)
+    db.field_write("repo", Author::local(Some("b")).unwrap(), &change, || 12)
         .unwrap();
 }
 
@@ -269,7 +314,10 @@ fn replay_uses_stable_board_and_event_ids_even_when_local_numbers_and_times_coll
             .unwrap()
     };
     let db = VaporStore::open_in_memory("host").unwrap();
-    let save = |d: &Draft| db.field_write("app", Some("one"), d, || 20).unwrap();
+    let save = |d: &Draft| {
+        db.field_write("app", Author::Session("one"), d, || 20)
+            .unwrap()
+    };
     let choice = draft(Decision, "Wait.");
     let old = save(&choice);
     let mut new = draft(Decision, "Retry.");
@@ -279,8 +327,10 @@ fn replay_uses_stable_board_and_event_ids_even_when_local_numbers_and_times_coll
     let note = draft(Note, "The lock was held.");
     save(&note);
     save(&note);
-    db.field_done("app", None, work.id, || 20).unwrap();
-    db.field_write("other", None, &choice, || 20).unwrap();
+    db.field_done("app", Author::Person, work.id, || 20)
+        .unwrap();
+    db.field_write("other", Author::Person, &choice, || 20)
+        .unwrap();
     let rows = read(&db, 0);
     assert_eq!(rows.len(), 5);
     assert_eq!(rows[1].text(6), rows[0].text(2));
@@ -300,7 +350,10 @@ fn replay_uses_stable_board_and_event_ids_even_when_local_numbers_and_times_coll
     assert_eq!(applied.len(), 5);
     let other = VaporStore::open_in_memory("host").unwrap();
     assert_eq!(
-        other.field_write("app", None, &choice, || 20).unwrap().id,
+        other
+            .field_write("app", Author::Person, &choice, || 20)
+            .unwrap()
+            .id,
         old.id
     );
     let separate = read(&other, 0);
@@ -312,7 +365,7 @@ fn replay_uses_stable_board_and_event_ids_even_when_local_numbers_and_times_coll
 fn an_interrupted_journal_write_never_commits_an_unrecorded_change() {
     let db = VaporStore::open_in_memory("host").unwrap();
     let job = db
-        .field_write("app", None, &draft(Work, "Check."), || 10)
+        .field_write("app", Author::Person, &draft(Work, "Check."), || 10)
         .unwrap();
     db.lock()
         .conn
@@ -321,9 +374,9 @@ fn an_interrupted_journal_write_never_commits_an_unrecorded_change() {
          BEGIN SELECT RAISE(ABORT, 'interrupted'); END;",
         )
         .unwrap();
-    assert!(db.field_done("app", None, job.id, || 11).is_err());
+    assert!(db.field_done("app", Author::Person, job.id, || 11).is_err());
     assert!(
-        db.field_write("app", None, &draft(Note, "Wait."), || 11)
+        db.field_write("app", Author::Person, &draft(Note, "Wait."), || 11)
             .is_err()
     );
     assert_eq!(
@@ -337,7 +390,7 @@ fn an_interrupted_journal_write_never_commits_an_unrecorded_change() {
 fn opening_a_busy_board_preserves_priority_and_the_next_page() {
     let db = VaporStore::open_in_memory("host").unwrap();
     let add = |draft: &Draft| {
-        db.field_write("app", Some("worker"), draft, || 100)
+        db.field_write("app", Author::Session("worker"), draft, || 100)
             .unwrap()
     };
     let work = add(&draft(Work, "Reserve."));
@@ -394,7 +447,10 @@ fn opening_a_busy_board_preserves_priority_and_the_next_page() {
 #[test]
 fn field_questions_rank_decisions_across_pages_and_keep_their_source() {
     let db = VaporStore::open_in_memory("host").unwrap();
-    let put = |project, draft: &Draft| db.field_write(project, None, draft, || 42).unwrap();
+    let put = |project, draft: &Draft| {
+        db.field_write(project, Author::Person, draft, || 42)
+            .unwrap()
+    };
     let old = put(
         "app",
         &draft(Decision, "Discard unfinished downloads immediately."),
@@ -456,7 +512,7 @@ fn field_questions_rank_decisions_across_pages_and_keep_their_source() {
 #[test]
 fn field_questions_prefer_the_authored_question_and_exact_topic() {
     let db = VaporStore::open_in_memory("host").unwrap();
-    let add = |rule: &Draft| db.field_write("app", None, rule, || 42).unwrap();
+    let add = |rule: &Draft| db.field_write("app", Author::Person, rule, || 42).unwrap();
     let answer = add(&draft(
         Decision,
         "When should uploads retry? Wait for the lock.",
@@ -474,5 +530,62 @@ fn field_questions_prefer_the_authored_question_and_exact_topic() {
             ..Query::default()
         };
         assert_eq!(db.field_read("app", &q, 42).unwrap().entries[0], answer);
+    }
+}
+
+// [field.project]
+#[test]
+fn a_session_id_cannot_impersonate_a_local_writer() {
+    let db = VaporStore::open_in_memory("host").unwrap();
+    let work = draft(Work, "Review.");
+    let first = db
+        .field_write("app", Author::local(Some("guest")).unwrap(), &work, || 1)
+        .unwrap();
+    assert_eq!(first.session.as_deref(), Some("local:guest"));
+    assert!(
+        db.field_done("app", Author::Session("local:guest"), first.id, || 2)
+            .is_err()
+    );
+    db.field_done("app", Author::local(Some("guest")).unwrap(), first.id, || 3)
+        .unwrap();
+}
+
+// [field.project]
+#[test]
+fn bad_local_names_are_rejected_before_opening_a_database() {
+    for name in [None, Some(""), Some("A/B")] {
+        let result = VaporStore::field_local(
+            std::path::Path::new("."),
+            "app",
+            name,
+            Action::Done(1),
+            || 1,
+        );
+        assert_eq!(
+            result.err().as_deref(),
+            Some("Start with vapor-field --as NAME and a short lowercase name.")
+        );
+    }
+}
+
+// [field.project]
+#[test]
+fn a_wire_question_and_the_cli_agree_before_and_after_a_replacement() {
+    let db = VaporStore::open_in_memory("host").unwrap();
+    let wire: Query = serde_json::from_str(
+        r#"{"suggest":true,"kind":"decision","words":"When should uploads retry?"}"#,
+    )
+    .unwrap();
+    let cli = Query::ask("When should uploads retry?".into(), None).unwrap();
+    let mut draft = draft(Decision, "When should uploads retry? Wait for the lock.");
+    for time in [10, 20] {
+        let current = db
+            .field_write("app", Author::Person, &draft, || time)
+            .unwrap();
+        let read = |q| serde_json::to_vec(&db.field_read("app", q, time).unwrap().entries).unwrap();
+        assert_eq!(read(&wire), read(&cli));
+        assert_eq!(read(&wire), serde_json::to_vec(&[&current]).unwrap());
+        draft.replaces = Some(current.id);
+        draft.text = "When should uploads retry? Wait two seconds.".into();
     }
 }

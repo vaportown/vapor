@@ -94,11 +94,14 @@ pub(crate) fn import(state: &DaemonState, db: &VaporStore, now: Secs) -> bool {
 // ---- What the screen shows ----
 
 pub(crate) fn read(state: &DaemonState, sessions: &[Session], needs: &[Need]) -> Vec<Mission> {
-    let missions = state
+    let mut missions = state
         .vapor_store()
         .map_err(|e| e.to_string())
         .and_then(|db| db.list_missions(None, LINES))
         .unwrap_or_default();
+    for listed in &mut missions {
+        state.mission_memory().show_checks(&mut listed.mission);
+    }
     let title = |id: &str| {
         let other = missions.iter().find(|m| m.mission.id == id);
         other.map_or("another mission".into(), |m| m.mission.title.clone())
@@ -143,6 +146,13 @@ fn for_display(listed: &Listed) -> (std::borrow::Cow<'_, MissionRecord>, Manager
             let line = format!("{why} {}", mission.status_line);
             mission.to_mut().status_line = line.trim_end().into();
         }
+    }
+    if mission.done
+        && let Some(why) = mission.checks.as_ref().and_then(|c| c.problem.clone())
+    {
+        let mission = mission.to_mut();
+        mission.done = false;
+        mission.status_line = why;
     }
     (mission, manager)
 }
@@ -196,6 +206,7 @@ fn on_the_screen(
         models: mission.models.clone(),
         every: mission.every_secs,
         auto_stop: mission.auto_stop,
+        checks: mission.checks.clone(),
         failed: manager.stop.outcome == Some(StopOutcome::Failed),
     }
 }
@@ -286,6 +297,88 @@ fn by(entry: &Entry, mission: &str, title: impl Fn(&str) -> String) -> String {
 
 // ---- What the person does on the screen ----
 
+/// One stable start key per canonical Shepherd folder.
+pub(crate) fn shepherd_key(folder: &str) -> String {
+    format!("shepherd/{:x}", Sha256::digest(folder))
+}
+
+/// Chooses a low-effort model supported by a usable local login on this host, preferring Sol.
+async fn default_shepherd_model(state: &DaemonState) -> Family {
+    use vapor_proto::{AccountReadiness, ProviderKind};
+    let accounts = state.accounts().await;
+    let enrolled = |provider: ProviderKind, usable_only: bool| {
+        accounts.iter().any(|row| {
+            row.provider == provider
+                && crate::trail::local_enrollment(row, state.host_id())
+                && !vapor_providers::onboarding::is_retired_managed_codex(row)
+                && (!usable_only
+                    || matches!(
+                        row.readiness,
+                        AccountReadiness::Ready | AccountReadiness::Limited { .. }
+                    ))
+        })
+    };
+    for usable_only in [true, false] {
+        if enrolled(ProviderKind::Codex, usable_only) {
+            return Family::Sol;
+        }
+        if enrolled(ProviderKind::Claude, usable_only) {
+            return Family::Sonnet;
+        }
+        if enrolled(ProviderKind::Antigravity, usable_only) {
+            return Family::Neon;
+        }
+    }
+    Family::Sol
+}
+
+/// Turns the default Shepherd mission on or off from Settings or first-run onboarding.
+/// Never pops open a chat pane during onboarding; the scheduler starts scheduled runs
+/// and opening Shepherd on the screen opens its chat on demand.
+pub(crate) async fn set_shepherd(state: &DaemonState, on: bool) -> Result<(), No> {
+    if !on {
+        let daemon = state.clone();
+        db(state, move |db, now| {
+            usage::change_activity(&daemon, db, false, || {
+                db.pause_shepherd_missions(&daemon.host_id().0, now)
+            })
+            .map(drop)
+        })
+        .await?;
+        changed(state);
+        return Ok(());
+    }
+    let home = state.effective_home_dir();
+    let folder = home
+        .canonicalize()
+        .unwrap_or(home)
+        .into_os_string()
+        .into_string()
+        .map_err(|_| No::new(Refusal::Failed, "Choose a home folder with a UTF-8 path."))?;
+    let key = shepherd_key(&folder);
+    let schedule = wire::Shepherd {
+        model: default_shepherd_model(state).await,
+        ..wire::Shepherd::default()
+    };
+    let daemon = state.clone();
+    db(state, move |db, now| {
+        usage::change_activity(&daemon, db, true, || {
+            db.enable_default_shepherd(
+                &daemon.host_id().0,
+                &key,
+                &folder,
+                wire::SHEPHERD_BRIEF,
+                schedule,
+                now,
+            )
+        })
+        .map(drop)
+    })
+    .await?;
+    changed(state);
+    Ok(())
+}
+
 /// Starts a mission with `prompt` as its brief. The same `key` never starts two.
 pub(crate) async fn start(
     state: &DaemonState,
@@ -294,8 +387,53 @@ pub(crate) async fn start(
     folder: Option<String>,
 ) -> Reply {
     let folder = folder.unwrap_or_else(|| models::last_folder(state));
-    let id = create(state, key, prompt, folder, Author::Person, None, None).await?;
+    let id = create(
+        state,
+        key,
+        prompt,
+        folder,
+        Author::Person,
+        Settings::default(),
+    )
+    .await?;
     Ok(HomeReply::Started { id })
+}
+
+/// Keep a symlink change from silently moving the worktree after the
+/// person reviewed its tests. Only a new edit can move this mission.
+fn pin_folder(folder: &str) -> Result<String, String> {
+    std::path::Path::new(folder)
+        .canonicalize()
+        .ok()
+        .and_then(|path| path.into_os_string().into_string().ok())
+        .ok_or_else(|| "Choose a mission folder that exists and has a UTF-8 path.".into())
+}
+
+#[derive(Default)]
+struct Settings {
+    auto_stop: Option<StopPolicy>,
+    schedule: Option<wire::Shepherd>,
+    require_checks: Vec<String>,
+}
+
+impl Settings {
+    /// A retry returns the original mission. Never let a checked start
+    /// silently reuse a mission that runs without those requirements.
+    fn same_requirements(&self, mission: &MissionRecord) -> Result<(), String> {
+        if self.require_checks.is_empty()
+            || mission.checks.as_ref().is_some_and(|c| {
+                self.require_checks
+                    .iter()
+                    .eq(c.required.iter().map(|p| &p.id))
+            })
+        {
+            return Ok(());
+        }
+        Err(format!(
+            "Mission {} has different requirements. Use vapor mission edit {} --require-checks to change them.",
+            mission.id, mission.id
+        ))
+    }
 }
 
 async fn create(
@@ -304,17 +442,20 @@ async fn create(
     prompt: String,
     folder: String,
     by: Author,
-    auto_stop: Option<StopPolicy>,
-    schedule: Option<wire::Shepherd>,
+    settings: Settings,
 ) -> Result<String, No> {
+    let schedule = settings.schedule;
     if let Err(missing) = actions::exists(&folder) {
         // The original start may have committed before the project moved.
-        return db(state, move |db, _| db.mission_started_by(&key))
+        let mission = db(state, move |db, _| db.mission_started_by(&key))
             .await?
-            .map(|mission| mission.id)
-            .ok_or(missing);
+            .ok_or(missing)?;
+        settings
+            .same_requirements(&mission)
+            .map_err(|why| No::new(Refusal::Failed, why))?;
+        return Ok(mission.id);
     }
-    let new = NewMission {
+    let mut new = NewMission {
         key,
         title: if schedule.is_some() {
             "Shepherd".into()
@@ -324,13 +465,23 @@ async fn create(
         brief: prompt,
         folder,
         by,
-        auto_stop,
+        auto_stop: settings.auto_stop,
     };
     let daemon = state.clone();
     let mission = db(state, move |db, now| {
+        let pins = if settings.require_checks.is_empty() {
+            Vec::new()
+        } else if let Some(original) = db.mission_started_by(&new.key)? {
+            settings.same_requirements(&original)?;
+            return Ok(original);
+        } else {
+            new.folder = pin_folder(&new.folder)?;
+            vapor_field::pin_checks(&new.folder, &settings.require_checks)?
+        };
         let (mission, first) = usage::change_activity(&daemon, db, true, || {
-            db.create_mission_with_schedule(&new, now, schedule)
+            db.create_mission_with_checks(&new, now, schedule, &pins)
         })?;
+        settings.same_requirements(&mission)?;
         if first && new.by == Author::Person && schedule.is_none() {
             let choice = Choice {
                 openrouter_model: None,
@@ -565,6 +716,18 @@ the person names one. It is the most fuel that the mission may use in seven days
 is one US cent at the price of the API. Vapor asks the person before a limit goes up. Vapor \
 Forum and checkpoints are gone, also when a brief names them.\n\n";
 
+/// Mention the pins even in the first chat, before a manager has written a status.
+pub(crate) fn check_hint(mission: &MissionRecord) -> String {
+    mission.checks.as_ref().map_or_else(String::new, |checks| {
+        format!(
+            "This mission requires Field checks ({}). Read the latest results with \
+             `vapor mission show`. Only the person can change the requirements or \
+             replay a check for completion from a terminal outside a session.\n\n",
+            checks.ids()
+        )
+    })
+}
+
 fn chat_prompt(mission: &MissionRecord, log: &[Entry]) -> String {
     // A log begins with the brief, which comes last here.
     let agent_brief = log
@@ -585,6 +748,7 @@ fn chat_prompt(mission: &MissionRecord, log: &[Entry]) -> String {
         Status::Paused | Status::Archived => CHAT_PAUSED,
     });
     prompt.push_str(CHAT_COMMANDS);
+    prompt.push_str(&check_hint(mission));
     if !log.is_empty() {
         prompt.push_str("The newest entries of the log:\n\n");
         for entry in log {
@@ -690,7 +854,9 @@ async fn command(
         Ok(Writer::Session { session })
             if matches!(
                 request,
-                wire::Request::Create { .. } | wire::Request::Shepherd { .. }
+                wire::Request::Create { .. }
+                    | wire::Request::CreateChecked { .. }
+                    | wire::Request::Shepherd { .. }
             ) =>
         {
             creator(&state, peer, &session)
@@ -798,12 +964,29 @@ async fn answer(
     request: wire::Request,
 ) -> Result<wire::Reply, No> {
     use wire::Request;
+    let require_checks = if let Request::CreateChecked { require_checks, .. } = &request {
+        if *caller != Caller::Person {
+            return Err(No::new(
+                Refusal::Failed,
+                "Only the person can require project checks.",
+            ));
+        }
+        wire::check_ids(require_checks).map_err(|why| No::new(Refusal::Failed, why))?;
+        require_checks.clone()
+    } else {
+        Vec::new()
+    };
     match request {
         Request::Shepherd {
             brief,
             folder,
             schedule,
         } => {
+            if let Some(why) =
+                crate::settings::disabled_by_env_reason(vapor_proto::settings::Setting::Shepherd)
+            {
+                return Err(No::new(Refusal::Failed, why));
+            }
             let author = caller.starter(&brief)?;
             schedule
                 .check()
@@ -819,8 +1002,19 @@ async fn answer(
                     "Choose a mission folder with a UTF-8 path.",
                 )
             })?;
-            let key = format!("shepherd/{:x}", Sha256::digest(&folder));
-            let id = create(state, key, brief, folder, author, None, Some(schedule)).await?;
+            let key = shepherd_key(&folder);
+            let id = create(
+                state,
+                key,
+                brief,
+                folder,
+                author,
+                Settings {
+                    schedule: Some(schedule),
+                    ..Settings::default()
+                },
+            )
+            .await?;
             show(state, caller, id, 0).await
         }
         Request::Create {
@@ -828,6 +1022,13 @@ async fn answer(
             folder,
             key,
             auto_stop,
+        }
+        | Request::CreateChecked {
+            brief,
+            folder,
+            key,
+            auto_stop,
+            ..
         } => {
             let author = caller.starter(&brief)?;
             if let Some(key) = key.as_deref() {
@@ -840,7 +1041,19 @@ async fn answer(
                 serde_json::to_vec(&(&author, &folder, brief.trim_end_matches(['\r', '\n']), key))
                     .map_err(|e| No::new(Refusal::Failed, e.to_string()))?;
             let key = format!("cli/{:x}", Sha256::digest(input));
-            let id = create(state, key, brief, folder, author, auto_stop, None).await?;
+            let id = create(
+                state,
+                key,
+                brief,
+                folder,
+                author,
+                Settings {
+                    auto_stop,
+                    require_checks,
+                    ..Settings::default()
+                },
+            )
+            .await?;
             show(state, caller, id, 0).await
         }
         Request::List { all } => {
@@ -868,9 +1081,15 @@ async fn answer(
             changed(state);
             Ok(wire::Reply::Logged { seq })
         }
-        Request::Edit { mission, edit } => {
+        Request::Edit { mission, mut edit } => {
             let mission = find(state, caller, mission, NAME).await?;
             let id = mission.id.clone();
+            if edit.require_checks.is_some() && *caller != Caller::Person {
+                return Err(No::new(
+                    Refusal::Failed,
+                    "Only the person can change the required project checks.",
+                ));
+            }
             // [missions.chat] Use the caller's live binding. An edit never
             // names its own author or supplies the actions shown to the person.
             if let Caller::Agent(session) = caller {
@@ -933,7 +1152,20 @@ async fn answer(
             edit.folder.as_deref().map(actions::exists).transpose()?;
             let (at, by, session) = (id.clone(), caller.author(), caller.session());
             let mission = db(state, move |db, now| {
-                db.edit_mission(&at, &edit, by, session.as_deref(), now)
+                if let Some(ids) = &edit.require_checks {
+                    let pins = if ids.is_empty() {
+                        Vec::new()
+                    } else {
+                        wire::check_ids(ids)?;
+                        let folder = pin_folder(edit.folder.as_deref().unwrap_or(&mission.folder))?;
+                        let pins = vapor_field::pin_checks(&folder, ids)?;
+                        edit.folder = Some(folder);
+                        pins
+                    };
+                    db.edit_mission_checks(&mission, &edit, &pins, now)
+                } else {
+                    db.edit_mission(&at, &edit, by, session.as_deref(), now)
+                }
             })
             .await?;
             name_chat(state, &mission).await;
@@ -1103,13 +1335,20 @@ async fn show(
 /// One mission or all of them, with the newest `log` entries of each.
 async fn look(state: &DaemonState, id: Option<String>, log: usize) -> Result<Vec<Shown>, No> {
     let reader = state.clone();
-    db(state, move |db, _| {
+    db(state, move |db, now| {
         let needs = super::needs::read(&reader);
         let (_, sessions, ..) = super::sessions::read(&reader, &needs);
         let missions = db
             .list_missions(id.as_deref(), log)?
             .into_iter()
-            .map(|listed| {
+            .map(|mut listed| {
+                if id.is_some() {
+                    reader
+                        .mission_memory()
+                        .refresh_checks(&reader, db, &mut listed.mission, now);
+                } else {
+                    reader.mission_memory().show_checks(&mut listed.mission);
+                }
                 let (mission, manager) = for_display(&listed);
                 let state = state_of(&mission, &manager, &sessions, &needs);
                 let doing = |id: &str| sessions.iter().find(|s| s.id == id).map(|s| s.state);

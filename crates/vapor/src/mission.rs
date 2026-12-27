@@ -16,8 +16,8 @@ use vapor_home::missions::doing;
 use vapor_home::view::age;
 use vapor_proto::home::{Effort, Family, MissionAct, MissionFuel, Secs, SessionState};
 use vapor_proto::missions::{
-    AutoStop, Bound, Edit, Entry, EntryKind, Limit, ROUTE, Reply, Request, Schedule, Shepherd,
-    Shown, check_start_key,
+    AutoStop, Bound, Checks, Edit, Entry, EntryKind, Limit, ROUTE, Reply, Request, Schedule,
+    Shepherd, Shown, check_ids, check_start_key,
 };
 use vapor_providers::antigravity::parse_rfc3339_to_unix_secs;
 
@@ -111,7 +111,13 @@ fn parse(
             let args = Args::read(
                 rest,
                 &["--json", "--until-done"],
-                &["--folder", "--key", "--max-checks", "--until"],
+                &[
+                    "--folder",
+                    "--key",
+                    "--max-checks",
+                    "--until",
+                    "--require-checks",
+                ],
             )?;
             // Reject the former two-argument form so the ID cannot become part of the brief.
             if args.words.len() != 1 {
@@ -132,11 +138,22 @@ fn parse(
             let brief = text(&args.words, "the mission brief")?;
             check_brief(&brief)?;
             json = args.has("--json");
-            Request::Create {
-                brief,
-                folder,
-                key: key.map(Into::into),
-                auto_stop,
+            let key = key.map(Into::into);
+            if let Some(require_checks) = requirements(&args)? {
+                Request::CreateChecked {
+                    brief,
+                    folder,
+                    key,
+                    auto_stop,
+                    require_checks,
+                }
+            } else {
+                Request::Create {
+                    brief,
+                    folder,
+                    key,
+                    auto_stop,
+                }
             }
         }
         "list" => {
@@ -179,8 +196,15 @@ fn parse(
         "edit" => {
             let mut args = Args::read(
                 rest,
-                &["--brief-stdin", "--until-done", "--keep-going", "--json"],
                 &[
+                    "--brief-stdin",
+                    "--until-done",
+                    "--keep-going",
+                    "--clear-checks",
+                    "--json",
+                ],
+                &[
+                    "--require-checks",
                     "--title",
                     "--folder",
                     "--every",
@@ -316,7 +340,24 @@ fn edit(args: &Args<'_>, brief: Option<String>, now: Secs) -> Result<Edit, Strin
         models: models.transpose()?,
         limit: limit.transpose()?,
         auto_stop: stop_policy(args, now, true)?,
+        require_checks: requirements(args)?,
     })
+}
+
+fn requirements(args: &Args<'_>) -> Result<Option<Vec<String>>, String> {
+    let clear = args.has("--clear-checks");
+    let Some(value) = args.get("--require-checks") else {
+        return Ok(clear.then(Vec::new));
+    };
+    if clear {
+        return Err("Choose --require-checks or --clear-checks.".into());
+    }
+    let ids = value
+        .split(',')
+        .map(|s| s.trim().to_owned())
+        .collect::<Vec<_>>();
+    check_ids(&ids)?;
+    Ok(Some(ids))
 }
 
 fn stop_policy(args: &Args<'_>, now: Secs, allow_edit: bool) -> Result<Option<AutoStop>, String> {
@@ -467,7 +508,7 @@ fn shepherd_plan(
     }
     schedule.check()?;
     let folder = start_folder(args.get("--folder"))?;
-    let mut brief = crate::embedded_text::shepherd()?;
+    let mut brief = vapor_proto::missions::SHEPHERD_BRIEF.to_owned();
     if args.has("--instructions-stdin") {
         let instructions = read()?;
         let text = instructions.trim();
@@ -565,7 +606,7 @@ async fn run_plan(plan: Plan, now: Secs) -> Result<i32, String> {
 /// must never switch the stream to someone else's log.
 async fn follow(mut mission: Option<String>, mut log: u32) -> Result<i32, String> {
     use std::io::Write;
-    let mut after = None;
+    let mut after: Option<(u64, Option<Checks>)> = None;
     loop {
         let Reply::Mission { mission: shown } = send(&Request::Show { mission, log }).await? else {
             return Err("Vapor didn't return the mission. Run vapor mission list.".into());
@@ -573,8 +614,8 @@ async fn follow(mut mission: Option<String>, mut log: u32) -> Result<i32, String
         let id = &shown.mission.id;
         let now = now();
         let offset = vapor_os::terminal::utc_offset(now).unwrap_or(0);
-        let lines = if let Some(last) = after {
-            fresh_log(&shown, last, now, offset)
+        let lines = if let Some((last, checks)) = after {
+            fresh_log(&shown, last, checks.as_ref(), now, offset)
         } else {
             show(&shown, now, offset)
         };
@@ -587,13 +628,19 @@ async fn follow(mut mission: Option<String>, mut log: u32) -> Result<i32, String
             .map_err(|e| e.to_string())?;
         }
         mission = Some(id.clone());
-        after = Some(shown.mission.last_line);
+        after = Some((shown.mission.last_line, shown.mission.checks));
         log = 50;
         tokio::time::sleep(Duration::from_secs(15)).await;
     }
 }
 
-fn fresh_log(shown: &Shown, last: u64, now: Secs, offset: i32) -> String {
+fn fresh_log(
+    shown: &Shown,
+    last: u64,
+    previous: Option<&Checks>,
+    now: Secs,
+    offset: i32,
+) -> String {
     let mut lines = Vec::new();
     let mut seen = last;
     for item in shown.log.iter().filter(|e| e.seq > last) {
@@ -611,6 +658,10 @@ fn fresh_log(shown: &Shown, last: u64, now: Secs, offset: i32) -> String {
             entry(item, &shown.mission.id, now)
         ));
         seen = item.seq;
+    }
+    let checks = shown.mission.checks.as_ref();
+    if previous != checks {
+        lines.push(checks.map_or_else(|| "Required checks removed.".to_owned(), Checks::summary));
     }
     lines.join("\n")
 }
@@ -633,6 +684,21 @@ async fn send(request: &Request) -> Result<Reply, String> {
 }
 
 fn answer(request: &Request, status: u16, reply: &[u8]) -> Result<Reply, String> {
+    if matches!(status, 400 | 404 | 422 | 426)
+        && matches!(
+            request,
+            Request::CreateChecked { .. }
+                | Request::Edit {
+                    edit: Edit {
+                        require_checks: Some(_),
+                        ..
+                    },
+                    ..
+                }
+        )
+    {
+        return Err("The daemon refused the project checks. Use a matching CLI and daemon, then run vapor mission list.".into());
+    }
     if matches!(status, 400 | 404 | 422 | 426) && matches!(request, Request::Shepherd { .. }) {
         return Err("The daemon refused the Shepherd mission. Check vapor mission list and use a matching CLI and daemon.".into());
     }
@@ -667,7 +733,7 @@ fn words(request: &Request, reply: &Reply, now: Secs, offset: i32) -> String {
             };
             missions.iter().map(row).collect::<Vec<_>>().join("\n")
         }
-        (Request::Create { .. }, Reply::Mission { mission }) => {
+        (Request::Create { .. } | Request::CreateChecked { .. }, Reply::Mission { mission }) => {
             let title = vapor_home::view::cut(&mission.mission.title, 48);
             let state = state(mission, now, offset);
             format!("{}  {title}  {state}", mission.mission.id)
@@ -705,7 +771,8 @@ fn state(shown: &Shown, now: Secs, offset: i32) -> String {
     let workers = shown.workers.iter().filter(|w| open(&w.state)).count();
     let check = shown.mission.check_at;
     let check = check.map(|at| format!("check {}", when(at, now, offset)));
-    let parts = [doing(shown.state, workers, now, offset), check];
+    let checks = shown.mission.checks.as_ref().map(Checks::summary);
+    let parts = [doing(shown.state, workers, now, offset), check, checks];
     parts.into_iter().flatten().collect::<Vec<_>>().join(", ")
 }
 

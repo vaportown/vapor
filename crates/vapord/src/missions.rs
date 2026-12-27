@@ -24,7 +24,7 @@ mod keep;
 mod seen;
 #[cfg(test)]
 pub(crate) use desk::stored;
-pub(crate) use git::repository;
+pub(crate) use git::{in_cache, kept, repository};
 pub(crate) use keep::{Memory, act, any_active, hold, turns, wish};
 
 /// The logins that a mission's worker can't move to, because the mission doesn't allow the model

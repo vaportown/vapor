@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! Private, passive Trail observations. The daemon never copies transcript content.
+#[path = "trail_pricing.rs"]
+pub(crate) mod pricing;
 #[path = "trail_revisions.rs"]
 pub(crate) mod revisions;
 

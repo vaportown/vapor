@@ -11,6 +11,7 @@ mod proposal;
 use crate::VaporStore;
 use crate::notifications::{self, NotificationRow, Write};
 use crate::sqlite_ffi::{SqlRow, SqlVal, SqliteConn};
+use crate::verification::Fence;
 use std::collections::BTreeMap;
 use vapor_events::{Timestamp, Trust};
 use vapor_notify::{
@@ -23,6 +24,8 @@ use vapor_proto::missions::{
     ANSWER, Author, AutoStop, Bound, Edit, Entry, EntryKind, Limit, MissionRecord, NO_ANSWER,
     Schedule, Shepherd, Status, StopPolicy,
 };
+use vapor_proto::missions::{Checks, check_ids};
+use vapor_proto::verification::Requirement;
 
 /// The chat can improve the brief before the manager looks at it for the first time.
 pub const FIRST_CHECK_SECS: u64 = 120;
@@ -63,7 +66,8 @@ const COLUMNS: &str = concat!(
      CAST(manager AS BLOB),
      (SELECT fuel FROM mission_limits WHERE mission_id=missions.id),
      (SELECT json_object('max_checks',max_checks,'until',until_secs) FROM mission_auto_stop WHERE mission_id=missions.id),
-     (SELECT effort FROM mission_efforts WHERE mission_id=missions.id)"
+     (SELECT effort FROM mission_efforts WHERE mission_id=missions.id),
+     (SELECT CAST(pins AS BLOB) FROM mission_checks WHERE mission_id=missions.id)"
 );
 
 // Read bytes so that even invalid UTF-8 only stops its own mission. An empty
@@ -221,6 +225,9 @@ fn mission(row: &SqlRow) -> Result<MissionRecord, String> {
         return Err("Vapor can't tell how much of this mission's log was read.".into());
     }
     let mission = record(row, status);
+    if !matches!(row.0[23], SqlVal::Null) && mission.checks.is_none() {
+        return Err("Vapor can't read this mission's required project checks.".into());
+    }
     if row.get_opt_string(22).is_some() && mission.effort.is_none() {
         return Err("Vapor can't read this mission's effort.".into());
     }
@@ -248,6 +255,14 @@ fn record(row: &SqlRow, status: Status) -> MissionRecord {
             .into_iter()
             .filter_map(|m| serde_json::from_value(m).ok())
             .collect(),
+        checks: row.0[23].as_blob().and_then(|bytes| {
+            let required = serde_json::from_slice::<Vec<Requirement>>(bytes).ok()?;
+            valid_pins(&required).ok()?;
+            Some(Checks {
+                required,
+                problem: Some("Waiting for Field results.".into()),
+            })
+        }),
         effort: row.get_opt_string(22).and_then(|value| parse(&value).ok()),
         limit: number(row, 20).map(|fuel| u32::try_from(fuel).unwrap_or(u32::MAX)),
         auto_stop: row
@@ -260,6 +275,35 @@ fn record(row: &SqlRow, status: Status) -> MissionRecord {
         updated: row.get_u64(17),
         last_line: row.get_u64(18),
     }
+}
+
+fn valid_pins(pins: &[Requirement]) -> Result<(), String> {
+    let ids = pins.iter().map(|pin| pin.id.clone()).collect::<Vec<_>>();
+    check_ids(&ids)?;
+    if pins
+        .iter()
+        .any(|pin| pin.digest.len() != 64 || !pin.digest.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err("Invalid project check definition.".into());
+    }
+    Ok(())
+}
+
+fn set_checks(conn: &SqliteConn, id: &str, pins: &[Requirement]) -> Result<(), String> {
+    if pins.is_empty() {
+        conn.execute_cached(
+            "DELETE FROM mission_checks WHERE mission_id=?1",
+            &[id.into()],
+        )?;
+    } else {
+        valid_pins(pins)?;
+        let json = serde_json::to_string(pins).map_err(|e| e.to_string())?;
+        conn.execute_cached(
+            "INSERT OR REPLACE INTO mission_checks(mission_id,pins) VALUES(?1,?2)",
+            &[id.into(), json.into()],
+        )?;
+    }
+    Ok(())
 }
 
 fn labels(author: &str, kind: &str) -> Option<(Author, EntryKind)> {
@@ -314,6 +358,7 @@ fn inspect(conn: &SqliteConn, row: &SqlRow) -> Result<(MissionRecord, Option<Str
 fn listed_record(conn: &SqliteConn, row: &SqlRow) -> Result<MissionRecord, String> {
     let (mut mission, problem) = inspect(conn, row)?;
     if let Some(why) = problem {
+        mission.done = false;
         mission.status_line = why;
         if mission.status != Status::Archived {
             mission.status = Status::Paused;
@@ -982,6 +1027,20 @@ impl VaporStore {
         now: Secs,
         schedule: Option<Shepherd>,
     ) -> Result<(MissionRecord, bool), String> {
+        self.create_mission_with_checks(new, now, schedule, &[])
+    }
+
+    /// [missions.start-once] A mission cannot start between saving the brief and its checks.
+    pub fn create_mission_with_checks(
+        &self,
+        new: &NewMission,
+        now: Secs,
+        schedule: Option<Shepherd>,
+        pins: &[Requirement],
+    ) -> Result<(MissionRecord, bool), String> {
+        if !pins.is_empty() && new.by != Author::Person {
+            return Err("Only the person can require project checks.".into());
+        }
         if let Some(plan) = schedule {
             plan.check()?;
         }
@@ -1032,6 +1091,9 @@ impl VaporStore {
                     "INSERT INTO mission_efforts(mission_id,effort) VALUES(?1,?2)",
                     &[id.as_str().into(), Shepherd::EFFORT.name().into()],
                 )?;
+            }
+            if !pins.is_empty() {
+                set_checks(conn, &id, pins)?;
             }
             if new.auto_stop.is_some() {
                 set_auto_stop(conn, &id, new.auto_stop)?;
@@ -1187,7 +1249,25 @@ impl VaporStore {
         now: Secs,
     ) -> Result<MissionRecord, String> {
         Self::validate_edit(edit, now)?;
-        self.write_missions(|conn| Self::edit_in(conn, id, edit, by, session, now))
+        self.write_missions(|conn| Self::edit_in(conn, id, edit, by, session, now, None))
+    }
+
+    /// A person pinned definitions outside the write transaction. A concurrent
+    /// folder or settings change must not apply those definitions elsewhere.
+    pub fn edit_mission_checks(
+        &self,
+        base: &MissionRecord,
+        edit: &Edit,
+        pins: &[Requirement],
+        now: Secs,
+    ) -> Result<MissionRecord, String> {
+        Self::validate_edit(edit, now)?;
+        self.write_missions(|conn| {
+            if get(conn, &base.id)?.revision != base.revision {
+                return Err("The mission changed. Read it again before setting its checks.".into());
+            }
+            Self::edit_in(conn, &base.id, edit, Author::Person, None, now, Some(pins))
+        })
     }
 
     fn validate_edit(edit: &Edit, now: Secs) -> Result<(), String> {
@@ -1225,10 +1305,23 @@ impl VaporStore {
         by: Author,
         session: Option<&str>,
         now: Secs,
+        pins: Option<&[Requirement]>,
     ) -> Result<MissionRecord, String> {
         let old = get(conn, id)?;
         let title = edit.title.as_deref().unwrap_or(&old.title).trim();
         let folder = edit.folder.as_deref().unwrap_or(&old.folder);
+        let move_pinned = old.checks.is_some() && folder != old.folder;
+        if move_pinned && pins.is_none() {
+            return Err("To move this mission, set --require-checks for its new folder or use --clear-checks.".into());
+        }
+        match (&edit.require_checks, pins) {
+            (None, None) => {}
+            (Some(ids), Some(pins))
+                if by == Author::Person
+                    && session.is_none()
+                    && ids.iter().eq(pins.iter().map(|p| &p.id)) => {}
+            _ => return Err("Only the person can set the required project checks.".into()),
+        }
         let max_workers = edit.max_workers.unwrap_or(old.max_workers);
         let models = edit.models.as_ref().unwrap_or(&old.models);
         let limit = edit.limit.map_or(old.limit, Limit::fuel);
@@ -1251,6 +1344,26 @@ impl VaporStore {
         // A retry reads the new revision. The log tells it which decisions
         // came after the manager started, even if someone undid an edit.
         let mut changes = Vec::new();
+        let previous = old
+            .checks
+            .as_ref()
+            .map_or(&[][..], |c| c.required.as_slice());
+        let checks_changed = move_pinned || pins.is_some_and(|p| p != previous);
+        let check_words;
+        let changed_pins = pins.filter(|_| checks_changed);
+        if let Some(pins) = changed_pins {
+            check_words = if pins.is_empty() {
+                "Removed the required project checks.".into()
+            } else {
+                let ids = pins
+                    .iter()
+                    .map(|pin| pin.id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("Required project checks ({ids}).")
+            };
+            changes.push(check_words.as_str());
+        }
         if title != old.title {
             changes.push("Changed the title.");
         }
@@ -1302,16 +1415,23 @@ impl VaporStore {
         if let Some(brief) = brief {
             log(EntryKind::Brief, brief.clone())?;
         }
+        let reconsider = brief.is_some() || checks_changed;
         let check_at = old.check_at.map(|at| {
-            let at = if brief.is_some() { now } else { at };
+            let at = if reconsider { now } else { at };
             let at = run_at.map_or(at, |run| at.min(run));
             auto_stop
                 .and_then(|p| p.until)
                 .map_or(at, |until| at.min(until))
         });
+        // Release the old pins for a move and install the new ones after
+        // the folder changes. A rollback always keeps the original pair.
+        if move_pinned {
+            set_checks(conn, id, &[])?;
+        }
         conn.execute_cached(
                 "UPDATE missions SET title=?2,brief=?3,folder=?4,every_secs=?5,run_at=?6,
                      check_at=?7,max_workers=?8,models=?9,done=CASE WHEN ?10 THEN 0 ELSE done END,
+                     status_line=CASE WHEN ?12 AND done THEN '' ELSE status_line END,
                      revision=revision+1,
                      brief_revision=CASE WHEN ?10 THEN revision+1 ELSE brief_revision END,
                      updated=CASE WHEN status='archived' THEN updated ELSE max(updated,?11) END WHERE id=?1",
@@ -1327,10 +1447,14 @@ impl VaporStore {
                     serde_json::to_string(models)
                         .map_err(|e| e.to_string())?
                         .into(),
-                    brief.is_some().into(),
+                    reconsider.into(),
                     now.into(),
+                    checks_changed.into(),
                 ],
             )?;
+        if let Some(pins) = changed_pins {
+            set_checks(conn, id, pins)?;
+        }
         get(conn, id)
     }
 
@@ -1345,60 +1469,193 @@ impl VaporStore {
         act: MissionAct,
         now: Secs,
     ) -> Result<MissionRecord, String> {
-        self.write_missions(|conn| {
-            let old = get(conn, id)?;
-            let (status, words) = match (act, old.status) {
-                (MissionAct::Pause, Status::Active) => (Status::Paused, "Paused."),
-                (MissionAct::Pause, Status::Archived) => (Status::Paused, "Opened, and paused."),
-                (MissionAct::Resume, Status::Paused) => (Status::Active, "Resumed."),
-                (MissionAct::Archive, Status::Active | Status::Paused) => {
-                    (Status::Archived, "Archived.")
-                }
-                (MissionAct::Reopen | MissionAct::Resume, Status::Archived) => {
-                    (Status::Active, "Reopened.")
-                }
-                _ => return Ok(old),
-            };
-            proposal::withdraw(conn, id, now)?;
-            let status_line = match (old.status, status) {
-                (Status::Archived, Status::Paused) => OPENED,
-                // Its next line comes from the manager.
-                (Status::Paused, Status::Active) if old.status_line.ends_with(RESUME) => "",
-                _ => old.status_line.as_str(),
-            };
-            let run_at = match (old.run_at, old.every_secs) {
-                (Some(at), Some(every)) if status == Status::Active => {
-                    Some(next_run(at, every, now))
-                }
-                (at, _) => at,
-            };
-            let check_at = match (old.status, status) {
-                // The person reopened it to say something first.
-                (Status::Archived, Status::Active) => Some(now.saturating_add(FIRST_CHECK_SECS)),
-                (_, Status::Active) => Some(now),
-                _ => None,
-            };
-            if status == Status::Archived {
-                withdraw_all(conn, host, id, now)?;
-                clear_notices(conn, host, id, now)?;
-            } else if status == Status::Active {
-                clear_notices(conn, host, id, now)?;
+        self.write_missions(|conn| Self::set_mission_in(conn, host, id, act, now))
+    }
+
+    fn set_mission_in(
+        conn: &SqliteConn,
+        host: &str,
+        id: &str,
+        act: MissionAct,
+        now: Secs,
+    ) -> Result<MissionRecord, String> {
+        let old = get(conn, id)?;
+        let (status, words) = match (act, old.status) {
+            (MissionAct::Pause, Status::Active) => (Status::Paused, "Paused."),
+            (MissionAct::Pause, Status::Archived) => (Status::Paused, "Opened, and paused."),
+            (MissionAct::Resume, Status::Paused) => (Status::Active, "Resumed."),
+            (MissionAct::Archive, Status::Active | Status::Paused) => {
+                (Status::Archived, "Archived.")
             }
-            // Even two changes between looks need a fresh decision about the panes.
+            (MissionAct::Reopen | MissionAct::Resume, Status::Archived) => {
+                (Status::Active, "Reopened.")
+            }
+            _ => return Ok(old),
+        };
+        proposal::withdraw(conn, id, now)?;
+        let status_line = match (old.status, status) {
+            (Status::Archived, Status::Paused) => OPENED,
+            // Its next line comes from the manager.
+            (Status::Paused, Status::Active) if old.status_line.ends_with(RESUME) => "",
+            _ => old.status_line.as_str(),
+        };
+        let run_at = match (old.run_at, old.every_secs) {
+            (Some(at), Some(every)) if status == Status::Active => Some(next_run(at, every, now)),
+            (at, _) => at,
+        };
+        let check_at = match (old.status, status) {
+            // The person reopened it to say something first.
+            (Status::Archived, Status::Active) => Some(now.saturating_add(FIRST_CHECK_SECS)),
+            (_, Status::Active) => Some(now),
+            _ => None,
+        };
+        if status == Status::Archived {
+            withdraw_all(conn, host, id, now)?;
+            clear_notices(conn, host, id, now)?;
+        } else if status == Status::Active {
+            clear_notices(conn, host, id, now)?;
+        }
+        // Even two changes between looks need a fresh decision about the panes.
+        conn.execute_cached(
+            "UPDATE missions SET status=?2,check_at=?3,run_at=?4,status_line=?5,busy=1,
+                 updated=CASE WHEN ?2='archived' THEN ?6 ELSE updated END WHERE id=?1",
+            &[
+                id.into(),
+                word(&status)?.into(),
+                or_null(check_at.map(|at| run_at.map_or(at, |run| at.min(run)))),
+                or_null(run_at),
+                status_line.into(),
+                now.into(),
+            ],
+        )?;
+        note(conn, id, words, now)?;
+        get(conn, id)
+    }
+
+    /// All Shepherd missions created on this host, newest update first.
+    pub fn shepherd_missions(&self) -> Result<Vec<MissionRecord>, String> {
+        self.read_missions(Self::shepherd_missions_in)
+    }
+
+    fn shepherd_missions_in(conn: &SqliteConn) -> Result<Vec<MissionRecord>, String> {
+        conn.query_cached(
+            &format!(
+                "SELECT {COLUMNS} FROM missions
+                 WHERE id IN (
+                     SELECT mission_id FROM mission_log
+                     WHERE kind='brief' AND request_id LIKE 'start/shepherd/%'
+                 )
+                 ORDER BY updated DESC,id"
+            ),
+            &[],
+        )?
+        .iter()
+        .map(|row| listed_record(conn, row))
+        .collect()
+    }
+
+    /// Ensures one Shepherd mission is active: reuses an active Shepherd mission,
+    /// resumes the most recently updated paused Shepherd mission, reopens the
+    /// folder's archived Shepherd mission, or creates a new default Shepherd mission.
+    pub fn enable_default_shepherd(
+        &self,
+        host: &str,
+        key: &str,
+        folder: &str,
+        brief: &str,
+        schedule: Shepherd,
+        now: Secs,
+    ) -> Result<(MissionRecord, bool), String> {
+        schedule.check()?;
+        check_brief(brief)?;
+        check_folder(folder)?;
+        let request_id = start_key(key);
+        self.write_missions(|conn| {
+            let existing = Self::shepherd_missions_in(conn)?;
+            if let Some(active) = existing.iter().find(|m| m.status == Status::Active) {
+                return Ok((active.clone(), false));
+            }
+            if let Some(paused) = existing.iter().find(|m| m.status == Status::Paused) {
+                let resumed = Self::set_mission_in(conn, host, &paused.id, MissionAct::Resume, now)?;
+                return Ok((resumed, true));
+            }
+            if let Some(archived) = started_by(conn, &request_id)? {
+                let reopened =
+                    Self::set_mission_in(conn, host, &archived.id, MissionAct::Reopen, now)?;
+                return Ok((reopened, true));
+            }
+            let id = conn
+                .query_cached(
+                    "INSERT INTO missions(id,title,brief,folder,status,check_at,max_workers,created,updated)
+                     VALUES('m-'||lower(hex(randomblob(4))),'Shepherd',?1,?2,'active',?3,?4,?5,?5) RETURNING id",
+                    &[
+                        brief.into(),
+                        folder.into(),
+                        now.into(),
+                        u64::from(Shepherd::WORKERS).into(),
+                        now.into(),
+                    ],
+                )?
+                .first()
+                .ok_or("The mission wasn't stored.")?
+                .get_string(0);
             conn.execute_cached(
-                "UPDATE missions SET status=?2,check_at=?3,run_at=?4,status_line=?5,busy=1,
-                     updated=CASE WHEN ?2='archived' THEN ?6 ELSE updated END WHERE id=?1",
+                "UPDATE missions SET check_at=?2,run_at=?2,every_secs=?3,max_workers=?4,models=?5 WHERE id=?1",
                 &[
-                    id.into(),
-                    word(&status)?.into(),
-                    or_null(check_at.map(|at| run_at.map_or(at, |run| at.min(run)))),
-                    or_null(run_at),
-                    status_line.into(),
+                    id.as_str().into(),
                     now.into(),
+                    schedule.every_secs.into(),
+                    u64::from(Shepherd::WORKERS).into(),
+                    serde_json::to_string(&[schedule.model])
+                        .map_err(|e| e.to_string())?
+                        .into(),
                 ],
             )?;
-            note(conn, id, words, now)?;
-            get(conn, id)
+            conn.execute_cached(
+                "INSERT INTO mission_efforts(mission_id,effort) VALUES(?1,?2)",
+                &[id.as_str().into(), Shepherd::EFFORT.name().into()],
+            )?;
+            append(
+                conn,
+                &id,
+                &NewEntry {
+                    author: Author::Person,
+                    kind: EntryKind::Brief,
+                    text: brief.into(),
+                    session: None,
+                    key: Some(request_id),
+                },
+                now,
+            )?;
+            Ok((get(conn, &id)?, true))
+        })
+    }
+
+    /// Pauses every active Shepherd mission without discarding its edits or history.
+    pub fn pause_shepherd_missions(&self, host: &str, now: Secs) -> Result<usize, String> {
+        self.write_missions(|conn| {
+            let active: Vec<_> = Self::shepherd_missions_in(conn)?
+                .into_iter()
+                .filter(|m| m.status == Status::Active)
+                .collect();
+            for mission in &active {
+                Self::set_mission_in(conn, host, &mission.id, MissionAct::Pause, now)?;
+            }
+            Ok(active.len())
+        })
+    }
+
+    /// Session IDs of mission workers that recorded a result or problem entry in the log.
+    pub fn mission_workers_with_report(
+        &self,
+    ) -> Result<std::collections::BTreeSet<String>, String> {
+        self.read_missions(|conn| {
+            let rows = conn.query_cached(
+                "SELECT DISTINCT session_id FROM mission_log
+                 WHERE session_id IS NOT NULL AND kind IN ('result','problem')",
+                &[],
+            )?;
+            Ok(rows.iter().map(|r| r.get_string(0)).collect())
         })
     }
 
@@ -1575,7 +1832,7 @@ impl VaporStore {
                 let unread = unread(conn, &mission, mission.last_line)?;
                 all.push(Managed {
                     manager: manager_text(row, 19).to_owned(),
-                    busy: row.get_u64(23) != 0,
+                    busy: row.get_u64(24) != 0,
                     mission,
                     unread,
                 });
@@ -1621,10 +1878,41 @@ impl VaporStore {
     /// Writes all of a manager's step, or nothing and answers false because somebody changed
     /// the mission or its log after the manager read it.
     pub fn step_mission(&self, host: &str, step: &MissionStep, now: Secs) -> Result<bool, String> {
+        self.step_mission_with_checks(host, step, now, None)
+    }
+
+    /// [missions.turn] Commit the decision and the notice only if both the mission
+    /// and every Field result used to accept it are unchanged.
+    pub fn step_mission_with_checks(
+        &self,
+        host: &str,
+        step: &MissionStep,
+        now: Secs,
+        fence: Option<&Fence>,
+    ) -> Result<bool, String> {
         self.write_missions(|conn| {
             let old = get(conn, &step.id)?;
             if old.revision != step.revision {
                 return Ok(false);
+            }
+            let announces_success = step.notices.iter().any(|notice| !notice.failed);
+            if old.checks.is_some() && announces_success && !step.done {
+                return Err("A mission can announce completion only after the checks pass.".into());
+            }
+            if let Some(checks) = &old.checks
+                && step.done
+                && (!old.done || (old.status == Status::Active && step.status == Status::Paused)
+                    || announces_success || fence.is_some())
+            {
+                let fence = fence.filter(|f| f.matches(&old.folder, &checks.required))
+                    .ok_or("The mission needs passing project checks.")?;
+                if fence.validate(conn).is_err() {
+                    return Ok(false);
+                }
+                conn.execute_cached(
+                    "UPDATE mission_checks SET authorized_revision=?2 WHERE mission_id=?1",
+                    &[step.id.as_str().into(), step.revision.saturating_add(1).into()],
+                )?;
             }
             if step.read_to > old.last_line {
                 return Err("The manager tried to mark a future log entry as read.".into());

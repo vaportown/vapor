@@ -120,6 +120,18 @@ jobs:
           else:
               raise SystemExit("All three runs exceeded the workspace test budget.")
           PY
+      - name: Use the Node test reporter from the Field example
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+      - name: Replay a failure, a repair, and a stale mission after a restart
+        run: |
+          cargo build --locked --bin vapor --bin vapord --bin vapor-field
+          python3 -B scripts/field-lab/test_lab.py
+          python3 -B scripts/field-lab/check_replay.py
+          export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+          HOME="$(mktemp -d)" target/debug/vapor-field --as ci replay mission.worker.wait -- \
+            cargo test --locked -p vapor-core --lib missions::stop::tests::auto_stop_waits_for_ -- --format pretty
       - name: Preview and apply session rows in a Linux window
         if: ${{ !cancelled() }}
         run: |
@@ -174,6 +186,9 @@ jobs:
           echo "VAPOR_VOICE=$RUNNER_TEMP/vapor-voice" >> "$GITHUB_ENV"
           sh scripts/build-guide.sh "$RUNNER_TEMP/vapor-guide"
           echo "VAPOR_GUIDE=$RUNNER_TEMP/vapor-guide" >> "$GITHUB_ENV"
+      - name: Replay the pinned Swift agent client
+        if: matrix.part == 'programs'
+        run: bash scripts/test-agent-swift.sh
       - name: Test and build Vapor.app
         if: matrix.part == 'rest'
         run: |

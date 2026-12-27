@@ -184,9 +184,9 @@ impl Act {
     }
 
     /// What the last row of the screen says while this has the highlight.
-    fn foot(&self, cx: &Cx) -> Foot {
+    fn foot(&self, cx: &Cx, collapsed: bool) -> Foot {
         let (words, short) = match self {
-            Self::Turn(item) => return item.foot(false, cx),
+            Self::Turn(item) => return item.foot(collapsed, cx),
             Self::Add(_) => ("add", "add"),
             Self::SignIn(_) => ("sign in", "sign in"),
             Self::Install(_) => ("open its page", "open"),
@@ -726,6 +726,7 @@ impl FirstRun {
             running: local.running.as_ref(),
             lines: Vec::new(),
             stops: Vec::new(),
+            short: false,
         };
         let facts = Facts {
             asks: self.facts.asks,
@@ -860,6 +861,7 @@ struct Page<'a> {
     running: Option<&'a Act>,
     lines: Vec<Line>,
     stops: Vec<Stop>,
+    short: bool,
 }
 
 impl Page<'_> {
@@ -1025,10 +1027,12 @@ impl Page<'_> {
         }
     }
 
-    /// What Vapor does by itself, and the button that keeps it. All of the sentences show,
-    /// because the button is a yes to them.
+    /// What Vapor does by itself, and the button that keeps it. Essential notices
+    /// (permissions and summary pricing) always stay visible above the button; in a
+    /// compact 24-row pane, shorter descriptions move to the footer while highlighted.
     fn list(&mut self, list: &List, sent: bool) {
-        let rows = list.rows(self.cx, usize::from(self.cx.rows).saturating_sub(2), false);
+        let rows = list.rows(self.cx, usize::from(self.cx.rows).saturating_sub(2), true);
+        self.short = rows.short;
         self.lines.extend(rows.lines);
         // The space above the button goes when that brings all of it into view.
         if self.lines.len() + 1 != usize::from(self.cx.rows) {
@@ -1077,23 +1081,25 @@ impl Part for FirstRun {
     }
 
     fn foot(&self, home: &Home, cx: &Cx) -> Foot {
-        let (stops, at) = self.stops(home, cx);
-        let Some(stop) = stops.get(at) else {
-            return Foot::default();
-        };
-        let mut foot = stop.act.foot(cx);
-        if matches!(
-            stop.act,
-            Act::Add(_) | Act::SignIn(_) | Act::Install(_) | Act::Service
-        ) {
-            if stops.len() > 1 {
+        self.page(home, cx, |page| {
+            let at = self.stand(&page.stops);
+            let Some(stop) = page.stops.get(at) else {
+                return Foot::default();
+            };
+            let mut foot = stop.act.foot(cx, page.short);
+            if matches!(
+                stop.act,
+                Act::Add(_) | Act::SignIn(_) | Act::Install(_) | Act::Service
+            ) {
+                if page.stops.len() > 1 {
+                    foot.left
+                        .push(Token::new(Tone::Dim, "↑↓ choose").or(1, "↑↓").or(3, ""));
+                }
                 foot.left
-                    .push(Token::new(Tone::Dim, "↑↓ choose").or(1, "↑↓").or(3, ""));
+                    .push(Token::new(Tone::Dim, "? keys").or(2, "").tap("help"));
             }
-            foot.left
-                .push(Token::new(Tone::Dim, "? keys").or(2, "").tap("help"));
-        }
-        foot
+            foot
+        })
     }
 
     fn lines(&self, home: &Home, cx: &Cx) -> Vec<Line> {

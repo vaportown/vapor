@@ -258,6 +258,8 @@ impl Home {
 pub(crate) struct Asked {
     /// The method and the path, such as `GET /v1/health`.
     pub(crate) what: String,
+    #[allow(dead_code)]
+    pub(crate) auth: Option<String>,
     pub(crate) body: Vec<u8>,
     socket: TcpStream,
 }
@@ -274,11 +276,17 @@ impl Asked {
         let length = head
             .lines()
             .find_map(|l| l.strip_prefix("Content-Length: "));
+        let auth = head.lines().find_map(|l| {
+            let (name, value) = l.split_once(':')?;
+            name.eq_ignore_ascii_case("authorization")
+                .then(|| value.trim().to_owned())
+        });
         let mut body = vec![0; length.map_or(0, |n| n.parse().unwrap())];
         reader.read_exact(&mut body)?;
         let what: Vec<_> = head.split(' ').take(2).collect();
         Ok(Self {
             what: what.join(" "),
+            auth,
             body,
             socket: reader.into_inner(),
         })

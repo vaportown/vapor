@@ -979,9 +979,9 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
 
     public override func mouseDown(with event: NSEvent) {
         pendingClick = nil
+        window?.makeFirstResponder(self)
         guard let frame = drawnFrame, let cell = clickedCell(event),
               let row = engine?.displayedRow(Int(cell.y), frame: frame) else { return }
-        window?.makeFirstResponder(self)
         // vapor-home treats a press as a tap. Hold it until the click completes.
         pendingClick = (cell, row, event.modifierFlags)
     }

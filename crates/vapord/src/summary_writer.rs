@@ -225,10 +225,10 @@ impl Selected {
     }
 }
 
-async fn trail(path: &Path, command: &str, body: &Value) -> Option<Value> {
+async fn history_documents(path: &Path, body: &Value) -> Option<Value> {
     let data = serde_json::to_vec(body).ok()?;
     let mut cmd = tokio::process::Command::new(path);
-    cmd.arg(command);
+    cmd.arg("history-documents");
     serde_json::from_slice(&revisions::pipe(cmd, Some(&data), 512 * 1024).await?).ok()
 }
 
@@ -251,16 +251,14 @@ async fn source(job: &Job<'_>, metadata_only: bool) -> Result<Selected, &'static
         "exchange_id": grant.exchange_id,
         "metadata_only": metadata_only,
     });
-    let v = trail(path, "summary-input", &selection)
+    let v = revisions::summary_input::<Value>(path, &selection, 512 * 1024)
         .await
         .ok_or("source")?;
     let withdrawn = if v["action"] == "unavailable" && v["reason"] == "unknown_or_noncanonical_turn"
     {
         // Only a complete native reread can prove that this opaque ID disappeared.
         let refs = json!({"session_id":grant.session_id,"exchange_ids":[grant.exchange_id]});
-        let report = trail(path, "history-documents", &refs)
-            .await
-            .ok_or("source")?;
+        let report = history_documents(path, &refs).await.ok_or("source")?;
         report["session_id"] == grant.session_id
             && report["documents"].as_array().is_some_and(|rows| {
                 rows.len() == 1
@@ -554,7 +552,7 @@ async fn headroom(
         fuel,
         account.provider,
         &route.model,
-        pricing::cache_path(),
+        crate::trail::pricing::Catalog::for_binary(&path),
     )
     .await?;
     let now = DaemonState::now_secs();
@@ -1857,7 +1855,7 @@ esac
         4.0,
         ProviderKind::Claude,
         "claude-sonnet-5-6",
-        None,
+        crate::trail::pricing::Catalog::Legacy(None),
     )
     .await
     .unwrap();

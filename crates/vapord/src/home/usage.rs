@@ -388,7 +388,15 @@ pub(crate) fn change_activity<T>(
 
 fn read_activity(state: &DaemonState, db: &VaporStore) -> Result<Vec<Managed>, String> {
     let all = db.managed_missions()?;
-    let active = all.iter().any(|m| m.mission.status == Status::Active);
+    let disabled_shepherds: std::collections::HashSet<String> =
+        if crate::settings::is_disabled_by_env(vapor_proto::settings::Setting::Shepherd) {
+            db.shepherd_missions()?.into_iter().map(|m| m.id).collect()
+        } else {
+            std::collections::HashSet::new()
+        };
+    let active = all
+        .iter()
+        .any(|m| m.mission.status == Status::Active && !disabled_shepherds.contains(&m.mission.id));
     state
         .mission_memory()
         .note(active, crate::missions::turns(state));

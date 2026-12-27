@@ -102,13 +102,13 @@ pub(super) fn copy(
 }
 
 /// A worktree that is there.
-pub(super) struct Kept {
-    pub(super) mission: String,
-    pub(super) worker: String,
-    pub(super) at: PathBuf,
+pub(crate) struct Kept {
+    pub(crate) mission: String,
+    pub(crate) worker: String,
+    pub(crate) at: PathBuf,
 }
 
-pub(super) fn kept(state: &Path) -> Vec<Kept> {
+pub(crate) fn kept(state: &Path) -> Vec<Kept> {
     let inside = |at: &Path| {
         let entries = std::fs::read_dir(at).into_iter().flatten().flatten();
         entries
@@ -285,7 +285,7 @@ fn unlocked(folder: &Path, at: &Path) -> bool {
     })
 }
 
-fn in_cache(at: &Path, path: &Path) -> bool {
+pub(crate) fn in_cache(at: &Path, path: &Path) -> bool {
     path.ancestors().any(|dir| {
         let Some(name) = dir.file_name() else {
             return false;

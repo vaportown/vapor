@@ -11,7 +11,7 @@ mod excerpt;
 mod timeline;
 
 use super::{Origin, refusal};
-use crate::trail::revisions::{SourceRevision, pipe, verify};
+use crate::trail::revisions::{Chapters, SourceRevision, verify};
 use crate::{events_v2::Guard, http::PrivateJson, state::DaemonState};
 use axum::{
     Extension, Json,
@@ -239,17 +239,17 @@ async fn project(
     input: Option<Vec<u8>>,
     expand: Option<u32>,
 ) -> Option<Bytes> {
-    let mut cmd = tokio::process::Command::new(bin);
-    cmd.args(["chapters", "--from-session", &sid]);
-    if input.is_some() {
-        cmd.arg("--verify-digests");
-    }
-    if let Some(n) = expand {
-        cmd.args(["--expand", &n.to_string()]);
-    }
-    pipe(cmd, input.as_deref(), MAX_BYTES)
-        .await
-        .map(Bytes::from)
+    crate::trail::revisions::chapters(
+        &bin,
+        &sid,
+        Chapters::Activity {
+            digests: input.as_deref(),
+            expand,
+        },
+        MAX_BYTES,
+    )
+    .await
+    .map(Bytes::from)
 }
 
 fn unavailable(reason: &str) -> Response {

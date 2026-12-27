@@ -92,8 +92,9 @@ USAGE:
       only. Add --wait to wait for the result in this terminal.
       After approval, use `vapor land --merge <url>` with the full pull request URL.
   vapor prs list|track|untrack|sweep      Follow a review or request a reminder after it merges
+  vapor monitor add|ls|show|done|rm       Watch a schedule or GitHub run across harness switches
   vapor mission --help                    Keep a piece of work going until it is done
-  vapor field [--help]                    Read project decisions, notes, and work in progress
+  vapor field [--help]                    Read project decisions, replay checks, and reserve files
   vapor board [--help]                    Another name for vapor field
   vapor search <query> [--project <name>]  Search session titles and summaries
   vapor event ls | show | tail | types    Read what happened on this host, in order
@@ -177,6 +178,8 @@ USAGE:
   vapor shepherd status [--json]          See your watch and its last reading
   vapor shepherd pause [--json]           Stop and forget the watch
   vapor shepherd mission [--enable]       Preview a health check or start it every two hours
+  vapor shepherd sweep [--since 7d] [--stale 30m] [--dir <folder>] [--no-missions] [--json]
+      Sweep sessions, Rex panes, worktrees, pull requests, and landings for lost or unmerged work.
   vapor bug [--json]                      Print a link to a GitHub issue draft
   vapor doctor [--json]                   Check services, logins, and settings files
   vapor doctor codex [--json]              Check for the Codex helper without running it

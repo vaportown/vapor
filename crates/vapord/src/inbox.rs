@@ -83,7 +83,10 @@ fn sender(key: &str) -> &str {
 }
 
 /// Refuse the whole line if it cannot be typed with its prefix.
-fn validate_exact_inline_line(raw: &str, mode: MessageDeliveryMode) -> Result<String, io::Error> {
+pub(crate) fn validate_exact_inline_line(
+    raw: &str,
+    mode: MessageDeliveryMode,
+) -> Result<String, io::Error> {
     let checked = vapor_core::typed_input::typed_line(raw, false)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.reason()))?;
     let limit = max_inbox_text_chars(mode);
@@ -584,8 +587,12 @@ impl DaemonState {
                     // A mission that may be at its limit gives no more work, and neither
                     // does a check that failed.
                     let held = uncounted
-                        && ["mission", vapor_core::landing::MESSAGE_SOURCE]
-                            .contains(&row.source.as_str());
+                        && [
+                            "mission",
+                            vapor_core::landing::MESSAGE_SOURCE,
+                            vapor_core::monitors::MESSAGE_SOURCE,
+                        ]
+                        .contains(&row.source.as_str());
                     if held
                         || can_deliver(row.delivery_mode, readiness, supports_btw)
                             == DeliveryDecision::Defer
@@ -633,8 +640,9 @@ impl DaemonState {
         let retired = db
             .inbox_reset(wrapper_session, record_id.as_deref(), Self::now_secs())
             .map_err(io::Error::other)?;
-        // The session's line leaves the pull requests of the conversation before.
+        // The session's line leaves the pull requests and monitors of the conversation before.
         self.landing_notes().bump_changed();
+        self.monitor_notes().wake.notify_one();
         Ok(retired)
     }
 }

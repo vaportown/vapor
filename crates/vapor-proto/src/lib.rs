@@ -9,14 +9,17 @@ pub mod dispatch;
 pub mod field;
 pub mod home;
 mod login;
+pub mod verification;
 pub use login::{FIRST_LOGIN, NATIVE_LOGIN, SHARING, Sharing, login_address, login_plan_code};
 pub mod messaging_shepherd;
 pub mod missions;
+pub mod monitors;
 pub mod pool_governor;
 pub mod selection_effects;
 pub mod session_approval;
 pub mod session_input;
 pub mod settings;
+pub mod shepherd_sweep;
 pub mod views;
 
 pub use messaging_shepherd::{

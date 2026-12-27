@@ -76,6 +76,7 @@ fn mission(id: &str, title: &str, state: MissionState) -> Mission {
         limit: None,
         models: Vec::new(),
         every: None,
+        checks: None,
         auto_stop: None,
         failed: false,
     }
@@ -1603,6 +1604,50 @@ fn auto_stop_finished_and_failed_missions_render_at_narrow_and_wide_sizes() {
     );
     assert!(!details.contains("Check now"), "{details}");
     assert!(!details.contains(" Pause "), "{details}");
+}
+
+// [missions.list] Refresh the same mission in place as the person replays a check.
+#[test]
+fn required_checks_and_their_status_fit_narrow_and_wide_details() {
+    for width in [32, 48, 100] {
+        let mut home = Home::empty();
+        let mut m = mission("dns", "Ship", MissionState::Resting);
+        m.checks = Some(vapor_proto::missions::Checks {
+            required: vec![vapor_proto::verification::Requirement {
+                id: "dns".into(),
+                digest: "a".repeat(64),
+            }],
+            problem: Some("Stale result.".into()),
+        });
+        home.missions.push(m);
+        let cx = tall(width, 20);
+        let mut part = entered(&home, &cx);
+        if cx.narrow() {
+            let lines = part.lines(&home, &cx);
+            let more = lines
+                .iter()
+                .flat_map(|line| &line.right)
+                .find_map(|piece| match piece {
+                    Piece::Text { text, tap, .. } if text.contains('▾') => tap.as_ref(),
+                    _ => None,
+                });
+            assert_eq!(part.tap(more.unwrap(), &home, &cx), Did::Done);
+        } else {
+            press_in(&mut part, &home, &cx, &[Code::Right]);
+        }
+        let drawn = draw(&part, &home, width);
+        assert!(drawn.contains("Required checks"), "{width}: {drawn}");
+        assert!(drawn.contains("Stale"), "{width}: {drawn}");
+        home.missions[0].checks.as_mut().unwrap().problem = None;
+        part.changed(&home, &cx);
+        let drawn = draw(&part, &home, width);
+        assert!(drawn.contains("passed"), "{width}: {drawn}");
+        assert!(!drawn.contains("Stale"), "{width}: {drawn}");
+        assert!(!drawn.contains("aaaaaaaa"), "{width}: {drawn}");
+        press_in(&mut part, &home, &cx, &[Code::Esc]);
+        assert!(!draw(&part, &home, width).contains("Required checks"));
+        assert_eq!(at(&part, &home, &cx), "dns");
+    }
 }
 
 #[test]

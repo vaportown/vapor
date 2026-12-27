@@ -661,28 +661,42 @@ fn listed<'a>(client: &str, model: &'a str) -> Option<(&'static str, &'a str)> {
     }
 }
 
+// [missions.fuel] A malformed success must never contribute to a mission total.
+#[tokio::test]
+async fn a_price_needs_a_basis_even_for_a_mission() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("trail");
+    vapor_test_support::write_executable(
+        &bin,
+        r#"#!/bin/sh
+cat >/dev/null
+echo '{"microfuel":3}'
+"#,
+        0o700,
+    );
+    assert!(
+        receipt(&bin, "openai", "test", [1, 0, 0, 0, 0])
+            .await
+            .is_err()
+    );
+}
+
 async fn receipt(
     trail: &Path,
     provider: &str,
     model: &str,
-    [input, cache_read, cache_write, hour, output]: Tokens,
+    tokens: Tokens,
 ) -> Result<Option<u64>, ()> {
-    let body = serde_json::json!({
-        "provider": provider, "model": model,
-        "input": input, "cache_read": cache_read, "output": output,
-        "cache_write": cache_write + hour,
-        "cache_write_1h": (hour > 0).then_some(hour),
-    });
-    let body = body.to_string();
-    let mut command = tokio::process::Command::new(trail);
-    command.arg("helper-receipt");
-    let said = crate::trail::revisions::pipe(command, Some(body.as_bytes()), 65_536);
-    let said = said.await.ok_or(())?;
-    let said: serde_json::Value = serde_json::from_slice(&said).map_err(|_| ())?;
-    match said["microfuel"].as_u64() {
-        Some(price) => Ok(Some(price)),
-        None if said["reason"] == "unpriced_call" => Ok(None),
-        None => Err(()),
+    use crate::trail::pricing::{Counts, Receipt};
+    match Counts::split(tokens)
+        .ok_or(())?
+        .quote(trail, provider, model)
+        .await
+        .ok_or(())?
+    {
+        Receipt::Priced { microfuel, .. } => Ok(Some(microfuel)),
+        Receipt::Unpriced => Ok(None),
+        Receipt::NoUsage => Err(()),
     }
 }
 

@@ -3,7 +3,10 @@
 
 //! Read a successful turn's identifier and finish time for one authorized local wrapper.
 use super::{binding, unavailable};
-use crate::{state::DaemonState, trail::revisions::pipe};
+use crate::{
+    state::DaemonState,
+    trail::revisions::{Chapters, chapters},
+};
 use axum::{
     Json,
     http::header,
@@ -101,7 +104,7 @@ pub(super) async fn verified(
     selected: &(ChapterBinding, String),
     path: &Path,
 ) -> Result<Option<Receipt>, &'static str> {
-    let bytes = verified_bytes(state, query, selected, path, &["--completion-only"]).await?;
+    let bytes = verified_bytes(state, query, selected, path).await?;
     let Some(now_ms) = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .ok()
@@ -120,7 +123,6 @@ pub(super) async fn verified_bytes(
     query: &ChapterQuery,
     selected: &(ChapterBinding, String),
     path: &Path,
-    arguments: &[&str],
 ) -> Result<Vec<u8>, &'static str> {
     let sid = &selected.1;
     match permitted(path, &query.host_id, sid).await {
@@ -131,10 +133,7 @@ pub(super) async fn verified_bytes(
     let Some(bin) = crate::trail::executable() else {
         return Err("reader_unavailable");
     };
-    let mut cmd = tokio::process::Command::new(bin);
-    cmd.args(["chapters", "--from-session", sid])
-        .args(arguments);
-    let Some(bytes) = pipe(cmd, None, 1024).await else {
+    let Some(bytes) = chapters(&bin, sid, Chapters::Completion, 1024).await else {
         return Err("source_unavailable");
     };
     if !matches!(binding(state,query).await, Ok(Some(ref now)) if now==selected) {

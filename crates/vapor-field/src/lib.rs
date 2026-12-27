@@ -5,6 +5,9 @@
 
 #![forbid(unsafe_code)]
 
+pub mod verification;
+pub use verification::{check_fence, pin_checks, require_checks};
+
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::path::Path;
@@ -56,6 +59,11 @@ Read this project's decisions and work in Vapor Field. You can also use vapor bo
   vapor field decide TOPIC TEXT [--file PATH] [--source ID_OR_URL] [--replaces NUMBER]
   vapor field work TOPIC TEXT --file PATH
   vapor field done NUMBER
+  vapor field checks [ID] [--file PATH] [--history | --review]
+  vapor field replay ID [--json] -- COMMAND
+
+Checks read .vapor/checks.json. Review the tests before running a command.
+Only a replay from a terminal outside a session can count for a mission.
 
   vapor field find --file src/parser.rs
   vapor field decide retries \"When should uploads retry? Wait for the lock.\"
@@ -120,17 +128,7 @@ pub fn parse(args: &[String]) -> Result<(Action, bool), String> {
     let file = options.remove("--file").map(str::to_owned);
     let source = options.remove("--source").map(str::to_owned);
     let action = match words.as_slice() {
-        ["ask", words] if source.is_none() => {
-            let q = Query {
-                suggest: true,
-                words: (*words).into(),
-                kind: Some(Kind::Decision),
-                file,
-                ..Query::default()
-            };
-            q.check()?;
-            Action::Read(q)
-        }
+        ["ask", words] if source.is_none() => Action::Read(Query::ask((*words).into(), file)?),
         [] | ["find"] | ["find", _] => {
             let kind = match options.remove("--kind") {
                 Some("note") => Some(Kind::Note),
@@ -148,13 +146,10 @@ pub fn parse(args: &[String]) -> Result<(Action, bool), String> {
                 None => 0,
             };
             let q = Query {
-                file,
                 source,
                 kind,
                 page,
-                suggest: false,
                 chapters: !words.is_empty(),
-                words: words.get(1).copied().unwrap_or_default().to_owned(),
                 topic: options.remove("--topic").map(str::to_owned),
                 session: options.remove("--session").map(str::to_owned),
                 history: options.remove("--history").is_some(),
@@ -164,6 +159,7 @@ pub fn parse(args: &[String]) -> Result<(Action, bool), String> {
                     .transpose()?
                     .unwrap_or(0),
                 until: options.remove("--until").map(time).transpose()?,
+                ..Query::find(words.get(1).copied().unwrap_or_default().to_owned(), file)
             };
             q.check()?;
             Action::Read(q)

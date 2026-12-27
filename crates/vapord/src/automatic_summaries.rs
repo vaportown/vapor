@@ -3,7 +3,10 @@
 
 //! A local, person-controlled consumer of the host's public session events.
 use super::{DaemonState, Guard, Origin, chapters, refusal};
-use crate::{http::PrivateJson, trail::revisions::pipe};
+use crate::{
+    http::PrivateJson,
+    trail::revisions::{self, Chapters},
+};
 use axum::{
     Extension, Json, Router,
     extract::State,
@@ -496,9 +499,17 @@ struct Activity {
 
 /// The turns of a conversation, as Trail's index has them.
 async fn indexed(sid: &str) -> Option<Activity> {
-    let mut cmd = tokio::process::Command::new(crate::trail::executable()?);
-    cmd.args(["chapters", "--from-session", sid, "--expand", "1"]);
-    let report: Activity = serde_json::from_slice(&pipe(cmd, None, 4 * 1024 * 1024).await?).ok()?;
+    let bytes = revisions::chapters(
+        &crate::trail::executable()?,
+        sid,
+        Chapters::Activity {
+            digests: None,
+            expand: Some(1),
+        },
+        4 * 1024 * 1024,
+    )
+    .await?;
+    let report: Activity = serde_json::from_slice(&bytes).ok()?;
     (report.source == "indexed_activity"
         && report.chapters.len() <= 1
         && report
@@ -511,10 +522,7 @@ async fn indexed(sid: &str) -> Option<Activity> {
 pub(crate) const METADATA_BYTES: u64 = 64 * 1024;
 
 async fn metadata(body: serde_json::Value) -> Option<serde_json::Value> {
-    let mut cmd = tokio::process::Command::new(crate::trail::executable()?);
-    cmd.arg("summary-input");
-    let body = serde_json::to_vec(&body).ok()?;
-    serde_json::from_slice(&pipe(cmd, Some(&body), METADATA_BYTES).await?).ok()
+    revisions::summary_input(&crate::trail::executable()?, &body, METADATA_BYTES).await
 }
 
 pub(crate) async fn current(state: &DaemonState, approval: &Approval) -> bool {

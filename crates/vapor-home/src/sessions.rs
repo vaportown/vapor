@@ -878,6 +878,18 @@ impl Part for Sessions {
         Did::Done
     }
 
+    fn has_input(&self, _home: &Home, _cx: &Cx) -> bool {
+        self.open
+    }
+
+    fn focus_input(&mut self, _home: &Home, _cx: &Cx) -> bool {
+        if !self.open {
+            return false;
+        }
+        self.field.move_to_end();
+        true
+    }
+
     /// The highlight goes on from the part above or below. In a wide pane the loop leads it.
     fn enter(&mut self, from: From, home: &Home, cx: &Cx) {
         if !self.open && !cx.tiles {

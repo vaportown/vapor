@@ -45,13 +45,15 @@ pub enum Setting {
     OtherClients,
     RenewSignIns,
     FocusNeeds,
+    /// Default local Shepherd health and session-sweep mission.
+    Shepherd,
     /// Only in a Set request. An older screen sends SummarizeSessions
     /// even when it confirms the whole list. Both answer the same switch.
     SummarizeWithClaudeCodexAntigravity,
 }
 
 impl Setting {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::ClaimResets,
         Self::ApprovePermissions,
         Self::ContinueTurns,
@@ -60,15 +62,17 @@ impl Setting {
         Self::OtherClients,
         Self::RenewSignIns,
         Self::FocusNeeds,
+        Self::Shepherd,
     ];
 
     /// The ones that the first run shows: Vapor acts in the person's name, uses up their limits,
     /// or sends their text, and a careful person may not want that.
-    pub const FIRST_RUN: [Self; 5] = [
+    pub const FIRST_RUN: [Self; 6] = [
         Self::ClaimResets,
         Self::ApprovePermissions,
         Self::ContinueTurns,
         Self::SwitchLogins,
+        Self::Shepherd,
         Self::SummarizeSessions,
     ];
 
@@ -96,6 +100,7 @@ impl Setting {
             Self::OtherClients => "other-clients",
             Self::RenewSignIns => "renew-sign-ins",
             Self::FocusNeeds => "focus-needs",
+            Self::Shepherd => "shepherd",
             Self::SummarizeWithClaudeCodexAntigravity => "summarize-with-claude-codex-antigravity",
         }
     }
@@ -116,6 +121,7 @@ impl Setting {
             Self::OtherClients => "Also switch to another client",
             Self::RenewSignIns => "Renew sign-ins",
             Self::FocusNeeds => "Focus Needs you when idle",
+            Self::Shepherd => "Run Vapor Shepherd",
         }
     }
 
@@ -137,6 +143,9 @@ impl Setting {
                 "When one client's logins are used up. The next one gets recent turns and output."
             }
             Self::FocusNeeds => "Rex on macOS waits six seconds.",
+            Self::Shepherd => {
+                "Checks health and lost work every 2h. Uses low effort on an available login."
+            }
             Self::RenewSignIns => {
                 "For Claude, with Vapor Browser. Signs in again before a sign-in ends."
             }
@@ -355,7 +364,8 @@ impl Saved {
             Setting::ApprovePermissions
             | Setting::SummarizeSessions
             | Setting::SummarizeWithClaudeCodexAntigravity
-            | Setting::OtherClients => {
+            | Setting::OtherClients
+            | Setting::Shepherd => {
                 return None;
             }
         };
@@ -373,7 +383,8 @@ impl Saved {
             Setting::ApprovePermissions
             | Setting::SummarizeSessions
             | Setting::SummarizeWithClaudeCodexAntigravity
-            | Setting::OtherClients => {
+            | Setting::OtherClients
+            | Setting::Shepherd => {
                 return false;
             }
         };

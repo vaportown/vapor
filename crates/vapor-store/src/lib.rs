@@ -15,6 +15,7 @@ mod history;
 pub mod landings;
 pub mod locks;
 pub mod missions;
+pub mod monitors;
 pub mod notifications;
 mod schema;
 pub mod scrub;
@@ -30,6 +31,7 @@ pub mod summaries;
 mod template;
 pub mod usage_readings;
 pub mod used;
+pub mod verification;
 pub mod views;
 mod wrappers;
 

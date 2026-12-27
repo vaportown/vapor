@@ -175,12 +175,36 @@ final class VaporAppTests: XCTestCase {
     }
 
     // [screen.restart] The daemon refuses a different format with HTTP 426, even for the same release.
-    func testMenuBarRequestsTheDaemonsHomeFormat() throws {
+    func testMenuBarReplaysTheDaemonsHomeFeed() throws {
+        struct Sample: Decodable {
+            let format: UInt32
+            let events: [HomeEvent]
+        }
         let source = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-            .appendingPathComponent("../../../../crates/vapor-proto/src/home.rs").standardizedFileURL
-        let rust = try String(contentsOf: source, encoding: .utf8)
-        let format = try XCTUnwrap(rust.firstMatch(of: #/pub const FORMAT: u32 = ([0-9]+);/#))
-        XCTAssertEqual(homeWireFormat, try XCTUnwrap(UInt32(format.1)))
+            .appendingPathComponent("../../../../crates/vapor-proto/fixtures/home-feed.json").standardizedFileURL
+        let sample = try JSONDecoder().decode(Sample.self, from: Data(contentsOf: source))
+        XCTAssertEqual(homeWireFormat, sample.format)
+        let expected = [["a", "b"], ["a", "b"], [], [], ["c", "d"]]
+        XCTAssertEqual(sample.events.count, expected.count)
+        var state = HomeFeedState()
+        for (index, pair) in zip(sample.events, expected).enumerated() {
+            XCTAssertEqual(state.apply(pair.0), index != 3)
+            XCTAssertEqual(state.needs.map(\.id), pair.1)
+            XCTAssertEqual(state.version, [1, 2, 3, 3, 1][index])
+        }
+        XCTAssertEqual(state.rex, .connected)
+    }
+
+    // [missions.list]
+    func testMissionChecksFollowTheHomeFeed() throws {
+        let json = """
+        {"id":"m1","title":"Check DNS","state":"resting",
+         "checks":{"required":[{"id":"dns","digest":"abc"}],"problem":"Replay dns."}}
+        """
+        let decoder = JSONDecoder()
+        let mission = try decoder.decode(MissionSummary.self, from: Data(json.utf8))
+        XCTAssertEqual(mission.checks?.required.first?.id, "dns")
+        XCTAssertEqual(mission.checks?.problem, "Replay dns.")
     }
 
     func testHomeFeedDecodingAndIncrementalApply() throws {
@@ -201,6 +225,7 @@ final class VaporAppTests: XCTestCase {
         XCTAssertEqual(state.needs[0].kind, .permission)
         XCTAssertEqual(state.needs[0].openTarget, "s-1")
         XCTAssertEqual(state.missions.first?.state, .waitingForUsage(until: 999))
+        XCTAssertNil(state.missions.first?.checks)
 
         let second = try decoder.decode(HomeEvent.self, from: Data(changeLine.utf8))
         XCTAssertTrue(state.apply(second))

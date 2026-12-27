@@ -3,7 +3,7 @@
 
 //! Suggest current decisions from the question. Keep literal find independent.
 
-use super::{FieldPage, Query, SqliteConn, one};
+use super::{FieldPage, SqliteConn, one};
 
 fn words(text: &str) -> impl Iterator<Item = &str> {
     text.split(|c: char| !c.is_alphanumeric())
@@ -16,10 +16,11 @@ fn words(text: &str) -> impl Iterator<Item = &str> {
 pub(super) fn suggestions(
     db: &SqliteConn,
     project: &str,
-    q: &Query,
+    question: &str,
+    file: Option<&str>,
     at: u64,
 ) -> Result<FieldPage, String> {
-    let question = q.words.to_lowercase();
+    let question = question.to_lowercase();
     const COMMON: &str = "a an and are as at be by can do does for from how i if in is it of on or \
                           should that the this to we what when where which will with would you";
     let mut terms: Vec<_> = words(&question)
@@ -45,12 +46,12 @@ pub(super) fn suggestions(
     let mut last_topic = String::new();
     let mut last_id = 0u64;
     loop {
-        let rows = if let Some(file) = &q.file {
+        let rows = if let Some(file) = file {
             db.query(
                 "SELECT id,topic,body FROM field_entries INDEXED BY field_file
                  WHERE project=?1 AND file=?2 AND kind='decision' AND ended IS NULL
                  AND id>?3 ORDER BY id LIMIT 256",
-                &[project.into(), file.as_str().into(), last_id.into()],
+                &[project.into(), file.into(), last_id.into()],
             )?
         } else {
             db.query(

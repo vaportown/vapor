@@ -19,6 +19,7 @@ use vapor_proto::{
     TaskState,
     field::{Action, Board, Citation, PAGE, Query, Request, chapter_id},
 };
+use vapor_store::field::Author;
 
 pub(crate) async fn handle(
     State(state): State<DaemonState>,
@@ -40,12 +41,70 @@ pub(crate) async fn handle(
                 "Vapor could not find the project folder.".into(),
             ));
         };
-        answer(&state, &project, session.as_deref(), request.action)
-            .map_err(|message| (StatusCode::CONFLICT, message))
+        answer(
+            &state,
+            &project,
+            session.as_deref().map_or(Author::Person, Author::Session),
+            request.action,
+        )
+        .map_err(|message| (StatusCode::CONFLICT, message))
     })
     .await;
     match result {
         Ok(Ok(board)) => ([(header::CACHE_CONTROL, "no-store")], Json(board)).into_response(),
+        Ok(Err((status, message))) => {
+            (status, Json(json!({"error":message.trim_end_matches('.')}))).into_response()
+        }
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
+pub(crate) async fn checks(
+    State(state): State<DaemonState>,
+    Extension(writer): Extension<Writer>,
+    peer: Origin,
+    PrivateJson(request): PrivateJson<vapor_proto::verification::Request>,
+) -> Response {
+    let peer = peer.map(|p| p.0.0);
+    let result = crate::blocking::run(move || {
+        let (folder, session) = caller(&state, &writer, peer, request.folder.clone()).ok_or((
+            StatusCode::FORBIDDEN,
+            "Use Field from a local terminal or a running Vapor session.".to_owned(),
+        ))?;
+        let db = state.vapor_store().map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Vapor could not open Field.".into(),
+            )
+        })?;
+        let writing = !matches!(
+            request.action,
+            vapor_proto::verification::Action::Inspect { .. }
+        );
+        if writing
+            && session.is_some()
+            && !vapor_field::verification::same_worktree(&folder, &request.folder)
+        {
+            return Err((
+                StatusCode::CONFLICT,
+                "Run the replay in the worktree where the session started.".to_owned(),
+            ));
+        }
+        let report =
+            vapor_field::verification::answer(&db, &folder, session.as_deref(), request.action)
+                .map_err(|message| (StatusCode::CONFLICT, message))?;
+        if writing && let Some(finding) = report.checks.first() {
+            state.mission_memory().invalidate_checks(
+                &state,
+                project(&folder).as_deref(),
+                &finding.check.id,
+            );
+        }
+        Ok::<_, (StatusCode, String)>(report)
+    })
+    .await;
+    match result {
+        Ok(Ok(report)) => ([(header::CACHE_CONTROL, "no-store")], Json(report)).into_response(),
         Ok(Err((status, message))) => {
             (status, Json(json!({"error":message.trim_end_matches('.')}))).into_response()
         }
@@ -94,7 +153,7 @@ fn caller(
 fn answer(
     state: &DaemonState,
     project: &str,
-    session: Option<&str>,
+    author: Author<'_>,
     action: Action,
 ) -> Result<Board, String> {
     let db = state
@@ -142,9 +201,15 @@ fn answer(
                     return Err("That chapter changed or is unavailable. Search again with vapor field find.".into());
                 }
             }
-            db.field_write(project, session, &draft, now)?
+            let entry = db.field_write(project, author, &draft, now)?;
+            if draft.kind == vapor_proto::field::Kind::Decision {
+                state
+                    .mission_memory()
+                    .invalidate_checks(state, Some(project), &draft.topic);
+            }
+            entry
         }
-        Action::Done(id) => db.field_done(project, session, id, now)?,
+        Action::Done(id) => db.field_done(project, author, id, now)?,
     };
     Ok(Board {
         entries: vec![entry],

@@ -2,6 +2,16 @@
 
 The [release page](https://github.com/vaportown/vapor/releases) describes the versions before 0.8.0.
 
+## 0.8.13 (prerelease)
+
+- **Watch a schedule or GitHub Actions run across harness switches.** Run `vapor monitor add --every 10m --max-checks 24 --until 12h --label "Beta review" "Check build status."` or `vapor monitor add --github-run <url> "Proceed after the build."` inside a session. `vapord` stores the monitor, wakes the same session after login switches, cross-client harness switches, wrapper upgrades, or daemon restarts, and stops when you run `vapor monitor done <id>`.
+
+## 0.8.12 (prerelease)
+
+- **Check a fix against the case that failed.** Run `vapor field checks` in a project with a catalog. Inspect the example, its control, and the command. Replay the named cases and use `--review` to compare revisions before writing a pull request.
+- **Require tests before a mission finishes.** Use `--require-checks` with [mission create or edit](docs/missions.md#require-a-passing-test-before-a-mission-finishes). Only a pass reported from a terminal outside a session on the current clean revision counts. An interrupted replay or a replacement decision calls for a new run.
+- **Keep `--version` read-only.** `vapor --version` prints the version without creating telemetry or state files in `HOME`.
+
 ## 0.8.10 (prerelease)
 
 - **Pass a decision to another session.** Use `vapor field ask "When should uploads retry?"` to find related decisions across worktrees. Check the writer and source. Use `vapor field find --file src/upload.rs` to see reservations, notes, and chapters. [Try the handoff](docs/field.md).

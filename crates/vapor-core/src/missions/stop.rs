@@ -204,6 +204,17 @@ impl Work<'_> {
             return;
         }
 
+        // [missions.turn] A worker may have held a successful decision open
+        // across a new commit, a later failed replay, or a daemon restart.
+        if self.block_unverified_completion() && self.view.mission.auto_stop.is_some() {
+            let checks = &mut self.step.manager.stop.checks;
+            *checks = checks.saturating_add(1);
+        }
+        if !self.step.done && self.step.manager.stop.outcome == Some(StopOutcome::Finished) {
+            self.step.manager.stop.outcome = None;
+            self.step.clear_notices.push(LIFECYCLE.into());
+        }
+
         let Some(policy) = self.view.mission.auto_stop else {
             let held = &mut self.step.manager.stop;
             let had_ask = held.asked.take().is_some();

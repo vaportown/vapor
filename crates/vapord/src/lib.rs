@@ -29,12 +29,14 @@ pub mod http;
 pub mod inbox;
 pub mod landing;
 mod missions;
+pub mod monitors;
 mod presence;
 mod prompt_history;
 mod session_approval;
 mod settings;
 mod shared_pass;
 pub mod shepherd;
+mod shepherd_sweep;
 mod signins;
 mod summary_writer;
 

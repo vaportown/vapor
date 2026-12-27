@@ -29,7 +29,9 @@ mod delivery;
 mod doubt;
 mod look;
 use delivery::{RolloutValidation, TranscriptWatch};
+mod final_check;
 mod keeper;
+use final_check::{Decision, Observation, Withdrawal};
 mod mode;
 mod own_login;
 mod paid;
@@ -8316,18 +8318,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             {
                                 admitted_rep_progress = Some(rep.progress_seq);
                             }
-                            let SwapCheck {
-                                mut destination,
-                                switching,
-                                replacement_ready,
-                                replacement_settling,
-                                replacement_current,
-                                original_current,
-                                still_limited,
-                                transcript_advanced,
-                                rewritten,
-                                agy_changed,
-                            } = before.check(
+                            let mut report = match before.check(
                                 active,
                                 pending_pty.as_mut(),
                                 host_out,
@@ -8337,27 +8328,20 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                 staged.as_ref().filter(|_| !launch_only),
                                 admitted_rep_progress,
                                 rep_compromised,
-                            )?;
-                            // Recovery or a person's input takes priority over trying another
-                            // harness. Otherwise retire only this unavailable replacement.
-                            let replacement_missing = still_limited
-                                && !transcript_advanced
-                                && !(switching && replacement_ready && replacement_current);
-                            // Either client can print while Vapor looks at it, for example a title,
-                            // a line about a helper, or a synchronized update closing. Then the look
-                            // proves nothing, so look again outside the lock. A client that prints
-                            // without end gets eight looks.
-                            if switching
-                                && (!original_current
-                                    || replacement_missing
-                                        && (replacement_ready || replacement_settling))
-                                && looks_again < 8
-                            {
-                                drop(destination);
-                                looks_again += 1;
-                                let delay = Duration::from_millis(5 * looks_again);
-                                if original_current {
-                                    if replacement_settling && let Some(rep) = pending_pty.as_mut()
+                                looks_again,
+                            )? {
+                                Decision::ObserveAgain {
+                                    delay,
+                                    drain_original,
+                                    drain_replacement,
+                                } => {
+                                    looks_again += 1;
+                                    if drain_original {
+                                        // A workflow can report again while we draw its last update.
+                                        // Drain the burst between looks without holding the input lock.
+                                        active.pump(host_out, false, delay, |_| false)?;
+                                    } else if drain_replacement
+                                        && let Some(rep) = pending_pty.as_mut()
                                     {
                                         let expected_progress =
                                             admitted_rep_progress.unwrap_or(rep.progress_seq);
@@ -8378,78 +8362,77 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                     } else {
                                         std::thread::sleep(delay);
                                     }
-                                } else {
-                                    // A workflow can report again while we draw its last update.
-                                    // Drain the burst between looks without holding the input lock.
-                                    active.pump(host_out, false, delay, |_| false)?;
+                                    queue.push_front(RotationEffect::CheckOriginalBeforeStop);
+                                    continue;
                                 }
-                                queue.push_front(RotationEffect::CheckOriginalBeforeStop);
-                                continue;
-                            }
-                            if replacement_missing {
-                                drop(destination);
-                                let falls_back = std::mem::take(&mut last_falls_back);
-                                if switching && let Some(rep) = pending_pty.as_mut() {
-                                    if falls_back && !unopened.contains(&rep.account.id) {
-                                        unopened.push(rep.account.id.clone());
+                                Decision::Discard {
+                                    record_miss,
+                                    replacement_ready,
+                                    replacement_current,
+                                } => {
+                                    let falls_back = std::mem::take(&mut last_falls_back);
+                                    if record_miss && let Some(rep) = pending_pty.as_mut() {
+                                        if falls_back && !unopened.contains(&rep.account.id) {
+                                            unopened.push(rep.account.id.clone());
+                                        }
+                                        if attempt_seq == 0 {
+                                            attempt_seq = 1;
+                                        }
+                                        let diag = limit::diagnose_rejected_pty(
+                                            rep,
+                                            vapor_proto::SwitchAttemptStage::PreCommit,
+                                            Some(replacement_ready),
+                                            Some(replacement_current),
+                                        );
+                                        self.emit_switch_attempt_rejected(diag.apply(
+                                            make_attempt(
+                                                attempt_seq,
+                                                rep.account.id.clone(),
+                                                rep.provider,
+                                                vapor_proto::SwitchAttemptStage::PreCommit,
+                                                vapor_proto::SwitchAttemptReason::DidNotStart,
+                                                None,
+                                                attempt_started.map_or(0, elapsed_ms),
+                                                attempt_same_conversation,
+                                            ),
+                                        ));
+                                        self.note_miss(
+                                            rep.account.label.clone(),
+                                            SwitchMiss::DidNotStart,
+                                        );
                                     }
-                                    if attempt_seq == 0 {
-                                        attempt_seq = 1;
-                                    }
-                                    let diag = limit::diagnose_rejected_pty(
-                                        rep,
-                                        vapor_proto::SwitchAttemptStage::PreCommit,
-                                        Some(replacement_ready),
-                                        Some(replacement_current),
-                                    );
-                                    self.emit_switch_attempt_rejected(diag.apply(make_attempt(
-                                        attempt_seq,
-                                        rep.account.id.clone(),
-                                        rep.provider,
-                                        vapor_proto::SwitchAttemptStage::PreCommit,
-                                        vapor_proto::SwitchAttemptReason::DidNotStart,
-                                        None,
-                                        attempt_started.map_or(0, elapsed_ms),
-                                        attempt_same_conversation,
-                                    )));
-                                    self.note_miss(
-                                        rep.account.label.clone(),
-                                        SwitchMiss::DidNotStart,
-                                    );
+                                    let (next, _) =
+                                        rotation.step(RotationInput::ReplacementTimedOut {
+                                            now_secs: now_secs(),
+                                        });
+                                    queue.extend(next);
+                                    continue;
                                 }
-                                let (next, _) = rotation.step(RotationInput::ReplacementTimedOut {
-                                    now_secs: now_secs(),
-                                });
-                                queue.extend(next);
-                                continue;
-                            }
+                                Decision::Report(report) => report,
+                            };
                             last_falls_back = false;
-                            let (next, _) = rotation.step(RotationInput::OriginalCheckResult {
-                                now_secs: now_secs(),
-                                still_limited,
-                                transcript_advanced,
-                                quota_renewed: false,
-                            });
+                            let (next, _) = rotation.step(report.input(now_secs()));
                             if next.iter().any(|effect| {
                                 matches!(effect, RotationEffect::CommitInPlaceSwap { .. })
                             }) {
                                 retargeted_at = Some(Instant::now());
                                 if let Some(replacement) = pending_pty.as_ref() {
-                                    *destination = Arc::clone(&replacement.writer);
+                                    *report.destination = Arc::clone(&replacement.writer);
                                 }
                             } else {
                                 outcome = WalkOutcome::Withdrawn;
-                                if rewritten && still_limited {
-                                    self.note_miss(String::new(), SwitchMiss::Changed);
-                                    delivered = SwitchDelivery::Changed;
-                                } else if (transcript_advanced
-                                    && active.provider != ProviderKind::Antigravity)
-                                    || (still_limited && agy_changed)
-                                {
-                                    delivered = SwitchDelivery::RecheckLog;
+                                match report.withdrawal {
+                                    Withdrawal::Changed => {
+                                        self.note_miss(String::new(), SwitchMiss::Changed);
+                                        delivered = SwitchDelivery::Changed;
+                                    }
+                                    Withdrawal::RecheckLog => {
+                                        delivered = SwitchDelivery::RecheckLog
+                                    }
+                                    Withdrawal::Keep => {}
                                 }
                             }
-                            drop(destination);
+                            drop(report.destination);
                             queue.extend(next);
                         }
 
@@ -10669,21 +10652,6 @@ struct BeforeSwap {
     agy_id: Option<String>,
 }
 
-/// Keep the keys locked from the last input check until the caller commits or withdraws.
-struct SwapCheck<'a> {
-    destination: std::sync::MutexGuard<'a, SharedPtyWriter>,
-    switching: bool,
-    replacement_ready: bool,
-    replacement_settling: bool,
-    replacement_current: bool,
-    /// The original printed nothing during this look, and its last frame is whole.
-    original_current: bool,
-    still_limited: bool,
-    transcript_advanced: bool,
-    rewritten: bool,
-    agy_changed: bool,
-}
-
 impl BeforeSwap {
     fn new(active: &LivePty) -> Self {
         Self {
@@ -10708,7 +10676,8 @@ impl BeforeSwap {
         staged: Option<&HandoffBundle>,
         expected_rep_progress: Option<u64>,
         rep_compromised: bool,
-    ) -> Result<SwapCheck<'a>, String> {
+        retries: u64,
+    ) -> Result<Decision<std::sync::MutexGuard<'a, SharedPtyWriter>>, String> {
         // The private client can ask about terminal capabilities.
         // Finish that exchange before sampling the original's
         // transcript, pending screen output and watermark.
@@ -10847,8 +10816,7 @@ impl BeforeSwap {
             && router.input_current(evidence.input_at_detection);
         let original_current = active.eof_seen
             || (caught_up && active.screen.frame_complete() && active.output_current());
-        Ok(SwapCheck {
-            destination,
+        Ok(Observation {
             switching,
             replacement_ready,
             replacement_settling,
@@ -10858,7 +10826,8 @@ impl BeforeSwap {
             transcript_advanced,
             rewritten,
             agy_changed: agy_writer_appeared || agy_changed,
-        })
+        }
+        .decide(destination, active.provider, retries))
     }
 }
 
@@ -23402,6 +23371,62 @@ esac
             assert_eq!(level(&["--model=opus", tail]), Elevated, "{tail}");
         }
         assert_eq!(level(&[]), Elevated);
+    }
+
+    #[test]
+    fn resumed_codex_split_pane_with_history_limit_admits_via_editor_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut rep, _tx, _, _) = idle_handoff_client();
+        rep.provider = ProviderKind::Codex;
+        rep.account = codex_account("codex:b", "Codex B", dir.path(), false);
+        rep.opening_history = Some(Instant::now());
+
+        // Split side-pane Codex layout with a prior usage limit in Main history.
+        rep.screen = VtScreen::new(24, 150);
+        let split_rows = [
+            "  Main                                                                    │  Side thread",
+            "                                                                          │",
+            "■ You've hit your usage limit. Upgrade to Pro, visit https://chatgpt.com  │  Reviewing files",
+            "  to purchase more credits or try again at 3:00 PM.                       │",
+            "                                                                          │",
+            "› Ask Codex to do anything                                                │",
+            "──────────────────────────────────────────────────────────────────────────│",
+            "  GPT-6.3 Astra max · /Users/dev/work/project                             │",
+            "  ← for agents · ? for shortcuts                                          │",
+        ];
+        let payload = split_rows.join("\r\n");
+        rep.draw(payload.as_bytes());
+        assert_eq!(
+            classify(to_vt_provider(rep.provider), &rep.screen),
+            ScreenClassification::Codex(CodexState::UsageLimitRefusal),
+        );
+        assert_eq!(
+            rep.editor_state(),
+            ScreenClassification::Codex(CodexState::EmptyInputBox),
+        );
+
+        // Idle wrapped session title footer at 24x80 with a prior usage limit in history.
+        rep.screen = VtScreen::new(24, 80);
+        let wrapped_rows = [
+            "■ You've hit your usage limit. Upgrade to Pro, visit https://chatgpt.com",
+            "  to purchase more credits or try again at 3:00 PM.",
+            "",
+            "› Ask Codex to do anything",
+            "────────────────────────────────────────────────────────────────────────────────",
+            "  GPT-6.3 Astra max · /Users/dev/work/codex-project/src · Fix rotation",
+            "  reliability",
+            "  ← for agents · ? for shortcuts                       ⚠ 1 warning · f2 to view",
+        ];
+        let payload = wrapped_rows.join("\r\n");
+        rep.draw(payload.as_bytes());
+        assert_eq!(
+            classify(to_vt_provider(rep.provider), &rep.screen),
+            ScreenClassification::Codex(CodexState::UsageLimitRefusal),
+        );
+        assert_eq!(
+            rep.editor_state(),
+            ScreenClassification::Codex(CodexState::EmptyInputBox),
+        );
     }
 
     #[test]
