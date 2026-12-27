@@ -290,6 +290,18 @@ fn invalid_inputs_do_not_partially_apply() {
     assert!(validate_clone(Outcome::Failed, "vm/8").is_err());
 }
 
+// [work.request] A worker cannot discard proof by requesting another run.
+#[test]
+fn a_new_proposal_cannot_erase_a_passing_receipt() {
+    let mut r = approved();
+    apply(&mut r, OWNER, claim(), 4).unwrap();
+    apply(&mut r, OWNER, report(Outcome::Passed), 5).unwrap();
+    let passed = r.clone();
+    assert!(apply(&mut r, OWNER, proposal(), 6).is_err());
+    assert_eq!(r, passed);
+    update(&mut r, OWNER, &finish(), &[]).unwrap();
+}
+
 // [work.request] Ordinary edits must never turn a failed result into a pass.
 #[test]
 fn a_pass_does_not_follow_a_new_review_target() {

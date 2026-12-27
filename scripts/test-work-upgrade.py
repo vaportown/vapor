@@ -148,8 +148,17 @@ def exercise(host, runner):
         owner = host.mission("Test signed builds.")
         destination = host.mission("Check the release result.")
         # Saving the preference alone cannot authorize the pending proposal.
+        assert json.loads(host.cli("guidance", "--json")) == []
         host.cli("guidance", "set", "release.tests", 0, "claude,codex,agy",
                  "Use a disposable guest for upgrade tests.")
+        host.cli("guidance", "set", "release.tests", 0, "all", "Read the plan.", "--global")
+        both = json.loads(host.cli("guidance", "--json"))
+        assert sorted(row["global"] for row in both) == [False, True]
+        project = host.project
+        host.project = host.home / "other"
+        host.project.mkdir()
+        assert json.loads(host.cli("guidance", "--json")) == [row for row in both if row["global"]]
+        host.project = project
         first = proposal(owner, "upgrade.first")
         host.cli("work", "statement", first["id"], "claim", reject=True)
         allowed = change(first, "authorize", runner.public)
@@ -166,6 +175,8 @@ def exercise(host, runner):
             assert first_code == 0 < second_code, (first_code, second_code)
 
     with host.daemon():
+        assert json.loads(host.cli("guidance", "--json")) == both
+        host.cli("guidance", "revoke", "release.tests", 2, reject=True)
         job = host.record("show", allowed["id"])
         assert job["upgrade"]["phase"] == "claimed"
         assert job["pending"][0] == allowed["upgrade"]["job"]
@@ -183,6 +194,8 @@ def exercise(host, runner):
         passed = change(moved, "receipt", "passed", "vm-1", result)
         assert passed["upgrade"]["phase"] == {"settled": "passed"}
         assert passed["pending"] is None
+        reject(passed, "pending", allowed["upgrade"]["job"], "Another action")
+        reject(passed, "upgrade", "test-mac", *builds)
         change(passed, "finish", "Confirmed the signed upgrade result.")
 
         # A second job can claim the runner after the first finishes. The same
@@ -209,6 +222,8 @@ def exercise(host, runner):
         reject(revoked, "claim", before_revoke)
 
         host.cli("guidance", "revoke", "release.tests", 1)
+        host.cli("guidance", "set", "release.tests", 0, "all", "Stale edit.", reject=True)
+        host.cli("guidance", "revoke", "release.tests", 1, "--global")
         assert host.record("show", second["id"])["upgrade"] == failed["upgrade"]
 
 

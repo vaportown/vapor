@@ -173,6 +173,13 @@ pub(super) fn apply(
             !active(record),
             "Finish or withdraw the current upgrade first.",
         )?;
+        check(
+            record
+                .upgrade
+                .as_ref()
+                .is_none_or(|u| u.phase != Phase::Settled(Outcome::Passed)),
+            "This upgrade passed. Start a new request for another test.",
+        )?;
         record.upgrade = Some(Box::new(Upgrade {
             plan: plan.clone(),
             owner: record.owner.clone(),

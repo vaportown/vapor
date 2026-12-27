@@ -18,12 +18,23 @@ pub(super) fn upgrade_fence(conn: &SqliteConn, record: &Record, edit: &Edit) -> 
     ) {
         return Ok(());
     }
+    let job = record
+        .upgrade
+        .as_deref()
+        .ok_or("Read the current proposal.")?;
     if let Subject::Mission(id) = &record.owner {
+        // [missions.stop] The transition recorded its decision time under
+        // the write lock. A queued request can predate the deadline.
+        if !delivery::mission_ready(conn, id, job.changed)? {
+            return Err("Wait until the mission can start work.".into());
+        }
         let active = conn.query_cached(
-            "SELECT 1 FROM missions WHERE id=?1 AND status='active' AND done=0
+            "SELECT 1 FROM missions WHERE id=?1
+             AND NOT EXISTS (SELECT 1 FROM mission_auto_stop WHERE mission_id=?1
+                              AND (until_secs<=?2 OR max_checks<=coalesce(json_extract(manager,'$.stop.checks'),0)))
              AND NOT EXISTS (SELECT 1 FROM mission_log WHERE mission_id=?1 AND kind='brief'
                              AND request_id LIKE 'start/shepherd/%')",
-            &[id.as_str().into()],
+            &[id.as_str().into(), job.changed.into()],
         )?;
         if active.is_empty() {
             return Err("Choose an active project mission outside Shepherd.".into());
@@ -35,10 +46,6 @@ pub(super) fn upgrade_fence(conn: &SqliteConn, record: &Record, edit: &Edit) -> 
         }
     }
     if matches!(change, UpgradeEdit::Claim { .. }) {
-        let job = record
-            .upgrade
-            .as_deref()
-            .ok_or("Read the current proposal.")?;
         let busy = conn.query_cached(
             "SELECT 1 FROM work_records WHERE open=1 AND id<>?1
              AND json_extract(state,'$.upgrade.phase')='claimed'

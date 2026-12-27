@@ -152,6 +152,12 @@ def run(args, db, work):
         require(u["job"] == args.job and u["phase"] == phase and binding(u) == approved,
                 "The job changed. Check the request.")
 
+    def released(r):
+        # The owner may have started an unrelated action since the runner lost its reply.
+        pending = r["pending"]
+        return pending is None or (isinstance(pending, list) and len(pending) == 2
+                                   and isinstance(pending[0], str) and pending[0] != args.job)
+
     def deliver(approved, report, signature):
         outcome, clone = report["outcome"], report["clone"]
         latest = record("show")
@@ -160,7 +166,7 @@ def run(args, db, work):
             require(latest["pending"][0] == args.job, "Check the outstanding claim.")
             latest = record("receipt", latest["revision"], outcome, clone, signature)
         verify(latest, approved, {"settled": outcome})
-        require(latest["pending"] is None and latest["upgrade"]["clone_id"] == clone,
+        require(released(latest) and latest["upgrade"]["clone_id"] == clone,
                 "Check the receipt response.")
         with db:
             db.execute("UPDATE runs SET state = 'done' WHERE job = ?", (args.job,))
@@ -180,7 +186,7 @@ def run(args, db, work):
             return deliver(approved, report, saved[2])
         r = record("show")
         u = r["upgrade"]
-        require(r["pending"] is None and
+        require(released(r) and
                 (u["job"] != args.job or u["phase"] not in ("authorized", "claimed")),
                 "Resolve the original approval in Work first.")
         with db:

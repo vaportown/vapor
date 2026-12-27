@@ -165,15 +165,22 @@ def exercise(host, runner):
                 assert current["upgrade"]["phase"] == "claimed"
             else:
                 assert current["upgrade"]["phase"] == {"settled": "passed"}
+                # [work.request] The owner can start a different action after settlement.
+                current = host.record("pending", r["id"], current["revision"], "package", "Check package")
             invoke(r, recovery="resume-receipt", ok=True)
-            assert inspect(r)["upgrade"]["phase"] == {"settled": "passed"}
+            after = inspect(r)
+            assert after["upgrade"]["phase"] == {"settled": "passed"}
+            if verb == "receipt":
+                assert after["pending"] == current["pending"] and after["revision"] == current["revision"]
         else:
             assert current["upgrade"]["phase"] == "claimed"
             invoke(r, recovery="confirm-idle")
             invoke(r, recovery="resume-receipt")
-            host.record("inconclusive", r["id"], current["revision"], "Checked the isolated runner.")
+            resolved = host.record("inconclusive", r["id"], current["revision"], "Checked the isolated runner.")
+            pending = host.record("pending", r["id"], resolved["revision"], "publish", "Check publication")
             assert b"Inspect request" in invoke(r)
             invoke(r, recovery="confirm-idle", ok=True)
+            assert inspect(r) == pending
         assert b"already recorded" in invoke(r)
         assert len(marker.read_text().splitlines()) == count
 

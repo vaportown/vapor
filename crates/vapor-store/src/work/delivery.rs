@@ -250,9 +250,19 @@ pub(crate) fn may_tell(conn: &SqliteConn, row: &InboxRow, now: u64) -> Result<bo
         .into_iter()
         .flatten()
     {
-        if conn
-            .query_cached(
-                "SELECT 1 FROM missions WHERE id=?1 AND status='active' AND done=0
+        if !mission_ready(conn, id, now)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// [missions.stop] A delayed scheduler must not extend a mission's
+/// operating window for deliveries or upgrade starts.
+pub(super) fn mission_ready(conn: &SqliteConn, id: &str, now: u64) -> Result<bool, String> {
+    Ok(!conn
+        .query_cached(
+            "SELECT 1 FROM missions WHERE id=?1 AND status='active' AND done=0
              AND CASE WHEN json_valid(manager) THEN
                  json_type(manager,'$.limit.full') IS NOT 'object'
                  AND json_type(manager,'$.pace.waiting') IS NOT 'true'
@@ -261,14 +271,9 @@ pub(crate) fn may_tell(conn: &SqliteConn, row: &InboxRow, now: u64) -> Result<bo
                  AND (json_extract(manager,'$.plan.github_run') IS NULL OR json_extract(manager,'$.wake.observed_at') IS NOT NULL)
                ELSE 0 END
              AND NOT EXISTS (SELECT 1 FROM mission_read_failures WHERE mission_id=?1)",
-                &[id.into(), now.into()],
-            )?
-            .is_empty()
-        {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+            &[id.into(), now.into()],
+        )?
+        .is_empty())
 }
 
 impl VaporStore {

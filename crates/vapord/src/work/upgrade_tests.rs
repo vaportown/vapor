@@ -134,6 +134,10 @@ async fn a_signed_receipt_follows_the_claim_across_transfer() {
         f.state.vapor_store().unwrap().work_get(1).unwrap().revision,
         7
     );
+    f.send("person", change(7, json!("release")), OK).await;
+    let pending = |key: &str| change(8, json!({"pending":{"key":key,"effect":"Check candidate"}}));
+    f.send(&worker, pending(id), CONFLICT).await;
+    f.send(&worker, pending("new-action"), OK).await;
 }
 
 // [work.request] A pause followed immediately by resume never revives a claim.
@@ -252,4 +256,61 @@ async fn upgrade_does_not_hide_an_unread_review_or_leak_inputs_to_reviewer() {
         .unwrap()
         .unwrap();
     assert!(notice.text.contains("has a review"));
+}
+
+// [missions.stop] [work.request] Time can pass while the write waits for
+// SQLite. Use the decision time inside the transaction, even before the
+// scheduler has paused the mission. Results remain admissible afterwards.
+#[test]
+fn a_mission_deadline_blocks_new_claims_but_allows_receipts() {
+    let f = Fixture::new();
+    let id = mission(&f);
+    let db = f.state.vapor_store().unwrap();
+    let m = db
+        .edit_mission(
+            &id,
+            &missions::Edit {
+                plan: Some(missions::Plan {
+                    report_at: Some(100),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            Author::Person,
+            None,
+            2,
+        )
+        .unwrap();
+    let owner = Subject::Mission(id);
+    let apply = |r: &Record, change: Value, sent, decided| {
+        let edit = Edit::Upgrade {
+            change: serde_json::from_value(change).unwrap(),
+        };
+        db.work_change(r.id, r.revision, "person", &edit, sent, None, None, |row| {
+            work::update_at(
+                row,
+                Actor::Person,
+                &edit,
+                &[],
+                decided,
+                &format!("{:032x}", r.id),
+            )
+        })
+    };
+    let start = |key| {
+        let r = db
+            .work_start(&owner, "fixture", key, "Upgrade", "Test", 3, &m.folder)
+            .unwrap();
+        let r = apply(&r, proposal(), 4, 4).unwrap();
+        apply(&r, authorize(), 5, 5).unwrap()
+    };
+    let first = start("first");
+    let second = start("second");
+    let claim = json!({"claim":{"signature":"b".repeat(128)}});
+    let first = apply(&first, claim.clone(), 99, 99).unwrap();
+    let receipt =
+        json!({"receipt":{"outcome":"passed","clone_id":"vm-1","signature":"c".repeat(128)}});
+    apply(&first, receipt, 100, 100).unwrap();
+    assert!(apply(&second, claim, 99, 100).is_err());
+    assert_eq!(db.work_get(second.id).unwrap(), second);
 }
