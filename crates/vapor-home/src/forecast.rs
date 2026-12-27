@@ -54,20 +54,38 @@ impl Lasts {
 /// first.window.left      // 21
 /// first.lasts.word(now)  // "~1h40"
 /// ```
+/// Whether an independent quota pool (such as Antigravity's third-party Claude models) has
+/// room on `login`. Returns `None` for models that share the login's primary quota pool, or
+/// when no independent pool window has been reported yet.
+pub fn own_pool_room(login: &Login, family: Family) -> Option<bool> {
+    if !family.is_antigravity_third_party() {
+        return None;
+    }
+    let mut own = login
+        .windows
+        .iter()
+        .filter(|window| window.families.contains(&family))
+        .peekable();
+    own.peek()?;
+    Some(own.all(|window| window.left > 0))
+}
+
 pub fn lasts(login: &Login, family: Option<Family>, now: Secs) -> Option<Limit<'_>> {
     // An independent quota pool (such as Antigravity's third-party Claude models) governs
-    // only its listed families, and those families are governed only by it.
-    let has_own_pool = family.is_some_and(|f| {
-        login
-            .windows
-            .iter()
-            .any(|window| window.families.contains(&f))
+    // only its listed families, and those families are governed only by it (never falling
+    // back to Gemini's windows).
+    let use_own_pool = family.is_some_and(|f| {
+        f.is_antigravity_third_party()
+            || login
+                .windows
+                .iter()
+                .any(|window| window.families.contains(&f))
     });
     let (short, long): (Vec<_>, Vec<_>) = login
         .windows
         .iter()
         .filter(|window| {
-            if has_own_pool {
+            if use_own_pool {
                 family.is_some_and(|f| window.families.contains(&f))
             } else {
                 window.families.is_empty() && (window.only.is_none() || window.only == family)
@@ -450,6 +468,13 @@ mod tests {
         let sonnet = lasts(&login, Some(Family::AntigravitySonnet), NOW).unwrap();
         assert_eq!(sonnet.window.name, "Claude week");
         assert_eq!(sonnet.window.left, 90);
+        assert_eq!(own_pool_room(&login, Family::AntigravityOpus), Some(true));
+        assert_eq!(own_pool_room(&login, Family::Neon), None);
+
+        // Without any 3p window reported yet, 3p families do not fall back to Gemini's Week.
+        login.windows.retain(|w| w.families.is_empty());
+        assert_eq!(lasts(&login, Some(Family::AntigravityOpus), NOW), None);
+        assert_eq!(own_pool_room(&login, Family::AntigravityOpus), None);
     }
 
     // Finding 5. [usage.line]

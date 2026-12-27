@@ -8,7 +8,7 @@ use crate::interrupted::account_held;
 use crate::{antigravity, claude_usage, model_cache};
 use serde::{Deserialize, Serialize};
 use vapor_core::order::{Door, FreeReset, Login};
-use vapor_core::ranking::{limit_is_a_guess, operator_hold, window_limited};
+use vapor_core::ranking::{METER_LIMIT, limit_is_a_guess, operator_hold, window_limited};
 use vapor_proto::home::Secs;
 use vapor_proto::{
     AccountReadiness, AccountRecord, BasisPoints, ExclusiveSlotMeta, ExclusiveSlotState,
@@ -86,6 +86,7 @@ pub fn describe(login: &AccountRecord, model: Option<&str>, now: Secs) -> Login 
             tightest(|group| group.five_hour.as_ref()),
             tightest(|group| group.weekly.as_ref()),
         ),
+        Some(_) if third_party => (None, None),
         Some(usage) => {
             let (five_hour, week) = (usage.five_hour.as_ref(), week(usage));
             let is_month = usage.weekly.is_none() && week.is_some();
@@ -101,7 +102,7 @@ pub fn describe(login: &AccountRecord, model: Option<&str>, now: Secs) -> Login 
         five_hour: five_hour.filter(counts).cloned(),
         week: week.filter(counts).cloned(),
         model: own_week.filter(counts).cloned(),
-        door: door(login, model, now),
+        door: door(login, model, third_party, now),
         per_token: false,
         reserve: login.facets.get(RESERVE).and_then(|kept| kept.as_bool()) == Some(true),
         at_work,
@@ -109,14 +110,25 @@ pub fn describe(login: &AccountRecord, model: Option<&str>, now: Secs) -> Login 
     }
 }
 
-fn door(login: &AccountRecord, model: Option<&str>, now: Secs) -> Door {
+fn door(login: &AccountRecord, model: Option<&str>, third_party: bool, now: Secs) -> Door {
     let away = ExclusiveSlotMeta::from_record(login)
         .is_some_and(|slot| slot.state != ExclusiveSlotState::Active);
     if away || operator_hold(&login.readiness) || account_held(login) {
         return Door::Shut;
     }
+    // On Antigravity, a meter-reported limit tracks Gemini; third-party Claude models have
+    // their own independent `3p` quota pool.
+    let gemini_meter_only = third_party
+        && matches!(
+            &login.readiness,
+            AccountReadiness::Limited { reason, .. } if reason == METER_LIMIT
+        );
     match &login.readiness {
         AccountReadiness::Ready => match model {
+            Some(model) if model_cache::refused(login, model, now) => Door::Refused(None),
+            _ => Door::Open,
+        },
+        AccountReadiness::Limited { .. } if gemini_meter_only => match model {
             Some(model) if model_cache::refused(login, model, now) => Door::Refused(None),
             _ => Door::Open,
         },
@@ -364,5 +376,45 @@ mod tests {
         assert_eq!(Notes::of(&row), Notes::default());
         Notes::default().put_on(&mut row);
         assert!(!row.facets.contains_key(NOTES));
+    }
+
+    #[test]
+    fn antigravity_third_party_describe_ignores_gemini_meter_limit_and_uses_3p_windows() {
+        let mut agy = login(
+            "antigravity:a",
+            limit(100, Some(HOUR)),
+            limit(50, Some(DAY)),
+        );
+        agy.readiness = AccountReadiness::Limited {
+            resets_at_secs: Some(NOW + HOUR),
+            reason: METER_LIMIT.into(),
+        };
+        agy.usage.as_mut().unwrap().groups = vec![
+            QuotaGroup {
+                name: "gemini".into(),
+                models: vec!["Gemini Neon".into()],
+                five_hour: limit(100, Some(HOUR)),
+                weekly: limit(50, Some(DAY)),
+            },
+            QuotaGroup {
+                name: "3p".into(),
+                models: vec!["Claude Opus 5.5".into()],
+                five_hour: limit(0, Some(5 * HOUR)),
+                weekly: limit(1, Some(6 * DAY)),
+            },
+        ];
+        // Gemini model is refused; 3p Claude model is open with 3p windows.
+        let gemini = describe(&agy, Some("neon"), NOW);
+        assert_eq!(gemini.door, Door::Refused(Some(NOW + HOUR)));
+        let opus = describe(&agy, Some("claude opus"), NOW);
+        assert_eq!(opus.door, Door::Open);
+        assert_eq!(opus.week.as_ref().unwrap().used, BasisPoints(100));
+        assert_eq!(opus.five_hour.as_ref().unwrap().used, BasisPoints(0));
+
+        // Without groups, 3p must not fall back to top-level Gemini windows.
+        agy.usage.as_mut().unwrap().groups.clear();
+        let no_groups = describe(&agy, Some("claude opus"), NOW);
+        assert!(no_groups.week.is_none());
+        assert!(no_groups.five_hour.is_none());
     }
 }

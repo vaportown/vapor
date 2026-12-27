@@ -595,13 +595,21 @@ pub(crate) fn away(target: Target, home: &Home, cx: &Cx) -> Option<String> {
 
 /// Why the login that the person chose can't start this model, as far as the screen knows. The
 /// daemon looks again, also at a limit that only this model has.
-fn refuses(login: &Login, model: &str) -> Option<String> {
+fn refuses(login: &Login, target: Target, model: &str) -> Option<String> {
     let who = &login.name;
+    let own_pool = match target {
+        Target::Model(family) => crate::forecast::own_pool_room(login, family),
+        Target::Mission => None,
+    };
     Some(match login.state {
-        LoginState::Ready | LoginState::Unknown => return None,
+        LoginState::Ready | LoginState::Unknown => match own_pool {
+            Some(false) => format!("{who} has no room for {model}."),
+            _ => return None,
+        },
         LoginState::SignedOut => format!("{who} is signed out."),
         LoginState::OnHold { .. } => format!("{who} is on hold."),
         LoginState::Parked => format!("{who} isn't the active login."),
+        LoginState::Empty if own_pool == Some(true) => return None,
         LoginState::Empty | LoginState::Kept => format!("{who} has no room for {model}."),
     })
 }
@@ -616,7 +624,7 @@ pub(crate) fn refusal(pick: &Pick, home: &Home, cx: &Cx) -> Option<String> {
         ));
     }
     if let Some(login) = pick.named(home) {
-        return refuses(login, &name);
+        return refuses(login, target, &name);
     }
     if pick.login.is_some() {
         return Some("That login is gone. Press Tab to choose a model.".into());

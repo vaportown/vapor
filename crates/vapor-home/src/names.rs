@@ -179,8 +179,18 @@ impl Word {
     pub(crate) fn typed(&self) -> String {
         match self {
             Self::Again(choice) => {
-                let words = words(choice).to_lowercase();
-                format!("@{}", words.replace(' ', " @"))
+                let mut parts = vec![if let Some(id) = &choice.openrouter_model {
+                    format!("@{}", id.as_str().to_lowercase())
+                } else {
+                    Self::Target(choice.target).typed()
+                }];
+                if let Some(effort) = choice.effort {
+                    parts.push(format!("@{}", effort.name()));
+                }
+                if choice.ultra {
+                    parts.push("@ultra".into());
+                }
+                parts.join(" ")
             }
             Self::Target(Target::Model(Family::AntigravityOpus)) => "@agy-opus".into(),
             Self::Target(Target::Model(Family::AntigravitySonnet)) => "@agy-sonnet".into(),
