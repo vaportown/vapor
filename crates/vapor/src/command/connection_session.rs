@@ -113,6 +113,10 @@ fn check_folders(
         Ok(())
     };
     check(cwd)?;
+    // Check what reaches the native client. A Vapor option can sit between
+    // two directory arguments and disappears before the client sees the list.
+    let mut args = args.to_vec();
+    super::extract_autopilot_flags(&mut args, |_| None)?;
     // A native option like "codex -C work" must not send the bound project
     // to a subscription selected for its parent.
     let mut words = args
@@ -560,6 +564,10 @@ mod tests {
             check_folders(&projects, &cwd, Some(ProviderKind::Claude), &words(args))
         };
         assert!(claude(&["--add-dir", ".", "company/service"]).is_err());
+        assert!(claude(&["--add-dir", ".", "--here", "company"]).is_err());
+        assert!(claude(&["--add-dir", ".", "--approvals", "off", "company"]).is_err());
+        assert!(claude(&["--add-dir", ".", "--here", "--", "company"]).is_ok());
+        assert!(check(&["-C", "--no-primer", "company"]).is_err());
         assert!(claude(&["--add-dir", ".", "--add-dir", "company"]).is_err());
         assert!(claude(&["--add-dir", ".", "--", "company"]).is_ok());
         assert!(check(&["--add-dir", ".", "quoted prompt"]).is_ok());
