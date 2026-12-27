@@ -387,14 +387,6 @@ impl Index {
             }
             target = Some(id);
             let clause = &words[starts[i]..i];
-            if matches!(next, "vs" | "versus" | "alone" | "unchanged" | "untouched") {
-                return None;
-            }
-            // A correction can cancel an earlier instruction even when it
-            // uses a different verb or a longer description of the project.
-            if clause.iter().rev().take(10).any(|w| NEGATION.contains(w)) {
-                return None;
-            }
             intended |= direct(clause, after, labeled);
         }
         if competing
@@ -407,8 +399,22 @@ impl Index {
         {
             return None;
         }
-        if target.is_some() {
-            return intended.then_some((target, words));
+        if let Some(id) = target {
+            // Once we know the destination, check every mention for
+            // corrections. "Leave docs alone" can cancel "in the docs
+            // repo" even though bare "docs" cannot select the checkout.
+            let cancelled = words.iter().enumerate().any(|(i, word)| {
+                word.eq_ignore_ascii_case(&self.names[id])
+                    && (matches!(
+                        words.get(i + 1),
+                        Some(&("vs" | "versus" | "alone" | "unchanged" | "untouched"))
+                    ) || words[starts[i]..i]
+                        .iter()
+                        .rev()
+                        .take(10)
+                        .any(|w| NEGATION.contains(w)))
+            });
+            return (intended && !cancelled).then_some((target, words));
         }
         if words
             .iter()

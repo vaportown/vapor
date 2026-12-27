@@ -504,3 +504,27 @@ fn navigation_to_a_control_can_be_a_step_in_a_task() {
     }
     assert_eq!(index.find("cd into docs and fix the logo"), Some("docs"));
 }
+
+// [prompt.choice]
+#[test]
+fn a_correction_need_not_repeat_the_repository_label() {
+    let names = ["docs", "api", "go", "db", "review", "Orchard", "wire-kit"];
+    let index = Index::new(names.map(String::from));
+    for name in names {
+        let start = format!("In the {name} repo, fix the menu.");
+        assert_eq!(index.named(&start), Some(name));
+        for correction in [
+            format!("Actually, don't modify {name}."),
+            format!("Leave {name} alone."),
+            format!("No, don't touch the {name} code."),
+        ] {
+            for prompt in [
+                format!("{start} {correction}"),
+                format!("{correction} {start}"),
+            ] {
+                assert_eq!(index.named(&prompt), None, "{prompt}");
+                assert_eq!(index.find(&prompt), None, "{prompt}");
+            }
+        }
+    }
+}
