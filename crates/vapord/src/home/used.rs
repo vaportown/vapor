@@ -238,6 +238,8 @@ struct At<'a> {
     home: &'a Path,
     logins: &'a [AccountRecord],
     now: Secs,
+    /// The time after reading a chunk, possibly later than this scan began.
+    read_at: &'a dyn Fn() -> Secs,
     /// How far the clock on the wall is from UTC at a time, in seconds.
     offset: &'a dyn Fn(Secs) -> i32,
 }
@@ -296,6 +298,7 @@ impl Books {
             logins: &handle.block_on(state.accounts()),
             now: DaemonState::now_secs(),
             offset: &offset,
+            read_at: &DaemonState::now_secs,
         };
         // What fails for one mission holds back no other one.
         let more = self.look(&db, &at, &mut ask);
@@ -324,8 +327,8 @@ impl Books {
                         .filter(|task| {
                             super::sessions::is_here(state, task)
                                 && vapor_proto::missions::mission_of(task).is_none()
-                                && super::sessions::client(task) != Client::OpenCode
-                                && task.facets.contains_key(NATIVE_SESSION_FACET)
+                                && (task.facets.contains_key(NATIVE_SESSION_FACET)
+                                    || task.facets.contains_key(EARLIER))
                         })
                         .cloned()
                         .collect()
@@ -519,6 +522,9 @@ impl Sources {
         let id = its["id"].as_str()?;
         let login = its["account_id"].as_str().map(|id| AccountId(id.into()));
         let key = (id.to_owned(), login.or_else(|| task.account_id.clone())?);
+        if key.1.0 == super::models::OPENCODE {
+            return None;
+        }
         let changed = task.updated_at_secs;
         let silent = at.now > changed + SEARCH && self.missing.get(&key) == Some(&changed);
         if silent || self.found.contains(&key) {
@@ -703,7 +709,9 @@ fn part(
         since: file.since,
         reader: serde_json::to_string(&reader).map_err(|e| e.to_string())?,
     };
-    write_used_chunks(db, mission, &row, &its, at.now)?;
+    // A client may have appended the last answer since discovery began.
+    // Check its timestamp against the end of this read before saving the cursor.
+    write_used_chunks(db, mission, &row, &its, (at.read_at)())?;
     let read = reader.at().saturating_sub(file.reader.at());
     *left = left.saturating_sub(read.max(1));
     file.reader = reader;

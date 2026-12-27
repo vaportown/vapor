@@ -61,7 +61,18 @@ impl Saved {
     /// unsent prompt stays, also when the rest can't be read.
     pub fn read(path: &Path) -> Option<Self> {
         let bytes = std::fs::read(path).ok()?;
-        Self::decode(serde_json::from_slice(&bytes).ok()?).map(Self::shared)
+        // Read the same Home representation as the live feed. On the common
+        // path this avoids constructing and cloning an entire tree of values
+        // while a save holds the file lock. Saved screens must be objects.
+        if !bytes.trim_ascii_start().starts_with(b"{") {
+            return None;
+        }
+        if let Ok(screen) = serde_json::from_slice::<Self>(&bytes)
+            && screen.format == FORMAT
+        {
+            return Some(screen.shared());
+        }
+        Self::restore(serde_json::from_slice(&bytes).ok()?).map(Self::shared)
     }
 
     /// A fresh start never inherits another screen's cursor or its answers.
@@ -168,10 +179,10 @@ impl Saved {
         if pid != std::process::id() {
             return None;
         }
-        Self::decode(all)
+        Self::restore(all)
     }
 
-    fn decode(mut all: serde_json::Value) -> Option<Self> {
+    fn restore(mut all: serde_json::Value) -> Option<Self> {
         if !all.is_object() {
             return None;
         }
@@ -179,14 +190,16 @@ impl Saved {
             all["home"] = serde_json::Value::Null;
             all["format"] = FORMAT.into();
         }
-        let first = serde_json::from_value(all.clone());
-        first
-            .or_else(|_| {
-                all["home"] = serde_json::Value::Null;
-                all["look"] = serde_json::Value::Null;
-                serde_json::from_value(all)
-            })
-            .ok()
+        // Reuse the byte decoder even for a restart or an older file. A
+        // second deserializer for every field in Home grows the runtime.
+        let read = |value: &serde_json::Value| {
+            serde_json::from_slice(&serde_json::to_vec(value).ok()?).ok()
+        };
+        read(&all).or_else(|| {
+            all["home"] = serde_json::Value::Null;
+            all["look"] = serde_json::Value::Null;
+            read(&all)
+        })
     }
 
     /// Replaces the file in one step, so a crash leaves the old one or the new one.
@@ -273,6 +286,35 @@ mod tests {
         let mut parts = serde_json::Map::new();
         parts.insert("prompt".into(), prompt.into());
         Saved::new(Some(Home::empty()), parts, None)
+    }
+
+    // [usage.line] [screen.restart] The first frame can show a saved rate.
+    // A damaged summary may cost the preview, never the person's draft.
+    #[test]
+    fn saved_rates_survive_a_restart_and_bad_rates_leave_the_draft() {
+        use vapor_proto::home::{TokenRate, Trend};
+        let dir = folder();
+        let path = dir.path().join("home-screen.json");
+        let mut screen = saved("Fix it");
+        let rate = TokenRate {
+            tokens: 34_000,
+            trend: Some(Trend::Down),
+        };
+        screen.home.as_mut().unwrap().usage.rates = Some([rate; 3]);
+        screen.write(&path).unwrap();
+        assert_eq!(Saved::read(&path), Some(screen.clone()));
+        screen.write_restart(&path).unwrap();
+        assert_eq!(
+            Saved::take_restart(&path, &Saved::restart_name()),
+            Some(screen.clone())
+        );
+        let mut bad = serde_json::to_value(&screen).unwrap();
+        bad["home"]["usage"]["rates"] = serde_json::json!([false]);
+        std::fs::write(&path, serde_json::to_vec(&bad).unwrap()).unwrap();
+        screen.home = None;
+        assert_eq!(Saved::read(&path), Some(screen));
+        std::fs::write(&path, format!("[{FORMAT},0,null,{{}},null]")).unwrap();
+        assert!(Saved::read(&path).is_none());
     }
 
     #[test]

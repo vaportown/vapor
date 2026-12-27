@@ -8,7 +8,6 @@
 use crate::VaporStore;
 use crate::sqlite_ffi::{SqlRow, SqliteConn};
 use crate::used::{UsedAnswer, UsedFile};
-use std::collections::BTreeMap;
 use vapor_proto::home::{Secs, TokenRate, Trend};
 
 const SLOT: Secs = 300;
@@ -22,7 +21,6 @@ pub const HISTORY: Secs = 2 * WEEK * SLOT;
 /// and add only the increase if the client finishes reporting it later.
 pub(crate) fn add(conn: &SqliteConn, answers: &[UsedAnswer], now: Secs) -> Result<(), String> {
     let end = now / SLOT;
-    let mut bins = BTreeMap::<u64, u64>::new();
     for answer in answers {
         let slot = answer.at / SLOT;
         if slot < end.saturating_sub(2 * WEEK) || answer.at > now {
@@ -37,28 +35,13 @@ pub(crate) fn add(conn: &SqliteConn, answers: &[UsedAnswer], now: Secs) -> Resul
         if tokens == 0 || tokens > i64::MAX as u64 {
             continue;
         }
-        let seen = conn.query_cached(
-            "SELECT slot,tokens FROM token_answers WHERE id=?1",
-            &[answer.id.into()],
-        )?;
-        let (slot, before) = seen
-            .first()
-            .map_or((slot, 0), |r| (r.get_u64(0), r.get_u64(1)));
-        if tokens <= before {
-            continue;
-        }
+        // The triggers apply exactly the increment to the original slot,
+        // including when a transcript repeats an earlier partial answer.
         conn.execute_cached(
-            "INSERT OR REPLACE INTO token_answers(id,slot,tokens) VALUES(?1,?2,?3)",
+            "INSERT INTO token_answers(id,slot,tokens) VALUES(?1,?2,?3)
+             ON CONFLICT(id) DO UPDATE SET tokens=excluded.tokens
+             WHERE excluded.tokens > token_answers.tokens",
             &[answer.id.into(), slot.into(), tokens.into()],
-        )?;
-        let bin = bins.entry(slot).or_default();
-        *bin = bin.saturating_add(tokens - before);
-    }
-    for (slot, tokens) in bins {
-        conn.execute_cached(
-            "INSERT INTO token_bins(slot,tokens) VALUES(?1,?2)
-             ON CONFLICT(slot) DO UPDATE SET tokens=min(tokens+excluded.tokens,9223372036854775807)",
-            &[slot.into(), tokens.min(i64::MAX as u64).into()],
         )?;
     }
     Ok(())

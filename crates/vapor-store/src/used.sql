@@ -60,6 +60,16 @@ CREATE TABLE IF NOT EXISTS token_bins (
     slot INTEGER PRIMARY KEY,
     tokens INTEGER NOT NULL
 );
+-- The first reading fixes the time. An answer can grow, never shrink.
+-- Retiring replay IDs leaves the rolling sums alone.
+CREATE TRIGGER IF NOT EXISTS token_first AFTER INSERT ON token_answers BEGIN
+    INSERT INTO token_bins(slot,tokens) VALUES(NEW.slot,NEW.tokens)
+    ON CONFLICT(slot) DO UPDATE SET tokens=min(tokens+excluded.tokens,9223372036854775807);
+END;
+CREATE TRIGGER IF NOT EXISTS token_more AFTER UPDATE OF tokens ON token_answers BEGIN
+    UPDATE token_bins SET tokens=min(tokens+(NEW.tokens-OLD.tokens),9223372036854775807)
+    WHERE slot=OLD.slot;
+END;
 CREATE TABLE IF NOT EXISTS token_peaks (
     id INTEGER PRIMARY KEY CHECK(id=1),
     first INTEGER NOT NULL,
