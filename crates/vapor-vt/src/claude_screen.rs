@@ -16,7 +16,8 @@ use crate::rows::{
     above_title_rule, contains_ci, eq_norm_compact_rows, eq_norm_hint_rows, eq_norm_words,
     eq_norm_words_iter, hint_clauses, indent, is_blank, is_decorative, is_dialog_hint,
     is_frame_rule, is_hint_separator, is_title_rule, menu_option, norm_char, reach, split_once_ci,
-    strip_box_frame, strip_prefix_norm, strip_prefix_norm_words, strip_suffix_norm, text_width,
+    split_once_norm, strip_box_frame, strip_prefix_norm, strip_prefix_norm_words,
+    strip_suffix_norm, text_width,
 };
 
 /// The client's own accepting choices, for a folder and for the repository it is part of. An
@@ -754,8 +755,10 @@ fn limit_notice(row: &str) -> bool {
 /// Any other key answers a question, such as the client's offer to continue after the
 /// reset.
 fn waiting_row_hint(row: &str) -> bool {
-    // Only reached for the two rows under a limit notice, so the allocation is rare.
-    is_dialog_hint(&row.to_ascii_lowercase().replace("esc to cancel", ""))
+    match split_once_norm(row, "esc to cancel") {
+        Some((before, after)) => is_dialog_hint(before) || is_dialog_hint(after),
+        None => is_dialog_hint(row),
+    }
 }
 
 fn inline_gutter_body(row: &str) -> Option<(usize, &str)> {
@@ -1052,7 +1055,9 @@ pub(crate) fn composer_with_status(lines: &[String]) -> Option<(Composer, &[Stri
             lines[top + 1].chars().count() - prompt.chars().count() + 2,
         )
     });
-    let working = status.iter().any(|l| contains_ci(l, "esc to interrupt"))
+    let working = status
+        .iter()
+        .any(|l| split_once_norm(l, "esc to interrupt").is_some())
         || lines[top.saturating_sub(ACTIVITY_ROWS)..top]
             .iter()
             .rev()

@@ -2385,6 +2385,20 @@ impl LivePty {
         !self.eof_seen && self.reads.load(Ordering::Acquire) == self.absorbed_reads
     }
 
+    fn screen_erased(&self) -> bool {
+        self.screen.grid().iter().rev().flatten().all(|c| *c == ' ')
+    }
+
+    fn editor_current(&self) -> bool {
+        // Without synchronized updates an erase and its repaint can
+        // arrive in separate reads. Neither the draft nor a receipt
+        // can be verified on the intervening blank grid.
+        self.screen.frame_complete()
+            && self.screen.drawn_since_resize()
+            && self.output_current()
+            && !self.screen_erased()
+    }
+
     fn ready_for_swap_frame(&self) -> bool {
         let ready =
             ScreenView::read(self).at_empty_prompt && self.delivery_refusal(false, false).is_none();
@@ -2393,7 +2407,7 @@ impl LivePty {
         let erased = self.provider == ProviderKind::Codex
             && self.screen.drawn_since_resize()
             && self.native_activity() == SessionActivity::Idle
-            && self.screen.grid().iter().flatten().all(|c| *c == ' ');
+            && self.screen_erased();
         ready || erased
     }
 
@@ -6878,13 +6892,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 if awaiting_codex_launch && inbox.next_is_btw() {
                     inbox_seen.at_empty_prompt = false;
                 }
-                if inbox.confirming_reply() {
-                    inbox_seen.at_empty_prompt &= active.output_current();
-                }
-                if inbox_child != 0
-                    && active.provider == ProviderKind::Codex
-                    && active.output_current()
-                {
+                let current = active.editor_current();
+                if inbox_child != 0 && active.provider == ProviderKind::Codex && current {
                     inbox.confirm_btw(|text| {
                         vapor_vt::classify::codex_btw_received(&active.screen, text)
                     });
@@ -6902,10 +6911,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     };
                     view.approval.is_none() && matches!(echo, Some(vapor_vt::PromptEcho::Complete))
                 };
-                match inbox.tick(inbox_seen, &active.modes, &mut inbox_draft_shown) {
+                let waiting_for_enter = inbox.needs_enter().is_some();
+                if current && inbox_seen.at_empty_prompt {
+                    tracker.unverified_draft(false);
+                }
+                match inbox.tick_frame(inbox_seen, &active.modes, current, &mut inbox_draft_shown) {
                     InboxAction::Type(bytes) => {
                         match active.send_turn_while(&bytes, &router, input_at_detection, || {
-                            inbox.write_current(unix_ms(SystemTime::now()))
+                            inbox.write_current(Instant::now(), unix_ms(SystemTime::now()))
                         }) {
                             Ok(true) => {
                                 if let Some(text) = inbox.needs_enter() {
@@ -6918,6 +6931,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         }
                     }
                     InboxAction::Settled { id, outcome } => {
+                        // Only the transition out of a live paste can raise this
+                        // notice. Replaying its receipt must not put it back.
+                        if waiting_for_enter
+                            && !inbox.typing()
+                            && outcome == vapor_proto::InboxSettle::LEFT_IN_EDITOR
+                            && !person_types
+                            && !inbox_seen.at_empty_prompt
+                        {
+                            tracker.unverified_draft(true);
+                        }
                         if outcome == vapor_proto::InboxSettle::SENT
                             && id.starts_with(vapor_proto::session_input::INBOX_REF)
                         {
@@ -6999,9 +7022,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         self.registers(&active.account, Some(&id));
                     }
                 }
-                let screen_settled = active.screen.drawn_since_resize()
-                    && active.screen.frame_complete()
-                    && active.output_current();
+                let screen_settled = active.editor_current();
                 let followup_typing = router.typing();
                 let mut read_turn = || match failures.read_completed_turn(active.last_change) {
                     CompletedTurnRead::Found(turn) => TurnRead::Ready(TurnSnapshot {

@@ -11,7 +11,8 @@
 
 use crate::rows::{
     contains_ci, eq_norm_str, eq_norm_words, eq_norm_words_iter, hint_eq_clauses,
-    hint_starts_with_clauses, is_hint_separator, reach, starts_with_ci, strip_prefix_norm_words,
+    hint_starts_with_clauses, is_dialog_hint, is_hint_separator, reach, starts_with_ci,
+    strip_prefix_norm_words,
 };
 
 /// Rows of the screen's tail a control is read from.
@@ -745,6 +746,11 @@ fn read_composer_rows(lines: &[String], require_idle_footer: bool) -> Option<Com
     let shortcuts = strip_prefix_norm_words(footer, "? for shortcuts").is_some();
     let working = works(footer);
     let known_footer = shortcuts || working || mode_footer(footer);
+    // An aligned key hint can occupy the model's column. Only the leading
+    // cancel shortcut belongs to a running turn.
+    if is_dialog_hint(strip_prefix_norm_words(footer, "esc to cancel").unwrap_or(footer)) {
+        return None;
+    }
     let shown_footer = known_footer || ends_with_the_rule(rows);
     let [body @ .., end] = &rows[..rows.len() - usize::from(shown_footer)] else {
         return None;

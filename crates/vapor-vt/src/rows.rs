@@ -616,7 +616,7 @@ pub(crate) fn is_dialog_hint(line: &str) -> bool {
         "(y/n)",
     ]
     .iter()
-    .any(|hint| contains_ci(line, hint))
+    .any(|hint| split_once_norm(line, hint).is_some())
 }
 
 #[cfg(test)]
