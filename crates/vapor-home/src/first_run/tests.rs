@@ -182,8 +182,8 @@ fn on_a_phone_everything_to_press_has_space_under_it() {
             FirstRun::without_key as fn(Here) -> FirstRun,
             3,
         ),
-        // Two qualities, five switches, and the button.
-        (sample::defaults(), FirstRun::without_key, 8),
+        // Two qualities, six switches, and the button.
+        (sample::defaults(), FirstRun::without_key, 9),
         (sample::quiet(), FirstRun::without_key, 2),
         (sample::quiet(), FirstRun::without_remote_control, 2),
         (
@@ -970,6 +970,7 @@ fn the_list_says_everything_and_one_enter_keeps_it() {
             Setting::ApprovePermissions => setting.says(),
             Setting::ContinueTurns => "After errors, limits, or missed work.",
             Setting::SwitchLogins => "The conversation can go to any client.",
+            Setting::Shepherd => "Checks health and lost work every 2h.",
             _ => Setting::SummarizeWithClaudeCodexAntigravity.says(),
         };
         format!("[✓] {:<31}{says}", setting.label())
@@ -1062,11 +1063,18 @@ fn a_choice_waits_for_the_button() {
     // Space, Enter, and a tap turn a switch. The arrows leave it alone.
     let codes = [Code::Up, Code::Char(' '), Code::Left, Code::Right];
     assert_eq!(press(&mut part, &home, &codes), Did::Done);
-    assert_eq!(listed(&part, &home)[6], "> [ ] Summarize sessions");
+    assert_eq!(listed(&part, &home)[7], "> [ ] Summarize sessions");
     // Enter is for that switch, and the last row of the screen says what it does there.
     let says = "Titles and chapters, covered by your plans.  Enter turn on";
     assert_eq!(foot(&part, &home, 76), says);
-    let codes = [Code::Up, Code::Enter, Code::Up, Code::Enter, Code::Enter];
+    let codes = [
+        Code::Up,
+        Code::Up,
+        Code::Enter,
+        Code::Up,
+        Code::Enter,
+        Code::Enter,
+    ];
     assert_eq!(press(&mut part, &home, &codes), Did::Done);
     let tap = Tap(Setting::ClaimResets.name().into());
     assert_eq!(part.tap(&tap, &home, &WIDE), Did::Done);
@@ -1077,6 +1085,7 @@ fn a_choice_waits_for_the_button() {
         "[✓] Approve routine permissions",
         "[✓] Continue incomplete turns",
         "[ ] Switch logins at usage limits",
+        "[✓] Run Vapor Shepherd",
         "[ ] Summarize sessions",
     ];
     assert_eq!(listed(&part, &home), all);
@@ -1134,7 +1143,7 @@ fn a_list_that_nobody_could_save_stays_as_it_is() {
         assert_eq!(did, Did::And(Then::Say(say.clone())));
         assert!(part.open());
         assert_eq!(rows(&part, &home).last().unwrap(), KEEPS);
-        assert_eq!(listed(&part, &home)[6], "[ ] Summarize sessions");
+        assert_eq!(listed(&part, &home)[7], "[ ] Summarize sessions");
     }
 }
 
@@ -1146,7 +1155,7 @@ fn the_list_keeps_its_highlight_until_somebody_goes_on_without_it() {
     // An arrow too many doesn't leave it, and a letter does.
     assert_eq!(press(&mut part, &home, &[Code::Down]), Did::Done);
     assert_eq!(rows(&part, &home).last().unwrap(), KEEPS);
-    assert_eq!(press(&mut part, &home, &[Code::Up; 9]), Did::Done);
+    assert_eq!(press(&mut part, &home, &[Code::Up; 10]), Did::Done);
     assert_eq!(listed(&part, &home)[0], "> (•) Best");
     let tabs = [Code::Tab, Code::Tab, Code::Tab, Code::Enter];
     press(&mut part, &home, &tabs);
@@ -1207,6 +1216,7 @@ fn the_list_follows_the_daemon_and_keeps_what_the_person_chose() {
         "[ ] Approve routine permissions",
         "[ ] Continue incomplete turns",
         "[✓] Switch logins at usage limits",
+        "[✓] Run Vapor Shepherd",
         "[ ] Summarize sessions",
     ];
     assert_eq!(listed(&part, &home), all);
@@ -1225,6 +1235,7 @@ fn the_list_follows_the_daemon_and_keeps_what_the_person_chose() {
         (Setting::ApprovePermissions, false),
         (Setting::SwitchLogins, true),
         (Setting::SummarizeSessions, false),
+        (Setting::Shepherd, true),
     ];
     let mut other = asked(&home);
     press(&mut other, &home, &claim);
@@ -1263,16 +1274,15 @@ fn the_whole_list_shows_at_once_from_54_by_24_on() {
         };
         part.lines(&home, &cx).len()
     };
-    // Terminals of 54 by 24 and of 80 by 24 leave 19 rows for it. In the narrower one there is
-    // none for the space above the button.
-    assert_eq!(shown(50, 19), 19);
-    assert_eq!(shown(76, 19), 14);
-    // With more rows it has that, and at last space between the switches. In a lower pane it
-    // scrolls, and no sentence goes away.
-    assert_eq!(shown(50, 20), 20);
-    assert_eq!(shown(50, 24), 20);
-    assert_eq!(shown(50, 25), 25);
-    assert_eq!(shown(50, 5), 20);
+    // Terminals of 54 by 24 and of 80 by 24 leave 19 rows for it. At 54 columns, shorter
+    // switch descriptions move to the footer so the whole list and button fit without scrolling.
+    assert_eq!(shown(50, 19), 17);
+    assert_eq!(shown(76, 19), 15);
+    // With more rows, all switch sentences show, and at last space between the switches.
+    assert_eq!(shown(50, 22), 22);
+    assert_eq!(shown(50, 27), 22);
+    assert_eq!(shown(50, 28), 28);
+    assert_eq!(shown(50, 5), 17);
 }
 
 // [settings.first-run] [screen.guard]

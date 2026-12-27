@@ -21,8 +21,8 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 
 ## What Vapor does by itself
 
-- Unless you turn them off, Vapor claims free usage resets, approves routine permissions, continues incomplete turns, switches logins at usage limits, and summarizes sessions. An update keeps what you turned off. `[settings.on]`
-- Under the prompt, the first run shows one step at a time, such as getting Rex or adding a login. Then a list shows Model quality and these five choices once. Enter keeps them, and Vapor writes no summary before that. `[settings.first-run]`
+- Unless you turn them off, Vapor claims free usage resets, approves routine permissions, continues incomplete turns, switches logins at usage limits, runs Vapor Shepherd, and summarizes sessions. An update keeps what you turned off. `[settings.on]`
+- Under the prompt, the first run shows one step at a time, such as getting Rex or adding a login. Then a list shows Model quality and these six choices once. Enter keeps them, and Vapor neither writes summaries nor starts Shepherd before that. `[settings.first-run]`
 - Vapor saves a change on the screen or with `vapor settings` and applies it at once, including in open sessions. With “Continue incomplete turns” off, Vapor types nothing on its own to continue a session you started. `[settings.now]`
 
 ## Prompt
@@ -99,7 +99,7 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 
 ## Before a job
 
-- `vapor shepherd check` tells you whether a job's scratch space and pending writes leave the reserve you chose on the output volume. It reports unknown if the estimate or reading is missing. It starts no job, creates no folder, and reserves no space. You can turn on a local disk watch. A drop below your reserve opens one item in Needs you until you dismiss it, pause the watch, or the disk reaches your recovery threshold twice in a row. For a build queue, `vapor grid` forwards arguments to a separately installed `vapor-grid` and preserves its exit status. Help works without Grid. Neither needs the Vapor service. `[shepherd.disk]`
+- `vapor shepherd check` tells you whether a job's scratch space and pending writes leave the reserve you chose on the output volume. It reports unknown if the estimate or reading is missing. It starts no job, creates no folder, and reserves no space. You can turn on a local disk watch. A drop below your reserve opens one item in Needs you until you dismiss it, pause the watch, or the disk reaches your recovery threshold twice in a row. `vapor shepherd sweep` reads sessions, Rex panes, Git worktrees, tracked pull requests, and landings to report orphaned or unfinished work without changing files, skipping superseded sessions and reporting unavailable checks as unknown. For a build queue, `vapor grid` forwards arguments to a separately installed `vapor-grid` and preserves its exit status. Help works without Grid. Neither needs the Vapor service. `[shepherd.disk]`
 
 ## On another machine
 

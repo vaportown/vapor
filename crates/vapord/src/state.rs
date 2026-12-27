@@ -104,7 +104,7 @@ fn lost_in_restart(updated_at: u64, booted_at: Option<u64>) -> bool {
 /// Whether a process that has run for `age_secs` started after a task was last heard from,
 /// which means it is not the wrapper that registered the task: that one was already
 /// running when it last reported.
-fn started_after_task(age_secs: u64, task_updated_at_secs: u64, now_secs: u64) -> bool {
+pub(crate) fn started_after_task(age_secs: u64, task_updated_at_secs: u64, now_secs: u64) -> bool {
     let started_at = now_secs.saturating_sub(age_secs);
     started_at > task_updated_at_secs.saturating_add(PID_REUSE_SLACK_SECS)
 }

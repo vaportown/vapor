@@ -1470,60 +1470,193 @@ impl VaporStore {
         act: MissionAct,
         now: Secs,
     ) -> Result<MissionRecord, String> {
-        self.write_missions(|conn| {
-            let old = get(conn, id)?;
-            let (status, words) = match (act, old.status) {
-                (MissionAct::Pause, Status::Active) => (Status::Paused, "Paused."),
-                (MissionAct::Pause, Status::Archived) => (Status::Paused, "Opened, and paused."),
-                (MissionAct::Resume, Status::Paused) => (Status::Active, "Resumed."),
-                (MissionAct::Archive, Status::Active | Status::Paused) => {
-                    (Status::Archived, "Archived.")
-                }
-                (MissionAct::Reopen | MissionAct::Resume, Status::Archived) => {
-                    (Status::Active, "Reopened.")
-                }
-                _ => return Ok(old),
-            };
-            proposal::withdraw(conn, id, now)?;
-            let status_line = match (old.status, status) {
-                (Status::Archived, Status::Paused) => OPENED,
-                // Its next line comes from the manager.
-                (Status::Paused, Status::Active) if old.status_line.ends_with(RESUME) => "",
-                _ => old.status_line.as_str(),
-            };
-            let run_at = match (old.run_at, old.every_secs) {
-                (Some(at), Some(every)) if status == Status::Active => {
-                    Some(next_run(at, every, now))
-                }
-                (at, _) => at,
-            };
-            let check_at = match (old.status, status) {
-                // The person reopened it to say something first.
-                (Status::Archived, Status::Active) => Some(now.saturating_add(FIRST_CHECK_SECS)),
-                (_, Status::Active) => Some(now),
-                _ => None,
-            };
-            if status == Status::Archived {
-                withdraw_all(conn, host, id, now)?;
-                clear_notices(conn, host, id, now)?;
-            } else if status == Status::Active {
-                clear_notices(conn, host, id, now)?;
+        self.write_missions(|conn| Self::set_mission_in(conn, host, id, act, now))
+    }
+
+    fn set_mission_in(
+        conn: &SqliteConn,
+        host: &str,
+        id: &str,
+        act: MissionAct,
+        now: Secs,
+    ) -> Result<MissionRecord, String> {
+        let old = get(conn, id)?;
+        let (status, words) = match (act, old.status) {
+            (MissionAct::Pause, Status::Active) => (Status::Paused, "Paused."),
+            (MissionAct::Pause, Status::Archived) => (Status::Paused, "Opened, and paused."),
+            (MissionAct::Resume, Status::Paused) => (Status::Active, "Resumed."),
+            (MissionAct::Archive, Status::Active | Status::Paused) => {
+                (Status::Archived, "Archived.")
             }
-            // Even two changes between looks need a fresh decision about the panes.
+            (MissionAct::Reopen | MissionAct::Resume, Status::Archived) => {
+                (Status::Active, "Reopened.")
+            }
+            _ => return Ok(old),
+        };
+        proposal::withdraw(conn, id, now)?;
+        let status_line = match (old.status, status) {
+            (Status::Archived, Status::Paused) => OPENED,
+            // Its next line comes from the manager.
+            (Status::Paused, Status::Active) if old.status_line.ends_with(RESUME) => "",
+            _ => old.status_line.as_str(),
+        };
+        let run_at = match (old.run_at, old.every_secs) {
+            (Some(at), Some(every)) if status == Status::Active => Some(next_run(at, every, now)),
+            (at, _) => at,
+        };
+        let check_at = match (old.status, status) {
+            // The person reopened it to say something first.
+            (Status::Archived, Status::Active) => Some(now.saturating_add(FIRST_CHECK_SECS)),
+            (_, Status::Active) => Some(now),
+            _ => None,
+        };
+        if status == Status::Archived {
+            withdraw_all(conn, host, id, now)?;
+            clear_notices(conn, host, id, now)?;
+        } else if status == Status::Active {
+            clear_notices(conn, host, id, now)?;
+        }
+        // Even two changes between looks need a fresh decision about the panes.
+        conn.execute_cached(
+            "UPDATE missions SET status=?2,check_at=?3,run_at=?4,status_line=?5,busy=1,
+                 updated=CASE WHEN ?2='archived' THEN ?6 ELSE updated END WHERE id=?1",
+            &[
+                id.into(),
+                word(&status)?.into(),
+                or_null(check_at.map(|at| run_at.map_or(at, |run| at.min(run)))),
+                or_null(run_at),
+                status_line.into(),
+                now.into(),
+            ],
+        )?;
+        note(conn, id, words, now)?;
+        get(conn, id)
+    }
+
+    /// All Shepherd missions created on this host, newest update first.
+    pub fn shepherd_missions(&self) -> Result<Vec<MissionRecord>, String> {
+        self.read_missions(Self::shepherd_missions_in)
+    }
+
+    fn shepherd_missions_in(conn: &SqliteConn) -> Result<Vec<MissionRecord>, String> {
+        conn.query_cached(
+            &format!(
+                "SELECT {COLUMNS} FROM missions
+                 WHERE id IN (
+                     SELECT mission_id FROM mission_log
+                     WHERE kind='brief' AND request_id LIKE 'start/shepherd/%'
+                 )
+                 ORDER BY updated DESC,id"
+            ),
+            &[],
+        )?
+        .iter()
+        .map(|row| listed_record(conn, row))
+        .collect()
+    }
+
+    /// Ensures one Shepherd mission is active: reuses an active Shepherd mission,
+    /// resumes the most recently updated paused Shepherd mission, reopens the
+    /// folder's archived Shepherd mission, or creates a new default Shepherd mission.
+    pub fn enable_default_shepherd(
+        &self,
+        host: &str,
+        key: &str,
+        folder: &str,
+        brief: &str,
+        schedule: Shepherd,
+        now: Secs,
+    ) -> Result<(MissionRecord, bool), String> {
+        schedule.check()?;
+        check_brief(brief)?;
+        check_folder(folder)?;
+        let request_id = start_key(key);
+        self.write_missions(|conn| {
+            let existing = Self::shepherd_missions_in(conn)?;
+            if let Some(active) = existing.iter().find(|m| m.status == Status::Active) {
+                return Ok((active.clone(), false));
+            }
+            if let Some(paused) = existing.iter().find(|m| m.status == Status::Paused) {
+                let resumed = Self::set_mission_in(conn, host, &paused.id, MissionAct::Resume, now)?;
+                return Ok((resumed, true));
+            }
+            if let Some(archived) = started_by(conn, &request_id)? {
+                let reopened =
+                    Self::set_mission_in(conn, host, &archived.id, MissionAct::Reopen, now)?;
+                return Ok((reopened, true));
+            }
+            let id = conn
+                .query_cached(
+                    "INSERT INTO missions(id,title,brief,folder,status,check_at,max_workers,created,updated)
+                     VALUES('m-'||lower(hex(randomblob(4))),'Shepherd',?1,?2,'active',?3,?4,?5,?5) RETURNING id",
+                    &[
+                        brief.into(),
+                        folder.into(),
+                        now.into(),
+                        u64::from(Shepherd::WORKERS).into(),
+                        now.into(),
+                    ],
+                )?
+                .first()
+                .ok_or("The mission wasn't stored.")?
+                .get_string(0);
             conn.execute_cached(
-                "UPDATE missions SET status=?2,check_at=?3,run_at=?4,status_line=?5,busy=1,
-                     updated=CASE WHEN ?2='archived' THEN ?6 ELSE updated END WHERE id=?1",
+                "UPDATE missions SET check_at=?2,run_at=?2,every_secs=?3,max_workers=?4,models=?5 WHERE id=?1",
                 &[
-                    id.into(),
-                    word(&status)?.into(),
-                    or_null(check_at.map(|at| run_at.map_or(at, |run| at.min(run)))),
-                    or_null(run_at),
-                    status_line.into(),
+                    id.as_str().into(),
                     now.into(),
+                    schedule.every_secs.into(),
+                    u64::from(Shepherd::WORKERS).into(),
+                    serde_json::to_string(&[schedule.model])
+                        .map_err(|e| e.to_string())?
+                        .into(),
                 ],
             )?;
-            note(conn, id, words, now)?;
-            get(conn, id)
+            conn.execute_cached(
+                "INSERT INTO mission_efforts(mission_id,effort) VALUES(?1,?2)",
+                &[id.as_str().into(), Shepherd::EFFORT.name().into()],
+            )?;
+            append(
+                conn,
+                &id,
+                &NewEntry {
+                    author: Author::Person,
+                    kind: EntryKind::Brief,
+                    text: brief.into(),
+                    session: None,
+                    key: Some(request_id),
+                },
+                now,
+            )?;
+            Ok((get(conn, &id)?, true))
+        })
+    }
+
+    /// Pauses every active Shepherd mission without discarding its edits or history.
+    pub fn pause_shepherd_missions(&self, host: &str, now: Secs) -> Result<usize, String> {
+        self.write_missions(|conn| {
+            let active: Vec<_> = Self::shepherd_missions_in(conn)?
+                .into_iter()
+                .filter(|m| m.status == Status::Active)
+                .collect();
+            for mission in &active {
+                Self::set_mission_in(conn, host, &mission.id, MissionAct::Pause, now)?;
+            }
+            Ok(active.len())
+        })
+    }
+
+    /// Session IDs of mission workers that recorded a result or problem entry in the log.
+    pub fn mission_workers_with_report(
+        &self,
+    ) -> Result<std::collections::BTreeSet<String>, String> {
+        self.read_missions(|conn| {
+            let rows = conn.query_cached(
+                "SELECT DISTINCT session_id FROM mission_log
+                 WHERE session_id IS NOT NULL AND kind IN ('result','problem')",
+                &[],
+            )?;
+            Ok(rows.iter().map(|r| r.get_string(0)).collect())
         })
     }
 
