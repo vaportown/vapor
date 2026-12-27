@@ -361,7 +361,7 @@ impl Sessions {
             if !self.has_models(cx)
                 && let Some(ultra) = tiles::ultra(session)
             {
-                end_title(&mut row, &ultra, cx.width);
+                end_title(&mut row, ultra, cx.width);
             }
             let Some(at) = row.left.iter().position(is_title) else {
                 return (row, None);
@@ -445,7 +445,7 @@ impl Sessions {
         };
         let when = Token::new(tone, when).cells(4).ends();
         let model = if self.has_models(cx) {
-            tiles::model_word(session)
+            tiles::model_word(session, home)
         } else {
             Token::none()
         };

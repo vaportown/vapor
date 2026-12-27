@@ -118,4 +118,4 @@ In your own terminal, replace `8` with the request number.
 vapor work share 8
 ```
 
-This prints one Field note as JSON and uploads nothing. Check the topic, title, status, last update, and any goal or next step for private details before [saving it in Hosted Field](https://vapor.town/docs/field#transfer). The copy can’t receive updates or act on the request. Use the original computer to verify progress or make changes.
+This prints one Field note as JSON and uploads nothing. Check the topic, title, status, last update, and any goal or next step for private details before sharing the output. The copy can’t receive updates or act on the request. Use the original computer to verify progress or make changes.

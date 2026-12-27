@@ -65,7 +65,7 @@ Run `vapor work --help` for the forms. Use only the steps that apply.
 
 From their own terminal, the person can list across sessions and missions. They use `--session ID` or `--mission ID` to start or narrow a request. Only they can transfer it within the project, change required checks, or place or release a hold. Release grants no new permission. Leave `cancel` to the person for requests with a hold, review, Field decision, or required check.
 
-In the project, `vapor work stats 7` shows the person open work, review and receipt queues, and recorded outcomes over seven days. Finishing a request does not prove acceptance. `vapor work share ID` prints one Field note with a key, title, status, update time, and applicable goal and next step. It sends nothing. Review those fields before saving a copy to Hosted Field. A copy conveys neither current status nor permission. Verify on the source computer with `vapor work find KEY` and `vapor work show ID`.
+In the project, `vapor work stats 7` shows the person open work, review and receipt queues, and recorded outcomes over seven days. Finishing a request does not prove acceptance. `vapor work share ID` prints one Field note with a key, title, status, update time, and applicable goal and next step. It sends nothing. Check those fields for private details before sharing the output. A copy conveys neither current status nor permission. Verify on the source computer with `vapor work find KEY` and `vapor work show ID`.
 
 ## Make a session or mission view
 
