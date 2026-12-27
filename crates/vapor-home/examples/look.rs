@@ -6,6 +6,7 @@
 //! ```text
 //! cargo run -p vapor-home --example look -- --width 80 --height 30 --state busy
 //! cargo run -p vapor-home --example look -- --keys "ctrl+f l o c k" --svg lock.svg --light
+//! cargo run -p vapor-home --example look -- --color --overlay pictures.svg > cells.ansi
 //! cargo run -p vapor-home --example look -- --all target/look
 //! ```
 
@@ -50,7 +51,7 @@ const HELP: &str = "look [--width N] [--height N] [--dark | --light] [--plain] [
      [--state careful|queue|needs|twenty|long-request|spoken|download|offline|prompt]
      [--state started|uncounted|voice|voice-paused|voice-asks|voice-denied|used-up|instead]
      [--state first-run|sign-in|no-rex|defaults|key|remote-control]
-     [--type TEXT] [--tap WORDS] [--keys \"tab right ctrl+f\"] [--point WORDS] [--svg FILE]
+     [--type TEXT] [--tap WORDS] [--keys \"tab right ctrl+f\"] [--point WORDS] [--svg FILE] [--overlay FILE]
 look --all FOLDER";
 
 struct Shot {
@@ -63,6 +64,7 @@ struct Shot {
     /// How many colors the terminal has.
     depth: Depth,
     color: bool,
+    overlay: Option<String>,
     state: String,
     text: Option<String>,
     /// Words on screen to tap, before the keys. `@claude-b` is the login with this ID.
@@ -82,6 +84,7 @@ impl Default for Shot {
             plain: false,
             depth: Depth::Full,
             color: false,
+            overlay: None,
             state: "busy".into(),
             text: None,
             tap: String::new(),
@@ -110,12 +113,16 @@ fn main() -> Result<(), Box<dyn Error>> {
             "--tap" => shot.tap = value()?,
             "--keys" => shot.keys = value()?,
             "--point" => shot.point = value()?,
+            "--overlay" => shot.overlay = Some(value()?),
             "--svg" => svg = Some(value()?),
             "--all" => return all(Path::new(&value()?)),
             _ => return Err(HELP.into()),
         }
     }
     let (canvas, theme) = shot.draw()?;
+    if let Some(path) = &shot.overlay {
+        std::fs::write(path, overlay(&canvas, &shot))?;
+    }
     if shot.color {
         print!("{}", in_color(&canvas));
     } else {
@@ -578,6 +585,23 @@ impl Shot {
                 _ => WakeMode::Automatic,
             };
         }
+        if home.usage.curve.is_some() {
+            use vapor_proto::home::{TokenRate, Trend};
+            home.usage.rates = Some([
+                TokenRate {
+                    tokens: 84_200,
+                    trend: Some(Trend::Up),
+                },
+                TokenRate {
+                    tokens: 1_730_000,
+                    trend: Some(Trend::Down),
+                },
+                TokenRate {
+                    tokens: 12_800_000,
+                    trend: Some(Trend::Record),
+                },
+            ]);
+        }
         // Use the same files an author gets with vapor view sample. Replay the screen's
         // own navigation and answer its read from memory, without contacting a daemon.
         let mut view = View::default();
@@ -750,7 +774,7 @@ impl Shot {
                 paper: Rgb(paper),
             }),
             depth: self.depth,
-            pictures: !self.plain && !self.color,
+            pictures: !self.plain && (!self.color || self.overlay.is_some()),
             motion: true,
         };
         screen.show_pictures(theme.draws());
@@ -1323,6 +1347,46 @@ fn hairline(sign: char) -> Option<f32> {
 const CELL: (f32, f32) = (8.43, 18.0);
 const FONT: f32 = 14.0;
 
+/// The same layer of PNGs as the terminal, on a transparent cell grid.
+fn overlay(canvas: &Canvas, shot: &Shot) -> String {
+    // Use whole pixels at two per CSS pixel. A capture reader can pack
+    // the rows into a single bitmap without resampling the edges.
+    let (w, h) = (16_u16, 34_u16);
+    let width = u32::from(shot.cols) * u32::from(w);
+    let height = u32::from(shot.rows) * u32::from(h);
+    let mut out = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" preserveAspectRatio="none">"#
+    );
+    for shown in &canvas.pictures {
+        let x = u32::from(shown.x) * u32::from(w);
+        let y = u32::from(shown.y) * u32::from(h);
+        let picture = shown.picture.draw((w, h));
+        let (wide, high) = picture.size;
+        let _ = writeln!(
+            out,
+            r#"<image x="{x}" y="{y}" width="{wide}" height="{high}" href="data:image/png;base64,{}"/>"#,
+            STANDARD.encode(picture.png()),
+        );
+    }
+    out.push_str("</svg>\n");
+    out
+}
+
+fn pictures(out: &mut String, canvas: &Canvas) {
+    let place = |x: u16, y: u16| (f32::from(x) * CELL.0, f32::from(y) * CELL.1);
+    for shown in &canvas.pictures {
+        let (x, y) = place(shown.x, shown.y);
+        let _ = writeln!(
+            out,
+            "<image x=\"{x:.2}\" y=\"{y:.2}\" width=\"{:.2}\" height=\"{}\" \
+             preserveAspectRatio=\"none\" href=\"data:image/png;base64,{}\"/>",
+            f32::from(shown.picture.cells()) * CELL.0,
+            CELL.1,
+            png(&shown.picture),
+        );
+    }
+}
+
 fn draw_svg(canvas: &Canvas, theme: &Theme, shot: &Shot) -> String {
     // The numbered colors that a theme uses, as most terminals show them.
     let indexed = |index| match index {
@@ -1373,17 +1437,7 @@ fn draw_svg(canvas: &Canvas, theme: &Theme, shot: &Shot) -> String {
             );
         }
     }
-    for shown in &canvas.pictures {
-        let (x, y) = place(shown.x, shown.y);
-        let _ = writeln!(
-            out,
-            "<image x=\"{x:.2}\" y=\"{y:.2}\" width=\"{:.2}\" height=\"{}\" \
-             preserveAspectRatio=\"none\" href=\"data:image/png;base64,{}\"/>",
-            f32::from(shown.picture.cells()) * CELL.0,
-            CELL.1,
-            png(&shown.picture),
-        );
-    }
+    pictures(&mut out, canvas);
     for run in &runs {
         let (x, y) = place(run.x, run.y);
         let fill = if run.look.swap {

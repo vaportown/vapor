@@ -623,7 +623,7 @@ fn more(login: &Login, home: &Home, cx: &Cx) -> Vec<Line> {
         };
         lines.extend(blank(space));
         let name = Piece::new(Tone::Text, window.name.as_str());
-        let left = Piece::new(Tone::Text, format!("{}%", window.left));
+        let left = Piece::new(Tone::Remaining(window.left), format!("{}%", window.left));
         lines.push(Line::new("", vec![name]).right(vec![left]));
         lines.extend(curve);
         space = gap;
@@ -753,7 +753,7 @@ fn narrowed(mut row: Line, cells: u16) -> Line {
 
 /// The forecast for all logins, in rows of this many cells. What happens first comes first, and
 /// a part that needs more than these rows goes as a whole. Nothing, when the heading says it.
-fn caption(home: &Home, (cells, most): (u16, usize), cx: &Cx) -> Vec<Line> {
+fn dates(home: &Home, (cells, most): (u16, usize), cx: &Cx) -> Vec<Line> {
     let usage = &home.usage;
     if cells == 0 || head::says_all(usage) {
         return Vec::new();
@@ -782,10 +782,64 @@ fn caption(home: &Home, (cells, most): (u16, usize), cx: &Cx) -> Vec<Line> {
     rows
 }
 
+/// [usage.line] Use the free rows below the dates. Rate changes have
+/// no good or bad direction, so only the remaining capacity uses color.
+fn caption(home: &Home, (cells, most): (u16, usize), cx: &Cx) -> Vec<Line> {
+    use vapor_proto::home::Trend;
+    let mut rows = dates(home, (cells, most), cx);
+    let Some(rates) = home.usage.rates.filter(|_| cells >= 17) else {
+        return rows;
+    };
+    if !rows.is_empty() && most > rows.len() + rates.len() {
+        rows.push(Line::blank());
+    }
+    for (rate, unit) in rates.into_iter().zip(["hr", "day", "wk"]) {
+        if rows.len() >= most {
+            break;
+        }
+        let sign = match rate.trend {
+            Some(Trend::Record) => " ★",
+            Some(Trend::Up) => " ▲",
+            Some(Trend::Down) => " ▼",
+            Some(Trend::Same) => " =",
+            None => "  ",
+        };
+        let value = compact_tokens(rate.tokens);
+        let parts = vec![
+            Piece::new(Tone::Text, format!("{sign} {value:>5}")),
+            Piece::new(Tone::Dim, format!(" tok/{unit:<3}")),
+        ];
+        rows.push(Line::new("", parts));
+    }
+    rows
+}
+
+/// Three significant digits at most. Round before choosing the unit at 1,000.
+fn compact_tokens(tokens: u64) -> String {
+    let mut n = tokens as f64;
+    for unit in ["", "k", "M", "B", "T", "P", "E"] {
+        if n < 999.5 {
+            return if unit.is_empty() || n >= 99.95 {
+                format!("{n:.0}{unit}")
+            } else if n >= 9.995 {
+                format!("{n:.1}{unit}")
+            } else {
+                format!("{n:.2}{unit}")
+            };
+        }
+        n /= 1000.0;
+    }
+    unreachable!("a u64 has at most 20 digits")
+}
+
 /// The curve of all logins above their rows, with the days under it. The forecast stands at
 /// its right end, unless the column is too narrow for both.
 fn above(curve: &Curve, high: usize, home: &Home, cx: &Cx) -> Vec<Line> {
-    let words = if cx.width >= SPLIT { WORDS } else { 0 };
+    let words = if cx.width >= SPLIT || (cx.width >= 36 && home.usage.rates.is_some()) {
+        WORDS
+    } else {
+        0
+    };
     let says = caption(home, (words, high + 1), cx);
     let taken = if says.is_empty() { 0 } else { words + GAP };
     let pieces = curve::all(curve, (cx.width - taken, high as u16), cx.utc_offset);

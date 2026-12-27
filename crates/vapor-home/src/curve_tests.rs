@@ -3,12 +3,15 @@
 
 use super::*;
 use crate::sample::NOW;
-use crate::theme::Theme;
+use crate::theme::{Rgb, Theme};
 use proptest::prelude::*;
 use unicode_width::UnicodeWidthStr;
 
 const HOUR: Secs = 3_600;
-const INK: Rgb = Rgb([20; 3]);
+const INK: Colors = Colors {
+    ink: Rgb([230; 3]),
+    paper: Rgb([20; 3]),
+};
 
 fn curve(past: Vec<u16>, ahead: Vec<u16>) -> Curve {
     Curve {
@@ -299,4 +302,32 @@ proptest! {
             prop_assert!(text.split_whitespace().all(|name| name.len() == 3), "{}", text);
         }
     }
+}
+
+// [usage.line] Check the PNG the terminal gets, including a vertical reset.
+#[test]
+fn the_stroke_changes_from_red_to_green_as_a_login_refills() {
+    let slices = rows(
+        &curve(vec![0, 1_000], vec![1000; 104]),
+        Form::Large,
+        (28, 4),
+    );
+    let mut hues = [false; 3];
+    for slice in &slices {
+        let png = slice.draw((10, 20), INK).png();
+        let mut decoder = png::Decoder::new(png.as_slice());
+        decoder.set_transformations(png::Transformations::EXPAND);
+        let mut reader = decoder.read_info().unwrap();
+        let mut pixels = vec![0; reader.output_buffer_size()];
+        let info = reader.next_frame(&mut pixels).unwrap();
+        assert_eq!(info.color_type, png::ColorType::Rgba);
+        for &[r, g, b, a] in pixels.as_chunks::<4>().0 {
+            if a > 100 {
+                hues[0] |= r > g && g < 130;
+                hues[1] |= r > g && g >= 130 && g > b;
+                hues[2] |= g > r && g > b;
+            }
+        }
+    }
+    assert_eq!(hues, [true; 3]);
 }

@@ -31,6 +31,7 @@ pub struct UsedFile {
 pub struct UsedAnswer {
     /// The same in every copy.
     pub id: u64,
+    pub at: Secs,
     /// Since 1970, where the person is.
     pub day: i64,
     pub client: &'static str,
@@ -135,8 +136,10 @@ impl VaporStore {
         mission: &str,
         file: Option<&UsedFile>,
         answers: &[UsedAnswer],
+        now: Secs,
     ) -> Result<(), String> {
         self.write_tx(|conn| {
+            crate::token_rates::add(conn, answers, now)?;
             let mut days = BTreeMap::<_, UsedDay>::new();
             for answer in answers {
                 let seen = conn.query_cached(

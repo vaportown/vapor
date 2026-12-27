@@ -47,3 +47,29 @@ CREATE TABLE IF NOT EXISTS mission_codes (
     repository TEXT NOT NULL,
     code TEXT NOT NULL
 ) WITHOUT ROWID;
+
+-- The local Usage graph covers every session. Keep only the replay window
+-- of answer IDs and one sum per active five minutes. The ID is the only
+-- lookup key. A daily sweep costs less space than a second index by slot.
+CREATE TABLE IF NOT EXISTS token_answers (
+    id INTEGER PRIMARY KEY,
+    slot INTEGER NOT NULL,
+    tokens INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS token_bins (
+    slot INTEGER PRIMARY KEY,
+    tokens INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS token_peaks (
+    id INTEGER PRIMARY KEY CHECK(id=1),
+    first INTEGER NOT NULL,
+    hour INTEGER NOT NULL,
+    day INTEGER NOT NULL,
+    week INTEGER NOT NULL
+);
+-- Missions have their own cursors in used_files.
+CREATE TABLE IF NOT EXISTS token_files (
+    path TEXT PRIMARY KEY,
+    reader TEXT NOT NULL,
+    updated INTEGER NOT NULL
+) WITHOUT ROWID;

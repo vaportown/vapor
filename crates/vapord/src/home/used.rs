@@ -1,7 +1,7 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! What each mission used: its chat, its manager, and all its workers, on every login.
+//! What sessions and missions used, on every login.
 //!
 //! The clients write down what each answer used, and `vapor_providers::used` reads that. Every
 //! half minute this looks for what is new and adds it to the sums in the database. One fuel is
@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, SystemTime};
 use vapor_core::missions::{FUEL, Week, whole};
-use vapor_proto::home::{Client, Gap, MissionFuel, Secs};
+use vapor_proto::home::{Client, Gap, MissionFuel, Secs, TokenRate};
 use vapor_proto::{AccountId, AccountRecord, NATIVE_SESSION_FACET, ProviderKind, TaskRecord};
 use vapor_providers::manager_turn::transcript;
 use vapor_providers::used::{self, Answer, Helpers, Reader, Writer};
@@ -59,12 +59,24 @@ pub(crate) struct Shown {
 #[derive(Debug, Default)]
 pub(crate) struct Board {
     shown: Mutex<HashMap<String, Shown>>,
+    rates: Mutex<Option<[TokenRate; 3]>>,
     /// The looks in a row that came to nothing.
     failed: AtomicU32,
     pub(crate) wake: tokio::sync::Notify,
 }
 
 impl Board {
+    pub(crate) fn rates(&self) -> Option<[TokenRate; 3]> {
+        *self.rates.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn put_rates(&self, rates: Option<[TokenRate; 3]>) -> bool {
+        let mut shown = self.rates.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = *shown != rates;
+        *shown = rates;
+        changed
+    }
+
     pub(crate) fn of(&self, mission: &str) -> Shown {
         let shown = self.shown.lock().unwrap_or_else(|e| e.into_inner());
         let mut its = shown.get(mission).cloned().unwrap_or_default();
@@ -168,6 +180,7 @@ pub(crate) fn add_turn(
 ) {
     let answer = |model: &str, tokens| UsedAnswer {
         id: used::id("manager", &format!("{mission}/{turn}/{now}/{model}")),
+        at: now,
         day: day(now, offset(now)),
         client: client(provider),
         model: model.into(),
@@ -182,7 +195,7 @@ pub(crate) fn add_turn(
         None => vec![answer("", None)],
     };
     let db = state.vapor_store().map_err(|e| e.to_string());
-    if let Err(why) = db.and_then(|db| db.count_used(mission, None, &answers)) {
+    if let Err(why) = db.and_then(|db| db.count_used(mission, None, &answers, now)) {
         eprintln!("vapord: can't count what a manager used: {why}");
     }
     state.used().wake.notify_one();
@@ -229,7 +242,7 @@ struct At<'a> {
     offset: &'a dyn Fn(Secs) -> i32,
 }
 
-/// A file that is read for a mission.
+/// A conversation file and the cursor of its last committed answer.
 struct Followed {
     path: PathBuf,
     since: Secs,
@@ -242,10 +255,11 @@ struct Followed {
 #[derive(Default)]
 struct Books {
     files: HashMap<String, Vec<Followed>>,
-    /// The conversations whose file is found, and when a session last changed whose isn't.
-    found: HashSet<(String, AccountId)>,
-    missing: HashMap<(String, AccountId), Secs>,
-    helpers: Helpers,
+    missions: Sources,
+    personal: Sources,
+    sessions: Vec<Followed>,
+    pruned: Option<Secs>,
+    catching_up: bool,
     prices: HashMap<(&'static str, String), Price>,
     shown: HashMap<String, Shown>,
     today: Option<i64>,
@@ -253,6 +267,16 @@ struct Books {
     counted: bool,
     /// The last look came to its end.
     whole: bool,
+}
+
+/// Discovery is separate so opening an ordinary session can never take an
+/// answer away from the accounting for a mission.
+#[derive(Default)]
+struct Sources {
+    /// The conversations whose file is found, and when a session last changed whose isn't.
+    found: HashSet<(String, AccountId)>,
+    missing: HashMap<(String, AccountId), Secs>,
+    helpers: Helpers,
 }
 
 impl Books {
@@ -278,7 +302,77 @@ impl Books {
         if state.used().put(&self.shown) {
             super::touch(state);
         }
-        more
+        let more = more?;
+        // Finish a mission backlog first. An error in the rate display must
+        // never change whether a mission can work under its fuel limit.
+        if more {
+            return Ok(true);
+        }
+        let sessions = if self.catching_up {
+            Vec::new()
+        } else {
+            let since = at.now.saturating_sub(vapor_store::token_rates::HISTORY);
+            state
+                .with_tasks(|tasks| {
+                    tasks
+                        .records()
+                        .filter(|task| {
+                            task.updated_at_secs >= since
+                                || super::sessions::state_of(task)
+                                    != vapor_proto::home::SessionState::Closed
+                        })
+                        .filter(|task| {
+                            super::sessions::is_here(state, task)
+                                && vapor_proto::missions::mission_of(task).is_none()
+                                && super::sessions::client(task) != Client::OpenCode
+                                && task.facets.contains_key(NATIVE_SESSION_FACET)
+                        })
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let rates = match self.count_sessions(&db, &at, &sessions) {
+            Ok(true) => return Ok(true),
+            Ok(false) => db.token_rates(at.now).unwrap_or_default(),
+            Err(_) => None,
+        };
+        if state.used().put_rates(rates) {
+            super::touch(state);
+        }
+        Ok(false)
+    }
+
+    /// [usage.line] Restore each cursor only after rediscovering its session
+    /// from the local task list. Finish the backlog before showing any totals.
+    fn count_sessions(
+        &mut self,
+        db: &VaporStore,
+        at: &At<'_>,
+        tasks: &[TaskRecord],
+    ) -> Result<bool, String> {
+        let today = at.now / DAY;
+        if !self.catching_up && self.pruned != Some(today) {
+            db.prune_tokens(at.now)?;
+            self.pruned = Some(today);
+            self.personal = Sources::default();
+            self.sessions.clear();
+        }
+        for task in tasks {
+            self.personal.watch(task, at, &mut self.sessions);
+        }
+        if !self.catching_up {
+            self.personal.rollouts(
+                self.sessions.iter(),
+                at.now,
+                at.now.saturating_sub(vapor_store::token_rates::HISTORY),
+            );
+        }
+        let mut left = MOST;
+        self.personal
+            .count(db, None, &mut self.sessions, at, &mut left)?;
+        self.catching_up = left == 0;
+        Ok(self.catching_up)
     }
 
     /// Says whether there is more to read.
@@ -301,10 +395,19 @@ impl Books {
                 partly.insert(&mission.id);
             }
         }
-        self.rollouts(&missions, at.now);
+        let files = missions
+            .iter()
+            .filter(open)
+            .filter_map(|m| self.files.get(&m.id))
+            .flatten();
+        self.missions.rollouts(files, at.now, 0);
         let mut left = MOST;
         for mission in missions.iter().filter(open) {
-            match self.count(db, mission, at, &mut left) {
+            let files = self.files.entry(mission.id.clone()).or_default();
+            match self
+                .missions
+                .count(db, Some(&mission.id), files, at, &mut left)
+            {
                 Ok(true) if mission.archived => {
                     db.settle_used(&mission.id, mission.revision)?;
                     self.files.remove(&mission.id);
@@ -366,6 +469,7 @@ impl Books {
         }
         let unknown = |client, name: &str, when| UsedAnswer {
             id: used::id(client, name),
+            at: when,
             day: day(when, (at.offset)(when)),
             client,
             model: String::new(),
@@ -384,23 +488,25 @@ impl Books {
                 gaps.push(unknown("opencode", &name, when));
                 continue;
             }
-            let now = task.facets.get(NATIVE_SESSION_FACET);
-            let earlier = task.facets.get(EARLIER).and_then(|all| all.as_array());
-            for its in now.into_iter().chain(earlier.into_iter().flatten()) {
-                if let Some((path, writer, id)) = self.conversation(&task, its, at) {
-                    self.follow(
-                        &mission.id,
-                        path,
-                        Reader::new(writer, &id),
-                        task.created_at_secs,
-                    );
-                }
-            }
+            let files = self.files.entry(mission.id.clone()).or_default();
+            self.missions.watch(&task, at, files);
         }
         if gaps.is_empty() {
             return Ok(());
         }
-        db.count_used(&mission.id, None, &gaps)
+        db.count_used(&mission.id, None, &gaps, at.now)
+    }
+}
+
+impl Sources {
+    fn watch(&mut self, task: &TaskRecord, at: &At<'_>, files: &mut Vec<Followed>) {
+        let now = task.facets.get(NATIVE_SESSION_FACET);
+        let earlier = task.facets.get(EARLIER).and_then(|all| all.as_array());
+        for its in now.into_iter().chain(earlier.into_iter().flatten()) {
+            if let Some((path, writer, id)) = self.conversation(task, its, at) {
+                Self::follow(files, path, Reader::new(writer, &id), task.created_at_secs);
+            }
+        }
     }
 
     /// The file of one of a session's conversations, once for each login that has it.
@@ -436,8 +542,7 @@ impl Books {
         Some((path, writer, id.to_owned()))
     }
 
-    fn follow(&mut self, mission: &str, path: PathBuf, reader: Reader, since: Secs) {
-        let files = self.files.entry(mission.to_owned()).or_default();
+    fn follow(files: &mut Vec<Followed>, path: PathBuf, reader: Reader, since: Secs) {
         match files.iter_mut().find(|file| file.path == path) {
             Some(file) => file.since = file.since.min(since),
             None => files.push(Followed {
@@ -449,18 +554,15 @@ impl Books {
         }
     }
 
-    /// Looks for the helpers that Codex started since the first of these missions did.
-    fn rollouts(&mut self, missions: &[Counted], now: Secs) {
+    /// Look in each Codex folder once for all of its sessions.
+    fn rollouts<'a>(&mut self, files: impl Iterator<Item = &'a Followed>, now: Secs, oldest: Secs) {
         let mut folders = HashMap::<PathBuf, Secs>::new();
-        for mission in missions.iter().filter(|m| !m.settled) {
-            for file in self.files.get(&mission.id).into_iter().flatten() {
-                // It is in sessions/2026/12/23.
-                if file.reader.writer == Writer::Codex
-                    && let Some(sessions) = file.path.ancestors().nth(4)
-                {
-                    let since = folders.entry(sessions.to_owned()).or_insert(file.since);
-                    *since = file.since.min(*since);
-                }
+        for file in files {
+            if file.reader.writer == Writer::Codex
+                && let Some(sessions) = file.path.ancestors().nth(4)
+            {
+                let since = folders.entry(sessions.to_owned()).or_insert(now);
+                *since = file.since.max(oldest).min(*since);
             }
         }
         for (sessions, since) in folders {
@@ -473,25 +575,29 @@ impl Books {
     fn count(
         &mut self,
         db: &VaporStore,
-        mission: &Counted,
+        mission: Option<&str>,
+        files: &mut Vec<Followed>,
         at: &At<'_>,
         left: &mut u64,
     ) -> Result<bool, String> {
         let mut next = 0;
         let mut quiet = true;
-        while let Some(file) = self
-            .files
-            .get(&mission.id)
-            .and_then(|files| files.get(next))
-        {
+        while let Some(file) = files.get(next) {
             let since = file.since;
             for (path, reader) in self.helpers.of(&file.path, &file.reader) {
-                self.follow(&mission.id, path, reader, since);
+                Self::follow(files, path, reader, since);
             }
-            let files = self.files.get_mut(&mission.id);
-            let Some(file) = files.and_then(|files| files.get_mut(next)) else {
-                break;
-            };
+            let file = &mut files[next];
+            if mission.is_none()
+                && file.done.is_none()
+                && file.reader.at() == 0
+                && let Some(saved) = db.token_reader(&file.path.to_string_lossy())?
+                && let Ok(reader) = serde_json::from_str::<Reader>(&saved)
+                && reader.writer == file.reader.writer
+                && reader.own == file.reader.own
+            {
+                file.reader = reader;
+            }
             next += 1;
             let Ok(meta) = file.path.metadata() else {
                 continue;
@@ -515,7 +621,9 @@ impl Books {
         }
         Ok(quiet)
     }
+}
 
+impl Books {
     /// What this model costs. Trail knows it, and is asked once a day.
     fn price(&mut self, day: &UsedDay, now: Secs, answers: &mut bool, ask: &mut Ask<'_>) -> Price {
         let Some((provider, model)) = listed(&day.client, &day.model) else {
@@ -569,7 +677,7 @@ impl Books {
 /// can't be read.
 fn part(
     db: &VaporStore,
-    mission: &Counted,
+    mission: Option<&str>,
     file: &mut Followed,
     at: &At<'_>,
     left: &mut u64,
@@ -582,6 +690,7 @@ fn part(
     let since = file.since.max(oldest);
     let answer = |answer: Answer| UsedAnswer {
         id: answer.id,
+        at: answer.at,
         day: day(answer.at, (at.offset)(answer.at)),
         client: reader.writer.client(),
         model: answer.model,
@@ -594,7 +703,7 @@ fn part(
         since: file.since,
         reader: serde_json::to_string(&reader).map_err(|e| e.to_string())?,
     };
-    write_used_chunks(db, &mission.id, &row, &its)?;
+    write_used_chunks(db, mission, &row, &its, at.now)?;
     let read = reader.at().saturating_sub(file.reader.at());
     *left = left.saturating_sub(read.max(1));
     file.reader = reader;
@@ -606,17 +715,22 @@ fn part(
 /// saving the reader cursor on the final chunk stays crash-safe.
 fn write_used_chunks(
     db: &VaporStore,
-    mission_id: &str,
+    mission: Option<&str>,
     row: &UsedFile,
     answers: &[UsedAnswer],
+    now: Secs,
 ) -> Result<(), String> {
+    let write = |file, answers: &[UsedAnswer]| match mission {
+        Some(id) => db.count_used(id, file, answers, now),
+        None => db.count_tokens(file, answers, now),
+    };
     if answers.is_empty() {
-        return db.count_used(mission_id, Some(row), &[]);
+        return write(Some(row), &[]);
     }
     let mut chunks = answers.chunks(COUNT_USED_BATCH).peekable();
     while let Some(chunk) = chunks.next() {
         let file = chunks.peek().is_none().then_some(row);
-        db.count_used(mission_id, file, chunk)?;
+        write(file, chunk)?;
     }
     Ok(())
 }

@@ -168,7 +168,7 @@ impl Bed {
         self.tries().unwrap()
     }
 
-    fn tries(&mut self) -> Result<bool, String> {
+    fn logins(&self) -> [AccountRecord; 4] {
         let login = |id: &str, provider| AccountRecord {
             facets: Default::default(),
             id: AccountId(id.into()),
@@ -183,12 +183,16 @@ impl Bed {
             active_frontier_sessions: 0,
             supports_images: true,
         };
-        let logins = [
+        [
             login("one", ProviderKind::Claude),
             login("two", ProviderKind::Claude),
             login("codex", ProviderKind::Codex),
             login("agy", ProviderKind::Antigravity),
-        ];
+        ]
+    }
+
+    fn tries(&mut self) -> Result<bool, String> {
+        let logins = self.logins();
         let (silent, asked) = (self.silent, &mut self.asked);
         let mut ask = |provider: &str, model: &str, tokens: Tokens| {
             *asked += 1;
@@ -297,12 +301,51 @@ fn at_least(fuel: u32) -> MissionFuel {
     }
 }
 
+// [usage.line] A failed cursor write rolls back its counts. Retrying after a
+// daemon restart includes the new line once, without charging a mission.
+#[test]
+fn a_session_outside_a_mission_contributes_to_rates_after_a_restart() {
+    let mut bed = Bed::new();
+    bed.session("chat", ProviderKind::Claude, "one", &id(1));
+    let db = bed.db();
+    let mut tasks = db.mission_sessions(&bed.mission.id).unwrap();
+    tasks[0].facets.remove(FACET);
+    let at = At {
+        home: bed.dir.path(),
+        logins: &bed.logins(),
+        now: bed.now,
+        offset: &|_| 0,
+    };
+    bed.write(&chat("one"), &[claude("a", NOON + HOUR, WORK)]);
+    assert!(!bed.books.count_sessions(&db, &at, &tasks).unwrap());
+    let rates = || db.token_rates(at.now).unwrap().unwrap().map(|r| r.tokens);
+    assert_eq!(rates(), [123_000; 3]);
+    bed.write(
+        &chat("one"),
+        &[
+            claude("a", NOON + HOUR, WORK),
+            claude("b", NOON + HOUR + 60, HELP),
+        ],
+    );
+    bed.sql("CREATE TRIGGER stop BEFORE INSERT ON token_files BEGIN SELECT RAISE(ABORT, 'stopped'); END");
+    assert!(bed.books.count_sessions(&db, &at, &tasks).is_err());
+    assert_eq!(rates(), [123_000; 3]);
+    bed.sql("DROP TRIGGER stop");
+    let mut restarted = Books::default();
+    assert!(!restarted.count_sessions(&db, &at, &tasks).unwrap());
+    assert_eq!(rates(), [143_500; 3]);
+    assert!(db.used_days(&bed.mission.id).unwrap().is_empty());
+}
+
 // [missions.fuel]
 #[test]
 fn a_mission_used_what_its_sessions_and_their_helpers_did_on_every_client() {
     let mut bed = Bed::whole();
     assert_eq!(bed.fuel(), exactly(ALL));
     assert_eq!(bed.fuel(), exactly(ALL), "nothing counts again");
+    // [usage.line] Two Claude answers, a helper, two Codex answers and Antigravity.
+    let rates = bed.db().token_rates(bed.now).unwrap().unwrap();
+    assert_eq!(rates.map(|r| r.tokens), [0, 500_500, 500_500]);
 }
 
 // [missions.fuel]

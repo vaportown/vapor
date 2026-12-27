@@ -8,7 +8,7 @@
 //! at the terminal's own cell size, sent once, and after that only moved.
 
 use crate::curve::Slice;
-use crate::theme::Rgb;
+use crate::theme::{Colors, Rgb};
 use crate::view::Mark;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -37,7 +37,7 @@ pub enum Picture {
     /// One row of a curve.
     Curve {
         slice: Slice,
-        ink: Rgb,
+        colors: Colors,
     },
     /// A toggle switch pill (on or off), four cells wide.
     Switch {
@@ -90,7 +90,7 @@ impl Picture {
         );
         let (width, height) = (size.0 as f32, size.1 as f32);
         match *self {
-            Self::Curve { ref slice, ink } => slice.draw(cell, ink),
+            Self::Curve { ref slice, colors } => slice.draw(cell, colors),
             Self::Cap { right, color } => {
                 // Half a circle, or half an oval where a cell is narrower than that.
                 let round = height / 2.0;
@@ -291,12 +291,13 @@ fn rounded_box(at: (f32, f32), min: (f32, f32), max: (f32, f32), radius: f32) ->
 pub struct Image {
     pub size: (u32, u32),
     bytes: Vec<u8>,
-    /// Every pixel has this color. Then it has one byte: how solid it is, up to [`SOLID`].
-    ink: Option<Rgb>,
+    /// Curves use one byte per pixel. The upper four bits select a color
+    /// and the lower four give its opacity.
+    palette: Option<[Rgb; 16]>,
 }
 
-/// The highest value of a pixel in a picture with one color.
-pub const SOLID: u8 = 63;
+/// The highest opacity of a palette entry.
+pub const SOLID: u8 = 15;
 
 impl Image {
     pub fn empty(size: (u32, u32)) -> Self {
@@ -305,18 +306,16 @@ impl Image {
         Self {
             size,
             bytes: vec![0; size.0 as usize * size.1 as usize * 4],
-            ink: None,
+            palette: None,
         }
     }
 
-    /// A picture in one color. It is a quarter of the size, and packs in a fraction of the
-    /// time. A preview has a dozen of them, and the next key may bring other ones.
-    pub fn of_one_ink(size: (u32, u32), ink: Rgb, bytes: Vec<u8>) -> Self {
+    pub(crate) fn indexed(size: (u32, u32), palette: [Rgb; 16], bytes: Vec<u8>) -> Self {
         debug_assert_eq!(bytes.len(), size.0 as usize * size.1 as usize);
         Self {
             size,
             bytes,
-            ink: Some(ink),
+            palette: Some(palette),
         }
     }
 
@@ -356,8 +355,8 @@ impl Image {
             return 0.0;
         }
         let at = y as usize * self.size.0 as usize + x as usize;
-        match self.ink {
-            Some(_) => f32::from(self.bytes[at]) / f32::from(SOLID),
+        match self.palette {
+            Some(_) => f32::from(self.bytes[at] & SOLID) / f32::from(SOLID),
             None => f32::from(self.bytes[at * 4 + 3]) / 255.0,
         }
     }
@@ -371,7 +370,7 @@ impl Image {
         (kind == (png::ColorType::Rgba, png::BitDepth::Eight)).then_some(Self {
             size: (info.width, info.height),
             bytes,
-            ink: None,
+            palette: None,
         })
     }
 
@@ -379,11 +378,11 @@ impl Image {
         let mut out = Vec::new();
         let mut encoder = png::Encoder::new(&mut out, self.size.0, self.size.1);
         encoder.set_depth(png::BitDepth::Eight);
-        if let Some(Rgb(ink)) = self.ink {
-            let clear = |n: u8| (u16::from(n) * 255 / u16::from(SOLID)) as u8;
+        if let Some(palette) = self.palette {
             encoder.set_color(png::ColorType::Indexed);
-            encoder.set_palette(ink.repeat(usize::from(SOLID) + 1));
-            encoder.set_trns((0..=SOLID).map(clear).collect::<Vec<_>>());
+            let rgb = palette.into_iter().flat_map(|Rgb(ink)| ink.repeat(16));
+            encoder.set_palette(rgb.collect::<Vec<_>>());
+            encoder.set_trns((0..=u8::MAX).map(|n| (n & SOLID) * 17).collect::<Vec<_>>());
             // Most rows are the same as the one above.
             encoder.set_filter(png::FilterType::Up);
             encoder.set_compression(png::Compression::Fast);

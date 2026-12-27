@@ -120,6 +120,20 @@ impl Colors {
         self.apart(ACCENT, VISIBLE)
     }
 
+    /// The low end gets a quarter of the scale. A yellow-green midpoint keeps
+    /// amber and green distinct on both light and dark backgrounds.
+    pub(crate) fn remaining(self, percent: f32) -> Rgb {
+        const LIME: Rgb = Rgb([157, 191, 72]);
+        let color = if percent < 25.0 {
+            RED.toward(AMBER, percent / 25.0)
+        } else if percent < 50.0 {
+            AMBER.toward(LIME, (percent - 25.0) / 25.0)
+        } else {
+            LIME.toward(GREEN, (percent - 50.0) / 50.0)
+        };
+        self.apart(color, READABLE)
+    }
+
     /// Red for what failed or has run out.
     pub fn alarm(self) -> Rgb {
         self.apart(RED, READABLE)
@@ -364,6 +378,12 @@ impl Paper {
         };
         match (tone, self.inks) {
             (Tone::Text | Tone::Title | Tone::Name, _) => plain,
+            (Tone::Remaining(left), Some(i)) => self.ink(i.colors.remaining(f32::from(left))),
+            (Tone::Remaining(left), None) => own(match left {
+                0..=10 => 1,
+                11..=49 => 3,
+                _ => 2,
+            }),
             (Tone::Project(n), Some(i)) => {
                 // Reserve the status colors for the signs. Give the label its
                 // own background even on the highlighted row.
@@ -552,6 +572,7 @@ mod tests {
                     prop_assert!(much >= 4.5 || words == ink, "{tone:?} {much}");
                 }
                 for tone in [
+                    Tone::Remaining(0), Tone::Remaining(25), Tone::Remaining(50), Tone::Remaining(100),
                     Tone::Good, Tone::Working, Tone::Added,
                     Tone::Caution, Tone::Changed,
                     Tone::Low, Tone::NeedsYou, Tone::Removed,

@@ -52,7 +52,7 @@ impl Says {
     }
 
     fn of(client: &ClientUse, usage: &Usage, cx: &Cx) -> Self {
-        let tone = client.left.map_or(Tone::Text, rows::tone);
+        let tone = client.left.map_or(Tone::Text, Tone::Remaining);
         let word = |tone, word: &str| Self::new(tone, [(0, word.to_owned(), 0)]);
         match client.outlook {
             Outlook::Depleted { at, .. } if at > cx.now => {
