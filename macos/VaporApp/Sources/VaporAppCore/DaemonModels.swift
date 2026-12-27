@@ -4,7 +4,7 @@
 import Foundation
 
 /// Wire format version for `GET /v1/home/feed?format=...`, matching `vapor_proto::home::FORMAT`.
-public let homeWireFormat: UInt32 = 7
+public let homeWireFormat: UInt32 = 8
 
 public enum RexState: String, Codable, Equatable, Sendable {
     case connected
@@ -283,29 +283,59 @@ public struct WakeState: Equatable, Sendable, Decodable {
     public let support: String
 }
 
+/// A read-only description of open work in the order supplied by the service.
+public struct WorkSummary: Equatable, Sendable, Decodable {
+    public enum Owner: Equatable, Sendable, Decodable {
+        case session(String)
+        case mission(String)
+
+        enum CodingKeys: String, CodingKey {
+            case session, mission
+        }
+
+        public init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            if let session = try container.decodeIfPresent(String.self, forKey: .session) {
+                self = .session(session)
+            } else {
+                self = .mission(try container.decode(String.self, forKey: .mission))
+            }
+        }
+    }
+
+    public let id: UInt64
+    public let owner: Owner
+    public let title: String
+    public let status: String
+    public let next: String
+}
+
 public struct HomeSnapshot: Equatable, Sendable, Decodable {
     public let version: UInt64
     public let rex: RexState
     public let wake: WakeState?
     public let needs: [Need]
     public let missions: [MissionSummary]
+    public let work: [WorkSummary]
 
     public init(
         version: UInt64,
         rex: RexState = .connecting,
         wake: WakeState? = nil,
         needs: [Need] = [],
-        missions: [MissionSummary] = []
+        missions: [MissionSummary] = [],
+        work: [WorkSummary] = []
     ) {
         self.version = version
         self.rex = rex
         self.wake = wake
         self.needs = needs
         self.missions = missions
+        self.work = work
     }
 
     enum CodingKeys: String, CodingKey {
-        case version, rex, wake, needs, missions
+        case version, rex, wake, needs, missions, work
     }
 
     public init(from decoder: Decoder) throws {
@@ -315,6 +345,7 @@ public struct HomeSnapshot: Equatable, Sendable, Decodable {
         rex = try container.decodeIfPresent(RexState.self, forKey: .rex) ?? .unknown
         needs = try container.decode([Need].self, forKey: .needs)
         missions = try container.decodeIfPresent([MissionSummary].self, forKey: .missions) ?? []
+        work = try container.decodeIfPresent([WorkSummary].self, forKey: .work) ?? []
     }
 }
 
@@ -324,19 +355,22 @@ public struct HomeChange: Equatable, Sendable, Decodable {
     public let wake: WakeState?
     public let needs: [Need]?
     public let missions: [MissionSummary]?
+    public let work: [WorkSummary]?
 
     public init(
         version: UInt64,
         rex: RexState? = nil,
         wake: WakeState? = nil,
         needs: [Need]? = nil,
-        missions: [MissionSummary]? = nil
+        missions: [MissionSummary]? = nil,
+        work: [WorkSummary]? = nil
     ) {
         self.version = version
         self.rex = rex
         self.wake = wake
         self.needs = needs
         self.missions = missions
+        self.work = work
     }
 }
 
@@ -374,6 +408,7 @@ public struct HomeFeedState: Equatable, Sendable {
     public var rex: RexState
     public var needs: [Need]
     public var missions: [MissionSummary]
+    public var work: [WorkSummary]
     public var wake: WakeState?
     public var hasSnapshot: Bool
 
@@ -382,6 +417,7 @@ public struct HomeFeedState: Equatable, Sendable {
         self.rex = .connecting
         self.needs = []
         self.missions = []
+        self.work = []
         self.hasSnapshot = false
     }
 
@@ -395,6 +431,7 @@ public struct HomeFeedState: Equatable, Sendable {
             wake = snapshot.wake
             needs = snapshot.needs
             missions = snapshot.missions
+            work = snapshot.work
             hasSnapshot = true
             return true
         case .change(let delta):
@@ -409,6 +446,7 @@ public struct HomeFeedState: Equatable, Sendable {
             if let needs = delta.needs {
                 self.needs = needs
             }
+            if let work = delta.work { self.work = work }
             if let missions = delta.missions {
                 self.missions = missions
             }

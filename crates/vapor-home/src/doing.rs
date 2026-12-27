@@ -4,12 +4,11 @@
 //! What goes on in a session, in the row under its title.
 //!
 //! There is always something true to say, so the row never comes or goes while a session works.
-//! What it does comes first. While nobody knows that, its folder and its branch stand there. At
-//! rest it says what it did last.
+//! Live activity comes first. At rest the row says what the session did last.
 
 use crate::ends;
 use crate::fit::{self, Token};
-use crate::tiles::{doing, folder, handoff};
+use crate::tiles::{self, doing, handoff};
 use crate::view::{CellWidth, Cx, Line, Tone};
 use vapor_proto::home::{Changing, Home, Live, PullState, Session, SessionState};
 
@@ -30,7 +29,17 @@ pub(crate) fn line(session: &Session, live: &[Live], home: &Home, cx: &Cx, width
         SessionState::NeedsYou | SessionState::WaitingForUsage { .. } => {
             (vec![words(&doing(session, home, cx))], Vec::new())
         }
-        SessionState::Working => now(session, live),
+        SessionState::Working => {
+            let (mut left, right) = goes_on(session, live);
+            if let Some(branch) = session.branch.as_deref().filter(|b| !b.is_empty()) {
+                left.push(if left.is_empty() {
+                    words(branch)
+                } else {
+                    Token::new(Tone::Dim, branch).or(1, "")
+                });
+            }
+            (left, right)
+        }
         SessionState::Done | SessionState::Closed => {
             let mut left = pulls(live);
             if let (SessionState::Done, Some(end)) = (session.state, session.turn_end) {
@@ -44,7 +53,7 @@ pub(crate) fn line(session: &Session, live: &[Live], home: &Home, cx: &Cx, width
         }
     };
     let left = if left.is_empty() {
-        place(session)
+        tiles::identity(session, home, cx)
     } else {
         left
     };
@@ -59,11 +68,11 @@ pub(crate) fn above(session: &Session, home: &Home, width: u16) -> Option<Line> 
         return Some(fit::line(vec![change], Vec::new(), width));
     }
     let (left, right) = match session.state {
-        SessionState::Working => now(session, live),
+        SessionState::Working => goes_on(session, live),
         SessionState::Done | SessionState::Closed => (pulls(live), Vec::new()),
         SessionState::NeedsYou | SessionState::WaitingForUsage { .. } => return None,
     };
-    (!left.is_empty()).then(|| fit::line(left, right, width))
+    (!left.is_empty() || !right.is_empty()).then(|| fit::line(left, right, width))
 }
 
 /// A pull request goes on, or ends, after the session has stopped.
@@ -90,17 +99,6 @@ pub(crate) fn each(session: &Session, home: &Home) -> (Vec<Token>, Vec<Token>) {
         (None, SessionState::Done | SessionState::Closed) => (pulls(live), Vec::new()),
         (None, _) => (Vec::new(), Vec::new()),
     }
-}
-
-/// What the client and the daemon say now, or where the session is.
-fn now(session: &Session, live: &[Live]) -> (Vec<Token>, Vec<Token>) {
-    let (mut left, right) = goes_on(session, live);
-    if left.is_empty() {
-        left = place(session);
-    } else if let Some(branch) = &session.branch {
-        left.push(Token::new(Tone::Dim, branch).or(1, ""));
-    }
-    (left, right)
 }
 
 /// What runs, and how much runs beside it, which stands at the right end.
@@ -185,13 +183,6 @@ pub(crate) fn changing(change: &Changing, home: &Home) -> String {
         Changing::Compacting => "Compacting its conversation".into(),
         Changing::Reopening => "Reopening".into(),
     }
-}
-
-fn place(session: &Session) -> Vec<Token> {
-    let folder = words(&folder(&session.folder));
-    let branch = session.branch.iter();
-    let branch = branch.map(|branch| Token::new(Tone::Dim, branch).or(1, ""));
-    std::iter::once(folder).chain(branch).collect()
 }
 
 #[cfg(test)]

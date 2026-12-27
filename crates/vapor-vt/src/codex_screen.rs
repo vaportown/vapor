@@ -257,52 +257,48 @@ fn persistent_badge(text: &str) -> bool {
         })
 }
 
-/// A shortcut hint can follow a model row, or be the only footer. Before
-/// the model, the full row must match known hints. Otherwise a continuation
-/// starting with the same words would lose the rest of the draft.
-fn shortcut_footer(text: &str, after_model: bool) -> bool {
-    let hints = if let Some((hints, _)) = text.split_once('⚠') {
-        if !warning_footer(&text[hints.len()..]) {
+/// Codex chooses the shortcuts on the left independently of the badge and
+/// warning count on the right. Typing can remove any of the leading shortcuts.
+/// Require the model above a lone side control or badge, since a continuation
+/// of the draft can contain the same words while the footer is being drawn.
+fn hint_footer(text: &str, after_model: bool) -> bool {
+    let keys = if let Some(at) = text.find(['∞', '⚠']) {
+        let (left, status) = text.split_at(at);
+        let badge = status.strip_prefix("∞ ");
+        if !badge.map_or_else(|| warning_footer(status), badge_and_warnings) {
             return false;
         }
-        hints.trim_end().strip_suffix('·').unwrap_or(hints)
+        if left.is_empty() {
+            return after_model || badge.is_none();
+        }
+        let left = left.trim_end();
+        left.strip_suffix(is_hint_separator).unwrap_or(left)
     } else {
         text
     };
-    let hints = if let Some((keys, badge)) = hints.split_once('∞') {
-        if !persistent_badge(badge) {
-            return false;
-        }
-        keys
-    } else {
-        hints
-    };
-    let mut clauses = crate::rows::hint_clauses(hints);
-    let Some(first) = clauses.next() else {
-        return false;
-    };
-    if !eq_norm_words(first, "← for agents") && !eq_norm_words(first, "? for shortcuts") {
-        return false;
+    let mut clauses = keys.split(is_hint_separator);
+    let first = clauses.next().unwrap_or_default();
+    let standard = eq_norm_words(first, "← for agents") || eq_norm_words(first, "? for shortcuts");
+    if !standard && !after_model {
+        return eq_norm_words(text, "tab to queue message");
     }
-    after_model
-        || clauses.all(|clause| {
-            [
-                "? for shortcuts",
-                "⌃/ for side",
-                "⌃/ to switch",
-                "⌃c to archive",
-            ]
-            .iter()
-            .any(|hint| eq_norm_words(clause, hint))
+    let shortcut = |clause: &str| {
+        [
+            "? for shortcuts",
+            "⌃/ for side",
+            "⌃/ to switch",
+            "⌃c to archive",
+        ]
+        .iter()
+        .any(|hint| eq_norm_words(clause, hint))
+    };
+    (standard || shortcut(first) || eq_norm_words(first, "tab to queue message"))
+        && clauses.all(|clause| {
+            shortcut(clause)
+                || (after_model
+                    && (eq_norm_words(clause, "Side from main thread")
+                        || eq_norm_words(clause, "main failed")))
         })
-}
-
-/// With text in the editor, Codex replaces the shortcuts with the queue
-/// hint or leaves only the persistent clock. A clock needs a model row
-/// above it so a line of draft text cannot pass for the badge.
-fn draft_footer(text: &str, after_model: bool) -> bool {
-    eq_norm_words(text, "tab to queue message")
-        || (after_model && text.strip_prefix("∞ ").is_some_and(badge_and_warnings))
 }
 
 /// With a draft in the editor Codex drops its shortcut hints, so the badge can stand
@@ -313,7 +309,7 @@ fn badge_and_warnings(text: &str) -> bool {
     };
     badge
         .trim_end()
-        .strip_suffix('·')
+        .strip_suffix(is_hint_separator)
         .is_some_and(persistent_badge)
         && warning_footer(&text[badge.len()..])
 }
@@ -321,9 +317,7 @@ fn badge_and_warnings(text: &str) -> bool {
 /// A row the client draws under its editor that takes no answer.
 fn status_footer(text: &str, after_model: bool) -> bool {
     model_footer(text)
-        || warning_footer(text)
-        || draft_footer(text, after_model)
-        || shortcut_footer(text, after_model)
+        || hint_footer(text, after_model)
         || text.split_once('%').is_some_and(|(percent, suffix)| {
             !percent.is_empty()
                 && percent.bytes().all(|c| c.is_ascii_digit())
@@ -365,6 +359,7 @@ fn path_rows(below: &[String], model: usize) -> usize {
 /// A title or directory can wrap below the model even without the shortcut
 /// row. An isolated badge or ellipsis needs the rule and shortcuts as well.
 fn wrapped_model_footer(
+    through_editor: &[String],
     below: &[String],
     index: usize,
     model_at: Option<usize>,
@@ -382,10 +377,7 @@ fn wrapped_model_footer(
     let ruled = is_decorative(&below[model - 1]);
     let next = below.get(last + 1);
     if (!ruled && !is_blank(&below[model - 1]))
-        || next.is_some_and(|line| {
-            let row = strip_box_frame(line);
-            !shortcut_footer(row, false) && !warning_footer(row) && !draft_footer(row, true)
-        })
+        || next.is_some_and(|line| !hint_footer(strip_box_frame(line), true))
     {
         return false;
     }
@@ -397,9 +389,17 @@ fn wrapped_model_footer(
     };
     let title = title.trim_end();
     let anchored = ruled && next.is_some();
-    // A badge with extra text is not a truncated title, even if it ends in an ellipsis.
-    if title.trim_start().starts_with("[default]") {
-        return anchored && title == "[default]" && below[model].trim_end().ends_with(" · Main");
+    let previous = below[model].trim_end();
+    // Codex can break at either space in the badge or before its separator.
+    // A badge with extra text is never a truncated title.
+    if title.contains("[default]") {
+        match title {
+            "[default]" => return anchored && previous.ends_with(" · Main"),
+            "Main [default]" => return anchored && previous.ends_with(" ·"),
+            "· Main [default]" => return anchored && !previous.ends_with(" ·"),
+            _ if !title.ends_with(" · Main [default]") => return false,
+            _ => {}
+        }
     }
     if title.trim_start().starts_with(PROMPTS)
         || menu_option(title).is_some()
@@ -417,19 +417,26 @@ fn wrapped_model_footer(
     if !path.starts_with(['~', '/']) {
         return false;
     }
-    let Some(start) = clauses.next() else {
-        return false;
+    let start = match clauses.next() {
+        Some(start) => start,
+        None if previous.ends_with(" ·") => "",
+        None => return false,
     };
+    let title_only = clauses.next().is_none();
+    // An unfocused side tab has no shortcut row. Its title can span two
+    // rows too. Require the title to repeat the question in that tab.
+    if next.is_none() && title_only && repeats_side_question(through_editor, start, title) {
+        return true;
+    }
     // In a single pane a session title can wrap without a Main badge.
     // Require a known hint below it and an actual word break at the
     // right margin. An extra row under a short model is not a title.
-    if let (Some(width), Some(keys), Some(word)) = (columns, next, title.split_whitespace().next())
-        && (shortcut_footer(keys.trim(), false) || draft_footer(keys.trim(), true))
-        && clauses.next().is_none()
+    if let (Some(width), Some(_), Some(word)) = (columns, next, title.split_whitespace().next())
+        && title_only
         && start != "Main"
         && !title.contains(is_hint_separator)
     {
-        let used = crate::rows::text_width(below[model].trim_end());
+        let used = text_width(previous);
         if used <= width && used + 1 + crate::rows::text_width(word) > width.saturating_sub(1) {
             return true;
         }
@@ -521,6 +528,7 @@ fn editor_at_width(lines: &[String], columns: Option<usize>) -> Option<Editor> {
             model |= model_footer(text);
         } else if model
             && wrapped_model_footer(
+                &lines[..=row],
                 below,
                 i,
                 model_at,
@@ -743,9 +751,9 @@ pub fn codex_working_session(lines: &[String]) -> Option<&str> {
         || !is_decorative(rule)
         || row == 0
         || !is_decorative(&lines[row - 1])
-        || !rest.iter().all(|line| {
-            is_blank(line) || shortcut_footer(line.trim(), false) || warning_footer(line.trim())
-        })
+        || !rest
+            .iter()
+            .all(|line| is_blank(line) || hint_footer(line.trim(), false))
         || split_side_panes(lines).is_some()
         || !empty_working_pane(&lines[..=row], None)
     {
@@ -1579,6 +1587,35 @@ fn full_screen_side_tab(lines: &[String]) -> bool {
     side_tab_row(lines).is_some()
 }
 
+fn first_side_message(body: &[String]) -> Option<&[String]> {
+    let start = body.iter().position(|row| !is_blank(row))?;
+    let end = start + body[start..].iter().position(|row| is_blank(row))?;
+    Some(&body[start..end])
+}
+
+fn repeats_side_question(through_editor: &[String], start: &str, end: &str) -> bool {
+    let Some((editor, above)) = through_editor.split_last() else {
+        return false;
+    };
+    if editor.trim_end() != "›" {
+        return false;
+    }
+    let Some(top) = side_tab_row(above) else {
+        return false;
+    };
+    let Some((first, rest)) =
+        first_side_message(&above[top + 1..]).and_then(|rows| rows.split_first())
+    else {
+        return false;
+    };
+    first.strip_prefix(PROMPTS).is_some_and(|question| {
+        question
+            .split_whitespace()
+            .chain(rest.iter().flat_map(|line| line.split_whitespace()))
+            .eq(start.split_whitespace().chain(end.split_whitespace()))
+    })
+}
+
 /// The first submitted message in a focused side tab. On a narrow screen
 /// this tab fills the terminal. In a split, both model rows can wrap while
 /// Main loses its placeholder, so use the tab bar to locate the right pane.
@@ -1603,10 +1640,7 @@ pub(crate) fn side_question(mut lines: Vec<String>) -> Option<Vec<String>> {
     {
         return None;
     }
-    let body = side.get(1..input)?;
-    let start = body.iter().position(|row| !is_blank(row))?;
-    let end = start + body[start..].iter().position(|row| is_blank(row))?;
-    Some(body[start..end].to_vec())
+    Some(first_side_message(side.get(1..input)?)?.to_vec())
 }
 
 fn divider_columns(row: &str) -> impl Iterator<Item = usize> {
@@ -1978,7 +2012,7 @@ mod tests {
 
             for keys in ["/ for side", "/ to switch", "c to archive"] {
                 let row = format!("← for agents · ? for shortcuts · {control}{keys}");
-                assert!(shortcut_footer(&row, false), "{row}");
+                assert!(hint_footer(&row, false), "{row}");
             }
         }
     }
@@ -3047,6 +3081,60 @@ mod tests {
     }
 
     #[test]
+    fn codex_can_drop_any_shortcut_when_a_draft_arrives() {
+        use crate::{PromptEcho, ProviderKind, VtScreen, prompt_echo, prompt_echo_while_working};
+
+        let prompt = "Vapor: The build failed. Read the log.";
+        for keys in [
+            "⌃/ for side",
+            "^/ for side",
+            "⌃/ to switch · ⌃c to archive",
+            "^c to archive",
+            "tab to queue message",
+            "tab to queue message · ⌃/ for side",
+            "← for agents · ? for shortcuts · ^/ for side",
+        ] {
+            for status in [
+                "",
+                "⚠ 3 warnings · f2 to view",
+                "∞ Persistent",
+                "∞ Persistent (12s) · ⚠ 1 · f2",
+            ] {
+                let hint = format!("{keys:<50}{status}");
+                let frame = |activity: &str, text: &str, hints: &str| {
+                    let mut screen = VtScreen::new(16, 96, 0);
+                    screen.feed(
+                        format!(
+                            "{activity}\r\n\r\n» {text}\r\n\r\n  \
+                             GPT-6.3 Astra ultra · ~ · Review build · Main [default]\r\n  {hints}"
+                        )
+                        .as_bytes(),
+                    );
+                    screen
+                };
+                let echo = |screen: &VtScreen| prompt_echo(ProviderKind::Codex, screen, prompt);
+                let idle = frame("• Done.", prompt, &hint);
+                assert_eq!(echo(&idle), Some(PromptEcho::Complete), "{hint}");
+                let busy = frame("• Working (12s • esc to interrupt)", prompt, &hint);
+                assert_eq!(echo(&busy), None);
+                assert_eq!(
+                    prompt_echo_while_working(ProviderKind::Codex, &busy, prompt),
+                    Some(PromptEcho::Complete),
+                    "{hint}"
+                );
+                for blocked in [
+                    frame("• Done.", &format!("{prompt} edit"), &hint),
+                    frame("› 1. Allow\r\n  2. Deny", prompt, &hint),
+                    frame("• Done.", prompt, &format!("{hint} · enter to confirm")),
+                    frame("• Done.", prompt, &format!("{keys}  ⚠ 1 · enter to accept")),
+                ] {
+                    assert_eq!(echo(&blocked), None, "{:?}", blocked.visible_lines());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_draft_above_the_persistent_badge_with_warnings_is_ours_to_send() {
         // Regression: with a draft in the editor Codex drops its shortcut hints, and the
         // row under the model shows only the badge and the warning count. That row was not
@@ -3140,6 +3228,60 @@ mod tests {
                 format!("{l}{}│{r}", " ".repeat(pad)).trim_end().to_string()
             })
             .collect()
+    }
+
+    #[test]
+    fn a_wrapped_side_title_preserves_focus_in_the_main_editor() {
+        let left = [
+            "• Done.",
+            "",
+            "",
+            "",
+            "",
+            "» Vapor: Check the build.",
+            "",
+            "  GPT-6.3 Astra xhigh · ~/work · Test. · Main [default]",
+            "  ⌃/ for side",
+        ];
+        let right = [
+            " Read the … ×                     +  ›",
+            "",
+            "› Read the test log.",
+            "",
+            "• Done.",
+            "›",
+            "",
+            "  GPT-6.3 Astra xhigh · ~/work · Read",
+            "  the test log.",
+        ];
+        let frame = join_side_by_side(&left, &right, 79).join("\r\n");
+        let echo = |text: &str| {
+            let mut screen = crate::VtScreen::new(16, 120, 0);
+            screen.feed(text.as_bytes());
+            crate::prompt_echo(
+                crate::ProviderKind::Codex,
+                &screen,
+                "Vapor: Check the build.",
+            )
+        };
+        assert_eq!(echo(&frame), Some(crate::PromptEcho::Complete));
+        let whole = frame
+            .replace(
+                "│  GPT-6.3 Astra xhigh · ~/work · Read",
+                "│  GPT-6.3 Astra xhigh · ~/work ·",
+            )
+            .replace("│  the test log.", "│  Read the test log.");
+        assert_eq!(echo(&whole), Some(crate::PromptEcho::Complete));
+        for blocked in [
+            frame.replace("│›\r", "│› my notes\r"),
+            frame.replace("│›\r", "│»\r"),
+            frame.replace("│  the test log.", "│  other words"),
+            frame.replace("│  the test log.", "│  enter to confirm"),
+            frame.replace("│  the test log.", "│  1. Allow"),
+            frame.replace("×", "x"),
+        ] {
+            assert_eq!(echo(&blocked), None, "{blocked}");
+        }
     }
 
     #[test]

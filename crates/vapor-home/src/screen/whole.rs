@@ -381,6 +381,36 @@ fn a_terminal_shows_the_frame_when_a_day_without_sessions_follows() {
     walk(1, Just((here, day([1, 1, 0, 0]), acts, false)));
 }
 
+// [sessions.open] [screen.fast] A snapshot can arrive while a wheel gesture holds
+// the list. At the two-column boundary, discard old activity between frames.
+#[test]
+fn a_refresh_during_a_resize_into_the_session_column_keeps_the_frame_consistent() {
+    let here = Here {
+        clients: [Client::Claude, Client::Codex, Client::Antigravity]
+            .map(|client| (client, Found::NotInstalled))
+            .into(),
+        ..computer(false)
+    };
+    let day = Day {
+        home: 0,
+        words: Vec::new(),
+        counts: [1, 0, 0, 0],
+    };
+    let acts = vec![
+        Act::Wait(400),
+        Act::Wheel(0, 0),
+        Act::Day(day.clone()),
+        Act::Key(Key {
+            ctrl: true,
+            ..Key::plain(Code::Char('f'))
+        }),
+        Act::Key(Key::plain(Code::Enter)),
+        Act::Resize(92, 20),
+        Act::Wait(0),
+    ];
+    walk(1, Just((here, day, acts, false)));
+}
+
 /// What setup finds, the first day, what happens then, and whether there are pictures.
 type Way = (Here, Day, Vec<Act>, bool);
 

@@ -28,7 +28,7 @@ use vapor_proto::home::{
 
 pub(crate) mod activity;
 
-/// Rows of a tile above what its session said: the title, two rows of summary, and a blank one.
+/// Rows reserved around the transcript for the title, activity, summary, and model.
 const HEAD: usize = 4;
 /// A ground of its own needs a row of words and a blank one on each side. A lower tile has only
 /// its head, and the ground lies behind that.
@@ -71,31 +71,42 @@ pub(crate) fn in_group(
         SessionState::Closed if height < 2 => Tone::Dim,
         _ => Tone::Title,
     };
-    let room = height.saturating_sub(1).min(2);
-    let launch = launch_line(session, home).filter(|_| room > 0);
-    let now = match room > usize::from(launch.is_some()) {
-        true => doing::above(session, home, cx.width.saturating_sub(2)),
-        false => None,
-    };
     let needs = current_subtitle(session);
+    // Give a command or question both rows when it needs them.
+    let metadata = session.state != SessionState::Closed
+        && (height >= 3
+            || height == 2 && !needs && session.launch.as_ref().is_some_and(|l| l.changed));
+    let reserve = metadata && !needs;
+    let room = height.saturating_sub(1 + usize::from(reserve)).min(2);
     let name = Marked::default().plain(&session.title);
-    let wrap = room > usize::from(launch.is_some()) + usize::from(needs);
+    let wrap = room > usize::from(needs);
     let mut rows = label(session, name, home, cx, labels, tone, wrap);
     let room = room.saturating_sub(rows.len() - 1);
-    let room = room.saturating_sub(usize::from(launch.is_some()));
-    let now = now.filter(|_| room > usize::from(needs));
+    let now = (room > usize::from(needs))
+        .then(|| doing::above(session, home, cx.width.saturating_sub(2)))
+        .flatten();
     let room = room - usize::from(now.is_some());
     rows.extend(now.map(|line| Line { indent: 2, ..line }));
     let below = subtitle(session, home, cx, room, Tone::Dim);
     rows.extend(below.into_iter().map(row));
-    if let Some(words) = launch {
-        rows.push(row(vec![Piece::new(Tone::Dim, cut(&words, under(cx)))]));
+    if height >= LOWEST {
+        rows.resize(HEAD - usize::from(metadata), Line::blank());
+        rows.extend(body(session, past(session, recent), cx, height - HEAD));
+    }
+    if metadata && rows.len() < height {
+        rows.resize(height - 1, Line::blank());
+        rows.push(Line {
+            indent: 2,
+            ..fit::line(
+                identity(session, home, cx),
+                branch(session),
+                cx.width.saturating_sub(2),
+            )
+        });
     }
     if height < LOWEST {
         return low(session, rows, cx);
     }
-    rows.resize(HEAD, Line::blank());
-    rows.extend(body(session, past(session, recent), cx, height - HEAD));
     whole(session, rows, height)
 }
 
@@ -276,7 +287,7 @@ fn about(
                 .map(|line| words(Tone::Text, line)),
         );
     }
-    rows.extend(facts(session, home, under(cx)));
+    rows.extend(facts(session, home, cx, under(cx)));
     let subtitle = subtitle(session, home, cx, 3, Tone::Text).into_iter();
     let subtitle: Vec<_> = subtitle.map(row).collect();
     // What it waits for goes on now. Its summary is about what it did.
@@ -551,14 +562,16 @@ pub(crate) fn project_color(name: &str) -> Tone {
 }
 
 pub(crate) fn project(name: &str, limit: usize) -> (Tone, String) {
-    let tone = project_color(name);
-    let label = if name.width() > limit {
+    (project_color(name), middle(name, limit))
+}
+
+fn middle(name: &str, limit: usize) -> String {
+    if name.width() > limit {
         let (head, tail) = find::ends(name, limit);
         format!("{}…{}", &name[..head], &name[tail..])
     } else {
         name.to_owned()
-    };
-    (tone, label)
+    }
 }
 
 /// Activity advances the visible age without moving a row, even in time
@@ -994,19 +1007,52 @@ fn is_words(moment: &Moment) -> bool {
 
 // ---- Above the record, in the preview ----
 
-pub(crate) fn launch_line(session: &Session, home: &Home) -> Option<String> {
-    let ran = session.launch.as_ref().filter(|ran| ran.changed)?;
-    let mut words = ran.line();
-    if let Some(id) = session
-        .login
-        .as_deref()
-        .filter(|_| ran.client != vapor_proto::home::Client::OpenCode)
+pub(crate) fn client_mark(client: Client) -> Token {
+    Token::of(Piece::Mark(view::Mark::Client(client)))
+}
+
+/// [sessions.options] Use the release that ran, even if the preferred model changed.
+pub(crate) fn identity(session: &Session, home: &Home, cx: &Cx) -> Vec<Token> {
+    let [mark, login] = login(session, home, cx);
+    if session.family.is_none()
+        && session
+            .launch
+            .as_ref()
+            .is_none_or(|run| run.model.is_empty())
     {
-        let login = home.usage.logins.iter().find(|l| l.id == id);
-        words.push_str(" on ");
-        words.push_str(login.map_or(id, |l| l.name.as_str()));
+        return vec![mark, login];
     }
-    Some(words)
+    let tone = if session.launch.as_ref().is_some_and(|l| l.changed) {
+        Tone::Changed
+    } else {
+        Tone::Dim
+    };
+    let full = release(session, home);
+    let short = match (session.family, ultra(session)) {
+        (Some(family), Some(level)) => format!("{} {level}", family.name()),
+        _ => model(session),
+    };
+    let mut name = Token::new(tone, &full);
+    if full != short && session.family.is_some() {
+        name = name.or(1, &short);
+    }
+    if let Some(ultra) = ultra(session) {
+        name = name.or(4, ultra);
+    } else if let Some(family) = session.family {
+        name = name.or(4, family.name());
+    }
+    vec![mark, login, name.or(7, "")]
+}
+
+pub(crate) fn branch(session: &Session) -> Vec<Token> {
+    let Some(branch) = session.branch.as_deref().filter(|b| !b.is_empty()) else {
+        return Vec::new();
+    };
+    let mut word = Token::new(Tone::Dim, branch);
+    if branch.width() > 14 {
+        word = word.or(1, middle(branch, 14));
+    }
+    vec![word.or(2, "")]
 }
 
 /// `Opus max`, or `Opus max with Ultra`.
@@ -1030,8 +1076,15 @@ fn release(session: &Session, home: &Home) -> String {
     };
     let mut models = home.models.iter().flat_map(|row| &row.models);
     let known = models.find(|model| model.release.as_deref() == Some(ran));
-    let name = known.and_then(|model| model.name.as_deref()).unwrap_or(ran);
-    at_level(name, session)
+    if let Some(name) = known.and_then(|m| m.name.as_deref()) {
+        return at_level(name, session);
+    }
+    if let Some(family) = session.family
+        && let Some(version) = crate::picker::number(ran)
+    {
+        return at_level(&format!("{} {version}", family.name()), session);
+    }
+    at_level(ran, session)
 }
 
 /// The model and its level, in the forms that a row has room for. A level is never one letter,
@@ -1089,17 +1142,11 @@ pub(crate) fn login(session: &Session, home: &Home, cx: &Cx) -> [Token; 2] {
 /// A client and a login in a few letters, such as `Cld·ann`. Where the terminal shows pictures,
 /// the client's mark stands before `ann`.
 pub(crate) fn account(client: Client, login: Option<&Login>, cx: &Cx) -> [Token; 2] {
-    // An earlier daemon sends no code.
-    let code = login.map(|login| match &*login.code {
-        "" => cut(login.name.split('@').next().unwrap_or_default(), 6),
-        code => code.to_owned(),
-    });
-    let mark = cx
-        .pictures
-        .then(|| Token::of(Piece::Mark(view::Mark::Client(client))));
-    let word = |text: String| Token::new(Tone::Dim, text).gap(" ");
+    let code = login.map(ends::code);
+    let mark = cx.pictures.then(|| client_mark(client));
+    let word = |text: String| Token::new(Tone::Dim, text);
     match (mark, code) {
-        (Some(mark), Some(code)) => [mark.or(3, ""), word(code).or(6, "")],
+        (Some(mark), Some(code)) => [mark.or(3, ""), word(code).gap(" ").or(6, "")],
         (Some(mark), None) => [mark.or(6, ""), Token::none()],
         (None, Some(code)) => {
             let word = word([brief(client), "·", &code].concat());
@@ -1132,22 +1179,12 @@ pub(crate) fn in_full(session: &Session, home: &Home, cx: &Cx) -> Vec<Token> {
             format!("closed {}", time(session.updated, cx.now, cx.utc_offset))
         }
     };
-    let changed = session.launch.as_ref().is_some_and(|launch| launch.changed);
-    // The words name the model and the login that the session got instead of its own.
-    let who = match launch_line(session, home).filter(|_| changed) {
-        Some(words) => vec![Token::new(Tone::Dim, words)],
-        None => {
-            let login = login_of(session, home);
-            let login = login.map(|login| Token::new(Tone::Dim, &*login.name).or(4, ""));
-            let model = Token::new(Tone::Dim, release(session, home)).or(5, "");
-            login.into_iter().chain([model]).collect()
-        }
-    };
     let state = Token::new(Tone::Dim, state).or(2, "");
-    let place = Token::new(Tone::Dim, folder(&session.folder)).or(1, "");
     let mut words = vec![state];
-    words.extend(who);
-    words.push(place);
+    words.extend(identity(session, home, cx));
+    if let Some(branch) = &session.branch {
+        words.push(Token::new(Tone::Dim, branch).or(1, ""));
+    }
     words
 }
 
@@ -1157,26 +1194,28 @@ pub(crate) fn folder(path: &str) -> String {
     short(path, home.as_deref().and_then(Path::to_str))
 }
 
-/// What runs the session, on which login and how much that has left, and where.
-pub(crate) fn facts(session: &Session, home: &Home, width: usize) -> Vec<Line> {
-    let mut logins = home.usage.logins.iter();
-    let login = logins.find(|login| session.login.as_ref() == Some(&login.id));
-    // Of the limits that every model shares, the one with the least left stops it first.
+/// What runs the session and how much usage it has left.
+pub(crate) fn facts(session: &Session, home: &Home, cx: &Cx, width: usize) -> Vec<Line> {
+    let login = login_of(session, home);
     let limit = |only: Option<Family>| {
         let limits = login?.windows.iter().filter(|limit| limit.only == only);
         limits.min_by_key(|limit| limit.left)
     };
-    let name = login.map(|login| match limit(None) {
-        Some(limit) => format!("{} {}% left", login.name, limit.left),
-        None => login.name.clone(),
-    });
+    let mut left = identity(session, home, cx);
+    if let Some(limit) = limit(None) {
+        left.push(
+            Token::new(Tone::Dim, format!("{}% left", limit.left))
+                .or(2, format!("{}%", limit.left))
+                .or(4, ""),
+        );
+    }
+    let line = fit::line(left, branch(session), width as u16);
+    let mut rows = vec![Line { indent: 2, ..line }];
     // A model can have a week of its own, and that can end before the login's does.
-    let own = session.family.and_then(|family| limit(Some(family)));
-    let own = own.map(|limit| format!("{} {}% left", limit.name, limit.left));
-    let place = [Some(folder(&session.folder)), session.branch.clone()];
-    let facts = [Some(release(session, home)), name, own];
-    let facts = facts.into_iter().chain(place);
-    in_rows(facts.flatten(), width)
+    if let Some(own) = session.family.and_then(|family| limit(Some(family))) {
+        rows.push(words(Tone::Dim, format!("{} {}% left", own.name, own.left)));
+    }
+    rows
 }
 
 /// Short facts, three cells apart, in as few rows as fit. None of them breaks in two.

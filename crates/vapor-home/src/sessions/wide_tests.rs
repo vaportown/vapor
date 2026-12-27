@@ -400,7 +400,7 @@ fn the_heading_above_the_preview_has_the_title_and_a_long_one_follows_in_full() 
     let head = above("s0/3", &home);
     assert_eq!(head.tap, Some(Tap("open s0".into())));
     assert_eq!(row(head), "● Fix the flaky upload test  2m");
-    let facts = "  Opus high   Claude B 43% left   /src/vapor   fix-upload-lock";
+    let facts = "  Cld·clb · Opus high · 43% left  fix-upload-lock";
     assert_eq!(text(&part.preview("s0", &home, &beside()))[0], facts);
 
     home.sessions[0].title = "Fix the flaky upload test that fails when two workers hold the \

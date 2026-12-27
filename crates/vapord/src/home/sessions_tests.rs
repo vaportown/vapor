@@ -1760,3 +1760,42 @@ async fn views_belong_to_one_session_or_its_mission_chat_and_only_the_person_can
     let after = phone("writer").unwrap();
     assert_eq!(after["panels"], json!([panels[0]]));
 }
+
+// [sessions.chapters]
+#[tokio::test]
+async fn session_column_reports_the_main_checkout_and_the_sessions_own_pull_request() {
+    let state = daemon();
+    let folder = tempfile::tempdir().unwrap();
+    let main = folder.path().join("orchard");
+    let tree = folder.path().join("issue-47");
+    let git = main.join(".git/worktrees/issue-47");
+    let nested = tree.join("src");
+    std::fs::create_dir_all(&git).unwrap();
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::write(tree.join(".git"), format!("gitdir: {}\n", git.display())).unwrap();
+    std::fs::write(git.join("gitdir"), format!("{}/.git\n", tree.display())).unwrap();
+    std::fs::write(git.join("commondir"), "../..\n").unwrap();
+    std::fs::write(git.join("HEAD"), "ref: refs/heads/topic\n").unwrap();
+    let mut row = task("a");
+    row.cwd = nested.to_str().unwrap().to_owned();
+    put(&state, &row);
+    let mut changes = state.home_signal().subscribe();
+    let shown = || serde_json::to_value(open(&state, None).1.remove(0)).unwrap();
+    let _ = shown();
+    changes.changed().await.unwrap();
+    assert_eq!(shown()["repository"], "orchard");
+    assert_eq!(shown()["branch"], "topic");
+    for (repo, badge) in [("owner/api", "api"), ("../../other", "orchard")] {
+        row.facets.insert(
+            vapor_proto::LANDING_FACET.into(),
+            serde_json::json!({"repo":repo}),
+        );
+        put(&state, &row);
+        assert_eq!(shown()["repository"], badge);
+        assert_eq!(
+            shown()["branch"].as_str(),
+            (badge == "orchard").then_some("topic")
+        );
+        assert_eq!(shown()["folder"], row.cwd);
+    }
+}

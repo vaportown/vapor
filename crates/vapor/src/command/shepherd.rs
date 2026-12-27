@@ -491,6 +491,9 @@ fn describe_sweep(report: &SessionSweepReport) -> String {
         plural(s.landings_scanned, "landing", "landings"),
         rex
     )];
+    if s.truncated {
+        out.push("Partial sweep. Use --dir to check one project.".into());
+    }
     for f in &report.findings {
         out.push(describe_finding(f));
     }
@@ -608,6 +611,23 @@ mod tests {
         assert_ne!(closing, opening);
         assert!(closing.contains("1 B available"));
         assert!(closing.contains("recovery") && closing.contains("try again"));
+    }
+
+    // [shepherd.disk]
+    #[test]
+    fn an_incomplete_sweep_warns_even_with_zero_findings() {
+        let mut report = SessionSweepReport {
+            checked_at_secs: 1,
+            since_secs: 0,
+            stale_after_secs: 0,
+            rex_status: SweepRexStatus::Connected { panes: 0 },
+            summary: Default::default(),
+            findings: vec![],
+            unknowns: vec![],
+        };
+        assert!(!describe_sweep(&report).contains("--dir"));
+        report.summary.truncated = true;
+        assert!(describe_sweep(&report).contains("--dir"));
     }
 
     #[test]

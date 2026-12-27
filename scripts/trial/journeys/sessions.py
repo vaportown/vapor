@@ -197,7 +197,13 @@ def codex_chapter(home):
     home.vapor("harness", "add", "--provider", "codex", "--config-dir", str(ben), "--email", "ben@example.com")
     me = home.screen()
     me.size(*home.window)
-    me.sees("Codex ana", " ben ")
+
+    def both_logins():
+        # Rex can show the Codex icon in place of the client name.
+        usage = me.text().rpartition("USAGE")[2]
+        return " ana " in usage and " ben " in usage
+
+    until(both_logins, "Usage did not show both Codex logins")
     # Rex's Remote Control hint can also mention Settings above the usage panel.
     me.tap("Settings", row=-1)
     me.sees("[ ] Summarize sessions", "Claude, Codex, or", "Antigravity, at most 20 cents a day.")

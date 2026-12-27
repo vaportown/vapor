@@ -37,7 +37,7 @@ Vapor checks the ID of the GitHub event that enabled auto-merge. It withdraws it
 
 If GitHub doesn’t confirm the withdrawal, Vapor retries every 30 seconds until 120 attempts have failed. Time asleep doesn’t count. Then it warns the sessions still watching, or you if none remain. The pull request may still merge. To stop it, choose **Disable auto-merge** on GitHub or remove the pull request from the merge queue.
 
-To [follow longer reviews](session-messaging-and-pr-shepherd.md), use `vapor prs track <url>`, `vapor prs list`, and `vapor prs sweep`.
+To [follow longer reviews](session-messaging-and-pr-shepherd.md), use `vapor prs track <url>`, `vapor prs list`, and `vapor prs sweep`. To watch a single GitHub Actions workflow run or schedule recurring check-ins across login and client switches, use [session monitors](monitors.md).
 
 ## Check a mission worker’s branch
 

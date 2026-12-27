@@ -385,9 +385,20 @@ impl Desk {
                 // [missions.turn] Re-evaluate on every write retry, on restart,
                 // and when a worker leaves after the manager answered.
                 let mission = &mut known.managed.mission;
-                if mission.checks.is_some()
-                    && (claims_done || (mission.done && mission.status == Status::Active))
-                {
+                let completing = claims_done || (mission.done && mission.status == Status::Active);
+                if completing && self.db()?.mission_has_open_work(id)? {
+                    // [work.request] Use the same delayed retry as a missing
+                    // Field result. The block applies to this step only. A
+                    // change of owner advances the mission revision.
+                    let checks =
+                        mission
+                            .checks
+                            .get_or_insert_with(|| vapor_proto::missions::Checks {
+                                required: Vec::new(),
+                                problem: None,
+                            });
+                    checks.problem = Some("This mission has open work.".into());
+                } else if completing && mission.checks.is_some() {
                     let memory = self.state.mission_memory();
                     if !claims_done {
                         // A quiet sweep can skip Git. A cached result may only
@@ -1039,6 +1050,7 @@ impl Desk {
             chapters: &crate::home::sessions::chapters_of(&self.state, &tasks),
             repository: &git::describe(folder, &places),
             places: &places,
+            work: &shown.work,
             missions: &shown.missions,
             sessions: &shown.sessions.into_iter().filter(near).collect::<Vec<_>>(),
             models: &shown.models,
