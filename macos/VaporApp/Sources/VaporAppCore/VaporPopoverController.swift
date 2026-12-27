@@ -54,6 +54,7 @@ public final class VaporPopoverController: NSViewController {
         automaticUpdates && !isOpen && !isTerminalRunning && !changingWake
     }
     public var onRequestOpenInRex: (() -> Void)?
+    public var onRequestMissionChecks: (() -> Void)?
     public var onRequestShow: (() -> Void)?
     public var onRequestClose: (() -> Void)?
     var onRequestMove: (() -> Void)?
@@ -63,6 +64,7 @@ public final class VaporPopoverController: NSViewController {
     public var onPresetChanged: ((PopoverSizePreset) -> Void)?
 
     public private(set) var sizePreset: PopoverSizePreset
+    public private(set) var missionCheckProblemCount: Int = 0
     public var idleTeardownSeconds: TimeInterval = 10.0
 
     private let daemonClient: DaemonClient
@@ -256,6 +258,10 @@ public final class VaporPopoverController: NSViewController {
         if isViewLoaded { headerView.update(badge) }
     }
 
+    public func updateMissionCheckProblems(_ count: Int) {
+        missionCheckProblemCount = max(0, count)
+    }
+
     public func applySizePreset(_ preset: PopoverSizePreset) {
         if !inDesktopWindow {
             guard sizePreset != preset else { return }
@@ -435,6 +441,21 @@ public final class VaporPopoverController: NSViewController {
         onRequestOpenInRex?()
     }
 
+    @objc private func missionChecksClicked() {
+        onRequestMissionChecks?()
+    }
+
+    var missionChecksMenuTitle: String {
+        switch missionCheckProblemCount {
+        case 0:
+            return "Mission checks…"
+        case 1:
+            return "Mission checks (1 issue)…"
+        default:
+            return "Mission checks (\(missionCheckProblemCount) issues)…"
+        }
+    }
+
     @objc private func restartTerminalClicked() {
         restartTerminal()
     }
@@ -470,6 +491,10 @@ public final class VaporPopoverController: NSViewController {
         let openRex = NSMenuItem(title: "Open Vapor in Rex", action: #selector(openInRexClicked), keyEquivalent: "o")
         openRex.target = self
         menu.addItem(openRex)
+
+        let missionChecks = NSMenuItem(title: missionChecksMenuTitle, action: #selector(missionChecksClicked), keyEquivalent: "")
+        missionChecks.target = self
+        menu.addItem(missionChecks)
         if onRequestSetup != nil, RexInstaller.installedURL() == nil {
             let install = NSMenuItem(title: "Set up Rex…", action: #selector(setupClicked), keyEquivalent: "")
             install.target = self
