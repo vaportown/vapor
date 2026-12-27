@@ -1230,6 +1230,27 @@ pub enum Rex {
     TooOld,
 }
 
+/// [screen.restart] An update is information, never an item to answer.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Update {
+    #[default]
+    Quiet,
+    Available {
+        version: String,
+        command: String,
+    },
+    Installed {
+        version: String,
+    },
+}
+
+impl Update {
+    fn quiet(&self) -> bool {
+        matches!(self, Self::Quiet)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Home {
     /// Rises by one with each change.
@@ -1252,6 +1273,8 @@ pub struct Home {
     pub settings: Settings,
     #[serde(default)]
     pub wake: Wake,
+    #[serde(default, skip_serializing_if = "Update::quiet")]
+    pub update: Update,
     /// The queue, in the order to answer it.
     pub needs: Vec<Need>,
     /// Only a short preview travels with the screen.
@@ -1302,6 +1325,8 @@ pub struct HomeChange {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wake: Option<Wake>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub update: Option<Update>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub needs: Option<Vec<Need>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub missions: Option<Vec<Mission>>,
@@ -1348,6 +1373,7 @@ impl Home {
             recently_closed: 0,
             settings: Settings::default(),
             wake: Wake::default(),
+            update: Update::Quiet,
             needs: Vec::new(),
             missions: Vec::new(),
             views: Vec::new(),
@@ -1430,6 +1456,7 @@ impl Home {
         put(&mut self.recently_closed, change.recently_closed);
         put(&mut self.settings, change.settings);
         put(&mut self.wake, change.wake);
+        put(&mut self.update, change.update);
         put(&mut self.needs, change.needs);
         put(&mut self.missions, change.missions);
         put(&mut self.views, change.views);
@@ -1481,6 +1508,7 @@ impl Home {
             recently_closed: new(&self.recently_closed, &next.recently_closed),
             settings: new(&self.settings, &next.settings),
             wake: new(&self.wake, &next.wake),
+            update: new(&self.update, &next.update),
             needs: new(&self.needs, &next.needs),
             missions: new(&self.missions, &next.missions),
             views: new(&self.views, &next.views),
@@ -1916,6 +1944,29 @@ mod tests {
             summary: "What happened.".into(),
             at: 3,
         }
+    }
+
+    #[test]
+    fn update_notices_travel_in_both_directions_without_a_feed_upgrade() {
+        // [screen.restart] An older service sends neither field.
+        let mut home = Home::empty();
+        let old = serde_json::to_value(&home).unwrap();
+        assert!(old.get("update").is_none());
+        for status in [
+            serde_json::json!({"available":{"version":"1.2.3","command":"vapor update"}}),
+            serde_json::json!({"installed":{"version":"1.2.3"}}),
+            serde_json::json!("quiet"),
+        ] {
+            let mut with = old.clone();
+            with["update"] = status.clone();
+            let next: Home = serde_json::from_value(with).unwrap();
+            let change = home.change_to(&next).expect("the update alone changed");
+            let json = serde_json::to_value(change).unwrap();
+            assert_eq!(json["update"], status);
+            home.apply(serde_json::from_value(json).unwrap()).unwrap();
+            assert!(home.change_to(&next).is_none());
+        }
+        assert!(serde_json::to_value(home).unwrap().get("update").is_none());
     }
 
     #[test]

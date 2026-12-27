@@ -1812,6 +1812,40 @@ fn wake_shortcuts_wait_for_the_service_and_match_the_pictures() {
     assert_eq!(change(&mut screen, 5_100, false), None);
 }
 
+// [screen.restart] [screen.widths] Updates never take focus or become requests.
+#[test]
+fn update_notices_yield_to_input_and_disappear_when_withdrawn() {
+    for width in [40, 60, 80, 120] {
+        let mut home = sample::quiet();
+        home.update = Update::Available {
+            version: "1.2.3".into(),
+            command: "vapor update".into(),
+        };
+        let mut screen = opened(home.clone(), true, width, 24);
+        let first = text(&mut screen);
+        assert!(first.contains("1.2.3 available"), "{width}: {first}");
+        assert!(screen.home.needs.is_empty());
+        screen.settle(10_001);
+        assert!(!text(&mut screen).contains("1.2.3"));
+        press(&mut screen, Code::Char('?'), 11_000);
+        let help = text(&mut screen);
+        assert!(help.contains("vapor update"), "{width}: {help}");
+        screen.daemon(all(sample::quiet()), 12_000);
+        assert!(!text(&mut screen).contains("1.2.3"));
+        press(&mut screen, Code::Esc, 13_000);
+        screen.daemon(all(home.clone()), 14_000);
+        press(&mut screen, Code::Char('x'), 15_000);
+        assert_eq!(draft(&screen), "x");
+        assert!(!text(&mut screen).contains("1.2.3"));
+        home.update = Update::Installed {
+            version: "1.2.3".into(),
+        };
+        screen.daemon(all(home), 16_000);
+        assert_eq!(draft(&screen), "x");
+        assert!(!text(&mut screen).contains("1.2.3"));
+    }
+}
+
 // [screen.tap] [screen.widths]
 #[test]
 fn help_pages_by_tap_without_closing_or_changing_the_draft() {

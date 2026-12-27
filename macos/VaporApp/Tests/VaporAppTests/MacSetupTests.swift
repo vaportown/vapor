@@ -7,6 +7,47 @@ import XCTest
 
 @MainActor
 final class MacSetupTests: XCTestCase {
+    // [update.signed] A downloaded update must have a way to finish without a manual quit.
+    func testMenuBarReceivesSparklesInstallHandler() async {
+        let delegate = VaporAppDelegate(openRexOnLaunch: false)
+        XCTAssertTrue(delegate.responds(to: NSSelectorFromString(
+            "updater:willInstallUpdateOnQuit:immediateInstallationBlock:")))
+    }
+
+    // [update.signed] Never interrupt the terminal, setup, or a change of preference.
+    func testIdleInstallWaitsAgainAfterActivityAndRunsOnce() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let update = IdleUpdate(defaults: defaults)
+        var installs = 0
+        update.schedule(version: "1.2.3", build: "17") { installs += 1 }
+        XCTAssertEqual(update.version, "1.2.3")
+        update.check(at: 0, idle: true)
+        update.check(at: 59, idle: false)
+        update.check(at: 60, idle: true)
+        update.check(at: 119, idle: true)
+        XCTAssertEqual(installs, 0)
+        update.check(at: 120, idle: true)
+        update.check(at: 240, idle: true)
+        XCTAssertEqual(installs, 1)
+        XCTAssertNil(update.version)
+        XCTAssertTrue(update.consumeRelaunch(build: "17"))
+        XCTAssertFalse(update.consumeRelaunch(build: "17"))
+        update.schedule(version: "1.2.4", build: "18") { installs += 1 }
+        update.cancel()
+        update.check(at: 300, idle: true)
+        update.check(at: 400, idle: true)
+        XCTAssertEqual(installs, 1)
+        XCTAssertFalse(update.consumeRelaunch(build: "18"))
+        update.schedule(version: "1.2.5", build: "19") { installs += 1 }
+        update.check(at: 500, idle: true)
+        update.check(at: 560, idle: true)
+        XCTAssertEqual(installs, 2)
+        XCTAssertFalse(update.consumeRelaunch(build: "20"))
+        XCTAssertFalse(update.consumeRelaunch(build: "19"))
+    }
+
     // [settings.first-run]
     func testOnlyAnExplicitInstallCanDownloadAndCancellationCanRetry() async {
         let app = URL(fileURLWithPath: "/Applications/Rex.app")
@@ -21,8 +62,10 @@ final class MacSetupTests: XCTestCase {
         }, proceed: { counts[2] += 1 })
         XCTAssertEqual(counts, [0, 0, 0])
         setup.start()
+        XCTAssertTrue(setup.inProgress)
         let first = setup.work
         setup.stop()
+        XCTAssertFalse(setup.inProgress)
         await first?.value
         XCTAssertEqual(setup.phase, .idle)
         XCTAssertEqual(counts[1...], [0, 0])
@@ -31,6 +74,7 @@ final class MacSetupTests: XCTestCase {
         setup.start()
         await setup.work?.value
         XCTAssertEqual(counts, [1, 1, 1])
+        XCTAssertFalse(setup.inProgress)
     }
 
     func testARejectedImageStopsBeforeLaunchAndRetryRechecksApplications() async {

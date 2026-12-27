@@ -481,6 +481,47 @@ fn an_open_screen_follows_another_build_of_the_same_version() {
     follows_installed_screen(&format!("{version}+r2"), version);
 }
 
+// [screen.restart] The copy in the app has no installer marker. Sparkle
+// replaces its directory while the old screen is connected to the daemon.
+#[test]
+fn an_app_update_reloads_the_bundled_screen_on_reconnect() {
+    let dir = tempfile::tempdir().unwrap();
+    let helpers = dir
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("Vapor.app/Contents/Helpers");
+    std::fs::create_dir_all(&helpers).unwrap();
+    let program = helpers.join("vapor");
+    let replacement = helpers.join("next");
+    for file in [&program, &replacement] {
+        vapor_test_support::write_executable(file, "#!/bin/sh\nexit 0\n", 0o755);
+    }
+    let app = AppScreen::at(&program).unwrap();
+    assert!(AppScreen::at(&replacement).is_none());
+    assert!(!app.replaced());
+    let (listener, at) = listener();
+    let (into, from) = channel();
+    let mut daemon = link(at);
+    daemon.installation = Some(ScreenInstall::App(app.clone()));
+    daemon.listen(into);
+    let (mut first, ..) = accept(&listener);
+    answer(&mut first, 200, &all());
+    assert!(is_all(next(&from)));
+    std::fs::rename(replacement, &program).unwrap();
+    drop(first);
+    offline(&from);
+    let (mut second, ..) = accept(&listener);
+    answer(&mut second, 200, &all());
+    assert_eq!(next(&from), FromDaemon::Restart);
+    assert!(app.replaced());
+    assert!(!AppScreen::at(&program).unwrap().replaced());
+
+    let unrelated = activate(&test_installation(dir.path()).layout, "99.0.0");
+    vapor_os::update::replace_with_symlink(&unrelated, &program).unwrap();
+    assert!(!app.replaced());
+}
+
 fn test_installation(dir: &Path) -> Installation {
     let version = env!("CARGO_PKG_VERSION");
     Installation {
@@ -508,7 +549,7 @@ fn follows_installed_screen(folder: &str, version: &str) {
     let (listener, at) = listener();
     let (into, from) = channel();
     let mut daemon = link(at);
-    daemon.installation = Some(install.clone());
+    daemon.installation = Some(ScreenInstall::Release(install.clone()));
     daemon.restarted = true;
     daemon.listen(into);
     let (mut first, ..) = accept(&listener);
@@ -577,7 +618,7 @@ fn a_quiet_feed_retries_a_failed_service_check_even_before_the_first_frame() {
     let (listener, at) = listener();
     let (into, from) = channel();
     let mut daemon = link(at);
-    daemon.installation = Some(install);
+    daemon.installation = Some(ScreenInstall::Release(install));
     daemon.restarted = true;
     daemon.listen(into);
     let (mut screen, ..) = accept(&listener);
