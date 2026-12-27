@@ -60,6 +60,111 @@ fn shepherd_mission_rolls_back_the_whole_start_if_the_effort_cannot_be_saved() {
     assert_eq!(start(&db, "ordinary").effort, None);
 }
 
+// [settings.first-run]
+#[test]
+fn default_shepherd_enables_reuses_pauses_and_resumes_without_duplicates() {
+    let db = store();
+    assert!(db.shepherd_missions().unwrap().is_empty());
+
+    // First enable creates one active Shepherd mission at low effort.
+    let (created, changed) = db
+        .enable_default_shepherd(
+            HOST,
+            "shepherd/home",
+            "/home/user",
+            vapor_proto::missions::SHEPHERD_BRIEF,
+            Shepherd::default(),
+            NOW,
+        )
+        .unwrap();
+    assert!(changed);
+    assert_eq!(created.status, Status::Active);
+    assert_eq!(created.effort, Some(Shepherd::EFFORT));
+    assert_eq!(created.every_secs, Some(Shepherd::default().every_secs));
+
+    // A second enable reuses the active mission without creating a duplicate.
+    let (same, changed) = db
+        .enable_default_shepherd(
+            HOST,
+            "shepherd/other",
+            "/other",
+            vapor_proto::missions::SHEPHERD_BRIEF,
+            Shepherd::default(),
+            NOW + 10,
+        )
+        .unwrap();
+    assert!(!changed);
+    assert_eq!(same.id, created.id);
+    assert_eq!(db.shepherd_missions().unwrap().len(), 1);
+
+    // Pausing preserves the mission; re-enabling resumes it with its original folder intact.
+    assert_eq!(db.pause_shepherd_missions(HOST, NOW + 20).unwrap(), 1);
+    assert_eq!(
+        db.mission_record(&created.id).unwrap().unwrap().status,
+        Status::Paused
+    );
+    let (resumed, changed) = db
+        .enable_default_shepherd(
+            HOST,
+            "shepherd/other",
+            "/other",
+            vapor_proto::missions::SHEPHERD_BRIEF,
+            Shepherd::default(),
+            NOW + 30,
+        )
+        .unwrap();
+    assert!(changed);
+    assert_eq!(resumed.id, created.id);
+    assert_eq!(resumed.folder, "/home/user");
+    assert_eq!(resumed.status, Status::Active);
+
+    // Archiving then enabling reopens the home Shepherd mission cleanly.
+    db.set_mission(HOST, &created.id, MissionAct::Archive, NOW + 40)
+        .unwrap();
+    let (reopened, changed) = db
+        .enable_default_shepherd(
+            HOST,
+            "shepherd/home",
+            "/home/user",
+            vapor_proto::missions::SHEPHERD_BRIEF,
+            Shepherd::default(),
+            NOW + 50,
+        )
+        .unwrap();
+    assert!(changed);
+    assert_eq!(reopened.id, created.id);
+    assert_eq!(reopened.status, Status::Active);
+
+    // Worker report tracking distinguishes logged results/problems from silent notes.
+    db.add_to_mission(
+        &created.id,
+        &NewEntry {
+            author: Author::Worker,
+            kind: EntryKind::Note,
+            text: "Started.".into(),
+            session: Some("w-note-only".into()),
+            key: None,
+        },
+        NOW + 60,
+    )
+    .unwrap();
+    db.add_to_mission(
+        &created.id,
+        &NewEntry {
+            author: Author::Worker,
+            kind: EntryKind::Result,
+            text: "Healthy.".into(),
+            session: Some("w-reported".into()),
+            key: None,
+        },
+        NOW + 61,
+    )
+    .unwrap();
+    let reported = db.mission_workers_with_report().unwrap();
+    assert!(reported.contains("w-reported"));
+    assert!(!reported.contains("w-note-only"));
+}
+
 fn line(author: Author, kind: EntryKind, text: &str) -> NewEntry {
     NewEntry {
         author,

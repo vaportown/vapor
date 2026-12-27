@@ -35,6 +35,7 @@ mod session_approval;
 mod settings;
 mod shared_pass;
 pub mod shepherd;
+mod shepherd_sweep;
 mod signins;
 mod summary_writer;
 

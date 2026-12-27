@@ -18,6 +18,7 @@ pub mod selection_effects;
 pub mod session_approval;
 pub mod session_input;
 pub mod settings;
+pub mod shepherd_sweep;
 pub mod views;
 
 pub use messaging_shepherd::{
