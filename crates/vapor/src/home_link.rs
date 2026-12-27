@@ -616,9 +616,12 @@ fn home_observation(request: &HomeRequest, reply: &HomeReply) -> Option<Event> {
             ..
         } => Feature::HomeSwitch,
         HomeRequest::Login { .. } => Feature::HomeLogin,
-        HomeRequest::SetWake { .. } | HomeRequest::SetDefault { .. } | HomeRequest::Set { .. } => {
-            Feature::HomeSettings
-        }
+        HomeRequest::SetWake { .. }
+        | HomeRequest::SetDefault { .. }
+        | HomeRequest::Set { .. }
+        | HomeRequest::DiskWatch {
+            action: wire::DiskAction::Watch { .. } | wire::DiskAction::Pause,
+        } => Feature::HomeSettings,
         HomeRequest::View { edit: Some(_), .. } => Feature::HomeView,
         HomeRequest::Open { .. } => Feature::HomeOpen,
         HomeRequest::Input { .. }
@@ -628,7 +631,9 @@ fn home_observation(request: &HomeRequest, reply: &HomeReply) -> Option<Event> {
         | HomeRequest::ShowNeed { .. }
         | HomeRequest::Show { .. }
         | HomeRequest::Later { .. }
-        | HomeRequest::DiskWatch { .. } => return None,
+        | HomeRequest::DiskWatch {
+            action: wire::DiskAction::Status,
+        } => return None,
     };
     let code = match reply {
         HomeReply::Refused {

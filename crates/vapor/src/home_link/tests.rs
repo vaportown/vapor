@@ -1033,6 +1033,29 @@ fn home_observations_count_project_launches_without_checkout_details() {
 }
 
 #[test]
+fn disk_watch_changes_are_settings_but_status_is_silent() {
+    let observe = |action| home_observation(&HomeRequest::DiskWatch { action }, &HomeReply::Done);
+    for action in [
+        wire::DiskAction::Watch {
+            directory: "/private/example".into(),
+            reserve_bytes: 1,
+            recover_bytes: 2,
+        },
+        wire::DiskAction::Pause,
+    ] {
+        assert_eq!(
+            observe(action),
+            Some(Event::FeatureUsed(
+                Feature::HomeSettings,
+                ResultCode::Ok,
+                None
+            ))
+        );
+    }
+    assert_eq!(observe(wire::DiskAction::Status), None);
+}
+
+#[test]
 fn home_observations_hide_request_and_reply_content_and_skip_live_queries() {
     let request = HomeRequest::Open {
         session: "private".into(),

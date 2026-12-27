@@ -30,6 +30,20 @@ enum DesktopFeature: String, CaseIterable, Sendable {
 final class DesktopTelemetry {
     enum Command: Equatable, Sendable {
         case notice, acknowledge, disable, record(DesktopFeature)
+        case target(UInt64), ready(UInt64), abortUpdate
+
+        private static func number(_ value: String?) -> UInt64? {
+            guard let value, let number = UInt64(value), number > 0, String(number) == value else { return nil }
+            return number
+        }
+
+        static func installing(build: String) -> Self {
+            number(build).map(Self.target) ?? .record(.updateInstalling)
+        }
+
+        static func connected(build: String?) -> Self {
+            return number(build).map(Self.ready) ?? .record(.serviceReady)
+        }
 
         var arguments: [String] {
             switch self {
@@ -37,6 +51,9 @@ final class DesktopTelemetry {
             case .acknowledge: return ["telemetry", "acknowledge-mac"]
             case .disable: return ["telemetry", "disable"]
             case .record(let feature): return ["telemetry", "record-mac", feature.rawValue]
+            case .target(let build): return Self.record(.updateInstalling).arguments + [String(build)]
+            case .ready(let build): return Self.record(.serviceReady).arguments + [String(build)]
+            case .abortUpdate: return ["telemetry", "abort-mac-update"]
             }
         }
     }
@@ -90,12 +107,30 @@ final class DesktopTelemetry {
     }
 
     func record(_ feature: DesktopFeature) {
-        guard canRecord else { return }
         if feature == .serviceReady {
-            guard !serviceReady else { return }
-            serviceReady = true
+            connected(build: nil)
+        } else {
+            send(.record(feature))
         }
-        Task { [invoke] in _ = await invoke(.record(feature)) }
+    }
+
+    func connected(build: String?) {
+        guard canRecord, !serviceReady else { return }
+        serviceReady = true
+        send(.connected(build: build))
+    }
+
+    func installing(build: String) {
+        send(.installing(build: build))
+    }
+
+    func abortUpdate() {
+        send(.abortUpdate)
+    }
+
+    private func send(_ command: Command) {
+        guard canRecord else { return }
+        Task { [invoke] in _ = await invoke(command) }
     }
 
     private static let queue = DispatchQueue(label: "town.vapor.app.telemetry", qos: .utility)

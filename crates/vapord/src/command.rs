@@ -403,7 +403,6 @@ async fn run(mut cfg: CliConfig) -> Result<bool, String> {
     let prober = (probe_interval_secs > 0)
         .then(|| state.spawn_prober(Duration::from_secs(probe_interval_secs)));
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let telemetry_sender = crate::telemetry::spawn_flusher(shutdown_rx.clone());
 
     let mut server_handles = Vec::new();
 
@@ -453,6 +452,8 @@ async fn run(mut cfg: CliConfig) -> Result<bool, String> {
             ));
         }
     }
+    let telemetry_sender =
+        crate::telemetry::spawn_flusher(shutdown_rx.clone(), !server_handles.is_empty());
     let restart = Arc::new(tokio::sync::Notify::new());
     let updates = crate::update::spawn(state.clone(), restart.clone(), shutdown_rx.clone());
     let restarting = tokio::select! {
