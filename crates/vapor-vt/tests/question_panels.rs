@@ -336,6 +336,46 @@ fn a_placeholder_at_the_end_of_a_freeform_draft_is_private() {
     }
 }
 
+// [queue.unsure] Pane projection removes the terminal coordinates
+// needed to distinguish pasted answers from Codex's own controls.
+#[test]
+fn a_split_editor_never_offers_its_draft_to_home_or_ranking() {
+    let editor = ["", "", "", "", "", "›", "", "  GPT-6 high · ~"];
+    for draft in ["  › 1. Draft", "  Type your answer"] {
+        let question = [
+            "• Queued follow-up inputs",
+            "",
+            "  Private title?",
+            "",
+            draft,
+            if draft.contains("Draft") {
+                "    2. Other"
+            } else {
+                ""
+            },
+            "",
+            "  enter submit ⌃] skip ⇧→ main prompt",
+        ];
+        for (left, right) in [(&editor, &question), (&question, &editor)] {
+            let mut screen = VtScreen::new(12, 160, 0);
+            for (l, r) in left.iter().zip(right) {
+                let line =
+                    format!("{l:76}│{r}\r\n").replace("enter submit", "\x1b[1menter\x1b[m submit");
+                screen.feed(line.as_bytes());
+            }
+            let q = vapor_vt::question::read_live_question(
+                ProviderKind::Codex,
+                &screen,
+                &screen.visible_lines(),
+            )
+            .unwrap();
+            assert!(q.control == Control::Preview && q.body.is_empty());
+            assert!(q.freeform_editor() && !q.drawn_choice);
+            assert!(!q.original.contains("Draft") && !q.original.contains("Private title"));
+        }
+    }
+}
+
 // [queue.changed] A bold pointer above the current panel cannot
 // change how the editor verifies its echo, or endorse a menu paste.
 #[test]

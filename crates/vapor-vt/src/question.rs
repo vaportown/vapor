@@ -40,7 +40,8 @@ impl Question {
                 self.control,
                 Control::Text | Control::Recover(Recovery::ClearLine)
             ) || (self.control == Control::Recover(Recovery::Expand)
-                && self.body.lines().next() == Some("Type your answer")))
+                && self.body.lines().next() == Some("Type your answer"))
+                || (self.control == Control::Preview && self.body.is_empty()))
     }
 
     /// An arrow to a private write-in would select a draft the person
@@ -915,6 +916,15 @@ fn read_inner(
                 return None;
             };
             q.control = Control::Preview;
+            if q.kind == Kind::Async {
+                // [queue.unsure] The projected rows have lost the ink
+                // and coordinates that identify a client's selection.
+                // Even preview text goes to Home and the local reader.
+                q.original =
+                    "Codex has a question in a split view. Waiting for one active editor.".into();
+                q.body.clear();
+                q.private.clear();
+            }
             return Some(q);
         }
         if let Some(count) = codex_screen::queued_count(lines) {
