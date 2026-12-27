@@ -142,7 +142,7 @@ impl VaporStore {
                 host,
                 IMPORT_WARNING,
                 "Mission managers and new workers are waiting".into(),
-                "Vapor couldn't import saved missions. Your data is intact. \
+                "Vapor couldn't import saved missions. Nothing is lost. \
                  Open sessions stay open. Vapor will keep trying once a minute."
                     .into(),
                 now,
