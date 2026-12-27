@@ -1032,12 +1032,36 @@ impl Folders {
         }
     }
 
+    pub(crate) fn tap(&mut self, tap: &Tap, cell: u16, cx: &Cx) -> bool {
+        let Some(place) = tap.0.strip_prefix("folder ") else {
+            return false;
+        };
+        self.pending = None;
+        self.field
+            .tap(&Tap(place.into()), cell, &Cx { rows: 1, ..*cx })
+    }
+
+    pub(crate) fn focus_input(&mut self) {
+        self.pending = None;
+        self.field.move_to_end();
+    }
+
     pub(crate) fn field_lines(&self, cx: &Cx) -> Vec<Line> {
         let one = Cx { rows: 1, ..*cx };
         let mut lines = self.field.lines("folder", "Find or type a folder", &one);
         for line in &mut lines {
-            // The prompt's field would take this tap for its own.
-            line.tap = None;
+            // Namespace taps so the prompt's own field doesn't claim them.
+            let pieces = line.left.iter_mut().filter_map(|piece| match piece {
+                Piece::Text { tap, .. } => tap.as_mut(),
+                Piece::Bar { .. }
+                | Piece::Curve(_)
+                | Piece::Mark(_)
+                | Piece::Switch { .. }
+                | Piece::Keycap(_) => None,
+            });
+            for tap in line.tap.iter_mut().chain(pieces) {
+                tap.0 = format!("folder {}", tap.0);
+            }
         }
         lines
     }

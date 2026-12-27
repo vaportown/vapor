@@ -1568,6 +1568,32 @@ async fn a_start_that_rex_never_answered_goes_on_with_the_next_connection() {
 }
 
 #[tokio::test]
+async fn sweep_panes_settles_a_start_whose_wrapper_outlived_the_timeout() {
+    let fake = FakeRex::new();
+    let state = daemon(&fake).await;
+    let rex = fake.serve(groups(), willing);
+    until(&state, Rex::Connected).await;
+    let home = state.effective_home_dir();
+    let mut row = record(&state, "slow".into(), session("slow", "Fix the build")).unwrap();
+    row.rex_session = "s-1".into();
+    row.rex_block = Some("b-2".into());
+    let at = row.updated_at_secs + STARTING.as_secs() + 1;
+    state.hold_tasks().upsert(row);
+    let running = mission_receipts::hold(&home, "slow", "slow", 1)
+        .unwrap()
+        .unwrap();
+    settle_timeout(&state, "slow", None).await;
+    state.sweep_panes(at).await;
+    assert!(starting(&state.get_task("slow").unwrap()));
+    // A concurrent fork can briefly hold a copy of this descriptor.
+    running.unlock().unwrap();
+    // The wrapper died without ever registering. No PID went to the normal reaper.
+    state.sweep_panes(at + 30).await;
+    assert_eq!(state.get_task("slow").unwrap().state, TaskState::Failed);
+    assert!(rex.lock().unwrap().is_empty(), "leave the error readable");
+}
+
+#[tokio::test]
 async fn a_timeout_waiting_for_the_lock_cannot_stop_a_new_opening() {
     let fake = FakeRex::new();
     let state = daemon(&fake).await;

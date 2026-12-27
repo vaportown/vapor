@@ -39,7 +39,7 @@ use vapor_store::missions::{Managed, MissionStep, NewEntry, NewNotice, NewQuesti
 const LOG: usize = 40;
 /// How many managers think at the same time.
 const THINKERS: usize = 3;
-/// How often Vapor looks for worktrees that nobody needs.
+/// How often Vapor looks for expired start records and unused worktrees.
 const TIDY: Duration = Duration::from_secs(600);
 /// A program that still runs this long after its client ended won't end by itself.
 const ENDING: Secs = 120;
@@ -57,6 +57,9 @@ pub(super) enum Task {
         /// The folder and the decision that allowed this worker to start.
         folder: (String, Folder),
     },
+    /// Read Field in a background task. A large worktree must not stall
+    /// the scheduler when the screen needs a refresh.
+    InspectChecks(String),
     /// Runs a turn of the manager.
     Think {
         mission: String,
@@ -100,6 +103,7 @@ impl Task {
     /// Two tasks with the same key never run at the same time.
     pub(super) fn key(&self) -> String {
         match self {
+            Self::InspectChecks(mission) => format!("{mission}/checks"),
             Self::Clear(session) => format!("close/{session}"),
             Self::Tidy => "tidy".into(),
             Self::Think { mission, turn, .. } => format!("{mission}/turn/{turn}"),
@@ -133,8 +137,8 @@ pub(super) struct Desk {
     /// When Vapor last looked for worktrees to remove.
     tidied: Mutex<Option<Duration>>,
     copying: Mutex<()>,
-    /// The panes of lost workers that Vapor has cleared. The person uses one that stayed.
-    cleared: Mutex<HashSet<String>>,
+    /// The last shell cleanup attempted for each worker the manager remembers.
+    cleared: Mutex<BTreeMap<String, String>>,
     /// The sessions of missions that were just archived. One whose client ended by itself left
     /// its pane.
     leavings: Mutex<Vec<String>>,
@@ -149,6 +153,7 @@ struct Known {
     managed: Managed,
     manager: Manager,
     seen: Seen,
+    fence: Option<vapor_store::verification::Fence>,
 }
 
 impl Known {
@@ -167,7 +172,6 @@ impl Desk {
     pub(super) fn new(state: DaemonState, hands: Arc<dyn Hands>) -> Self {
         // A daemon that stopped in the middle of a turn left its folder.
         let _ = std::fs::remove_dir_all(folder_of(&state).join("turns"));
-        let _ = mission_receipts::sweep(&state.effective_home_dir(), STARTS);
         Self {
             state,
             hands,
@@ -198,7 +202,7 @@ impl Desk {
         });
         for managed in all {
             let id = &managed.mission.id;
-            let rests = |_| !self.changes(id, clock, |view| view.plan());
+            let rests = |_| !self.changes(id, clock, false, |view| view.plan());
             if !(0..ROUNDS).any(rests) {
                 eprintln!("vapord: mission {id} doesn't come to rest");
             }
@@ -208,13 +212,20 @@ impl Desk {
         let mut sessions = Vec::new();
         let mut problems = BTreeMap::new();
         for managed in db.managed_with_problems(&mut problems)? {
-            let known = match self.try_know(managed, clock) {
+            let mut known = match self.try_know(managed, clock) {
                 Ok(known) => known,
                 Err((id, why)) => {
                     problems.insert(id, why.into());
                     continue;
                 }
             };
+            if self
+                .state
+                .mission_memory()
+                .checks_due(&mut known.managed.mission, clock.now)
+            {
+                tasks.push(Task::InspectChecks(known.managed.mission.id.clone()));
+            }
             self.tell_chat(&known, clock);
             sessions.extend(known.seen.sessions.keys().cloned());
             let mission = &known.managed.mission.id;
@@ -236,6 +247,7 @@ impl Desk {
         }
         tasks.extend(lock(&self.leavings).drain(..).map(Task::Clear));
         lock(&self.eyes).keep(&sessions);
+        lock(&self.cleared).retain(|session, _| sessions.contains(session));
         let mut turns = lock(&self.turns);
         let mut thinkers = turns.iter().filter(|r| r.begun).count();
         let most = if self.state.mission_memory().held() {
@@ -274,7 +286,11 @@ impl Desk {
         over.filter_map(|worker| {
             let session = worker.session.clone()?;
             let pane = self.hands.left(&session)?;
-            cleared.insert(pane).then_some(Task::Clear(session))
+            if cleared.get(&session) == Some(&pane) {
+                return None;
+            }
+            cleared.insert(session.clone(), pane);
+            Some(Task::Clear(session))
         })
         .collect()
     }
@@ -326,7 +342,13 @@ impl Desk {
     }
 
     /// Changes a mission by a rule. Says whether anything changed.
-    fn changes(&self, id: &str, clock: Clock, rule: impl Fn(View<'_>) -> Option<Step>) -> bool {
+    fn changes(
+        &self,
+        id: &str,
+        clock: Clock,
+        claims_done: bool,
+        rule: impl Fn(View<'_>) -> Option<Step>,
+    ) -> bool {
         // Somebody else may change the mission between the read and the write.
         for _ in 0..ROUNDS {
             let managed = self.db().and_then(|db| db.managed_mission(id));
@@ -334,9 +356,31 @@ impl Desk {
                 let Some(managed) = managed else {
                     return Ok(None);
                 };
-                let Some(known) = self.know(managed, clock) else {
+                let Some(mut known) = self.know(managed, clock) else {
                     return Ok(None);
                 };
+                // [missions.turn] Re-evaluate on every write retry, on restart,
+                // and when a worker leaves after the manager answered.
+                let mission = &mut known.managed.mission;
+                if mission.checks.is_some()
+                    && (claims_done || (mission.done && mission.status == Status::Active))
+                {
+                    let memory = self.state.mission_memory();
+                    if !claims_done {
+                        // A quiet sweep can skip Git. A cached result may only
+                        // skip a no-op, never authorize a step.
+                        memory.show_checks(mission);
+                        if rule(known.view(clock)).is_none() {
+                            return Ok(None);
+                        }
+                    }
+                    known.fence = memory.refresh_checks(
+                        &self.state,
+                        &self.db()?,
+                        &mut known.managed.mission,
+                        clock.now,
+                    );
+                }
                 let Some(step) = rule(known.view(clock)) else {
                     return Ok(None);
                 };
@@ -362,7 +406,7 @@ impl Desk {
         let host = &self.state.host_id().0;
         let step = stored(mission, step);
         let db = self.db()?;
-        let write = || db.step_mission(host, &step, clock.now);
+        let write = || db.step_mission_with_checks(host, &step, clock.now, known.fence.as_ref());
         let saved = if step.status == mission.status {
             write()?
         } else {
@@ -457,6 +501,7 @@ impl Desk {
             managed,
             manager,
             seen,
+            fence: None,
         })
     }
 
@@ -565,11 +610,26 @@ impl Desk {
 
     pub(super) fn carry_out(&self, task: &Task, clock: Clock) -> News {
         match task {
+            Task::InspectChecks(id) => {
+                let Ok(db) = self.db() else {
+                    return News::Again;
+                };
+                if let Ok(Some(mut mission)) = db.mission_record(id) {
+                    self.state.mission_memory().refresh_checks(
+                        &self.state,
+                        &db,
+                        &mut mission,
+                        clock.now,
+                    );
+                }
+                News::Nothing
+            }
             Task::Clear(session) => {
                 self.hands.clear(session);
                 News::Nothing
             }
             Task::Tidy => {
+                let _ = mission_receipts::sweep(&self.state.effective_home_dir(), STARTS);
                 self.tidy(clock.now);
                 News::Nothing
             }
@@ -908,8 +968,14 @@ impl Desk {
         clock: Clock,
         stop: &AtomicBool,
     ) -> Result<Option<Call>, String> {
-        let (mission, manager) = (&known.managed.mission, &known.manager);
         let db = self.db()?;
+        self.state.mission_memory().refresh_checks(
+            &self.state,
+            &db,
+            &mut known.managed.mission,
+            clock.now,
+        );
+        let (mission, manager) = (&known.managed.mission, &known.manager);
         let home = self.state.effective_home_dir();
 
         let folder = Path::new(&mission.folder);
@@ -1006,7 +1072,7 @@ impl Desk {
         match news {
             News::Nothing | News::Again => {}
             News::Pane { mission, key, pane } => {
-                self.changes(&mission, clock, |view| {
+                self.changes(&mission, clock, false, |view| {
                     let mut step = view.opened(&key, pane.clone())?;
                     // The list and the next turn should see the effort the worker
                     // got, even if its instructions left the level open.
@@ -1041,13 +1107,15 @@ impl Desk {
                     if outcome == Outcome::Limit {
                         self.limit(&mission, turn);
                     }
-                    let saved =
-                        self.changes(&mission, clock, |view| checked(view, turn, outcome.clone()));
+                    let claims_done = matches!(&outcome, Outcome::Answer(answer, _) if answer.done);
+                    let saved = self.changes(&mission, clock, claims_done, |view| {
+                        checked(view, turn, outcome.clone())
+                    });
                     if !saved {
                         // A rejected step rolls back every action. Count the
                         // attempt without reusing anything from that answer.
                         // ended checks that this is still the same turn.
-                        self.changes(&mission, clock, |view| {
+                        self.changes(&mission, clock, false, |view| {
                             let why = "Vapor couldn't save the manager's turn.";
                             view.ended(turn, Outcome::Failed(why.into()))
                         });

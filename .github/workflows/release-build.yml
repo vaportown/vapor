@@ -131,6 +131,15 @@ jobs:
             "$prefix/vapor" "$prefix/vapord" "$prefix/vapor-plugin-host" \
             "$prefix/$helper" "$prefix/LICENSE" "$prefix/README.md" "$prefix/SOURCE_COMMIT"
 
+      - name: Verify the Mac app with this archive’s runtime
+        if: endsWith(matrix.target, '-apple-darwin')
+        env:
+          TAG: ${{ steps.tag.outputs.value }}
+        run: |
+          VAPOR_MAC_BUILD=1 VAPOR_MAC_RUNTIME="$PWD/dist/vapor-$TAG-$TARGET" bash scripts/build-mac-app.sh
+          python3 -I scripts/test-mac-app-install.py target/Vapor.app --bundled --distribution
+          target/Vapor.app/Contents/MacOS/Vapor --self-test
+
       - name: Time the screen and check SQLite allocation on static Linux
         if: endsWith(matrix.target, '-musl')
         run: bash scripts/check-static-perf.sh "$TARGET"

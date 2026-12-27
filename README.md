@@ -2,7 +2,7 @@
 
 Run Claude Code, Codex, Antigravity, and OpenCode from one prompt. Vapor starts each agent in its own [Rex](https://www.superlogical.com/rex) pane, shows which ones need an answer, and says when your usage will run out.
 
-[Install Vapor](#install) with one coding client. [Try a first session](#start-a-session) or [build from source](#build-from-source).
+[Install Vapor](#install) with one coding client. See the [Vapor documentation](https://vapor.town/docs) for each tool. [Try a first session](#start-a-session) or [build from source](#build-from-source).
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="docs/images/screen-light.png">
@@ -160,13 +160,26 @@ Run `vapor guide` for [the instructions available inside a session](docs/agents.
 
 ### Share a decision between agents
 
-Look up a file before a second agent edits it. [Vapor Field](docs/field.md) shows the work in progress, the current decision, and any session chapters that explain it.
+Look up a file before a second agent edits it. [Vapor Field](https://vapor.town/field) shows the work in progress, the current decision, and any session chapters that explain it.
 
 ```sh
+vapor field ask "When should uploads retry?"
 vapor field find --file src/upload.rs
 ```
 
-Git worktrees share one board on this computer. For a board without Rex or a running Vapor service, [install the standalone command](docs/field.md#use-field-on-its-own).
+To [replay a project check](docs/field.md#replay-a-project-check), run `vapor field checks` in this repository. Review the example that failed, the control, and the exact test names. You can [require these tests on a mission](docs/missions.md) before it finishes.
+
+Git worktrees share one board on this computer. Check suggestions against your branch. Commit rules that other clones need. For a board without Rex or a running Vapor service, [install the standalone command](docs/field.md#use-field-on-its-own).
+
+### Queue builds on a busy Mac
+
+[Vapor Grid](https://vapor.town/grid) queues jobs across terminals. On an Apple silicon Mac, [install Grid separately](https://github.com/vaportown/vapor-grid) and check the queue before launching another build.
+
+```sh
+vapor-grid status
+```
+
+With Vapor built from this source, use `vapor grid status` or `vapor grid run -- cargo test`. Grid uses this Mac by default. [Configure a trusted Mac](https://vapor.town/docs/grid) to run eligible checks over SSH when this one is busy.
 
 ## Update
 

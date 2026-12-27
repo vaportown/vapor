@@ -202,6 +202,12 @@ impl Field {
         self.at
     }
 
+    /// Puts the cursor after the last letter.
+    pub fn move_to_end(&mut self) {
+        self.at = self.all.text.len();
+        self.column = None;
+    }
+
     /// Another number after each change that isn't an undo.
     pub(crate) fn changes(&self) -> u64 {
         self.changes

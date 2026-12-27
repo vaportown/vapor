@@ -147,16 +147,39 @@ fn exit_key(session: &SessionId, pid: u32) -> String {
     format!("exit-{pid}-{}", crate::rex_recovery::reference(session))
 }
 
-/// Leave only the exit code when the daemon couldn't confirm the final report.
-/// No lock or flush is needed: the daemon reads it after this process exits.
+/// Leave the exit code when the daemon couldn't confirm the final report.
 pub fn record_exit(home: &Path, session: &SessionId, pid: u32, code: i32) -> io::Result<()> {
+    write_exit(home, session, pid, &format!("exit {code}\n"))
+}
+
+const WORKSPACE_TIMEOUT: &str = "exit 1 codex-workspace-timeout\n";
+
+/// Save the cause before reporting the exit. The fallback uses Create::New too,
+/// so a lost reply cannot replace the cause with a bare exit code.
+pub fn record_workspace_timeout(home: &Path, session: &SessionId, pid: u32) -> io::Result<()> {
+    write_exit(home, session, pid, WORKSPACE_TIMEOUT)
+}
+
+fn write_exit(home: &Path, session: &SessionId, pid: u32, mark: &str) -> io::Result<()> {
     let receipt = path(home, &exit_key(session, pid))?;
     private_file::create_dir(&starts(home), true)?;
-    private_file::open(&receipt, Create::New)?.write_all(format!("exit {code}\n").as_bytes())
+    private_file::open(&receipt, Create::New)?.write_all(mark.as_bytes())
 }
 
 /// A partial write must never turn a failed exit into a successful one.
 pub fn exit_code(home: &Path, session: &SessionId, pid: u32) -> Option<i32> {
+    let mark = read_exit(home, session, pid)?;
+    if mark == WORKSPACE_TIMEOUT {
+        return Some(1);
+    }
+    mark.strip_prefix("exit ")?.strip_suffix('\n')?.parse().ok()
+}
+
+pub fn workspace_timed_out(home: &Path, session: &SessionId, pid: u32) -> bool {
+    read_exit(home, session, pid).as_deref() == Some(WORKSPACE_TIMEOUT)
+}
+
+fn read_exit(home: &Path, session: &SessionId, pid: u32) -> Option<String> {
     let receipt = path(home, &exit_key(session, pid)).ok()?;
     let file = private_file::open_regular(&receipt).ok()?;
     if !private_file::owned_private_regular(&file).ok()? {
@@ -164,7 +187,7 @@ pub fn exit_code(home: &Path, session: &SessionId, pid: u32) -> Option<i32> {
     }
     let mut mark = String::new();
     file.take(LONGEST).read_to_string(&mut mark).ok()?;
-    mark.strip_prefix("exit ")?.strip_suffix('\n')?.parse().ok()
+    Some(mark)
 }
 
 /// Closing the file would release it too, but not at once: a program that the daemon starts
@@ -175,18 +198,32 @@ fn release(file: &File) -> io::Result<()> {
 
 /// Removes what sessions left here that nobody has started for `age`.
 pub fn sweep(home: &Path, age: Duration) -> io::Result<()> {
-    for entry in fs::read_dir(starts(home))? {
-        let entry = entry?;
-        let old = entry.metadata()?.modified()?.elapsed().unwrap_or_default() >= age;
-        if old
-            && let Some(session) = entry.file_name().to_str()
+    let old = |info: &fs::Metadata| -> io::Result<bool> {
+        Ok(info.modified()?.elapsed().unwrap_or_default() >= age)
+    };
+    let clean = |entry: fs::DirEntry| {
+        if let Some(session) = entry.file_name().to_str()
+            && path(home, session).is_ok()
+            && let Some(info) = private_file::owned_single_file(&entry.path())?
+            && old(&info)?
             && let Some((file, _)) = locked(home, session)?
         {
-            fs::remove_file(entry.path())?;
+            // A reopen can write a fresh claim between the scan and the lock.
+            if old(&file.metadata()?)? {
+                fs::remove_file(entry.path())?;
+            }
             release(&file)?;
         }
+        Ok(())
+    };
+    // An unreadable entry must not keep every later session's record.
+    let mut result = Ok(());
+    for entry in fs::read_dir(starts(home))? {
+        if let Err(error) = entry.and_then(clean) {
+            result = Err(error);
+        }
     }
-    Ok(())
+    result
 }
 
 fn starts(home: &Path) -> PathBuf {
@@ -233,11 +270,21 @@ fn open(home: &Path, session: &str) -> io::Result<File> {
 
 /// The session's file and what it holds, or nothing while another process has it.
 fn locked(home: &Path, session: &str) -> io::Result<Option<(File, String)>> {
-    let mut file = open(home, session)?;
+    lock_opened(home, session, open(home, session)?)
+}
+
+fn lock_opened(home: &Path, session: &str, mut file: File) -> io::Result<Option<(File, String)>> {
     match file.try_lock() {
         Ok(()) => {}
         Err(TryLockError::WouldBlock) => return Ok(None),
         Err(TryLockError::Error(error)) => return Err(error),
+    }
+    // A sweep can unlink a file between open and try_lock. A claim on the
+    // unlinked file would let another wrapper start under the same name.
+    if let Some(id) = private_file::file_identity(&file.metadata()?)
+        && private_file::file_identity(&fs::symlink_metadata(path(home, session)?)?) != Some(id)
+    {
+        return Err(ErrorKind::NotFound.into());
     }
     let mut mark = String::new();
     (&mut file).take(LONGEST).read_to_string(&mut mark)?;
@@ -256,6 +303,30 @@ mod tests {
 
     fn temporary(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("vapor-{name}-{:032x}", rand::random::<u128>()))
+    }
+
+    #[test]
+    fn a_codex_workspace_timeout_is_a_failed_exit_even_after_an_outage() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let session = SessionId::new(12, 100);
+        let receipt = path(home, &exit_key(&session, 12)).unwrap();
+        record_exit(home, &session, 12, 1).unwrap();
+        for mark in [
+            "exit 1 codex-workspace-timeout",
+            "exit 0 codex-workspace-timeout\n",
+        ] {
+            fs::write(&receipt, mark).unwrap();
+            assert_eq!(exit_code(home, &session, 12), None);
+            assert!(!workspace_timed_out(home, &session, 12));
+        }
+        fs::remove_file(receipt).unwrap();
+        record_workspace_timeout(home, &session, 12).unwrap();
+        assert!(record_exit(home, &session, 12, 1).is_err());
+        assert!(workspace_timed_out(home, &session, 12));
+        assert_eq!(exit_code(home, &session, 12), Some(1));
+        assert_eq!(exit_code(home, &session, 13), None);
+        assert!(!workspace_timed_out(home, &session, 13));
     }
 
     #[test]
@@ -377,6 +448,34 @@ mod tests {
             assert!(!fence(&home, bad), "{bad:?}");
         }
         assert!(!home.exists());
+    }
+
+    #[test]
+    fn a_wrapper_cannot_claim_a_receipt_removed_between_open_and_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let old = open(home, "one").unwrap();
+        sweep(home, Duration::ZERO).unwrap();
+        let _next = hold(home, "one", "one", 42).unwrap().unwrap();
+        assert!(lock_opened(home, "one", old).is_err());
+        assert!(holds(home, "one", 42));
+    }
+
+    #[test]
+    fn sweep_skips_unrelated_entries_and_files_with_another_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        prepare(home, "ended").unwrap();
+        prepare(home, "other").unwrap();
+        let dir = starts(home);
+        fs::hard_link(dir.join("other"), dir.join("alias")).unwrap();
+        fs::create_dir(dir.join("directory")).unwrap();
+        fs::write(dir.join(".tool"), "").unwrap();
+        sweep(home, Duration::ZERO).unwrap();
+        assert!(!dir.join("ended").exists());
+        for name in ["other", "alias", "directory", ".tool"] {
+            assert!(dir.join(name).exists(), "{name}");
+        }
     }
 
     #[test]

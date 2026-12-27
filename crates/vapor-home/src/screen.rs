@@ -18,7 +18,7 @@ use crate::view::{
     CHOICE, Code, Cx, Did, Foot, Form, From, HEAD, Head, Key, LIST, Line, Part, Piece, Then, Tiles,
     Tone, Which, cut, wrap,
 };
-use crate::{first_run, missions, prompt, queue, sessions, usage};
+use crate::{controls, first_run, missions, prompt, queue, sessions, usage};
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use vapor_proto::home::{
@@ -522,8 +522,11 @@ impl Screen {
         let live = std::mem::take(&mut self.home.live);
         let mut home = self.known.then(|| self.home.clone());
         (self.home.recent, self.home.live) = (recent, live);
-        // So does a command that a client wants to run, because it can hold a password. The
-        // line of the session that waits may say it, too. The daemon sends both again.
+        if let Some(home) = &mut home {
+            // Only a live feed can say which requests the service holds.
+            home.wake = Default::default();
+        }
+        // A command can hold a password. The line of the session that waits may say it, too.
         for need in home.iter_mut().flat_map(|home| &mut home.needs) {
             if need.kind == NeedKind::Permission {
                 (need.text, need.detail) = (String::new(), None);
@@ -1154,8 +1157,30 @@ impl Screen {
             return;
         }
         if self.foot_rows > 1 {
-            let (which, rule) =
-                hidden.map_or((Which::Prompt, Line::blank()), |l| (Which::Queue, l));
+            let reserved = hidden.as_ref().map_or(0, |count| {
+                count.right.iter().map(Piece::width).sum::<usize>() + 3
+            });
+            let room = margins.rule().len().saturating_sub(reserved) as u16;
+            let detail =
+                self.open.is_some() || self.board || self.help.is_some() || self.tab == Some(which);
+            let controls = if detail {
+                self.frame.pages.and_then(|pages| pages.controls(room))
+            } else if self.known && self.connected() && !self.starting() {
+                controls::wake(self.home.wake, room)
+            } else {
+                None
+            };
+            let mut rule = controls.unwrap_or_default();
+            let which = if let Some(count) = hidden {
+                rule.right = count.right;
+                rule.tap = count.tap;
+                if rule.key.is_empty() {
+                    rule.key = HIDDEN_COUNT.into();
+                }
+                Which::Queue
+            } else {
+                Which::Prompt
+            };
             let form = Form::Rule;
             let rule = (which, Line { form, ..rule });
             self.frame.foot(Region::Main, margins, last - 1, rule);
@@ -1808,6 +1833,30 @@ impl Screen {
     }
 
     fn key(&mut self, key: Key, arrived: u64) {
+        if key.code == Code::F12 && !key.alt && !key.ctrl {
+            let action = if key.shift {
+                controls::UNLOCKED
+            } else {
+                controls::AWAKE
+            };
+            // Use the same visible control, target, and guard as a tap.
+            if let Some((col, row)) = self
+                .frame
+                .rows
+                .iter()
+                .filter(|row| row.form == Form::Rule)
+                .find_map(|row| {
+                    let spot = row
+                        .spots
+                        .iter()
+                        .find(|s| s.tap.as_ref().is_some_and(|tap| tap.0 == action))?;
+                    Some((spot.x, row.y))
+                })
+            {
+                self.tap(col, row, arrived);
+            }
+            return;
+        }
         let plain = key == Key::plain(key.code);
         let hidden = self.hidden_request().is_some();
         let pointed = self.side.pointed.take();
@@ -1852,6 +1901,30 @@ impl Screen {
         } else {
             self.focus
         };
+        if plain
+            && free[0]
+            && self.frame.pages.is_some()
+            && self.frame.target().is_none()
+            && matches!(
+                key.code,
+                Code::Up | Code::Down | Code::PageUp | Code::PageDown
+            )
+        {
+            let down = matches!(key.code, Code::Down | Code::PageDown);
+            let cx = self.cx(which);
+            // A pinned title or note can stand between the edge and the request.
+            let mut rows = self.targets.visible(which);
+            let part = &mut self.parts[which as usize];
+            let resume = |(name, nth)| part.resume_page(name, nth, down, &cx);
+            let resumed = if down {
+                rows.rev().any(resume)
+            } else {
+                rows.any(resume)
+            };
+            if resumed {
+                return;
+            }
+        }
         if plain && which == Which::Sessions && self.has_tiles() && self.walk(key.code) {
             return;
         }
@@ -2063,6 +2136,10 @@ impl Screen {
         let before = self.before.as_ref().filter(|_| unseen);
         let (frame, targets) = before.map_or((&self.frame, &self.targets), |(f, t)| (f, t));
         let hit = targets::hit(frame, col, row);
+        let empty = hit
+            .is_none()
+            .then(|| self.empty_tap_target(frame, targets, before, col, row, arrived))
+            .flatten();
         let is = |check: fn(&Targets, usize, u64) -> bool| {
             hit.as_ref()
                 .is_some_and(|hit| check(targets, hit.row, arrived))
@@ -2095,6 +2172,9 @@ impl Screen {
             return;
         }
         let Some(hit) = hit else {
+            if let Some(target) = empty {
+                self.focus_empty_target(target);
+            }
             return;
         };
         // A tap on Enter follows the same rule as the key. A double tap on
@@ -2117,6 +2197,30 @@ impl Screen {
         let Some(row) = now.map(|at| &self.frame.rows[at]) else {
             return;
         };
+        if row.form == Form::Rule && row.key.starts_with("wake-") && hit.tap.0 != HIDDEN_COUNT {
+            if settled
+                && !again
+                && self.connected()
+                && !self
+                    .asked
+                    .values()
+                    .any(|a| matches!(a.request, HomeRequest::SetWake { .. }))
+                && let Some(request) = controls::wake_request(self.home.wake, &hit.tap.0)
+            {
+                self.ask(Which::Prompt, request);
+            }
+            return;
+        }
+        if row.form == Form::Rule && row.key == controls::PAGES && hit.tap.0 != HIDDEN_COUNT {
+            if settled
+                && !again
+                && let Some(pages) = self.frame.pages
+            {
+                self.hush();
+                pages.go(&mut self.scroll, &hit.tap.0);
+            }
+            return;
+        }
         if row.form == Form::Foot && row.key == tabs::KEY {
             if settled && !again {
                 self.switch_tab(&hit.tap.0);
@@ -2125,7 +2229,7 @@ impl Screen {
         }
         let (region, cut, whole) = (row.region, row.cut, row.tap.clone());
         let unread = row.is_unread();
-        let count = hit.which == Which::Queue && row.key == HIDDEN_COUNT;
+        let count = hit.which == Which::Queue && hit.tap.0 == HIDDEN_COUNT;
         let lists =
             region == Region::Main && hit.which != Which::Prompt && !count && !row.key.is_empty();
         let mut item = self.frame.rows.iter().filter(|r| r.item() == row.item());
@@ -2179,6 +2283,167 @@ impl Screen {
         let cx = self.cx(hit.which);
         let did = self.parts[hit.which as usize].tap_at(&tap, hit.cell, &self.home, &cx);
         self.done(hit.which, did);
+    }
+
+    /// Which part's text field owns a tap that missed every row and button.
+    fn empty_tap_target(
+        &self,
+        frame: &Frame,
+        targets: &Targets,
+        before: Option<&(Frame, Targets)>,
+        col: u16,
+        row: u16,
+        arrived: u64,
+    ) -> Option<Which> {
+        if frame.cols != self.cols
+            || row >= self.high()
+            || self.starting()
+            || self.open == Some(Which::Setup)
+        {
+            return None;
+        }
+        let same_in_current =
+            |idx: usize| -> bool {
+                let Some((was_frame, was_targets)) = before else {
+                    return true;
+                };
+                let was = &was_frame.rows[idx];
+                self.frame.rows.iter().enumerate().any(|(at, r)| {
+                    r.item() == was.item() && self.targets.same(at, was_targets, idx)
+                })
+            };
+        match self.columns.region(col) {
+            Region::Side => None,
+            Region::Tiles => {
+                if row < self.head_rows()
+                    || !self.parts[Which::Sessions as usize]
+                        .has_input(&self.home, &self.cx(Which::Sessions))
+                {
+                    return None;
+                }
+                let search = frame.rows.iter().enumerate().find(|(_, r)| {
+                    r.region == Region::Tiles && r.which == Which::Sessions && r.cursor.is_some()
+                });
+                let (idx, _) = search?;
+                (targets.settled(idx, arrived) && same_in_current(idx)).then_some(Which::Sessions)
+            }
+            Region::Main => {
+                if col >= self.columns.main.end() {
+                    return None;
+                }
+                let non_empty =
+                    |r: &Row| !r.spots.is_empty() || r.tap.is_some() || r.form != Form::Row;
+                let list_y = frame
+                    .rows
+                    .iter()
+                    .find(|r| {
+                        r.region == Region::Main
+                            && r.y < self.high()
+                            && r.which == Which::Prompt
+                            && r.key == LIST
+                    })
+                    .map(|r| r.y);
+                match frame.at(col, row).map(|i| &frame.rows[i]) {
+                    Some(r)
+                        if non_empty(r)
+                            && r.which == Which::Prompt
+                            && list_y.is_none_or(|ly| r.y < ly) =>
+                    {
+                        Some(Which::Prompt)
+                    }
+                    Some(r) if non_empty(r) && r.key == "empty" => Some(Which::Prompt),
+                    Some(r) if non_empty(r) => None,
+                    _ => {
+                        let body = |(_, r): &(usize, &Row)| {
+                            r.region == Region::Main && r.y < self.high() && non_empty(r)
+                        };
+                        let above = frame
+                            .rows
+                            .iter()
+                            .enumerate()
+                            .filter(body)
+                            .filter(|(_, r)| r.y < row)
+                            .max_by_key(|(_, r)| r.y);
+                        let below = frame
+                            .rows
+                            .iter()
+                            .enumerate()
+                            .filter(body)
+                            .filter(|(_, r)| r.y > row)
+                            .min_by_key(|(_, r)| r.y);
+                        if list_y.is_some() && below.is_some_and(|(_, b)| b.which == Which::Prompt)
+                        {
+                            return None;
+                        }
+                        match above {
+                            None => Some(Which::Prompt),
+                            Some((_, r)) if r.which == Which::Prompt || r.key == "empty" => {
+                                Some(Which::Prompt)
+                            }
+                            Some((idx, r)) if r.which == Which::Queue => {
+                                if !targets.settled(idx, arrived) || !same_in_current(idx) {
+                                    return None;
+                                }
+                                if self.parts[Which::Queue as usize]
+                                    .has_input(&self.home, &self.cx(Which::Queue))
+                                {
+                                    return Some(Which::Queue);
+                                }
+                                let gap = below
+                                    .map_or(self.high(), |(_, b)| b.y)
+                                    .saturating_sub(r.y + 1);
+                                (gap >= 2 && self.open.is_none()).then_some(Which::Prompt)
+                            }
+                            Some((idx, r)) if r.which == Which::Sessions => {
+                                if targets.settled(idx, arrived)
+                                    && same_in_current(idx)
+                                    && self.parts[Which::Sessions as usize]
+                                        .has_input(&self.home, &self.cx(Which::Sessions))
+                                {
+                                    return Some(Which::Sessions);
+                                }
+                                let gap = below
+                                    .map_or(self.high(), |(_, b)| b.y)
+                                    .saturating_sub(r.y + 1);
+                                (gap >= 2 && self.open.is_none()).then_some(Which::Prompt)
+                            }
+                            Some((_, r)) => {
+                                let gap = below
+                                    .map_or(self.high(), |(_, b)| b.y)
+                                    .saturating_sub(r.y + 1);
+                                (gap >= 2 && self.open.is_none()).then_some(Which::Prompt)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn focus_empty_target(&mut self, target: Which) {
+        let cx = self.cx(target);
+        if !self.parts[target as usize].has_input(&self.home, &cx) {
+            return;
+        }
+        if target == Which::Sessions && self.has_tiles() {
+            self.tiles.scroll.follow();
+        } else {
+            self.scroll.follow();
+        }
+        self.side.pointed = None;
+        self.hush();
+        if self.focus != target {
+            if self.focus == Which::Sessions && self.has_tiles() && self.tiles.back == Some(target)
+            {
+                self.go_back();
+            } else if target == Which::Queue {
+                self.move_from(Which::Queue, From::Above);
+            } else {
+                self.move_to(target);
+            }
+        }
+        let cx = self.cx(target);
+        self.parts[target as usize].focus_input(&self.home, &cx);
     }
 
     /// The row of this frame that the tap is about. If it hit the frame `before` this one, the
@@ -2269,6 +2534,9 @@ impl Screen {
             FromDaemon::Offline { words, stuck } => {
                 self.replies.disconnected();
                 self.idle.cancel();
+                // A wake request belongs to that service. A fresh feed owns the switches.
+                self.asked
+                    .retain(|_, asked| !matches!(asked.request, HomeRequest::SetWake { .. }));
                 let waits = match self.away.take() {
                     Some(away) => away.say_at,
                     None => Some(ms + PATIENCE),
@@ -2414,6 +2682,26 @@ impl Screen {
         }
         if let HomeRequest::ShowNeed { need, seen, .. } = &request {
             self.need_shown(number, need, seen, reply);
+            return;
+        }
+        if let HomeRequest::SetWake { to, .. } = &request {
+            use vapor_proto::home::WakeMode;
+            let words = match reply {
+                HomeReply::Refused { say, .. } => say,
+                HomeReply::Done => match to {
+                    WakeMode::Automatic => "Vapor keeps this computer awake during work.".into(),
+                    WakeMode::Awake => {
+                        "Awake until the service restarts. The display can sleep.".into()
+                    }
+                    WakeMode::Unlocked => {
+                        "The display stays on while idle. Your Mac can lock for other reasons."
+                            .into()
+                    }
+                },
+                _ => "Check the Keep awake switch and try again.".into(),
+            };
+            self.say(words, Some(Since::Pending));
+            self.stale = true;
             return;
         }
         if let HomeRequest::Start { key, .. } = &request
@@ -2649,6 +2937,7 @@ fn only_words(from: &FromDaemon) -> bool {
         closed: None,
         recently_closed: None,
         settings: None,
+        wake: None,
         needs: None,
         missions: None,
         views: None,

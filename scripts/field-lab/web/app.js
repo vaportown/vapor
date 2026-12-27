@@ -114,6 +114,20 @@
     head.append(kind(entry, true), copyControl(answer, "Copy text"));
     detail.append(head, node("h3", entry.topic), answer, metadata(entry));
     previous(entry);
+    const check = board.checks?.find(c => c.topic === entry.topic);
+    if (check && entry.kind === "decision") {
+      const section = node("section");
+      section.append(node("h4", "Upload replay · " + check.state), node("p", check.claim),
+        node("p", check.counterexample), node("p", "Control · " + check.control));
+      const list = node("ol");
+      for (const attempt of check.attempts) {
+        const item = node("li", attempt.revision.slice(0, 10) + " · " + attempt.outcome);
+        if (attempt.failure) item.append(node("span", attempt.failure, "by"));
+        list.append(item);
+      }
+      section.append(list, node("p", "Standalone results can guide a review. A mission requires a separate terminal replay.", "by"));
+      detail.append(section);
+    }
     const related = current.filter(other => other !== entry &&
       (other.topic === entry.topic || (entry.file && entry.file === other.file)));
     related.sort((a, b) => (b.topic === entry.topic) - (a.topic === entry.topic));

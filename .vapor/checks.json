@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "checks": [
+    {
+      "id": "mission.worker.wait",
+      "claim": "A mission waits for a restarting worker and its unread result before it can stop.",
+      "files": [
+        "crates/vapor-core/src/missions.rs",
+        "crates/vapor-core/src/missions/stop.rs",
+        "crates/vapor-core/src/missions/stop_tests.rs"
+      ],
+      "tests": ["crates/vapor-core/src/missions/stop_tests.rs"],
+      "counterexample": "A worker restarts after the manager reports success, then leaves a failure that the manager has yet to read.",
+      "control": "An idle worker with no result due can stay open while the mission stops.",
+      "runner": "rust",
+      "command": ["cargo", "test", "--locked", "-p", "vapor-core", "--lib", "missions::stop::tests::auto_stop_waits_for_", "--", "--format", "pretty"],
+      "cases": [
+        "missions::stop::tests::auto_stop_waits_for_live_worker_before_shutting_off",
+        "missions::stop::tests::auto_stop_waits_for_restarting_worker_and_unread_result"
+      ]
+    }
+  ]
+}

@@ -68,6 +68,7 @@ impl Bench {
             effort: None,
             models: Vec::new(),
             limit: None,
+            checks: None,
             auto_stop: None,
             read_to: 2,
             last_line: 3,
@@ -200,6 +201,7 @@ impl Bench {
             limit: None,
             models: Vec::new(),
             every: None,
+            checks: None,
             auto_stop: None,
             failed: false,
         };
@@ -1155,4 +1157,23 @@ fn auto_stop_facts_explain_completion_check_budget_and_deadline() {
     assert!(prompt.contains("Its deadline is "), "{prompt}");
     assert!(prompt.contains("end the mission as failed"), "{prompt}");
     assert!(!prompt.contains("1, 2, 4, and 7 days"), "{prompt}");
+}
+
+// [missions.turn] No project commands, digests, or log contents authorize a pass.
+#[test]
+fn mission_turn_includes_field_blocker_and_recovery() {
+    let mut bench = Bench::new();
+    assert!(!bench.prompt().contains("required check passes"));
+    bench.mission.checks = Some(vapor_proto::missions::Checks {
+        required: vec![vapor_proto::verification::Requirement {
+            id: "parser".into(),
+            digest: "a".repeat(64),
+        }],
+        problem: Some("Missing replay.".into()),
+    });
+    let prompt = bench.prompt();
+    assert!(prompt.contains("Required checks (parser)"));
+    assert!(prompt.contains("Missing replay."));
+    assert!(prompt.contains("outside a session"));
+    assert!(!prompt.contains(&"a".repeat(64)));
 }

@@ -314,6 +314,12 @@ pub const COMMANDS: &[CommandSpec] = &[
         ],
     },
     CommandSpec {
+        name: "grid",
+        description: "Queue builds with Vapor Grid on macOS",
+        subcommands: &["status", "hosts", "jobs", "files", "run"],
+        flags: &["--mem", "--lane", "--verify-only", "-h", "--help"],
+    },
+    CommandSpec {
         name: "trail",
         description: "Run Vapor Trail on this machine",
         subcommands: &["status", "list", "show", "fuel", "forecast", "advise"],
@@ -799,6 +805,7 @@ mod tests {
         "daemon",
         "mission",
         "trail",
+        "grid",
         "land",
         "prs",
         "ask",

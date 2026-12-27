@@ -5,6 +5,9 @@
 
 #![forbid(unsafe_code)]
 
+pub mod verification;
+pub use verification::{check_fence, pin_checks, require_checks};
+
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::path::Path;
@@ -50,23 +53,32 @@ pub const HELP: &str = "\
 Read this project's decisions and work in Vapor Field. You can also use vapor board.
 
   vapor field [--file PATH] [--topic TOPIC] [--history]
+  vapor field ask QUESTION [--file PATH]
   vapor field find [TEXT] [--since DATE] [--until DATE] [--session ID]
   vapor field note TOPIC TEXT [--file PATH] [--source ID_OR_URL]
   vapor field decide TOPIC TEXT [--file PATH] [--source ID_OR_URL] [--replaces NUMBER]
   vapor field work TOPIC TEXT --file PATH
   vapor field done NUMBER
+  vapor field checks [ID] [--file PATH] [--history | --review]
+  vapor field replay ID [--json] -- COMMAND
+
+Checks read .vapor/checks.json. Review the tests before running a command.
+Only a replay from a terminal outside a session can count for a mission.
 
   vapor field find --file src/parser.rs
-  vapor field note retries \"The server asks for a delay.\" --file src/parser.rs
+  vapor field decide retries \"When should uploads retry? Wait for the lock.\"
+  vapor field ask \"When should uploads retry?\"
 
 Worktrees share a board on this computer. Outside Git, each folder has its own.
 A Vapor session uses its starting project. Paths are relative to the project root.
 Use short lowercase topics such as parser.retries. Write one line per record.
-Each decision replaces the named decision on its topic. Only you can replace yours.
+A replacement needs the current number. Only you can replace a terminal decision.
 Work reserves one path for an hour or until done. It never prevents a file edit.
 
-Both reads take --file, --topic, --source, --session, --kind decision|note|work,
---since, --until, --history, and --page N. Dates are UTC days or RFC 3339 times.
+Use ask to suggest up to three current decisions by matching words.
+With find or no subcommand, use --file, --topic, --source, --session,
+--kind decision|note|work, --since, --until, --history, and --page N.
+Dates are UTC days or RFC 3339 times.
 --until shows the board before that time. --history includes past decisions and work.
 Use find to search chapter summaries too. A topic narrows chapters to citations.
 For a file, find includes citations and labels other mentions of the path.
@@ -116,6 +128,17 @@ pub fn parse(args: &[String]) -> Result<(Action, bool), String> {
     let file = options.remove("--file").map(str::to_owned);
     let source = options.remove("--source").map(str::to_owned);
     let action = match words.as_slice() {
+        ["ask", words] if source.is_none() => {
+            let q = Query {
+                suggest: true,
+                words: (*words).into(),
+                kind: Some(Kind::Decision),
+                file,
+                ..Query::default()
+            };
+            q.check()?;
+            Action::Read(q)
+        }
         [] | ["find"] | ["find", _] => {
             let kind = match options.remove("--kind") {
                 Some("note") => Some(Kind::Note),
@@ -137,6 +160,7 @@ pub fn parse(args: &[String]) -> Result<(Action, bool), String> {
                 source,
                 kind,
                 page,
+                suggest: false,
                 chapters: !words.is_empty(),
                 words: words.get(1).copied().unwrap_or_default().to_owned(),
                 topic: options.remove("--topic").map(str::to_owned),
@@ -179,9 +203,16 @@ pub fn parse(args: &[String]) -> Result<(Action, bool), String> {
     Ok((action, json))
 }
 
-pub fn render(board: &Board, page: u32, command: &str) -> String {
+pub fn render(board: &Board, page: u32, suggest: bool, command: &str) -> String {
     let mut out = String::from("Vapor Field");
-    if board.entries.is_empty() && board.chapters.is_empty() {
+    if suggest {
+        if board.entries.is_empty() {
+            return format!("{out}\nNo related decision found. Try {command} find with a keyword.");
+        }
+        out.push_str(
+            "\nSuggested decisions. Check each against the current project before using it.",
+        );
+    } else if board.entries.is_empty() && board.chapters.is_empty() {
         let _ = write!(
             out,
             "\nNo matches. Run {command} --help for ways to search or add a note."
@@ -284,6 +315,42 @@ mod tests {
         ] {
             assert!(cli(bad).is_err(), "{bad:?}");
         }
+    }
+
+    // [field.project]
+    #[test]
+    fn a_question_only_accepts_file_and_json() {
+        let ask = |args: &[&str]| cli(&[&["ask"][..], args].concat());
+        let (Action::Read(q), true) = ask(&["Retry uploads?", "--file", "u.rs", "--json"]).unwrap()
+        else {
+            panic!()
+        };
+        assert!(q.suggest && !q.chapters && !q.history);
+        assert_eq!(q.kind, Some(Kind::Decision));
+        assert_eq!(q.file.as_deref(), Some("u.rs"));
+        assert_eq!(q.words, "Retry uploads?");
+        for bad in [
+            &[][..],
+            &[""],
+            &["Retry", "uploads?"],
+            &["upload", "--file", "../a"],
+            &["upload", "--history"],
+            &["upload", "--kind", "decision"],
+            &["upload", "--page", "1"],
+            &["upload", "--topic", "upload"],
+            &["upload", "--source", "https://example.org"],
+            &["upload", "--since", "2026-01-31"],
+            &["upload", "--until", "2026-01-31"],
+            &["upload", "--session", "agent"],
+            &["upload", "--replaces", "1"],
+        ] {
+            assert!(ask(bad).is_err(), "{bad:?}");
+        }
+        let (Action::Read(q), false) = cli(&["find", "ask"]).unwrap() else {
+            panic!()
+        };
+        assert!(q.chapters && !q.suggest);
+        assert_eq!(q.words, "ask");
     }
 
     #[test]

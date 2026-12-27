@@ -140,7 +140,7 @@ fn session_detail_targets_one_prompt_and_never_resends_on_a_missing_receipt() {
             ),
             2700,
         );
-        assert!(text(&mut screen).contains("Unconfirmed"));
+        assert!(text(&mut screen).contains("Confirming"));
         screen.settle(3300);
         let checked = actions(screen.effects());
         let [(n, SessionInput::Check { key, cancel: false })] = &checked[..] else {
@@ -151,7 +151,7 @@ fn session_detail_targets_one_prompt_and_never_resends_on_a_missing_receipt() {
         receipt(&mut screen, *n, &key.request_id, Phase::Submitted, 3600);
         let shown = text(&mut screen);
         assert!(
-            shown.contains("Sent") && !shown.contains("Check the fixture"),
+            shown.contains("✓ Submitted") && !shown.contains("Check the fixture"),
             "{shown}"
         );
     }
@@ -392,4 +392,219 @@ fn leaving_views_needs_a_fresh_enter_after_the_restored_draft_is_visible() {
             assert_eq!(sends(press(&mut screen, Code::Enter, 4_000)), 1);
         }
     }
+}
+
+// [sessions.open] [screen.tap]
+#[test]
+fn clicking_non_button_reply_area_moves_cursor_to_end_in_detail() {
+    let mut screen = pinned(true, 80);
+    screen.input(Input::Paste("hello world".into()), 1_000);
+    press(&mut screen, Code::Home, 1_100);
+    // Click on the non-button space of the bottom reply status row ("Reply").
+    let buttons = screen
+        .frame()
+        .rows
+        .iter()
+        .find(|r| r.key == "buttons")
+        .unwrap()
+        .clone();
+    let empty_col = (buttons.margins.left..buttons.margins.left + buttons.margins.width)
+        .find(|&c| targets::hit(screen.frame(), c, buttons.y).is_none())
+        .expect("non-button area on reply status row");
+    screen.effects();
+    screen.input(
+        Input::Tap {
+            col: empty_col,
+            row: buttons.y,
+        },
+        1_600,
+    );
+    assert!(actions(screen.effects()).is_empty(), "must not send reply");
+    screen.input(Input::Key(Key::plain(Code::Char('!'))), 1_700);
+    assert!(
+        text(&mut screen).contains("hello world!"),
+        "{}",
+        text(&mut screen)
+    );
+}
+
+// [sessions.open]
+#[test]
+fn a_slow_reply_stays_visible_and_checks_only_its_own_submission() {
+    for cols in [30, 40, 60, 80, 120] {
+        let mut screen = pinned(true, cols);
+        screen.input(Input::Paste("Keep the first example".into()), 1100);
+        let sent = actions(press(&mut screen, Code::Enter, 2000));
+        let [(n, SessionInput::Send { input })] = &sent[..] else {
+            panic!("{sent:?}")
+        };
+        let shown = text(&mut screen);
+        assert!(
+            shown.contains("● Sending") && shown.contains("Keep the first example"),
+            "{shown}"
+        );
+        let rows = screen.rows;
+        let mut canvas = Canvas::new(screen.frame(), rows, &Theme::default());
+        assert!(canvas.cursor.is_none());
+        assert!(shown.contains("↑ Keep the first example"), "{shown}");
+        canvas.turn(1);
+        assert!(!canvas.grid.text().contains("● Sending"));
+        receipt(&mut screen, *n, &input.request_id, Phase::Queued, 2100);
+        let shown = text(&mut screen);
+        assert!(
+            shown.contains("Cancel") && !shown.contains("next turn"),
+            "{shown}"
+        );
+        for i in 0..10 {
+            let ms = 3000 + i * 5000;
+            screen.settle(ms);
+            let checks = actions(screen.effects());
+            let [(n, SessionInput::Check { key, cancel: false })] = &checks[..] else {
+                panic!("{checks:?}")
+            };
+            assert_eq!(key.request_id, input.request_id);
+            let phase = if i == 9 {
+                Phase::Submitted
+            } else {
+                Phase::OutcomeUnknown
+            };
+            receipt(&mut screen, *n, &input.request_id, phase, ms + 10);
+            let shown = text(&mut screen);
+            if phase == Phase::Submitted {
+                assert!(
+                    shown.contains("✓ Submitted") && !shown.contains("Keep the first example"),
+                    "{shown}"
+                );
+            } else {
+                assert!(
+                    shown.contains("● Confirming") && !shown.contains("New reply"),
+                    "{shown}"
+                );
+                assert!(actions(press(&mut screen, Code::Enter, ms + 100)).is_empty());
+            }
+        }
+    }
+}
+
+// [sessions.open]
+#[test]
+fn unconfirmed_delivery_stops_polling_but_a_manual_check_can_finish_it() {
+    let mut screen = pinned(false, 40);
+    screen.input(Input::Paste("Wait for this".into()), 1100);
+    let sent = actions(press(&mut screen, Code::Enter, 2000));
+    let [(n, SessionInput::Send { input })] = &sent[..] else {
+        panic!("{sent:?}")
+    };
+    receipt(&mut screen, *n, &input.request_id, Phase::Queued, 2100);
+    assert!(text(&mut screen).contains("Queued for the next turn"));
+    let snapshot = actions(control(&mut screen, 'l', 3200));
+    let [(number, SessionInput::Check { cancel: false, .. })] = &snapshot[..] else {
+        panic!("{snapshot:?}")
+    };
+    receipt(&mut screen, *number, "unrelated", Phase::Submitted, 3300);
+    assert!(text(&mut screen).contains("Cancel"));
+    // After a long queue, a claim starts its own confirmation window.
+    for (ms, id, phase) in [
+        (100_000, input.request_id.as_str(), Phase::OutcomeUnknown),
+        (180_000, "wrong-request", Phase::Submitted),
+    ] {
+        screen.settle(ms);
+        let checked = actions(screen.effects());
+        let [(request, SessionInput::Check { key, cancel: false })] = &checked[..] else {
+            panic!("{checked:?}")
+        };
+        assert_eq!(key.request_id, input.request_id);
+        receipt(&mut screen, *request, id, phase, ms + 10);
+        let shown = text(&mut screen);
+        assert!(
+            shown.contains("Wait for this") && !shown.contains("Cancel"),
+            "{shown}"
+        );
+        assert_eq!(shown.contains("Unconfirmed"), ms == 180_000, "{shown}");
+    }
+    screen.settle(200_000);
+    assert!(actions(screen.effects()).is_empty());
+    assert!(actions(press(&mut screen, Code::Enter, 201_000)).is_empty());
+    let manual = actions(control(&mut screen, 'l', 202_000));
+    let [(request, SessionInput::Check { key, cancel: false })] = &manual[..] else {
+        panic!("{manual:?}")
+    };
+    assert_eq!(key.request_id, input.request_id);
+    receipt(
+        &mut screen,
+        *request,
+        &input.request_id,
+        Phase::Submitted,
+        203_000,
+    );
+    assert!(text(&mut screen).contains("✓ Submitted"));
+}
+
+// [sessions.open]
+#[test]
+fn a_late_confirmation_belongs_to_the_session_that_sent_the_reply() {
+    let mut screen = pinned(true, 60);
+    screen.input(Input::Paste("First message".into()), 1100);
+    let sent = actions(press(&mut screen, Code::Enter, 2000));
+    let [(n, SessionInput::Send { input })] = &sent[..] else {
+        panic!("{sent:?}")
+    };
+    press(&mut screen, Code::Esc, 2600);
+    screen.read_session("s1".into());
+    screen.input(Input::Paste("Other draft".into()), 3200);
+    receipt(&mut screen, *n, &input.request_id, Phase::Submitted, 5000);
+    let shown = text(&mut screen);
+    assert!(
+        shown.contains("Other draft") && !shown.contains("Submitted"),
+        "{shown}"
+    );
+    press(&mut screen, Code::Esc, 5500);
+    screen.read_session("s0".into());
+    let returned = text(&mut screen);
+    assert!(
+        !returned.contains("First message") && returned.contains("✓ Submitted"),
+        "{returned}"
+    );
+    press(&mut screen, Code::Esc, 6000);
+    screen.read_session("s0".into());
+    assert!(!text(&mut screen).contains("✓ Submitted"));
+}
+
+// [sessions.open]
+#[test]
+fn a_lost_queue_receipt_has_a_bounded_wait_and_can_recover() {
+    let mut screen = pinned(true, 60);
+    screen.input(Input::Paste("Hold this".into()), 1100);
+    let sent = actions(press(&mut screen, Code::Enter, 2000));
+    let [(n, SessionInput::Send { input })] = &sent[..] else {
+        panic!("{sent:?}")
+    };
+    let id = input.request_id.as_str();
+    receipt(&mut screen, *n, id, Phase::Queued, 2100);
+    for (ms, reply) in [
+        (3000, "missing"),
+        (70_000, id),
+        (90_000, "missing"),
+        (166_000, "missing"),
+    ] {
+        screen.settle(ms);
+        let effects = actions(screen.effects());
+        let [(n, SessionInput::Check { key, cancel: false })] = &effects[..] else {
+            panic!("{effects:?}")
+        };
+        assert_eq!(key.request_id, id);
+        receipt(&mut screen, *n, reply, Phase::Queued, ms + 1);
+        let shown = text(&mut screen);
+        assert_eq!(shown.contains("Cancel"), ms != 166_000, "{shown}");
+    }
+    assert!(text(&mut screen).contains("New reply"));
+    screen.settle(200_000);
+    assert!(actions(screen.effects()).is_empty());
+    let manual = actions(control(&mut screen, 'l', 201_000));
+    let [(n, SessionInput::Check { key, cancel: false })] = &manual[..] else {
+        panic!("{manual:?}")
+    };
+    assert_eq!(key.request_id, id);
+    receipt(&mut screen, *n, id, Phase::Submitted, 202_000);
+    assert!(text(&mut screen).contains("✓ Submitted"));
 }

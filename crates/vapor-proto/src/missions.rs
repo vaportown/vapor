@@ -10,6 +10,7 @@ use crate::TaskRecord;
 use crate::home::{
     Client, Effort, Family, MissionAct, MissionFuel, MissionState, Role, Secs, SessionState,
 };
+use crate::verification::Requirement;
 use serde::{Deserialize, Serialize};
 
 /// Whether Vapor keeps a mission going.
@@ -21,6 +22,47 @@ pub enum Status {
     Paused,
     /// Off the list. Reopening it brings its chat back.
     Archived,
+}
+
+/// Only the definitions survive a restart. The daemon reads the results again
+/// from Field before it can accept completion.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Checks {
+    pub required: Vec<Requirement>,
+    pub problem: Option<String>,
+}
+
+impl Checks {
+    pub fn ids(&self) -> String {
+        self.required
+            .iter()
+            .map(|r| r.id.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    pub fn summary(&self) -> String {
+        match &self.problem {
+            Some(why) => format!("Required checks ({}) · {why}", self.ids()),
+            None => format!("Required checks passed ({})", self.ids()),
+        }
+    }
+}
+
+/// [missions.turn] Apply the same limits before sending and pinning a list.
+pub fn check_ids(ids: &[String]) -> Result<(), &'static str> {
+    if !(1..=16).contains(&ids.len()) {
+        return Err("Choose 1 to 16 project checks.");
+    }
+    for (i, id) in ids.iter().enumerate() {
+        if !crate::field::valid_topic(id) {
+            return Err("Write the project check IDs separated by commas, such as dns,build.");
+        }
+        if ids[..i].contains(id) {
+            return Err("List each project check once.");
+        }
+    }
+    Ok(())
 }
 
 /// A mission as it is stored.
@@ -65,6 +107,8 @@ pub struct MissionRecord {
     /// any check or time bound.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_stop: Option<StopPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checks: Option<Checks>,
     /// The newest log entry that the manager has read.
     #[serde(default)]
     pub read_to: u64,
@@ -487,6 +531,9 @@ pub struct Edit {
     pub limit: Option<Limit>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_stop: Option<AutoStop>,
+    /// Empty removes the requirement. Omission keeps the pinned definitions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub require_checks: Option<Vec<String>>,
 }
 
 // ---- The commands ----
@@ -561,6 +608,16 @@ pub enum Request {
         key: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         auto_stop: Option<StopPolicy>,
+    },
+    /// A daemon without project checks must refuse the entire request.
+    CreateChecked {
+        brief: String,
+        folder: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auto_stop: Option<StopPolicy>,
+        require_checks: Vec<String>,
     },
     List {
         /// Archived missions too.

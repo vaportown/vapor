@@ -35,7 +35,27 @@ with tempfile.TemporaryDirectory() as tmp:
     assert not fresh.exists()
     copy(source, fresh, True)
     with (fresh / "Contents/Info.plist").open("rb") as f:
-        urls = plistlib.load(f)["CFBundleURLTypes"]
+        info = plistlib.load(f)
+    urls = info["CFBundleURLTypes"]
+    assert info["CFBundleIdentifier"] == "town.vapor.app"
+    assert (fresh / "Contents/Resources/AppIcon.icns").stat().st_size > 0
+    assert (fresh / "Contents/Frameworks/Sparkle.framework/Sparkle").is_file()
+    if "--bundled" in sys.argv:
+        # [settings.first-run] Finder has no shell profile. The app must bring every program.
+        helpers = fresh / "Contents/Helpers"
+        version = info["CFBundleShortVersionString"]
+        for name in ["vapor", "vapord", "vapor-plugin-host", *[f.name for f in helpers.glob("vapor-trail-*")]]:
+            subprocess.run(["codesign", "--verify", "--strict", helpers / name], check=True)
+        assert len(list(helpers.glob("vapor-trail-*"))) == 1
+        for name in ("vapor", "vapord"):
+            result = subprocess.check_output([helpers / name, "--version"], text=True,
+                                             env={"HOME": str(root), "PATH": "/usr/bin:/bin"})
+            assert result.strip() == f"{name} {version}", result
+        if "--distribution" in sys.argv:
+            assert info["SUFeedURL"] == "https://vapor.town/mac/appcast.xml"
+            assert info["SUPublicEDKey"] and info["SURequireSignedFeed"] and info["SURequireFeedBundleIdentifier"]
+            assert info["SUEnableAutomaticChecks"] and info["SUAutomaticallyUpdate"]
+            assert info["SUVerifyUpdateBeforeExtraction"] and info["CFBundleVersion"].isdigit()
     assert urls[0]["CFBundleTypeRole"] == "Viewer"
     assert [scheme for item in urls for scheme in item["CFBundleURLSchemes"]] == ["vapor"]
     copy(source, fresh, False)

@@ -56,6 +56,38 @@ Pausing stops new starts. Check the log for work already in progress. Archive a 
 
 The heading of the list counts the archived missions. Select that number to see them. After you archive the last mission, the heading stays on the screen for seven days. Press Enter on an archived mission to read its chat while the mission stays paused, or press → and choose **Resume** to start work again.
 
+## Require a passing test before a mission finishes
+
+A worker says the fix is ready, but the branch changed after the tests ran. Add `--require-checks` to keep the mission open until [Vapor Field](field.md) has a passing result for the current commit. Add `--until-done` if you also want Vapor to stop the mission and notify you when the manager finds the brief met and workers finish.
+
+Use matching [source builds](../README.md#build-from-source) of `vapor` and `vapord`. Run these commands from your own terminal outside a session. The example uses a clean checkout of [Vapor’s project checks](../.vapor/checks.json).
+
+```sh
+vapor field checks mission.worker.wait
+```
+
+This check covers a worker that restarts while the manager is ready to stop, and an idle worker with no result due. Review the definition, the tests, and the command before running them. Creating the mission starts work on your logins. It saves the definition and test contents by digest and leaves the replay to you.
+
+```sh
+vapor mission create "Verify that a restarting worker keeps its mission open." \
+  --require-checks mission.worker.wait --until-done --json
+```
+
+Read `checks.required` for the IDs and digests. A message in `checks.problem` explains what blocks completion. Run the replay from the same checkout.
+
+```sh
+vapor field replay mission.worker.wait -- cargo test --locked -p vapor-core --lib \
+  missions::stop::tests::auto_stop_waits_for_ -- --format pretty
+```
+
+Use the returned mission ID in place of `ID` below, or press → on the mission in Vapor. When every check passes, `checks.problem` is `null`. The manager must also find the brief met. An interrupted replay, a failure, a newer commit, a change to the Field decision on that topic, or a dirty worktree blocks completion. A replay inside a session can help diagnose a failure. Only a replay from your own terminal counts.
+
+```sh
+vapor mission show ID --json
+```
+
+To change the requirements, review the definitions again and run `vapor mission edit ID --require-checks mission.worker.wait`. Use this after changing the tests, too. You can name 1 to 16 checks separated by commas. Only you can replace the list or remove it with `vapor mission edit ID --clear-checks`. If you move the mission with `--folder`, include one of those options in the same edit. A paused mission waits for you to resume it.
+
 ## What happens without you
 
 The manager runs in `vapord`. It uses Opus on Claude Code or Astra on Codex at your chosen effort. Each turn takes a login with room, so a mission goes on with Codex when all your logins for Claude Code are full, and with Claude Code when those for Codex are. It runs on a login that is billed per token only if you have no other login for these two. After two unsuccessful repairs, it tries the next repair at `max` on the same model. It wakes when a worker finishes, something goes wrong, you answer, or a check is due. Each turn lasts at most ten minutes. When the manager finds the brief met, it checks again after one day. Repeated successes extend the interval to two, four, then seven days.

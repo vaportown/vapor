@@ -203,6 +203,11 @@ impl Facts<'_> {
             }
             _ => String::new(),
         };
+        let checks = mission.checks.as_ref().map_or_else(String::new, |checks| {
+            let summary = without_secrets(&checks.summary(), 1800);
+            let summary = summary.trim_end_matches('.');
+            format!("- {summary}. Keep `done` false until every required check passes in Field. Only a replay by the person outside a session counts. Ask the person to review and replay missing or stale checks. A log entry cannot satisfy them.\n")
+        });
         let auto_stop = match mission.auto_stop {
             Some(policy) => {
                 let mut parts = vec![
@@ -314,7 +319,7 @@ How to decide:
 - When the person closed a worker, ask before its work starts again.
 - Ask the person only what is theirs to decide: money, publishing, deleting, accounts, or a choice that the brief leaves open and that is hard to undo. Decide the rest yourself. Work that doesn't depend on the answer goes on.
 - Write to another mission only when it has to know or do something. That wakes its manager.
-{limit}{schedule}{auto_stop}
+{limit}{schedule}{auto_stop}{checks}
 Your answer is one JSON object and nothing else:
 
 {{"status": "The parser is merged. One worker fixes two screen tests.", "next_check": "{example}", "done": false, "actions": []}}

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 import AppKit
+import Sparkle
 import Foundation
 
 public enum PopoverSizePreset: String, CaseIterable, Sendable {
@@ -39,6 +40,8 @@ public enum PopoverSizePreset: String, CaseIterable, Sendable {
 
 /// One header, terminal, and child process move between the menu bar and the window.
 public final class VaporPopoverController: NSViewController {
+    var onRequestSetup: (() -> Void)?
+    weak var updates: SPUStandardUpdaterController?
     public var onRequestOpenInRex: (() -> Void)?
     public var onRequestShow: (() -> Void)?
     public var onRequestClose: (() -> Void)?
@@ -69,6 +72,11 @@ public final class VaporPopoverController: NSViewController {
     private var isOpen = false
     private var inDesktopWindow = false
     private var currentBadge = BadgeState()
+    var wake: WakeState? {
+        didSet { if oldValue != wake { wakeError = nil } }
+    }
+    private var wakeError: String?
+    private var changingWake = false
 
     public init(
         daemonClient: DaemonClient,
@@ -119,6 +127,10 @@ public final class VaporPopoverController: NSViewController {
         layoutButton.action = #selector(layoutClicked)
         headerView.menuButton.target = self
         headerView.menuButton.action = #selector(showOptionsMenu(_:))
+        headerView.onBackgroundClick = { [weak self] in
+            guard let self else { return }
+            self.view.window?.makeFirstResponder(self.terminalView)
+        }
 
         bannerContainer.wantsLayer = true
         bannerContainer.layer?.cornerRadius = 6
@@ -412,9 +424,21 @@ public final class VaporPopoverController: NSViewController {
         restartTerminal()
     }
 
+    @objc private func setupClicked() { onRequestSetup?() }
+
+    @objc private func toggleUpdates() {
+        guard let updater = updates?.updater else { return }
+        let enable = !updater.automaticallyChecksForUpdates
+        updater.automaticallyChecksForUpdates = enable
+        updater.automaticallyDownloadsUpdates = enable
+    }
+
     @objc private func showOptionsMenu(_ sender: NSButton) {
         let menu = buildContextMenu()
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 4), in: sender)
+        if isOpen, let window = view.window, window.isKeyWindow {
+            window.makeFirstResponder(terminalView)
+        }
     }
 
     public func buildContextMenu() -> NSMenu {
@@ -427,6 +451,11 @@ public final class VaporPopoverController: NSViewController {
         let openRex = NSMenuItem(title: "Open Vapor in Rex", action: #selector(openInRexClicked), keyEquivalent: "o")
         openRex.target = self
         menu.addItem(openRex)
+        if onRequestSetup != nil, RexInstaller.installedURL() == nil {
+            let install = NSMenuItem(title: "Set up Rex…", action: #selector(setupClicked), keyEquivalent: "")
+            install.target = self
+            menu.addItem(install)
+        }
 
         let restart = NSMenuItem(title: "Restart screen", action: #selector(restartTerminalClicked), keyEquivalent: "")
         restart.target = self
@@ -446,6 +475,30 @@ public final class VaporPopoverController: NSViewController {
 
         menu.addItem(.separator())
 
+        if let wake, wake.support == "display" || wake.support == "system" {
+            func add(_ title: String, on: Bool, to: WakeMode, help: String) {
+                let item = NSMenuItem(title: title, action: #selector(changeWake(_:)), keyEquivalent: "")
+                item.target = self
+                item.state = on ? .on : .off
+                item.toolTip = help
+                // The feed can advance while the menu is open.
+                item.representedObject = HomeRequest.setWake(from: wake.mode, to: to)
+                menu.addItem(item)
+            }
+            let awake = wake.mode != .automatic
+            add("Keep awake", on: awake, to: awake ? .automatic : .awake,
+                help: "Keep this Mac awake until you turn this off or the Vapor service restarts.")
+            if awake && wake.support == "display" {
+                let lit = wake.mode == .unlocked
+                add("Keep unlocked", on: lit, to: lit ? .awake : .unlocked,
+                    help: "Keep the display on while idle. Your Mac can lock for other reasons.")
+            }
+            if let wakeError {
+                menu.addItem(NSMenuItem(title: wakeError, action: nil, keyEquivalent: ""))
+            }
+            menu.addItem(.separator())
+        }
+
         let loginItem = NSMenuItem(title: "Launch at login", action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
         loginItem.target = self
         loginItem.state = (isLaunchAtLoginEnabled?() ?? false) ? .on : .off
@@ -454,6 +507,17 @@ public final class VaporPopoverController: NSViewController {
         let notifSettings = NSMenuItem(title: "Notification settings…", action: #selector(openNotificationSettings), keyEquivalent: "")
         notifSettings.target = self
         menu.addItem(notifSettings)
+        if let updates {
+            menu.addItem(.separator())
+            let check = NSMenuItem(title: "Check for updates…",
+                                   action: #selector(SPUStandardUpdaterController.checkForUpdates(_:)), keyEquivalent: "")
+            check.target = updates
+            menu.addItem(check)
+            let automatic = NSMenuItem(title: "Automatic updates", action: #selector(toggleUpdates), keyEquivalent: "")
+            automatic.target = self
+            automatic.state = updates.updater.automaticallyChecksForUpdates ? .on : .off
+            menu.addItem(automatic)
+        }
 
         menu.addItem(.separator())
 
@@ -462,6 +526,27 @@ public final class VaporPopoverController: NSViewController {
         menu.addItem(quit)
 
         return menu
+    }
+
+    @objc private func changeWake(_ sender: NSMenuItem) {
+        guard !changingWake, let request = sender.representedObject as? HomeRequest,
+              case .setWake(let from, _) = request, wake?.mode == from else { return }
+        changingWake = true
+        DispatchQueue.global(qos: .userInitiated).async { [daemonClient] in
+            let result = daemonClient.act(request)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.changingWake = false
+                switch result {
+                case .success(.done):
+                    self.wakeError = nil
+                case .success(.refused(_, let say)):
+                    self.wakeError = say
+                default:
+                    self.wakeError = "Check the switches and try again."
+                }
+            }
+        }
     }
 
     @objc private func selectNarrowPreset() {

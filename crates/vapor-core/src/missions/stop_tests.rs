@@ -35,6 +35,7 @@ impl Bed {
             effort: None,
             models: Vec::new(),
             limit: None,
+            checks: None,
             auto_stop: Some(policy),
             read_to: 0,
             last_line: 1,
@@ -642,4 +643,100 @@ fn extending_or_resuming_clears_auto_stop_status_line() {
     bed.look();
     assert_eq!(bed.mission.status, Status::Active);
     assert_eq!(bed.mission.status_line, "");
+}
+
+// [missions.turn] A manager's assertion alone cannot finish a mission.
+#[test]
+fn missing_evidence_keeps_the_mission_active_and_counts_toward_the_bound() {
+    let mut bed = Bed::new(StopPolicy {
+        max_checks: Some(2),
+        until: None,
+    });
+    bed.mission.checks = Some(required(Some("No result for dns.")));
+    bed.wait(120);
+    bed.answer_turn("Done.", true, 5 * MINUTE, vec![]);
+    assert_ne!(bed.mission.status_line, "Done.");
+    assert!(bed.mission.status_line.contains("No result for dns."));
+    assert!(!bed.mission.done);
+    assert_eq!(bed.manager.stop.checks, 1);
+    assert_eq!(bed.mission.status, Status::Active);
+    assert!(bed.notices.is_empty());
+    bed.wait(5 * MINUTE);
+    bed.answer_turn("Done.", true, 5 * MINUTE, vec![]);
+    assert_eq!(bed.mission.status, Status::Paused);
+    assert!(bed.manager.stop.asked.is_some());
+    assert!(bed.notices.is_empty());
+}
+
+fn required(problem: Option<&str>) -> vapor_proto::missions::Checks {
+    vapor_proto::missions::Checks {
+        required: vec![vapor_proto::verification::Requirement {
+            id: "dns".into(),
+            digest: "a".repeat(64),
+        }],
+        problem: problem.map(str::to_owned),
+    }
+}
+
+// [missions.turn] The manager's saved answer is insufficient after a restart.
+#[test]
+fn delayed_stop_rechecks_the_pins_and_never_announces_stale_success() {
+    let mut bed = Bed::new(StopPolicy::default());
+    bed.mission.checks = Some(required(None));
+    bed.wait(120);
+    bed.answer_turn(
+        "Passed.",
+        true,
+        5 * MINUTE,
+        vec![Act::Start {
+            client: Client::Claude,
+            model: Family::Opus,
+            effort: None,
+            brief: "Read the results.".into(),
+        }],
+    );
+    assert!(bed.mission.done);
+    assert_eq!(bed.mission.status, Status::Active);
+    bed.manager = Manager::decode(&bed.manager.json()).unwrap();
+    bed.manager.workers.clear();
+    bed.mission.checks = Some(required(Some("The dns result is stale.")));
+    bed.look();
+    assert!(!bed.mission.done);
+    assert!(bed.notices.is_empty());
+    assert_eq!(bed.mission.status, Status::Active);
+    assert_eq!(bed.manager.stop.outcome, None);
+    assert!(
+        bed.mission
+            .check_at
+            .is_some_and(|at| at <= bed.now + 5 * MINUTE)
+    );
+    bed.mission.checks = Some(required(None));
+    bed.wait(5 * MINUTE);
+    bed.answer_turn("Passed.", true, 5 * MINUTE, vec![]);
+    assert!(bed.mission.done);
+    assert_eq!(bed.manager.stop.outcome, Some(StopOutcome::Finished));
+    assert_eq!(bed.notices.len(), 1);
+}
+
+// [missions.turn] Exercise both the periodic and one-shot policies with a
+// successful assertion, a refusal, and an answer unrelated to completion.
+proptest::proptest! {
+    #[test]
+    fn only_a_positive_answer_with_passing_checks_can_finish(
+        auto_stop in proptest::bool::ANY,
+        assertion in proptest::bool::ANY,
+        passes in proptest::bool::ANY,
+        reason in "[a-z][a-z ]{0,35}",
+    ) {
+        let mut bed = Bed::new(StopPolicy::default());
+        if !auto_stop {bed.mission.auto_stop = None;}
+        bed.mission.checks = Some(required((!passes).then_some(&reason)));
+        bed.wait(120);
+        bed.answer_turn("Final review.", assertion, 15 * MINUTE, vec![]);
+        let accepted = assertion && passes;
+        proptest::prop_assert_eq!(bed.mission.done, accepted);
+        proptest::prop_assert_eq!(bed.mission.status == Status::Paused, auto_stop && accepted);
+        proptest::prop_assert_eq!(!bed.notices.is_empty(), auto_stop && accepted);
+        proptest::prop_assert_eq!(bed.mission.check_at.is_some(), !(auto_stop && accepted));
+    }
 }

@@ -23,6 +23,7 @@ class Sample:
         # Match Vapor’s nearest Git directory, even if TMPDIR is inside a checkout.
         (self.project / ".git").mkdir(parents=True)
         self.database = self.root / ".local/share/vapor/vapor.db"
+        self.show_checks = False
         self.workspace = uuid.uuid4().hex
 
     def run(self, *args, folder=None):
@@ -76,7 +77,16 @@ class Sample:
             at = max([at] + [r["ended"] or r["at"] for r in entries])
         finally:
             db.close()
-        return dict(workspace="Personal", workspace_id=self.workspace, project="Harbor",
+        checks = []
+        if self.show_checks:
+            for item in self.run("checks", "upload.retry", "--history")["checks"]:
+                # Leave local row numbers, paths and writer identities in the temporary home.
+                checks.append(dict(topic=item["check"]["id"], state=item["state"],
+                                   claim=item["check"]["claim"], control=item["check"]["control"],
+                                   counterexample=item["check"]["counterexample"],
+                                   attempts=[dict(revision=a["revision"], outcome=a["outcome"],
+                                                  failure=a["failed_case"]) for a in item["attempts"]]))
+        return dict(checks=checks, workspace="Personal", workspace_id=self.workspace, project="Harbor",
                     board=board, revision=revision, as_of=at, entries=entries)
 
 

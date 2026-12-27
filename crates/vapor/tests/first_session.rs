@@ -51,7 +51,11 @@ impl Window {
             ..PtySize::default()
         };
         let pair = native_pty_system().openpty(size).unwrap();
-        let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_vapor"));
+        // Reuse the same journeys to qualify a copied Mac release.
+        let program = std::env::var_os("VAPOR_TEST_MAC_BUNDLE")
+            .map(|app| Path::new(&app).join("Contents/Helpers/vapor"))
+            .unwrap_or_else(|| env!("CARGO_BIN_EXE_vapor").into());
+        let mut command = CommandBuilder::new(program);
         command.args(args);
         command.cwd(folder);
         command.env_clear();

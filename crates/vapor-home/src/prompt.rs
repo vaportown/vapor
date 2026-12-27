@@ -1645,6 +1645,12 @@ impl Part for Prompt {
             return Did::Done;
         }
         self.let_voice(Dictation::stop);
+        if let Under::Folders(folders, _) = &mut self.under
+            && folders.tap(tap, cell, cx)
+        {
+            self.started = None;
+            return Did::Done;
+        }
         if self.field.tap(tap, cell, cx) {
             self.started = None;
             self.under = Under::Nothing;
@@ -1695,6 +1701,26 @@ impl Part for Prompt {
             | Hit::Login(_) => {}
         }
         Did::Done
+    }
+
+    fn has_input(&self, _home: &Home, _cx: &Cx) -> bool {
+        true
+    }
+
+    fn focus_input(&mut self, _home: &Home, _cx: &Cx) -> bool {
+        if self.voice.is_open() {
+            return true;
+        }
+        match &mut self.under {
+            Under::Folders(folders, _) => folders.focus_input(),
+            Under::OpenRouter(search, _) => search.field.move_to_end(),
+            Under::Models(_) | Under::Names { .. } | Under::Nothing => {
+                self.under = Under::Nothing;
+                self.started = None;
+                self.field.move_to_end();
+            }
+        }
+        true
     }
 
     fn flashes(&mut self, home: &Home) -> Option<Tap> {
@@ -4178,6 +4204,32 @@ Claude A   1 session                    resets Mon 7pm   71%
         ]
     }
 
+    // [prompt.choice]
+    #[test]
+    fn esc_restores_the_drafts_substitute_after_saving_another_default() {
+        let mut t = Try::empty();
+        t.home.choices.instead = instead::astra();
+        t.paste(TEXT);
+        t.cx.width = Margins::of(40).width;
+        t.press("tab down ctrl+s");
+        let [HomeRequest::SetDefault { choice }] = t.sent.as_slice() else {
+            panic!("{:?}", t.sent)
+        };
+        vapor_core::choice::make_default(&mut t.home.choices, choice);
+        t.home.choices.instead = None;
+        t.reply(HomeReply::Done);
+        t.press("esc");
+        assert_eq!(t.home.choices.default.target, Target::Model(Family::Neon));
+        assert!(t.head().contains("Astra"), "{}", t.head());
+        t.press("enter");
+        assert!(matches!(
+            t.sent.as_slice(),
+            [_, HomeRequest::Start { choice, instead_of: Some(wanted), .. }]
+                if choice.target == Target::Model(Family::Astra)
+                    && wanted.target == Target::Model(Family::Opus)
+        ));
+    }
+
     proptest! {
         // [prompt.choice]
         #[test]
@@ -4188,6 +4240,8 @@ Claude A   1 session                    resets Mon 7pm   71%
             full in any::<bool>(),
         ) {
             let mut t = if away { drawing() } else { Try::new() };
+            // This is the only offer. Esc can restore it after Ctrl+S changes the default.
+            let offered_for = full.then_some(t.home.choices.default.target);
             if full {
                 t.home.choices.instead = instead::astra();
                 t.press("ctrl+c");
@@ -4205,7 +4259,7 @@ Claude A   1 session                    resets Mon 7pm   71%
                         let mut home = t.home.clone();
                         if let Some(wanted) = &instead_of {
                             prop_assert_eq!(choice.target, Target::Model(Family::Astra));
-                            prop_assert_eq!(wanted.target, t.home.choices.default.target);
+                            prop_assert_eq!(Some(wanted.target), offered_for);
                             prop_assert!(choice.login.is_none());
                             // Only the daemon's proposal for these levels predicts
                             // a login. Editing the default can withdraw it.

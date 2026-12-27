@@ -641,7 +641,7 @@ fn ticks_go_together_with_the_persons_own_words() {
 
 // [queue.show-all]
 #[test]
-fn a_long_request_is_read_to_its_end_before_it_has_answers() {
+fn a_long_request_is_read_to_its_end_before_enter_can_answer() {
     let mut long = keys();
     let lines: Vec<_> = (0..60).map(|n| format!("+ line {n}")).collect();
     long.detail = Some(lines.join("\n"));
@@ -660,11 +660,15 @@ fn a_long_request_is_read_to_its_end_before_it_has_answers() {
     assert!(queue.open());
     read(&mut queue, &home, &cx(WIDE));
     let allow = answer("keys", Given::One("allow_once".into()));
-    for to in [19, 38, 57, 61] {
+    for at in [0, 18, 36, 54] {
         assert_eq!(press(&mut queue, &home, &[Code::Enter]), Did::Done);
         assert!(!draw(&queue, &home, WIDE).contains('['), "nothing to press");
         let foot = foot(&queue, &home, WIDE);
-        assert!(foot.contains(&format!("{to} of 61 lines")), "{foot}");
+        assert!(
+            foot.contains("61 lines") && foot.contains("Esc back"),
+            "{foot}"
+        );
+        assert_eq!(queue.page.unwrap().0, at);
         press(&mut queue, &home, &[Code::Down]);
         read(&mut queue, &home, &cx(WIDE));
     }
@@ -683,7 +687,7 @@ fn a_long_request_is_read_to_its_end_before_it_has_answers() {
     read(&mut queue, &home, &cx(WIDE));
     assert!(draw(&queue, &home, WIDE).contains("[Allow once]"));
     assert_eq!(press(&mut queue, &home, &[Code::Enter]), first);
-    assert_eq!(here(&queue, &home, &cx(WIDE)), ">  + line 18");
+    assert_eq!(here(&queue, &home, &cx(WIDE)), ">  + line 17");
     read(&mut queue, &home, &cx(WIDE));
     press(&mut queue, &home, &[Code::Down; 3]);
 
@@ -3738,4 +3742,176 @@ fn mission_lifecycle_notices_render_and_answer_at_narrow_and_wide_sizes() {
             given: Given::One("0".into()),
         }))
     );
+}
+
+// [queue.show-all] [screen.tap] [screen.guard]
+#[test]
+fn long_requests_keep_the_answers_above_the_text_and_page_by_tap() {
+    for size in [(27, 14), (40, 20), (60, 22), (80, 24), (120, 32)] {
+        let long = Need {
+            text: (0..84).map(|i| format!("./step-{i}\n")).collect(),
+            ..keys()
+        };
+        let mut screen = at_the_queue(size, feed([long]));
+        assert_eq!(answered(&mut screen, pressed(Code::Enter), 3_000), NONE);
+        let mut ms = 3_000;
+        let mut hit = |screen: &mut Screen, words| {
+            let (col, row) = place(screen.frame(), words).unwrap_or_else(|| {
+                panic!(
+                    "{size:?} missing {words} in {:?}",
+                    on_screen(screen.frame())
+                )
+            });
+            ms += 500;
+            answered(screen, Input::Tap { col, row }, ms)
+        };
+        let allow = place(screen.frame(), "Allow once").expect("pinned answer");
+        assert!(allow.1 < place(screen.frame(), "./step-0").unwrap().1);
+        // Answering early visits the first unseen row. It never queues a future answer.
+        assert_eq!(hit(&mut screen, "Allow once"), NONE);
+        for _ in 0..84 {
+            if place(screen.frame(), "./step-83").is_some() {
+                break;
+            }
+            assert_eq!(hit(&mut screen, "Next"), NONE);
+            assert_eq!(place(screen.frame(), "Allow once"), Some(allow), "{size:?}");
+        }
+        assert!(place(screen.frame(), "./step-83").is_some(), "{size:?}");
+        assert_eq!(hit(&mut screen, "Allow once"), ["keys"], "{size:?}");
+    }
+}
+
+// [queue.show-all] [queue.changed] [screen.guard]
+#[test]
+fn jumping_to_the_end_does_not_skip_review_or_answer_a_replacement() {
+    let request = Need {
+        text: (0..80).map(|i| format!("step-{i}\n")).collect(),
+        ..keys()
+    };
+    let mut screen = at_the_queue((40, 20), feed([request.clone()]));
+    assert_eq!(answered(&mut screen, pressed(Code::Enter), 3_000), NONE);
+    let tap = |screen: &mut Screen, words| {
+        let (col, row) = place(screen.frame(), words).unwrap();
+        Input::Tap { col, row }
+    };
+    let end = tap(&mut screen, "End");
+    assert_eq!(answered(&mut screen, end, 3_500), NONE);
+    assert!(place(screen.frame(), "step-79").is_some());
+    let allow = tap(&mut screen, "Allow once");
+    assert_eq!(answered(&mut screen, allow.clone(), 4_000), NONE);
+    assert!(
+        place(screen.frame(), "step-79").is_none(),
+        "Return to the skipped rows"
+    );
+    // Reflow changes what fits. The previous review does not carry over.
+    screen.resize(27, 14);
+    screen.frame();
+    let next = tap(&mut screen, "Next");
+    assert_eq!(answered(&mut screen, next, 4_500), NONE);
+    let replacement = Need {
+        seen: "2".into(),
+        text: "Something else".into(),
+        ..request
+    };
+    screen.daemon(feed([replacement]), 5_000);
+    assert_eq!(answered(&mut screen, allow, 5_000), NONE);
+}
+
+// [queue.show-all] [screen.tap] [screen.widths]
+#[test]
+fn writing_above_a_long_question_does_not_hide_later_or_open() {
+    for size in [(27, 14), (40, 20), (80, 24)] {
+        let long = Need {
+            text: "A line of context\n".repeat(80),
+            ..name()
+        };
+        let mut screen = at_the_queue(size, feed([long]));
+        assert_eq!(answered(&mut screen, pressed(Code::Enter), 3_000), NONE);
+        let text = place(screen.frame(), "A line of context").unwrap();
+        for label in [HINT, "Later", "Open"] {
+            let (_, row) =
+                place(screen.frame(), label).unwrap_or_else(|| panic!("{size:?} {label}"));
+            assert!(row < text.1, "{label} {size:?}");
+        }
+        let (col, row) = place(screen.frame(), HINT).unwrap();
+        assert_eq!(answered(&mut screen, Input::Tap { col, row }, 3_500), NONE);
+        assert_eq!(
+            answered(&mut screen, Input::Paste("Plans".into()), 4_000),
+            NONE
+        );
+        assert!(place(screen.frame(), "Plans").is_some());
+        assert_eq!(answered(&mut screen, pressed(Code::Enter), 4_500), NONE);
+    }
+}
+
+// [queue.show-all] [screen.tap] [screen.guard]
+#[test]
+fn the_arrows_continue_where_a_tap_or_wheel_left_a_long_request() {
+    for size in [(27, 14), (40, 20), (80, 24)] {
+        let long = Need {
+            text: (0..100)
+                .map(|i| format!("step-{i}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            ..keys()
+        };
+        let mut screen = at_the_queue(size, feed([long]));
+        assert_eq!(answered(&mut screen, pressed(Code::Enter), 3_000), NONE);
+        let (col, row) = place(screen.frame(), "End").unwrap();
+        assert_eq!(answered(&mut screen, Input::Tap { col, row }, 3_500), NONE);
+        for ms in [4_000, 4_500] {
+            assert!(place(screen.frame(), "step-99").is_some());
+            assert_eq!(answered(&mut screen, pressed(Code::Down), ms), NONE);
+            assert!(place(screen.frame(), "step-99").is_some(), "{size:?}");
+            if ms == 4_000 {
+                // Return to reading, then scroll independently of the keyboard.
+                assert_eq!(answered(&mut screen, pressed(Code::Up), 4_100), NONE);
+                assert_eq!(
+                    answered(&mut screen, Input::Wheel { col: 4, by: 100 }, 4_200),
+                    NONE
+                );
+            }
+        }
+        assert_eq!(answered(&mut screen, pressed(Code::Enter), 5_000), NONE);
+        assert!(
+            place(screen.frame(), "step-99").is_none(),
+            "skipped rows still need review"
+        );
+    }
+}
+
+// [queue.show-all] [screen.tap]
+#[test]
+fn switching_between_page_buttons_and_keys_never_skips_a_partial_page() {
+    for size in [(27, 14), (40, 20), (80, 24)] {
+        let steps: Vec<_> = (0..120).map(|i| format!("step-{i}")).collect();
+        let long = Need {
+            text: steps.join("\n"),
+            ..keys()
+        };
+        for (button, direction) in [("Next", Code::Down), ("Prev", Code::Up)] {
+            let mut screen = at_the_queue(size, feed([long.clone()]));
+            assert_eq!(answered(&mut screen, pressed(Code::Enter), 3_000), NONE);
+            for (ms, label) in [
+                (3_500, if button == "Next" { "Top" } else { "End" }),
+                (4_000, button),
+                (4_500, button),
+            ] {
+                let (col, row) = place(screen.frame(), label).unwrap();
+                assert_eq!(answered(&mut screen, Input::Tap { col, row }, ms), NONE);
+            }
+            let mut shown =
+                (0..steps.len()).filter(|i| place(screen.frame(), &steps[*i]).is_some());
+            let next = if direction == Code::Down {
+                shown.next_back().unwrap() + 1
+            } else {
+                shown.next().unwrap() - 1
+            };
+            assert_eq!(answered(&mut screen, pressed(direction), 5_000), NONE);
+            assert!(
+                place(screen.frame(), &steps[next]).is_some(),
+                "{size:?} {direction:?} skipped {next}"
+            );
+        }
+    }
 }

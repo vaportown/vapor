@@ -646,6 +646,64 @@ impl Bed {
 
 // [missions.recover]
 #[test]
+fn a_codex_workspace_timeout_preserves_the_unread_assignment_and_explains_the_retry() {
+    use vapor_proto::RESUME_FACET;
+
+    let bed = Bed::new();
+    let id = bed.works("Uploads");
+    let worker = bed.worker(&id).session.unwrap();
+    bed.finish(&worker, "First page.");
+    bed.wait(30);
+    assert!(bed.stand.world().running.remove(&worker));
+    bed.stand
+        .change(&worker, |task| task.state = TaskState::Exited);
+    bed.run();
+    let assignment = "Check the second page.";
+    let tell = Act::Tell {
+        session: "w1".into(),
+        text: assignment.into(),
+    };
+    crate::missions::act(&bed.desk.state, &id, &Author::Chat, &tell).unwrap();
+    bed.run();
+    assert_eq!(bed.stand.world().said.last().unwrap().1, assignment);
+    assert!(bed.worker(&id).say.is_none(), "the wrapper registered");
+
+    for attempt in 1..=2 {
+        let session = SessionId(format!("wrapper-{attempt}"));
+        let pid = std::process::id();
+        bed.stand.change(&worker, |task| {
+            task.provider = ProviderKind::Codex;
+            task.session_id = Some(session.clone());
+            task.pid = Some(pid);
+            let mut resume = task.facets[NATIVE_SESSION_FACET].clone();
+            resume["prompt"] = json!(assignment);
+            task.facets.insert(RESUME_FACET.into(), resume);
+        });
+        mission_receipts::record_workspace_timeout(bed.home.path(), &session, pid).unwrap();
+        bed.desk
+            .state
+            .hold_tasks()
+            .session_ended(&worker, 1, bed.now())
+            .unwrap();
+        assert!(bed.stand.world().running.remove(&worker));
+        bed.run();
+        if attempt == 1 {
+            let before_retry = bed.panes().len();
+            bed.wait(30);
+            assert_eq!(bed.stand.world().said.last().unwrap().1, assignment);
+            assert_eq!(before_retry, 2, "wait before retrying");
+        }
+    }
+    assert_eq!(bed.panes().len(), 3);
+    let questions = bed.db().mission_questions(&id).unwrap();
+    assert_eq!(questions.len(), 1);
+    let why = &questions[0].question;
+    assert!(why.contains("Codex") && why.contains("workspace"), "{why}");
+    assert!(!why.contains(assignment));
+}
+
+// [missions.recover]
+#[test]
 fn a_worker_that_crashes_goes_on_with_its_conversation() {
     let bed = Bed::new();
     let id = bed.works("Uploads");
@@ -1668,6 +1726,29 @@ fn only_the_current_opening_can_send_while_mission_writes_wait() {
     assert_eq!(send(&start.key()), None);
 }
 
+#[test]
+fn tidy_collects_old_start_receipts_without_restarting_the_daemon() {
+    let bed = Bed::new();
+    let home = bed.home.path();
+    let old = |id: &str| {
+        let file = mission_receipts::hold(home, id, id, 11).unwrap().unwrap();
+        file.set_modified(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap();
+        file
+    };
+    let running = old("running");
+    old("ended").unlock().unwrap();
+    mission_receipts::prepare(home, "fresh").unwrap();
+    let starts = home.join(".local/state/vapor/starts");
+    bed.desk.carry_out(&Task::Tidy, bed.clock());
+    assert!(!starts.join("ended").exists());
+    assert!(starts.join("fresh").exists());
+    assert!(starts.join("running").exists());
+    running.unlock().unwrap();
+    bed.desk.carry_out(&Task::Tidy, bed.clock());
+    assert!(!starts.join("running").exists());
+}
+
 #[tokio::test]
 async fn settling_a_mission_closes_the_unclaimed_pane_only() {
     use crate::home::actions::settle;
@@ -2175,6 +2256,15 @@ fn after_a_restart_of_rex_only_the_tab_of_a_finished_worker_closes() {
     bed.wait(60);
     assert_eq!(bed.stand.world().cleared, [first]);
     assert_eq!(bed.stand.world().running, HashSet::from([chat, second]));
+    // The archive drops the worker from the manager's next pass. Its
+    // block must also leave the daemon's set of attempted shell cleanups.
+    let host = &bed.desk.state.host_id().0;
+    bed.db()
+        .set_mission(host, &id, MissionAct::Archive, bed.now())
+        .unwrap();
+    bed.run();
+    bed.wait(60);
+    assert!(lock(&bed.desk.cleared).is_empty());
 }
 
 #[test]
@@ -3527,4 +3617,164 @@ fn a_real_client_takes_a_turn() {
         "asked": asked, "said": said,
     });
     println!("{}", serde_json::to_string_pretty(&shown).unwrap());
+}
+
+// [missions.turn] The new daemon must consult Field even when the manager
+// reports success and no worker blocks a stop.
+#[test]
+fn restarted_mission_rejects_done_without_its_required_replay() {
+    use vapor_proto::missions::{AutoStop, Edit, ManagerAnswer, StopPolicy};
+    let mut bed = Bed::new();
+    let id = bed.start("Uploads");
+    let edit = Edit {
+        require_checks: Some(vec!["upload".into()]),
+        auto_stop: Some(AutoStop::when_done(StopPolicy::default())),
+        ..Edit::default()
+    };
+    let pins = [vapor_proto::verification::Requirement {
+        id: "upload".into(),
+        digest: "a".repeat(64),
+    }];
+    bed.db()
+        .edit_mission_checks(&bed.mission(&id).0, &edit, &pins, bed.now())
+        .unwrap();
+    bed.restart();
+    *lock(&bed.stand.now) += 120;
+    let tasks = bed.desk.look(bed.clock()).unwrap();
+    let refresh = tasks
+        .iter()
+        .find(|task| matches!(task, Task::InspectChecks(_)))
+        .unwrap();
+    assert!(matches!(
+        bed.desk.carry_out(refresh, bed.clock()),
+        News::Nothing
+    ));
+    assert!(
+        !bed.desk
+            .look(bed.clock())
+            .unwrap()
+            .iter()
+            .any(|task| matches!(task, Task::InspectChecks(_)))
+    );
+    let turn = bed.mission(&id).1.turn.unwrap().id;
+    let answer = ManagerAnswer {
+        status: "All done.".into(),
+        next_check: String::new(),
+        done: true,
+        actions: Vec::new(),
+    };
+    bed.desk.hear(
+        News::Thought {
+            mission: id.clone(),
+            turn,
+            outcome: Some(Outcome::Answer(answer, T0 + DAY)),
+        },
+        bed.clock(),
+    );
+    let (mission, manager) = bed.mission(&id);
+    assert_eq!(mission.status, Status::Active);
+    assert!(!mission.done);
+    assert!(
+        mission.status_line.starts_with("Waiting for checks."),
+        "{mission:?}"
+    );
+    assert!(mission.check_at.is_some());
+    assert_eq!(manager.stop.outcome, None);
+    assert_eq!(manager.stop.checks, 1);
+    assert!(bed.asks().is_none());
+}
+
+// [missions.turn] The runner reply is synthetic. Git, the pinned definition,
+// the Field record, the mission manager, and both daemon starts are local.
+#[test]
+#[ignore = "waits for Git subprocesses (scripts/long-tests.sh)"]
+fn a_mission_requires_the_latest_field_pass_across_a_restart() {
+    use vapor_proto::missions::{AutoStop, Edit, ManagerAnswer, StopPolicy};
+    use vapor_proto::verification::{Action, CheckOutcome};
+    let mut bed = Bed::new();
+    let app = repository(&bed);
+    let topic = "upload".to_owned();
+    let command = vec![
+        "node".to_owned(),
+        "--test".into(),
+        "--test-reporter=tap".into(),
+        "upload.test.mjs".into(),
+    ];
+    let catalog = json!({"version":1,"checks":[{
+        "id":topic,"claim":"Wait for the first upload.",
+        "files":["upload.test.mjs"], "tests":["upload.test.mjs"],
+        "counterexample":"Two uploads finish.", "control":"One request is enough.",
+        "runner":"node","command":command,"cases":["one upload"]
+    }]});
+    std::fs::create_dir(app.join(".vapor")).unwrap();
+    std::fs::write(app.join(".vapor/checks.json"), catalog.to_string()).unwrap();
+    std::fs::write(
+        app.join("upload.test.mjs"),
+        "import test from 'node:test'\ntest('one upload', () => {})\n",
+    )
+    .unwrap();
+    git(&app, &["add", "-A"]);
+    git(&app, &["commit", "-qm", "Require one upload"]);
+    let id = bed.start("Uploads");
+    let mission = bed.mission(&id).0;
+    let pins = vapor_field::pin_checks(&mission.folder, std::slice::from_ref(&topic)).unwrap();
+    let edit = Edit {
+        require_checks: Some(vec![topic.clone()]),
+        auto_stop: Some(AutoStop::when_done(StopPolicy::default())),
+        ..Edit::default()
+    };
+    bed.db()
+        .edit_mission_checks(&mission, &edit, &pins, bed.now())
+        .unwrap();
+
+    let report = |bed: &Bed, action| {
+        vapor_field::verification::answer(&bed.db(), &mission.folder, None, action).unwrap()
+    };
+    let begin = || Action::Begin {
+        id: topic.clone(),
+        command: command.clone(),
+    };
+    let finish = |number| Action::Finish {
+        id: topic.clone(),
+        number,
+        outcome: CheckOutcome::Passed,
+        failed_case: None,
+    };
+    let first = report(&bed, begin()).checks[0].attempts[0].number;
+    report(&bed, finish(first));
+    let pending = report(&bed, begin()).checks[0].attempts[0].number;
+    bed.restart();
+    let turn = |bed: &Bed, seconds| {
+        *lock(&bed.stand.now) += seconds;
+        bed.desk.look(bed.clock()).unwrap();
+        let turn = bed.mission(&id).1.turn.unwrap().id;
+        let answer = ManagerAnswer {
+            status: "The upload succeeded.".into(),
+            next_check: String::new(),
+            done: true,
+            actions: Vec::new(),
+        };
+        bed.desk.hear(
+            News::Thought {
+                mission: id.clone(),
+                turn,
+                outcome: Some(Outcome::Answer(answer, T0 + DAY)),
+            },
+            bed.clock(),
+        );
+        bed.mission(&id)
+    };
+    let (blocked, manager) = turn(&bed, 120);
+    assert!(
+        !blocked.done && blocked.status_line.contains("incomplete"),
+        "{blocked:?}"
+    );
+    assert!(manager.stop.outcome.is_none());
+    report(&bed, finish(pending));
+    let (passed, manager) = turn(&bed, 300);
+    assert!(passed.done && passed.status == Status::Paused);
+    assert_eq!(
+        manager.stop.outcome,
+        Some(vapor_core::missions::StopOutcome::Finished)
+    );
 }

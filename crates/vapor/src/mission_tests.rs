@@ -431,6 +431,7 @@ fn a_mission_reads_from_top_to_bottom() {
             effort: None,
             models: Vec::new(),
             limit: Some(1_500),
+            checks: None,
             auto_stop: None,
             read_to: 3,
             last_line: 3,
@@ -512,13 +513,13 @@ Log
         })
     );
     assert!(plan(&["show", "--follow", "--json"], "").is_err());
-    let update = fresh_log(&shown, 2, NOW, 0);
+    let update = fresh_log(&shown, 2, None, NOW, 0);
     assert!(update.contains("One test"));
     assert!(!update.contains("Started w1"));
-    assert!(fresh_log(&shown, 3, NOW, 0).is_empty());
+    assert!(fresh_log(&shown, 3, None, NOW, 0).is_empty());
     let mut gap = shown.clone();
     gap.log.drain(..2);
-    assert!(fresh_log(&gap, 0, NOW, 0).contains("Missed 2"));
+    assert!(fresh_log(&gap, 0, None, NOW, 0).contains("Missed 2"));
     let list = |shown| {
         let missions = vec![shown];
         let list = Request::List { all: false };
@@ -535,6 +536,39 @@ Log
         json_reply(&reply).unwrap(),
         serde_json::to_string_pretty(&shown).unwrap()
     );
+    let mut blocked = shown.clone();
+    blocked.mission.checks = Some(vapor_proto::missions::Checks {
+        required: vec![vapor_proto::verification::Requirement {
+            id: "dns".into(),
+            digest: "a".repeat(64),
+        }],
+        problem: Some("Failed replay.".into()),
+    });
+    for line in [list(blocked.clone()), show(&blocked, NOW, 0)] {
+        assert!(line.contains("Required checks (dns)"));
+        assert!(line.contains("Failed replay."));
+        assert!(!line.contains("aaaaaaaa"));
+    }
+    // A replay can finish without anyone writing into the mission log.
+    let mut passed = blocked.clone();
+    passed.mission.checks.as_mut().unwrap().problem = None;
+    let before = blocked.mission.checks.as_ref();
+    let after = passed.mission.checks.as_ref();
+    assert!(fresh_log(&blocked, 3, before, NOW, 0).is_empty());
+    assert_eq!(
+        fresh_log(&passed, 3, before, NOW, 0),
+        "Required checks passed (dns)"
+    );
+    assert!(fresh_log(&passed, 3, after, NOW, 0).is_empty());
+    assert!(fresh_log(&blocked, 3, after, NOW, 0).contains("Failed replay."));
+    assert!(fresh_log(&shown, 3, after, NOW, 0).contains("removed"));
+    let serialized = json_reply(&Reply::Mission {
+        mission: Box::new(blocked),
+    })
+    .unwrap();
+    let data: serde_json::Value = serde_json::from_str(&serialized).unwrap();
+    assert_eq!(data["checks"]["required"][0]["id"], "dns");
+    assert_eq!(data["checks"]["problem"], "Failed replay.");
     // No login has room, or the mission is at its limit.
     let until = Some(NOW + 30 * 3_600);
     let waits = Shown {
@@ -658,6 +692,7 @@ fn auto_stop_create_edit_validation_and_show_output() {
             effort: None,
             models: Vec::new(),
             limit: None,
+            checks: None,
             auto_stop: Some(StopPolicy {
                 max_checks: Some(3),
                 until: Some(NOW + 1_800),
@@ -679,4 +714,34 @@ fn auto_stop_create_edit_validation_and_show_output() {
         output.contains("Stops automatically when done, at most 3 checks, deadline 6:30pm"),
         "{output}"
     );
+}
+
+// [missions.start-once] The request cannot silently lose its checks on an older daemon.
+#[test]
+fn mission_checks_are_opt_in_and_only_edit_can_clear_them() {
+    let req = request(&[
+        "create",
+        "Ship.",
+        "--until-done",
+        "--require-checks",
+        "dns,build",
+    ]);
+    assert!(
+        matches!(&req, Request::CreateChecked { require_checks, auto_stop: Some(_), .. } if require_checks == &["dns", "build"])
+    );
+    assert!(answer(&req, 422, b"").unwrap_err().contains("matching"));
+    let edit = |args: &[&str]| match request(&[&["edit"], args].concat()) {
+        Request::Edit { edit, .. } => edit,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        edit(&["--require-checks", "dns"]).require_checks.unwrap(),
+        ["dns"]
+    );
+    assert!(edit(&["--clear-checks"]).require_checks.unwrap().is_empty());
+    for bad in ["", "foo,", "D", "x,x", ".", "a b", "--clear-checks"] {
+        assert!(plan(&["create", "Ship.", "--require-checks", bad], "").is_err());
+    }
+    assert!(plan(&["create", "Ship.", "--clear-checks"], "").is_err());
+    assert!(plan(&["edit", "--clear-checks", "--require-checks", "dns"], "").is_err());
 }

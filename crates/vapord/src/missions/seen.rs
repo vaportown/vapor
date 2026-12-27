@@ -14,7 +14,7 @@ use vapor_proto::home::{Client, Role, Secs};
 use vapor_proto::missions::mission_of;
 use vapor_proto::{
     AccountId, AccountRecord, AttentionKind, LandingPhase, NATIVE_SESSION_FACET, ProviderKind,
-    TaskRecord, TaskState,
+    RESUME_FACET, SessionId, TaskRecord, TaskState,
 };
 use vapor_providers::completed_turn::read_completed_turn;
 use vapor_providers::manager_turn::transcript;
@@ -81,6 +81,7 @@ struct Noted {
     /// The conversation when it was read, and whether work in the background still counted.
     read: Option<(Stamp, bool)>,
     turn: Option<(String, String)>,
+    timeout: Option<(SessionId, u32, bool)>,
 }
 
 /// Where a conversation is, or when it wasn't found.
@@ -112,6 +113,7 @@ impl Eyes {
             file: None,
             read: None,
             turn: None,
+            timeout: None,
         });
         let conversation = if opencode {
             None
@@ -144,6 +146,26 @@ impl Eyes {
         }
         let silent = clock.awake.saturating_sub(noted.alive);
         let mut doing = doing(task, noted.since, opencode);
+        if matches!(doing, Doing::Closed(How::Crashed(_)))
+            && task.provider == ProviderKind::Codex
+            && crate::tasks::exit_code(task) == Some(1)
+            && let (Some(session), Some(pid)) = (&task.session_id, task.pid)
+            && noted.workspace_timed_out(home, session, pid)
+        {
+            // Only a resume of the same conversation may repeat its prompt.
+            // The task's original prompt can belong to a much older turn.
+            let unsent = task.facets.get(RESUME_FACET).and_then(|resume| {
+                let (id, _) = crate::home::actions::conversation(task)?;
+                if resume["id"].as_str()? != id {
+                    return None;
+                }
+                resume["prompt"].as_str().map(str::to_owned)
+            });
+            doing = Doing::Closed(How::StartTimedOut {
+                why: "Codex timed out looking up the workspace before work began".into(),
+                unsent,
+            });
+        }
         let ended = matches!(doing, Doing::Closed(_));
         let over = ended || matches!(doing, Doing::Idle { .. });
         let unheard = doing == Doing::Working && silent >= UNHEARD;
@@ -201,6 +223,19 @@ impl Eyes {
 }
 
 impl Noted {
+    // The wrapper writes the receipt before it reports its exit. Read it once per exit.
+    fn workspace_timed_out(&mut self, home: &Path, session: &SessionId, pid: u32) -> bool {
+        if let Some((seen, process, timeout)) = &self.timeout
+            && seen == session
+            && *process == pid
+        {
+            return *timeout;
+        }
+        let timeout = vapor_providers::mission_receipts::workspace_timed_out(home, session, pid);
+        self.timeout = Some((session.clone(), pid, timeout));
+        timeout
+    }
+
     /// Finding a conversation can take a look into many folders, so remember its place.
     fn file(
         &mut self,

@@ -133,8 +133,12 @@ pub enum Piece {
     /// The mark of a product. Without pictures, Vapor's own is a sign, and the cells of a
     /// client's stay empty.
     Mark(Mark),
-    /// A macOS-style toggle switch illustration, four cells wide.
-    Switch { on: bool, tone: Tone },
+    /// A four-cell switch. A diagram has no tap.
+    Switch {
+        on: bool,
+        tone: Tone,
+        tap: Option<Tap>,
+    },
     /// A keyboard shortcut cap (such as `⌘,` or `⌘J`).
     Keycap(String),
 }
@@ -180,7 +184,11 @@ impl Piece {
     }
 
     pub const fn switch(on: bool, tone: Tone) -> Self {
-        Self::Switch { on, tone }
+        Self::Switch {
+            on,
+            tone,
+            tap: None,
+        }
     }
 
     /// Cells it takes on screen.
@@ -488,8 +496,9 @@ pub enum Code {
     End,
     PageUp,
     PageDown,
-    /// Speaks where somebody can type. No other function key does anything.
+    /// Speaks where somebody can type.
     F2,
+    F12,
 }
 
 /// A key press. `Tab` with `shift` is Shift+Tab.
@@ -665,6 +674,16 @@ pub trait Part {
         self.tap(tap, home, cx)
     }
 
+    /// Whether this part currently shows a text field that empty space below it should focus.
+    fn has_input(&self, _home: &Home, _cx: &Cx) -> bool {
+        false
+    }
+
+    /// Clicking empty space that belongs to this part focuses its active text field, if any.
+    fn focus_input(&mut self, _home: &Home, _cx: &Cx) -> bool {
+        false
+    }
+
     fn paste(&mut self, _text: &str, _home: &Home, _cx: &Cx) -> Did {
         Did::Pass
     }
@@ -724,6 +743,12 @@ pub trait Part {
 
     /// Vapor can't restart now without cutting the person off, such as while they speak.
     fn is_busy(&self) -> bool {
+        false
+    }
+
+    /// A wheel or tap moved the highlight out of view. Return true if the arrow
+    /// resumed reading on the line immediately beyond the visible edge.
+    fn resume_page(&mut self, _key: &str, _nth: usize, _down: bool, _cx: &Cx) -> bool {
         false
     }
 

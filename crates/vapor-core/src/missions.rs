@@ -65,6 +65,7 @@ const RESERVE: Secs = 6 * HOUR;
 const FAILURES: u32 = 3;
 /// Retry a worker once. The chat also gets a fresh conversation.
 const WORKER_FAILURES: u32 = 2;
+const RETRY_DELAY: Secs = 30;
 const CHAT_FAILURES: u32 = WORKER_FAILURES + 1;
 const SESSION_FAILURE: &str = "failure/";
 /// How many turns in a row the workers' own lines may void.
@@ -448,6 +449,11 @@ pub enum How {
     Quit,
     /// The wrapper failed before it attached to this opening.
     LaunchFailed(String),
+    /// The wrapper attached, but the client timed out before it could take the prompt.
+    StartTimedOut {
+        why: String,
+        unsent: Option<String>,
+    },
     Crashed(String),
     /// The pane went away with its Rex server.
     Lost,
@@ -463,7 +469,7 @@ impl SeenSession {
 /// Remember its turn so it can't count as progress after a retry or restart.
 fn remember_old_turn(session: Option<&SeenSession>, last: &mut Option<String>) {
     if let Some(SeenSession {
-        doing: Doing::Opening | Doing::Closed(How::LaunchFailed(_)),
+        doing: Doing::Opening | Doing::Closed(How::LaunchFailed(_) | How::StartTimedOut { .. }),
         turn: Some((id, _)),
         ..
     }) = session
@@ -645,18 +651,26 @@ impl Worker {
     }
 
     /// Keeps what it was told for its next pane.
+    /// A session with no conversation starts with its saved brief if the
+    /// person reopens it. Keep later instructions separate until we open it.
     fn keep_words(&mut self) {
-        // Resume a delivered instruction in its conversation without repeating it.
-        let told = self.tell.take().filter(|t| !t.delivered).map(|t| t.text);
         if self.ran {
+            // Resume a delivered instruction in its conversation without repeating it.
+            let told = self.tell.take().filter(|t| !t.delivered).map(|t| t.text);
             let words: Vec<String> = self.say.take().into_iter().chain(told).collect();
             self.say = Some(if words.is_empty() {
                 CARRY_ON.into()
             } else {
                 words.join("\n\n")
             });
-        } else if let Some(told) = told {
-            self.brief = format!("{}\n\n{told}", self.brief);
+        } else if self.session.is_none() {
+            self.add_to_brief();
+        }
+    }
+
+    fn add_to_brief(&mut self) {
+        if let Some(told) = self.tell.take().filter(|t| !t.delivered) {
+            self.brief = format!("{}\n\n{}", self.brief, told.text);
         }
     }
 }
@@ -1530,13 +1544,17 @@ impl<'a> Work<'a> {
                 self.group_closed();
             }
             How::Quit => chat.dealt = true,
-            How::LaunchFailed(why) | How::Crashed(why) if active => self.chat_failed(why),
+            How::LaunchFailed(why) | How::StartTimedOut { why, .. } | How::Crashed(why)
+                if active =>
+            {
+                self.chat_failed(why)
+            }
             How::Lost if active => {
                 chat.dealt = true;
                 self.open_chat();
             }
             // A paused mission starts nothing. It deals with this when it goes on.
-            How::LaunchFailed(_) | How::Crashed(_) | How::Lost => {}
+            How::LaunchFailed(_) | How::StartTimedOut { .. } | How::Crashed(_) | How::Lost => {}
         }
     }
 
@@ -1592,15 +1610,16 @@ impl<'a> Work<'a> {
         let doing = session.map(|s| &s.doing);
         match &mut worker.stage {
             Stage::Queued if session.is_some_and(SeenSession::open) => {
-                // The person reopened it during the wait. Asking Rex to reopen a live
-                // session returns its ID without delivering the start prompt.
-                worker.keep_words();
-                let text = worker.say.take().unwrap_or_else(|| worker.brief.clone());
-                worker.tell = Some(Tell {
-                    text,
-                    ..Tell::default()
-                });
-                worker.owes = false;
+                // A manual resume opens a conversation without a prompt. A
+                // first start already has the brief and needs only later words.
+                if worker.ran {
+                    worker.keep_words();
+                    worker.tell = worker.say.take().map(|text| Tell {
+                        text,
+                        ..Tell::default()
+                    });
+                }
+                worker.owes = !worker.ran;
                 worker.stage = Stage::Open;
             }
             Stage::Queued | Stage::Opening { asked: false, .. } => return,
@@ -1797,6 +1816,21 @@ impl<'a> Work<'a> {
             How::Quit if owes && worker.tell.as_ref().is_none_or(|t| t.delivered) => Why::Finished,
             // Nothing is lost when its work was done.
             _ if !owes && worker.tell.is_none() => Why::Finished,
+            How::StartTimedOut { why, unsent } => {
+                // Registration can precede the timeout by a minute. Restore the
+                // opening's prompt before keep_words adds any later instruction.
+                if let Some(prompt) = unsent {
+                    worker.say = Some(prompt.clone());
+                } else if worker.reported.is_none() {
+                    worker.ran = false;
+                }
+                self.failed(i, why);
+                let worker = &mut self.step.manager.workers[i];
+                if worker.failed == 1 {
+                    worker.retry_at = self.view.now.saturating_add(RETRY_DELAY);
+                }
+                return;
+            }
             How::Crashed(why) => return self.failed(i, why),
             // It goes on where it was, or with what it was told.
             How::Quit | How::Lost => {
@@ -1949,7 +1983,12 @@ impl<'a> Work<'a> {
     /// Ends a worker and closes its pane, if it has one.
     fn end(&mut self, i: usize, why: Why) {
         let worker = &mut self.step.manager.workers[i];
-        (worker.tell, worker.owes) = (None, false);
+        if why == Why::Again {
+            worker.keep_words();
+        } else {
+            worker.tell = None;
+        }
+        worker.owes = false;
         worker.stage = Stage::Ended {
             why,
             // The daemon may have asked for the pane of one that can't start, and stopped before
@@ -1985,6 +2024,9 @@ impl<'a> Work<'a> {
                 return self.make_room();
             }
             let worker = &mut self.step.manager.workers[i];
+            if !worker.ran {
+                worker.add_to_brief();
+            }
             worker.panes += 1;
             worker.key = format!("{}-{}", self.view.mission.id, worker.name);
             if worker.panes > 1 {
@@ -2229,6 +2271,36 @@ impl<'a> Work<'a> {
         }
     }
 
+    /// [missions.turn] The manager can request completion, but only Field
+    /// evidence can satisfy pinned requirements. A note does not wake the
+    /// manager immediately and spend another turn on the same missing result.
+    fn block_unverified_completion(&mut self) -> bool {
+        if !self.step.done || !self.active() {
+            return false;
+        }
+        let Some(why) = self
+            .view
+            .mission
+            .checks
+            .as_ref()
+            .and_then(|c| c.problem.as_deref())
+        else {
+            return false;
+        };
+        let status = head(
+            &format!("Waiting for checks. {}", redact_secrets(&one_line(why))),
+            HEADLINE,
+        );
+        if status != self.view.mission.status_line {
+            self.line(Author::Vapor, EntryKind::Note, status.clone(), None);
+        }
+        self.step.status_line = status;
+        self.step.done = false;
+        self.step.manager.done = 0;
+        self.step.manager.look_at = Some(self.view.now + 5 * MINUTE);
+        true
+    }
+
     fn apply(&mut self, turn: &Turn, answer: &ManagerAnswer, next: Secs) -> Result<(), String> {
         let View { mission, now, .. } = self.view;
         // Every session can read it, on any login.
@@ -2251,11 +2323,14 @@ impl<'a> Work<'a> {
             }
             self.act(&Author::Manager, act)?;
         }
-        if status != mission.status_line {
-            self.line(Author::Manager, EntryKind::Note, status.clone(), None);
-        }
-        self.step.status_line = status;
         self.step.done = answer.done;
+        let blocked = self.block_unverified_completion();
+        if !blocked {
+            if status != mission.status_line {
+                self.line(Author::Manager, EntryKind::Note, status.clone(), None);
+            }
+            self.step.status_line = status;
+        }
         // Only an accepted answer consumes the snapshot. Close gaps as
         // their missing entries arrive, even across a daemon restart.
         let ahead = &mut self.step.manager.read_ahead;
@@ -2281,11 +2356,13 @@ impl<'a> Work<'a> {
         }
         let manager = &mut self.step.manager;
         let before = if mission.done { manager.done } else { 0 };
-        manager.done = if answer.done { before + 1 } else { 0 };
-        if mission.auto_stop.is_some() && !answer.done {
+        manager.done = if self.step.done { before + 1 } else { 0 };
+        if mission.auto_stop.is_some() && !self.step.done {
             manager.stop.checks = manager.stop.checks.saturating_add(1);
         }
-        manager.look_at = Some(if answer.done {
+        manager.look_at = Some(if blocked {
+            now + 5 * MINUTE
+        } else if self.step.done {
             now + DONE[(before as usize).min(DONE.len() - 1)] * DAY
         } else {
             // A schedule keeps a mission going by itself, so its manager may rest longer.
@@ -2447,6 +2524,16 @@ impl<'a> Work<'a> {
 
     /// Gives an active mission its next check. This is the only place that sets one.
     fn finish(mut self) -> Option<Step> {
+        // A group pause or an answer to a question must not need a pass.
+        // Discard the pending completion and look again when resumed.
+        if self.view.mission.checks.is_some()
+            && self.view.mission.status == Status::Active
+            && self.step.status == Status::Paused
+            && self.step.manager.stop.outcome != Some(StopOutcome::Finished)
+        {
+            self.step.done = false;
+            self.step.manager.done = 0;
+        }
         if self.step.status != Status::Active {
             self.step.manager.turn = None;
             self.step.manager.empty = None;
@@ -2462,7 +2549,6 @@ impl<'a> Work<'a> {
                     continue;
                 }
                 if worker.tell.is_some() {
-                    worker.keep_words();
                     self.end(i, Why::Again);
                 } else {
                     self.end(i, Why::Archived);
@@ -2528,12 +2614,12 @@ impl<'a> Work<'a> {
     }
 }
 
-/// The first retry is immediate. Further tries without a finished turn wait longer.
+/// The first retry is immediate unless a worker timed out at startup.
 fn retry_at(now: Secs, failures: u32) -> Secs {
     if failures < 2 {
         return 0;
     }
-    let delay = 30_u64.saturating_mul(2_u64.saturating_pow(failures - 2));
+    let delay = RETRY_DELAY.saturating_mul(2_u64.saturating_pow(failures - 2));
     now.saturating_add(delay.min(6 * HOUR))
 }
 

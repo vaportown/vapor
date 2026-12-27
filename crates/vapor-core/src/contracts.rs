@@ -10,6 +10,8 @@ use vapor_proto::{
     ProviderKind, QueuedPrompt, SessionId, SwapEpoch, TranscriptWatermark,
 };
 
+pub use vapor_proto::verification::CheckOutcome;
+
 /// Deterministic clock abstraction (real wall clock in production, `SimClock` in DST).
 pub trait Clock: Send + Sync {
     fn now_secs(&self) -> u64;

@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 use std::{env, path::PathBuf, process::ExitCode};
+use vapor_field::verification;
 use vapor_field::{check_draft, parse, project, render};
 use vapor_proto::field::Action;
 use vapor_store::{VaporStore, default_vapor_db_path};
@@ -15,18 +16,26 @@ Share decisions and reserve files with other agents on this computer.
 
   vapor-field --version
   vapor-field [--file PATH] [--topic TOPIC] [--history]
+  vapor-field ask QUESTION [--file PATH]
   vapor-field find [TEXT] [--since DATE] [--until DATE]
   vapor-field --as NAME note TOPIC TEXT [--file PATH] [--source URL]
   vapor-field --as NAME decide TOPIC TEXT [--file PATH] [--source URL] [--replaces NUMBER]
   vapor-field --as NAME work TOPIC TEXT --file PATH
   vapor-field --as NAME done NUMBER
+  vapor-field checks [ID] [--file PATH] [--history | --review]
+  vapor-field --as NAME replay ID [--json] -- COMMAND
 
-  vapor-field --as ada work upload \"Test retries.\" --file src/upload.rs
+Review the tests before running the command. Standalone results are advisory.
+
+  vapor-field --as ada decide retries \"When should uploads retry? Wait for the lock.\"
+  vapor-field ask \"When should uploads retry?\"
   vapor-field find --file src/upload.rs
 
 Use a short lowercase name for each writer. Anyone can reuse a local name.
-Reads accept --file, --topic, --source, --session local:NAME, --kind decision|note|work,
---since, --until, --history, and --page N. Add --json to any command.
+Use ask to suggest up to three current decisions by matching words.
+With find or no subcommand, use --file, --topic, --source, --session local:NAME,
+--kind decision|note|work, --since, --until, --history, and --page N.
+Add --json to any command.
 Use UTC dates or RFC 3339 times. --until shows the board before that time.
 Use --history for replaced decisions and past work. Use an HTTPS source without a query.
 A replacement needs the number of the current decision on its topic.
@@ -35,12 +44,15 @@ Worktrees share one board. Use paths from the project root. Each folder outside
 Git has its own board. Work reserves one file for an hour or until done.
 Run vapor field in Vapor to search and cite chapters from sessions.";
 
-fn run(args: &[String]) -> Result<String, String> {
+fn run(args: &[String]) -> Result<(String, bool), String> {
     if args == ["--version"] {
-        return Ok(concat!("vapor-field ", env!("CARGO_PKG_VERSION")).into());
+        return Ok((
+            concat!("vapor-field ", env!("CARGO_PKG_VERSION")).into(),
+            true,
+        ));
     }
     if args == ["--help"] || args == ["-h"] {
-        return Ok(HELP.into());
+        return Ok((HELP.into(), true));
     }
     if env::var_os("VAPOR_SESSION_ID").is_some() {
         return Err("Use vapor field in a Vapor session to keep your session ID.".into());
@@ -52,25 +64,58 @@ fn run(args: &[String]) -> Result<String, String> {
     if name.is_some_and(|value| vapor_core::secrets::redact_secrets(value) != value) {
         return Err("Leave private values out of shared records.".into());
     }
+    let home = env::var_os("HOME")
+        .or_else(|| env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .ok_or("Set HOME to the full path of your home folder.")?;
+    if let Some(opts) =
+        verification::options(args).map_err(|e| e.replace("vapor field", "vapor-field"))?
+    {
+        let read = matches!(
+            opts.action,
+            vapor_proto::verification::Action::Inspect { .. }
+        );
+        let author = match (read, name) {
+            (true, None) => None,
+            (false, Some(n))
+                if vapor_proto::field::valid_topic(n)
+                    && vapor_store::scrub_text_secrets(n).1 == 0 =>
+            {
+                Some(format!("local:{n}"))
+            }
+            _ => return Err("Use --as NAME for a replay and omit it when reading checks.".into()),
+        };
+        let folder = env::current_dir()
+            .ok()
+            .and_then(|p| p.into_os_string().into_string().ok())
+            .ok_or("Open the project folder.")?;
+        let db = VaporStore::field_open(&default_vapor_db_path(&home))?;
+        let send = |action| verification::answer(&db, &folder, author.as_deref(), action);
+        let mut report = send(opts.action.clone())?;
+        if let Some(finish) = verification::replay(&folder, &opts.action, &report)? {
+            report = send(finish)?;
+        }
+        let cli = format!("vapor-field --as {}", name.unwrap_or("NAME"));
+        return Ok((
+            verification::display(&report, &opts, &cli)?,
+            verification::exit_ok(&opts.action, &report),
+        ));
+    }
     let (action, json) = parse(args).map_err(|e| e.replace("vapor field", "vapor-field"))?;
-    let page = match &action {
-        Action::Read(q) => q.page,
+    let (page, suggest) = match &action {
+        Action::Read(q) => (q.page, q.suggest),
         Action::Write(draft) => {
             check_draft(draft)?;
-            0
+            (0, false)
         }
-        Action::Done(_) => 0,
+        Action::Done(_) => (0, false),
     };
     let folder = env::current_dir()
         .ok()
         .and_then(|path| path.into_os_string().into_string().ok())
         .and_then(|path| project(&path))
         .ok_or("Field could not find the project folder.")?;
-    let home = env::var_os("HOME")
-        .or_else(|| env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .ok_or("Set HOME to the full path of your home folder.")?;
     let board = VaporStore::field_local(
         &default_vapor_db_path(&home),
         &folder,
@@ -79,9 +124,11 @@ fn run(args: &[String]) -> Result<String, String> {
         vapor_os::time::now_secs,
     )?;
     if json {
-        serde_json::to_string(&board).map_err(|e| e.to_string())
+        serde_json::to_string(&board)
+            .map(|text| (text, true))
+            .map_err(|e| e.to_string())
     } else {
-        Ok(render(&board, page, "vapor-field"))
+        Ok((render(&board, page, suggest, "vapor-field"), true))
     }
 }
 
@@ -96,9 +143,13 @@ fn main() -> ExitCode {
             .collect()
     };
     match result {
-        Ok(text) => {
+        Ok((text, passed)) => {
             println!("{}", safe(text));
-            ExitCode::SUCCESS
+            if passed {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
         }
         Err(message) => {
             eprintln!("{}", safe(message));

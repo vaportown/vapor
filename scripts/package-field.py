@@ -41,9 +41,9 @@ with tempfile.TemporaryDirectory(prefix="field-package-") as workspace:
     home.mkdir()
     project.mkdir()
 
-    def run(*args, ok=True):
+    def run(*args, ok=True, cwd=project):
         result = subprocess.run([field, *args], env={"HOME": str(home), "PATH": os.defpath},
-                                cwd=project, capture_output=True, text=True, timeout=20)
+                                cwd=cwd, capture_output=True, text=True, timeout=20)
         assert result.returncode == (0 if ok else 1), result
         return result.stdout if ok else result.stderr
 
@@ -58,4 +58,12 @@ with tempfile.TemporaryDirectory(prefix="field-package-") as workspace:
     second, = json.loads(run("--as", "ben", *work, "--json"))["entries"]
     assert second["session"] == "local:ben" and first["id"] != second["id"]
     assert not list(project.iterdir())
+
+    # [field.project] The extracted command can read the documented check without running it.
+    report = json.loads(run("checks", "mission.worker.wait", "--json", cwd=Path.cwd()))
+    finding, = report["checks"]
+    catalog = json.loads(Path(".vapor/checks.json").read_text())
+    assert report["revision"] == source
+    assert finding["check"]["id"] == "mission.worker.wait" and finding["check"] in catalog["checks"]
+    assert finding["state"] == "missing" and not finding["attempts"]
 print(f"Passed the handoff with {archive.name} from {source}.")

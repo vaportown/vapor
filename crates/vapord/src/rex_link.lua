@@ -347,9 +347,20 @@ end
 
 -- This connection owns each pane that it makes. The app sets the size of a pane only when it
 -- owns it, or when nobody does.
-local function opened(group, made)
+local function opened(group, made, ask)
+  local pane = { group = group, block = made.block_ids[1] }
+  -- Remember the block even if disowning it or returning the reply fails.
+  if ask.closes == "never" then say({ session_pane = pane }) end
   rex.call("session.disown_block", { session_id = group, block_ids = made.block_ids })
-  return { group = group, block = made.block_ids[1] }
+  return pane
+end
+
+-- An exit belongs to the last program. If Rex has started another one, or
+-- cannot say what happened, the pane stays.
+local function ended(was)
+  if type(was) ~= "table" or was.child ~= nil or was.foreground ~= nil then return false end
+  local code = type(was.last_exit) == "table" and was.last_exit.exit_code
+  return type(code) == "number" and code % 1 == 0
 end
 
 -- Rex keeps a pane whose program failed quickly. With the longest time that Rex takes, 49 days,
@@ -397,13 +408,16 @@ function run.open(ask)
   if old then
     -- A pane makes room when its program has ended.
     local was = process(old.group, old.block)
-    local made = was and was.last_exit and not was.child and rex.call("session.new_split", {
+    local made = ended(was) and rex.call("session.new_split", {
       session_id = old.group, anchor_id = old.block, direction = "horizontal", side = "after",
       layout = layout, focus = false, idempotency_key = ask.key,
     })
     if made then
-      rex.call("block.close", { session_id = old.group, block_id = old.block })
-      return opened(old.group, made)
+      local pane = opened(old.group, made, ask)
+      if ended(process(old.group, old.block)) then
+        rex.call("block.close", { session_id = old.group, block_id = old.block })
+      end
+      return pane
     end
   end
   local made, why = rex.call("session.new_window", {
@@ -411,16 +425,17 @@ function run.open(ask)
     idempotency_key = ask.key,
   })
   if not made then return nil, why end
-  return opened(ask.group, made)
+  return opened(ask.group, made, ask)
 end
 
 function run.close(ask)
   local was, unknown = process(ask.group, ask.block)
   if not was then return nil, unknown end
+  if ask.ended_only and not ended(was) then return { stays = true } end
   -- After a restart, Rex has a shell in the pane, and the person may use it.
   if was.child and was.child.name ~= "env" and not is_vapor(was.child) then return { stays = true } end
   local closed, why = rex.call("block.close", { session_id = ask.group, block_id = ask.block })
-  if closed and ask.tidy then
+  if closed and ask.tidy and not ask.ended_only then
     local view = rex.call("session.view", { session_id = ask.group })
     if view and #(view.windows or {}) == 0 then
       rex.call("session.destroy", { session_id = ask.group })

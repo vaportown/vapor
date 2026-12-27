@@ -93,7 +93,7 @@ USAGE:
       After approval, use `vapor land --merge <url>` with the full pull request URL.
   vapor prs list|track|untrack|sweep      Follow a review or request a reminder after it merges
   vapor mission --help                    Keep a piece of work going until it is done
-  vapor field [--help]                    Read project decisions, notes, and work in progress
+  vapor field [--help]                    Read project decisions, replay checks, and reserve files
   vapor board [--help]                    Another name for vapor field
   vapor search <query> [--project <name>]  Search session titles and summaries
   vapor event ls | show | tail | types    Read what happened on this host, in order
@@ -107,6 +107,7 @@ USAGE:
       Subscription fuel limits are estimates.
   vapor history chapters --query-stdin    Read chapters for a local session
   vapor history session-summaries --query-stdin  Read the latest chapter and turn for local sessions
+  vapor grid [ARGS...]                    Queue builds with Vapor Grid (separate install on macOS)
   vapor trail [ARGS...]                   Run Vapor Trail on this machine
   vapor trail advise --provider <codex|claude|agy> --fuel <amount> [--model ID]
   vapor sessions                          List sessions

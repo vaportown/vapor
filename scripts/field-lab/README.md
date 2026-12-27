@@ -15,6 +15,27 @@ Open the loopback address printed by `serve`. Search for `upload.retry` and open
 
 Each invocation starts the standalone [Field](../../docs/field.md) command in a temporary home and project. The 30 [sample records](eval/harbor.json) include four replaced decisions. The browser can read the sample and submit queries. It has no write route. Keep personal text out of the sample and search box.
 
+## Compare two upload attempts
+
+Use Git and Node.js 24 to exercise the same tests before and after a fix. From the repository root, run the sample with the standalone binary built above.
+
+```sh
+python3 -B scripts/field-lab/lab.py --replay serve
+```
+
+Open the printed address and select the decision on `upload.retry`. The first commit sends a duplicate upload when a worker finishes late. The second checks the destination and sends nothing. A second case requires a retry when the destination stays empty. The sample lists the newer commit first.
+
+The browser can only read these results. Both runs use a disposable Git project and a local writer. To include them in a saved snapshot, put `--replay` before `save` in the command below.
+
+To check the handoff to a mission, run the same exercise as Linux CI.
+
+```sh
+cargo build --locked --bin vapor --bin vapord --bin vapor-field
+python3 -B scripts/field-lab/check_replay.py
+```
+
+The exercise uses a temporary home, a private socket, two worktrees, and a mission with synthetic clients. It replaces a decision, renames a test, restarts the daemon, and commits during a read. The gate must keep a stale or incomplete result from counting. Linux CI also [replays the two worker tests](../../docs/field.md#replay-a-project-check) through Cargo in the project checkout.
+
 ## Compare local searches
 
 ```sh
@@ -24,6 +45,7 @@ python3 -B scripts/field-lab/lab.py evaluate
 Read each cell as first place, first three, and total questions. A hit requires the current decision on the expected topic with the expected text. A note on that topic gets no credit.
 
 - `literal` calls the standalone command for each query. Its timing includes process startup.
+- `ask` runs the standalone question lookup over current decisions, including process startup.
 - `tokens` weights matching words by how rarely they appear on this board.
 - `topics` also brings the current decision to the top of a matching note's topic.
 - `hybrid` adds similarity from a local model. A literal match takes precedence.
