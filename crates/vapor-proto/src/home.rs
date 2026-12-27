@@ -553,6 +553,9 @@ pub struct Session {
     /// The [`Login::id`] of the login that it runs on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub login: Option<String>,
+    /// The repository of the tracked pull request or the main checkout, for display only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
     /// The branch that is checked out in its folder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
@@ -588,6 +591,25 @@ pub struct Recent {
     /// Older moments may follow soon and stand before these. The preview leaves them room.
     #[serde(default, skip_serializing_if = "is_false")]
     pub more: bool,
+}
+
+impl Recent {
+    /// A preview has room for this many characters of each message.
+    pub const PREVIEW: usize = 4_000;
+
+    /// Keep only preview-sized messages after leaving the full conversation.
+    pub fn keep_preview(&mut self) {
+        for moment in &mut self.moments {
+            let text = &mut moment.text;
+            if text.len() > Self::PREVIEW
+                && let Some((end, _)) = text.char_indices().nth(Self::PREVIEW)
+            {
+                text.truncate(end);
+                text.push('…');
+                text.shrink_to_fit();
+            }
+        }
+    }
 }
 
 /// What goes on at this moment. The daemon sends it for what a screen shows, also for what has
@@ -1663,7 +1685,7 @@ pub enum HomeRequest {
     /// The daemon forgets it with the feed, so a screen sends it again after each
     /// [`HomeEvent::All`]. An earlier daemon refuses it, which a screen needn't mention.
     Look {
-        /// Only one selected conversation gets the full text of its latest exchange.
+        /// Only the first session gets the full text of its latest exchange.
         #[serde(default, skip_serializing_if = "is_false")]
         detail: bool,
         /// Their tile or preview is in view. The feed has a [`Recent`] and a [`Now`] for each.
@@ -1881,6 +1903,7 @@ mod tests {
             turn_end: None,
             uses_current_settings: false,
             ultra: false,
+            repository: None,
             branch: None,
         }
     }

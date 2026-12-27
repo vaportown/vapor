@@ -73,15 +73,6 @@ pub(super) const fn indent(width: u16) -> u16 {
     }
 }
 
-/// The three letters of a login. An earlier daemon sends none.
-pub(super) fn code(login: &Login) -> String {
-    if !login.code.is_empty() {
-        return login.code.clone();
-    }
-    let letters = login.name.chars().filter(|c| c.is_alphanumeric());
-    letters.take(3).collect::<String>().to_lowercase()
-}
-
 /// How much is left, as a color. The number says it, too.
 pub(super) const fn tone(left: u8) -> Tone {
     match left {
@@ -360,7 +351,7 @@ pub(super) fn list(
             _ => client(login.client, cells),
         };
         let mut says = Says::of(login, is_next(login, clients), cx.now);
-        let mut letters = code(login);
+        let mut letters = crate::ends::code(login);
         if !others.is_empty() {
             letters = format!("{}×0", group.len());
             says.resets = group.iter().filter_map(back).min();
@@ -371,7 +362,11 @@ pub(super) fn list(
         let [lasts, resets] = times(&says, cx);
         rows.push((
             vec![
-                Token::new(Tone::Dim, name).cells(cells),
+                if cx.pictures && !name.is_empty() {
+                    crate::tiles::client_mark(login.client).cells(cells)
+                } else {
+                    Token::new(Tone::Dim, name).cells(cells)
+                },
                 Token::new(if works { Tone::Text } else { Tone::Dim }, letters).cells(3),
                 left.map_or_else(Token::none, |left| bar(left, color)),
                 percent(left, color),

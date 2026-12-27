@@ -583,7 +583,11 @@ fn sessions(login: &Login, home: &Home, width: u16, cx: &Cx) -> Vec<Line> {
         let sign = Token::of(tiles::sign(session, home)).cells(1);
         let title = Token::title(Tone::Text, &*session.title, 24);
         let age = Token::new(Tone::Dim, age(cx.now, session.updated));
-        let right = vec![tiles::model_word(session), age.cells(4).ends()];
+        let mut right = Vec::new();
+        if cx.pictures {
+            right.push(tiles::client_mark(session.client).or(5, ""));
+        }
+        right.extend([tiles::model_word(session), age.cells(4).ends()]);
         (vec![sign, title], right)
     };
     let rows: Vec<_> = sessions.iter().map(row).collect();

@@ -349,7 +349,7 @@ fn the_list_follows_rex() {
  ● Write the billing migration  Cld·clb Opus xhigh         3m
    Compacting its conversation
  ● Port the search filters  Cdx·coa Astra high         5m
-   /src/api · main
+   main
  ● Cut the cold start time  Cdx·coa Sol xhigh          6m
    PR #421 checks passed · Measuring a cold start · main
  site  1 session
@@ -391,7 +391,10 @@ fn the_open_list_follows_a_group_and_its_panes_when_they_move() {
 fn a_changed_launch_names_the_actual_model_effort_and_login() {
     let mut home = busy();
     let row = &mut home.sessions[0];
-    row.login = Some("work".into());
+    row.client = vapor_proto::home::Client::Codex;
+    row.family = Some(vapor_proto::home::Family::Sol);
+    row.login = Some("codex-a".into());
+    row.title = "Build".into();
     row.launch = Some(vapor_proto::dispatch::Launched {
         client: vapor_proto::home::Client::Codex,
         model: "gpt-6-sol".into(),
@@ -403,7 +406,7 @@ fn a_changed_launch_names_the_actual_model_effort_and_login() {
         let Foot { left, right } = part.foot(&home, &cx(width));
         let foot = fit::line(left, right, width).text();
         assert!(
-            foot.contains("Using Codex gpt-6-sol high on work"),
+            foot.contains("Cdx·coa · Sol") && foot.contains("high"),
             "{foot}"
         );
     }
@@ -461,8 +464,8 @@ fn the_last_row_names_the_release_that_runs() {
         effort: Some(vapor_proto::home::Effort::High),
         changed: false,
     });
-    // Nobody has said how people call it.
-    let id = " · claude-opus-5-6 high · ";
+    // A release has its number even before the catalog arrives.
+    let id = " · Opus 5.6 high · ";
     for row in &mut home.models {
         row.models.retain(|model| model.release.is_none());
     }
@@ -494,14 +497,14 @@ fn the_last_row_has_the_title_that_its_own_row_cuts() {
         let Foot { left, right } = part.foot(&home, &cx);
         fit::line(left, right, width).text()
     };
-    let whole = "working · Claude B · Opus high  Enter details";
+    let whole = "working · Cld·clb · Opus high  Enter details";
     assert_eq!(foot("s0", None, 50), whole);
     let cut = "Split billing into its own service  Enter details";
     assert_eq!(foot("s7", None, 50), cut);
-    let wide = "working · Claude B · Fable max with Ultra · /src/api  Enter details";
+    let wide = "working · Cld·clb · Fable max with Ultra · main  Enter details";
     assert_eq!(foot("s7", None, 75), wide);
     // The preview has it, too.
-    let beside = "Claude B · Fable max with Ultra  Enter details";
+    let beside = "working · Cld·clb · Fable max·u  Enter details";
     assert_eq!(foot("s7", Some((44, 37)), 50), beside);
 }
 

@@ -17,9 +17,13 @@ You need a Mac with Apple silicon, or Linux on x86-64 or ARM64. Install [Rex](ht
 
 If you use Vapor 0.7, [read the migration steps](https://vapor.town/docs/mac-app) before upgrading.
 
+The installer includes [Vapor Field](#share-a-decision-between-agents) and [Vapor Trail](https://vapor.town/trail). The Homebrew formula for Vapor omits Trail. On a Mac, [Vapor Browser](#finish-a-step-in-browser) and [Vapor Grid](#queue-builds-on-a-busy-mac) are separate installs.
+
 ### Ask your agent
 
-> Check whether Rex, Vapor, and my coding client are installed on this machine. Show me what is missing. Ask before installing software or starting a service. Leave sign-in to me. Then run `vapor harness status` and tell me which logins are ready.
+```text
+Use https://vapor.town/docs#install to check for Rex, Vapor, and my coding client on this machine. Reuse working installations. Show me what is missing and the next step. Ask before installing software or starting a service. Leave sign-in to me.
+```
 
 ### Install by hand
 
@@ -185,13 +189,21 @@ Git worktrees share one board on this computer. Check suggestions against your b
 
 ### Queue builds on a busy Mac
 
-[Vapor Grid](https://vapor.town/grid) queues jobs across terminals. On an Apple silicon Mac, [install Grid separately](https://github.com/vaportown/vapor-grid) and check the queue before launching another build.
+On an Apple silicon Mac, [Vapor Grid](https://vapor.town/grid#install) queues builds across terminals. If you already have Grid, skip the install. Otherwise, use [Homebrew](https://brew.sh) to install Grid and Python.
 
 ```sh
-vapor-grid status
+brew install vaportown/tap/vapor-grid
 ```
 
-With Vapor built from this source, use `vapor grid status` or `vapor grid run -- cargo test`. Grid uses this Mac by default. [Configure a trusted Mac](https://vapor.town/docs/grid) to run eligible checks over SSH when this one is busy.
+Check the queue before starting a build. Vapor looks for `vapor-grid` on your path.
+
+```sh
+vapor grid status
+```
+
+Run `vapor grid run -- cargo test` in a Rust project. Grid uses this Mac by default. [Choose a trusted Mac](https://vapor.town/docs/grid#remote) to run eligible checks over SSH when this one is busy.
+
+Without Vapor, run `vapor-grid status`. The [Grid repository on GitHub](https://github.com/vaportown/vapor-grid) covers shell wrappers and installation from source.
 
 ## Update
 
