@@ -205,6 +205,7 @@ fn after_dispatch_a_failed_turn_is_terminal_and_an_invalid_answer_keeps_usage() 
     let dir = PrivateTempDir::create().unwrap();
     let (a, r, payer) = fixture(dir.path());
     for (i, mode) in [
+        "early-other-turn",
         "warning-after",
         "tool-after",
         "different-turn",

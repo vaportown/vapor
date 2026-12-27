@@ -91,12 +91,20 @@ send '{"id":6,"result":{"account":'"$identity"'}}'
 receive turn/start
 printf '%s\n' "$packet" >> "$CODEX_HOME/dispatched"
 start='{"id":"turn","status":"inProgress","error":null,"items":[]}'
-send '{"id":7,"result":{"turn":'"$start"'}}'
+accept() { send '{"id":7,"result":{"turn":'"$start"'}}'; }
+thread_is() { send '{"method":"thread/status/changed","params":{"threadId":"thread","status":'"$1"'}}'; }
+if test "$mode" = early-other-turn; then
+    send '{"method":"turn/started","params":{"threadId":"thread","turn":{"id":"other","status":"inProgress","error":null,"items":[]}}}'
+fi
+# Codex usually replies first, but nothing makes it wait for that.
+test "$mode" = keyring || accept
+thread_is '{"type":"active","activeFlags":[]}'
 send '{"method":"turn/started","params":{"threadId":"thread","turn":'"$start"'}}'
 workspace_known turn
 event() { send '{"method":"'"$1"'","params":{"threadId":"thread","turnId":"turn",'"$2"'}}'; }
 event item/started '"item":{"type":"userMessage","id":"question"}'
 event item/completed '"item":{"type":"userMessage","id":"question"}'
+test "$mode" != keyring || accept
 answer='{\"turn_summary\":\"The build passed.\",\"chapter_title\":\"Build status\",\"chapter_summary\":\"The test build passed.\",\"starts_chapter\":true,\"finalized_chapter\":null,\"outcome\":\"done\",\"asks\":[]}'
 status=completed
 case "$mode" in
@@ -115,4 +123,6 @@ if test "$mode" = mismatched-usage; then total='{}'; fi
 meter='"tokenUsage":{"last":'"$counts"',"total":'"$total"'}'
 event thread/tokenUsage/updated "$meter"
 if test "$mode" = duplicate-usage; then event thread/tokenUsage/updated "$meter"; fi
+send '{"method":"account/rateLimits/updated","params":{"rateLimits":{"planType":"'"$plan"'"}}}'
+thread_is '{"type":"idle"}'
 send '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"turn","status":"'"$status"'","items":['"$item"'],"error":null}}}'

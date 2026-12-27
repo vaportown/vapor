@@ -175,6 +175,18 @@ impl AppServerClient {
     }
 
     pub(super) fn isolated_reply(&self, id: u64, deadline: Instant) -> Result<Value, String> {
+        // A quota change while checking the login invalidates the
+        // snapshot. Never send text on stale credit or plan evidence.
+        self.reply(id, deadline, |_| Err(INVALID.into()))
+    }
+
+    /// `notice` gets any other notice that comes before the reply.
+    fn reply(
+        &self,
+        id: u64,
+        deadline: Instant,
+        mut notice: impl FnMut(Value) -> Result<(), String>,
+    ) -> Result<Value, String> {
         for _ in 0..32 {
             let mut msg = self.next_frame(deadline)?;
             if let Some(key) = msg.get("id") {
@@ -185,9 +197,7 @@ impl AppServerClient {
             }
             match msg["method"].as_str() {
                 Some("remoteControl/status/changed") if msg["params"]["status"] == "disabled" => {}
-                // A quota change while checking the login invalidates the
-                // snapshot. Never send text on stale credit or plan evidence.
-                _ => return Err(INVALID.into()),
+                _ => notice(msg)?,
             }
         }
         Err(INVALID.into())
@@ -312,7 +322,7 @@ impl Session {
         }) {
             return Err(INVALID.into());
         }
-        let response = self.client.call(
+        let id = self.client.request(
             "turn/start",
             json!({
                 "threadId":self.thread,"model":self.model,"effort":"low",
@@ -320,9 +330,20 @@ impl Session {
             }),
             deadline,
         )?;
+        // Codex can start the turn before it replies. Its first notices wait here until the
+        // reply names the turn, and then get the same checks as the rest.
+        let mut early = Vec::new();
+        let response = self.client.reply(id, deadline, |msg| {
+            early.push(msg);
+            Ok(())
+        })?;
         let mut stream = turn::Receipt::start(&self.thread, &response["turn"]).ok_or(INVALID)?;
+        let mut early = early.into_iter();
         for _ in 0..4096 {
-            let msg = self.client.next_frame(deadline)?;
+            let msg = match early.next() {
+                Some(msg) => msg,
+                None => self.client.next_frame(deadline)?,
+            };
             if let Some(answer) = stream.consume(&msg)? {
                 return Ok(answer);
             }
