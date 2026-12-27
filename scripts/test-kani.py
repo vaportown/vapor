@@ -24,6 +24,11 @@ def sample(unreachable=False, selected=names):
             checks = [("screen::kani_proofs::assert_invariants", f"assertion failed: {expr}")
                       for expr in sorted(runner["SCREEN_ASSERTIONS"])]
             checks.append((name, "assertion failed: screen.screen_epoch >= prev_epoch"))
+        elif name == "question::question_position_is_nonzero_and_bounded":
+            checks = [(name, "assertion failed: " + expr) for expr in (
+                "(1..=99).contains(&n)", "len == if n < 10 { 1 } else { 2 }",
+                "n % 10 == usize::from(bytes[len - 1] - b'0')",
+            )]
         elif name.startswith("terminal_input::"):
             checks = [(name, "assertion failed: " + expr) for expr in (
                 "rest.len() < len", "read[0] == 0x1b",
@@ -59,6 +64,14 @@ class ResultTests(unittest.TestCase):
             self.assertEqual(len(proofs), text.count("#[kani::proof]"), path)
             declared.extend(proofs)
         self.assertCountEqual(declared, [name.split("::")[-1] for name in names])
+
+    def test_numbered_question_bounds_are_required(self):
+        name = "question::question_position_is_nonzero_and_bounded"
+        good = sample(selected=[name])
+        check(good, 0, [name])
+        for expr in ("(1..=99)", "len == if n < 10", "n % 10 =="):
+            with self.assertRaisesRegex(ValueError, "missing successful checks"):
+                check(good.replace(expr, "absent"), 0, [name])
 
     def test_terminal_report_assertions_and_witnesses(self):
         good = sample()

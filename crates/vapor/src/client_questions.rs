@@ -1,0 +1,210 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! Client hooks have a private return channel. Only ordinary, non-secret
+//! question tools use it. No tool name or key binding comes from a model.
+
+use crate::VaporClient;
+use serde_json::{Value, json};
+use std::{collections::BTreeMap, time::Duration};
+use vapor_notify::question::{ASK, Field, WAIT_SECS};
+use vapor_proto::ProviderKind;
+
+struct Form<'a> {
+    original: &'a Value,
+    fields: Vec<(&'a str, Field)>,
+}
+
+fn parse(provider: ProviderKind, request: &Value) -> Option<Form<'_>> {
+    let (input, many) = match provider {
+        ProviderKind::Claude
+            if request["hook_event_name"] == "PreToolUse"
+                && request["tool_name"] == "AskUserQuestion" =>
+        {
+            (&request["tool_input"], "multiSelect")
+        }
+        ProviderKind::Antigravity
+            if request["hookEventName"] == "PreToolUse"
+                && request["toolCall"]["name"] == "ask_question" =>
+        {
+            (&request["toolCall"]["args"], "is_multi_select")
+        }
+        _ => return None,
+    };
+    let available = |v: &Value| {
+        ["secret", "isSecret", "is_secret", "hidden", "sensitive"]
+            .iter()
+            .all(|key| v.get(*key).is_none_or(|f| f == false))
+    };
+    let fields = input.get("questions")?.as_array()?;
+    if !available(input) || input.get("answers").is_some() || !(1..=8).contains(&fields.len()) {
+        return None;
+    }
+    let mut parsed = Form {
+        original: input,
+        fields: vec![],
+    };
+    for (i, q) in fields.iter().enumerate() {
+        let key = q["question"].as_str()?;
+        if !available(q)
+            || key.trim().is_empty()
+            || parsed.fields.iter().any(|(name, _)| *name == key)
+        {
+            return None;
+        }
+        let many = q.get(many).map_or(Some(false), Value::as_bool)?;
+        let mut prompt = if fields.len() == 1 {
+            key.to_owned()
+        } else {
+            format!("Question {} of {}\n{key}", i + 1, fields.len())
+        };
+        let mut labels = Vec::new();
+        if let Some(options) = q.get("options") {
+            for option in options.as_array()? {
+                if !available(option) {
+                    return None;
+                }
+                let label = option.as_str().or_else(|| option["label"].as_str())?;
+                if label.contains(',') && many {
+                    return None;
+                }
+                labels.push(label.to_owned());
+                if let Some(description) = option.get("description") {
+                    let description = description.as_str()?;
+                    prompt.push_str(&format!("\n\n{label}\n{description}"));
+                }
+            }
+        }
+        let field = Field {
+            prompt,
+            labels,
+            many,
+        };
+        if !field.valid() {
+            return None;
+        }
+        parsed.fields.push((key, field));
+    }
+    Some(parsed)
+}
+
+async fn ask(client: &VaporClient, field: &Field) -> Option<Vec<String>> {
+    let bytes = serde_json::to_vec(field).ok()?;
+    let (status, bytes) = crate::shared::send(
+        client,
+        "POST",
+        ASK,
+        Some(&bytes),
+        Duration::from_secs(WAIT_SECS + 5),
+    )
+    .await
+    .ok()?;
+    if status != 200 {
+        return None;
+    }
+    let values: Vec<String> = serde_json::from_slice(&bytes).ok()?;
+    if values.is_empty()
+        || (!field.many && values.len() != 1)
+        || (field.many && values.iter().any(|s| !field.labels.contains(s)))
+    {
+        return None;
+    }
+    Some(values)
+}
+
+fn result(
+    provider: ProviderKind,
+    form: &Form<'_>,
+    answers: BTreeMap<&str, String>,
+) -> Option<Value> {
+    if answers.len() != form.fields.len()
+        || !form.fields.iter().all(|(key, _)| answers.contains_key(key))
+    {
+        return None;
+    }
+    match provider {
+        ProviderKind::Claude => {
+            let mut updated = form.original.clone();
+            updated["answers"] = json!(answers);
+            Some(
+                json!({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","updatedInput":updated}}),
+            )
+        }
+        // The CLI has no replacement-result field. Suppress the duplicate
+        // question and send the person's response through its tool feedback.
+        ProviderKind::Antigravity => Some(
+            json!({"decision":"deny","reason":format!("The person answered this question in Vapor. Their answers are {}",json!(answers))}),
+        ),
+        _ => None,
+    }
+}
+
+pub(crate) async fn run(provider: ProviderKind, request: &Value) -> Option<Value> {
+    if !crate::client::has_session_credential_env() {
+        return None;
+    }
+    let form = parse(provider, request)?;
+    let client = VaporClient::local_from_env().ok()?;
+    let mut answers = BTreeMap::new();
+    for (key, field) in &form.fields {
+        answers.insert(*key, ask(&client, field).await?.join(", "));
+    }
+    if answers.len() > 1 {
+        let mut prompt = String::from("Send these answers together?");
+        for (key, _) in &form.fields {
+            prompt.push_str(&format!("\n\n{key}\n{}", answers[key]));
+        }
+        let confirm = Field {
+            prompt,
+            labels: vec!["Send answers".into(), "Return to client".into()],
+            many: false,
+        };
+        if ask(&client, &confirm).await? != ["Send answers"] {
+            return None;
+        }
+    }
+    result(provider, &form, answers)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn claude_returns_the_original_fields_and_the_persons_answers_only() {
+        let q = json!({"question":"Tea or coffee?","options":[{"label":"Tea","description":"Green"},{"label":"Coffee"}],"multiSelect":false});
+        let mut r = json!({"hook_event_name":"PreToolUse","tool_name":"AskUserQuestion","tool_input":{"questions":[q]}});
+        let form = parse(ProviderKind::Claude, &r).unwrap();
+        assert!(form.fields[0].1.prompt.contains("Green"));
+        let got = result(
+            ProviderKind::Claude,
+            &form,
+            BTreeMap::from([("Tea or coffee?", "Tea".into())]),
+        )
+        .unwrap();
+        let updated = &got["hookSpecificOutput"]["updatedInput"];
+        assert_eq!(updated["questions"], json!([q]));
+        assert_eq!(updated["answers"]["Tea or coffee?"], "Tea");
+        r["tool_input"]["questions"] = json!([q, q]);
+        assert!(parse(ProviderKind::Claude, &r).is_none());
+        r["tool_input"]["questions"] = json!([{"question":"Hidden?","secret":true}]);
+        assert!(parse(ProviderKind::Claude, &r).is_none());
+        for tool in ["ExitPlanMode", "Bash", "mcp__x__AskUserQuestion"] {
+            r["tool_name"] = json!(tool);
+            r["tool_input"]["questions"] = json!([q]);
+            assert!(parse(ProviderKind::Claude, &r).is_none());
+        }
+    }
+
+    #[test]
+    fn agy_feedback_is_limited_to_a_question_call() {
+        let mut r = json!({"hookEventName":"PreToolUse","toolCall":{"name":"ask_question","args":{"questions":[{"question":"Targets?","options":["A","B"],"is_multi_select":true}]}}});
+        let p = ProviderKind::Antigravity;
+        let form = parse(p, &r).unwrap();
+        assert!(form.fields[0].1.many);
+        let answer = result(p, &form, BTreeMap::from([("Targets?", "A, B".into())])).unwrap();
+        assert_eq!(answer["decision"], "deny");
+        assert!(answer["reason"].as_str().unwrap().contains("A, B"));
+        r["toolCall"]["name"] = json!("run_command");
+        assert!(parse(p, &r).is_none());
+    }
+}

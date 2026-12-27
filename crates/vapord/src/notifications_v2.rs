@@ -176,9 +176,8 @@ fn body_text(message: &str) -> Option<String> {
     (!text.trim().is_empty()).then_some(text)
 }
 
-/// The record a session's reported need opens: a fixed title, the session's own
-/// words as the body, and only `open`, because Vapor has no safe way to answer a
-/// prompt it saw on a terminal.
+/// The durable record holds a status message. The authenticated wrapper supplies
+/// any live choices to the person's screen separately.
 fn detected(task: &TaskRecord, need: Need, message: &str) -> Content {
     Content {
         need,
@@ -560,6 +559,9 @@ pub(crate) fn routes() -> Router<DaemonState> {
         .merge(
             Router::new()
                 .route("/permission-menu/timed", post(needs::report))
+                .route("/question/timed", post(needs::report_question))
+                .route("/question/ask", post(needs::ask_client))
+                .route("/question/opencode", post(needs::opencode_question))
                 .layer(axum::extract::DefaultBodyLimit::max(needs::MENU_BODY)),
         )
 }

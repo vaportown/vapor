@@ -10,6 +10,10 @@
 mod held;
 pub(crate) mod lost;
 mod menus;
+mod native;
+pub(crate) use native::{ask as ask_client, opencode as opencode_question};
+mod questions;
+pub(crate) use questions::report as report_question;
 mod steps;
 
 pub(crate) use held::Place;
@@ -47,6 +51,8 @@ const UNSURE: &str = "Vapor couldn't tell whether your answer arrived. Open the 
 #[derive(Default)]
 pub(crate) struct Menus {
     live: menus::Menus,
+    questions: questions::Questions,
+    native: native::Calls,
     pub(crate) held: held::Held,
     last: vapor_store::locks::Mutex<Vec<Need>>,
 }
@@ -61,6 +67,8 @@ impl std::fmt::Debug for Menus {
 impl Menus {
     pub(crate) fn forget(&self, session: &str) {
         self.live.forget(session);
+        self.questions.forget(session);
+        self.native.forget(session);
         self.held.forget(session);
     }
 }
@@ -118,13 +126,14 @@ pub(crate) fn read(state: &DaemonState) -> Vec<Need> {
             |row| super::usage::items::name(row, &logins),
         )
     };
-    let needs: Vec<_> = rows
+    let mut needs: Vec<_> = rows
         .into_iter()
         .filter_map(|row| {
             let login = row.content.refs.harness.as_deref().map(name);
             need(state, &db, &row, login)
         })
         .collect();
+    state.notifications().menus.native.append(&mut needs);
     if *last != needs {
         last.clone_from(&needs);
     }
@@ -193,6 +202,13 @@ fn need(
     if row.key == "rex/ended-sessions" {
         describe_interruptions(state, &mut need.text);
     }
+    if let Some(session) = question(row) {
+        state.notifications().menus.questions.show(
+            session,
+            task.as_ref().and_then(|t| t.pid),
+            &mut need,
+        );
+    }
     if let Some(session) = prompt(row) {
         let menus = &state.notifications().menus;
         match menus.shown(session, task.as_ref().and_then(|task| task.pid)) {
@@ -255,6 +271,14 @@ fn describe_interruptions(state: &DaemonState, text: &mut String) {
 fn prompt(row: &NotificationRow) -> Option<&str> {
     let session = row.content.refs.session.as_deref()?;
     (row.key == pause_key(session, Asks::Permission)).then_some(session)
+}
+
+fn question(row: &NotificationRow) -> Option<&str> {
+    let session = row.content.refs.session.as_deref()?;
+    (row.content.need == Asks::Question
+        && row.content.origin.how == How::Detected
+        && row.key == pause_key(session, Asks::Question))
+    .then_some(session)
 }
 
 fn kind(need: Asks) -> NeedKind {
@@ -422,11 +446,22 @@ pub(crate) async fn answer(
             "Write an answer of up to 4,000 characters.",
         ));
     }
+    if need.starts_with("native-") {
+        return state
+            .notifications()
+            .menus
+            .native
+            .answer(state, &need, &seen, answer)
+            .await;
+    }
     let row = find(state, need.clone()).await?;
     if let Given::Text(text) = &answer
         && let Some(say) = vapor_core::missions::unclear(&row.key, text)
     {
         return Err(No::new(Refusal::Failed, say));
+    }
+    if let Some(session) = question(&row) {
+        return questions::submit(state, session, &seen, answer).await;
     }
     let Some(session) = prompt(&row) else {
         if let Some(opened) = steps::start(state, &row, &seen, &answer).await {
@@ -506,6 +541,9 @@ pub(crate) fn idle_source(
 /// Puts an item last. The time only says in which order, so it comes after every other one, also
 /// when the clock stands still or goes back.
 pub(crate) async fn later(state: &DaemonState, need: String) -> Reply {
+    if need.starts_with("native-") {
+        return state.notifications().menus.native.later(state, &need);
+    }
     let row = find(state, need).await?;
     let step = |db: &VaporStore, _: &NotificationRow| {
         let last = db.last_snooze().map_err(|_| failed())?;
