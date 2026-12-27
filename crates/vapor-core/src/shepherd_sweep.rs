@@ -172,30 +172,21 @@ pub struct SweepInput {
 
 #[inline(never)]
 fn sanitize(raw: &str, max_chars: usize) -> String {
-    let redacted = redact_secrets(raw);
-    let mut out = String::new();
-    let mut length = 0;
-    for ch in redacted.chars() {
-        if ch.is_control()
-            || matches!(
-                ch,
-                '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}'
-            )
-        {
-            if ch == '\n' || ch == '\r' || ch == '\t' {
-                out.push(' ');
-            } else {
-                continue;
-            }
-        } else {
-            out.push(ch);
-        }
-        length += 1;
-        if length >= max_chars {
-            break;
-        }
-    }
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
+    // Printable whitespace distinguishes paths and the worktree IDs derived from them.
+    redact_secrets(raw)
+        .chars()
+        .filter_map(|ch| match ch {
+            '\n' | '\r' | '\t' | '\u{2028}' | '\u{2029}' => Some(' '),
+            '\u{061c}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{206f}' => None,
+            _ if ch.is_control() => None,
+            _ => Some(ch),
+        })
+        .take(max_chars)
+        .collect()
 }
 
 fn sanitize_path(raw: &str) -> String {
@@ -1711,11 +1702,29 @@ mod tests {
         assert!(report.findings.is_empty(), "{:?}", report.findings);
     }
 
+    // [shepherd.disk]
+    #[test]
+    fn two_worktrees_distinguished_by_spaces_keep_their_paths_and_ids() {
+        let mut input = base_input();
+        for folder in ["/two words", "/two  words", "/two words "] {
+            input.worktrees.push(dirty_wt(folder));
+        }
+        let report = evaluate_session_sweep(&input);
+        assert_eq!(report.findings.len(), 3);
+        for tree in &input.worktrees {
+            let root = &tree.evidence.root;
+            let id = format!("worktree:{root}");
+            let item = report.findings.iter().find(|item| item.id == id).unwrap();
+            assert_eq!(item.folder.as_ref(), Some(root));
+            assert_eq!(&item.git.as_ref().unwrap().root, root);
+        }
+    }
+
     #[test]
     fn control_chars_and_secrets_are_scrubbed_from_output() {
         let mut input = base_input();
         let mut s = session("s1", TaskState::Failed);
-        s.title = "Fix \x1b[31m\u{202e}sk-ant-api03-1234567890abcdef1234567890abcdef\nboom".into();
+        s.title = "Fix \x1b[31m\u{202e}sk-ant-api03-1234567890abcdef1234567890abcdef\nboom\u{2028}\u{2029}".into();
         s.canonical_worktree = None;
         input.sessions.push(s);
 
@@ -1725,6 +1734,7 @@ mod tests {
         assert!(!title.contains('\x1b'));
         assert!(!title.contains('\u{202e}'));
         assert!(!title.contains("sk-ant-api03"));
+        assert!(!title.contains(['\u{2028}', '\u{2029}']));
     }
 
     #[test]

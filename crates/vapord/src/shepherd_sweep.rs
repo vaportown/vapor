@@ -1253,7 +1253,11 @@ mod tests {
         assert!(report.findings.is_empty());
         let report = collect_and_evaluate(&state, &SessionSweepRequest::default());
         assert_eq!(report.summary.worktrees_scanned, 1);
-        assert_eq!(report.findings[0].git.as_ref().unwrap().untracked, 1);
+        let finding = &report.findings[0];
+        assert_eq!(finding.folder.as_deref(), repo.to_str());
+        let git = finding.git.as_ref().unwrap();
+        assert_eq!(Path::new(&git.root), repo.canonicalize().unwrap());
+        assert_eq!(git.untracked, 1);
     }
 
     // [shepherd.disk]
