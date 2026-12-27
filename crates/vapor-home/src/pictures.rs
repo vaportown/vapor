@@ -603,8 +603,9 @@ pub(crate) mod tests {
             let first = mask(mark);
             let mask = mask(mark);
             assert!(std::ptr::eq(first.0, mask.0));
-            let alpha: Vec<_> = source.bytes.chunks_exact(4).map(|pixel| pixel[3]).collect();
-            assert_eq!(mask.0.as_slice(), alpha.as_slice());
+            let (rgba, remainder) = source.bytes.as_chunks::<4>();
+            assert!(remainder.is_empty());
+            assert!(mask.0.iter().copied().eq(rgba.iter().map(|pixel| pixel[3])));
             for y in -1..=i64::from(source.size.1) {
                 for x in -1..=i64::from(source.size.0) {
                     assert_eq!(mask.solid(x, y), source.solid(x, y), "{mark:?} at {x},{y}");
