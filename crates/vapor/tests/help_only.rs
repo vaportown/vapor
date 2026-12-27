@@ -587,8 +587,18 @@ async fn grid_forwards_the_command_without_opening_vapor() {
     let dir = programs();
     let missing = run(dir.path(), "grid status".into()).await;
     assert_ne!(missing.exit(), Some(0));
-    assert!(missing.complained().contains("https://vapor.town/grid"));
+    let install = "brew install vaportown/tap/vapor-grid";
+    assert!(
+        missing
+            .complained()
+            .contains("https://vapor.town/grid#install")
+    );
+    assert!(missing.complained().contains(install));
     assert!(missing.touched_nothing());
+    let help = run(dir.path(), "grid --help".into()).await;
+    assert_eq!(help.exit(), Some(0));
+    assert!(help.said().contains(install));
+    assert!(help.touched_nothing());
     write_executable(
         dir.path().join("vapor-grid"),
         "#!/bin/sh\nprintf '<%s>' \"$@\"\nexit 75\n",
