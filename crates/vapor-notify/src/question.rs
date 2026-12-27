@@ -124,6 +124,22 @@ impl Field {
                 .all(|(i, s)| s.len() <= 512 && valid(s, false) && !self.labels[..i].contains(s))
     }
 }
+/// An OpenCode answer is complete when its private form API accepts it.
+/// Intermediate questions are staged until the person reviews the group.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum OpenCode {
+    PermitQuestion,
+    Field { field: Field, staged: bool },
+    Receipt { id: String, accepted: bool },
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Selection {
+    pub id: String,
+    pub values: Vec<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -149,20 +165,4 @@ mod tests {
             assert!(!answer.current(now));
         }
     }
-}
-
-/// An OpenCode answer is complete when its private form API accepts it.
-/// Intermediate questions are staged until the person reviews the group.
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
-pub enum OpenCode {
-    PermitQuestion,
-    Field { field: Field, staged: bool },
-    Receipt { id: String, accepted: bool },
-}
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Selection {
-    pub id: String,
-    pub values: Vec<String>,
 }

@@ -22,6 +22,8 @@ import tempfile
 import time
 
 programs = Path(sys.argv[1]).resolve(strict=True)
+contract = Path(__file__).resolve().parents[1] / "crates/vapor-proto/src/home.rs"
+FORMAT = int(re.search(r"\bFORMAT: u32 = (\d+);", contract.read_text())[1])
 IDLE = ("\x1b[2J\x1b[H• Done.\r\n\r\n› Ask Codex to do anything\r\n\r\n"
         "  GPT-6.2-Astra high · ~/work\r\n  ← for agents · ? for shortcuts")
 # It repeats every line that it gets, and draws the screen of an idle or a working Codex. A reading
@@ -167,7 +169,7 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
         return until(line, lambda: re.search(answer, shown[before:]))[1].decode()
 
     def question_item():
-        with send("GET", "/v1/home/feed?format=7") as connection:
+        with send("GET", f"/v1/home/feed?format={FORMAT}") as connection:
             response = http.client.HTTPResponse(connection)
             response.begin()
             assert response.status == 200

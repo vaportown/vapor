@@ -34,7 +34,11 @@ vapor monitor add --every 10m --max-checks 24 --until 12h \
   "Check the release page and report any status change."
 ```
 
-Pass `--key` so retrying the command after a lost reply or switch returns the existing active monitor instead of creating a duplicate. On each recurring check before the final one, `vapord` reminds the session to run `vapor monitor done <id>` once the watched work finishes.
+Retry with the same `--key` to get the active monitor in this session. If you change the target, interval, lifetime, check limit, label, or prompt, Vapor keeps the original work. It reports the difference on stderr and exits successfully. With `--json`, stdout contains the active record. Otherwise stdout stays empty for a conflict. Use a different key to monitor both targets, or reuse the key after the original monitor finishes.
+
+For API clients, the `X-Vapor-Monitor-Registration` response header on `POST /v1/monitors` distinguishes `created` (201), `replayed` (200), and `conflict` (200). Each response contains the active monitor.
+
+On each recurring check before the final one, `vapord` reminds the session to run `vapor monitor done <id>` once the watched work finishes.
 
 For a single reminder after a delay, use `--in`:
 

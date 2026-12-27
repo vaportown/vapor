@@ -3941,3 +3941,23 @@ fn a_terminal_draft_never_becomes_a_saved_or_reusable_answer() {
         assert!(!queue.save().to_string().contains("Canary"));
     }
 }
+
+// [queue.changed]
+#[test]
+fn an_unsent_client_choice_has_no_saved_position_or_ticks() {
+    let reply = Reply::Several {
+        answers: answers(&[("0", "Docs"), ("1", "Tests")]),
+    };
+    let mut n = need("native-canary", "Private source", "What should go?", reply);
+    n.seen = "question-private".into();
+    let home = home([n]);
+    let mut queue = entered(&home);
+    press(&mut queue, &home, &[Code::Right, Code::Enter]);
+    assert!(draw(&queue, &home, WIDE).contains("✓ Tests"));
+    let saved = queue.save();
+    assert!(!saved.to_string().contains("question-private"));
+    assert!(!saved.to_string().contains("native-canary"));
+    let mut restored = entered(&home);
+    restored.restore(saved);
+    assert!(restored.ticked.is_empty());
+}

@@ -20,6 +20,7 @@ const COLS: &str = "id, session_id, target_json, phase, label, prompt, dedup_key
 pub enum MonitorInsert {
     Created(MonitorRecord),
     Existing(MonitorRecord),
+    Conflict(MonitorRecord),
     LimitReached,
 }
 
@@ -153,7 +154,12 @@ impl VaporStore {
                     ],
                 )?;
                 if let Some(row) = existing.first() {
-                    return Ok(MonitorInsert::Existing(parse_row(row)?));
+                    let active = parse_row(row)?;
+                    return Ok(if active.registration() == rec.registration() {
+                        MonitorInsert::Existing(active)
+                    } else {
+                        MonitorInsert::Conflict(active)
+                    });
                 }
             }
             let count_rows = conn.query(
@@ -490,6 +496,42 @@ mod tests {
         assert_eq!(
             store.monitor_insert(&dup, 2).unwrap(),
             MonitorInsert::Existing(first.clone())
+        );
+
+        let mut later = dup.clone();
+        later.created_at_secs += 10;
+        later.expires_at_secs += 10;
+        assert_eq!(
+            store.monitor_insert(&later, 2).unwrap(),
+            MonitorInsert::Existing(first.clone())
+        );
+        for change in [
+            (|r: &mut MonitorRecord| r.prompt = "Different work".into()) as fn(&mut MonitorRecord),
+            |r| r.interval_secs += 1,
+            |r| r.max_checks += 1,
+            |r| r.label.clear(),
+            |r| r.expires_at_secs += 1,
+            |r| {
+                r.target = MonitorTarget::GithubRun {
+                    host: String::new(),
+                    repo: "example/demo".into(),
+                    run_id: 101,
+                    url: "https://github.com/example/demo/actions/runs/101".into(),
+                }
+            },
+        ] {
+            let mut changed = dup.clone();
+            change(&mut changed);
+            assert_eq!(
+                store.monitor_insert(&changed, 2).unwrap(),
+                MonitorInsert::Conflict(first.clone())
+            );
+        }
+        assert_eq!(store.monitor_get(&first.id).unwrap(), Some(first.clone()));
+        let other = sample("mon-another", "s-2", Some("rel-1"), 800);
+        assert_eq!(
+            store.monitor_insert(&other, 2).unwrap(),
+            MonitorInsert::Created(other)
         );
 
         let second = sample("mon-2", "s-1", Some("other"), 800);

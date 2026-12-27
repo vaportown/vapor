@@ -12,7 +12,8 @@ use vapor_core::monitors::{
     parse_github_run_target, valid_monitor_id, valid_monitor_key, validate_create_request,
 };
 use vapor_proto::monitors::{
-    CompleteMonitorRequest, CreateMonitorRequest, MonitorPhase, MonitorRecord, MonitorTarget,
+    CompleteMonitorRequest, CreateMonitorRequest, MonitorPhase, MonitorRecord, MonitorRegistration,
+    MonitorTarget,
 };
 
 use crate::VaporClient;
@@ -33,8 +34,8 @@ login or harness switches at a usage limit, vapord keeps watching and delivers
 the `Vapor:` wake prompt to whichever harness runs the session next.
 
 Durations use positive numbers with s, m, h, or d (such as 30s, 10m, or 2h).
-Use --key for an idempotent registration that returns the existing active
-monitor if retried. Run `vapor monitor done <id>` once the watched work finishes.";
+Retry with --key to get the same active monitor. If the settings differ,
+Vapor warns on stderr and keeps the active monitor unchanged. Run `vapor monitor done <id>` once the watched work finishes.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Plan {
@@ -380,6 +381,48 @@ fn target_summary(target: &MonitorTarget) -> String {
     }
 }
 
+// Compare the returned settings even with daemons that predate the
+// registration header. Never put either prompt in a diagnostic.
+fn registration_warning(
+    wanted: &MonitorRegistration,
+    active: &MonitorRegistration,
+    id: &str,
+) -> Option<String> {
+    let key = wanted.key.as_deref()?;
+    if wanted == active {
+        return None;
+    }
+    let describe = |r: &MonitorRegistration| {
+        let target = match &r.target {
+            MonitorTarget::GithubRun { url, .. } => url.clone(),
+            MonitorTarget::Timer => "timer".to_owned(),
+        };
+        let interval = format_duration_secs(r.interval_secs);
+        if matches!(r.target, MonitorTarget::Timer) && r.max_checks == 1 {
+            format!("{target} after {interval}")
+        } else {
+            format!("{target} every {interval}")
+        }
+    };
+    let differences: Vec<_> = [
+        (wanted.target != active.target, "target"),
+        (wanted.interval_secs != active.interval_secs, "interval"),
+        (wanted.ttl_secs != active.ttl_secs, "lifetime"),
+        (wanted.max_checks != active.max_checks, "check limit"),
+        (wanted.label != active.label, "label"),
+        (wanted.prompt != active.prompt, "prompt"),
+    ]
+    .into_iter()
+    .filter_map(|(changed, field)| changed.then_some(field))
+    .collect();
+    Some(format!(
+        "Key {key} already belongs to monitor {id} ({}). You requested {}. The settings differ ({}). Vapor kept {id} unchanged. Use another --key to start a separate monitor.",
+        describe(active),
+        describe(wanted),
+        differences.join(", ")
+    ))
+}
+
 fn print_detail(rec: &MonitorRecord) {
     let now = now_secs();
     println!("ID:       {}", label(&rec.id));
@@ -488,7 +531,14 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
                 request.session_id = current_session_id();
             }
             let client = VaporClient::from_env()?;
+            let wanted = validate_create_request(&request)?;
             let rec = client.create_monitor(&request).await?;
+            if let Some(warning) = registration_warning(&wanted, &rec.registration(), &rec.id) {
+                eprintln!("Warning: {}", label(&warning));
+                if !json {
+                    return Ok(0);
+                }
+            }
             if json {
                 println!(
                     "{}",
@@ -581,6 +631,38 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn active_key_warning_shows_both_runs_even_with_the_same_label() {
+        let request = |target: &str| {
+            let Plan::Add { request, .. } = parse(&vec_s(&[
+                "add",
+                "--github-run",
+                target,
+                "--label",
+                "Release",
+                "--key",
+                "release",
+                "Private prompt",
+            ]))
+            .unwrap() else {
+                panic!()
+            };
+            validate_create_request(&request).unwrap()
+        };
+        let active = request("example/demo#101");
+        assert!(
+            registration_warning(
+                &request("https://github.com/Example/Demo/actions/runs/101"),
+                &active,
+                "mon-1"
+            )
+            .is_none()
+        );
+        let warning = registration_warning(&request("example/demo#202"), &active, "mon-1").unwrap();
+        assert!(warning.contains("/101") && warning.contains("/202") && warning.contains("mon-1"));
+        assert!(!warning.contains("Private prompt"));
+    }
 
     fn vec_s(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_owned()).collect()

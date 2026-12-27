@@ -2152,7 +2152,7 @@ impl Part for Queue {
         let place = self
             .at
             .as_ref()
-            .filter(|_| self.finished().is_none())
+            .filter(|(_, seen)| self.finished().is_none() && !seen.starts_with("question-"))
             .map(|at| Place {
                 version: at.clone(),
                 from: self.from.clone(),
@@ -2169,14 +2169,20 @@ impl Part for Queue {
             .iter()
             .map(|(title, field)| (title, field.save()))
             .collect();
-        let ticked: Vec<_> = self.ticked.iter().collect();
+        let ticked: Vec<_> = self
+            .ticked
+            .iter()
+            .filter(|((_, seen), _)| !seen.starts_with("question-"))
+            .collect();
         serde_json::json!({ "written": written, "place": place, "finished": finished, "ticked": ticked })
     }
 
     fn restore(&mut self, mut saved: Value) {
         // Older screens saved just the map of drafts, with a pair for each ID.
         if saved["written"].is_object() {
-            if let Ok(place) = serde_json::from_value::<Place>(saved["place"].take()) {
+            if let Ok(place) = serde_json::from_value::<Place>(saved["place"].take())
+                && !place.version.1.starts_with("question-")
+            {
                 self.at = Some(place.version);
                 self.from = place.from;
                 self.on = place.choice;
@@ -2193,9 +2199,13 @@ impl Part for Queue {
                     self.finished.push_back((title, field));
                 }
             }
-            if let Ok(ticked) = serde_json::from_value::<Vec<_>>(saved["ticked"].take()) {
+            if let Ok(ticked) = serde_json::from_value::<Vec<((String, String), Vec<usize>)>>(
+                saved["ticked"].take(),
+            ) {
                 for (version, picks) in ticked {
-                    self.ticked.insert(version, picks);
+                    if !version.1.starts_with("question-") {
+                        self.ticked.insert(version, picks);
+                    }
                 }
             }
             saved = saved["written"].take();
@@ -2205,7 +2215,9 @@ impl Part for Queue {
         };
         for (id, value) in saved {
             // Older saves have only the ID. We cannot tell which question they answered.
-            if let Ok((seen, field)) = serde_json::from_value::<(String, Value)>(value) {
+            if let Ok((seen, field)) = serde_json::from_value::<(String, Value)>(value)
+                && !seen.starts_with("question-")
+            {
                 self.written.entry((id, seen)).or_default().restore(field);
             }
         }

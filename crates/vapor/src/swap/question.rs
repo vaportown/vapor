@@ -13,7 +13,7 @@ use vapor_notify::{
 };
 use vapor_vt::{
     FolderStep,
-    question::{Control, Kind, Question, Submit, read_question},
+    question::{Control, Kind, Question, Submit, echo_fits, read_question},
 };
 
 #[derive(PartialEq, Eq)]
@@ -257,7 +257,9 @@ impl Questions {
                 Some((b"\x1b[1;2D".to_vec(), Phase::Sent(epoch)))
             }
             Step::Reveal => None,
-            Step::Write(text) if pty.modes.bracketed_paste => {
+            Step::Write(text)
+                if pty.modes.bracketed_paste && echo_fits(text, &live.panel, live.owner.size) =>
+            {
                 pty.modes.typed_text(text).ok().map(|b| (b, Phase::Typing))
             }
             Step::Write(_) => None,
@@ -296,6 +298,50 @@ enum Step<'a> {
     Enter,
     Wait,
     Stop,
+}
+
+/// Undo only an exact, bounded echo. Codex indents a wrapped continuation
+/// and trims the separating space at the right edge of the grid. The entire
+/// original panel is parsed and compared again by the caller.
+fn restore_echo(rows: &mut Vec<String>, prefix: &str, text: &str, placeholder: &str) -> bool {
+    let Some(start) = rows.iter().rposition(|s| {
+        s.trim()
+            .strip_prefix(prefix)
+            .is_some_and(|part| !part.is_empty() && text.starts_with(part))
+    }) else {
+        return false;
+    };
+    let mut remaining = text;
+    let mut col = 0;
+    for i in start..rows.len().min(start + 6) {
+        let row = &rows[i];
+        let mut part = row.trim();
+        let indent = row.chars().take_while(|c| c.is_whitespace()).count();
+        if i == start {
+            col = indent + prefix.chars().count();
+            let Some(first) = part.strip_prefix(prefix) else {
+                return false;
+            };
+            part = first;
+        } else if indent != col {
+            return false;
+        }
+        if part.is_empty() {
+            return false;
+        }
+        let Some(rest) = remaining.strip_prefix(part) else {
+            return false;
+        };
+        if rest.is_empty() {
+            rows.splice(start..=i, [placeholder.to_owned()]);
+            return true;
+        }
+        let Some(next) = rest.strip_prefix(' ') else {
+            return false;
+        };
+        remaining = next;
+    }
+    false
 }
 
 impl Offered {
@@ -350,15 +396,24 @@ impl Offered {
         ) {
             let row = format!("{n}. ");
             let through = |q: &Question| q.body.lines().position(|s| s.starts_with(&row));
-            return old.kind == Kind::Request
-                && n == selected
-                && *n == labels.len()
-                && labels.last().is_some_and(|label| {
-                    label
-                        .split_whitespace()
+            let other_hint = |panel: &Question| {
+                through(panel).is_some_and(|i| {
+                    panel
+                        .body
+                        .lines()
+                        .skip(i)
+                        .flat_map(str::split_whitespace)
+                        .skip(1)
+                        .take(10)
                         .eq("None of the above Optionally, add details in notes (tab)"
                             .split_whitespace())
                 })
+            };
+            return old.kind == Kind::Request
+                && n == selected
+                && *n == labels.len()
+                && other_hint(old)
+                && other_hint(current)
                 && through(old).is_some_and(|i| {
                     through(current) == Some(i)
                         && old
@@ -399,11 +454,10 @@ impl Offered {
                 let Some(placeholder) = labels.last() else {
                     return Step::Stop;
                 };
-                let echo = format!("› {}. {text}", labels.len());
-                let Some(row) = rows.iter_mut().rev().find(|s| s.trim() == echo) else {
+                let prefix = format!("› {}. ", labels.len());
+                if !restore_echo(&mut rows, &prefix, text, &format!("{prefix}{placeholder}")) {
                     return Step::Stop;
-                };
-                *row = format!("› {}. {placeholder}", labels.len());
+                }
                 let Some(mut restored) = read_question(provider, &rows) else {
                     return Step::Stop;
                 };
@@ -436,14 +490,9 @@ impl Offered {
                 Kind::Async => ("", "Type your answer"),
                 _ => return Step::Stop,
             };
-            let Some(row) = rows
-                .iter_mut()
-                .rev()
-                .find(|s| s.trim().strip_prefix(prefix) == Some(text.as_str()))
-            else {
+            if !restore_echo(&mut rows, prefix, text, placeholder) {
                 return Step::Stop;
-            };
-            *row = placeholder.into();
+            }
             return if read_question(provider, &rows).as_ref() == Some(&self.panel) {
                 Step::Enter
             } else {
@@ -578,6 +627,24 @@ mod tests {
         assert!(!opens(
             &notes.replace("› 2.", "  2.").replace("  1.", "› 1.")
         ));
+    }
+
+    #[test]
+    fn a_narrow_pane_must_echo_every_word_before_submit() {
+        let empty = "Question 1/1 (1 unanswered)\nWhich target?\n› 1. Desktop\n  2. Phone\n› Add notes\ntab or esc to clear notes\nenter to submit answer";
+        let note = "The plan for the project is to take 猫 home and then test the new release";
+        let mut live = offer(empty, Value::Text(note.into()));
+        live.owner.size = (24, 40);
+        assert!(echo_fits(note, &live.panel, live.owner.size));
+        assert!(!echo_fits(&"猫".repeat(1000), &live.panel, live.owner.size));
+        live.phase = Phase::Typing;
+        let after=empty.replace("› Add notes","  › The plan for the project is to\n    take 猫 home and then test the\n    new release");
+        let enters = |s: &str| matches!(live.step(None, Codex, &rows(s)), Step::Enter);
+        assert!(enters(&after));
+        assert!(!enters(&after.replace("new release", "new")));
+        assert!(!enters(&after.replace("猫", "犬")));
+        assert!(!enters(&after.replace("Desktop", "Tablet")));
+        assert!(!enters(&after.replace("    take", "  take")));
     }
 
     #[test]

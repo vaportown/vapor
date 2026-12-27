@@ -88,6 +88,12 @@ fn collapsed_queue_preserves_count_but_has_no_answers() {
 
 proptest::proptest! {
     #[test]
+    fn a_free_text_draft_cannot_supply_choices(n in 1..=99u8, value in "[a-zA-Z 0-9]{1,80}") {
+        let editor = format!("Question 1/1 (1 unanswered)\nWhich one?\n› {n}. {value}\nenter to submit answer | esc to interrupt");
+        proptest::prop_assert!(read(&editor).is_none());
+    }
+
+    #[test]
     fn input_split_does_not_change_a_question(lead in proptest::collection::vec(proptest::prelude::any::<u8>(),0..200),chunk in 1usize..80){
         let mut bytes=lead;
         bytes.extend_from_slice(TARGET.replace('\n',"\r\n").as_bytes());
@@ -148,4 +154,59 @@ fn only_the_visible_cursors_own_binding_can_be_offered() {
     assert!(read(&list.replace("2. Red", "1. Red")).unwrap().control == Control::Preview);
     assert!(read(&mapped.replace("⌃j", "⌃c")).unwrap().control == Control::Preview);
     assert!(read(&notes.replace("Add notes", "private note")).is_none());
+}
+
+#[test]
+fn numbered_drafts_are_never_options_or_part_of_the_preview() {
+    let editor = "Question 1/1 (1 unanswered)\nWhich target?\n› 1. private draft\nenter to submit answer | esc to interrupt";
+    let notes = "Question 1/1 (1 unanswered)\nWhich target?\n  1. Desktop\n  2. Phone\n› 3. private draft\ntab or esc to clear notes | enter to submit answer";
+    let inline = "Question 1/1 (1 unanswered)\nWhich target?\n› 1. Desktop\n  2. Phone\n  3. private draft\ntab or esc to clear notes | enter to submit answer";
+    for example in [
+        editor,
+        notes,
+        inline,
+        &editor.replace(
+            "1. private draft",
+            "Type your answer (optional)\nprivate draft",
+        ),
+        &inline.replace("3. private draft", "› Add notes\nprivate draft"),
+    ] {
+        assert!(read(example).is_none(), "a draft became a question");
+    }
+}
+
+#[test]
+fn an_async_preview_keeps_history_and_numbered_continuations_private() {
+    let panel=read("1 of 2\nprivate previous conversation\n\nSecond\n\n› 1. Yes\n  2. Other\nenter submit ⌃] skip ⇧→ main prompt").unwrap();
+    assert!(!panel.original.contains("private"));
+    assert!(panel.original.starts_with("Second"));
+    for tail in [
+        "    3. even more",
+        "    3. Other",
+        "    3. Other (write an answer)",
+    ] {
+        let panel=read(&format!("2 of 2\nSecond\n\n  1. Yes\n› 2. private draft\n{tail}\nenter submit ⌃] skip ⇧→ prev question")).unwrap();
+        assert!(panel.control == Control::Preview);
+        assert!(!panel.original.contains("private"));
+        assert!(!panel.body.contains("private"));
+        assert!(panel.original.contains("Second"));
+    }
+}
+
+#[test]
+fn narrow_hints_retain_their_choice_or_editor_context() {
+    let options = TARGET.replace(" | ", "\n");
+    assert!(matches!(
+        read(&options).map(|q| q.control),
+        Some(Control::Choices { .. })
+    ));
+    let notes = options.replace(
+        "tab to add notes\nenter to submit answer\nesc to interrupt",
+        "› Add notes\ntab or esc to clear notes\nenter to submit answer",
+    );
+    assert!(matches!(
+        read(&notes).map(|q| q.control),
+        Some(Control::Notes { .. })
+    ));
+    assert!(read(&notes.replace("› Add notes", "› 1. private draft")).is_none());
 }

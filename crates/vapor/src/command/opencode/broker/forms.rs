@@ -349,6 +349,21 @@ async fn collect(
     Some((receipt?, Some(json!({"answer":result}))))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Delivery {
+    Unsent,
+    Posted,
+    Returned,
+}
+
+fn poll_delay(active: bool, empty: usize) -> Option<Duration> {
+    match (active, empty) {
+        (_, 0..=3) => Some(Duration::from_millis(650)),
+        (true, _) => Some(Duration::from_secs(5)),
+        (false, _) => None,
+    }
+}
+
 impl Endpoint {
     async fn current(&self, path: &str, item: &Value) -> bool {
         let Some(mut detail) = self.request(path, None).await else {
@@ -363,67 +378,98 @@ impl Endpoint {
         detail == *item
     }
 
-    async fn relay(&self, client: &VaporClient, session: &str, path: &str, item: &Value) {
+    async fn relay(
+        &self,
+        client: &VaporClient,
+        session: &str,
+        path: &str,
+        item: &Value,
+    ) -> Delivery {
         let answer = collect(client, session, item);
         tokio::pin!(answer);
-        loop {
+        let (id, data) = loop {
             tokio::select! {
-                result=&mut answer=>{
-                    if let Some((id,data))=result {
-                        // Only a 204 from the same still-pending form counts.
-                        // A lost receipt cannot cause another POST.
-                        let accepted=match data{
-                            Some(body)=>self.current(path,item).await &&
-                                self.request(&format!("{path}/reply"),Some(body)).await.is_some(),
-                            None=>true,
-                        };
-                        let _=client.ask_opencode(session,OpenCode::Receipt{id,accepted}).await;
-                    }
-                    return
-                }
+                result=&mut answer=> match result {
+                    Some(value)=>break value,
+                    None=>return Delivery::Unsent,
+                },
                 _=sleep(Duration::from_secs(2))=>{
-                    if !self.current(path,item).await{return;}
+                    if !self.current(path,item).await {return Delivery::Unsent;}
                 }
             }
-        }
+        };
+        // The user may deliberately hand back a multi-page form. Only a
+        // successful response from the private form API acknowledges a POST.
+        let (delivery, accepted) = match data {
+            None => (Delivery::Returned, true),
+            Some(_) if !self.current(path, item).await => (Delivery::Unsent, false),
+            Some(body) => {
+                let ok = self
+                    .request(&format!("{path}/reply"), Some(body))
+                    .await
+                    .is_some();
+                (Delivery::Posted, ok)
+            }
+        };
+        let _ = client
+            .ask_opencode(session, OpenCode::Receipt { id, accepted })
+            .await;
+        delivery
     }
 
-    // A model turn can create requests. Stay asleep between turns and stop
-    // polling after four empty observations or a missing daemon registration.
+    // A second true can be the start of a tool call. Short polling covers
+    // the common case. A slow tool can keep a question pending for longer.
     pub(super) async fn watch(
         &self,
         client: VaporClient,
         session: String,
         mut works: watch::Receiver<bool>,
     ) {
-        let mut offered = std::collections::VecDeque::new();
-        while works.changed().await.is_ok() {
-            // The broker keeps "working" true between a tool call and
-            // its result. A second true can be the start of a question.
-            let mut empty = 0;
-            while empty < 4 {
-                sleep(Duration::from_millis(650)).await;
-                if client.session_token_for(&session).is_none() {
-                    empty += 1;
+        let mut seen = std::collections::HashSet::new();
+        let mut empty = 4;
+        loop {
+            let active = *works.borrow_and_update();
+            let Some(delay) = poll_delay(active, empty) else {
+                if works.changed().await.is_err() {
+                    return;
+                }
+                empty = 0;
+                continue;
+            };
+            tokio::select! {
+                _=sleep(delay)=>{},
+                changed=works.changed()=>{
+                    if changed.is_err(){return;}
+                    empty=0;
                     continue;
                 }
-                empty += 1;
-                for kind in ["permission", "form"] {
-                    let Some(Value::Array(items)) = self.request(kind, None).await else {
+            }
+            empty = (empty + 1).min(4);
+            if client.session_token_for(&session).is_none() {
+                continue;
+            }
+            for kind in ["permission", "form"] {
+                let Some(Value::Array(items)) = self.request(kind, None).await else {
+                    continue;
+                };
+                // Prune completed identities only after the client reports
+                // their absence. Never evict a pending, unconfirmed POST.
+                seen.retain(|path: &String| {
+                    !path.starts_with(kind)
+                        || items.iter().any(|item| {
+                            item["id"].as_str() == path.split_once('/').map(|(_, id)| id)
+                        })
+                });
+                for item in items.iter().take(8) {
+                    let Some(path) = pending(&self.conversation, kind, item) else {
                         continue;
                     };
-                    for item in items.iter().take(8) {
-                        let Some(path) = pending(&self.conversation, kind, item) else {
-                            continue;
-                        };
-                        if offered.contains(&path) || !self.current(&path, item).await {
-                            continue;
-                        }
-                        if offered.len() == 64 {
-                            offered.pop_front();
-                        }
-                        offered.push_back(path.clone());
-                        self.relay(&client, &session, &path, item).await;
+                    if seen.contains(&path) || !self.current(&path, item).await {
+                        continue;
+                    }
+                    let delivery = self.relay(&client, &session, &path, item).await;
+                    if delivery != Delivery::Unsent {
+                        seen.insert(path);
                         empty = 0;
                     }
                 }
@@ -435,6 +481,13 @@ impl Endpoint {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn late_questions_and_unsent_forms_are_polled_while_the_tool_is_running() {
+        assert_eq!(poll_delay(false, 4), None);
+        assert_eq!(poll_delay(true, 4), Some(Duration::from_secs(5)));
+        assert_eq!(poll_delay(true, 0), Some(Duration::from_millis(650)));
+    }
+
     #[test]
     fn only_the_same_conversations_question_can_be_answered() {
         let session = "ses_aaaaaaaaaaaaaaaaaaaaaaaaaa";

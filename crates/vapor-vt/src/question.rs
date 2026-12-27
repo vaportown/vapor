@@ -59,6 +59,39 @@ pub enum Control {
     },
 }
 
+/// The Codex editor shows at most six lines of text. Reserve room for
+/// margins, the choice number, and the rest of the visible prompt before
+/// starting a paste. A long word can wrap without a space.
+#[must_use]
+pub fn echo_fits(text: &str, panel: &Question, (height, width): (usize, usize)) -> bool {
+    use unicode_width::UnicodeWidthStr;
+    let cols = width.saturating_sub(10);
+    let rows = height
+        .saturating_sub(panel.original.lines().count())
+        .saturating_add(1)
+        .min(6);
+    if cols < 8 || text.chars().count() > 999 || text.contains("  ") {
+        return false;
+    }
+    let mut used = 1;
+    let mut left = cols;
+    for word in text.split(' ') {
+        let n = word.width();
+        if n > left && left != cols {
+            used += 1;
+            left = cols;
+        }
+        if n > cols {
+            return false;
+        }
+        left = left.saturating_sub(n + 1);
+        if used > rows {
+            return false;
+        }
+    }
+    true
+}
+
 fn safe(s: &str) -> bool {
     !s.chars()
         .any(|c| c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
@@ -157,6 +190,16 @@ fn footer(provider: ProviderKind, rows: &[&str]) -> Option<(Kind, usize, bool)> 
                     && (parts.ends_with(" to interrupt")
                         || parts.ends_with("to submit answer")) =>
             {
+                // An editor hint on the preceding line changes what can
+                // receive a key. Do not match a suffix of a wrapped footer.
+                if start > 0
+                    && matches!(
+                        rows[start - 1].trim_end_matches([' ', '|']),
+                        "tab or esc to clear notes" | "tab to add notes"
+                    )
+                {
+                    continue;
+                }
                 let (before, after) = parts.split_once(" to submit ")?;
                 if !matches!(
                     after,
@@ -282,7 +325,12 @@ pub(super) fn panel(provider: ProviderKind, lines: &[String]) -> Option<Question
         let row = strip_box_frame(line);
         match kind {
             Kind::Request => row.starts_with("Question ") && row.contains('/'),
-            Kind::Async => async_number(row),
+            // A single question has no counter. A status in an earlier
+            // message must never widen the boundary into scrollback.
+            Kind::Async => {
+                async_number(row)
+                    && (binding.contains("next question") || binding.contains("prev question"))
+            }
             Kind::Confirm => row == "Submit with unanswered questions?",
             Kind::Claude => split_once_hint_sep(row)
                 .is_some_and(|(k, t)| k.trim() == "Ask" && !t.trim().is_empty()),
@@ -323,6 +371,24 @@ pub(super) fn panel(provider: ProviderKind, lines: &[String]) -> Option<Question
         return None;
     }
     let header = strip_box_frame(region.first()?);
+    // A pointed line can be the person's editor, even when its text
+    // looks like a numbered option. In an editor require the client's
+    // empty placeholder at the end, with no continuation below it.
+    let editor = kind == Kind::Request && !binding.contains("tab to add notes ");
+    if editor {
+        let last = region[..stop - start]
+            .iter()
+            .rev()
+            .find(|s| !s.trim().is_empty() && !is_decorative(s))?;
+        let empty = if notes {
+            "› Add notes"
+        } else {
+            "› Type your answer (optional)"
+        };
+        if strip_box_frame(last) != empty {
+            return None;
+        }
+    }
     let mut timer = None;
     if kind == Kind::Request {
         if let Some((counter, time)) = header.split_once(" · auto-resolves in ") {
@@ -355,6 +421,9 @@ pub(super) fn panel(provider: ProviderKind, lines: &[String]) -> Option<Question
     let mut body = Vec::new();
     let mut has_prompt = false;
     let mut last_option = None;
+    let mut selected_row = None;
+    let mut column = None;
+    let mut ambiguous_rows = false;
     for (index, line) in region[..stop - start].iter().enumerate() {
         let row = strip_box_frame(line);
         let row = if index == 0 {
@@ -372,6 +441,9 @@ pub(super) fn panel(provider: ProviderKind, lines: &[String]) -> Option<Question
         {
             text = true;
         } else if let Some((n, label)) = option(literal) {
+            if editor && !notes && pointed {
+                return None;
+            }
             let start = *first.get_or_insert(n);
             if n != start + labels.len()
                 || labels.len() >= 32
@@ -381,6 +453,17 @@ pub(super) fn panel(provider: ProviderKind, lines: &[String]) -> Option<Question
             }
             if pointed && selected.replace(n).is_some() {
                 return None;
+            }
+            if kind == Kind::Async {
+                // A continuation indented farther than the actual option
+                // column can itself begin with a number. Treat it as a draft.
+                let col = line.chars().take_while(|c| !c.is_ascii_digit()).count();
+                if *column.get_or_insert(col) != col {
+                    ambiguous_rows = true;
+                }
+                if pointed {
+                    selected_row = Some(index);
+                }
             }
             last_option = Some(index);
             labels.push(label.to_owned());
@@ -405,14 +488,16 @@ pub(super) fn panel(provider: ProviderKind, lines: &[String]) -> Option<Question
     // search right below it. It is never a suggested answer.
     if kind == Kind::Async
         && let Some(i) = last_option
-        && (region.iter().any(|s| s.contains("reverse-i-search:"))
+        && (ambiguous_rows
+            || region.iter().any(|s| s.contains("reverse-i-search:"))
             || (window.is_none_or(|(_, total)| first.is_some_and(|n| n + labels.len() > total))
                 && !labels
                     .last()
                     .is_some_and(|s| matches!(s.as_str(), "Other" | "Other (write an answer)"))))
     {
-        original.truncate(i);
-        body.truncate(i);
+        let private = selected_row.unwrap_or(i).min(i);
+        original.truncate(private);
+        body.truncate(private);
         valid = false;
     }
     let control = if !valid {
