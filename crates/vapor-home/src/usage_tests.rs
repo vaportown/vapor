@@ -1491,11 +1491,11 @@ fn row_about_files(id: &str, home: &Home, cx: &Cx) -> String {
 #[test]
 fn a_login_says_whose_instructions_and_tools_it_has() {
     let mut home = sharing(Files::Shared, Files::Separate);
-    for width in [40, 80, 120] {
+    for width in [40, 60, 80, 120] {
         let says = |id: &str| row_about_files(id, &home, &cx(width));
         assert_eq!(says("claude-a"), "its own instructions and tools");
         assert_eq!(says("claude-b"), "the instructions and tools of Claude A");
-        let alone = "its own instructions and tools. No session moves here or away.";
+        let alone = "its own instructions and tools. Shared guidance is off. No session moves here or away.";
         assert_eq!(says("claude-c"), alone);
     }
     // Vapor doesn't have the first login any more, and this one waits for a session.
@@ -1510,57 +1510,59 @@ fn a_login_says_whose_instructions_and_tools_it_has() {
 #[test]
 fn keeping_a_login_separate_and_sharing_it_ask_first() {
     let home = sharing(Files::Shared, Files::Separate);
-    let pane = cx(100);
-    let open = |id: &str| {
-        let mut part = Usage::default();
-        part.tap(&Tap(format!("login {id}")), &home, &pane);
-        part
-    };
-    let answer = |part: &mut Usage, pill: &str, question: &str, yes: &str| {
-        let at = pills(part, &home, &pane)
-            .iter()
-            .position(|p| p.trim_start_matches('>') == pill);
-        press(part, &home, &pane, &vec![Code::Right; at.unwrap()]);
-        press(part, &home, &pane, &[Code::Enter]);
-        let shown = part.lines(&home, &pane);
-        let asks = shown.iter().filter(|line| line.asks).map(Line::text);
-        let asks = asks.collect::<Vec<_>>().join(" ");
-        assert!(asks.starts_with(question), "{asks}");
-        assert_eq!(
-            pills(part, &home, &pane),
-            [format!(">{yes}"), "Not now".to_owned()]
-        );
-        self::asks(press(part, &home, &pane, &[Code::Enter]))
-    };
-    let ask = |id: &str, act| HomeRequest::Login { id: id.into(), act };
+    for width in [40, 60, 80, 100] {
+        let pane = cx(width);
+        let open = |id: &str| {
+            let mut part = Usage::default();
+            part.tap(&Tap(format!("login {id}")), &home, &pane);
+            part
+        };
+        let answer = |part: &mut Usage, pill: &str, question: &str, yes: &str| {
+            let at = pills(part, &home, &pane)
+                .iter()
+                .position(|p| p.trim_start_matches('>') == pill);
+            press(part, &home, &pane, &vec![Code::Right; at.unwrap()]);
+            press(part, &home, &pane, &[Code::Enter]);
+            let shown = part.lines(&home, &pane);
+            let asks = shown.iter().filter(|line| line.asks).map(Line::text);
+            let asks = asks.collect::<Vec<_>>().join(" ");
+            assert!(asks.starts_with(question), "{asks}");
+            assert_eq!(
+                pills(part, &home, &pane),
+                [format!(">{yes}"), "Not now".to_owned()]
+            );
+            self::asks(press(part, &home, &pane, &[Code::Enter]))
+        };
+        let ask = |id: &str, act| HomeRequest::Login { id: id.into(), act };
 
-    let mut part = open("claude-b");
-    let question = "Keep Claude B separate? No session moves here or away then, and it gets its \
+        let mut part = open("claude-b");
+        let question = "Keep Claude B separate? Shared guidance and automatic switches stop here. It gets its \
                     own instructions and tools back.";
-    let separate = answer(&mut part, "Keep separate…", question, "Keep separate");
-    assert_eq!(separate, ask("claude-b", LoginAct::KeepSeparate));
-    // Afterwards the page says what changed.
-    assert_eq!(
-        part.reply_to(&separate, HomeReply::Done, &home, &pane),
-        Did::Done
-    );
-    assert_eq!(part.step, Some(Step::Menu));
+        let separate = answer(&mut part, "Keep separate…", question, "Keep separate");
+        assert_eq!(separate, ask("claude-b", LoginAct::KeepSeparate));
+        // Afterwards the page says what changed.
+        assert_eq!(
+            part.reply_to(&separate, HomeReply::Done, &home, &pane),
+            Did::Done
+        );
+        assert_eq!(part.step, Some(Step::Menu));
 
-    let question = "Keep Claude A separate? No session moves here or away then, and Claude B \
+        let question = "Keep Claude A separate? Shared guidance and automatic switches stop here. Claude B \
                     gets its own instructions and tools back.";
-    answer(
-        &mut open("claude-a"),
-        "Keep separate…",
-        question,
-        "Keep separate",
-    );
+        answer(
+            &mut open("claude-a"),
+            "Keep separate…",
+            question,
+            "Keep separate",
+        );
 
-    let mut part = open("claude-c");
-    assert!(!pills(&part, &home, &pane).contains(&"Keep separate…".to_owned()));
-    let question = "Use the instructions and tools of Claude A? Vapor keeps what Claude C has of \
-                    its own in the folder before-sharing, and sessions can move here and away.";
-    let share = answer(&mut part, "Share…", question, "Share");
-    assert_eq!(share, ask("claude-c", LoginAct::Share));
+        let mut part = open("claude-c");
+        assert!(!pills(&part, &home, &pane).contains(&"Keep separate…".to_owned()));
+        let question = "Use the instructions and tools of Claude A? Vapor saves Claude C’s files in \
+                    before-sharing. Shared guidance and automatic switches resume.";
+        let share = answer(&mut part, "Share…", question, "Share");
+        assert_eq!(share, ask("claude-c", LoginAct::Share));
+    }
 }
 
 #[test]

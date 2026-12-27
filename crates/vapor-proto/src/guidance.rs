@@ -14,6 +14,20 @@ pub struct Request {
     /// Only used outside sessions. In a session the host supplies the project and client.
     pub folder: String,
     pub edit: Option<Entry>,
+    /// The person can preview the effective topics for one local login.
+    // Send null as well. Earlier daemons must reject a lookup rather than
+    // return topics without checking whether the login is separate.
+    #[serde(default)]
+    pub preview: Option<crate::AccountId>,
+}
+
+// [field.project] A daemon that predates login filtering rejects unknown fields.
+#[test]
+fn an_ordinary_read_requires_login_filtering_even_without_a_preview() {
+    let old = serde_json::json!({"folder": "here", "edit": null});
+    let read: Request = serde_json::from_value(old).unwrap();
+    let wire = serde_json::to_value(read).unwrap();
+    assert_eq!(wire.get("preview"), Some(&serde_json::Value::Null));
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

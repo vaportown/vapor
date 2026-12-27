@@ -60,7 +60,9 @@ Interrupt only for what blocks your work: a sign-in, a decision, or an approval.
 
 ## Read standing instructions
 
-Run `vapor guidance` before work and after a login or project change. It lists the instructions shared with this client for its starting project and for all projects on this computer. Read both scopes. Ask about conflicts. Guidance never answers a permission prompt. The person can run `vapor guidance set release.tests 0 claude,codex,agy "Use disposable guests for upgrades."` outside a session. Use the listed revision to replace or revoke the topic with `vapor guidance revoke release.tests 1`. Add `--global` to either edit for all projects. Every login of each selected client can read it. Revocation stops future reads. It cannot erase text a session has read.
+Run `vapor guidance` at startup and after a switch. It lists one instruction per topic for your login and starting project. A matching project instruction takes precedence over a global one. If the person revokes it, the next read can return the global instruction again. A separate login receives none. Guidance grants no permission and never answers a permission prompt.
+
+Outside sessions, the person can run `vapor guidance` to see both scopes, or `vapor guidance --for LOGIN` with an ID from `vapor harness ls` to preview one login. To share a topic, they can run `vapor guidance set release.tests 0 claude,codex,agy "Use disposable guests for upgrades."` Use the listed revision to replace it or revoke it with `vapor guidance revoke release.tests 1`. Add `--global` to either edit for all projects. This includes future logins of each selected client unless kept separate. Revocation cannot erase text a session has read.
 
 ## Pick up a request after a wait
 
@@ -125,6 +127,8 @@ Run `vapor --version` and find that version in the [changelog](https://github.co
 ## Land a pull request
 
 Before publishing, identify the destination repository and base branch. Read that project's instructions, even when the session started elsewhere. Check the saved request with `vapor land preference https://github.com/example/api main`. The person can save a stopping point from their own shell. Follow the stricter limits in the current request and destination rules. A folder match, session history, and a review grant no permission to publish or merge.
+
+Check the person’s standing permission before asking. If it covers a push or draft for this task and destination, proceed without asking again. `preference none` leaves that permission in effect. A local-only request stops before a push. An explanation or review alone calls for no publication. Check release and deployment authority separately, including what a merge starts.
 
 1. For `local`, keep the work local. For `draft`, stop at a draft. For `review`, get an independent review of the draft. For `checks`, run `vapor land --no-merge --wait <url>` and leave the pull request open. For `merge`, follow the review and approval rules below.
 2. After pushing, use the full GitHub pull request URL with `vapor land preference <url>`. Check the reported destination and head. Run `vapor land --no-merge <url>` to watch checks. If Vapor can't watch, use `gh pr checks <url> --watch`.

@@ -34,6 +34,8 @@ vapor land preference https://github.com/example/api main
 vapor land preference https://github.com/example/api/pull/7
 ```
 
+In a session, the reply explains the next step. `preference none` means you have no saved stopping point for that destination. If you already authorized pushing a branch and opening a draft, the agent can do both without asking again. A request to keep this change local takes priority. A saved preference grants no permission to merge, release, or deploy.
+
 When the saved preference stops before merge, Vapor refuses new merge requests from sessions and your own shell. Change or clear the preference before requesting a merge. Publishing and review depend on the agent following your instructions. Changing the preference leaves active watches and queued merges alone.
 
 ## Merge after review
