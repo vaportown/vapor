@@ -59,7 +59,7 @@ Run `vapor work --help` for the forms. Use only the steps that apply.
 
 From their own terminal, the person can list across sessions and missions. They use `--session ID` or `--mission ID` to start or narrow a request. Only they can transfer it within the project, change required checks, or place or release a hold. Release grants no new permission. Leave `cancel` to the person for requests with a hold, review, Field decision, or required check.
 
-In the project, `vapor work stats 7` shows the person open work, review and receipt queues, and recorded outcomes over seven days. Finishing a request does not prove acceptance. `vapor work share ID` prints one Field note with a key, title, status, update time, and applicable goal and next step. It sends nothing. Review those fields before saving a copy to Hosted Field. A copy conveys neither current status nor permission. Verify on the source computer with `vapor work find KEY` and `vapor work show ID`.
+In the project, `vapor work stats 7` shows the person open work, review and receipt queues, and recorded outcomes over seven days. Finishing a request does not prove acceptance. `vapor work share ID` prints one Field note with a key, title, status, update time, and applicable goal and next step. It sends nothing. Check those fields for private details before sharing the output. A copy conveys neither current status nor permission. Verify on the source computer with `vapor work find KEY` and `vapor work show ID`.
 
 ## Make a session or mission view
 
@@ -155,7 +155,7 @@ A mission is a piece of work that goes on until it is done. It has a brief, a lo
 - `vapor trail list --project <name>` and `vapor trail show <id>` read the records of past sessions. Text from `--include-text` is private. Never commit it.
 - `vapor harness hold <id>` keeps new sessions off a harness, `unhold` lifts it, and `renew` renews a Claude Code sign-in. With the person's approval, `vapor harness add --provider <claude|codex|agy> --email <email>` adds a harness. The event log records these actions with this session's ID.
 - If `vapor harness add` finds an existing login, it shows the saved ID. Pass `--label <name>` to change its label.
-- `CLAUDE_CONFIG_DIR` and `CODEX_HOME` can name the folder of a login that shares the person's instructions and tools. Its `CLAUDE.md` or `AGENTS.md` is then a link into the folder of their first login. When the person wants a skill or a rule in every session, add it to that folder. For an MCP server, run `env -u CLAUDE_CONFIG_DIR claude mcp add`.
+- `CLAUDE_CONFIG_DIR` and `CODEX_HOME` can name the folder of a login that shares the person's instructions and tools. Its `CLAUDE.md` or `AGENTS.md` is then a link into the folder of their first login. Before editing a linked file, check which other logins use its source. Leave a preference shared through `vapor guidance` in guidance. Keep skills and rules for direct client launches in the intended client folder. For an MCP server, run `env -u CLAUDE_CONFIG_DIR claude mcp add`.
 - To sign in, the person runs `vapor harness login <id>` in a terminal of their own, or `vapor harness login <claude|codex|antigravity>` for a new login.
 - Vapor can claim free resets automatically. Leave these commands to the person. To remove a harness, switch logins, or claim a reset manually, they can run `vapor harness rm <id>`, `vapor harness switch <id>`, or `vapor harness claim-reset <id>`.
 

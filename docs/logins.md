@@ -1,19 +1,73 @@
-# Use the same instructions on every login
+# Which instructions follow you when you switch logins?
 
-When a session moves to another login at a usage limit, it keeps your instructions, permission rules, skills, and MCP servers. The logins that you add in Vapor use the files of your first one. That is `~/.claude` for Claude Code and `~/.codex` for Codex.
+You add a second Codex login. Should it use the first login’s `AGENTS.md`? Run this in your terminal to see which files and tools differ.
 
-A login can also have files of its own, for example because you used it before you had Vapor. `vapor doctor` names what differs.
+```sh
+vapor doctor
+```
+
+A login you add normally shares the files of another login of the same client. The source folder is usually `~/.codex` or `~/.claude`. A login you used before setting up Vapor may have its own files. For example, you might see this for Claude Code.
 
 ```text
 ⚠ claude:work has its own CLAUDE.md and 2 skills. A session that moves there works by other rules.
   Open claude:work under Usage in Vapor, and choose Share or Keep separate.
 ```
 
+| What you want | What to choose |
+| --- | --- |
+| Use the same client files and tools on both logins | **Use them** in Needs you or **Share…** under Usage |
+| Keep this login’s files and let sessions move between logins | **Keep** when asked |
+| Keep this login’s files and stop sessions moving to or from it | [**Keep separate…** under Usage](#keep-a-work-login-separate) |
+| Share one preference across different clients | [Review the audience for guidance](#share-a-preference-across-clients) |
+
+## Share a preference across clients
+
+Suppose you want every agent on this project to report which checks it skipped. You can share that sentence without linking client files or changing anyone else’s checkout.
+
+Use a CLI and daemon built from [source with guidance](https://github.com/vaportown/vapor/pull/896). Check your CLI first.
+
+```sh
+vapor guidance --help
+```
+
+If the command is unknown, keep using your client’s instructions. With a matching daemon, run the next command from your own terminal in the project folder.
+
+```sh
+vapor guidance
+```
+
+**Check the audience before saving.** Every login of each selected client on this computer can read matching instructions, including separate logins and ones you add later. Keep private account details and credentials out.
+
+**Ask your agent** “Run `vapor guidance` and tell me which instructions you can read for this project. Leave my files and settings alone.”
+
+Only you can change guidance, outside a session. For a new topic, use revision `0`. Choose the clients that should receive it.
+
+```sh
+vapor guidance set report.checks 0 claude,codex,agy "Report which checks ran and which you skipped."
+```
+
+```text
+Shared instructions grant no permission.
+Project · report.checks · revision 1 · claude,codex,antigravity · Report which checks ran and which you skipped.
+```
+
+A session reads guidance for its client and starting project. Linked Git worktrees share one project. Add `--global` to an edit to cover every project on this computer. If a topic appears in both scopes, the agent sees both instructions.
+
+To edit the topic, repeat `set` with the listed revision, the full client list, and the new text. If someone changed it, read again before editing. To withdraw the example at revision 1, run this command.
+
+```sh
+vapor guidance revoke report.checks 1
+```
+
+Revocation stops future reads by sessions. It cannot remove words from a conversation. A lookup shows what a client can read. It cannot confirm the agent followed the instruction.
+
+Keep team rules in the repository. Keep instructions you need when running a client directly in its own files. Guidance leaves those files, tool settings, and permission prompts alone.
+
 ## Share a login that has its own files
 
-Vapor asks under **Needs you** before it changes such a login. With **Keep**, the login keeps its files, and sessions move there as before. To change your mind later, open the login under **Usage** and choose **Share…**.
+If a login lacks instructions or tools from the shared folder, Vapor looks for your previous choice. With [**Approve routine permissions**](settings.md) on, Vapor can start sharing automatically if you haven’t chosen. With it off, look in **Needs you** for a question about differing files. To revisit **Keep**, open the login under **Usage** and choose **Share…**.
 
-After **Use them** or **Share**, Vapor waits until no session runs on that login. Then it takes three steps:
+Before changing the files, Vapor waits until no session runs on that login. Then it takes three steps.
 
 1. It adds what Claude Code learned there about your projects to the first login. When a note has the same name and other text, Vapor keeps both. Claude Code reads only the first part of a long list of notes. If the two lists are too long together, the newer one comes first, and its first line leads to the other.
 2. It moves the login's own files into the folder `before-sharing` beside them. It deletes nothing, and links that you made stay.
@@ -23,11 +77,11 @@ To go back, open the login under **Usage** and choose **Keep separate…**. The 
 
 Claude Code deletes conversations after 30 days, or after the number of days in `cleanupPeriodDays`. A login that keeps them longer than the first one keeps its own `settings.json` and `hooks`. To share these too, write the higher number into the first login's `settings.json`.
 
-To give every login a new rule or skill, add it to the folder of the first one. In a session on another login, `claude mcp add` adds a server to that login only. To have the server everywhere, run the command in a terminal where `CLAUDE_CONFIG_DIR` isn't set.
+To give linked logins a new rule or skill, add it to their shared folder. Check where a link points before editing it. In a session on another login, `claude mcp add` adds a server to that login only. To have the server everywhere, run the command in a terminal where `CLAUDE_CONFIG_DIR` isn't set.
 
 ## Keep a work login separate
 
-Your employer may pay for one login and have its own rules for it. Open that login under **Usage** and choose **Keep separate…**. It gets its own files back, and no session moves there or away.
+Your employer may pay for one login and have its own rules for it. Open that login under **Usage** and choose **Keep separate…**. It gets its own files back, and no session moves there or away. [Guidance shared with the client](#share-a-preference-across-clients) remains readable on that login.
 
 At a limit, Vapor can claim a free reset for its sessions. Otherwise they wait for that login. Only that login reviews their requests and writes their summaries. If it has no room, the requests wait for you.
 

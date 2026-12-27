@@ -40,6 +40,12 @@ final class IdleUpdate {
         idleSince = nil
     }
 
+    /// Sparkle can abort after the immediate installer has run. A later copy
+    /// of the same build must not inherit the failed attempt's relaunch.
+    func abortRelaunch() {
+        defaults.removeObject(forKey: relaunchKey)
+    }
+
     /// A background relaunch must not bring Rex to the front.
     func consumeRelaunch(build: String?) -> Bool {
         guard let expected = defaults.string(forKey: relaunchKey) else { return false }

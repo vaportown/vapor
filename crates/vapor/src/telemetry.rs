@@ -5,6 +5,7 @@
 //!
 //! The CLI queues events locally. Only vapord sends them.
 //! A tracked command prints the pending notice after its own output
+//! (before handing off to Trail, which takes over this process)
 //! when stdin and stderr are terminals. Recording waits for that notice.
 //! `vapor telemetry enable` can also print the notice. It marks the notice
 //! as shown only when stderr is a terminal.
@@ -12,6 +13,7 @@
 use std::io::IsTerminal;
 use std::time::Instant;
 
+use vapor_telemetry::package::DesktopUpdate;
 use vapor_telemetry::{
     self as telemetry, App, DesktopFeature, Event, ExitClass, Feature, Loaded, Origin, Paths,
     ResultCode, State, consent,
@@ -75,6 +77,36 @@ fn interactive() -> bool {
     std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
 }
 
+fn show_notice(recorder: &telemetry::Recorder, person: bool, output: &mut impl std::io::Write) {
+    recorder.refresh();
+    if person
+        && recorder.notice_pending()
+        && writeln!(output, "\n{}", telemetry::notice_text()).is_ok()
+    {
+        let _ = recorder.mark_notice_shown();
+    }
+}
+
+/// A successful exec never returns. Show the notice before handing off.
+pub(crate) fn start_trail() -> Option<impl FnOnce(ResultCode)> {
+    let recorder = telemetry::global()?;
+    show_notice(
+        recorder,
+        interactive() && !crate::client::in_a_session(),
+        &mut std::io::stderr(),
+    );
+    recorder.daily_active();
+    Some(recorder.start_feature(Feature::TrailLaunch))
+}
+
+/// No exit code, client output, or error text travels with the result.
+pub(crate) fn client_result(result: &Result<i32, String>) -> ResultCode {
+    match result {
+        Ok(0) => ResultCode::Ok,
+        Ok(_) | Err(_) => ResultCode::Error,
+    }
+}
+
 impl Run {
     /// The offline wait reader also skips the normal update notice.
     pub(crate) fn is_trail_wait_report(&self) -> bool {
@@ -91,11 +123,11 @@ impl Run {
             return;
         };
         // Another process may have changed the consent file during a long session.
-        recorder.refresh();
-        if recorder.notice_pending() && self.origin == Origin::Interactive {
-            eprintln!("\n{}", telemetry::notice_text());
-            let _ = recorder.mark_notice_shown();
-        }
+        show_notice(
+            recorder,
+            self.origin == Origin::Interactive,
+            &mut std::io::stderr(),
+        );
         let exit_class = match outcome {
             Outcome::Usage | Outcome::Exit(2) => ExitClass::UserError,
             Outcome::Exit(0) => ExitClass::Ok,
@@ -205,13 +237,36 @@ pub(crate) fn command_name(args: &[String]) -> &'static str {
     }
 }
 
+// The optional local build number can only confirm an update. It never sets
+// an event field, even when the app supplies a malformed value.
+fn desktop_observation(
+    feature: DesktopFeature,
+    extra: &[String],
+) -> Result<Option<DesktopUpdate>, ()> {
+    match (feature, extra) {
+        (DesktopFeature::MacUpdateInstalling | DesktopFeature::MacServiceReady, [build]) => {
+            let number = build.parse::<u64>().map_err(|_| ())?;
+            if number == 0 || number.to_string() != *build {
+                return Err(());
+            }
+            Ok(Some(if feature == DesktopFeature::MacServiceReady {
+                DesktopUpdate::Ready(number)
+            } else {
+                DesktopUpdate::Installing(number)
+            }))
+        }
+        (DesktopFeature::MacUpdateFailed, []) => Ok(Some(DesktopUpdate::Aborted)),
+        (_, []) => Ok(None),
+        _ => Err(()),
+    }
+}
+
 // Only the bundled app uses this bridge. The app never supplies an install
-// ID, version, string property, destination, or consent file location.
+// ID, event version, string property, destination, or consent file location.
 fn mac(args: &[String]) -> Result<i32, String> {
     let invalid = || "Invalid Mac telemetry request.".to_string();
-    if crate::client::in_a_session()
-        || !std::env::current_exe().is_ok_and(|p| vapor_os::paths::app_helpers(&p).is_some())
-    {
+    let helper = std::env::current_exe().map_err(|_| invalid())?;
+    if crate::client::in_a_session() || vapor_os::paths::app_helpers(&helper).is_none() {
         return Err(invalid());
     }
     let Some(r) = telemetry::init(App::Desktop) else {
@@ -229,10 +284,14 @@ fn mac(args: &[String]) -> Result<i32, String> {
                 return Ok(1);
             }
         }
-        [op, label] if op == "record-mac" => {
+        [op] if op == "abort-mac-update" => r.desktop_update(&helper, DesktopUpdate::Aborted),
+        [op, label, extra @ ..] if op == "record-mac" => {
             let feature: DesktopFeature =
                 serde_json::from_value(serde_json::Value::String(label.clone()))
                     .map_err(|_| invalid())?;
+            if let Some(observation) = desktop_observation(feature, extra).map_err(|_| invalid())? {
+                r.desktop_update(&helper, observation);
+            }
             let result = match feature {
                 DesktopFeature::MacRexFailed
                 | DesktopFeature::MacRexOpenFailed
@@ -262,7 +321,10 @@ A running `vapord` applies the change when it next reads the same file."
 pub(crate) fn run(args: &[String]) -> Result<i32, String> {
     let paths = Paths::current().ok_or("HOME must name an absolute folder")?;
     let sub = args.first().map(String::as_str).unwrap_or("status");
-    if matches!(sub, "notice-mac" | "acknowledge-mac" | "record-mac") {
+    if matches!(
+        sub,
+        "notice-mac" | "acknowledge-mac" | "record-mac" | "abort-mac-update"
+    ) {
         return mac(args);
     }
     let force = match args.get(1).map(String::as_str) {
@@ -290,7 +352,13 @@ pub(crate) fn run(args: &[String]) -> Result<i32, String> {
                 eprintln!("{}", telemetry::notice_text());
                 // Marked only when a person could read it.
                 if std::io::stderr().is_terminal() {
-                    consent::mark_notice_shown(&paths.consent).map_err(failed)?;
+                    if let Some(recorder) = telemetry::init(App::Cli)
+                        && recorder.notice_pending()
+                    {
+                        recorder.mark_notice_shown().map_err(failed)?;
+                    } else {
+                        consent::mark_notice_shown(&paths.consent).map_err(failed)?;
+                    }
                 }
             }
             println!("Telemetry is on, with a new install id.");
@@ -373,6 +441,91 @@ fn status_text(paths: &Paths) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_interactive_handoff_shows_one_notice_and_a_broken_output_does_not_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            consent: dir.path().join("telemetry.json"),
+            state_dir: dir.path().join("state"),
+        };
+        let recorder = telemetry::Recorder::new(
+            telemetry::Context {
+                app: App::Cli,
+                app_version: "1.0.0",
+                build: "local",
+                channel: "stable",
+                os: "linux",
+                os_version: "6.8".into(),
+                arch: "aarch64",
+                install_method: "script",
+            },
+            paths.clone(),
+            vec![],
+            false,
+        );
+        let mut output = vec![];
+        show_notice(&recorder, false, &mut output);
+        show_notice(&recorder, true, &mut &mut [0u8; 2][..]);
+        assert!(output.is_empty());
+        assert!(recorder.notice_pending());
+        assert!(recorder.next_batch().is_none());
+        show_notice(&recorder, true, &mut output);
+        show_notice(&recorder, true, &mut output);
+        assert_eq!(
+            output,
+            format!("\n{}\n", telemetry::notice_text()).as_bytes()
+        );
+        let body = recorder.next_batch().unwrap().body;
+        let envelope: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let events = envelope["batch"].as_array().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["event"], "install_first_run");
+        assert_eq!(events[0]["properties"]["$process_person_profile"], false);
+        assert_eq!(events[0]["properties"]["install_method"], "script");
+        paths.change_consent(telemetry::Change::Disable).unwrap();
+        show_notice(&recorder, true, &mut output);
+        assert!(recorder.next_batch().is_none());
+    }
+
+    #[test]
+    fn only_a_ready_or_installing_event_can_carry_a_local_build() {
+        for feature in [
+            DesktopFeature::MacServiceReady,
+            DesktopFeature::MacUpdateInstalling,
+        ] {
+            for bad in [
+                "",
+                "0",
+                "+3",
+                "04",
+                "1.2.3",
+                "idle-relaunch",
+                "private",
+                "77\n",
+                "999999999999999999999",
+            ] {
+                assert!(desktop_observation(feature, &[bad.into()]).is_err());
+            }
+            assert!(desktop_observation(feature, &["1".into(), "2".into()]).is_err());
+        }
+        assert!(matches!(
+            desktop_observation(DesktopFeature::MacServiceReady, &["42".into()]),
+            Ok(Some(DesktopUpdate::Ready(42)))
+        ));
+        assert!(matches!(
+            desktop_observation(DesktopFeature::MacUpdateInstalling, &["42".into()]),
+            Ok(Some(DesktopUpdate::Installing(42)))
+        ));
+        assert!(desktop_observation(DesktopFeature::MacLaunch, &["1".into()]).is_err());
+    }
+
+    #[test]
+    fn client_results_report_only_the_exit_class() {
+        assert_eq!(client_result(&Ok(0)), ResultCode::Ok);
+        assert_eq!(client_result(&Ok(137)), ResultCode::Error);
+        assert_eq!(client_result(&Err("private".into())), ResultCode::Error);
+    }
 
     #[test]
     fn telemetry_scope_names_the_consent_file_in_the_disable_message() {

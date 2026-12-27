@@ -140,6 +140,7 @@ pub(crate) fn note_pool_event(event: &PoolEvent) {
 /// process.
 pub(crate) fn spawn_flusher(
     mut shutdown: watch::Receiver<bool>,
+    serving: bool,
 ) -> Option<tokio::task::JoinHandle<()>> {
     let recorder = telemetry::global()?;
     // Debug mode prints events and sends nothing, so it starts no sender at all.
@@ -149,7 +150,22 @@ pub(crate) fn spawn_flusher(
     Some(crate::spawn_background(async move {
         let base = telemetry::base_url();
         let mut delay = FIRST_FLUSH;
+        // On a fresh installation, the first interactive notice can arrive
+        // after startup. Wait for consent before saving the running version.
+        let mut running = if serving {
+            vapor_os::update::running_program().ok()
+        } else {
+            None
+        };
         loop {
+            if running.is_some() {
+                recorder.refresh();
+                if recorder.state() == State::On
+                    && let Some(program) = running.take()
+                {
+                    recorder.brew_ready(&program);
+                }
+            }
             tokio::select! {
                 () = tokio::time::sleep(delay) => {}
                 _ = shutdown.changed() => break,

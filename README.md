@@ -13,6 +13,8 @@ Claude Code can keep working while you answer Codex. [Open the same Rex pane](ht
 
 ## Install
 
+Vapor is free to use. Model providers may charge for a subscription or API usage.
+
 You need a Mac with Apple silicon, or Linux on x86-64 or ARM64. Install [Rex](https://www.superlogical.com/rex/docs/installation) and a coding client there. One Claude Code, Codex, or Antigravity login is enough. OpenCode can use a local model.
 
 On Apple silicon with macOS 15 or later, you can [set up Vapor for Mac](https://vapor.town/docs/mac-app) and open it from the menu bar.
@@ -112,7 +114,9 @@ Use `vapor codex` for Codex or `vapor agy` for Antigravity. [OpenCode](docs/open
 
 A login is one subscription set up on this machine. Commands call it a harness. Two logins of the same subscription share its limits. See [Claude Code sign-in](docs/harness-sign-in.md) if a login is about to expire.
 
-A login that you add uses the instructions, permission rules, tools, and memory of your first login of that client, so a session keeps them when it moves. You can [keep a work login separate](docs/logins.md).
+Switching Codex logins can change which `AGENTS.md` a session reads. Run `vapor doctor` to see what differs. [Keep a work login separate](docs/logins.md#keep-a-work-login-separate) to stop sessions moving to or from it.
+
+To share a personal preference across Claude Code, Codex, and Antigravity, [check who can read it](docs/logins.md#share-a-preference-across-clients). The source build includes `vapor guidance`. Every login of a selected client can read matching instructions, including separate logins.
 
 To set up Vapor without the screen, run these commands. If the client needs you to sign in, it handles that step itself.
 
