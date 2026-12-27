@@ -155,7 +155,7 @@ async fn act(
         // The words go only to the screen that asks.
         let screen = peer.map(|peer| peer.named_by(&headers));
         let view = recent::View {
-            detail: *detail && sessions.len() == 1,
+            detail: *detail,
             tiles: sessions.clone(),
             rows: rows.clone(),
             count: 0,

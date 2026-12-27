@@ -431,6 +431,11 @@ pub(super) fn panel(provider: ProviderKind, lines: &[String]) -> Option<Question
         } else {
             row
         };
+        // An async editor can wrap a draft after a line whose contents
+        // happen to be the placeholder. Never export that continuation.
+        if kind == Kind::Async && text && !row.is_empty() {
+            return None;
+        }
         let pointed = row.starts_with(pointer);
         let literal = row.strip_prefix(pointer).unwrap_or(row).trim_start();
         if literal.contains("reverse-i-search:") || literal.ends_with('…') {
@@ -491,9 +496,10 @@ pub(super) fn panel(provider: ProviderKind, lines: &[String]) -> Option<Question
         && (ambiguous_rows
             || region.iter().any(|s| s.contains("reverse-i-search:"))
             || (window.is_none_or(|(_, total)| first.is_some_and(|n| n + labels.len() > total))
-                && !labels
+                && (!labels
                     .last()
-                    .is_some_and(|s| matches!(s.as_str(), "Other" | "Other (write an answer)"))))
+                    .is_some_and(|s| matches!(s.as_str(), "Other" | "Other (write an answer)"))
+                    || original[i + 1..].iter().any(|s| !s.is_empty()))))
     {
         let private = selected_row.unwrap_or(i).min(i);
         original.truncate(private);

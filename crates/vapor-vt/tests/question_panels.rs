@@ -210,3 +210,20 @@ fn narrow_hints_retain_their_choice_or_editor_context() {
     ));
     assert!(read(&notes.replace("› Add notes", "› 1. private draft")).is_none());
 }
+
+#[test]
+fn an_async_placeholder_with_a_continuation_is_private() {
+    for marker in [
+        "  1. Yes\n› 2. Other",
+        "  1. Yes\n› 2. Other (write an answer)",
+        "Type your answer",
+    ] {
+        let text = format!(
+            "2 of 2\nSecond\n\n{marker}\n     private continuation\nenter submit ⌃] skip ⇧→ prev question"
+        );
+        let Some(q) = read(&text) else { continue };
+        assert!(!q.original.contains("private"));
+        assert!(!q.body.contains("private"));
+        assert!(q.control == Control::Preview);
+    }
+}

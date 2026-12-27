@@ -2090,3 +2090,26 @@ proptest! {
         prop_assert_eq!(on_the_wall.rem_euclid(86_400), 9 * 3_600);
     }
 }
+
+// [sessions.options]
+#[test]
+fn hidden_logins_and_their_session_models_use_the_client_mark() {
+    let home = busy();
+    let cx = Cx {
+        pictures: true,
+        ..cx(80)
+    };
+    let login = home
+        .usage
+        .logins
+        .iter()
+        .find(|l| l.id == "claude-b")
+        .unwrap();
+    let mark = Piece::Mark(crate::view::Mark::Client(login.client));
+    let footer = fit::line(head::hidden(vec![login], &cx), Vec::new(), cx.width);
+    assert!(footer.left.contains(&mark));
+    assert!(footer.text().contains(&crate::ends::code(login)));
+    let rows = sessions(login, &home, cx.width, &cx);
+    assert!(!rows.is_empty());
+    assert!(rows.iter().all(|row| row.right.contains(&mark)));
+}

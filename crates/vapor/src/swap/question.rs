@@ -304,44 +304,46 @@ enum Step<'a> {
 /// and trims the separating space at the right edge of the grid. The entire
 /// original panel is parsed and compared again by the caller.
 fn restore_echo(rows: &mut Vec<String>, prefix: &str, text: &str, placeholder: &str) -> bool {
-    let Some(start) = rows.iter().rposition(|s| {
-        s.trim()
-            .strip_prefix(prefix)
-            .is_some_and(|part| !part.is_empty() && text.starts_with(part))
-    }) else {
+    // A continuation may repeat the first words of the answer. Find a
+    // unique full match in the same bounded region as the question reader.
+    let mut found = None;
+    for start in (rows.len().saturating_sub(80)..rows.len()).rev() {
+        let Some(end) = echo_end(rows, start, prefix, text) else {
+            continue;
+        };
+        if found.replace(start..=end).is_some() {
+            return false;
+        }
+    }
+    let Some(range) = found else {
         return false;
     };
+    rows.splice(range, [placeholder.to_owned()]);
+    true
+}
+
+fn echo_end(rows: &[String], start: usize, prefix: &str, text: &str) -> Option<usize> {
     let mut remaining = text;
     let mut col = 0;
-    for i in start..rows.len().min(start + 6) {
-        let row = &rows[i];
+    for (i, row) in rows.iter().enumerate().skip(start).take(6) {
         let mut part = row.trim();
         let indent = row.chars().take_while(|c| c.is_whitespace()).count();
         if i == start {
             col = indent + prefix.chars().count();
-            let Some(first) = part.strip_prefix(prefix) else {
-                return false;
-            };
-            part = first;
+            part = part.strip_prefix(prefix)?;
         } else if indent != col {
-            return false;
+            return None;
         }
         if part.is_empty() {
-            return false;
+            return None;
         }
-        let Some(rest) = remaining.strip_prefix(part) else {
-            return false;
-        };
+        let rest = remaining.strip_prefix(part)?;
         if rest.is_empty() {
-            rows.splice(start..=i, [placeholder.to_owned()]);
-            return true;
+            return Some(i);
         }
-        let Some(next) = rest.strip_prefix(' ') else {
-            return false;
-        };
-        remaining = next;
+        remaining = rest.strip_prefix(' ')?;
     }
-    false
+    None
 }
 
 impl Offered {
@@ -645,6 +647,21 @@ mod tests {
         assert!(!enters(&after.replace("猫", "犬")));
         assert!(!enters(&after.replace("Desktop", "Tablet")));
         assert!(!enters(&after.replace("    take", "  take")));
+    }
+
+    #[test]
+    fn repeated_words_cannot_steal_the_start_of_an_echo() {
+        let mut lines =
+            rows("  Which?\n  Use staging before rollout and\n  Use staging\n  enter submit");
+        assert!(restore_echo(
+            &mut lines,
+            "",
+            "Use staging before rollout and Use staging",
+            "Type your answer"
+        ));
+        assert_eq!(lines, rows("  Which?\nType your answer\n  enter submit"));
+        let mut ambiguous = rows("  one\n  one\n  enter submit");
+        assert!(!restore_echo(&mut ambiguous, "", "one", "Type your answer"));
     }
 
     #[test]
