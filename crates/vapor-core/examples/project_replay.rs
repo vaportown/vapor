@@ -5,7 +5,7 @@
 //! Add `-- cases.json` to score a separate JSON array of drafts instead.
 //! Each row supplies checkout names, a draft, and two scoring labels.
 //! `[{"roots":["orchard"],"prompt":"Fix Orchard","target":"orchard","group":"direct"}]`
-//! Use null for a draft that should stay put. Each draft starts in an unrelated
+//! Set target to an exact entry in roots or null to stay put. Each draft starts in an unrelated
 //! folder. The file report prints group names and aggregate scores.
 //!
 //! An unwanted move changes folders when the draft should stay put. A wrong
@@ -251,6 +251,13 @@ fn from_file(path: &Path) -> Result<(), &'static str> {
         .map_err(|_| "Expected a JSON array of drafts with roots, prompt, target, and group.")?;
     let mut report = Report::default();
     for draft in drafts {
+        if draft
+            .target
+            .as_ref()
+            .is_some_and(|target| !draft.roots.contains(target))
+        {
+            return Err("Each target must match a root in the same draft or be null.");
+        }
         let index = Index::new(draft.roots.iter().map(|root| name(root).to_owned()));
         let found = index.find(&draft.prompt);
         report.record(&draft.group, found, draft.target.as_deref().map(name));

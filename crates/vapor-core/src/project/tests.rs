@@ -289,6 +289,8 @@ fn a_project_name_is_not_an_instruction_to_switch() {
     for prompt in [
         "Review the changes from yesterday",
         "Review project dependencies",
+        "Please review project dependencies",
+        "Can you review project dependencies?",
         "Fix Orchard and Review",
         "Orchard Express needs a new menu",
         "Help me figure out this test failure",
@@ -320,6 +322,7 @@ fn a_repository_label_disambiguates_short_names_and_ordinary_words() {
         ("Fix project db's migrations", "db"),
         ("In the api repository, restore the header", "api"),
         ("Open the Review repo", "review"),
+        ("Please fix the Review repo", "review"),
         ("Please add two menus to Orchard", "Orchard"),
         ("Debug Orchard's onboarding flow", "Orchard"),
     ] {
@@ -354,11 +357,14 @@ fn a_later_correction_can_withdraw_a_destination() {
     let index = sample();
     for prompt in [
         "Please fix Orchard. Actually, don't edit Orchard",
+        "Fix Orchard. Actually, don't modify Orchard.",
+        "Fix Orchard. No, don't touch the Orchard code.",
         "Fix Orchard. No, don't touch Orchard after all.",
         "Fix Orchard. Actually avoid the Orchard repo.",
         "Fix Orchard. Never mind.",
         "Work on Orchard. Stay in this folder.",
     ] {
+        assert_eq!(index.named(prompt), None, "{prompt}");
         assert_eq!(index.find(prompt), None, "{prompt}");
     }
     assert_eq!(

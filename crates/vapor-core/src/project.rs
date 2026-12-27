@@ -347,7 +347,11 @@ impl Index {
                         before,
                         [.., "jump" | "hop" | "go" | "switch", "into" | "to"]
                     ))
-                || (repository(next) && !(before.is_empty() && ACTION.contains(&word)))
+                // "Please review project changes" is a request to review.
+                // "In the review project" names a checkout.
+                || (repository(next) && (!ACTION.contains(&word)
+                    || matches!(prev, "the" | "in" | "on" | "into")
+                    || ACTION.contains(&prev)))
                 || matches!(
                     before,
                     [.., "project" | "repo" | "directory", "named" | "called"]
@@ -386,26 +390,10 @@ impl Index {
             if matches!(next, "vs" | "versus" | "alone" | "unchanged" | "untouched") {
                 return None;
             }
+            // A correction can cancel an earlier instruction even when it
+            // uses a different verb or a longer description of the project.
             if clause.iter().rev().take(10).any(|w| NEGATION.contains(w)) {
-                if !intended
-                    || labeled
-                    || ACTION.contains(&prev)
-                    || matches!(
-                        prev,
-                        "touch"
-                            | "avoid"
-                            | "skip"
-                            | "ignore"
-                            | "leave"
-                            | "not"
-                            | "in"
-                            | "on"
-                            | "to"
-                    )
-                {
-                    return None;
-                }
-                continue;
+                return None;
             }
             intended |= direct(clause, after, labeled);
         }
