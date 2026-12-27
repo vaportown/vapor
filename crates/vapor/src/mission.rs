@@ -902,9 +902,7 @@ fn words(request: &Request, reply: &Reply, now: Secs, offset: i32) -> String {
             )
         }
         (Request::Show { .. }, Reply::Mission { mission }) => show(mission, now, offset),
-        (_, Reply::Mission { mission }) => {
-            format!("{}: {}", mission.mission.title, state(mission, now, offset))
-        }
+        (_, Reply::Mission { mission }) => id_and_state(mission, now, offset),
         (
             _,
             Reply::Proposed {
@@ -922,13 +920,24 @@ fn words(request: &Request, reply: &Reply, now: Secs, offset: i32) -> String {
     }
 }
 
+// [missions.chat] A title can be a shortened excerpt from a previous brief.
+fn id_and_state(shown: &Shown, now: Secs, offset: i32) -> String {
+    format!("{}  {}", shown.mission.id, state(shown, now, offset))
+}
+
 fn state(shown: &Shown, now: Secs, offset: i32) -> String {
     let open = |s: &Option<SessionState>| s.is_some_and(|s| s != SessionState::Closed);
     let workers = shown.workers.iter().filter(|w| open(&w.state)).count();
-    let check = shown.mission.check_at;
-    let check = check.map(|at| format!("check {}", when(at, now, offset)));
+    let (action, label) = match doing(shown.state, workers, now, offset) {
+        Some(action) => (action, "check"),
+        None => ("active".into(), "next check"),
+    };
+    let check = shown
+        .mission
+        .check_at
+        .map(|at| format!("{label} {}", when(at, now, offset)));
     let checks = shown.mission.checks.as_ref().map(Checks::summary);
-    let parts = [doing(shown.state, workers, now, offset), check, checks];
+    let parts = [Some(action), check, checks];
     parts.into_iter().flatten().collect::<Vec<_>>().join(", ")
 }
 
@@ -936,7 +945,7 @@ fn show(shown: &Shown, now: Secs, offset: i32) -> String {
     let mission = &shown.mission;
     let mut lines = vec![
         mission.title.clone(),
-        format!("{}  {}", mission.id, state(shown, now, offset)),
+        id_and_state(shown, now, offset),
         mission.folder.clone(),
     ];
     if let (Some(every), Some(next)) = (mission.every_secs, mission.run_at) {
