@@ -75,6 +75,11 @@ Give every ignored test a CI step or document its manual prerequisite in `script
 | `vapor-sim`, `vapor-test-support` | Replay failures with fixed seeds and provide isolated test helpers |
 | `vapor-search` | Index titles and chapter summaries for search |
 
+For a new item in Needs you, use the notification records and test that it reaches `Home.needs`.
+Keep its ID and `seen` version stable across retries. Change the version when the request changes.
+The open Vapor screen reports the queue to Rex, and the Mac app reads the same feed.
+Leave terminal alerts and focus changes out of the code that creates the request.
+
 ## How to check a change
 
 Use stable Rust types to enforce invariants. Parse inputs into those types at the boundary.

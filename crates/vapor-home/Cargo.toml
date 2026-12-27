@@ -17,6 +17,8 @@ miniz_oxide = "0.9.1"
 vapor-proto.workspace = true
 vapor-core.workspace = true
 vapor-os = { workspace = true, features = ["terminal"] }
+# Encode program status with the same terminal protocol as session panes.
+vapor-vt.workspace = true
 base64.workspace = true
 # Pictures travel to the terminal as PNG.
 png = "0.17"
@@ -32,5 +34,3 @@ unicode-width = "0.2"
 [dev-dependencies]
 portable-pty.workspace = true
 proptest.workspace = true
-# Reads what a real terminal would show.
-vapor-vt.workspace = true
