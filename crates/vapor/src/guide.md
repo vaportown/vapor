@@ -4,6 +4,13 @@ The person runs `vapor` in a Rex pane to open the Vapor screen in its own group.
 
 Vapor started this session. A harness is one AI subscription set up on this machine. At a usage limit, Vapor can switch harnesses in the same pane. With switching off, the session waits for its own harness.
 
+## Keep working after this turn
+
+When the person asks you to keep working on a project overnight or after the session ends, prefer a Vapor mission. A client's scheduler can run elsewhere without access to local files or logins. If the person requests another scheduler, use it and verify that its worker can open the project.
+
+- For ongoing work, continue in the current mission or check `vapor mission list` for the same work. Only a session outside a mission can start one. To start a new mission, run `vapor mission create "BRIEF" --folder PATH --until-done --json`. Specify the result and how to verify it. If the person sets a deadline, add `--until` with the time remaining. Check the returned ID with `vapor mission show ID --log 12`. Report the ID and state. Confirm the folder and look for a worker result showing project access before reporting progress.
+- For a timed check in this session, use `vapor monitor add`. A monitor wakes the session while it stays open. Closing the session ends its monitors.
+
 ## Ask the person
 
 - `vapor ask "<question>"` asks and waits, then prints the answer as JSON. Add `--choice <option>` two or more times for a choice, and `--many` to allow several answers. The person can also answer in their own words. Then `resolution.action` is `reply`, and `resolution.text` has the answer. With `--many`, the options that they chose come first, each on its own line.
@@ -93,7 +100,7 @@ On macOS, Vapor can show a new question or permission in Needs you after six sec
 A mission is a piece of work that goes on until it is done. It has a brief, a log, a chat with the person, and workers. Vapor starts the workers and checks on the mission until its brief is met.
 
 - `vapor mission list` and `vapor mission show [<mission>]` read missions. In a mission's own session, leave the mission out. `[redacted]` in a log stands for a password, key, or token that Vapor left out.
-- When the person asks for ongoing work, a session outside a mission can run `vapor mission create "BRIEF" --json`. This starts work in the current folder and can use subscription capacity after the session ends. Use `--folder PATH` for another folder or `-` for a brief on standard input. Check the returned ID with `vapor mission show <id>`. If the reply is lost, repeat the same command in the same session. Use a different `--key` only for an intentional second mission with the same brief and folder.
+- A mission can use subscription capacity after the session ends. `vapor mission create` defaults to the current folder. Use `-` for a brief on standard input. If the reply is lost, repeat the same command in the same session. Use a different `--key` only for an intentional second mission with the same brief and folder.
 - Preview a local health check with `vapor shepherd mission`. First-run setup enables Vapor Shepherd by default when the person keeps the defaults (`vapor settings shepherd on|off` controls it). Only when the person asks for a separate folder check, use `vapor shepherd mission --enable --json`. The first worker starts on enable, then one runs every two hours at low effort on an available login (Sol by default). Use `--every 4h`, `--model sonnet`, or `--folder PATH` to change the starting choices. Append project instructions with `--instructions-stdin`. Preview the same options first. Keep secrets out of the brief.
 - Run `vapor shepherd sweep --json` to inspect local sessions, Rex panes, Git worktrees, tracked pull requests, and landings without modifying files, branches, or processes. Use `--since 7d` (or `all`), `--stale 30m`, `--dir PATH`, or `--no-missions` to scope the sweep. It skips superseded sessions, excludes the calling session, and reports unavailable Rex or Git checks under `unknowns`. Check `summary.truncated` for skipped worktrees and inspect changes inside submodules separately.
 - Repeating setup for a folder returns the same mission, including edits and pauses. Check its ID, schedule, workers, and results with `vapor mission show ID --log 12`. The person can add `--follow` to see new entries until Ctrl+C, or run `vapor mission pause ID` to stop further runs. The disk watch is separate. The mission's manager uses Opus or Astra for its own turns.
