@@ -7261,6 +7261,73 @@ dd bs=1 count={size} of=$name-words 2>/dev/null
         );
     }
 
+    // [sessions.open] Codex drops the empty-editor shortcuts as soon as the text arrives.
+    // Hold the redraw open across a read, then require one Enter and a confirmed turn.
+    fn real_pty_inbox_submits_a_wrapped_notice_when_codex_changes_shortcuts() {
+        let dir = unique_temp_dir("inbox-codex-shortcuts");
+        let message = InboxMessage::simple(
+            INBOX_E2E_ID,
+            "The check build failed on pull request example/repo#7 at commit abc1234. \
+             Read the log in /tmp/build.log. Fix it and push.",
+        );
+        let expected = format!("Vapor: {}", message.text);
+        let (first, rest) = expected.split_once(" Read").unwrap();
+        let frame = |draft: &str, hint: &str| {
+            format!(
+                "\x1b[2J\x1b[H• Completed review\r\n\r\n» {draft}\r\n\r\n  \
+                 GPT-6.3 Astra ultra · ~/work · Review build · Main [default]\r\n  \
+                 {hint:<64}⚠ 3 warnings · f2 to view"
+            )
+        };
+        let idle = frame_file(
+            &dir,
+            "idle",
+            &frame(
+                "Ask Codex to do anything",
+                "← for agents · ? for shortcuts · ⌃/ for side",
+            ),
+        );
+        let draft = frame_file(
+            &dir,
+            "draft",
+            &frame(&format!("{first}\r\n  Read{rest}"), "⌃/ for side"),
+        );
+        let working = frame_file(&dir, "working", samples::CODEX_WORKING);
+        let script = format!(
+            "#!/bin/sh\n\
+             {WATCHDOG}\n\
+             stty raw -echo min 0 time 40\n\
+             cat '{idle}'\n\
+             {READ_TEXT}\n\
+             [ \"$text\" = '{expected}' ] || exit 2\n\
+             printf '\\033[?2026h'\n\
+             cat '{draft}'\n\
+             stty raw -echo min 0 time 1\n\
+             {READ_TEXT}\n\
+             test -z \"$text\" || exit 3\n\
+             stty raw -echo min 0 time 12\n\
+             printf '\\033[?2026l'\n\
+             {READ_ENTER}\n\
+             cat '{working}'\n\
+             {READ_TEXT}\n\
+             test -z \"$text\"\n"
+        );
+        let (_, settled) = run_inbox_message(
+            &dir,
+            &script,
+            (ProviderKind::Codex, None),
+            96,
+            Duration::from_millis(60),
+            message,
+            None,
+        );
+        let id = INBOX_E2E_ID.to_owned();
+        assert_eq!(
+            settled,
+            [(id.clone(), InboxSettle::SENT), (id, InboxSettle::SENT)]
+        );
+    }
+
     fn real_pty_inbox_uses_a_free_working_codex_editor_without_an_idle_wait() {
         check_working_codex_inbox(false);
     }
@@ -18025,6 +18092,7 @@ exec perl -e '
         real_pty_walks_again_when_the_harness_it_moved_to_reaches_a_limit,
         real_pty_reports_a_model_limit_on_every_harness_and_the_way_to_another_model,
         real_pty_a_split_working_redraw_keeps_the_persons_unsubmitted_draft,
+        real_pty_inbox_submits_a_wrapped_notice_when_codex_changes_shortcuts,
         real_pty_inbox_uses_a_free_working_codex_editor_without_an_idle_wait,
         real_pty_inbox_confirms_the_codex_side_question_without_typing_into_it,
         real_pty_inbox_types_a_queued_message_at_the_empty_prompt_and_not_into_a_menu,

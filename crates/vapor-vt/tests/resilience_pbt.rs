@@ -161,16 +161,26 @@ proptest! {
 
     #[test]
     fn wrapped_main_badge_keeps_the_entire_draft_in_the_echo_check(
-        word in "[a-z]{1,12}", chunk in 1usize..=96, width in 48usize..=100,
+        word in "[a-z]{1,12}", chunk in 1usize..=96, width in 36usize..=100,
+        hint in prop::sample::select(vec!["← for agents · ? for shortcuts", "⌃/ for side", "^/ for side"]),
+        drift in ui_drift(), warnings in any::<bool>(),
+        (first, last) in prop::sample::select(vec![
+            (" · Test · Main", "[default]"),
+            (" · Test ·", "Main [default]"),
+            (" · Test", "· Main [default]"),
+            (" ·", "Test · Main [default]"),
+        ]),
     ) {
         let rule = "─".repeat(width);
         let prompt = "Check the build";
+        let status = if warnings && !hint.starts_with('←') { "   ⚠ 1 · f2" } else { "" };
+        let keys = drift_chrome(&format!("{hint}{status}"), drift);
         for (draft, badge, matches) in [
-            (prompt.to_owned(), "[default]".to_owned(), true),
-            (format!("{prompt}\r\n  {word}"), "[default]".to_owned(), false),
-            (prompt.to_owned(), format!("[default] {word}…"), false),
+            (prompt.to_owned(), last.to_owned(), true),
+            (format!("{prompt}\r\n  {word}"), last.to_owned(), false),
+            (prompt.to_owned(), format!("{last} {word}…"), false),
         ] {
-            let frame = format!("{rule}\r\n» {draft}\r\n{rule}\r\n  GPT-6 high · ~/work · Main\r\n  {badge}\r\n  ← for agents · ? for shortcuts");
+            let frame = format!("{rule}\r\n» {draft}\r\n{rule}\r\n  GPT-6 high · ~/work{first}\r\n  {badge}\r\n  {keys}");
             let mut screen = VtScreen::new(12, width, 0);
             for bytes in frame.as_bytes().chunks(chunk) {
                 screen.feed(bytes);
@@ -991,6 +1001,8 @@ fn a_footer_like_line_in_a_draft_keeps_the_words_after_it() {
         "? for shortcuts",
         "83% context left",
         "tab to queue message",
+        "⌃/ for side",
+        "^/ for side   ∞ Persistent · ⚠ 2 · f2",
         "⚠ 1 warning · f2 to view",
     ] {
         let mut screen = VtScreen::new(16, 100, 0);
