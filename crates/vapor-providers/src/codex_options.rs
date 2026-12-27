@@ -284,7 +284,7 @@ mod tests {
     // Change how the second request ends without changing the executable.
     fn codex(home: &Path) -> PathBuf {
         let bin = home.join("codex");
-        vapor_test_support::write_executable(
+        vapor_test_support::write_ready_script(
             &bin,
             r#"#!/bin/sh
 case "$*" in
@@ -316,6 +316,16 @@ exit 0
         NO_UPDATE_QUESTION[1],
         "notify=[]",
     ];
+
+    #[test]
+    fn expiry_before_the_first_probe_leaves_no_answer_and_allows_a_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = codex(dir.path());
+        assert_eq!(checked(&bin, &FIELDS, Some(dir.path()), || true), None);
+        assert!(!bin.with_extension("calls").exists());
+        assert!(!dir.path().join(".cache").exists());
+        assert_eq!(known(&bin, &FIELDS), ["notify=[]"]);
+    }
 
     #[test]
     fn removes_each_named_field_once_and_reuses_the_answer_across_values() {
@@ -367,7 +377,7 @@ exit 0
              -c/--config. Use a dedicated flag or set the key in config.toml.' >&2\n        \
              exit 1 ;;\nesac\nexit 0\n"
         );
-        vapor_test_support::write_executable(&bin, &script, 0o700);
+        vapor_test_support::write_ready_script(&bin, &script, 0o700);
         bin
     }
 

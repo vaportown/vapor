@@ -1870,7 +1870,7 @@ mod tests {
     #[cfg(unix)]
     fn write_mock_codex(dir: &Path, name: &str, body: &str) -> PathBuf {
         let path = dir.join(name);
-        vapor_test_support::write_executable(&path, body, 0o755);
+        vapor_test_support::write_ready_script(&path, body, 0o755);
         path
     }
 
@@ -2473,14 +2473,19 @@ for line in sys.stdin:
         );
     }
 
-    /// A mock Codex app server that reports the limit reached with credits to spare on
-    /// every first read, even right after a reset, and counts each consume in `count`.
-    /// After its own consume it reports usage open, with the window resetting at `resets`.
+    fn flapping_codex(dir: &Path, count: &Path, before: u64, resets: u64, dies: bool) -> PathBuf {
+        write_mock_codex(
+            dir,
+            "mock-codex",
+            &flapping_script(count, before, resets, dies),
+        )
+    }
+
     /// A Codex app server at its limit with credits to spare, which reports the limit
     /// again in each new process. Its window resets at `before` until a credit is consumed,
     /// then at `resets`. With `dies`, it ends after a consume without answering.
-    fn flapping_codex(dir: &Path, count: &Path, before: u64, resets: u64, dies: bool) -> PathBuf {
-        let script = format!(
+    fn flapping_script(count: &Path, before: u64, resets: u64, dies: bool) -> String {
+        format!(
             r#"#!/usr/bin/env python3
 import json, sys
 consumed = False
@@ -2521,8 +2526,7 @@ for line in sys.stdin:
             expires = resets + 86_400,
             count = count.to_string_lossy(),
             dies = if dies { "True" } else { "False" },
-        );
-        write_mock_codex(dir, "mock-codex", &script)
+        )
     }
 
     fn consumes(count: &Path) -> usize {
@@ -2537,16 +2541,14 @@ for line in sys.stdin:
             let count = dir.join("count");
             let journal = dir.join("journal.json");
             let now = 1_764_870_000;
-            let bin = flapping_codex(&dir, &count, now + 3600, now + 3600, false);
-            let script = fs::read_to_string(&bin)
-                .unwrap()
+            let script = flapping_script(&count, now + 3600, now + 3600, false)
                 .replace("0 if consumed else 100", "0 if consumed else 45")
                 .replace(
                     "\"ordinaryUsageAllowed\": consumed",
                     "\"ordinaryUsageAllowed\": True",
                 )
                 .replace("None if consumed else \"rate_limit_reached\"", "None");
-            fs::write(&bin, script).unwrap();
+            let bin = write_mock_codex(&dir, "mock-codex", &script);
             let claim = |requester| {
                 claim_codex_reset_sync(
                     bin.to_str().unwrap(),
@@ -2682,11 +2684,9 @@ for line in sys.stdin:
         let now = 1_764_870_000;
         let week = |at: u64| (at + 3 * DAY_SECS, at + 7 * DAY_SECS);
         let (before, after) = week(now);
-        let bin = flapping_codex(&dir, &count, before, after, false);
-        let script = fs::read_to_string(&bin)
-            .unwrap()
+        let script = flapping_script(&count, before, after, false)
             .replace(r#""outcome": "reset""#, r#""outcome": "unknown""#);
-        fs::write(&bin, script).unwrap();
+        let bin = write_mock_codex(&dir, "mock-codex", &script);
         let claim = |at| {
             claim_codex_reset_sync(
                 bin.to_str().unwrap(),
@@ -2707,11 +2707,8 @@ for line in sys.stdin:
         assert!(claim(now + 1).idempotency_key.is_none());
         // A new reading names another credit, but the old reply is still uncertain.
         let (before, after) = week(until);
-        flapping_codex(&dir, &count, before, after, false);
-        let next = fs::read_to_string(&bin)
-            .unwrap()
-            .replace("cred-a", "cred-b");
-        fs::write(&bin, next).unwrap();
+        let next = flapping_script(&count, before, after, false).replace("cred-a", "cred-b");
+        write_mock_codex(&dir, "mock-codex", &next);
         let again = claim(until - 1);
         assert_eq!(again.status, ClaimResetStatus::NotClaimed);
         assert!(again.idempotency_key.is_none());
@@ -2843,10 +2840,8 @@ for line in sys.stdin:
             let dir = test_dir();
             let (count, journal) = (dir.join("consumed"), dir.join("codex-resets.json"));
             let (before, after) = (now + 6 * DAY_SECS, now + 7 * DAY_SECS);
-            let bin = flapping_codex(&dir, &count, before, after, false);
             let expires = (after + DAY_SECS).to_string();
-            let script = fs::read_to_string(&bin)
-                .unwrap()
+            let script = flapping_script(&count, before, after, false)
                 .replace("0 if consumed else 100", "0 if consumed else 45")
                 .replace(
                     "\"ordinaryUsageAllowed\": consumed",
@@ -2858,7 +2853,7 @@ for line in sys.stdin:
                     "\"outcome\": \"reset\"",
                     &format!("\"outcome\": \"{outcome}\""),
                 );
-            fs::write(&bin, script).unwrap();
+            let bin = write_mock_codex(&dir, "mock-codex", &script);
             let claim = claim_codex_reset_sync(
                 bin.to_str().unwrap(),
                 None,
@@ -2883,9 +2878,9 @@ for line in sys.stdin:
         let dir = test_dir();
         let count = dir.join("consumed");
         let now = 1_764_870_000u64;
-        let bin = flapping_codex(&dir, &count, now + 14_400, now + 18_000, false);
-        let script = fs::read_to_string(&bin).unwrap().replace("10080", "300");
-        fs::write(&bin, script).unwrap();
+        let script =
+            flapping_script(&count, now + 14_400, now + 18_000, false).replace("10080", "300");
+        let bin = write_mock_codex(&dir, "mock-codex", &script);
         let claim = |by: ClaimRequester| {
             claim_codex_reset_sync(
                 bin.to_str().unwrap(),

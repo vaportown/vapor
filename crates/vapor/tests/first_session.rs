@@ -480,7 +480,7 @@ impl Daemon {
         let home = &self.home.0;
         let program = home.join("bin/vapord");
         let script = "#!/bin/sh\necho \"vapord $(cat \"$HOME/installed\")\"\n";
-        vapor_test_support::write_executable(&program, script, 0o755);
+        vapor_test_support::write_ready_script(&program, script, 0o755);
         fs::write(home.join("installed"), env!("CARGO_PKG_VERSION")).unwrap();
         fs::write(home.join("service-pid"), std::process::id().to_string()).unwrap();
         let program = program.display();

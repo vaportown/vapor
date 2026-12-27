@@ -5213,6 +5213,23 @@ fn cap_listed_projects(mut projects: Vec<ProjectInfo>) -> Vec<ProjectInfo> {
     projects
 }
 
+/// Change the meter reading between probes without reinstalling a client
+/// whose first launch can outlast the probe.
+#[cfg(test)]
+fn agy_meter(bin: &Path) -> impl Fn(&str) {
+    vapor_test_support::write_ready_script(
+        bin,
+        r#"#!/bin/sh
+[ "$1" = usage ] || exit 2
+IFS= read -r report < "$0.reply" || exit 1
+printf '%s\n' "$report"
+"#,
+        0o700,
+    );
+    let reply = bin.with_added_extension("reply");
+    move |report| std::fs::write(&reply, format!("{report}\n")).unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6385,14 +6402,16 @@ mod tests {
         // Probe reporting 100% transitions `antigravity:local` Ready -> Limited, and a
         // subsequent probe reporting 20% restores Ready.
         let mock_agy = dir.join("mock-agy");
-        vapor_test_support::write_executable(
-            &mock_agy,
-            format!(
-                "#!/bin/sh\nif [ \"$1\" = \"usage\" ]; then\n  printf '{{\"buckets\":[{{\"id\":\"gemini-5h\",\"remaining_fraction\":0.0,\"reset_time\":{}}}]}}\\n'\n  exit 0\nfi\nexit 1\n",
-                now + 7_200
-            ),
-            0o755,
-        );
+        let reading = agy_meter(&mock_agy);
+        let gemini = |remaining: f64| {
+            reading(
+                &serde_json::json!({"buckets":[
+                    {"id":"gemini-5h","remaining_fraction":remaining,"reset_time":now + 7_200}
+                ]})
+                .to_string(),
+            );
+        };
+        gemini(0.0);
         let after_full_probe = state
             .probe_local_usage_with_home_and_bins(
                 &home,
@@ -6415,14 +6434,7 @@ mod tests {
             }
         );
 
-        vapor_test_support::write_executable(
-            &mock_agy,
-            format!(
-                "#!/bin/sh\nif [ \"$1\" = \"usage\" ]; then\n  printf '{{\"buckets\":[{{\"id\":\"gemini-5h\",\"remaining_fraction\":0.80,\"reset_time\":{}}}]}}\\n'\n  exit 0\nfi\nexit 1\n",
-                now + 7_200
-            ),
-            0o755,
-        );
+        gemini(0.80);
         let after_room_probe = state
             .probe_local_usage_with_home_and_bins(
                 &home,
@@ -6457,11 +6469,7 @@ mod tests {
                 {"id":"3p-5h","remaining_fraction":0.25,"reset_time":now + 900},
                 {"id":"3p-weekly","remaining_fraction":0.16,"reset_time":third_party_week},
             ]});
-            vapor_test_support::write_executable(
-                &mock_agy,
-                format!("#!/bin/sh\nprintf '%s\\n' '{report}'\n"),
-                0o755,
-            );
+            reading(&report.to_string());
             let snapshot = state
                 .probe_local_usage_with_home_and_bins(
                     &home,
@@ -6495,11 +6503,7 @@ mod tests {
             {"id":"3p-5h","disabled":true,"remaining_fraction":1.0},
             {"id":"3p-weekly","remaining_fraction":0.0,"reset_time":end},
         ]});
-        vapor_test_support::write_executable(
-            &mock_agy,
-            format!("#!/bin/sh\nprintf '%s\\n' '{third_party_only}'\n"),
-            0o755,
-        );
+        reading(&third_party_only.to_string());
         let snapshot = state
             .probe_local_usage_with_home_and_bins(
                 &home,

@@ -136,7 +136,7 @@ fn watch_version(state: &DaemonState) -> impl Future<Output = ()> {
         "#!/bin/sh\ntest \"$1\" = --version || exit 1\n: > \"$0.checked\"\necho vapor {}\n",
         env!("CARGO_PKG_VERSION")
     );
-    vapor_test_support::write_executable(home.join("vapor"), check, 0o755);
+    vapor_test_support::write_ready_script(home.join("vapor"), &check, 0o755);
     let checked = home.join("vapor.checked");
     async move {
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -176,7 +176,7 @@ async fn an_older_wrapper_never_receives_a_choice() {
     let rex = fake.serve(groups(), willing);
     until(&state, Rex::Connected).await;
     let program = state.effective_home_dir().join("vapor");
-    vapor_test_support::write_executable(&program, "#!/bin/sh\necho vapor 0.0.1\n", 0o755);
+    vapor_test_support::write_ready_script(&program, "#!/bin/sh\necho vapor 0.0.1\n", 0o755);
     for help in ["vapor daemon restart", "vapor update"] {
         let no = begin(&state, session("key", "Fix the build"))
             .await

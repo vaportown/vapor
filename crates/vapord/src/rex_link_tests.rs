@@ -36,11 +36,18 @@ impl FakeRex {
         let rex = Self { home, started };
         let made = Command::new("mkfifo").arg(rex.out()).status().unwrap();
         assert!(made.success());
-        let folder = rex.home.path().display();
-        let program = format!("#!/bin/sh\ncat > '{folder}/script'\nexec cat '{folder}/out'\n");
-        vapor_test_support::write_executable(rex.home.path().join("rex"), program, 0o755);
-        let version = concat!("#!/bin/sh\necho vapor ", env!("CARGO_PKG_VERSION"), "\n");
-        vapor_test_support::write_executable(rex.home.path().join("vapor"), version, 0o755);
+        // Prepare the connection and the timed wrapper check with one launch.
+        // A test can replace either name without changing the other executable.
+        let program = concat!(
+            "#!/bin/sh\n",
+            "case \"$0\" in */vapor) echo vapor ",
+            env!("CARGO_PKG_VERSION"),
+            "; exit 0 ;; esac\n",
+            "cat > \"${0%/*}/script\"\nexec cat \"${0%/*}/out\"\n",
+        );
+        let path = rex.home.path().join("rex");
+        vapor_test_support::write_ready_script(&path, program, 0o755);
+        fs::hard_link(path, rex.home.path().join("vapor")).unwrap();
         rex
     }
 
@@ -377,18 +384,19 @@ async fn a_rex_that_stops_answering_makes_way_for_a_new_connection() {
     drop(hold);
 }
 
-#[tokio::test]
+// The first report is due OPEN after spawn, before Rex opens the pipe.
+// Start the clock paused so a slow pipe handshake spends none of that time.
+#[tokio::test(start_paused = true)]
 async fn a_rex_that_stays_silent_from_the_start_is_started_again() {
     let fake = FakeRex::new();
     let state = fake.daemon();
     let out = fake.out();
     let starts = move || OpenOptions::new().write(true).open(out).unwrap();
     let _silent = crate::blocking::run(starts).await.unwrap();
-    time::pause();
     for _ in 0..=OPEN.as_secs() / SOON.as_secs() {
+        assert!(state.rex_link().now().commands.is_some());
         assert_eq!(ready(&state).await, Err(silent()));
     }
-    time::resume();
     until(&state, Rex::NotRunning).await;
 }
 

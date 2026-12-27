@@ -31,7 +31,7 @@ fn probe_recovers_upgraded_codex_harness_with_external_peer_and_retries_stuck_re
             fs::create_dir_all(home.join(rel)).unwrap();
         }
         let bin = home.join("mock-codex");
-        vapor_test_support::write_executable(
+        vapor_test_support::write_ready_script(
             &bin,
             r#"#!/bin/sh
 while IFS= read -r line; do
@@ -60,7 +60,7 @@ done
             0o700,
         );
         let claude = home.join("mock-claude");
-        vapor_test_support::write_executable(
+        vapor_test_support::write_ready_script(
             &claude,
             r#"#!/bin/sh
 : > "$HOME/claude-status-read"
@@ -227,7 +227,10 @@ echo '{"loggedIn":false}'
     let initial = serde_json::to_vec(&seed.snapshot(now)).unwrap();
     fs::write(&state_path, &initial).unwrap();
 
-    let rt = tokio::runtime::Runtime::new().unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
     rt.block_on(async {
         // The wrapper still holds the original lease. Only Claude appears
         // ready, but another Codex profile has already regained capacity.
@@ -280,7 +283,11 @@ echo '{"loggedIn":false}'
             .note_account_limit(&source.account_id, now + 450_000, now)
             .unwrap();
         request.exclude_accounts.push(source.account_id);
+        // The rotation clock stays put during the blocking client probes.
+        // The rotation_probe tests advance it to exercise the timeout.
+        tokio::time::pause();
         let next = rotating.acquire_lease(request).await.unwrap().unwrap();
+        tokio::time::resume();
         assert_eq!(next.account_id.0, "codex:codex-5-2");
         assert!(!home.join("claude-status-read").exists());
         let pool = rotating.ledger().read().await;

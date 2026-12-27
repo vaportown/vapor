@@ -478,7 +478,7 @@ echo "{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"$who\"}"
         if std::env::var_os(CHILD).is_none() {
             let home = crate::claude_usage::PrivateTempDir::create().unwrap();
             let bin = home.path().join("claude");
-            vapor_test_support::write_executable(&bin, TWO_LOGINS, 0o755);
+            vapor_test_support::write_ready_script(&bin, TWO_LOGINS, 0o755);
             let ended = Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", TEST, "--nocapture"])
                 .env_clear()

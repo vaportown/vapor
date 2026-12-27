@@ -546,7 +546,7 @@ mod tests {
         let install = |version: &str| {
             let script =
                 format!("#!/bin/sh\ntest \"$1\" = --version || exit 1\necho vapor {version}\n");
-            vapor_test_support::write_executable(&program, script, 0o755);
+            vapor_test_support::write_ready_script(&program, &script, 0o755);
         };
         install("0.0.1");
         assert!(check().unwrap_err().contains("vapor daemon restart"));
@@ -721,9 +721,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let bin = dir.join("rex");
-        vapor_test_support::write_executable(
+        vapor_test_support::write_ready_script(
             &bin,
-            script.replace("{dir}", &dir.to_string_lossy()),
+            &script.replace("{dir}", &dir.to_string_lossy()),
             0o755,
         );
         (dir, bin)

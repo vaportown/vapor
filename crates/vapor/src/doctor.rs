@@ -759,14 +759,16 @@ mod tests {
         let installed = place(home.join("service"), "");
         place(home.join(".local/bin/claude"), "#!/bin/sh\n");
         // It answers only the exact requests, and never when it could start a server.
-        let rex = place(
-            home.join("rex"),
+        let rex = home.join("rex");
+        vapor_test_support::write_ready_script(
+            &rex,
             r#"#!/bin/sh
 case "$*" in
 '--autostart=false --timeout=2s api call server.status') echo '{"api_revision":31}' ;;
 '--autostart=false --timeout=5s do -e '*) echo '{"remote_control":false}' ;;
 esac
 "#,
+            0o755,
         );
 
         let rows = vec![

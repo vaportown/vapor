@@ -3292,7 +3292,7 @@ mod tests {
             let home = unique_temp_path("claude-unhold");
             fs::create_dir_all(home.join(".claude")).unwrap();
             let bin = home.join("claude");
-            vapor_test_support::write_executable(
+            vapor_test_support::write_ready_script(
                 &bin,
                 r#"#!/bin/sh
 dir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"

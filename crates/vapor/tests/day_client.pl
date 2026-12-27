@@ -84,6 +84,13 @@ sub work {
     status('waiting');
     show($screens->{limit});
     after_the_refusal() if $day->{lively};
+    # The terminal sends a focus or mouse report with each redraw. Let the
+    # workflow set its own pace so those reports cannot trigger more redraws
+    # and keep the previous client's output queue full during the switch.
+    while ($day->{lively} && !$codex) {
+        workflow_report();
+        nothing_typed(0.1, 'at the limit');
+    }
     nothing_typed(60, 'at the limit');
 }
 
@@ -134,7 +141,6 @@ sub nothing_typed {
     while ((my $left = $until - time) > 0) {
         my $typed = keys_within($left);
         wrong("got keys $where: " . quoted($typed)) if length $typed;
-        workflow_report() if $day->{lively} && $where eq 'at the limit';
     }
 }
 

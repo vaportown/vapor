@@ -1669,9 +1669,9 @@ mod tests {
     fn signed_in_as(home: &std::path::Path, email: &str) -> std::path::PathBuf {
         // Only the status line names the login. The meter reports an empty week.
         let agy = home.join("agy");
-        vapor_test_support::write_executable(
+        vapor_test_support::write_ready_script(
             &agy,
-            r#"#!/bin/sh
+            &r#"#!/bin/sh
 if [ "$*" = "usage --json" ]; then
   echo '{"buckets":[{"id":"gemini-weekly","remaining_fraction":0.0}]}'
   exit
@@ -1834,7 +1834,7 @@ os.execv(command[0], command)
         std::fs::write(home.join("empty"), []).unwrap();
         let _ = signed_in_as(home, "two@example.com");
         let changing = home.join("changing");
-        vapor_test_support::write_executable(
+        vapor_test_support::write_ready_script(
             &changing,
             r#"#!/bin/sh
 if [ "$1" = "--settings" ]; then
@@ -2278,7 +2278,7 @@ exec "${0%/*}/agy" "$@"
 
         let agy = signed_in_as(home, "two@example.com");
         let status_only = home.join("status-only");
-        vapor_test_support::write_executable(
+        vapor_test_support::write_ready_script(
             &status_only,
             r#"#!/bin/sh
 [ "$1" = "--settings" ] || exit 1

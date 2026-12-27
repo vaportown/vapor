@@ -1242,7 +1242,7 @@ mod tests {
         ));
         fs::create_dir_all(&fixture).unwrap();
         let bin = fixture.join("claude");
-        vapor_test_support::write_executable(
+        vapor_test_support::write_ready_script(
             &bin,
             r#"#!/bin/sh
 [ "$1 $2 $3 $4" = "auth login --claudeai --email" ] || exit 9
@@ -1256,6 +1256,9 @@ exit 0
         );
         let mut login = CliLogin::start(bin.to_str().unwrap(), &fixture, EMAIL).unwrap();
         let dir = login.dir.clone();
+        // This client exits as soon as its browser helper returns. The URL must
+        // survive that exit even if the reader has not had a turn to run.
+        assert!(login.child.as_mut().unwrap().wait().unwrap().success());
         let url = login.wait_for_url().unwrap();
         assert_eq!(
             url,
@@ -1265,15 +1268,7 @@ exit 0
             !dir.join("url").exists(),
             "the URL file is deleted once read"
         );
-        let mut exited = None;
-        for _ in 0..2_000 {
-            exited = login.try_wait();
-            if exited.is_some() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        assert_eq!(exited, Some(true));
+        assert_eq!(login.try_wait(), Some(true));
         drop(login);
         assert!(!dir.exists(), "the private folder is removed");
         let _ = fs::remove_dir_all(&fixture);

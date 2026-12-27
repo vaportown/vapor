@@ -73,6 +73,7 @@ async fn only_the_named_login_gets_a_lease_across_a_restart() {
     std::fs::create_dir_all(home.join(".gemini/antigravity-cli")).unwrap();
     let now = DaemonState::now_secs();
     let agy = home.join("agy");
+    let reading = super::agy_meter(&agy);
     let named = Some(OWNER.to_owned());
     for reverse in [false, true] {
         for fail in [
@@ -94,13 +95,7 @@ async fn only_the_named_login_gets_a_lease_across_a_restart() {
             } else {
                 &buckets
             };
-            let src = format!(
-                r#"#!/bin/sh
-[ "$1" = usage ] || exit 2
-printf '%s\n' '{raw}'
-"#
-            );
-            vapor_test_support::write_executable(&agy, &src, 0o700);
+            reading(raw);
             let path = home.join(format!("pool-{reverse}-{fail}.json"));
             let mount = |s: DaemonState| s.with_home_dir(home.into());
             let s = mount(DaemonState::new(

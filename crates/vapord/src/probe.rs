@@ -1591,7 +1591,7 @@ mod tests {
     async fn a_global_agy_meter_cannot_be_copied_to_multiple_accounts() {
         let home = unique_temp_dir("ambiguous-agy");
         let script = home.join("agy");
-        vapor_test_support::write_executable(
+        vapor_test_support::write_ready_script(
             &script,
             "#!/bin/sh\necho '{\"buckets\":[{\"id\":\"gemini-weekly\",\"remaining_fraction\":0.5}]}'",
             0o755,
@@ -1668,7 +1668,7 @@ mod tests {
     async fn probes_antigravity_via_agy_usage_json() {
         let home = unique_temp_dir("agy-probe");
         let script = home.join("fake-agy");
-        vapor_test_support::write_executable(
+        vapor_test_support::write_ready_script(
             &script,
             r#"#!/bin/sh
 if [ "$1" = "usage" ] && [ "$2" = "--json" ] && [ "$AGY_CLI_DISABLE_AUTO_UPDATE" = "true" ]; then
@@ -1725,9 +1725,13 @@ exit 1
             state.upsert_account(row).await.unwrap();
         }
         let empty = home.join("empty-agy");
-        vapor_test_support::write_executable(&empty, "#!/bin/sh\necho '{\"buckets\":[]}'\n", 0o755);
+        vapor_test_support::write_ready_script(
+            &empty,
+            "#!/bin/sh\necho '{\"buckets\":[]}'\n",
+            0o755,
+        );
         let failed = home.join("failed-agy");
-        vapor_test_support::write_executable(
+        vapor_test_support::write_ready_script(
             &failed,
             r#"#!/bin/sh
 echo '{"status":"ERROR","buckets":[{"id":"gemini-5h","remaining_fraction":0.75}]}'
@@ -1802,7 +1806,7 @@ echo '{"status":"ERROR","buckets":[{"id":"gemini-5h","remaining_fraction":0.75}]
         let bin = home.join("claude");
         // Like the client, the status command answers for the default profile when no
         // directory is named, and creates that profile as it does.
-        vapor_test_support::write_executable(
+        vapor_test_support::write_ready_script(
             &bin,
             r#"#!/bin/sh
 dir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
@@ -2005,7 +2009,7 @@ fi
         let profile = home.join(".claude");
         fs::create_dir_all(&profile).unwrap();
         let bin = home.join("claude");
-        vapor_test_support::write_executable(
+        vapor_test_support::write_ready_script(
             &bin,
             r#"#!/bin/sh
 dir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
@@ -2114,8 +2118,13 @@ fi
         // [limit.switch] A released login needs its own fresh reading before an
         // automatic switch can use it. No screen or second command asks for one.
         {
+            // The preceding release can still be probing .claude. Its mock copies
+            // next over status, so the two daemons need separate profile files.
+            let profile = home.join(".config/vapor/profiles/claude/spare");
+            fs::create_dir_all(&profile).unwrap();
             let spare = DaemonState::new(Default::default(), None, None);
             let mut login = native.clone();
+            login.config_dir = Some(profile.to_str().unwrap().into());
             login.usage = custom.usage.clone();
             spare.upsert_account(login).await.unwrap();
             spare
@@ -2125,18 +2134,31 @@ fi
             fs::write(profile.join("status"), original).unwrap();
             fs::write(profile.join("next"), original).unwrap();
             let mut events = spare.subscribe();
+            // The mock runs in blocking tasks, which hold the clock until they exit.
+            tokio::time::pause();
             let released = spare.unhold_account(&native.id).await.unwrap().unwrap();
             assert_eq!(released.readiness, AccountReadiness::Ready);
             assert!(released.usage.is_none());
             assert!(spare.has_read_logins(), "no fresh reading requested");
-            tokio::time::timeout(Duration::from_secs(10), async {
-                while spare.account(&native.id).await.unwrap().usage.is_none() {
-                    events.recv().await.unwrap();
+            let reading = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if let vapor_proto::PoolEvent::UsageObserved {
+                        account_id, usage, ..
+                    } = events.recv().await.unwrap()
+                        && account_id == native.id
+                    {
+                        break usage;
+                    }
                 }
             })
             .await
             .expect("the login never got a new reading");
-            fs::remove_file(profile.join("next")).unwrap();
+            tokio::time::resume();
+            assert_eq!(reading.five_hour.as_ref().unwrap().used, BasisPoints(2_500));
+            assert_eq!(
+                spare.account(&native.id).await.unwrap().usage,
+                Some(reading)
+            );
         }
         // Auth status alone cannot lift a hold. The same profile must also
         // complete a fresh request without switching payer underneath it.
@@ -2576,7 +2598,7 @@ fi
         let now = DaemonState::now_secs();
         let due = now + 3 * 24 * 60 * 60;
         let fake_codex = home.join("fake-codex");
-        vapor_test_support::write_executable(
+        vapor_test_support::write_ready_script(
             &fake_codex,
             r#"#!/bin/sh
 [ "$CODEX_HOME" = "${0%/*}/.codex" ] || exit 1
@@ -2687,7 +2709,7 @@ done
         .unwrap();
 
         let fake_claude = home.join("fake-claude");
-        vapor_test_support::write_executable(
+        vapor_test_support::write_ready_script(
             &fake_claude,
             r#"#!/bin/sh
 [ "$1" != auth ] || exec echo '{"loggedIn":true,"orgId":"fixture"}'
@@ -2697,7 +2719,7 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
         );
 
         let fake_codex = home.join("fake-codex");
-        vapor_test_support::write_executable(
+        vapor_test_support::write_ready_script(
             &fake_codex,
             r#"#!/bin/sh
 [ "$CODEX_HOME" = "${0%/*}/.codex" ] || exit 1
@@ -2820,7 +2842,7 @@ done
     async fn probes_multiple_accounts_concurrently() {
         let home = unique_temp_dir("concurrent-probe");
         let slow_claude = home.join("slow-claude");
-        vapor_test_support::write_executable(
+        vapor_test_support::write_ready_script(
             &slow_claude,
             r#"#!/bin/sh
 [ "$1" != auth ] || exec echo '{"loggedIn":true,"orgId":"fixture"}'
@@ -3747,7 +3769,7 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
         let codex_dir = home.join(".codex");
         fs::create_dir_all(&codex_dir).unwrap();
         let codex_bin = home.join("mock-codex");
-        vapor_test_support::write_executable(
+        vapor_test_support::write_ready_script(
             &codex_bin,
             r#"#!/bin/sh
 while IFS= read -r line; do
@@ -3878,7 +3900,7 @@ done
         const NOW: u64 = 1_800_000_000;
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("claude");
-        vapor_test_support::write_executable(
+        vapor_test_support::write_ready_script(
             &bin,
             r#"#!/bin/sh
 cd "$CLAUDE_CONFIG_DIR" || exit 2
@@ -4046,7 +4068,7 @@ exit 3
         let asked = home.path().join("asked");
         // It gives up after a while. The end of the test takes the folder away, and with that
         // it stops at once.
-        vapor_test_support::write_executable(
+        vapor_test_support::write_ready_script(
             &bin,
             r#"#!/bin/sh
 [ "$1" != auth ] || exec echo '{"loggedIn":true,"orgId":"fixture"}'
@@ -4079,12 +4101,16 @@ exit 3
             "missing-codex",
             ProbeScope::default(),
         );
-        let time_passes = async {
-            until_exists(&asked).await;
-            tokio::time::pause();
-            tokio::time::advance(LOGIN_WITHIN).await;
-        };
-        let (pass, ()) = tokio::join!(pass, time_passes);
+        // A failed launch cannot create the marker. Report that failure
+        // instead of waiting for a client that has already gone away.
+        tokio::pin!(pass);
+        tokio::select! {
+            early = &mut pass => panic!("probe ended before asking: {:?}", early.trouble),
+            _ = until_exists(&asked) => {}
+        }
+        tokio::time::pause();
+        tokio::time::advance(LOGIN_WITHIN).await;
+        let pass = pass.await;
         assert!(asked.exists(), "the pass waited until the client gave up");
         let read: Vec<_> = pass.observations.iter().map(|o| &o.account.id).collect();
         assert_eq!(read, [&accounts[1].id]);
@@ -4096,7 +4122,7 @@ exit 3
     async fn a_slow_login_gets_its_reading() {
         let home = tempfile::tempdir().unwrap();
         let bin = home.path().join("claude");
-        vapor_test_support::write_executable(
+        vapor_test_support::write_ready_script(
             &bin,
             r#"#!/bin/sh
 [ "$1" != auth ] || exec echo '{"loggedIn":true,"orgId":"fixture"}'
@@ -4123,14 +4149,17 @@ echo '{"num_turns":0,"result":"Current week (all models): 90% used"}'
             "missing-codex",
             ProbeScope::default(),
         );
-        let time_passes = async {
-            until_exists(&home.path().join("asked")).await;
-            tokio::time::pause();
-            tokio::time::advance(Duration::from_secs(40)).await;
-            tokio::time::resume();
-            fs::write(home.path().join("ready"), "").unwrap();
-        };
-        let (pass, ()) = tokio::join!(pass, time_passes);
+        let asked = home.path().join("asked");
+        tokio::pin!(pass);
+        tokio::select! {
+            early = &mut pass => panic!("probe ended before asking: {:?}", early.trouble),
+            _ = until_exists(&asked) => {}
+        }
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(40)).await;
+        tokio::time::resume();
+        fs::write(home.path().join("ready"), "").unwrap();
+        let pass = pass.await;
         assert!(pass.trouble.is_empty(), "{:?}", pass.trouble);
         let usage = pass.observations[0].account.usage.as_ref().unwrap();
         assert_eq!(usage.weekly.as_ref().unwrap().used, BasisPoints(9_000));
@@ -4145,7 +4174,7 @@ echo '{"num_turns":0,"result":"Current week (all models): 90% used"}'
         let home = tempfile::tempdir().unwrap();
         let bin = home.path().join("claude");
         let status = "#!/bin/sh\ncat \"$CLAUDE_CONFIG_DIR/status.json\"\n";
-        vapor_test_support::write_executable(&bin, status, 0o700);
+        vapor_test_support::write_ready_script(&bin, status, 0o700);
         let folder = home.path().join("login");
         fs::create_dir(&folder).unwrap();
         let sign_in = |organization: &str, email: &str, five_hour: Value| {
@@ -4383,7 +4412,7 @@ echo '{"num_turns":0,"result":"Current week (all models): 90% used"}'
     async fn native_claude_probe_lifts_session_limit_on_model_only_cap_and_preserves_timed_hold() {
         let home = unique_temp_dir("claude-model-limit-probe");
         let claude_bin = home.join("mock-claude");
-        vapor_test_support::write_executable(
+        vapor_test_support::write_ready_script(
             &claude_bin,
             r#"#!/bin/sh
 if [ "$1" = "auth" ] && [ "$2" = "status" ]; then
@@ -4859,7 +4888,7 @@ exec cat "$CLAUDE_CONFIG_DIR/usage.json"
         if std::env::var_os(CHILD).is_none() {
             let home = tempfile::tempdir().unwrap();
             let bin = home.path().join("claude");
-            vapor_test_support::write_executable(
+            vapor_test_support::write_ready_script(
                 &bin,
                 r#"#!/bin/sh
 cd "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" || exit 2

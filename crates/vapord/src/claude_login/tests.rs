@@ -383,7 +383,7 @@ async fn fixture() -> Fixture {
     std::fs::write(profile.join("status"), status("2026-12-12T08:34:15.921Z")).unwrap();
     std::fs::write(profile.join("renewed"), status("2099-01-01T00:00:00.000Z")).unwrap();
     let bin = dir.path().join("claude");
-    vapor_test_support::write_executable(
+    vapor_test_support::write_ready_script(
         &bin,
         r#"#!/bin/sh
 case "$1 $2" in
