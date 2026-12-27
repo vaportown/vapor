@@ -17,6 +17,7 @@ pub mod build;
 pub mod consent;
 pub mod event;
 pub mod fsutil;
+pub mod package;
 pub mod panic;
 pub mod policy;
 pub mod scrub;
@@ -86,6 +87,12 @@ pub enum Change {
 }
 
 impl Paths {
+    fn clear_reports(&self) {
+        spool::clear(&self.state_dir);
+        update::clear(self);
+        package::clear(self);
+    }
+
     /// Purge queued reports and restart markers under the same lock as the
     /// preference change, before a concurrent process can append a fresh row.
     pub fn change_consent(&self, change: Change) -> std::io::Result<Consent> {
@@ -108,10 +115,7 @@ impl Paths {
                 }
                 true
             },
-            || {
-                spool::clear(&self.state_dir);
-                update::clear(self);
-            },
+            || self.clear_reports(),
         )?
         .ok_or_else(|| std::io::ErrorKind::NotFound.into())
     }
@@ -292,6 +296,27 @@ impl Recorder {
         self.with_enabled(|inner, _| self.emit(inner, &event));
     }
 
+    /// The returned callback can report one outcome, and only while the
+    /// installation that recorded the request still permits it.
+    pub fn start_feature(&self, feature: Feature) -> impl FnOnce(ResultCode) + '_ {
+        let started = self.with_enabled(|inner, install| {
+            self.emit(
+                inner,
+                &Event::FeatureUsed(feature, ResultCode::Started, None),
+            );
+            install.to_owned()
+        });
+        move |result| {
+            if let Some(started) = started {
+                self.with_enabled(|inner, install| {
+                    if install == started {
+                        self.emit(inner, &Event::FeatureUsed(feature, result, None));
+                    }
+                });
+            }
+        }
+    }
+
     /// Shows nothing itself: marks the notice shown in the consent file and records
     /// `install_first_run`. Call after printing [`notice_text`].
     pub fn mark_notice_shown(&self) -> std::io::Result<()> {
@@ -449,8 +474,7 @@ impl Recorder {
         self.reload(&mut inner);
         let dir = &self.paths.state_dir;
         if inner.state != State::On {
-            spool::clear(dir);
-            update::clear(&self.paths);
+            self.paths.clear_reports();
             return None;
         }
         let Loaded::Found(c) = &inner.consent else {
@@ -461,8 +485,7 @@ impl Recorder {
             let digest = fsutil::salted_sha256(&c.salt, "sample");
             let bucket = u16::from_str_radix(&digest[..4], 16).unwrap_or(0);
             if f64::from(bucket) / 65_536.0 >= rate {
-                spool::clear(dir);
-                update::clear(&self.paths);
+                self.paths.clear_reports();
                 return None;
             }
         }
@@ -530,7 +553,7 @@ pub fn update_applied(from_version: &str, to_version: &str, method: UpdateMethod
         recorder.record(Event::UpdateApplied {
             from_version: from_version.to_owned(),
             to_version: to_version.to_owned(),
-            method,
+            method: event::AppliedBy::Updater(method),
         });
     }
 }
@@ -644,6 +667,30 @@ mod tests {
         // A later process sees the notice as shown.
         let again = Recorder::new(context(), paths(&dir), vec![], false);
         assert_eq!(again.state(), State::On);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_delayed_exit_cannot_cross_the_notice_reset_or_opt_out() {
+        let dir = temp("delayed");
+        let r = Recorder::new(context(), paths(&dir), vec![], false);
+        let begin = || r.start_feature(Feature::OpencodeLaunch);
+        let delayed = begin();
+        r.mark_notice_shown().unwrap();
+        delayed(ResultCode::Ok);
+        assert_eq!(queued(&dir).len(), 1);
+        for change in [Change::Reset { force: false }, Change::Disable] {
+            let delayed = begin();
+            paths(&dir).change_consent(change).unwrap();
+            delayed(ResultCode::Error);
+            assert!(queued(&dir).is_empty());
+        }
+        paths(&dir).change_consent(Change::Enable).unwrap();
+        begin()(ResultCode::Ok);
+        let events = queued(&dir);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["properties"]["result"], "started");
+        assert_eq!(events[1]["properties"]["result"], "ok");
         let _ = std::fs::remove_dir_all(dir);
     }
 

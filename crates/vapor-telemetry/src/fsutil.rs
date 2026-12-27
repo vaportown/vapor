@@ -97,6 +97,20 @@ fn temp_name(path: &Path) -> std::path::PathBuf {
     ))
 }
 
+/// Read an update marker only from a short, private file owned by this user.
+pub(crate) fn load_receipt<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    let file = private_file::open_regular(path).ok()?;
+    if !private_file::owned_private_regular(&file).ok()? {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(513).read_to_end(&mut bytes).ok()?;
+    if bytes.len() > 512 {
+        return None;
+    }
+    serde_json::from_slice(&bytes).ok()
+}
+
 fn write_temp(path: &Path, bytes: &[u8]) -> io::Result<std::path::PathBuf> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         private_file::create_dir(parent, true)?;
