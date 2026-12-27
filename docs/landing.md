@@ -19,7 +19,7 @@ If you upgrade from 0.7.85 with a watch on another code host, Vapor ends that wa
 
 ## Merge after review
 
-In Vapor 0.8.14, a session or mission can [record an independent review](work.md#ask-for-an-independent-review) of one commit. That verdict stays in Vapor. It grants no permission to merge and does not submit a GitHub review. Check the head on GitHub before acting, especially after a push or a handoff.
+A session or mission can [record an independent review](work.md#ask-for-an-independent-review) of one commit. That verdict stays in Vapor. It grants no permission to merge and does not submit a GitHub review. Check the head on GitHub before acting, especially after a push or a handoff.
 
 On a new watch, `vapor land` requests a squash merge by default. Keep `--no-merge` until you have permission to merge and have reviewed the current commit. To upgrade that watch, run `vapor land --merge <url>` with the full HTTPS URL of the pull request.
 
