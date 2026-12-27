@@ -1,7 +1,7 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! What is left to set up, one thing at a time: Rex, a first login, the service, what Vapor does
+//! What is left to set up, one thing at a time: Rex, a login or connection, the service, what Vapor does
 //! by itself, a key in Rex, and Remote Control in Rex. Confirmations stay until the highlight
 //! leaves.
 //!
@@ -13,7 +13,8 @@ use crate::guide::{self, Topic as GuideTopic};
 use crate::layout::is_blank;
 use crate::settings::{self, Chosen, Item, List, What};
 use crate::view::{
-    Code, Cx, Did, Foot, From, Head, Key, Line, Part, Piece, Tap, Then, Tone, Which, wrap,
+    CellWidth, Code, Cx, Did, Foot, From, Head, Key, Line, Part, Piece, Tap, Then, Tone, Which,
+    wrap,
 };
 use std::fmt::{self, Debug};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -26,7 +27,7 @@ use vapor_proto::settings::Setting;
 pub struct Here {
     pub rex: Rex,
     pub startup: Startup,
-    /// Vapor has a login. The daemon says that too, but only while it runs.
+    /// A login or a named connection is set up, even if the daemon isn't running.
     pub login: bool,
     pub clients: Vec<(Client, Found)>,
 }
@@ -100,15 +101,12 @@ pub const fn rex_trouble(rex: Rex) -> Option<(&'static str, &'static str)> {
     match rex {
         Rex::Connected | Rex::Connecting => None,
         Rex::NotInstalled => Some((
-            "Vapor opens each session in Rex, which isn't installed here.",
+            "Rex isn't installed here.",
             "Get Rex from superlogical.com/rex, and run `vapor` in it.",
         )),
-        Rex::NotRunning => Some((
-            "Vapor opens each session in Rex, which isn't running.",
-            "Open Rex, and run `vapor` in it.",
-        )),
+        Rex::NotRunning => Some(("Rex isn't running.", "Open Rex, and run `vapor` in it.")),
         Rex::TooOld => Some((
-            "Vapor opens each session in Rex, and this Rex is too old for that.",
+            "This screen needs a newer Rex.",
             "Update Rex, and open it again.",
         )),
     }
@@ -343,7 +341,7 @@ impl Debug for Setup {
 #[derive(Debug, Clone, Copy)]
 struct Facts {
     rex: Rex,
-    /// Some login is set up.
+    /// A login or connection is set up, or the connection list needs repair.
     set_up: bool,
     /// The daemon sent settings rows that setup can edit.
     has_settings: bool,
@@ -705,7 +703,7 @@ impl FirstRun {
     }
 
     fn list(&self, home: &Home) -> List {
-        List::of(&Setting::FIRST_RUN, &home.settings, &self.chosen)
+        List::for_home(&Setting::FIRST_RUN, home, &self.chosen)
     }
 
     fn next<'a>(&self, local: &'a Local, facts: Facts) -> Next<'a> {
@@ -750,7 +748,13 @@ impl FirstRun {
         };
         let next = self.next(&local, facts);
         match next {
-            Next::Rex(rex) => page.rex(rex),
+            Next::Rex(rex) => {
+                if !facts.set_up && !local.here.as_ref().is_some_and(|here| here.login) {
+                    page.lines.extend(crate::picker::add_hint(cx.width));
+                    page.gap();
+                }
+                page.rex(rex);
+            }
             Next::Login(here) => page.first_login(here),
             Next::Service => {
                 page.words(
@@ -941,8 +945,19 @@ impl Page<'_> {
     fn buttons(&mut self, buttons: &[(Act, &str)]) {
         for (n, (act, label)) in buttons.iter().enumerate() {
             let key = act.key();
-            let label = format!(" {} ", act.words(label, self.running));
-            let pill = Piece::tap(Tone::Text, label, key.clone());
+            let mut words = act.words(label, self.running);
+            if let Act::Add(clients) = act
+                && clients.len() > 1
+                && words.width() + 2 > usize::from(self.cx.width)
+            {
+                let count = clients.len();
+                words = if self.running == Some(act) {
+                    format!("Adding {count} logins…")
+                } else {
+                    format!("Add all {count} logins")
+                };
+            }
+            let pill = Piece::tap(Tone::Text, format!(" {words} "), key.clone());
             match self.lines.last_mut() {
                 Some(line) if n > 0 && !self.cx.narrow() => {
                     line.left.extend([Piece::new(Tone::Text, "  "), pill]);
@@ -1017,8 +1032,10 @@ impl Page<'_> {
             let clients = here.clients.iter().filter(move |(_, f)| *f == found);
             clients.map(|(client, _)| *client).collect::<Vec<_>>()
         };
-        self.words(Tone::Text, "Add a login to start your first session.");
+        // Keep both paths above the client list, even in a short pane.
+        self.lines.extend(crate::picker::setup_help(self.cx.width));
         self.gap();
+        self.words(Tone::Title, "Use a subscription login");
         let (signed_in, signed_out) = (with(Found::SignedIn), with(Found::SignedOut));
         if !with(Found::Asking).is_empty() {
             self.words(Tone::Dim, "Looking for your sign-ins…");
@@ -1032,22 +1049,6 @@ impl Page<'_> {
         self.gap();
         for (client, found) in &here.clients {
             self.client(*client, *found);
-        }
-        // Keep the command together and the sign-in buttons in their usual places.
-        self.gap();
-        let label = "For API or cloud setup, run";
-        let command = "vapor connections --help";
-        if usize::from(self.cx.width) > label.len() + command.len() {
-            self.lines.push(Line::new(
-                "words",
-                vec![
-                    Piece::new(Tone::Dim, format!("{label} ")),
-                    Piece::new(Tone::Text, command),
-                ],
-            ));
-        } else {
-            self.words(Tone::Dim, label);
-            self.words(Tone::Text, command);
         }
         if here.startup == Startup::Install {
             self.gap();

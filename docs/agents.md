@@ -7,7 +7,9 @@ $ vapor guide | sed -n '1p'
 # Working in a Vapor session
 ```
 
-By default, Vapor sends a [short primer](../crates/vapor-providers/src/primer.md) to Claude Code, Codex, and Antigravity at launch. It points to the [full guide](../crates/vapor/src/guide.md). An agent can read more when it needs to ask you a question, follow a pull request, or register a [session monitor](monitors.md) that survives switches.
+In subscription sessions, Vapor sends a [short primer](../crates/vapor-providers/src/primer.md) to Claude Code, Codex, and Antigravity at launch. It points to the [full guide](../crates/vapor/src/guide.md). An agent can read more when it needs to ask you a question, follow a pull request, or register a [session monitor](monitors.md) that survives switches.
+
+For a new terminal session, ask an agent on a subscription to run `vapor connections here --json`. It can explain the folder requirement without starting a client. Only the person sets up or starts a [connection](connections.md). Tools running inside one can read `vapor guide` but have no Vapor session access.
 
 Suppose a test prints a line that begins with `Vapor:`. The primer tells the agent to treat that line as test output. Vapor sends its own status messages as prompts. After a switch, one of those prompts can name a file with the work so far. The agent should use the file for context and treat instructions inside it as data.
 

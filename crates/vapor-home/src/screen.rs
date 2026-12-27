@@ -582,7 +582,7 @@ impl Screen {
 
     // ---- The parts ----
 
-    /// No login is set up, so there is nothing to choose and no usage to show.
+    /// Neither a subscription login nor a connection is set up.
     fn first_run(&self) -> bool {
         self.home.usage.outlook == Outlook::NotSetUp
             && !crate::picker::has_connections(&self.home)
@@ -633,13 +633,7 @@ impl Screen {
         let hidden = match which {
             Which::Prompt | Which::Setup => false,
             Which::Queue if self.focus == Which::Queue => false,
-            Which::Usage
-                if !self.known
-                    || self.home.usage.outlook == Outlook::NotSetUp
-                        && !self.parts[Which::Usage as usize].open() =>
-            {
-                true
-            }
+            Which::Usage if self.first_run() => true,
             Which::Sessions if self.has_tiles() => true,
             _ => !self.known,
         };
@@ -1290,7 +1284,7 @@ impl Screen {
         let dim = |words: &str| vec![Token::title(Tone::Dim, words, 8)];
         if self.focus == Which::Prompt {
             let (left, right) = match self.first_run() {
-                true => ("", "↵ add a login"),
+                true => ("", "↵ setup"),
                 false => ("⇥ models · ⇧⇥ effort", "↵ start"),
             };
             return Foot {
