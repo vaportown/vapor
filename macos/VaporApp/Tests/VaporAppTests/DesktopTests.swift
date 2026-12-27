@@ -449,4 +449,159 @@ final class DesktopTests: XCTestCase {
         owner.handleMemoryPressure()
         XCTAssertFalse(owner.isTerminalRunning)
     }
+
+    // [screen.tap] Clicking canvas padding or popover header background restores terminal focus.
+    func testClickingCanvasPaddingAndPopoverHeaderFocusesTerminalWithoutSendingBytes() throws {
+        let compact = hiddenWindow()
+        let client = DaemonClient(endpoint: .tcp(host: "127.0.0.1", port: 1), tokenProvider: { nil },
+                                  vaporBinaryProvider: { nil }, openRexHandler: { false })
+        let screen = VaporPopoverController(daemonClient: client)
+        let host = VaporPresentation(screen: screen, presentPopover: { panel in
+            compact.contentView = panel.contentViewController?.view
+        }, presentWindow: { _ in })
+        defer { host.close() }
+        host.showPopover()
+        compact.contentView?.layoutSubtreeIfNeeded()
+
+        let canvas = screen.terminalView
+        let engine = try GhosttyTerminalEngine(cols: 60, rows: 30, cellWidthPx: 16, cellHeightPx: 34, isDark: true)
+        defer { canvas.detach(); engine.close() }
+        canvas.attach(engine: engine)
+        engine.writeVT(Data("\u{1b}[?1003h\u{1b}[?1006hReady".utf8))
+        var bytes = Data()
+        canvas.onWriteInput = { bytes.append($0) }
+        try display(canvas)
+
+        func click(_ view: NSView, at local: NSPoint) throws {
+            let point = view.convert(local, to: nil)
+            let down = try XCTUnwrap(NSEvent.mouseEvent(
+                with: .leftMouseDown, location: point, modifierFlags: [],
+                timestamp: 0, windowNumber: compact.windowNumber,
+                context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
+            let up = try XCTUnwrap(NSEvent.mouseEvent(
+                with: .leftMouseUp, location: point, modifierFlags: [],
+                timestamp: 0, windowNumber: compact.windowNumber,
+                context: nil, eventNumber: 2, clickCount: 1, pressure: 0))
+            view.mouseDown(with: down)
+            view.mouseUp(with: up)
+        }
+
+        // Top-left padding and bottom-right padding outside the terminal grid.
+        for point in [NSPoint(x: 1, y: 1), NSPoint(x: canvas.bounds.width - 1, y: canvas.bounds.height - 1)] {
+            compact.makeFirstResponder(nil)
+            XCTAssertFalse(compact.firstResponder === canvas)
+            try click(canvas, at: point)
+            XCTAssertTrue(compact.firstResponder === canvas)
+            XCTAssertTrue(bytes.isEmpty, "Padding click must not emit mouse bytes")
+        }
+
+        // Empty background of the popover header restores focus to the terminal.
+        let header = try XCTUnwrap(screen.view.subviews.first { $0 is ScreenHeader })
+        compact.makeFirstResponder(nil)
+        try click(header, at: NSPoint(x: header.bounds.midX, y: header.bounds.midY))
+        XCTAssertTrue(compact.firstResponder === canvas)
+        XCTAssertTrue(bytes.isEmpty)
+    }
+
+    // [screen.tap] Clicking empty space below the prompt refocuses it in menu bar and window.
+    func testClickingEmptySpaceBelowPromptRefocusesInputInPopoverAndWindow() throws {
+        guard !(ProcessInfo.processInfo.environment["VAPOR_MAC_TEST_TERMINAL"] ?? "").isEmpty else {
+            return
+        }
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let fixture = folder.appendingPathComponent("fixture")
+        let source = #"""
+        #!/bin/sh
+        set -eu
+        [ "$#" = 1 ] && [ "$1" = "--here" ] || exit 2
+        cd "$(dirname "$0")"
+        unset VAPOR_HOME_TEST_SAVED
+        export VAPOR_HOME_TEST_ROLE="work 0"
+        exec "$VAPOR_MAC_TEST_TERMINAL" --exact the_program_in_the_terminal --nocapture
+        """#
+        try Data(source.utf8).write(to: fixture)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fixture.path)
+        let client = DaemonClient(endpoint: .tcp(host: "127.0.0.1", port: 1), tokenProvider: { nil },
+                                  vaporBinaryProvider: { fixture.path }, openRexHandler: { false })
+        let compact = hiddenWindow()
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: UUID().uuidString))
+        let owner = VaporPopoverController(daemonClient: client, defaults: defaults)
+        defer { owner.teardownTerminalNow(waitForExit: true) }
+        let host = VaporPresentation(screen: owner, presentPopover: { panel in
+            compact.contentView = panel.contentViewController?.view
+        }, presentWindow: { _ in })
+        defer { host.close() }
+        host.showPopover()
+
+        let terminal = owner.terminalView
+        let engine = try XCTUnwrap(owner.engine)
+        awaitText("Describe the work", in: engine)
+        awaitText("USAGE", in: engine)
+
+        let noRange = NSRange(location: NSNotFound, length: 0)
+        func awaitNoText(_ text: String, in engine: GhosttyTerminalEngine,
+                         file: StaticString = #filePath, line: UInt = #line) {
+            let deadline = Date().addingTimeInterval(5)
+            while engine.plainTextLines().joined(separator: "\n").contains(text) {
+                if Date() >= deadline {
+                    XCTFail("Expected '\(text)' to clear", file: file, line: line)
+                    return
+                }
+                _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
+            }
+        }
+        func clickBlankBelowPrompt(marker: String, in window: NSWindow) throws {
+            owner.view.layoutSubtreeIfNeeded()
+            try display(owner.view)
+            let lines = engine.plainTextLines()
+            let promptRow = try XCTUnwrap(lines.firstIndex { $0.contains(marker) })
+            let usageRow = try XCTUnwrap(lines.firstIndex { $0.contains("USAGE") })
+            let blankRow = try XCTUnwrap(((promptRow + 2)..<usageRow).first { row in
+                lines[row].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            })
+            let local = NSPoint(
+                x: terminal.contentPadding.x + (4 + 0.5) * terminal.metrics.widthPt,
+                y: terminal.contentPadding.y + (CGFloat(blankRow) + 0.5) * terminal.metrics.heightPt
+            )
+            let point = terminal.convert(local, to: nil)
+            let down = try XCTUnwrap(NSEvent.mouseEvent(
+                with: .leftMouseDown, location: point, modifierFlags: [],
+                timestamp: 0, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 10, clickCount: 1, pressure: 1))
+            let up = try XCTUnwrap(NSEvent.mouseEvent(
+                with: .leftMouseUp, location: point, modifierFlags: [],
+                timestamp: 0, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 11, clickCount: 1, pressure: 0))
+            terminal.mouseDown(with: down)
+            terminal.mouseUp(with: up)
+        }
+
+        // Menu bar popover: put cursor at start, move focus to Usage, click empty space below
+        // prompt, confirm the click itself moved focus off Usage, then type at the end.
+        terminal.insertText("abc", replacementRange: noRange)
+        awaitText("abc", in: engine)
+        owner.pty?.write(Data("\u{1b}[H\u{1b}[B".utf8))
+        awaitText("▸", in: engine)
+        try clickBlankBelowPrompt(marker: "abc", in: compact)
+        awaitNoText("▸", in: engine)
+        terminal.insertText("Z", replacementRange: noRange)
+        awaitText("abcZ", in: engine)
+
+        // Desktop window: put cursor at start, move focus to Usage, click empty space below
+        // prompt, confirm the click itself moved focus off Usage, then type at the end.
+        let menu = owner.buildContextMenu()
+        let open = try XCTUnwrap(menu.item(withTitle: "Open window"))
+        menu.performActionForItem(at: menu.index(of: open))
+        let desktop = try XCTUnwrap(host.window)
+        awaitText("abcZ", in: engine)
+        owner.pty?.write(Data("\u{1b}[H\u{1b}[B".utf8))
+        awaitText("▸", in: engine)
+        try clickBlankBelowPrompt(marker: "abcZ", in: desktop)
+        awaitNoText("▸", in: engine)
+        terminal.insertText("!", replacementRange: noRange)
+        awaitText("abcZ!", in: engine)
+    }
 }

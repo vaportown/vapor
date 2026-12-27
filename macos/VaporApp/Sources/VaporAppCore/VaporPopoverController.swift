@@ -127,6 +127,10 @@ public final class VaporPopoverController: NSViewController {
         layoutButton.action = #selector(layoutClicked)
         headerView.menuButton.target = self
         headerView.menuButton.action = #selector(showOptionsMenu(_:))
+        headerView.onBackgroundClick = { [weak self] in
+            guard let self else { return }
+            self.view.window?.makeFirstResponder(self.terminalView)
+        }
 
         bannerContainer.wantsLayer = true
         bannerContainer.layer?.cornerRadius = 6
@@ -432,6 +436,9 @@ public final class VaporPopoverController: NSViewController {
     @objc private func showOptionsMenu(_ sender: NSButton) {
         let menu = buildContextMenu()
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 4), in: sender)
+        if isOpen, let window = view.window, window.isKeyWindow {
+            window.makeFirstResponder(terminalView)
+        }
     }
 
     public func buildContextMenu() -> NSMenu {

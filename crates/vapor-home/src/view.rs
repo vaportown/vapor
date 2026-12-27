@@ -674,6 +674,16 @@ pub trait Part {
         self.tap(tap, home, cx)
     }
 
+    /// Whether this part currently shows a text field that empty space below it should focus.
+    fn has_input(&self, _home: &Home, _cx: &Cx) -> bool {
+        false
+    }
+
+    /// Clicking empty space that belongs to this part focuses its active text field, if any.
+    fn focus_input(&mut self, _home: &Home, _cx: &Cx) -> bool {
+        false
+    }
+
     fn paste(&mut self, _text: &str, _home: &Home, _cx: &Cx) -> Did {
         Did::Pass
     }
