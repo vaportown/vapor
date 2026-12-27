@@ -1722,6 +1722,12 @@ fn read_pane_at_width(lines: &[String], columns: Option<usize>) -> Reading {
 /// shows an old refusal again when it opens a conversation that stopped there.
 #[must_use]
 pub fn codex_limit_in_history(lines: &[String]) -> bool {
+    codex_limit_in_history_at_width(lines, None)
+}
+
+/// Width-aware variant of [`codex_limit_in_history`].
+#[must_use]
+pub fn codex_limit_in_history_at_width(lines: &[String], _columns: Option<usize>) -> bool {
     !workspace_limit_picker(lines)
         && !reserve_picker(lines)
         && limit_advice(lines).is_none()
