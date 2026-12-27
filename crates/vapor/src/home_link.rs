@@ -846,7 +846,10 @@ impl Daemon {
         // Only starts carry a key the daemon remembers across a restart.
         let look = matches!(request, HomeRequest::Look { .. });
         let exchange = async {
-            let retries = if matches!(request, HomeRequest::Start { .. }) {
+            let retries = if matches!(
+                request,
+                HomeRequest::Start { .. } | HomeRequest::StartInProject { .. }
+            ) {
                 self.tries
             } else {
                 0

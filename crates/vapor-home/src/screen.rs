@@ -2834,7 +2834,7 @@ impl Screen {
             self.stale = true;
             return;
         }
-        if let HomeRequest::Start { key, .. } = &request
+        if let HomeRequest::Start { key, .. } | HomeRequest::StartInProject { key, .. } = &request
             && self.side.start.as_ref() == Some(key)
         {
             self.side.start = match &reply {
@@ -2898,7 +2898,9 @@ impl Screen {
                 !(a.part == part && matches!(a.request, HomeRequest::FindClosed { .. }))
             });
         }
-        if let HomeRequest::Start { key, choice, .. } = &request {
+        if let HomeRequest::Start { key, choice, .. }
+        | HomeRequest::StartInProject { key, choice, .. } = &request
+        {
             // The daemon uses the prompt's key as the session ID. The feed can arrive
             // before the reply that names it.
             let session = part == Which::Prompt

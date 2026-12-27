@@ -865,3 +865,31 @@ proptest! {
         }
     }
 }
+
+// [prompt.start] [prompt.voice]
+#[test]
+fn the_last_words_cannot_change_the_folder_after_enter() {
+    let (mut t, voice) = listening("fix");
+    projects::enable(&mut t);
+    t.press("enter");
+    t.words(&voice, "orchard.test");
+    t.hear(&voice, OVER);
+    assert!(matches!(t.sent.as_slice(), [HomeRequest::Start {
+        prompt, choice, ..
+    }] if prompt.contains("orchard.test") && choice.folder.as_deref() == Some(API)));
+}
+
+// [prompt.start] [prompt.voice]
+#[test]
+fn the_folder_chosen_before_enter_survives_a_correction() {
+    let (mut t, voice) = listening("");
+    projects::enable(&mut t);
+    t.words(&voice, "fix orchard.test");
+    assert_eq!(folder(&t), projects::ORCHARD);
+    t.press("enter");
+    t.words(&voice, "here");
+    t.hear(&voice, OVER);
+    assert!(matches!(t.sent.as_slice(),
+        [HomeRequest::StartInProject { prompt, project, .. }]
+            if prompt.contains("here") && project.folder == projects::ORCHARD));
+}

@@ -13,20 +13,31 @@ use std::time::Duration;
 use vapor_core::forge::{
     FORGE_COVERAGE_MATRIX, canonical_change_request_url, parse_change_request_url,
 };
-use vapor_core::landing::{MERGE_QUEUE_WARNING, valid_repo};
+use vapor_core::landing::{
+    LANDING_PREFERENCES, MERGE_QUEUE_WARNING, landing_repository_url, valid_base_ref, valid_repo,
+    valid_sha,
+};
 use vapor_proto::MergeMethod;
 
 const HELP: &str = "Watch a pushed change from a Vapor session or wait for its outcome.
 
-  vapor land [<number> | <url>] [--repo <owner/name>] [--no-merge | --merge] [--method <squash|merge|rebase>] [--wait]
+  vapor land [<number> | <url>] [--repo <owner/name>] [--no-merge] [--wait]
+  vapor land --merge [<number> | <url>] [--repo <owner/name>] [--wait]
+      [--head <commit>] [--base <branch>] [--method <squash|merge|rebase>]
+  vapor land preference <pull-request-url>
+  vapor land preference <repository-url> <base> [local|draft|review|checks|merge|clear]
   vapor land --list
   vapor land --cancel [<number> | <url>] [--repo <owner/name>]
 
-Use vapor land --no-merge to watch without requesting a merge. Add --wait in a
-spawned subagent or outside a session to wait until checks finish or the change
-merges. On a new
-landing, omitting --no-merge requests a merge. After approval, run
-vapor land --merge <url> with the full HTTPS URL of the reviewed change.
+A new watch follows checks. Add --wait to wait for the outcome in a subagent
+or outside a session. After review and permission to merge, run
+vapor land --merge <url> --head <commit> --base <branch>. Use the full commit
+ID and pull request URL. A new head or base requires another merge request.
+
+Use preference with a pull request URL to see its head, base, and your saved
+stopping point. Set one from your own shell outside a session, for example
+vapor land preference https://github.com/example/api main review
+Use clear to remove it. A preference never queues a merge.
 Without a target, gh pr view finds the pull request for this branch.
 Vapor lands GitHub and GitHub Enterprise pull requests.
 
@@ -41,8 +52,8 @@ Vapor's queued auto-merge. Check GitHub for the outcome and any separate merge
 queue entry.";
 
 const USE: &str = "Run `vapor land --help` for the forms.";
-const FALLBACK: &str = "Check the change on GitHub with `gh pr checks --watch`.";
-const OUTSIDE: &str = "Run `vapor land` inside a Vapor session (`vapor claude`, `vapor codex`, or `vapor agy`) so vapord can send updates. Outside a session, check GitHub with `gh pr checks --watch`.";
+const FALLBACK: &str = "Check the change on GitHub with `gh pr checks <url> --watch`.";
+const OUTSIDE: &str = "Run `vapor land` inside a Vapor session (`vapor claude`, `vapor codex`, or `vapor agy`) so vapord can send updates. Outside a session, check GitHub with `gh pr checks <url> --watch`.";
 
 /// The pull request an argument names.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,6 +67,11 @@ enum Target {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Plan {
     List,
+    Preference {
+        url: String,
+        base: Option<String>,
+        setting: Option<String>,
+    },
     Forges {
         json: bool,
     },
@@ -63,7 +79,8 @@ enum Plan {
         target: Option<Target>,
         repo: Option<String>,
         merge: bool,
-        upgrade_merge: bool,
+        head: Option<String>,
+        base: Option<String>,
         merge_method: MergeMethod,
         wait: bool,
     },
@@ -95,7 +112,43 @@ fn number(text: &str) -> Option<u64> {
     text.parse().ok().filter(|n| *n > 0)
 }
 
+fn parse_preference(args: &[String]) -> Result<Plan, String> {
+    if let [pr] = args
+        && let Some((_, _, url)) = parse_any_url(pr)
+    {
+        return Ok(Plan::Preference {
+            url,
+            base: None,
+            setting: None,
+        });
+    }
+    if let [repo, base, rest @ ..] = args
+        && let Some(url) = landing_repository_url(repo)
+        && valid_base_ref(base)
+        && rest.len() <= 1
+        && rest
+            .first()
+            .is_none_or(|s| s == "clear" || LANDING_PREFERENCES.contains(&s.as_str()))
+    {
+        return Ok(Plan::Preference {
+            url,
+            base: Some(base.clone()),
+            setting: rest.first().cloned(),
+        });
+    }
+    Err(format!(
+        "Name a pull request URL or a repository URL and base branch. {USE}"
+    ))
+}
+
 fn parse(args: &[String]) -> Result<Plan, String> {
+    if let [command, rest @ ..] = args
+        && command == "preference"
+    {
+        return parse_preference(rest);
+    }
+    let mut head = None;
+    let mut base = None;
     let mut target = None;
     let mut repo = None;
     let (mut no_merge, mut explicit_merge, mut list, mut cancel, mut forges, mut json, mut wait) =
@@ -107,6 +160,22 @@ fn parse(args: &[String]) -> Result<Plan, String> {
             "-h" | "--help" | "help" => return Ok(Plan::Help),
             "--no-merge" => no_merge = true,
             "--merge" => explicit_merge = true,
+            "--head" if head.is_none() => {
+                head = Some(
+                    iter.next()
+                        .filter(|v| valid_sha(v))
+                        .ok_or_else(|| format!("--head needs a full commit ID. {USE}"))?
+                        .clone(),
+                );
+            }
+            "--base" if base.is_none() => {
+                base = Some(
+                    iter.next()
+                        .filter(|v| valid_base_ref(v))
+                        .ok_or_else(|| format!("--base needs an exact branch name. {USE}"))?
+                        .clone(),
+                );
+            }
             "--method" => {
                 let value = iter
                     .next()
@@ -149,7 +218,12 @@ fn parse(args: &[String]) -> Result<Plan, String> {
             }
         }
     }
-    let has_merge_flags = no_merge || explicit_merge || merge_method.is_some();
+    if !explicit_merge && (merge_method.is_some() || head.is_some() || base.is_some()) {
+        return Err(format!(
+            "Use --merge with --method, --head, or --base. {USE}"
+        ));
+    }
+    let has_merge_flags = no_merge || explicit_merge;
     if forges {
         if list || cancel || has_merge_flags || wait || target.is_some() || repo.is_some() {
             return Err(format!("--forges takes only --json. {USE}"));
@@ -161,9 +235,6 @@ fn parse(args: &[String]) -> Result<Plan, String> {
     }
     if no_merge && explicit_merge {
         return Err(format!("Use --merge or --no-merge, not both. {USE}"));
-    }
-    if no_merge && merge_method.is_some() {
-        return Err(format!("--method does not go with --no-merge. {USE}"));
     }
     if let (Some(Target::Url { repo: named, .. }), Some(repo)) = (&target, &repo)
         && !named.eq_ignore_ascii_case(repo)
@@ -186,8 +257,9 @@ fn parse(args: &[String]) -> Result<Plan, String> {
         (false, false) => Ok(Plan::Land {
             target,
             repo,
-            merge: !no_merge,
-            upgrade_merge: explicit_merge,
+            merge: explicit_merge,
+            head,
+            base,
             merge_method: merge_method.unwrap_or_default(),
             wait,
         }),
@@ -578,7 +650,7 @@ fn registered(reply: &Value) -> String {
     let first = if landing["merge"] == false {
         if reply["created"] == false && forge.is_some() {
             format!(
-                "vapord is watching {url}. It queues no merge. After approval, use `vapor land --merge <url>` with the full URL of the reviewed change."
+                "vapord is watching {url}. It queues no merge. After review and approval, use `vapor land --merge <url> --head <commit> --base <branch>` with the full URL and commit ID."
             )
         } else {
             format!("vapord is watching {url}. It queues no merge.")
@@ -741,6 +813,17 @@ async fn pushed_branch_head_sha_in(
     (ancestor.status.code() == Some(1)).then_some(head_sha)
 }
 
+/// Older daemons ignore unknown fields. An explicit merge must reach one
+/// that checks the reviewed head and base, even if both flags were omitted.
+fn registration_path(body: &Value, wait: bool) -> &'static str {
+    match (body["upgrade_merge"] == true, wait) {
+        (true, false) => "/v1/landings/reviewed",
+        (true, true) => "/v1/landings/reviewed-wait",
+        (false, false) => "/v1/landings",
+        (false, true) => "/v1/landings/wait",
+    }
+}
+
 /// Registers or joins a landing with `--wait` and blocks until `vapord` reports
 /// a terminal or actionable outcome, returning `(exit_code, summary)`.
 async fn wait_until_done(client: &VaporClient, body: &Value) -> Result<(i32, String), String> {
@@ -755,7 +838,7 @@ async fn wait_until_done_with(
     let (_, started) = exchange_with_token(
         client,
         "POST",
-        "/v1/landings/wait",
+        registration_path(body, true),
         Some(body),
         override_token,
     )
@@ -825,6 +908,31 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
                 }
             }
         }
+        Plan::Preference { url, base, setting } => {
+            let client = VaporClient::from_env()?;
+            let body = json!({"url":url, "base":base, "preference":setting});
+            let (_, reply) =
+                exchange(&client, "POST", "/v1/landings/preference", Some(&body)).await?;
+            let url = reply["url"]
+                .as_str()
+                .and_then(landing_repository_url)
+                .ok_or("The daemon returned an invalid repository URL.")?;
+            let base = reply["base"]
+                .as_str()
+                .filter(|s| valid_base_ref(s))
+                .ok_or("The daemon returned an invalid branch.")?;
+            let preference = match reply.get("preference") {
+                Some(Value::Null) => "none",
+                Some(Value::String(value)) if LANDING_PREFERENCES.contains(&value.as_str()) => {
+                    value
+                }
+                _ => return Err("The daemon returned an unknown landing preference.".into()),
+            };
+            println!("{url}  base {base}  preference {preference}");
+            if let Some(head) = reply["head"].as_str().filter(|s| valid_sha(s)) {
+                println!("Head {head}");
+            }
+        }
         Plan::List => {
             let client = VaporClient::from_env()?;
             let (_, list) = exchange(&client, "GET", "/v1/landings", None).await?;
@@ -856,7 +964,8 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
             target,
             repo,
             merge,
-            upgrade_merge,
+            head,
+            base,
             merge_method,
             wait,
         } => {
@@ -869,14 +978,23 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
             let target_was_implicit_branch = target.is_none();
             let (repo, pr, url, forge_head_sha) =
                 resolve_for_land(target, repo).await.map_err(failed)?;
+            let failed = |reason: String| {
+                format!("{reason} Check GitHub with `gh pr checks {url} --watch`.")
+            };
             let mut body = json!({
                 "repo": repo,
                 "pr": pr,
                 "url": url,
                 "merge": merge,
             });
-            if upgrade_merge {
+            if merge {
                 body["upgrade_merge"] = true.into();
+            }
+            if let Some(head) = head {
+                body["expected_head_sha"] = head.into();
+            }
+            if let Some(base) = base {
+                body["expected_base"] = base.into();
             }
             if !merge_method.is_squash() {
                 body["merge_method"] = merge_method.as_str().into();
@@ -891,6 +1009,7 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
                 body["types_lines"] = true.into();
             }
             if wait
+                && body["expected_head_sha"].is_null()
                 && target_was_implicit_branch
                 && let Some(sha) = pushed_branch_head_sha_in(None, forge_head_sha.as_deref()).await
             {
@@ -904,9 +1023,14 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
                 }
                 return Ok(code);
             }
-            let (_, reply) = exchange(&client, "POST", "/v1/landings", Some(&body))
-                .await
-                .map_err(failed)?;
+            let (_, reply) = exchange(
+                &client,
+                "POST",
+                registration_path(&body, false),
+                Some(&body),
+            )
+            .await
+            .map_err(failed)?;
             println!("{}", registered(&reply));
         }
     }
@@ -927,18 +1051,58 @@ mod tests {
             target,
             repo: repo.map(str::to_owned),
             merge,
-            upgrade_merge: false,
+            head: None,
+            base: None,
             merge_method: MergeMethod::Squash,
             wait: false,
         }
     }
 
     #[test]
+    fn preferences_and_reviewed_heads_use_exact_targets() {
+        assert_eq!(
+            plan("preference https://Git.Example/O/R release/One review").unwrap(),
+            Plan::Preference {
+                url: "https://git.example/o/r".into(),
+                base: Some("release/One".into()),
+                setting: Some("review".into())
+            }
+        );
+        assert!(matches!(
+            plan("preference https://git.example/o/r/pull/7"),
+            Ok(Plan::Preference {
+                base: None,
+                setting: None,
+                ..
+            })
+        ));
+        let sha = "a".repeat(40);
+        assert!(
+            matches!(plan(&format!("--merge 84 --head {sha} --base main")),
+            Ok(Plan::Land { head:Some(commit), base:Some(branch), merge:true, .. }) if commit == sha && branch == "main")
+        );
+        for bad in [
+            "preference",
+            "preference o/r main",
+            "preference https://git.example/o/r *",
+            "preference https://git.example/o/r main yes",
+            "preference https://git.example/o/r/pull/2 main merge",
+            "--merge --head abc",
+            "--merge --base *",
+            "--base main",
+            "--method squash",
+        ] {
+            assert!(plan(bad).is_err(), "{bad}");
+        }
+        assert!(plan(&format!("--head {sha}")).is_err());
+    }
+
+    #[test]
     fn arguments_name_one_pull_request_and_one_action() {
-        assert_eq!(plan("").unwrap(), land(None, None, true));
+        assert_eq!(plan("").unwrap(), land(None, None, false));
         assert_eq!(
             plan("84").unwrap(),
-            land(Some(Target::Number(84)), None, true)
+            land(Some(Target::Number(84)), None, false)
         );
         assert_eq!(
             plan("--no-merge 84 --repo vaportown/vapor").unwrap(),
@@ -951,7 +1115,7 @@ mod tests {
         };
         assert_eq!(
             plan("https://github.com/vaportown/.github/pull/7").unwrap(),
-            land(Some(url.clone()), None, true)
+            land(Some(url.clone()), None, false)
         );
         assert!(plan("https://gitlab.com/acme/sub/app/-/merge_requests/42").is_err());
         assert_eq!(plan("--forges").unwrap(), Plan::Forges { json: false });
@@ -984,7 +1148,8 @@ mod tests {
                 target: None,
                 repo: None,
                 merge: true,
-                upgrade_merge: true,
+                head: None,
+                base: None,
                 merge_method: MergeMethod::Squash,
                 wait: false,
             }
@@ -995,18 +1160,20 @@ mod tests {
                 target: Some(Target::Number(84)),
                 repo: None,
                 merge: true,
-                upgrade_merge: true,
+                head: None,
+                base: None,
                 merge_method: MergeMethod::Rebase,
                 wait: false,
             }
         );
         assert_eq!(
-            plan("--method merge 84").unwrap(),
+            plan("--merge --method merge 84").unwrap(),
             Plan::Land {
                 target: Some(Target::Number(84)),
                 repo: None,
                 merge: true,
-                upgrade_merge: false,
+                head: None,
+                base: None,
                 merge_method: MergeMethod::Merge,
                 wait: false,
             }
@@ -1017,7 +1184,8 @@ mod tests {
                 target: Some(Target::Number(84)),
                 repo: None,
                 merge: false,
-                upgrade_merge: false,
+                head: None,
+                base: None,
                 merge_method: MergeMethod::Squash,
                 wait: true,
             }
@@ -1034,6 +1202,7 @@ mod tests {
             "--no-merge --method rebase",
             "--method",
             "--method fast-forward",
+            "--method merge 84",
             "--repo",
             "--repo vapor",
             "--repo -x/y",
@@ -1123,7 +1292,7 @@ mod tests {
     fn a_repository_is_sent_in_lowercase_however_it_was_typed() {
         assert_eq!(
             plan("84 --repo VaporTown/Vapor").unwrap(),
-            land(Some(Target::Number(84)), Some("vaportown/vapor"), true)
+            land(Some(Target::Number(84)), Some("vaportown/vapor"), false)
         );
         assert_eq!(
             parse_url("https://github.com/VaporTown/Vapor/pull/84"),
@@ -1187,7 +1356,10 @@ mod tests {
                 "created": false, "landing": {"url": url, "merge": false}
             }));
             assert!(text.contains(url), "{text}");
-            assert!(text.contains("`vapor land --merge <url>`"), "{text}");
+            assert!(
+                text.contains("`vapor land --merge <url> --head <commit> --base <branch>`"),
+                "{text}"
+            );
             assert!(!text.contains("`vapor land --merge`"), "{text}");
         }
     }
@@ -1326,7 +1498,9 @@ mod tests {
     fn outside_a_session_the_command_fails_with_one_sentence() {
         let err = identity(None, None).unwrap_err();
         assert_eq!(err, OUTSIDE);
-        assert!(err.contains("inside a Vapor session") && err.contains("gh pr checks --watch"));
+        assert!(
+            err.contains("inside a Vapor session") && err.contains("gh pr checks <url> --watch")
+        );
         assert_eq!(identity(Some(" ".into()), Some(String::new())), Err(err));
         assert_eq!(
             identity(Some("w1".into()), None),

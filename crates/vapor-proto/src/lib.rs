@@ -1154,7 +1154,7 @@ pub struct LandRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
     /// Queue the merge once the required checks pass. `false` only watches.
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub merge: bool,
     /// Explicitly upgrade an existing watch-only landing to merge in place.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1166,11 +1166,15 @@ pub struct LandRequest {
     /// it (`VAPOR_SESSION_LINES`). A wrapper from before that marker leaves it out.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub types_lines: bool,
-    /// Pushed upstream commit (`@{u}`) observed locally by `vapor land --wait`,
+    /// The reviewed commit on a merge request, or the pushed upstream commit
+    /// (`@{u}`) observed locally by `vapor land --wait`,
     /// used to avoid acting on an earlier commit when the forge's pull request
     /// view lags behind `git push`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_head_sha: Option<String>,
+    /// When supplied with a merge request, the reviewed destination branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_base: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -2318,7 +2322,7 @@ mod tests {
             "session_id": "wrapper-1"
         }))
         .unwrap();
-        assert!(request.merge && !request.types_lines);
+        assert!(!request.merge && !request.types_lines);
         assert_eq!(request.session_id, Some(SessionId("wrapper-1".into())));
         assert_eq!(request.task_id, None);
         assert_eq!(request.expected_head_sha, None);

@@ -24,6 +24,18 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+/// Identify both the canonical directory and its Git metadata. A linked
+/// worktree, a symlink, or a platform without file identities has no match.
+pub fn checkout_identity(folder: &Path) -> Option<String> {
+    use crate::private_file::directory_identity;
+    if !folder.is_absolute() || folder.canonicalize().ok()? != folder {
+        return None;
+    }
+    let (dev, ino) = directory_identity(&folder.symlink_metadata().ok()?)?;
+    let (git_dev, git_ino) = directory_identity(&folder.join(".git").symlink_metadata().ok()?)?;
+    Some(format!("{dev:x}-{ino:x}-{git_dev:x}-{git_ino:x}"))
+}
+
 /// The Mac app's private command directory, only for programs shipped inside it.
 pub fn app_helpers(program: &Path) -> Option<&Path> {
     let helpers = program.parent()?;

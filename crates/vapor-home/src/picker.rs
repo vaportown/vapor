@@ -18,7 +18,7 @@ use vapor_core::usage_outlook::{back, when};
 use vapor_proto::dispatch::Started;
 use vapor_proto::home::{
     Choice, Client, Cost, Effort, Family, Home, Instead, Login, LoginState, Model, OpenRouterModel,
-    Room, Target, Window,
+    ProjectMatch, Room, Target, Window,
 };
 use vapor_proto::settings::Quality;
 
@@ -104,9 +104,35 @@ pub(crate) struct Pick {
     effort: Option<Effort>,
     /// Whether it may split large tasks among agents.
     ultra: Option<bool>,
-    pub(crate) folder: Option<String>,
+    /// A folder the person chose takes precedence over any inference.
+    folder: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) route: Option<Box<Route>>,
     /// The ID of the login that this start has to use.
     pub(crate) login: Option<String>,
+}
+
+/// Keep the last ordinary folder for missions and for Esc. The project from a
+/// previous start remains subject to the same checks, even without a new match.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Route {
+    fallback: Option<String>,
+    inherited: Option<ProjectMatch>,
+    suggested: Option<ProjectMatch>,
+}
+
+impl Route {
+    pub(crate) fn project(&self) -> Option<&ProjectMatch> {
+        self.suggested.as_ref().or(self.inherited.as_ref())
+    }
+
+    pub(crate) fn after(&self) -> Self {
+        Self {
+            fallback: self.fallback.clone(),
+            inherited: self.project().cloned(),
+            suggested: None,
+        }
+    }
 }
 
 fn substitute(home: &Home) -> Option<(Target, Option<Effort>, bool)> {
@@ -166,6 +192,7 @@ impl Pick {
             effort: choice.effort,
             ultra: Some(choice.ultra),
             folder: choice.folder.clone(),
+            route: None,
             login: choice.login.clone(),
         }
     }
@@ -208,9 +235,86 @@ impl Pick {
     /// that first in its list, and the next Enter may come sooner.
     pub(crate) fn after(started: &Choice) -> Self {
         Self {
-            folder: started.folder.clone(),
+            route: started.folder.as_ref().map(|folder| {
+                Box::new(Route {
+                    fallback: Some(folder.clone()),
+                    ..Route::default()
+                })
+            }),
             ..Self::default()
         }
+    }
+
+    /// The shell supplies a starting directory, not a choice in the picker.
+    pub(crate) fn opened_in(&mut self, folder: String) {
+        self.use_route(Box::new(Route {
+            fallback: Some(folder),
+            ..Route::default()
+        }));
+    }
+
+    pub(crate) fn pin(&mut self, folder: String) {
+        self.folder = Some(folder);
+        self.route = None;
+    }
+
+    pub(crate) fn use_route(&mut self, route: Box<Route>) {
+        self.folder = None;
+        self.route = Some(route);
+    }
+
+    pub(crate) fn keep_folder(&mut self, mut pick: Self) {
+        pick.folder = self.folder.take();
+        pick.route = self.route.take();
+        *self = pick;
+    }
+
+    pub(crate) fn can_route(&self, home: &Home) -> bool {
+        self.folder.is_none() && self.target(home) != Target::Mission
+    }
+
+    pub(crate) fn project(&self, home: &Home) -> Option<&ProjectMatch> {
+        self.route
+            .as_ref()?
+            .project()
+            .filter(|_| self.can_route(home))
+    }
+
+    pub(crate) fn remember(&mut self, home: &Home) -> &mut Route {
+        self.route.get_or_insert_with(|| {
+            Box::new(Route {
+                fallback: home.choices.folders.first().cloned(),
+                ..Route::default()
+            })
+        })
+    }
+
+    pub(crate) fn suggest(&mut self, project: Option<ProjectMatch>, home: &Home) {
+        if project.is_none() && self.route.is_none() {
+            return;
+        }
+        let route = self.remember(home);
+        let current = route
+            .inherited
+            .as_ref()
+            .map(|p| &p.folder)
+            .or(route.fallback.as_ref());
+        route.suggested = project.filter(|p| {
+            // A draft inside the project can depend on a narrower set of instructions.
+            !current.is_some_and(|cwd| std::path::Path::new(cwd).starts_with(&p.folder))
+        });
+    }
+
+    pub(crate) fn undo_project(&mut self, home: &Home) -> bool {
+        if self.project(home).is_none() {
+            return false;
+        }
+        if let Some(route) = &mut self.route
+            && route.suggested.take().is_none()
+        {
+            route.inherited = None;
+        }
+        true
     }
 
     /// The exact choice that Enter starts.
@@ -308,7 +412,12 @@ impl Pick {
                 (effort, ultra)
             }
         };
-        let folder = self.folder.as_ref().or(home.choices.folders.first());
+        let folder = self
+            .folder
+            .as_ref()
+            .or_else(|| self.project(home).map(|p| &p.folder))
+            .or_else(|| self.route.as_ref()?.fallback.as_ref())
+            .or(home.choices.folders.first());
         Choice {
             openrouter_model: self
                 .openrouter_model
@@ -425,7 +534,7 @@ impl Pick {
                     self.ultra = Some(false);
                 }
             }
-            Word::Folder(path) => self.folder = Some(path.clone()),
+            Word::Folder(path) => self.pin(path.clone()),
             Word::Folders | Word::File(_) | Word::Command(_) => {}
         }
         if matches!(word, Word::Target(_) | Word::Client(_)) && self.named(home).is_none() {

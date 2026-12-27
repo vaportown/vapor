@@ -250,6 +250,7 @@ impl Forge {
 
     fn view(&self) -> PrView {
         PrView {
+            base_ref: "main".into(),
             state: self.state,
             draft: self.draft,
             merge_commit: None,
@@ -748,6 +749,7 @@ fn ask_for_line(
 fn pushing_b_then_restoring_a_cannot_merge_a_on_bs_checks() {
     let mut state = LandingState::new("o/r", 84, "https://github.com/o/r/pull/84", true, 0);
     let mut head = PrView {
+        base_ref: "main".into(),
         state: PrState::Open,
         draft: false,
         merge_commit: None,
@@ -790,6 +792,7 @@ fn pushing_b_then_restoring_a_cannot_merge_a_on_bs_checks() {
 fn a_persons_replacement_auto_merge_survives_cancellation() {
     let mut state = LandingState::new("o/r", 84, "https://github.com/o/r/pull/84", true, 0);
     let mut pr = PrView {
+        base_ref: "main".into(),
         state: PrState::Open,
         draft: false,
         merge_commit: None,

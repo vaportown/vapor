@@ -109,7 +109,7 @@ def pull_request(home):
     checks("pass", "pending", "pending")
     home.login("claude")
     home.begin()
-    home.plan(**{"Paint the door": [["shell", "vapor land 7 --repo acme/door"], ["say", "Handed over."], ["wait"]]})
+    home.plan(**{"Paint the door": [["shell", f"vapor land --merge https://github.com/acme/door/pull/7 --head {'a' * 40} --base main"], ["say", "Handed over."], ["wait"]]})
     me = home.screen()
     me.key("ctrl+f")
     home.start_session("Paint the door", "opus")

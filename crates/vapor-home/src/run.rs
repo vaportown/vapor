@@ -469,6 +469,7 @@ fn drive_loop<'a>(
         None => Prompt::default(),
     };
     prompt.reader = Some(FolderReader::new(into.clone()));
+    prompt.projects = crate::projects::Catalog::new(into.clone());
     prompt.openrouter.source = options.openrouter.map(|load| (load, into.clone()));
     // Each field has a voice of its own, because a voice gives every word only once.
     let voice = || {
@@ -690,7 +691,10 @@ fn drive_loop<'a>(
                 match effect {
                     Effect::Ask(number, request) => {
                         if let Some(into) = &keeper
-                            && matches!(request, HomeRequest::Start { .. })
+                            && matches!(
+                                request,
+                                HomeRequest::Start { .. } | HomeRequest::StartInProject { .. }
+                            )
                         {
                             starting = Some(number);
                             keep_due = None;
@@ -1100,7 +1104,10 @@ mod tests {
 
         fn ask(&self, _number: u64, request: HomeRequest, _into: Sender<FromDaemon>) {
             if let Some(path) = &self.saved
-                && matches!(request, HomeRequest::Start { .. })
+                && matches!(
+                    request,
+                    HomeRequest::Start { .. } | HomeRequest::StartInProject { .. }
+                )
             {
                 let saved = Saved::read(path).unwrap();
                 assert_eq!(

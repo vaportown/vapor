@@ -18,6 +18,9 @@ const TOTAL: usize = 256 * 1024;
 #[serde(transparent)]
 pub struct History {
     sent: VecDeque<String>,
+    // Parallel to sent. Keep the Up history readable by older screens.
+    #[serde(skip)]
+    excluded: VecDeque<bool>,
     /// Zero means the draft, one means the newest prompt.
     #[serde(skip)]
     depth: usize,
@@ -39,16 +42,49 @@ fn keep(text: &str, adjacent: Option<&String>) -> bool {
 }
 
 impl History {
+    pub(crate) fn for_projects(&self) -> impl Iterator<Item = &str> {
+        self.sent.iter().enumerate().filter_map(|(i, prompt)| {
+            (!self.excluded.get(i).copied().unwrap_or(false)).then_some(prompt.as_str())
+        })
+    }
+
+    pub(crate) fn exclusions(&self) -> &VecDeque<bool> {
+        &self.excluded
+    }
+
+    pub(crate) fn restore_exclusions(&mut self, flags: &serde_json::Value) {
+        // Earlier screens saved the text alone. Only new entries have a
+        // known destination to check against the project named in the text.
+        if let Some(flags) = flags.as_array() {
+            self.excluded = flags
+                .iter()
+                .take(self.sent.len())
+                .map(|v| v.as_bool().unwrap_or(true))
+                .collect();
+        }
+    }
+
+    pub(crate) fn exclude_from_projects(&mut self, prompt: &str) {
+        self.excluded.resize(self.sent.len(), false);
+        for (text, excluded) in self.sent.iter().zip(&mut self.excluded) {
+            if text == prompt {
+                *excluded = true;
+            }
+        }
+    }
+
     /// Call on a successful start reply. Refused and pending prompts stay with the field.
     pub fn started(&mut self, prompt: &str) {
         if !keep(prompt, self.sent.front()) {
             return;
         }
         self.sent.push_front(prompt.to_owned());
+        self.excluded.push_front(false);
         let mut bytes: usize = self.sent.iter().map(String::len).sum();
         while self.sent.len() > COUNT || bytes > TOTAL {
             bytes -= self.sent.pop_back().unwrap().len();
         }
+        self.excluded.truncate(self.sent.len());
         // A reply can arrive during a walk. If the displayed entry fell off
         // the end, Down should still reach the oldest remaining prompt.
         if self.browsing() {
