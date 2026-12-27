@@ -383,7 +383,7 @@ async fn fixture() -> Fixture {
     std::fs::write(profile.join("status"), status("2026-12-12T08:34:15.921Z")).unwrap();
     std::fs::write(profile.join("renewed"), status("2099-01-01T00:00:00.000Z")).unwrap();
     let bin = dir.path().join("claude");
-    vapor_test_support::write_executable(
+    vapor_test_support::write_ready_script(
         &bin,
         r#"#!/bin/sh
 case "$1 $2" in
@@ -391,7 +391,10 @@ case "$1 $2" in
 "auth login")
     [ "$3 $4 $5" = "--claudeai --email builder@example.org" ] || exit 9
     : > "$CLAUDE_CONFIG_DIR/login-started"
-    "$BROWSER" "https://claude.com/cai/oauth/authorize?state=fixture"
+    # The provider test launches the generated helper directly. Here the
+    # renewal clock must cover the browser exchange, including the click.
+    [ -x "$BROWSER" ] || exit 8
+    /bin/sh "$BROWSER" "https://claude.com/cai/oauth/authorize?state=fixture" || exit 8
     i=0
     while [ ! -f "$CLAUDE_CONFIG_DIR/clicked" ]; do
         i=$((i + 1)); [ "$i" -gt 1000 ] && exit 3

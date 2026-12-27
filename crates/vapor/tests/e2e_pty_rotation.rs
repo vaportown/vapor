@@ -585,7 +585,13 @@ mod unix_e2e {
     }
 
     fn write_executable_script(path: &Path, body: &str) {
-        vapor_test_support::write_executable(path, body, 0o755);
+        // The first launch of a shell script can outlast the previous client's
+        // wait for a switch. Prepare it before either client runs.
+        if body.starts_with("#!/bin/sh\n") {
+            vapor_test_support::write_ready_script(path, body, 0o755);
+        } else {
+            vapor_test_support::write_executable(path, body, 0o755);
+        }
     }
 
     #[derive(Clone, Default)]
@@ -3293,22 +3299,25 @@ exit 8
             (samples::CODEX_IDLE, samples::CODEX_WORKING)
         };
         let (first, second) = (dir.join("first"), dir.join("second"));
-        // Every read ends after five quiet seconds, and the next client waits at most one for
-        // the report.
+        // A split read must not let the next client take over before the full
+        // terminal report reaches the first client.
+        drop(signal_fifo(&dir.join("report.fifo")));
         write_executable_script(
             &first,
             &format!(
-                "#!/bin/sh\n{WATCHDOG}\nstty raw -echo min 0 time 50\n{REPORTS_ON}\ncat '{}'\n\
-                 dd bs=64 count=1 of=reported 2>/dev/null\n\
+                "#!/bin/sh\n{WATCHDOG}\nstty raw -echo\n{REPORTS_ON}\ncat '{}'\n\
+                 dd bs=1 count={} of=reported 2>/dev/null || exit 7\n\
+                 printf 'ready\\n' > report.fifo\n\
                  dd bs=1 count=1 of=typed 2>/dev/null\nexit 8\n",
-                frame_file(&dir, "limit", limit)
+                frame_file(&dir, "limit", limit),
+                report.len(),
             ),
         );
         write_executable_script(
             &second,
             &format!(
-                "#!/bin/sh\n{WATCHDOG}\nprintf x >> starts\nstty raw -echo\n{REPORTS_ON}\nn=0\n\
-                 while [ ! -s reported ] && [ \"$n\" -lt 50 ]; do n=$((n + 1)); sleep 0.02; done\n\
+                "#!/bin/sh\n{WATCHDOG}\nprintf x >> starts\nstty raw -echo\n{REPORTS_ON}\n\
+                 IFS= read -r ack < report.fifo || exit 7\n\
                  cat '{}'\n\
                  perl -e 'local $/ = \"\\r\"; print scalar <STDIN>' > received\ncat '{}'\n",
                 frame_file(&dir, "idle", idle),
@@ -3342,6 +3351,7 @@ exit 8
             .run_with_writer(screen.clone(), Some(rx))
             .unwrap();
         let starts = fs::read(dir.join("starts")).unwrap_or_default().len();
+        let received = fs::read(dir.join("reported")).unwrap_or_default();
         let screen = screen.as_string();
         if outcome.active_account_id.0 != "next" {
             Some(format!(
@@ -3350,6 +3360,10 @@ exit 8
         } else if starts != 1 {
             Some(format!(
                 "{provider:?} started the next client {starts} times"
+            ))
+        } else if received != report {
+            Some(format!(
+                "{provider:?} read {received:?} instead of {report:?}"
             ))
         } else if !missed(&events.lock().unwrap()).is_empty() {
             Some(format!("{provider:?} moved at once and reported a miss"))
@@ -3632,6 +3646,7 @@ exit 8
         limit: &str,
         input: &'static [u8],
         redraw: &str,
+        keep_draft: bool,
     ) -> (String, String, Vec<PoolEvent>) {
         let dir = unique_temp_dir("input-while-waiting");
         let [full, next] = ["first", "next"].map(|id| {
@@ -3649,18 +3664,20 @@ exit 8
             samples::CODEX_IDLE
         };
         let (first, second) = (dir.join("first"), dir.join("second"));
-        // The first client stays for five quiet seconds after the input. A zero byte stands
-        // between two frames of `redraw`.
+        // Read the whole report before making room. Only the draft cases end
+        // after five quiet seconds. A switch can take longer to start a client.
+        let quiet_exit = if keep_draft { "stty min 0 time 50" } else { "" };
         let frames: Vec<_> = (redraw.split('\0').enumerate())
             .map(|(n, frame)| format!("cat '{}'", frame_file(&dir, &format!("redraw-{n}"), frame)))
             .collect();
         write_executable_script(
             &first,
             &format!(
-                "#!/bin/sh\n{WATCHDOG}\nstty raw -echo min 0 time 50\n{REPORTS_ON}\ncat '{}'\n\
-                 dd bs=64 count=1 of=part 2>/dev/null\n{}\nmv part reported\n\
+                "#!/bin/sh\n{WATCHDOG}\nstty raw -echo\n{REPORTS_ON}\ncat '{}'\n\
+                 dd bs=1 count={} of=part 2>/dev/null\n{}\nmv part reported\n{quiet_exit}\n\
                  dd bs=1 count=1 of=typed 2>/dev/null\nexit 8\n",
                 frame_file(&dir, "limit", limit),
+                input.len(),
                 frames.join("\nsleep 0.2\n")
             ),
         );
@@ -3701,6 +3718,7 @@ exit 8
             })
             .run_with_writer(host, Some(rx))
             .unwrap();
+        assert_eq!(fs::read(dir.join("reported")).unwrap(), input);
         let events = std::mem::take(&mut *events.lock().unwrap());
         (outcome.active_account_id.0, screen.as_string(), events)
     }
@@ -3717,7 +3735,7 @@ exit 8
                 .map(|(what, (provider, limit), input, redraw)| {
                     scope.spawn(move || {
                         let (login, screen, events) =
-                            input_while_waiting(*provider, limit, input, redraw);
+                            input_while_waiting(*provider, limit, input, redraw, false);
                         let missed = missed(&events);
                         if login != "next" {
                             Some(format!("{provider:?} stayed after {what}:\n{screen}"))
@@ -3839,7 +3857,7 @@ exit 8
             for (provider, limit, input, redraw) in &cases {
                 scope.spawn(move || {
                     let (login, screen, events) =
-                        input_while_waiting(*provider, limit, input, redraw);
+                        input_while_waiting(*provider, limit, input, redraw, true);
                     assert_eq!(login, "first", "{screen}");
                     assert_eq!(
                         missed(&events),
@@ -4128,7 +4146,9 @@ perl -0777 -e '
         fs::write(dir.join("idle.frame"), samples::CLAUDE_IDLE).unwrap();
         fs::write(dir.join("draft.frame"), draft).unwrap();
         fs::write(dir.join("working.frame"), samples::CLAUDE_WORKING).unwrap();
-        write_executable_script(
+        // Pass the script as input to Perl. Launching a freshly written
+        // executable here can outlast the original client's watchdog.
+        fs::write(
             &ready,
             r#"#!/usr/bin/env perl
 use strict;
@@ -4168,7 +4188,8 @@ exit 2 unless defined($ack) && $ack eq "committed\n";
 exit 5 if IO::Select->new(\*STDIN)->can_read(0.04);
 print "\033[2J\033[HRECEIVED_HANDOFF: $handoff\r\n";
 "#,
-        );
+        )
+        .unwrap();
 
         let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().as_ref());
         config.session_id = SessionId("e2e-stuck-1".to_string());
@@ -4197,7 +4218,11 @@ print "\033[2J\033[HRECEIVED_HANDOFF: $handoff\r\n";
                 spec.program = match account.id.0.as_str() {
                     "claude:a" => scripts[0].clone(),
                     "claude:b" => scripts[1].clone(),
-                    "claude:c" => scripts[2].clone(),
+                    "claude:c" => {
+                        spec.argv.insert(0, scripts[2].clone());
+                        spec.argv.insert(0, "perl".into());
+                        "/usr/bin/env".into()
+                    }
                     other => panic!("unexpected account {other}"),
                 };
                 spec
@@ -11550,6 +11575,54 @@ printf '{{"pid":%s,"cwd":"{cwd}","sessionId":"{BRANCH}","status":"idle"}}\n' "$$
         }
     }
 
+    /// A silent original can exit as the runner clears the switch notice to
+    /// check it one last time. Earlier EOF, while the replacement is starting,
+    /// cancels admission before that check can consider the exit status.
+    struct ExitAtCheck {
+        host: SharedBuf,
+        ready: PathBuf,
+        stop: Option<fs::File>,
+    }
+
+    impl Write for ExitAtCheck {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.host.write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.host.flush()?;
+            // The replacement's editor is private. The next flush in the
+            // visible pane after it starts clears the notice.
+            if self.ready.exists()
+                && let Some(mut stop) = self.stop.take()
+            {
+                let pid = fs::read_to_string(&self.ready)?.trim().parse().unwrap();
+                stop.write_all(b"stop\n")?;
+                let mut info = std::mem::MaybeUninit::zeroed();
+                loop {
+                    // SAFETY: the fixture's launcher is our child. Its watchdog
+                    // bounds the wait. Leave the status for the runner to reap.
+                    let result = unsafe {
+                        libc::waitid(
+                            libc::P_PID,
+                            pid,
+                            info.as_mut_ptr(),
+                            libc::WEXITED | libc::WNOWAIT,
+                        )
+                    };
+                    if result == 0 {
+                        break;
+                    }
+                    let err = io::Error::last_os_error();
+                    if err.kind() != io::ErrorKind::Interrupted {
+                        return Err(err);
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
     fn check_rollout_limit(case: RolloutLimit) {
         let exiting = matches!(
             case,
@@ -11656,14 +11729,15 @@ printf '{{"pid":%s,"cwd":"{cwd}","sessionId":"{BRANCH}","status":"idle"}}\n' "$$
             root_rollout.display()
         );
         let screen = match case {
-            RolloutLimit::ClippedUser | RolloutLimit::ClosedEcho | RolloutLimit::ClosedSuffix => "printf 'Unrecognized layout\\r\\n'\nsleep 3\nexit 9".into(),
+            // A full scan of the clipped log can outlast the first writer probe.
+            // Keep its owner blocked on retired.fifo until the switch, like UnknownScreen.
+            RolloutLimit::ClippedUser | RolloutLimit::ClosedEcho | RolloutLimit::ClosedSuffix => "printf 'Unrecognized layout\\r\\n'".into(),
             RolloutLimit::ClippedWrong => "printf 'Unrecognized layout\\r\\n'\nsleep 1.8\nprintf 'ORIGINAL_FINISHED\\r\\n'\nexit 3".into(),
             RolloutLimit::ClippedAbort | RolloutLimit::Aborted | RolloutLimit::WrongTurn => format!(
                 "cat '{}'\nsleep 1.2\nprintf 'ORIGINAL_FINISHED\\r\\n'\nexit 3",
                 frame_file(&dir, "limit", samples::CODEX_USAGE_LIMIT)
             ),
             RolloutLimit::FailedExit | RolloutLimit::MessageExit | RolloutLimit::CleanExit => {
-                drop(signal_fifo(&dir.join("original.fifo")));
                 format!(
                     "cat '{}'\nIFS= read -r ack < retired.fifo || exit 8\nexit {}",
                     frame_file(&dir, "limit", samples::CODEX_USAGE_LIMIT),
@@ -11911,10 +11985,8 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
         );
         let launcher_a = dir.join("mock_profile_launcher.sh");
         let launch = if exiting {
-            // Only B can tell A to exit. Keep this descriptor until the
-            // launcher itself exits so B can wait for EOF before admission.
             format!(
-                "#!/bin/sh\n{WATCHDOG}\nexec 8<>original.fifo\n'{}'\nexit $?\n",
+                "#!/bin/sh\n{WATCHDOG}\necho $$ > original.pid\n'{}'\nexit $?\n",
                 child_client.display()
             )
         } else if person || typing_at_launch || question {
@@ -11941,10 +12013,7 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
             &format!(
                 "#!/bin/sh\n{WATCHDOG}\nstty raw -echo\n\
                  {first_try}\n\
-                 if test -p original.fifo; then\n\
-                    exec 8<original.fifo\nprintf 'stop\\n' > retired.fifo\n\
-                    IFS= read -r ack <&8 && exit 6\n\
-                 fi\n\
+                 if test -f original.pid; then mv original.pid ready.pid || exit 6; fi\n\
                  if test -p open.fifo && test ! -e opened; then\n\
                     printf 'open\\n' > open.fifo\nIFS= read -r ack < ready.fifo || exit 7\n: > opened\n\
                  fi\n\
@@ -11973,19 +12042,8 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
         let (events, sink) = event_log();
         let (tx, rx) = mpsc::channel();
         let during_launch = tx.clone();
-        let typing = person.then(|| {
-            let out = host_out.clone();
-            std::thread::spawn(move || {
-                let deadline = std::time::Instant::now() + Duration::from_secs(5);
-                while !out.as_string().contains("hit your usage limit") {
-                    assert!(std::time::Instant::now() < deadline, "no refusal");
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                std::thread::sleep(Duration::from_millis(90));
-                tx.send(b"x".to_vec()).unwrap();
-            })
-        });
-        let outcome = PtySessionRunner::new(config, ObservedPool::new(store, Some(signal)))
+        let stop = exiting.then(|| signal.try_clone().unwrap());
+        let runner = PtySessionRunner::new(config, ObservedPool::new(store, Some(signal)))
             .with_event_callback(sink)
             .with_spawn_customizer(move |account, mut spec| {
                 spec.program = if account.id.0 == "codex:a" {
@@ -12048,13 +12106,44 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
                 };
                 spec.argv.clear();
                 spec
-            })
-            .run_with_writer(host_out.clone(), (person || typing_at_launch).then_some(rx))
-            .expect("session should run");
+            });
+        let outcome = if person {
+            // Start the typing delay at the refusal, after both the launcher
+            // and its child have started. Type between writer retries.
+            let (shown, refusal) = mpsc::channel();
+            let typing = std::thread::spawn(move || {
+                let keys = refusal.recv().expect("no refusal");
+                std::thread::sleep(Duration::from_millis(90));
+                tx.send(keys).unwrap();
+            });
+            let host = TypeAtNotice {
+                host: host_out.clone(),
+                cues: [("hit your usage limit", b"x".as_slice())].into(),
+                tx: shown,
+                signal: None,
+            };
+            let result = runner.run_with_writer(host, Some(rx));
+            typing.join().unwrap();
+            result
+        } else if exiting {
+            let mut host = ExitAtCheck {
+                host: host_out.clone(),
+                ready: dir.join("ready.pid"),
+                stop,
+            };
+            let result = runner.run_with_writer(&mut host, None);
+            assert!(
+                host.stop.is_none(),
+                "the replacement never reached the final check"
+            );
+            result
+        } else {
+            runner.run_with_writer(host_out.clone(), typing_at_launch.then_some(rx))
+        }
+        .expect("session should run");
 
         let captured = host_out.as_string();
-        if let Some(typing) = typing {
-            typing.join().unwrap();
+        if person {
             assert_eq!(fs::read(dir.join("person-input")).unwrap(), b"x");
         }
         assert_eq!(
@@ -12375,10 +12464,9 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
             &format!(
                 r#"#!/bin/sh
 {WATCHDOG}
-stty raw -echo min 0 time 30
+stty raw -echo
 cat '{top}'
-key=$(dd bs={len} count=1 2>/dev/null | od -An -tx1 | tr -d ' \n')
-[ "$key" = "{expected}" ] || exit 2
+dd bs=1 count={len} of=keys 2>/dev/null || exit 2
 cat '{bottom}'
 sleep 0.08
 cat '{top}'
@@ -12388,10 +12476,6 @@ sleep 2
 exit 0
 "#,
                 len = keys.len(),
-                expected = keys
-                    .iter()
-                    .map(|byte| format!("{byte:02x}"))
-                    .collect::<String>(),
                 top = frame_file(&dir, "top", top),
                 bottom = frame_file(&dir, "bottom", &format!("  3.{bottom}"))
             ),
@@ -12407,15 +12491,12 @@ exit 0
         config.handoff_dir = dir.join("handoffs");
         let host = SharedBuf::default();
         let (tx, rx) = mpsc::channel();
-        let screen = host.clone();
-        let input = std::thread::spawn(move || {
-            let deadline = std::time::Instant::now() + Duration::from_secs(3);
-            while !screen.as_string().contains("Keep current model") {
-                assert!(std::time::Instant::now() < deadline);
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            tx.send(keys.to_vec()).unwrap();
-        });
+        let input = TypeAtNotice {
+            host: host.clone(),
+            cues: [("Keep current model", keys)].into(),
+            tx,
+            signal: None,
+        };
         let started = AtomicBool::new(false);
         let outcome = PtySessionRunner::new(config, store)
             .with_spawn_customizer(move |_, mut spec| {
@@ -12426,10 +12507,10 @@ exit 0
                 spec.program = script.to_string_lossy().into_owned();
                 spec
             })
-            .run_with_writer(host.clone(), Some(rx))
+            .run_with_writer(input, Some(rx))
             .unwrap();
-        input.join().unwrap();
         assert_eq!(outcome.exit_code, 0, "{}", host.as_string());
+        assert_eq!(fs::read(dir.join("keys")).unwrap(), keys);
     }
 
     enum Replacement {
@@ -12683,20 +12764,22 @@ cat >&3 <<EOF
 EOF
 fi
 if {partial_record}; then printf '{{"type":"event_msg","payload":{{"type":"token_count"}}}}' >&3; fi
+if {repaint}; then mkfifo repainted || exit 8; fi
 cat '{warning}'
 if {partial_record}; then
     sleep 0.85
     printf '\n' >&3
 fi
 if {repaint}; then
-    for i in $(seq 1 16); do
+    # A fast replacement must see both split frames. A slow one can
+    # start after them without losing the original to a loop limit.
+    for frame in 1 2; do
         sleep 0.1
-        [ -e admitted ] && break
         printf '\033[2J\033[H  Approaching rate limits'
         sleep 0.04
         cat '{warning}'
     done
-    [ -e admitted ] || exit 8
+    echo done > repainted
 fi
 # After the partial record, leave the screen untouched and wait at the
 # bounded input read below. A slow reader must find the original alive.
@@ -12877,7 +12960,7 @@ now=$({STAMP})
                 r#"#!/bin/sh
 {WATCHDOG}
 stty -echo
-if {repaint}; then : > admitted; fi
+if {repaint}; then IFS= read -r _ < repainted || exit 8; fi
 if ! {silent}; then cat '{idle}'; fi
 if {title}; then
     for i in $(seq 1 60); do

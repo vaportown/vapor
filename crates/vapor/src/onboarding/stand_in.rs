@@ -18,7 +18,7 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Like Claude Code on a Mac, this keeps the login of a named folder apart from the login
 /// of its own folder. Each sign-in takes the next account from the file `next`.
-const CLAUDE: &str = r#"#!/bin/sh
+const CLAUDE: &str = r#"
 login="$HOME/.claude/own-login"
 [ -z "$CLAUDE_CONFIG_DIR" ] || login="$CLAUDE_CONFIG_DIR/named-login"
 echo "claude $* in ${CLAUDE_CONFIG_DIR:-its own folder}" >> "$HOME/calls"
@@ -33,7 +33,7 @@ case "$1 $2" in
 esac
 "#;
 
-const CODEX: &str = r#"#!/bin/sh
+const CODEX: &str = r#"
 login="$CODEX_HOME/auth.json"
 case "$*" in
 login)
@@ -56,7 +56,7 @@ app-server*)
 esac
 "#;
 
-const AGY: &str = r#"#!/bin/sh
+const AGY: &str = r#"
 login="$HOME/.gemini/antigravity-cli/login"
 echo "agy $*" >> "$HOME/calls"
 case "$*" in
@@ -85,7 +85,7 @@ echo "$who" > "$login"
 "#;
 
 /// It runs, and it is new enough.
-const REX: &str = r#"#!/bin/sh
+const REX: &str = r#"
 case "$*" in
 *" server.status") echo '{"api_revision":26}' ;;
 *" config check") echo "path: $HOME/.config/rex/init.lua" ;;
@@ -102,14 +102,14 @@ case "$*" in
 esac
 "#;
 
-const BROWSER: &str = r#"#!/bin/sh
+const BROWSER: &str = r#"
 echo "opened $1" >> "$HOME/calls"
 [ ! -f "$HOME/no-browser" ]
 "#;
 
 /// `launchctl` and `systemctl`. The service is the process in `service-pid`, if there is one. A
 /// restart puts the new daemon in the place of an `old` one.
-const SERVICE: &str = r#"#!/bin/sh
+const SERVICE: &str = r#"
 echo "service: $*" >> "$HOME/calls"
 pid=$(cat "$HOME/service-pid" 2> /dev/null)
 case "$*" in
@@ -135,7 +135,10 @@ impl Home {
         let programs = self.0.join("bin");
         fs::create_dir(&programs).unwrap();
         fs::write(self.0.join("sign-in"), SIGN_IN).unwrap();
-        for (name, script) in [
+        // One launch prepares every command before setup starts its timed checks.
+        // Replacing a command by rename leaves the other links intact.
+        let mut script = String::from("#!/bin/sh\ncase \"${0##*/}\" in\n");
+        let commands = [
             ("claude", CLAUDE),
             ("codex", CODEX),
             ("agy", AGY),
@@ -144,8 +147,15 @@ impl Home {
             ("xdg-open", BROWSER),
             ("launchctl", SERVICE),
             ("systemctl", SERVICE),
-        ] {
-            vapor_test_support::write_executable(programs.join(name), script, 0o755);
+        ];
+        for (name, body) in commands {
+            script.push_str(&format!("{name})\n{body}\n;;\n"));
+        }
+        script.push_str("*) exit 9 ;;\nesac\n");
+        let client = self.0.join("client");
+        vapor_test_support::write_ready_script(&client, &script, 0o755);
+        for (name, _) in commands {
+            fs::hard_link(&client, programs.join(name)).unwrap();
         }
         let path = env::join_paths([&programs, Path::new("/usr/bin"), Path::new("/bin")]);
         let program = |name| programs.join(name).into_os_string();

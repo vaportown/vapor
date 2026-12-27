@@ -364,7 +364,7 @@ fn native_claude_discovery_distinguishes_signed_out_from_unavailable() {
         let dir = home.join(".claude");
         fs::create_dir_all(&dir).unwrap();
         let bin = home.join("mock-claude");
-        vapor_test_support::write_executable(
+        vapor_test_support::write_ready_script(
             &bin,
             r#"#!/bin/sh
 [ "$*" = "auth status --json" ] || exit 19
@@ -673,7 +673,7 @@ fn codex_recovery_proves_a_single_blocked_profile_only_when_needed() {
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("config.toml"), "").unwrap();
         let bin = home.join("mock-codex");
-        vapor_test_support::write_executable(
+        vapor_test_support::write_ready_script(
             &bin,
             r#"#!/bin/sh
 while IFS= read -r line; do
@@ -767,7 +767,7 @@ fn a_login_check_without_an_answer_keeps_a_ready_harness_and_an_answer_decides()
         // The helper starts in its profile. It leaves before reading when
         // `unanswered` is there, and reports a missing login for `signed-out`.
         let bin = home.join("mock-codex");
-        vapor_test_support::write_executable(
+        vapor_test_support::write_ready_script(
             &bin,
             r#"#!/bin/sh
 [ -f unanswered ] && exit 0
@@ -866,7 +866,7 @@ fn early_recovery_clears_when_enrolled_codex_peer_lives_outside_profile_dir() {
             fs::create_dir_all(dir).unwrap();
         }
         let bin = home.join("mock-codex");
-        vapor_test_support::write_executable(
+        vapor_test_support::write_ready_script(
             &bin,
             r#"#!/bin/sh
 while IFS= read -r line; do

@@ -2267,7 +2267,7 @@ fi
 
 printf '%s\n' '{"type":"result","num_turns":0,"total_cost_usd":0,"duration_api_ms":0,"modelUsage":{},"usage":{"input_tokens":0,"output_tokens":0},"result":"Current session: 25% used · resets 3pm (UTC)\nCurrent week (all models): 99% used · resets Nov 28 at 2am (UTC)\nCurrent week (sonnet): 30% used · resets Nov 28 at 2am (UTC)"}'
 "#;
-        vapor_test_support::write_executable(&mock_bin, script, 0o755);
+        vapor_test_support::write_ready_script(&mock_bin, script, 0o755);
 
         let obs = utc_ts(2026, 11, 24, 12, 0, 0);
         let report = probe_claude_usage_sync(
@@ -2296,47 +2296,14 @@ printf '%s\n' '{"type":"result","num_turns":0,"total_cost_usd":0,"duration_api_m
         );
     }
 
-    /// Every login waits for the pass, so a client that leaves a helper behind with its output
-    /// open mustn't hold it.
+    /// The probe must report a timeout even if the deadline arrives before
+    /// the client runs. The native reader separately checks inherited stdout.
     #[test]
-    #[ignore = "waits for the probe deadline with an open pipe (scripts/long-tests.sh)"]
-    fn a_probe_ends_although_a_helper_keeps_the_output_open() {
+    fn a_probe_reports_expiry_before_the_client_can_answer() {
         let dir = test_dir();
-        let client = dir.join("claude");
-        vapor_test_support::write_executable(
-            &client,
-            r#"#!/bin/sh
-cd "$CLAUDE_CONFIG_DIR" || exit 2
-(
-    tries=0
-    while [ ! -f returned ] && [ "$tries" -lt 500 ]; do
-        tries=$((tries + 1))
-        sleep 0.01
-    done
-    if [ -f returned ]; then echo after; else echo before; fi > ended
-) &
-"#,
-            0o755,
-        );
-        let why = probe_claude_usage_sync(
-            client.to_str().unwrap(),
-            Some(&dir),
-            1_800_000_000,
-            Duration::from_millis(500),
-        )
-        .unwrap_err();
-        fs::write(dir.join("returned"), "").unwrap();
-        let started = std::time::Instant::now();
-        let helper = loop {
-            if let Ok(ended) = fs::read_to_string(dir.join("ended"))
-                && !ended.is_empty()
-            {
-                break ended;
-            }
-            assert!(started.elapsed().as_secs() < 10, "the helper didn't run");
-            std::thread::sleep(Duration::from_millis(5));
-        };
-        assert_eq!(helper, "after\n");
+        let why =
+            probe_claude_usage_sync("/usr/bin/true", Some(&dir), 1_800_000_000, Duration::ZERO)
+                .unwrap_err();
         assert_eq!(why, "Claude Code took more than 0 seconds");
     }
 

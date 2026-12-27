@@ -747,7 +747,7 @@ fn second_look_a_worker_waits_for_the_daemons_restart_after_an_update() {
     let program = bed.home.path().join("vapor");
     let install = |version: &str| {
         let script = format!("#!/bin/sh\necho vapor {version}\n");
-        vapor_test_support::write_executable(&program, script, 0o755);
+        vapor_test_support::write_ready_script(&program, &script, 0o755);
     };
     install("0.0.1");
     bed.stand.world().checks_program = true;

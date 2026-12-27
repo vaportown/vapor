@@ -675,7 +675,7 @@ mod tests {
             let server = fs::read_to_string(&rex).unwrap();
             let pane = server.replace("path: $HOME/.config/", "path: $HOME/panes/");
             assert_ne!(pane, server);
-            vapor_test_support::write_executable(rex, pane, 0o755);
+            vapor_test_support::write_ready_script(rex, &pane, 0o755);
             let computer = computer(&home);
             let why = computer.add_key().unwrap_err();
             let file = home.0.join("panes/rex/init.lua");
@@ -707,7 +707,7 @@ case "$*" in
 *) exit 9 ;;
 esac
 "#;
-            vapor_test_support::write_executable(home.0.join("bin/rex"), rex, 0o755);
+            vapor_test_support::write_ready_script(home.0.join("bin/rex"), rex, 0o755);
             let computer = this_computer(false).unwrap();
             let why = computer.add_key().unwrap_err();
             assert!(why.contains("remove only Vapor's lines"), "{why}");

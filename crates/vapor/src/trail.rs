@@ -1259,7 +1259,11 @@ mod tests {
             "orgId": "org-fixture", "email": "first@example.com",
         });
         let client = profile.join("client");
-        vapor_test_support::write_executable(&client, format!("#!/bin/sh\necho '{auth}'\n"), 0o755);
+        vapor_test_support::write_ready_script(
+            &client,
+            &format!("#!/bin/sh\necho '{auth}'\n"),
+            0o755,
+        );
         let subject = vapor_providers::trail::claude_subject(&auth, &profile).unwrap();
         let first = vapor_providers::trail::account_key(ProviderKind::Claude, &subject);
         let source = NativeSource {
@@ -1600,7 +1604,7 @@ mod tests {
             pid_tmp.display(),
             pid_file.display(),
         );
-        vapor_test_support::write_executable(&helper, script, 0o755);
+        vapor_test_support::write_ready_script(&helper, &script, 0o755);
 
         let source = NativeSource {
             pid: 0,

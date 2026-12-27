@@ -101,8 +101,9 @@ mod tests {
     /// shell script because each probe starts it: a Python one cost an interpreter start
     /// per probe. Requests arrive as compact JSON with sorted keys, so `id` comes first.
     const MOCK: &str = r#"#!/bin/sh
+case "$*" in *'features list') exit 0 ;; esac
 root=${0%/*}
-now=$(date +%s)
+IFS= read -r now < "$root/now" || exit 1
 setting() { value=$2; [ -f "$root/$1" ] && IFS= read -r value < "$root/$1"; }
 while IFS= read -r line; do
     case "$line" in '{"id":'[0-9]*) ;; *) continue ;; esac
@@ -181,8 +182,10 @@ done
             let home = dir.path().to_path_buf();
             fs::create_dir_all(home.join(".codex")).unwrap();
             fs::write(home.join(".codex/auth.json"), "{}\n").unwrap();
+            // Give all probes the same reset times without spawning date per request.
+            fs::write(home.join("now"), format!("{}\n", DaemonState::now_secs())).unwrap();
             let bin = home.join("codex");
-            vapor_test_support::write_executable(&bin, MOCK, 0o755);
+            vapor_test_support::write_ready_script(&bin, MOCK, 0o755);
             Self {
                 home,
                 bin,
@@ -398,7 +401,7 @@ done
 
         // The next release at the same path rejects a pin. The native sign-in
         // check can still run, but no pinned app-server may start.
-        vapor_test_support::write_executable(
+        vapor_test_support::write_ready_script(
             &fixture.bin,
             r#"#!/bin/sh
 case "$*" in
@@ -419,7 +422,7 @@ esac
         assert!(reason.contains("vapor update") && reason.contains("older Codex"));
         assert_eq!(reads(), "1\n");
 
-        vapor_test_support::write_executable(&fixture.bin, MOCK, 0o700);
+        vapor_test_support::write_ready_script(&fixture.bin, MOCK, 0o700);
         fixture.probe(&state).await;
         assert!(state.usage_trouble().all().is_empty());
         assert_eq!(reads(), "1\n1\n");

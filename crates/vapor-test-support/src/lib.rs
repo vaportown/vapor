@@ -40,6 +40,44 @@ pub fn write_executable(path: impl AsRef<Path>, body: impl AsRef<[u8]>, mode: u3
     request(path.as_ref(), Request::Write(body.as_ref()), mode);
 }
 
+/// Prepare a script before starting a timed probe. On a busy Mac, the first
+/// launch of a new executable can take longer than the probe's entire deadline.
+/// Exit before the body so setup can't consume a reply or record a client call.
+pub fn write_ready_script(path: impl AsRef<Path>, script: &str, mode: u32) {
+    use vapor_os::paths::Platform;
+
+    // Other platforms can run the file directly. An extra interpreter
+    // process per fixture adds up across the timed Linux workspace run.
+    if Platform::current() != Platform::MacOs {
+        return write_executable(path, script, mode);
+    }
+    prepare_script(path.as_ref(), script, mode);
+}
+
+fn prepare_script(path: &Path, script: &str, mode: u32) {
+    let (interpreter, body) = script.split_once('\n').expect("missing interpreter");
+    let prepare = match interpreter {
+        "#!/bin/sh" => "if [ \"$VAPOR_TEST_PREPARE\" = 1 ]; then exit 0; fi",
+        "#!/usr/bin/env python3" => {
+            "import os\nif os.getenv('VAPOR_TEST_PREPARE') == '1': raise SystemExit(0)"
+        }
+        _ => panic!("unsupported test interpreter {interpreter}"),
+    };
+    let script = format!("{interpreter}\n{prepare}\n{body}");
+    write_executable(path, script, mode);
+    let status = std::process::Command::new(path)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("VAPOR_TEST_PREPARE", "1")
+        .status()
+        .unwrap_or_else(|e| panic!("could not launch {}: {e}", path.display()));
+    assert!(
+        status.success(),
+        "preparing {} returned {status}",
+        path.display()
+    );
+}
+
 /// Copies the program at `from` to `to` with its permission bits, the way
 /// [`write_executable`] writes a script: the writer process reads `from` and writes the
 /// copy, so the test process never holds `to` open for writing.
@@ -399,6 +437,36 @@ mod tests {
             std::env::temp_dir().join(format!("vapor-test-support-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn preparing_a_script_leaves_the_first_call_to_the_test() {
+        let dir = dir("ready");
+        for (name, body) in [
+            ("sh", "#!/bin/sh\necho \"$*\" >> \"$0.calls\"\nexit 3\n"),
+            (
+                "python",
+                r#"#!/usr/bin/env python3
+import sys
+with open(sys.argv[0] + '.calls', 'a') as f:
+    print(*sys.argv[1:], file=f)
+sys.exit(3)
+"#,
+            ),
+        ] {
+            let script = dir.join(name);
+            let calls = script.with_extension("calls");
+            // Exercise the Mac preparation branch on Linux CI too.
+            prepare_script(&script, body, 0o700);
+            assert!(!calls.exists());
+            let status = Command::new(&script)
+                .args(["auth", "status"])
+                .status()
+                .unwrap();
+            assert_eq!(status.code(), Some(3));
+            assert_eq!(std::fs::read_to_string(calls).unwrap(), "auth status\n");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

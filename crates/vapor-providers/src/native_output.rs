@@ -80,7 +80,6 @@ fn collect(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
 
     #[test]
     fn captures_native_status_from_a_pipe_even_on_nonzero_exit() {
@@ -96,34 +95,40 @@ mod tests {
 
     #[test]
     fn deadline_closes_stdout_even_if_a_helper_inherited_it() {
-        let directory =
-            std::env::temp_dir().join(format!("vapor-inherited-{:x}", rand::random::<u128>()));
-        fs::create_dir(&directory).unwrap();
-        // Keep stdout open until read returns, then record whether the receiver closed it.
-        let mut command = Command::new("/bin/sh");
-        command.current_dir(&directory).args([
-            "-c",
-            r#"
-            trap '' PIPE
-            (while [ ! -f release ]; do sleep 0.01; done
-             if echo x | /bin/cat; then echo open > result; else echo closed > result; fi) &
-        "#,
-        ]);
-        let result = read(command, Duration::from_millis(150), 1024);
-        fs::write(directory.join("release"), []).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let marker = loop {
-            if let Ok(value) = fs::read_to_string(directory.join("result"))
-                && !value.is_empty()
-            {
-                break value;
-            }
-            assert!(Instant::now() < deadline, "fixture did not exit");
-            std::thread::sleep(Duration::from_millis(5));
-        };
-        fs::remove_dir_all(directory).unwrap();
+        use std::io::Write;
+        use std::os::fd::{AsRawFd, OwnedFd};
+        use std::sync::mpsc;
+
+        // The helper keeps a copy of stdout after the client exits. Start the
+        // deadline only once we're sure the client can no longer close that copy.
+        let (reader, mut writer) = io::pipe().unwrap();
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "printf partial"])
+            .stdout(writer.try_clone().unwrap())
+            .spawn()
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+        let output = ChildStdout::from(OwnedFd::from(reader));
+        let (release, returned) = mpsc::channel();
+        let helper = std::thread::spawn(move || {
+            // Release the pipe even if a regression makes collect wait for EOF.
+            returned.recv_timeout(Duration::from_secs(10)).unwrap();
+            // Another test can fork with a copy of the reader just before
+            // collect drops it. Wait for that copy to close at exec too.
+            let mut pipe = libc::pollfd {
+                fd: writer.as_raw_fd(),
+                events: libc::POLLHUP | libc::POLLERR,
+                revents: 0,
+            };
+            // SAFETY: writer stays open and poll borrows one initialized descriptor.
+            assert_eq!(unsafe { libc::poll(&mut pipe, 1, 5000) }, 1);
+            writer.write_all(b"after").unwrap_err().kind()
+        });
+        let deadline = Instant::now() + Duration::from_millis(1);
+        let result = collect(output, &mut child, deadline, 1024);
+        release.send(()).unwrap();
+        assert_eq!(helper.join().unwrap(), io::ErrorKind::BrokenPipe);
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
-        assert_eq!(marker.trim(), "closed");
     }
 
     #[test]

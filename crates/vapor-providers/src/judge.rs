@@ -5656,6 +5656,14 @@ printf '{"type":"result","structured_output":{"decision":"approve","rationale":"
             let dir = PrivateTempDir::create().unwrap();
             let home = dir.path().canonicalize().unwrap();
             vapor_test_support::write_executable(home.join("claude"), CLIENT, 0o700);
+            // Prepare the exact bytes verified by the child. EOF exits before
+            // either review runs and keeps first launch out of the timer.
+            let empty = Command::new(home.join("claude"))
+                .env_clear()
+                .stdin(Stdio::null())
+                .status()
+                .unwrap();
+            assert_eq!(empty.code(), Some(1));
             let mut command = Command::new(std::env::current_exe().unwrap());
             command
                 .args([
@@ -5711,8 +5719,10 @@ printf '{"type":"result","structured_output":{"decision":"approve","rationale":"
         let first = standby.ticket();
         let second = standby.ticket();
         let (taken, started) = mpsc::channel();
-        let (resume, paused) = mpsc::channel();
         thread::scope(|scope| {
+            // The cold review and its replacement release the first review.
+            // Drop the sender before joining on panic. The parent bounds the test.
+            let (resume, paused) = mpsc::channel();
             let warm = scope.spawn(|| {
                 // Pause after take, before delivery. No other review can use
                 // this worker or wait for it to return to the slot.
@@ -5721,7 +5731,7 @@ printf '{"type":"result","structured_output":{"decision":"approve","rationale":"
                     let in_use = standby.slot.lock().unwrap().ready.is_none();
                     if in_use && let Some(paused) = once.take() {
                         taken.send(()).unwrap();
-                        paused.recv_timeout(wait).unwrap();
+                        paused.recv().unwrap();
                     }
                     true
                 })

@@ -150,7 +150,7 @@ cat "$HOME/reply"
 "#,
         helper.name, MODEL
     );
-    vapor_test_support::write_executable(path, script, 0o700);
+    vapor_test_support::write_ready_script(path, &script, 0o700);
     helper
 }
 
@@ -514,8 +514,7 @@ fn only_the_bound_low_hydrogen_route_and_live_gemini_headroom_can_qualify() {
     assert!(!yes(&a, &route, 1, 2030));
 }
 
-fn fake_agy(home: &Path) -> std::path::PathBuf {
-    let program = home.join("agy");
+fn fake_agy(program: &Path) {
     let script = r#"#!/bin/sh
 set -eu
 test "$1 $2 $3 $4 $6 $8 $9" = "--no-server --sandbox --disable-slash-commands --agent --model --effort low"
@@ -548,8 +547,7 @@ case "$kind" in
     failed) exit 2 ;;
 esac
 "#;
-    vapor_test_support::write_executable(&program, script, 0o700);
-    program
+    vapor_test_support::write_ready_script(program, script, 0o700);
 }
 
 // Exercise the public admission and dispatch calls with a synthetic CLI.
@@ -572,6 +570,10 @@ fn shared_dispatch_is_bound_to_one_fresh_tool_free_call() {
     let tmp = PrivateTempDir::create().unwrap();
     let home = tmp.path().canonicalize().unwrap();
     fs::write(home.join("synthetic"), b"test").unwrap();
+    // The child deadline covers dispatch, including the replacement check.
+    // Prepare both distinct executables before starting its clock.
+    fake_agy(&home.join("agy"));
+    fake_agy(&home.join("replacement"));
     let mut child = Command::new(std::env::current_exe().unwrap());
     child
         .current_dir(&home)
@@ -600,7 +602,7 @@ fn check_dispatch(home: &Path) {
     use crate::digest::{eligible, run_authorized};
     let profile = home.join(".gemini/antigravity-cli");
     fs::create_dir_all(&profile).unwrap();
-    let program = fake_agy(home);
+    let program = home.join("agy");
     let mut a = account(&profile);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -670,7 +672,7 @@ fn check_dispatch(home: &Path) {
     assert_eq!(launched.lines().count(), workspaces.len());
     assert!(workspaces.iter().all(|path| !Path::new(path).exists()));
     fs::rename(&program, home.join("previous")).unwrap();
-    fake_agy(home);
+    fs::rename(home.join("replacement"), &program).unwrap();
     assert!(!eligible(&a, &route, 100));
     assert_eq!(fs::read_to_string(starts).unwrap(), launched);
 }

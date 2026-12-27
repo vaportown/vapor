@@ -13,3 +13,4 @@ publish = false
 libc = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+vapor-os = { workspace = true }

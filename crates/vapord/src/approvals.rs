@@ -1215,8 +1215,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let old = dir.join("old-trail");
         let new = dir.join("new-trail");
-        vapor_test_support::write_executable(&old, "#!/bin/sh\nexit 2\n", 0o755);
-        vapor_test_support::write_executable(
+        vapor_test_support::write_ready_script(&old, "#!/bin/sh\nexit 2\n", 0o755);
+        vapor_test_support::write_ready_script(
             &new,
             "#!/bin/sh\n[ \"$1\" = record-approvals ] && exit 0\nexit 2\n",
             0o755,

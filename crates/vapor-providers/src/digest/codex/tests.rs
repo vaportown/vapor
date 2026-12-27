@@ -52,7 +52,7 @@ fn fixture(dir: &Path) -> (AccountRecord, ModelRoute, String) {
         }),
     };
     let script = include_str!("fixture.sh").replace("@RESET@", &reset.to_string());
-    vapor_test_support::write_executable(&bin, &script, 0o700);
+    vapor_test_support::write_ready_script(&bin, &script, 0o700);
     let route = ModelRoute::test_bound_route(&account, ModelFamily::Terra, MODEL, bin);
     (
         account,

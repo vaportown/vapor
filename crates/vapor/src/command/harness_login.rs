@@ -1048,14 +1048,15 @@ mod tests {
                 // Give no answer on the first check. On retry the client reports signed out.
                 let program = home.0.join("bin").join(bin);
                 fs::rename(&program, program.with_extension("real")).unwrap();
-                vapor_test_support::write_executable(
+                vapor_test_support::write_ready_script(
                     &program,
                     r#"#!/bin/sh
 if [ ! -f "$0.asked" ]; then
-    touch "$0.asked"
+    : > "$0.asked"
     exit 1
 fi
-exec "$0.real" "$@"
+# Keep the command name and arguments when the stand-in handles the retry.
+. "$0.real"
 "#,
                     0o755,
                 );

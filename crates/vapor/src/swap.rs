@@ -19874,7 +19874,7 @@ printf 'KEYS:%s,%s,%s:\r\n' "${ANTHROPIC_API_KEY-none}" "${ANTHROPIC_AUTH_TOKEN-
         crate::onboarding::stand_in::alone(|home| async move {
             let program = home.0.join("bin/codex");
             let calls = program.with_extension("calls");
-            vapor_test_support::write_executable(
+            vapor_test_support::write_ready_script(
                 &program,
                 "#!/bin/sh\necho \"$*\" >> \"$0.calls\"\n",
                 0o755,
