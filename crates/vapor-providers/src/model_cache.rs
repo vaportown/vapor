@@ -21,8 +21,8 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
-use vapor_core::choice::release;
-use vapor_core::ranking::{limit_is_a_guess, window_limited};
+use vapor_core::choice::{release, release_for};
+use vapor_core::ranking::{METER_LIMIT, limit_is_a_guess, window_limited};
 use vapor_core::strength;
 use vapor_os::private_file;
 use vapor_proto::dispatch::Started;
@@ -263,12 +263,22 @@ pub(crate) fn refused(login: &AccountRecord, name: &str, now: Secs) -> bool {
 /// Whether a login has room for a family, and when it returns if not.
 pub fn room(login: &AccountRecord, family: Family, now: Secs) -> Room {
     let name = family.name().to_ascii_lowercase();
-    let full = full(login, &name, now);
+    let full = full(login, family, &name, now);
     let mut ends: Vec<_> = full.iter().map(|window| window.resets_at_secs).collect();
+    // On Antigravity, a meter-reported limit on the login tracks the Gemini group.
+    // Third-party Claude models have their own independent `3p` quota pool, so a
+    // Gemini-only meter limit does not block them.
+    let gemini_meter_only = login.provider == ProviderKind::Antigravity
+        && family.is_antigravity_third_party()
+        && matches!(
+            &login.readiness,
+            AccountReadiness::Limited { reason, .. } if reason == METER_LIMIT
+        );
     match &login.readiness {
         AccountReadiness::Ready => {}
         AccountReadiness::SignedOut => return Room::NoLogin,
         AccountReadiness::Held { .. } => ends.push(None),
+        AccountReadiness::Limited { .. } if gemini_meter_only => {}
         AccountReadiness::Limited { .. } if limit_is_a_guess(login, now) => ends.push(None),
         AccountReadiness::Limited { resets_at_secs, .. } => ends.push(*resets_at_secs),
     }
@@ -286,25 +296,41 @@ pub fn room(login: &AccountRecord, family: Family, now: Secs) -> Room {
 }
 
 /// The full meters that stop a family on this login.
-fn full<'a>(login: &'a AccountRecord, name: &str, now: Secs) -> Vec<&'a QuotaWindow> {
+fn full<'a>(
+    login: &'a AccountRecord,
+    family: Family,
+    name: &str,
+    now: Secs,
+) -> Vec<&'a QuotaWindow> {
     let Some(usage) = &login.usage else {
         return Vec::new();
     };
-    let gemini = usage
+    let agy_group = usage
         .groups
         .iter()
-        .filter(|g| login.provider == ProviderKind::Antigravity && antigravity::is_gemini_group(g))
+        .filter(|g| {
+            login.provider == ProviderKind::Antigravity
+                && if family.is_antigravity_third_party() {
+                    antigravity::is_third_party_group(g)
+                } else {
+                    antigravity::is_gemini_group(g)
+                }
+        })
         .flat_map(|g| g.five_hour.iter().chain(&g.weekly));
-    // With groups, Antigravity's first two meters show the fullest group. That may be the one
-    // for other companies' models.
-    let own = login.provider != ProviderKind::Antigravity || usage.groups.is_empty();
+    // With groups, Antigravity's first two meters show the Gemini group (or the fullest group
+    // on older snapshots). Third-party models use only their own `3p` group windows.
+    let own = login.provider != ProviderKind::Antigravity
+        || (usage.groups.is_empty() && !family.is_antigravity_third_party());
     let shared = usage.five_hour.iter().chain(&usage.weekly).filter(|_| own);
     shared
-        .chain(gemini)
+        .chain(agy_group)
         .filter(|window| window_limited(window, usage.observed_at_secs, now))
         .chain(claude_usage::model_limit_window(login, Some(name), now))
         .collect()
 }
+
+/// Bumped when the set of parsed families for a client changes so cached lists refresh.
+const ANSWER_FORMAT: u8 = 1;
 
 /// What each login answered.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -319,6 +345,8 @@ struct Answer {
     asked: Secs,
     /// Older than `asked` while the login hasn't answered.
     read: Secs,
+    #[serde(default)]
+    format: u8,
     offers: Vec<Offer>,
 }
 
@@ -487,8 +515,16 @@ impl Lists {
 
     /// How the newest release that this login said it has compares to an exact model.
     fn newest_there(&self, login: &AccountId, model: &str) -> Option<Ordering> {
-        let (family, wanted) = release(model)?;
-        let mut offers = self.answer(login)?.offers.iter();
+        let answer = self.answer(login)?;
+        let client = answer
+            .offers
+            .first()
+            .map(|o| o.family.client())
+            .or_else(|| Client::ALL.into_iter().find(|c| belongs(login, *c)));
+        let (family, wanted) = client
+            .and_then(|c| release_for(c, model))
+            .or_else(|| release(model))?;
+        let mut offers = answer.offers.iter();
         let own = offers.find(|o| o.family == family)?;
         Some(version(&own.release).cmp(&Some(wanted)))
     }
@@ -534,6 +570,8 @@ const fn guess(family: Family) -> (&'static str, &'static [Effort]) {
         Family::Carbon => ("gemini-4-carbon", &[Low, Medium, High]),
         Family::Neon => ("gemini-4-neon", GEMINI),
         Family::Helium => ("gemini-helium", GEMINI),
+        Family::AntigravityOpus => ("claude-opus-5-5", &[Low, Medium, High]),
+        Family::AntigravitySonnet => ("claude-sonnet-5-5", &[Low, Medium, High]),
         Family::Kimi => ("moonshotai/kimi-k3", &[]),
         Family::DeepSeek => ("deepseek/deepseek-v4.1-flash-1214", &[]),
         Family::Glm => ("z-ai/glm-5.4", &[]),
@@ -606,8 +644,9 @@ fn refresh_with(home: &Path, logins: &[AccountRecord], now: Secs, find: Find<'_>
                 others.for_each(|(_, answer)| answer.asked = 0);
             }
             let answer = lists.0.entry(job.login.id.clone()).or_default();
-            let new = answer.offers != offers;
+            let new = answer.offers != offers || answer.format != ANSWER_FORMAT;
             answer.offers = offers;
+            answer.format = ANSWER_FORMAT;
             (answer.asked, answer.read) = (now, now);
             new
         });
@@ -641,7 +680,9 @@ fn jobs<'a>(
         let fresh = lists.0.get(&login.id).is_some_and(|a| {
             let wait = if a.read >= a.asked { FRESH } else { RETRY };
             let recent = now.checked_sub(a.asked).is_some_and(|age| age < wait);
-            recent && a.folder == folder && a.program == mark
+            let current_format =
+                login.provider != ProviderKind::Antigravity || a.format >= ANSWER_FORMAT;
+            recent && current_format && a.folder == folder && a.program == mark
         });
         (!fresh).then_some(Job {
             login,
@@ -754,7 +795,7 @@ fn agy(rows: &str) -> Vec<Listed> {
 fn newest(login: &AccountId, client: Client, listed: Vec<Listed>) -> Vec<Offer> {
     let mut best = BTreeMap::<Family, (Vec<u32>, Offer)>::new();
     for (id, efforts) in listed {
-        let Some((family, version)) = release(&id).filter(|(f, _)| f.client() == client) else {
+        let Some((family, version)) = release_for(client, &id) else {
             continue;
         };
         if best.get(&family).is_none_or(|(old, _)| version > *old) {
@@ -832,13 +873,105 @@ mod tests {
              gemini-4-hydrogen-low\tHydrogen (Low)\n\
              gemini-helium-high\tHelium (High)\n\
              gemini-helium-low\tHelium (Low)\n\
-             gemini-4-carbon-preview\tCarbon\n");
+             gemini-4-carbon-preview\tCarbon\n\
+             claude-opus-5-5-low\tClaude Opus 5.5 (Low)\n\
+             claude-opus-5-5-medium\tClaude Opus 5.5 (Medium)\n\
+             claude-opus-5-5-high\tClaude Opus 5.5 (High)\n\
+             claude-sonnet-5-5-low\tClaude Sonnet 5.5 (Low)\n\
+             claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)\n");
         assert_eq!(
             found(Client::Antigravity, listed),
             [
                 (Family::Neon, "gemini-4-neon".into(), 2),
                 (Family::Helium, "gemini-helium".into(), 2),
+                (Family::AntigravityOpus, "claude-opus-5-5".into(), 3),
+                (Family::AntigravitySonnet, "claude-sonnet-5-5".into(), 2),
             ]
+        );
+    }
+
+    #[test]
+    fn antigravity_third_party_room_tracks_3p_group_independently_of_gemini() {
+        use vapor_proto::{BasisPoints, QuotaGroup, UsageSnapshot};
+        let now = 1_800_000_000;
+        let gemini_reset = now + 3_600;
+        let tp_reset = now + 86_400;
+        let win = |used: u16, resets: u64, secs: u64| QuotaWindow {
+            used: BasisPoints(used),
+            resets_at_secs: Some(resets),
+            window_secs: secs,
+        };
+        // Gemini exhausted (with METER_LIMIT readiness), 3p open.
+        let gemini_full = AccountRecord {
+            id: AccountId("antigravity:a".into()),
+            label: "a".into(),
+            provider: ProviderKind::Antigravity,
+            host_id: None,
+            pinned_host: None,
+            config_dir: None,
+            readiness: AccountReadiness::Limited {
+                resets_at_secs: Some(gemini_reset),
+                reason: METER_LIMIT.into(),
+            },
+            usage: Some(UsageSnapshot {
+                observed_at_secs: now,
+                five_hour: Some(win(10_000, gemini_reset, 18_000)),
+                weekly: Some(win(5_000, gemini_reset, 604_800)),
+                groups: vec![
+                    QuotaGroup {
+                        name: "gemini".into(),
+                        models: vec!["Gemini Neon".into()],
+                        five_hour: Some(win(10_000, gemini_reset, 18_000)),
+                        weekly: Some(win(5_000, gemini_reset, 604_800)),
+                    },
+                    QuotaGroup {
+                        name: "3p".into(),
+                        models: vec!["Claude Opus 5.5".into(), "Claude Sonnet 5.5".into()],
+                        five_hour: Some(win(0, tp_reset, 18_000)),
+                        weekly: Some(win(100, tp_reset, 604_800)),
+                    },
+                ],
+                earned_reset_available: false,
+            }),
+            facets: Default::default(),
+            active_sessions: 0,
+            active_frontier_sessions: 0,
+            supports_images: true,
+        };
+        assert_eq!(
+            room(&gemini_full, Family::Neon, now),
+            Room::UsedUp {
+                until: Some(gemini_reset)
+            }
+        );
+        assert_eq!(
+            room(&gemini_full, Family::AntigravityOpus, now),
+            Room::Ready
+        );
+        assert_eq!(
+            room(&gemini_full, Family::AntigravitySonnet, now),
+            Room::Ready
+        );
+
+        // Gemini open, 3p exhausted.
+        let mut tp_full = gemini_full;
+        tp_full.readiness = AccountReadiness::Ready;
+        let usage = tp_full.usage.as_mut().unwrap();
+        usage.five_hour.as_mut().unwrap().used = BasisPoints(2_000);
+        usage.groups[0].five_hour.as_mut().unwrap().used = BasisPoints(2_000);
+        usage.groups[1].weekly.as_mut().unwrap().used = BasisPoints::FULL;
+        assert_eq!(room(&tp_full, Family::Neon, now), Room::Ready);
+        assert_eq!(
+            room(&tp_full, Family::AntigravityOpus, now),
+            Room::UsedUp {
+                until: Some(tp_reset)
+            }
+        );
+        assert_eq!(
+            room(&tp_full, Family::AntigravitySonnet, now),
+            Room::UsedUp {
+                until: Some(tp_reset)
+            }
         );
     }
 

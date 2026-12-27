@@ -133,9 +133,14 @@ fn who(choice: &Choice, home: &Home, cx: &Cx, wait: Tone) -> Vec<Token> {
             return vec![Token::new(Tone::Low, "unavailable")];
         };
         // Another login with room doesn't help, because the person chose this one.
+        let own_pool = forecast::own_pool_room(login, family);
         let why = match login.state {
             LoginState::SignedOut => Some((Tone::Low, "signed out")),
             LoginState::OnHold { .. } => Some((wait, "on hold")),
+            LoginState::Empty if own_pool == Some(true) => None,
+            LoginState::Ready | LoginState::Unknown if own_pool == Some(false) => {
+                Some((wait, "no room"))
+            }
             LoginState::Empty | LoginState::Kept => Some((wait, "no room")),
             _ => None,
         };
