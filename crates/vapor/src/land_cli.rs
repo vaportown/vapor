@@ -14,8 +14,8 @@ use vapor_core::forge::{
     FORGE_COVERAGE_MATRIX, canonical_change_request_url, parse_change_request_url,
 };
 use vapor_core::landing::{
-    LANDING_PREFERENCES, MERGE_QUEUE_WARNING, landing_repository_url, valid_base_ref, valid_repo,
-    valid_sha,
+    FAILED_WATCH, LANDING_PREFERENCES, MERGE_QUEUE_WARNING, landing_repository_url, valid_base_ref,
+    valid_repo, valid_sha,
 };
 use vapor_proto::MergeMethod;
 
@@ -643,6 +643,17 @@ fn cancelled(left: &Value, merging: bool) -> String {
 /// registered all the same, and the second line says to watch the checks.
 fn registered(reply: &Value) -> String {
     let landing = &reply["landing"];
+    if landing["phase"] == "failed" {
+        let commit = landing["head_sha"]
+            .as_str()
+            .filter(|sha| valid_sha(sha))
+            .map(|sha| format!(" at {}", &sha[..7]))
+            .unwrap_or_default();
+        return format!(
+            "Last poll{commit}  {}\n{FAILED_WATCH} Check the latest commit, jobs, and merge status on GitHub.",
+            line(landing)
+        );
+    }
     let url = terminal_safe(landing["url"].as_str().unwrap_or("the pull request"));
     let forge = parse_change_request_url(&url, None)
         .ok()
@@ -1344,6 +1355,27 @@ mod tests {
             "send the local token"
         );
         assert_eq!(reason(" plain text\n"), "plain text");
+    }
+
+    #[test]
+    fn joining_a_failed_watch_never_promises_a_merge_or_tells_the_agent_to_stop() {
+        for merge in [true, false] {
+            let reply = json!({"created": false, "landing": {
+                "url": "https://github.com/o/r/pull/7", "phase":"failed", "merge":merge,
+                "detail":"checks passed after a failure", "checks_passed": 2, "checks_total": 2,
+                "head_sha": "a".repeat(40),
+                "repo":"o/r", "pr":7
+            }});
+            let text = registered(&reply);
+            assert!(
+                !text.contains("End your turn")
+                    && !text.contains("queues a merge")
+                    && !text.contains("queues the merge"),
+                "{text}"
+            );
+            assert!(text.contains("checks passed after a failure") && text.contains("new commit"));
+            assert!(text.contains("aaaaaaa") && text.contains("Last poll"));
+        }
     }
 
     #[test]
