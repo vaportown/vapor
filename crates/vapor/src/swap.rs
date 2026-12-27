@@ -23379,10 +23379,10 @@ esac
         let (mut rep, _tx, _, _) = idle_handoff_client();
         rep.provider = ProviderKind::Codex;
         rep.account = codex_account("codex:b", "Codex B", dir.path(), false);
-        rep.opening_history = Some(Instant::now());
+        rep.opening_history = Some((0, rep.enters_written.get()));
 
         // Split side-pane Codex layout with a prior usage limit in Main history.
-        rep.screen = VtScreen::new(24, 150);
+        rep.screen = VtScreen::new(24, 150, 0);
         let split_rows = [
             "  Main                                                                    │  Side thread",
             "                                                                          │",
@@ -23406,7 +23406,7 @@ esac
         );
 
         // Idle wrapped session title footer at 24x80 with a prior usage limit in history.
-        rep.screen = VtScreen::new(24, 80);
+        rep.screen = VtScreen::new(24, 80, 0);
         let wrapped_rows = [
             "■ You've hit your usage limit. Upgrade to Pro, visit https://chatgpt.com",
             "  to purchase more credits or try again at 3:00 PM.",
