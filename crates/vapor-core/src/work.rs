@@ -9,7 +9,7 @@ use vapor_proto::{
     field::{valid_id, valid_topic},
     verification::Requirement,
     views::valid_text,
-    work::{Card, Dependency, Edit, Record, Review, Subject, Target},
+    work::{Card, Dependency, Edit, Goal, Record, Review, Subject, Target},
 };
 
 /// The person's authority never follows from a string supplied with an edit.
@@ -53,6 +53,24 @@ pub fn subject_id(id: &str) -> Result<(), String> {
     )
 }
 
+pub fn lookup(value: &str) -> Result<(), String> {
+    if valid_sha(value) {
+        Ok(())
+    } else if value.starts_with("https://") {
+        change_url(value)
+    } else {
+        key(value)
+    }
+}
+
+fn change_url(url: &str) -> Result<(), String> {
+    text(url, 1024)?;
+    check(
+        parse_change_request_url(url, None).is_ok_and(|p| p.url == url),
+        "Use the exact HTTPS URL of the watched pull request.",
+    )
+}
+
 fn key(value: &str) -> Result<(), String> {
     check(
         valid_topic(value),
@@ -82,11 +100,7 @@ pub fn validate(edit: &Edit) -> Result<(), String> {
             subject_id(reviewer)?;
             check(valid_sha(head), "Use a full lowercase commit ID.")?;
             if let Some(url) = url {
-                text(url, 1024)?;
-                check(
-                    parse_change_request_url(url, None).is_ok_and(|p| p.url == *url),
-                    "Use the exact HTTPS URL of the watched pull request.",
-                )?;
+                change_url(url)?;
             }
             Ok(())
         }
@@ -139,6 +153,13 @@ pub fn blockers(record: &Record) -> Vec<String> {
             _ => {}
         }
     }
+    match (&record.until, &record.target) {
+        (Some(_), None) => reasons.push("Assign a commit for independent review.".into()),
+        (Some(Goal::Checks | Goal::Merged), Some(target)) if target.url.is_none() => {
+            reasons.push("Attach the tracked pull request for this commit.".into())
+        }
+        _ => {}
+    }
     if let Some(reason) = &record.wait {
         reasons.push(format!("Waiting · {reason}"));
     }
@@ -146,7 +167,7 @@ pub fn blockers(record: &Record) -> Vec<String> {
 }
 
 pub fn card(record: &Record, reasons: &[String]) -> Card {
-    let status = if record.cancelled {
+    let mut status = if record.cancelled {
         "Cancelled".into()
     } else if let Some(result) = &record.result {
         format!("Result · {result}")
@@ -156,6 +177,12 @@ pub fn card(record: &Record, reasons: &[String]) -> Card {
             .cloned()
             .unwrap_or_else(|| "In progress".into())
     };
+    if record.open()
+        && let Some(goal) = &record.until
+    {
+        status.push_str(" · Goal · ");
+        status.push_str(goal.label());
+    }
     Card {
         id: record.id,
         owner: record.owner.clone(),
@@ -207,6 +234,10 @@ pub fn update(
                 !matches!(actor, Actor::Session(id) if id == reviewer)
                     && record.owner != Subject::Session(reviewer.clone()),
                 "Choose another session to review this commit.",
+            )?;
+            check(
+                !matches!(record.until, Some(Goal::Checks | Goal::Merged)) || url.is_some(),
+                "Give the URL of the tracked pull request for this request.",
             )?;
             if let Some(old) = &record.target {
                 check(
@@ -327,7 +358,8 @@ pub fn update(
             )?;
             check(
                 person
-                    || (record.hold.is_none()
+                    || (record.until.is_none()
+                        && record.hold.is_none()
                         && record.checks.is_empty()
                         && record.target.is_none()
                         && record.dependencies.is_empty()),

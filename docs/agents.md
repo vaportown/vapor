@@ -13,6 +13,8 @@ Suppose a test prints a line that begins with `Vapor:`. The primer tells the age
 
 An agent can [read the project board](field.md) with `vapor field find --file src/upload.rs`. A decision can explain why a test waits. It grants no permission to edit the file or run a command from a note.
 
+For an ordinary question, the agent can answer directly. For a review, a wait, or a handoff, the primer in Vapor 0.8.14 points the agent to [`vapor work`](work.md). The agent can pick up a request in a session or a mission. A review covers one commit. If the reply to a push goes missing, the next agent can see that it needs to check the remote before trying again.
+
 ## When Vapor asks an agent to continue
 
 [Continue incomplete turns](settings.md) lets Vapor retry after an error or a usage limit. A model can also check a finished answer for work the agent missed. A follow-up asks the agent to finish your request without granting any new permission.

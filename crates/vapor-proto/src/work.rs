@@ -32,12 +32,27 @@ pub struct Request {
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
     List,
+    Find {
+        key: String,
+        folder: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<u64>,
+    },
+    Stats {
+        folder: String,
+        days: u16,
+    },
+    Share {
+        id: u64,
+    },
     Show {
         id: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         before: Option<u64>,
     },
     Start {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<Goal>,
         key: String,
         title: String,
         next: String,
@@ -120,7 +135,30 @@ pub struct Dependency {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Goal {
+    Reviewed,
+    Checks,
+    Merged,
+}
+
+impl Goal {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Reviewed => "Reviewed draft",
+            Self::Checks => "Passing pull request checks",
+            Self::Merged => "Confirmed merge",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Record {
+    /// The result of a merge, distinct from the head that underwent review.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<Goal>,
     pub id: u64,
     pub key: String,
     pub revision: u64,
@@ -150,6 +188,8 @@ impl Record {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Report {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delivery: Vec<String>,
     pub record: Record,
     pub card: Card,
     pub blockers: Vec<String>,
@@ -165,6 +205,21 @@ pub struct Event {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Flow {
+    pub days: u16,
+    pub open: u64,
+    pub oldest_seconds: u64,
+    pub waiting_review: u64,
+    pub pending: u64,
+    pub finished: u64,
+    pub cancelled: u64,
+    pub changes_requested: u64,
+    pub mean_finish_seconds: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Reply {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow: Option<Flow>,
     pub items: Vec<Report>,
 }

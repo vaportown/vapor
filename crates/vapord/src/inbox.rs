@@ -576,6 +576,15 @@ impl DaemonState {
             mode => mode,
         };
         let uncounted = crate::missions::uncounted(self, &db, wrapper_session);
+        let assignments = if !uncounted
+            && can_deliver(MessageDeliveryMode::MainTurn, readiness, supports_btw)
+                != DeliveryDecision::Defer
+            && db.work_waiting().unwrap_or(false)
+        {
+            crate::work::delivery::offers(self, &db, wrapper_session)
+        } else {
+            Vec::new()
+        };
         let claimed = db
             .inbox_claim_message(wrapper_session, Self::now_secs(), |waiting, landing| {
                 // A queue and its wrappers can both outlive an upgrade. Older
@@ -586,6 +595,9 @@ impl DaemonState {
                 for row in waiting {
                     // A mission that may be at its limit gives no more work, and neither
                     // does a check that failed.
+                    if row.source == "work" && !assignments.contains(&row.id) {
+                        continue;
+                    }
                     let held = uncounted
                         && [
                             "mission",

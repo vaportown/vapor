@@ -63,6 +63,7 @@ fn arb_pr() -> impl Strategy<Value = PrView> {
             |(state, draft, sha, label, auto_merge, in_merge_queue, conflicting, review)| PrView {
                 state,
                 draft,
+                merge_commit: (state == PrState::Merged).then(|| "d".repeat(40)),
                 head_sha: SHAS[sha].to_owned(),
                 labels: label.into_iter().map(str::to_owned).collect(),
                 auto_merge,

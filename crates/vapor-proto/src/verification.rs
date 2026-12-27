@@ -96,6 +96,10 @@ pub enum Action {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Report {
+    /// Fingerprint of the inspected directory. A diagnostic must match it
+    /// without allocating an attempt on the shared board.
+    #[serde(default)]
+    pub worktree: String,
     pub revision: String,
     pub clean: bool,
     pub checks: Vec<Finding>,

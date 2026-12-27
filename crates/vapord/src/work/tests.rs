@@ -18,13 +18,13 @@ use vapor_proto::{
 };
 use vapor_store::missions::NewMission;
 
-struct Fixture {
+pub(super) struct Fixture {
     dir: tempfile::TempDir,
-    state: DaemonState,
+    pub(super) state: DaemonState,
 }
 
 impl Fixture {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let state = DaemonState::new(
             RoutingPolicy::default(),
@@ -35,7 +35,12 @@ impl Fixture {
         Self { dir, state }
     }
 
-    fn session(&self, id: &str, folder: &str, mission: Option<&str>) -> (String, String) {
+    pub(super) fn session(
+        &self,
+        id: &str,
+        folder: &str,
+        mission: Option<&str>,
+    ) -> (String, String) {
         let path = self.dir.path().join(folder);
         std::fs::create_dir_all(&path).unwrap();
         let mut t = task(id);
@@ -50,7 +55,7 @@ impl Fixture {
         self.state.tokens().issue(id, "report").unwrap().unwrap()
     }
 
-    async fn send(&self, who: &str, body: Value, expected: StatusCode) -> Value {
+    pub(super) async fn send(&self, who: &str, body: Value, expected: StatusCode) -> Value {
         let req = Request::post(ROUTE)
             .header("content-type", "application/json")
             .header("authorization", format!("Bearer {who}"))
@@ -73,10 +78,10 @@ impl Fixture {
     }
 }
 
-fn change(revision: u64, edit: Value) -> Value {
+pub(super) fn change(revision: u64, edit: Value) -> Value {
     json!({"action":{"change":{"id":1,"revision":revision,"edit":edit}}})
 }
-fn start() -> Value {
+pub(super) fn start() -> Value {
     json!({"action":{"start":{"key":"upload","title":"Retry once","next":"Private owner note"}}})
 }
 
@@ -194,4 +199,73 @@ async fn one_off_to_mission_preserves_the_hold_and_retires_the_previous_owner() 
         .await;
     assert!(!db.mission_has_open_work(&m.id).unwrap());
     assert!(cards(&f.state).is_empty());
+}
+
+// [work.request] A stale or absent required replay must not disappear on the
+// fast path. Rendering this card cannot require a Git process.
+#[tokio::test]
+async fn summary_carries_a_missing_replay_instead_of_suggesting_a_finish() {
+    let f = Fixture::new();
+    let (_, writer) = f.session("writer", "app", None);
+    f.send(&writer, start(), OK).await;
+    let db = f.state.vapor_store().unwrap();
+    db.work_change(
+        1,
+        1,
+        "person",
+        &Edit::Require {
+            checks: vec!["upload.retry".into()],
+        },
+        11,
+        None,
+        None,
+        |record| {
+            record.checks.push(vapor_proto::verification::Requirement {
+                id: "upload.retry".into(),
+                digest: "a".repeat(64),
+            });
+            Ok(())
+        },
+    )
+    .unwrap();
+    let status = cards(&f.state)[0].status.clone();
+    assert!(status.contains("upload.retry"), "{status}");
+    let list = f.send(&writer, json!({"action":"list"}), OK).await;
+    assert_eq!(list["items"][0]["card"]["status"], status);
+}
+
+// [work.request] Folder arguments cannot redirect a session to another
+// project. Scope filters are applied before paging through past results.
+#[tokio::test]
+async fn project_history_and_export_respect_the_actor_and_folder() {
+    let f = Fixture::new();
+    let (_, writer) = f.session("writer", "app", None);
+    let (_, peer) = f.session("peer", "app", None);
+    let folder = f.dir.path().join("app").display().to_string();
+    let request = |verb: &str| json!({"action":{(verb):{"folder":folder,"days":7}}});
+    let lookup = json!({"action":{"find":{"folder":folder,"key":"upload"}}});
+    f.send(&writer, start(), OK).await;
+    let share = json!({"action":{"share":{"id":1}}});
+    for who in [&writer, &peer] {
+        f.send(who, request("stats"), NO).await;
+        f.send(who, share.clone(), NO).await;
+    }
+    f.send("person", share, OK).await;
+    f.send(&writer, change(1, json!({"finish":{"result":"OK"}})), OK)
+        .await;
+    assert_eq!(
+        f.send("person", request("stats"), OK).await["flow"]["finished"],
+        1
+    );
+    for who in [&writer[..], "person"] {
+        assert_eq!(
+            f.send(who, lookup.clone(), OK).await["items"][0]["record"]["result"],
+            "OK"
+        );
+    }
+    assert_eq!(f.send(&peer, lookup, OK).await["items"], json!([]));
+    assert_eq!(
+        f.send(&writer, json!({"action":"list"}), OK).await["items"],
+        json!([])
+    );
 }

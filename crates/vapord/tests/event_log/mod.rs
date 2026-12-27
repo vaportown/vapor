@@ -653,8 +653,9 @@ impl vapor_store::WaitClock for Stepping {
     }
 
     fn pause(&self, step: Duration) {
+        // The writer already holds the store. Yielding on every simulated
+        // tick can exhaust SQLite's wall-clock timeout before this deadline.
         *self.moved.lock().unwrap() += step;
-        std::thread::yield_now();
     }
 }
 

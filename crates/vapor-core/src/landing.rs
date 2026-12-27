@@ -179,6 +179,9 @@ pub struct PrView {
     pub draft: bool,
     /// The head commit. An empty one makes the poll count as a forge error.
     pub head_sha: String,
+    /// Resulting commit reported by the forge after a merge. It may differ from the head.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_commit: Option<String>,
     #[serde(default)]
     pub labels: Vec<String>,
     /// The forge already holds a queued merge for this pull request.
@@ -580,6 +583,8 @@ pub struct LandingState {
     /// could leave the queued commit in `head_sha`, so never infer this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merged_head: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_commit: Option<String>,
     /// When `head_sha` was first seen.
     #[serde(default)]
     pub sha_since: u64,
@@ -644,6 +649,7 @@ impl LandingState {
             created: now,
             head_sha: String::new(),
             merged_head: None,
+            merge_commit: None,
             sha_since: now,
             checks_passed: 0,
             checks_total: 0,
@@ -861,7 +867,12 @@ impl LandingState {
         self.checks_passed = clamp(checks.iter().filter(|c| c.bucket == Bucket::Pass).count());
 
         match pr.state {
-            PrState::Merged => return self.merged(checks, now, out),
+            PrState::Merged => {
+                if self.merged_head.is_none() && self.merged_at.is_none() {
+                    self.merge_commit = pr.merge_commit.filter(|sha| valid_sha(sha));
+                }
+                return self.merged(checks, now, out);
+            }
             PrState::Closed if self.phase != LandingPhase::Advisory => {
                 return self.finish(LandingPhase::Abandoned, "closed without merging", out);
             }
@@ -1435,6 +1446,13 @@ pub fn verify_step(
     if matches!(after.phase, Merged | Advisory) && !after.notified.contains(MERGED_KEY) {
         return Err("a merged landing sent no merged message".into());
     }
+    if after.merge_commit != before.merge_commit
+        && !matches!(seen,Observation::Poll{pr,..} if before.merge_commit.is_none()
+            && pr.state==PrState::Merged && after.merge_commit==pr.merge_commit
+            && after.merged_head.as_deref()==Some(pr.head_sha.as_str()))
+    {
+        return Err("a merge commit must come from the same observation as the merged head".into());
+    }
     if after.merged_head != before.merged_head {
         let observed = match seen {
             Observation::Poll { pr, .. } if pr.state == PrState::Merged => &pr.head_sha,
@@ -1497,6 +1515,7 @@ mod tests {
         PrView {
             state: PrState::Open,
             draft: false,
+            merge_commit: None,
             head_sha: sha.into(),
             labels: Vec::new(),
             auto_merge: false,

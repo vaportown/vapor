@@ -316,8 +316,8 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "grid",
-        description: "Queue builds with Vapor Grid on macOS",
-        subcommands: &["status", "hosts", "jobs", "files", "run"],
+        description: "Queue commands with Vapor Grid",
+        subcommands: &["status", "hosts", "jobs", "check", "files", "run"],
         flags: &["--mem", "--lane", "--verify-only", "-h", "--help"],
     },
     CommandSpec {
@@ -426,10 +426,19 @@ pub const COMMANDS: &[CommandSpec] = &[
         name: "work",
         description: "Follow a request in a session or mission",
         subcommands: &[
-            "list", "show", "start", "progress", "wait", "target", "review", "rely", "require",
-            "hold", "release", "transfer", "pending", "resolve", "finish", "cancel",
+            "list", "show", "find", "stats", "share", "start", "progress", "wait", "target",
+            "review", "rely", "require", "hold", "release", "transfer", "pending", "resolve",
+            "finish", "cancel",
         ],
-        flags: &["--session", "--mission", "--json", "--none", "-h", "--help"],
+        flags: &[
+            "--session",
+            "--mission",
+            "--until",
+            "--json",
+            "--none",
+            "-h",
+            "--help",
+        ],
     },
     FIELD,
     CommandSpec {

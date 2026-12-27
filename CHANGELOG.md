@@ -2,12 +2,19 @@
 
 The [release page](https://github.com/vaportown/vapor/releases) describes the versions before 0.8.0.
 
+## Unreleased
+
+- **Follow a request to a reviewed draft, passing checks, or a confirmed merge.** Choose a stopping point with `vapor work start --until`. [Find earlier requests, check the queue, or preview a handoff](docs/work.md#choose-a-stopping-point) from a project folder. A review assignment or transfer to an eligible session queues a notice.
+- **Try a check without replacing another result.** Use [`vapor field replay` with `--diagnostic`](docs/field.md#try-a-check-without-replacing-the-result). Field shows how many open requests rely on a decision or require a check. File reservations keep the `work` command and JSON name.
+
 ## 0.8.15 (prerelease)
 
 - **Answer a client question in Needs you.** Choose a reply or type one when Vapor can verify the prompt and its controls. Choose Show question to reveal a queued Codex question. When a layout is unfamiliar, Vapor can show the original wording without sending keys.
 - **Spot possible questions in a reply.** Vapor highlights lines on this machine without a download. The optional Muse Glimmer reader uses a local model that is already running. Neither reader sends an answer.
 
-## 0.8.14 (prerelease)
+## 0.8.14
+
+- **Keep a review through a handoff.** [Track a request](docs/work.md) with `vapor work` in a session or a mission. A review applies to one commit. A transfer preserves the next step, required checks, and any action whose outcome needs confirmation.
 
 - **Check Node tests by their source names.** Field matches hashes and backslashes in test names against the Node TAP report. [Review and replay affected checks](docs/field.md#add-a-check-to-another-project) to refresh their pins.
 - **See when a monitor key refers to different work.** `vapor monitor add` reports the requested and active targets and leaves the active monitor in place. Timers count time spent waiting for earlier polls when checking their deadline.
