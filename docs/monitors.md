@@ -2,7 +2,7 @@
 
 Client-side timers, background shells, and in-session loops stop when a coding session switches logins, moves to another client at a usage limit, or restarts its wrapper. With `vapor monitor`, `vapord` stores the watch in local SQLite against your `VAPOR_SESSION_ID`. It polls GitHub Actions runs without calling a model and delivers a `Vapor:` wake prompt to whichever login or client runs your session next.
 
-Requires Vapor 0.8.13 or later with `vapord` running. GitHub Actions watches also require an authenticated GitHub CLI (`gh`) where `vapord` can find it.
+Use the [terminal installer](../README.md#install-by-hand) for the CLI and service. Keep `vapord` running. GitHub Actions watches also require an authenticated GitHub CLI (`gh`) where `vapord` can find it.
 
 ## Watch a GitHub Actions workflow run
 
@@ -68,7 +68,7 @@ Every subcommand accepts `--json` for machine-readable output. Pass `--all` to `
 
 ## Choose the right watch
 
-If you need to remember why a build matters, [track a request](work.md) in Vapor 0.8.14. A recorded wait keeps the next step visible. To wake a session when the build finishes, add a monitor in that session. Transferring a request leaves the monitor with the original session.
+If you need to remember why a build matters, [track a request](work.md). A recorded wait keeps the next step visible. To wake a session when the build finishes, add a monitor in that session. Transferring a request leaves the monitor with the original session.
 
 | Tool | Best for | Better than `vapor monitor` at |
 | --- | --- | --- |

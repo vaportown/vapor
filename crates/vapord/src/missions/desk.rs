@@ -404,11 +404,6 @@ impl Desk {
                 // [missions.turn] Re-evaluate on every write retry, on restart,
                 // and when a worker leaves after the manager answered.
                 let mission = &mut known.managed.mission;
-                if (known.manager.expired(clock.now) || known.manager.plan.notify_only)
-                    && mission.checks.is_some()
-                {
-                    self.state.mission_memory().show_checks(mission);
-                }
                 let completing = claims_done || (mission.done && mission.status == Status::Active);
                 if completing && self.db()?.mission_has_open_work(id)? {
                     // [work.request] Use the same delayed retry as a missing
@@ -439,10 +434,26 @@ impl Desk {
                         clock.now,
                     );
                 }
-                let Some(step) = rule(known.view(clock)) else {
-                    return Ok(None);
-                };
-                self.store(&known, step, clock).map(Some)
+                let mut step = rule(known.view(clock));
+                // [missions.stop] A report can outlive the screen cache.
+                // Sample Field once when the rule emits it, never on a pending poll.
+                if !completing
+                    && known.managed.mission.checks.is_some()
+                    && step.as_ref().is_some_and(|s| {
+                        s.notices
+                            .iter()
+                            .any(|n| n.key == vapor_proto::missions::PROGRESS_REPORT)
+                    })
+                {
+                    self.state.mission_memory().refresh_checks(
+                        &self.state,
+                        &self.db()?,
+                        &mut known.managed.mission,
+                        clock.now,
+                    );
+                    step = rule(known.view(clock));
+                }
+                step.map(|next| self.store(&known, next, clock)).transpose()
             });
             match stored {
                 Ok(None) => return false,

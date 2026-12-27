@@ -552,7 +552,6 @@ async fn headroom(
         fuel,
         account.provider,
         &route.model,
-        crate::trail::pricing::Catalog::for_binary(&path),
     )
     .await?;
     let now = DaemonState::now_secs();
@@ -1844,6 +1843,9 @@ case "$1" in
     forecast)
         test "$7" = claude-sonnet-5-5
         echo '{"account":"login","has_reference_price":true}' ;;
+    price-references)
+        test "$2 $3" = "--provider anthropic"
+        echo '["claude-sonnet-5-5"]' ;;
     helper-receipt)
         case "$(cat)" in
             *'"model":"claude-sonnet-5-6"'*) echo '{"microfuel":null,"reason":"unpriced_call"}' ;;
@@ -1861,7 +1863,6 @@ esac
         4.0,
         ProviderKind::Claude,
         "claude-sonnet-5-6",
-        crate::trail::pricing::Catalog::Legacy(None),
     )
     .await
     .unwrap();

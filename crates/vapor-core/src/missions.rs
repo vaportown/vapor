@@ -102,14 +102,13 @@ const CARRY_ON: &str = "This session ended in the middle of its work, and Vapor 
      pending approvals alone. Confirm the assignment is current, then carry on.";
 
 /// What the program remembers about a mission. The store keeps it as JSON.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct Manager {
     pub plan: vapor_proto::missions::Plan,
     pub pace: pacing::Pace,
     pub wake: wake::Wake,
     /// Recent questions and redacted answers, scoped to the brief and folder.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub decisions: Vec<recovery::Decision>,
     /// The first turn imported older manager answers within this brief.
     pub history_loaded: bool,
@@ -129,11 +128,9 @@ pub struct Manager {
     /// End of the log at the last start, even if that turn was interrupted.
     pub started_through: u64,
     /// Entries a successful turn read beyond a gap in the log.
-    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub read_ahead: BTreeSet<u64>,
     /// Results of retired scheduled workers. Show them at the next review
     /// without starting a review when the worker leaves the record.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub scheduled_results: Vec<u64>,
     /// The manager's status while the screen explains the hourly wait.
     pub before_hourly_wait: Option<String>,
@@ -162,6 +159,61 @@ pub struct Manager {
     pub heard: u64,
     /// The sessions of an archived mission were told to close.
     pub archived: bool,
+}
+
+// The encoding of the turn counter depends on the plan. Stream both in one
+// pass, without building a second tree of the workers and their messages.
+// Destructure exhaustively so a new field must join the saved record.
+impl Serialize for Manager {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut row = serializer.serialize_map(None)?;
+        macro_rules! fields {
+            ($($name:ident),* $(,)?) => {{
+                let Self { turns, decisions, read_ahead, scheduled_results, $($name,)* } = self;
+                $(row.serialize_entry(stringify!($name), $name)?;)*
+                row.serialize_entry("turns", &self.plan.turns(*turns))?;
+                if !decisions.is_empty() {
+                    row.serialize_entry("decisions", decisions)?;
+                }
+                if !read_ahead.is_empty() {
+                    row.serialize_entry("read_ahead", read_ahead)?;
+                }
+                if !scheduled_results.is_empty() {
+                    row.serialize_entry("scheduled_results", scheduled_results)?;
+                }
+            }};
+        }
+        fields!(
+            plan,
+            pace,
+            wake,
+            history_loaded,
+            workers,
+            hired,
+            chat,
+            turn,
+            queued,
+            began,
+            started_through,
+            before_hourly_wait,
+            reserve_at,
+            repairs,
+            voided,
+            trouble,
+            look_at,
+            check_at,
+            done,
+            empty,
+            told,
+            group,
+            limit,
+            stop,
+            heard,
+            archived,
+        );
+        row.end()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -710,7 +762,8 @@ impl Manager {
         if !json.trim_start().starts_with('{') {
             return Err(WHY);
         }
-        serde_json::from_str(json).map_err(|_| WHY)
+        // Use the same decoder as SQLite's final admission check.
+        serde_json::from_slice(json.as_bytes()).map_err(|_| WHY)
     }
 
     /// For display only. Never write the fallback back to the store.
@@ -734,12 +787,7 @@ impl Manager {
     }
 
     pub fn json(&self) -> String {
-        if self.plan == vapor_proto::missions::Plan::default() {
-            return serde_json::to_string(self).expect("a manager is plain data");
-        }
-        let mut saved = serde_json::json!(self);
-        saved["turns"] = serde_json::json!(self.plan.turns(self.turns));
-        saved.to_string()
+        serde_json::to_string(self).expect("a manager is plain data")
     }
 
     /// A later decision can be context while an earlier report is still new.

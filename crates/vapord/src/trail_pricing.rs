@@ -4,10 +4,7 @@
 //! Trail owns rates and quotes. A model name alone can never authorize a call.
 use super::revisions::pipe;
 use serde_json::{Value, json};
-use std::{
-    io::{BufReader, Read},
-    path::{Path, PathBuf},
-};
+use std::path::Path;
 use tokio::process::Command;
 use vapor_providers::digest::Usage;
 
@@ -92,94 +89,12 @@ impl Counts {
     }
 }
 
-pub(crate) enum Catalog<'a> {
-    Legacy(Option<PathBuf>),
-    Trail(&'a Path),
-}
-
-impl<'a> Catalog<'a> {
-    pub(crate) fn for_binary(bin: &'a Path) -> Self {
-        let name = bin
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or_default();
-        if matches!(
-            name.strip_suffix(".exe").unwrap_or(name),
-            "vapor-trail-0.6.17" | "vapor-trail-0.6.18"
-        ) {
-            Self::Legacy(cache_path())
-        } else {
-            Self::Trail(bin)
-        }
-    }
-
-    pub(crate) async fn models(self, provider: &'static str) -> Option<Vec<String>> {
-        match self {
-            Self::Legacy(cache) => crate::blocking::run(move || legacy_models(cache, provider))
-                .await
-                .ok(),
-            Self::Trail(path) => {
-                let mut cmd = Command::new(path);
-                cmd.args(["price-references", "--provider", provider]);
-                let bytes = pipe(cmd, None, 4 * 1024 * 1024).await?;
-                serde_json::from_slice(&bytes).ok()
-            }
-        }
-    }
-}
-
-// Trail 0.6.17 and 0.6.18 expose individual forecasts but no catalog command. These are
-// the summary releases in their shared data/rates.json. Only Trail supplies the rates.
-const BUNDLED: &[&str] = &[
-    "claude-sonnet-4-6",
-    "claude-sonnet-5",
-    "claude-sonnet-5-5",
-    "gpt-5.6-terra",
-    "gpt-6.1-terra",
-    "gemini-4-hydrogen",
-];
-
-// Trail can learn additional releases between updates. Its cache only gives
-// us names to ask about. A stale or malformed entry cannot authorize a call.
-fn cache_path() -> Option<PathBuf> {
-    if cfg!(test)
-        || ["VAPOR_TRAIL_NO_CACHE", "TRAIL_PARITY_HARNESS"]
-            .iter()
-            .any(|key| std::env::var_os(key).is_some_and(|v| v == "1"))
-    {
-        return None;
-    }
-    let dir = |key: &str| {
-        std::env::var_os(key)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    };
-    if let Some(path) = dir("VAPOR_TRAIL_RATES_CACHE") {
-        return match path.strip_prefix("~") {
-            Ok(rest) => Some(dir("HOME")?.join(rest)),
-            Err(_) => Some(path),
-        };
-    }
-    let root = dir("XDG_CACHE_HOME").or_else(|| dir("HOME").map(|home| home.join(".cache")))?;
-    Some(root.join("vapor-trail/rates.json"))
-}
-
-fn legacy_models(cache: Option<PathBuf>, provider: &str) -> Vec<String> {
-    let data: Option<Value> = cache.and_then(|path| {
-        let file = vapor_os::private_file::open_regular(&path).ok()?;
-        serde_json::from_reader(BufReader::new(file.take(4 * 1024 * 1024))).ok()
-    });
-    let cached = data
-        .as_ref()
-        .and_then(|v| v["providers"][provider].as_object())
-        .into_iter()
-        .flat_map(|models| models.keys().map(String::as_str));
-    BUNDLED
-        .iter()
-        .copied()
-        .chain(cached)
-        .map(str::to_owned)
-        .collect()
+/// Names are candidates only. Ask for a receipt before selecting a price.
+pub(crate) async fn price_references(path: &Path, provider: &str) -> Option<Vec<String>> {
+    let mut cmd = Command::new(path);
+    cmd.args(["price-references", "--provider", provider]);
+    let bytes = pipe(cmd, None, 4 * 1024 * 1024).await?;
+    serde_json::from_slice(&bytes).ok()
 }
 
 #[cfg(test)]
@@ -228,19 +143,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn releases_without_the_catalog_command_use_the_cache_adapter() {
-        for suffix in ["", ".exe"] {
-            for (version, legacy) in [("0.6.17", true), ("0.6.18", true), ("0.6.19", false)] {
-                let name = format!("vapor-trail-{version}{suffix}");
-                assert_eq!(
-                    matches!(Catalog::for_binary(Path::new(&name)), Catalog::Legacy(_)),
-                    legacy
-                );
-            }
-        }
-    }
-
     #[tokio::test]
     async fn broken_catalog_output_cannot_fall_back_to_other_rates() {
         let dir = tempfile::tempdir().unwrap();
@@ -254,9 +156,9 @@ echo '["one","two"]'
             0o700,
         );
         assert_eq!(
-            Catalog::for_binary(&bin).models("openai").await.unwrap(),
+            price_references(&bin, "openai").await.unwrap(),
             ["one", "two"]
         );
-        assert!(Catalog::for_binary(&bin).models("google").await.is_none());
+        assert!(price_references(&bin, "google").await.is_none());
     }
 }

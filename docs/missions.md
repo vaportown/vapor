@@ -1,6 +1,6 @@
 # Follow a mission
 
-You or an agent in a regular Vapor session can start a mission from the project folder. The mission can keep using your logins after the session ends. This command requires a build of both `vapor` and `vapord` that supports `mission create`. In 0.8.4 and earlier, start from the Vapor screen.
+You or an agent in a regular Vapor session can start a mission from the project folder. The mission can keep using your logins after the session ends. This command requires a build of both `vapor` and `vapord` that supports `mission create`.
 
 ```sh
 vapor mission list
@@ -9,7 +9,7 @@ vapor mission create "Check the tutorial examples and report failures." --json
 
 Use the returned `id` with `vapor mission show` to check progress. If the reply is lost, repeat the command from the same session. Vapor returns the same mission for the same brief, folder, and key. To start a separate copy, add `--key second`. Use `--folder PATH` to choose another folder or `-` to read a brief from standard input.
 
-You can [track a review in a single session](work.md) with Vapor 0.8.14. Start a mission when you need a manager to choose the next step after you leave. Creating the mission leaves the request with its session until you [transfer it](work.md#change-who-follows-up).
+You can [track a review in a single session](work.md). Start a mission when you need a manager to choose the next step after you leave. Creating the mission leaves the request with its session until you [transfer it](work.md#change-who-follows-up).
 
 The log records which session started the mission. You and its own chat can change it. The session that started it cannot change its settings, and mission workers and chats cannot start another mission. The chat and manager read the full brief, so keep credentials out of it. Vapor rejects an agent's brief if it detects a possible secret.
 
@@ -32,7 +32,7 @@ Use a [monitor](monitors.md) to wake an open session for a timer or a GitHub Act
 vapor mission create "Check the examples on a branch. Fix failing tests there. Report results and leave merging to me." --every 6h --judge --for 5d --preview
 ```
 
-The preview prints the folder, brief, schedule, and stop conditions. Check access to the project, test command, and services before you leave. Specify what the workers can change, what they should leave alone, how to check the outcome, and which problems need your attention. Keep credentials out of the brief. Remove `--preview` to start.
+The preview opens the folder, reads any required check definitions, and prints the brief, schedule, and stop conditions. It flags a deadline before the first wake and lists any checks that need a person. For a GitHub run, it prints a read-only command to test access. Check access to the project, test command, and services before you leave. Specify what the workers can change, what they should leave alone, how to check the outcome, and which problems need your attention. Keep credentials out of the brief. Remove `--preview` to start.
 
 | What you want | What to use | Who decides |
 | --- | --- | --- |
@@ -52,13 +52,15 @@ vapor mission create "Compare the two parsers on our test corpus. Record failure
 
 At the deadline Vapor stops issuing assignments and posts the last status, worker count, and required check status. Running turns can finish. A report makes no claim that the work passed. With `--until-done`, the mission can finish earlier. Choose `--until` only when you want a decision about extending an unfinished mission at the bound.
 
-Inspect `plan` and `progress` with `vapor mission show ID --json`. Look at `progress.wake.reason`, `progress.look_at`, `progress.retry_at`, and `progress.pace` to see why work started or what it is waiting for. Use `--log 12` to read the last twelve entries.
+Inspect `plan` and `progress` with `vapor mission show ID --json`. The next scheduler check is `check_at`. Read `progress.wake.reason` for the last wake, `progress.look_at` for the manager’s next review, `progress.retry_at` for a manager retry, and `progress.worker_retries` for failed workers. Read `progress.pace` for the forecast, reservations, allowance, and reason for a delay. Use `--log 12` to read the last twelve entries.
 
 From your terminal, `vapor mission edit ID --replace-plan --for 2d` replaces all judgment, GitHub, report, and pacing options with a two-day window. Repeat any of those options you want to keep. The schedule and hard limit have separate controls. Use `--every off` to remove a schedule. Resume a paused mission after replacing an expired window.
 
+Before installing an older version, pause missions with these options or intervals longer than eight days. Older services can deliver queued messages or start an early review without observing the new conditions.
+
 ## Find unfinished work with Vapor Shepherd
 
-Suppose you close a Rex pane after an agent edits a file. To find the checkout, run a sweep from the project folder. [Vapor 0.8.13](https://github.com/vaportown/vapor/releases/tag/v0.8.13) includes the sweep and setup switch. Use it with projects you trust. In that release, Git can run configured helpers during a sweep.
+Suppose you close a Rex pane after an agent edits a file. To find the checkout, run a sweep from the project folder. Use a project you trust.
 
 ```sh
 vapor shepherd sweep --dir .
@@ -66,7 +68,7 @@ vapor shepherd sweep --dir .
 
 Look for `closed_in_rex_with_work`. The report names the session, folder, and signs of unfinished work. If another live session shares that checkout, Shepherd leaves those changes out of the closed session’s report. To inspect a known checkout directly, run `git status --short` there.
 
-A [source build](../README.md#build-from-source) of both the CLI and the service disables Git file monitors and clean filters during inspection. It reports when it reaches the worktree limit.
+Shepherd disables Git file monitors and clean filters during inspection. It reports when it reaches the worktree limit.
 
 A sweep uses local records and Git. It starts no agent, reopens no pane, and changes no branch. Run `vapor shepherd sweep --json` for the whole computer. Check `unknowns` and `summary.truncated` before relying on an empty list. For example, while Rex is disconnected, Shepherd can’t tell which panes are missing. Check changes inside Git submodules separately.
 
@@ -74,7 +76,7 @@ By default, Shepherd looks back seven days for ended sessions and uses 30 minute
 
 ### Choose scheduled health checks
 
-Setup selects **Run Vapor Shepherd**. Turn it off before choosing **Keep these** if you only want manual sweeps. In 0.8.13, `vapor settings shepherd off` pauses a saved mission. If you have no mission yet, the command doesn’t save your choice.
+Setup selects **Run Vapor Shepherd**. Turn it off before choosing **Keep these** if you only want manual sweeps. If you run `vapor settings shepherd off` before setup, Vapor saves that choice.
 
 The default mission queues a low-effort worker when you confirm and every two hours after that. It checks Vapor, login health, disk space, and unfinished work, then writes to the mission log. The worker and manager use your login allowance.
 
@@ -199,7 +201,7 @@ When you allow or deny a permission request, Vapor logs your choice. The choice 
 - After three failed manager turns in a row, you can choose **Try again now** or **Pause the mission** in **Needs you**. If you leave the question open, the workers carry on, and the manager tries again after an hour.
 - After a restart of Vapor, Rex, or the computer, the mission goes on from its log. Sessions that went away with Rex open again.
 - If Vapor can't read a mission's saved records, the list shows why. Open workers keep their folders. Vapor checks again on each pass and alerts you in **Needs you** after ten minutes. When it can read the records again, the alert clears and the mission follows its previous schedule. A mission you paused stays paused.
-- If Vapor can't read missions from a previous version, managers and new workers wait. Open sessions stay open. Vapor retries after a minute. After two failures, **Needs you** shows one notice until the import succeeds or you dismiss it.
+- If Vapor can't import saved missions, managers and new workers wait. Open sessions stay open. Vapor retries after a minute. After two failures, **Needs you** shows one notice until the import succeeds or you dismiss it.
 
 If you close the chat, Vapor archives the mission a minute later. If you close the whole Missions group in Rex, its missions pause, and **Needs you** asks whether to resume them.
 

@@ -1,6 +1,6 @@
 # Keep a review through a handoff
 
-Keep a reviewer’s finding with the commit it tested. In [Vapor 0.8.14](https://github.com/vaportown/vapor/releases/tag/v0.8.14), ask your agent in a session or a [mission](missions.md).
+Keep a reviewer’s finding with the commit it tested. Ask your agent in a session or a [mission](missions.md).
 
 > Fix the upload retry. Have another session test two timeouts after one successful upload. Use Vapor to track the review. Stop at a reviewed draft.
 
@@ -53,7 +53,7 @@ In a test project, have the agent [start a request](../crates/vapor/src/guide.md
 vapor work start upload.retry "Prevent duplicate uploads" "Try a lost reply"
 ```
 
-The agent runs `vapor work target` with the request number, revision, full commit ID, and another running session’s task ID. In 0.8.14, have it [message the reviewer](session-messaging-and-pr-shepherd.md) with the number.
+The agent runs `vapor work target` with the request number, revision, full commit ID, and another running session’s task ID. If `vapor work show` omits delivery status, have the agent [message the reviewer](session-messaging-and-pr-shepherd.md) with the number.
 
 Only the assigned session can answer with `vapor work review`. After a push, have the agent target the new commit for another review. To replace the reviewer or change the watched URL, run `vapor work target` yourself with the updated values.
 

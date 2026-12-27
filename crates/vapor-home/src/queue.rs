@@ -215,7 +215,7 @@ fn is(need: &Need, version: &(String, String)) -> bool {
     (&need.id, &need.seen) == (&version.0, &version.1)
 }
 
-fn version(need: &Need) -> (String, String) {
+pub(crate) fn version(need: &Need) -> (String, String) {
     (need.id.clone(), need.seen.clone())
 }
 

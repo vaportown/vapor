@@ -3803,6 +3803,38 @@ fn restarted_mission_rejects_done_without_its_required_replay() {
     assert!(bed.asks().is_none());
 }
 
+// [missions.stop] [missions.turn] The report can precede the first screen refresh.
+#[test]
+fn a_deadline_samples_required_checks_before_the_first_sweep() {
+    use vapor_proto::missions::{Edit, Plan};
+    let mut bed = Bed::new();
+    let id = bed.start("Uploads");
+    let edit = Edit {
+        plan: Some(Plan {
+            report_at: Some(bed.now() + 60),
+            ..Plan::default()
+        }),
+        require_checks: Some(vec!["upload".into()]),
+        ..Edit::default()
+    };
+    let pins = [vapor_proto::verification::Requirement {
+        id: "upload".into(),
+        digest: "a".repeat(64),
+    }];
+    bed.db()
+        .edit_mission_checks(&bed.mission(&id).0, &edit, &pins, bed.now())
+        .unwrap();
+    bed.restart();
+    *lock(&bed.stand.now) += 60;
+    bed.desk.look(bed.clock()).unwrap();
+    let (mission, manager) = bed.mission(&id);
+    assert_eq!(mission.status, Status::Paused);
+    assert!(!mission.done);
+    assert_eq!(manager.turns, 0);
+    assert!(mission.status_line.contains("Required checks (upload)"));
+    assert!(!mission.status_line.contains("Waiting for Field results."));
+}
+
 // [missions.turn] The runner reply is synthetic. Git, the pinned definition,
 // the Field record, the mission manager, and both daemon starts are local.
 #[test]
@@ -3896,6 +3928,34 @@ fn a_mission_requires_the_latest_field_pass_across_a_restart() {
         manager.stop.outcome,
         Some(vapor_core::missions::StopOutcome::Finished)
     );
+
+    // [missions.stop] A later report must not copy a cached pass after
+    // the worktree changes, even before the next display refresh.
+    let watch = bed.start("Report uploads");
+    let report = Edit {
+        plan: Some(vapor_proto::missions::Plan {
+            report_at: Some(bed.now() + 1),
+            ..Default::default()
+        }),
+        ..edit
+    };
+    let mut saved = bed
+        .db()
+        .edit_mission_checks(&bed.mission(&watch).0, &report, &pins, bed.now())
+        .unwrap();
+    let state = &bed.desk.state;
+    let pass = state
+        .mission_memory()
+        .refresh_checks(state, &bed.db(), &mut saved, bed.now());
+    assert!(pass.is_some());
+    std::fs::write(app.join("upload.test.mjs"), "// Removed the test.").unwrap();
+    *lock(&bed.stand.now) += 1;
+    bed.desk.look(bed.clock()).unwrap();
+    let (paused, _) = bed.mission(&watch);
+    assert_eq!(paused.status, Status::Paused);
+    assert!(!paused.done);
+    assert!(paused.status_line.contains("project changes"));
+    assert!(!paused.status_line.contains("Required checks passed"));
 }
 
 // [work.request]

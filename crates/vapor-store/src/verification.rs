@@ -6,9 +6,12 @@
 
 use crate::{
     VaporStore,
-    sqlite_ffi::{SqlVal, SqliteConn},
+    sqlite_ffi::{SqlRow, SqlVal, SqliteConn},
 };
-use vapor_proto::verification::{Attempt, CheckOutcome, Requirement};
+use vapor_proto::{
+    verification::{Attempt, CheckOutcome, Requirement},
+    work::Record,
+};
 
 #[derive(Clone, Debug, Default)]
 pub struct Fence {
@@ -37,28 +40,86 @@ fn history(
          FROM field_attempts WHERE project=?1 AND topic=?2 ORDER BY number DESC LIMIT ?3",
         &[project.into(), topic.into(), count.into()],
     )?;
-    rows.into_iter()
-        .map(|row| {
-            Ok(Attempt {
-                number: row.get_u64(0),
-                revision: row.get_string(1),
-                clean: row.get_u64(2) != 0,
-                digest: row.get_string(3),
-                decision: (row.get_u64(4) != 0).then(|| row.get_u64(4)),
-                author: row.get_opt_string(5),
-                started: row.get_u64(6),
-                finished: (row.get_u64(7) != 0).then(|| row.get_u64(7)),
-                outcome: match row.text(8) {
-                    "passed" => CheckOutcome::Passed,
-                    "failed" => CheckOutcome::Failed,
-                    "incomplete" => CheckOutcome::Incomplete,
-                    _ => return Err("Unknown Field outcome.".into()),
-                },
-                failed_case: row.get_opt_string(9),
-                worktree: row.get_string(10),
+    rows.iter().map(decode_attempt).collect()
+}
+
+fn decode_attempt(row: &SqlRow) -> Result<Attempt, String> {
+    Ok(Attempt {
+        number: row.get_u64(0),
+        revision: row.get_string(1),
+        clean: row.get_u64(2) != 0,
+        digest: row.get_string(3),
+        decision: (row.get_u64(4) != 0).then(|| row.get_u64(4)),
+        author: row.get_opt_string(5),
+        started: row.get_u64(6),
+        finished: (row.get_u64(7) != 0).then(|| row.get_u64(7)),
+        outcome: match row.text(8) {
+            "passed" => CheckOutcome::Passed,
+            "failed" => CheckOutcome::Failed,
+            "incomplete" => CheckOutcome::Incomplete,
+            _ => return Err("Unknown Field outcome.".into()),
+        },
+        failed_case: row.get_opt_string(9),
+        worktree: row.get_string(10),
+    })
+}
+
+// A pin's digest and reviewed head can differ between requests, even when
+// they share the same latest replay. Compare them separately for each card.
+pub(crate) struct WorkEvidence(Vec<SqlRow>);
+
+impl WorkEvidence {
+    pub(crate) fn load(conn: &SqliteConn, records: &[Record]) -> Result<Self, String> {
+        let keys: Vec<_> = records
+            .iter()
+            .filter(|r| r.open())
+            .flat_map(|r| {
+                r.checks
+                    .iter()
+                    .map(move |pin| (r.project.as_str(), pin.id.as_str()))
             })
-        })
-        .collect()
+            .collect();
+        if keys.is_empty() {
+            return Ok(Self(Vec::new()));
+        }
+        // Seek once per (project, topic) in field_attempt_order. A newer
+        // unfinished replay supersedes an older pass, even across worktrees.
+        let rows = conn.query_cached(
+            "WITH pins(project,topic) AS (
+                 SELECT DISTINCT json_extract(value,'$[0]'),json_extract(value,'$[1]')
+                 FROM json_each(?1))
+             SELECT a.number,a.revision,a.clean,a.digest,a.decision,a.author,a.started,
+                    a.finished,a.outcome,a.failed_case,a.worktree,a.project,a.topic,d.id
+             FROM pins p
+             JOIN field_attempts a ON a.number=(
+                 SELECT number FROM field_attempts
+                 WHERE project=p.project AND topic=p.topic
+                 ORDER BY number DESC LIMIT 1)
+             LEFT JOIN field_entries d ON d.project=a.project AND d.topic=a.topic
+                 AND d.kind='decision' AND d.ended IS NULL
+             ORDER BY a.project,a.topic",
+            &[serde_json::to_string(&keys)
+                .map_err(|e| e.to_string())?
+                .into()],
+        )?;
+        Ok(Self(rows))
+    }
+
+    pub(crate) fn hint(&self, record: &Record) -> Result<(), String> {
+        let head = record.target.as_ref().map(|t| t.head.as_str());
+        for pin in &record.checks {
+            let key = (record.project.as_str(), pin.id.as_str());
+            let row = self
+                .0
+                .binary_search_by(|row| (row.text(11), row.text(12)).cmp(&key))
+                .ok()
+                .map(|i| &self.0[i]);
+            let attempt = row.map(decode_attempt).transpose()?;
+            let current = row.and_then(|r| r.get_opt_i64(13)).map(|id| id as u64);
+            check_attempt(attempt.as_ref(), current, pin, head, None)?;
+        }
+        Ok(())
+    }
 }
 
 // A summary can rule out a replay from the database alone. Only the finish
@@ -71,14 +132,28 @@ fn check_latest(
     number: Option<u64>,
 ) -> Result<(), String> {
     let rows = history(conn, project, &pin.id, 1)?;
-    let why = match rows.first() {
+    check_attempt(
+        rows.first(),
+        decision(conn, project, &pin.id)?,
+        pin,
+        head,
+        number,
+    )
+}
+
+fn check_attempt(
+    latest: Option<&Attempt>,
+    current: Option<u64>,
+    pin: &Requirement,
+    head: Option<&str>,
+    number: Option<u64>,
+) -> Result<(), String> {
+    let why = match latest {
         None => "is missing",
         Some(a) if number.is_some_and(|n| n != a.number) => "changed during verification",
         Some(a) if a.digest != pin.digest => "uses a different test definition",
         Some(a) if head.is_some_and(|sha| sha != a.revision) => "ran on another commit",
-        Some(a) if a.decision != decision(conn, project, &pin.id)? => {
-            "predates the current decision"
-        }
+        Some(a) if a.decision != current => "predates the current decision",
         Some(a) if !a.clean => "ran with uncommitted changes",
         Some(a) if a.finished.is_none() || a.outcome == CheckOutcome::Incomplete => "is incomplete",
         Some(a) if a.outcome == CheckOutcome::Failed => "failed",

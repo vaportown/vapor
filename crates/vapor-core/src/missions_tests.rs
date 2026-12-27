@@ -2875,6 +2875,25 @@ fn a_manager_must_be_an_object_with_readable_workers() {
     assert_eq!(manager.turns, 4);
 }
 
+// [missions.start-once] Every serializer must prevent a rollback from losing a plan.
+#[test]
+fn all_manager_snapshots_mark_a_plan_and_preserve_the_turn() {
+    let mut bed = Bed::checked();
+    bed.hire();
+    let manager = &mut bed.manager;
+    manager.turns = u64::MAX;
+    manager.read_ahead.insert(5);
+    manager.scheduled_results.push(9);
+    for target in [None, Some(80)] {
+        manager.plan.target = target;
+        let snapshot = serde_json::to_value(&*manager).unwrap();
+        let expected = serde_json::to_value(manager.plan.turns(manager.turns)).unwrap();
+        assert_eq!(snapshot["turns"], expected);
+        assert_eq!(Manager::decode(&manager.json()).unwrap(), *manager);
+        assert_eq!(Manager::decode(&snapshot.to_string()).unwrap(), *manager);
+    }
+}
+
 #[test]
 fn old_workers_leave_the_record() {
     let mut bed = Bed::checked();

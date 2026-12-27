@@ -549,6 +549,8 @@ pub struct Plan {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Launch {
+    /// A retry shifts a relative first tick. An explicit --next must match.
+    pub relative_start: bool,
     pub plan: Plan,
     pub schedule: Option<Schedule>,
     pub limit: Option<u32>,

@@ -19,14 +19,14 @@ const DAY: u64 = 86_400;
 const IMPORT_WARNING: &str = "missions/import";
 /// The manager may rest this long. It takes a later check for the mistake of a wrong clock.
 const LATEST: u64 = 7 * DAY;
-const IMPORT_NOTE: &str = "Entries above were written for the old version.";
+const LEGACY_IMPORT_NOTE: &str = "Entries above were written for the old version.";
 const NO_DATE: &str = "It had no next date, so it is paused until you resume it.";
-const FORUM: &str = "Its brief names Vapor Forum, which is gone. Change the brief in its chat. \
+const FORUM: &str = "Its brief names Vapor Forum. Choose a place for reports in the mission chat. \
                      It is paused until you resume it.";
 const DISPUTED: &str = "Your devices have different answers to its question. Answer it again. \
                         It is paused until you resume it.";
-const SPARE: &str = "Vapor no longer checks for spare capacity, keeps your fuel reserve, or \
-                     waits for a reset within your time limit.";
+const SPARE: &str = "Vapor does not check for spare capacity, keep your fuel reserve, or \
+                     wait for a reset within your time limit.";
 
 #[derive(Deserialize)]
 struct Ledger {
@@ -127,7 +127,7 @@ fn prepare_imports(conn: &SqliteConn, now: Secs) -> Result<(), String> {
             "UPDATE _vapor_mission_imports SET imported=coalesce((
                 SELECT at FROM mission_log WHERE mission_id=_vapor_mission_imports.id
                 AND author='vapor' AND kind='note' AND text=?1 ORDER BY seq LIMIT 1),?2)",
-            &[IMPORT_NOTE.into(), now.into()],
+            &[LEGACY_IMPORT_NOTE.into(), now.into()],
         )?;
     }
     Ok(())
@@ -142,7 +142,7 @@ impl VaporStore {
                 host,
                 IMPORT_WARNING,
                 "Mission managers and new workers are waiting".into(),
-                "Vapor couldn't read missions from the previous version. Nothing is lost. \
+                "Vapor couldn't import saved missions. Nothing is lost. \
                  Open sessions stay open. Vapor will keep trying once a minute."
                     .into(),
                 now,
@@ -287,20 +287,20 @@ fn reconcile(
         return note(
             conn,
             id,
-            "Ended in the previous version of Vapor. Archived.",
+            "Vapor archived the imported mission because it ended.",
             now,
         );
     }
     let change = if old["status"].is_null() {
-        "Vapor couldn't read the previous version's mission record."
+        "Vapor couldn't read the imported mission record."
     } else if row.text(4).is_empty() {
         "Vapor can't tell whether this mission changed since its first import."
     } else if edited {
-        "The brief changed in the previous version of Vapor. This version kept its own brief."
+        "The imported mission brief changed. Vapor kept the brief you have here."
     } else if old["status"] == "active" {
-        "The mission resumed in the previous version of Vapor."
+        "The imported mission resumed."
     } else {
-        "The mission changed in the previous version of Vapor and is paused there."
+        "The imported mission changed and is paused."
     };
     let mut reason = change.to_owned();
     if !old["brief"]["spare_capacity"].is_null() {
@@ -617,7 +617,7 @@ fn move_one(
         }
         vapor(text, now)?;
     }
-    let read_to = vapor(IMPORT_NOTE.into(), now)?;
+    let read_to = vapor("Vapor imported the entries above.".into(), now)?;
 
     if let Some(run) = working {
         let text = "A session was at work when Vapor was updated. It goes on as w1.".into();
@@ -1165,7 +1165,7 @@ mod tests {
         assert_eq!(after.mission.status, Status::Paused);
         let line = &after.mission.status_line;
         assert!(
-            line.contains("previous version") && !line.contains("brief changed"),
+            line.contains("imported mission") && !line.contains("brief changed"),
             "{line}"
         );
         let results: Vec<_> = after
@@ -1443,6 +1443,14 @@ mod tests {
                 serde_json::to_string(&end).unwrap().into(),
                 end.at.millis().into(),
             ],
+        );
+        // Exercise a stored marker independently of the note written on new imports.
+        sql(
+            &db,
+            "UPDATE mission_log SET text='Entries above were written for the old version.'
+             WHERE mission_id='news' AND author='vapor' AND kind='note'
+             AND text='Vapor imported the entries above.'",
+            &[],
         );
         // Earlier builds kept the import time only in the log. Recover it even
         // when a change during rollback also updates the saved revision.

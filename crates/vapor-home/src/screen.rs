@@ -138,6 +138,14 @@ struct Away {
     say_at: Option<u64>,
 }
 
+/// Only a snapshot can start a live queue. The first frame can come from disk.
+#[derive(PartialEq, Eq)]
+enum LiveNeeds {
+    Waiting,
+    Changed,
+    Reported,
+}
+
 /// A part, and the key of the lines that belong to one of its items.
 type Item = (Which, String);
 
@@ -235,6 +243,7 @@ pub struct Screen {
     board: bool,
     /// The Rex block that shows this screen.
     block: Option<String>,
+    live_needs: LiveNeeds,
     cols: u16,
     rows: u16,
     now: Secs,
@@ -349,6 +358,7 @@ impl Screen {
             alone: false,
             board: false,
             block,
+            live_needs: LiveNeeds::Waiting,
             cols: 80,
             rows: 24,
             now: 0,
@@ -453,6 +463,15 @@ impl Screen {
 
     pub(crate) const fn connected(&self) -> bool {
         self.away.is_none()
+    }
+
+    /// Take the last accepted queue once per frame, even if the list is out of view.
+    pub(crate) fn take_rex_needs(&mut self) -> Option<&[Need]> {
+        if self.block.is_none() || self.live_needs != LiveNeeds::Changed {
+            return None;
+        }
+        self.live_needs = LiveNeeds::Reported;
+        Some(&self.home.needs)
     }
 
     /// The person works in another window or pane, as far as the terminal says.
@@ -2589,6 +2608,7 @@ impl Screen {
     fn receive(&mut self, event: FromDaemon, ms: u64) {
         match event {
             FromDaemon::Offline { words, stuck } => {
+                self.live_needs = LiveNeeds::Waiting;
                 // [work.request] Only a live feed can say what to do next.
                 // Reconnecting starts with the whole screen.
                 self.home.work.clear();
@@ -2691,6 +2711,7 @@ impl Screen {
                 self.idle.cancel();
                 self.replies.disconnected();
                 self.home = *home;
+                self.live_needs = LiveNeeds::Changed;
                 self.known = true;
                 self.missed = false;
                 self.look.reset |= self.look.sent.take().is_some_and(|look| !look.is_empty());
@@ -2703,8 +2724,12 @@ impl Screen {
                 );
                 if let Some(needs) = &change.needs {
                     self.idle.observe(self.ms, &self.home.needs, needs);
+                    if self.live_needs != LiveNeeds::Waiting {
+                        self.live_needs = LiveNeeds::Changed;
+                    }
                 }
                 if self.home.apply(*change).is_err() {
+                    self.live_needs = LiveNeeds::Waiting;
                     self.idle.cancel();
                     self.replies.disconnected();
                     self.missed = true;

@@ -2168,6 +2168,47 @@ fn a_moved_destination_rejects_both_start_and_transfer() {
     assert_eq!(db.mission_record(&original.id).unwrap(), Some(moved));
 }
 
+// [missions.start-once] A deadline wakes the scheduler, not the manager.
+#[test]
+fn a_long_schedule_keeps_its_first_judgment_after_an_earlier_bound() {
+    let db = store();
+    let next = NOW + 30 * 86_400;
+    let bound = NOW + 20 * 86_400;
+    for report in [true, false] {
+        let new = NewMission {
+            key: format!("long-{report}"),
+            title: "Monthly review".into(),
+            brief: "Review uploads.".into(),
+            folder: "/src/vapor".into(),
+            by: Author::Person,
+            auto_stop: (!report).then_some(StopPolicy {
+                until: Some(bound),
+                max_checks: None,
+            }),
+        };
+        let launch = Launch {
+            schedule: Some(Schedule::Every {
+                secs: 30 * 86_400,
+                next,
+            }),
+            plan: Plan {
+                judge: true,
+                report_at: report.then_some(bound),
+                ..Plan::default()
+            },
+            ..Launch::default()
+        };
+        let (mission, _) = db
+            .create_mission_with_plan(&new, NOW, None, &[], Some(&launch))
+            .unwrap();
+        let saved = db.managed_mission(&mission.id).unwrap().unwrap();
+        let manager: serde_json::Value = serde_json::from_str(&saved.manager).unwrap();
+        assert_eq!(mission.check_at, Some(bound));
+        assert_eq!(manager["check_at"], bound);
+        assert_eq!(manager["look_at"], next);
+    }
+}
+
 // [missions.stop] A delayed scheduler must not extend the authorized window.
 #[test]
 fn a_queued_wake_at_the_report_deadline_does_not_need_a_scheduler_pass() {

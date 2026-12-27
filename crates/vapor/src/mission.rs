@@ -156,6 +156,7 @@ fn parse(
             let key = key.map(Into::into);
             let require_checks = requirements(&args)?;
             let launch = Launch {
+                relative_start: args.has("--every") && !args.has("--next"),
                 plan: mission_plan(&args, now)?,
                 schedule: schedule(&args, now)?,
                 limit: fuel_limit(&args)?.and_then(Limit::fuel),
@@ -172,10 +173,45 @@ fn parse(
                 if vapor_core::secrets::redact_secrets(&brief) != brief {
                     return Err("Remove possible secrets before previewing a mission.".into());
                 }
+                let mut review = Vec::<String>::new();
+                if !launch.plan.notify_only {
+                    review.extend([
+                        "Confirm the outcome and evidence.".into(),
+                        "Check access and allowed actions in the worker folder.".into(),
+                        "Decide what to skip, retry, report, or escalate.".into(),
+                    ]);
+                }
+                if let Some((repo, id)) = launch
+                    .plan
+                    .github_run
+                    .as_deref()
+                    .and_then(|r| r.split_once('#'))
+                {
+                    review.push(format!("Verify access with gh api repos/{repo}/actions/runs/{id} --hostname github.com --jq .status"));
+                }
+                if require_checks.is_some() {
+                    review.push(
+                        "Required checks need a replay by the person outside a session.".into(),
+                    );
+                }
+                let until = auto_stop.and_then(|p| p.until);
+                if until.is_some() || auto_stop.is_some_and(|p| p.max_checks.is_some()) {
+                    review.push("At the bound, an unfinished mission asks for an extension. Use --for for a report without a question.".into());
+                }
+                if let Some(Schedule::Every { next, .. }) = launch.schedule
+                    && launch
+                        .plan
+                        .report_at
+                        .into_iter()
+                        .chain(until)
+                        .any(|at| at <= next)
+                {
+                    review.push("The deadline falls on or before the first scheduled wake. Choose an earlier start to run work.".into());
+                }
                 let preview = serde_json::json!({
                     "brief": brief, "folder": folder, "launch": launch, "auto_stop": auto_stop,
                     "require_checks": require_checks, "key": key,
-                    "review": ["Confirm the outcome and evidence.", "Check access and allowed actions in the worker folder.", "Decide what to skip, retry, report, or escalate."],
+                    "review": review,
                 });
                 return Ok(Plan::Preview(
                     serde_json::to_string_pretty(&preview).map_err(|e| e.to_string())?,
@@ -300,7 +336,7 @@ fn parse(
         }
         old => {
             return Err(match instead(old) {
-                Some(instead) => format!("vapor mission {old} is gone. {instead}"),
+                Some(instead) => format!("Unknown command vapor mission {old}. {instead}"),
                 None => format!("Unknown command {old}. See vapor mission --help."),
             });
         }

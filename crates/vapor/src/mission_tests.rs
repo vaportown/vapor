@@ -375,7 +375,7 @@ fn each_command_from_before_names_what_replaces_it() {
         "request",
     ] {
         let error = plan(&[old, "--json-stdin"], "").unwrap_err();
-        assert!(error.starts_with(&format!("vapor mission {old} is gone. ")));
+        assert!(error.starts_with(&format!("Unknown command vapor mission {old}. ")));
         for named in error.split("vapor mission ").skip(2) {
             let verb = named.split([' ', '.']).next().unwrap();
             assert!(plan(&[verb, "x"], "").is_ok(), "{error}");
@@ -800,4 +800,23 @@ fn preview_validates_the_same_wakes_and_limits_as_start() {
         command.extend(bad);
         assert!(plan(&command, "").is_err(), "{bad:?}");
     }
+}
+
+// [missions.start-once] Catch unattended setup conflicts before consuming capacity.
+#[test]
+fn preview_calls_out_early_stops_and_dependencies_without_running_them() {
+    let preview = |flags: &[&str]| {
+        let mut args = vec!["create", "Check reports", "--preview"];
+        args.extend(flags);
+        let Plan::Preview(text) = plan(&args, "").unwrap() else {
+            panic!()
+        };
+        text
+    };
+    assert!(preview(&["--every", "30d", "--for", "5d"]).contains("first scheduled"));
+    assert!(!preview(&["--every", "1d", "--for", "5d"]).contains("first scheduled"));
+    assert!(preview(&["--until-done", "--until", "5d"]).contains("extension"));
+    let watch = preview(&["--github-run", "example/project#42", "--notify-only"]);
+    assert!(watch.contains("gh api repos/example/project/actions/runs/42"));
+    assert!(!watch.contains("worker folder"));
 }

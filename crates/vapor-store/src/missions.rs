@@ -1171,11 +1171,12 @@ impl VaporStore {
                     Some(Schedule::Every { secs, next }) => (Some(secs), Some(next)),
                     _ => (None, None),
                 };
-                let check = run_at.into_iter().chain(settings.plan.report_at)
-                    .chain(new.auto_stop.and_then(|p| p.until)).min();
-                let check = if run_at.is_some() { check.unwrap_or(first_check) }
-                    else { first_check.min(check.unwrap_or(first_check)) };
-                let saved = serde_json::json!({"turns": settings.plan.turns(0),"plan":settings.plan,"look_at":check,"check_at":check});
+                // [missions.start-once] An earlier bound wakes the scheduler
+                // without changing the manager's first scheduled review.
+                let look = run_at.unwrap_or(first_check);
+                let check = settings.plan.report_at.into_iter()
+                    .chain(new.auto_stop.and_then(|p| p.until)).fold(look, Secs::min);
+                let saved = serde_json::json!({"turns": settings.plan.turns(0),"plan":settings.plan,"look_at":look,"check_at":check});
                 conn.execute_cached(
                     "UPDATE missions SET manager=?2,check_at=?3,every_secs=?4,run_at=?5 WHERE id=?1",
                     &[id.as_str().into(), saved.to_string().into(), check.into(), or_null(every), or_null(run_at)],

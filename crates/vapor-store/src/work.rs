@@ -11,11 +11,11 @@ mod history;
 use crate::{
     VaporStore, missions,
     sqlite_ffi::{SqlRow, SqliteConn},
-    verification::{Fence, decision},
+    verification::{Fence, WorkEvidence, decision},
 };
 use vapor_proto::{
     LandingPhase,
-    work::{Edit, Event, Goal, Record, Subject},
+    work::{Dependency, Edit, Event, Goal, Record, Subject},
 };
 
 const STALE: &str = "The work changed. Read it again before editing.";
@@ -75,7 +75,24 @@ fn landing(
          WHERE host=?1 AND url=?2 AND cancel_requested IS NULL LIMIT 2",
         &[host.into(), url.into()],
     )?;
-    let [row] = rows.as_slice() else {
+    check_landing(
+        match rows.as_slice() {
+            [row] => Some(row),
+            _ => None,
+        },
+        url,
+        head,
+        merged,
+    )
+}
+
+fn check_landing(
+    row: Option<&SqlRow>,
+    url: &str,
+    head: &str,
+    merged: bool,
+) -> Result<Option<String>, String> {
+    let Some(row) = row else {
         return Err("Vapor needs a tracked pull request for this URL.".into());
     };
     let state: Landing = row
@@ -155,6 +172,23 @@ fn verify(
     Ok(None)
 }
 
+fn open_rows(conn: &SqliteConn, owner: Option<&Subject>) -> Result<Vec<SqlRow>, String> {
+    let reviewer = match owner {
+        Some(Subject::Session(id)) => Some(id.clone()),
+        _ => None,
+    };
+    conn.query_cached(
+        "SELECT state FROM work_records
+             WHERE open=1 AND (?1 IS NULL OR owner=?1 OR json_extract(state,'$.target.reviewer')=?2)
+             ORDER BY id",
+        &[owner.map(Subject::key).into(), reviewer.into()],
+    )
+}
+
+fn open_work(conn: &SqliteConn) -> Result<Vec<Record>, String> {
+    open_rows(conn, None)?.iter().map(record).collect()
+}
+
 impl VaporStore {
     pub fn work_fence(&self, work: &Record, fence: &Fence) -> Result<(), String> {
         self.read(|conn| conn.with_snapshot(|conn| fence.validate_work(conn, work)))
@@ -173,28 +207,16 @@ impl VaporStore {
     }
 
     pub fn work_landing_goal(&self, url: &str, head: &str, merged: bool) -> Result<(), String> {
-        let db = self.lock();
-        landing(&db.conn, &db.host, url, head, merged).map(|_| ())
+        self.read(|conn| landing(conn, &self.device.host, url, head, merged).map(|_| ()))
     }
 
     /// Creation order also holds after a clock correction. A session sees its
     /// own work and reviews assigned to that exact session.
     pub fn work_list(&self, owner: Option<&Subject>) -> Result<Vec<Record>, String> {
-        let reviewer = match owner {
-            Some(Subject::Session(id)) => Some(id.clone()),
-            _ => None,
-        };
-        self.read(|conn| {
-            conn.query_cached(
-                "SELECT state FROM work_records
-             WHERE open=1 AND (?1 IS NULL OR owner=?1 OR json_extract(state,'$.target.reviewer')=?2)
-             ORDER BY id",
-                &[owner.map(Subject::key).into(), reviewer.into()],
-            )
-        })?
-        .iter()
-        .map(record)
-        .collect()
+        self.read(|conn| open_rows(conn, owner))?
+            .iter()
+            .map(record)
+            .collect()
     }
 
     pub fn work_get(&self, id: u64) -> Result<Record, String> {
@@ -352,8 +374,7 @@ impl VaporStore {
         recipient: Option<&delivery::Recipient>,
         change: impl FnOnce(&mut Record) -> Result<(), String>,
     ) -> Result<Record, String> {
-        let db = self.lock();
-        let updated = db.conn.with_tx(|conn| {
+        self.write_tx(|conn| {
             let mut current = read(conn, id)?;
             let new = i64::try_from(revision)
                 .ok()
@@ -376,7 +397,7 @@ impl VaporStore {
                 return Err("This work has closed.".into());
             }
             if matches!(edit, Edit::Finish { .. }) {
-                current.merge_commit = verify(conn, &db.host, &current, fence)?;
+                current.merge_commit = verify(conn, &self.device.host, &current, fence)?;
             }
             if let Edit::Rely { topic, number } = edit
                 && decision(conn, &current.project, topic)? != Some(*number)
@@ -454,9 +475,172 @@ impl VaporStore {
                 }
             }
             Ok(current)
-        })?;
-        self.record_commit();
-        Ok(updated)
+        })
+    }
+}
+
+/// Current external blockers for a work record. The daemon controls which
+/// details a reviewer may see. Finishing work rechecks them in the write.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct WorkConditions {
+    pub changed: Vec<Dependency>,
+    /// Only a summary includes this hint. A pass still requires a worktree check.
+    pub evidence: Option<Result<(), String>>,
+    pub landing_error: Option<String>,
+}
+
+impl WorkConditions {
+    fn check(
+        record: &Record,
+        current: impl Fn(&Dependency) -> bool,
+        check_pr: impl FnOnce(&str, &str, bool) -> Result<(), String>,
+        evidence: Option<&WorkEvidence>,
+    ) -> Self {
+        if !record.open() {
+            return Self::default();
+        }
+        let changed = record
+            .dependencies
+            .iter()
+            .filter(|dep| !current(dep))
+            .cloned()
+            .collect();
+        let landing_error = record.target.as_ref().and_then(|target| {
+            check_pr(
+                target.url.as_deref()?,
+                &target.head,
+                record.until == Some(Goal::Merged),
+            )
+            .err()
+        });
+        Self {
+            changed,
+            evidence: evidence
+                .filter(|_| !record.checks.is_empty())
+                .map(|batch| batch.hint(record)),
+            landing_error,
+        }
+    }
+}
+
+struct WorkSnapshot {
+    records: Vec<Record>,
+    decisions: Vec<SqlRow>,
+    watches: Vec<SqlRow>,
+    evidence: WorkEvidence,
+}
+
+impl WorkSnapshot {
+    fn load(conn: &SqliteConn, host: &str, records: Vec<Record>) -> Result<Self, String> {
+        // Bind each set as one array to keep the SQL fixed and avoid SQLite's
+        // parameter limit when many work items refer to the same decision.
+        let numbers: Vec<_> = records
+            .iter()
+            .filter(|r| r.open())
+            .flat_map(|r| r.dependencies.iter().map(|dep| dep.number))
+            .collect();
+        let urls: Vec<_> = records
+            .iter()
+            .filter(|r| r.open())
+            .filter_map(|r| r.target.as_ref()?.url.as_deref())
+            .collect();
+        let decisions = if numbers.is_empty() {
+            Vec::new()
+        } else {
+            conn.query_cached(
+                "SELECT id,project,topic FROM field_entries
+                 WHERE kind='decision' AND ended IS NULL AND id IN (SELECT value FROM json_each(?1))
+                 ORDER BY id",
+                &[serde_json::to_string(&numbers)
+                    .map_err(|e| e.to_string())?
+                    .into()],
+            )?
+        };
+        // As in landing(), a missing or ambiguous URL cannot supply a receipt.
+        let watches = if urls.is_empty() {
+            Vec::new()
+        } else {
+            let urls = serde_json::to_string(&urls).map_err(|e| e.to_string())?;
+            conn.query_cached(
+                "SELECT repo,pr,phase,head_sha,state_json,url FROM landings
+                 WHERE host=?1 AND url IN (SELECT value FROM json_each(?2)) AND cancel_requested IS NULL
+                 GROUP BY url HAVING count(*)=1 ORDER BY url",
+                &[host.into(), urls.into()],
+            )?
+        };
+        Ok(Self {
+            evidence: WorkEvidence::load(conn, &records)?,
+            records,
+            decisions,
+            watches,
+        })
+    }
+
+    fn into_overview(self) -> Vec<(Record, WorkConditions)> {
+        // The queries return keys in numeric and binary string order.
+        // Search those rows directly instead of allocating two more indexes.
+        let decisions = self.decisions;
+        let watches = self.watches;
+        self.records
+            .into_iter()
+            .map(|record| {
+                let checks = WorkConditions::check(
+                    &record,
+                    |dep| {
+                        decisions
+                            .binary_search_by_key(&dep.number, |row| row.get_u64(0))
+                            .is_ok_and(|i| {
+                                decisions[i].text(1) == record.project
+                                    && decisions[i].text(2) == dep.topic
+                            })
+                    },
+                    |url, head, merged| {
+                        let row = watches
+                            .binary_search_by(|row| row.text(5).cmp(url))
+                            .ok()
+                            .map(|i| &watches[i]);
+                        check_landing(row, url, head, merged).map(|_| ())
+                    },
+                    Some(&self.evidence),
+                );
+                (record, checks)
+            })
+            .collect()
+    }
+}
+
+impl VaporStore {
+    pub fn work_conditions(&self, record: &Record) -> WorkConditions {
+        WorkConditions::check(
+            record,
+            |dep| self.work_decision(&record.project, &dep.topic) == Ok(Some(dep.number)),
+            |url, head, merged| self.work_landing_goal(url, head, merged),
+            None,
+        )
+    }
+
+    /// Read open work and its decisions and landings from one SQLite snapshot.
+    /// Decode the landing states after releasing the store lock.
+    pub fn work_overview(&self) -> Result<Vec<(Record, WorkConditions)>, String> {
+        let snapshot = self.work_snapshot(open_work)?;
+        Ok(snapshot.into_overview())
+    }
+
+    /// Resolve blockers for a selection already scoped by the daemon.
+    pub fn work_summaries(
+        &self,
+        records: Vec<Record>,
+    ) -> Result<Vec<(Record, WorkConditions)>, String> {
+        Ok(self.work_snapshot(|_| Ok(records))?.into_overview())
+    }
+
+    fn work_snapshot(
+        &self,
+        select: impl FnOnce(&SqliteConn) -> Result<Vec<Record>, String>,
+    ) -> Result<WorkSnapshot, String> {
+        self.read(|conn| {
+            conn.with_snapshot(|conn| WorkSnapshot::load(conn, &self.device.host, select(conn)?))
+        })
     }
 }
 

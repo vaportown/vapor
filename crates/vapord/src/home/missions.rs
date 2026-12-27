@@ -85,7 +85,7 @@ pub(crate) fn import(state: &DaemonState, db: &VaporStore, now: Secs) -> bool {
             true
         }
         Err(e) => {
-            eprintln!("vapord: the Missions from before 0.8 couldn't be moved: {e}");
+            eprintln!("vapord: couldn't import saved missions: {e}");
             false
         }
     }
@@ -428,15 +428,8 @@ impl Settings {
                 .pop()
                 .ok_or("Mission disappeared.")?;
             let prior = Manager::decode(&saved.manager)?.plan;
-            let Some(launch) = &self.launch else {
-                if prior != wire::Plan::default() {
-                    return Err(format!(
-                        "Mission {} has a plan. Inspect it with vapor mission show or choose a new --key.",
-                        mission.id
-                    ));
-                }
-                return self.checks_match(mission);
-            };
+            let default = wire::Launch::default();
+            let launch = self.launch.as_ref().unwrap_or(&default);
             let mut request = launch.plan.clone();
             // A relative duration shifts on a retry. Keep the earlier cutoff.
             if let (Some(old), Some(new)) = (prior.report_at, request.report_at)
@@ -448,10 +441,21 @@ impl Settings {
                 Some(wire::Schedule::Every { secs, .. }) => Some(secs),
                 _ => None,
             };
+            let changed_start = !launch.relative_start
+                && matches!(launch.schedule,
+                Some(wire::Schedule::Every { next, .. }) if mission.run_at != Some(next));
+            let mut policy = self.auto_stop;
+            if let (Some(orig), Some(requested)) = (mission.auto_stop, &mut policy)
+                && let (Some(old), Some(new)) = (orig.until, requested.until)
+                && old <= new
+            {
+                requested.until = Some(old);
+            }
             if request != prior
+                || changed_start
                 || mission.every_secs != every
                 || mission.limit != launch.limit
-                || self.auto_stop.is_some() != mission.auto_stop.is_some()
+                || policy != mission.auto_stop
             {
                 return Err(format!(
                     "Mission {} has a different plan. Inspect it with vapor mission show or choose a new --key.",

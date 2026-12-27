@@ -13,13 +13,13 @@ When you use `--wait` in a Vapor session, the command confirms receipt of the re
 
 Vapor stops watching an unmerged pull request after 24 hours, even while it waits for approval. It tells the watching sessions how to restart. Run `vapor land --no-merge <url>` to watch again. If you still have approval to merge the current commit, use `vapor land --merge <url>`.
 
-For GitHub Enterprise, use the full URL to start, upgrade, or cancel a watch. For example, `vapor land --no-merge https://git.example/team/api/pull/7` watches the Enterprise pull request. A number with `--repo team/api` selects GitHub.com. If the same repository and number are already active on another host, Vapor leaves that watch alone. Check `vapor land --list` for the Enterprise host. Version 0.7.85 omits the host when cancelling. If active watches match that repository and number on multiple hosts, use the current client and the full URL.
+For GitHub Enterprise, use the full URL to start, upgrade, or cancel a watch. For example, `vapor land --no-merge https://git.example/team/api/pull/7` watches the Enterprise pull request. A number with `--repo team/api` selects GitHub.com. If the same repository and number are already active on another host, Vapor leaves that watch alone. Check `vapor land --list` for the Enterprise host. When the same repository and number appear on multiple hosts, use the full URL to cancel the right watch.
 
-If you upgrade from 0.7.85 with a watch on another code host, Vapor ends that watch at startup and tells the session why. Check the original host for any queued merge. Vapor can no longer withdraw it.
+If a saved watch points to an unsupported host, Vapor ends the watch at startup. Check that host for a queued merge and cancel it there if needed.
 
 ## Merge after review
 
-In Vapor 0.8.14, a session or mission can [record an independent review](work.md#ask-for-an-independent-review) of one commit. That verdict stays in Vapor. It grants no permission to merge and does not submit a GitHub review. Check the head on GitHub before acting, especially after a push or a handoff.
+A session or mission can [record an independent review](work.md#ask-for-an-independent-review) of one commit. That verdict stays in Vapor. It grants no permission to merge and does not submit a GitHub review. Check the head on GitHub before acting, especially after a push or a handoff.
 
 On a new watch, `vapor land` requests a squash merge by default. Keep `--no-merge` until you have permission to merge and have reviewed the current commit. To upgrade that watch, run `vapor land --merge <url>` with the full HTTPS URL of the pull request.
 

@@ -110,15 +110,25 @@ impl<'a> View<'a> {
                 wake.reason = text.clone();
                 manager.look_at = Some(self.now);
                 if manager.plan.notify_only {
+                    work.step.status_line.clear();
                     work.pause_and_report(&text);
                 } else {
+                    work.step.status_line = text.clone();
                     work.line(Author::Vapor, EntryKind::Message, text, None);
                 }
             }
             result => {
-                if matches!(result, GithubRunObservation::Error(_)) {
+                if let GithubRunObservation::Error(why) = result {
                     wake.errors = wake.errors.saturating_add(1);
-                    wake.reason = "GitHub check failed. Vapor will retry.".into();
+                    // Never persist stderr from gh. Give the manager a local
+                    // diagnostic without echoing private run or account data.
+                    wake.reason = if why.starts_with("the gh command is not installed") {
+                        "Vapor cannot find gh. Install it on the computer running Vapor. Vapor will retry."
+                    } else if why.starts_with("gh did not answer within ") {
+                        "The GitHub check timed out. Vapor will retry."
+                    } else {
+                        "GitHub check failed. Check the run ID and gh access to the repository. Vapor will retry."
+                    }.into();
                 } else {
                     wake.errors = 0;
                     wake.reason = "Waiting for the GitHub run to finish.".into();
@@ -144,7 +154,12 @@ impl Work<'_> {
         }
         manager.wake.reported_at = Some(self.view.now);
         let active = manager.workers.iter().filter(|w| !w.ended()).count();
-        let status = redact_secrets(&self.step.status_line)
+        let summary = if manager.awaiting_run() {
+            "The workflow outcome is unknown."
+        } else {
+            &self.step.status_line
+        };
+        let status = redact_secrets(summary)
             .chars()
             .take(700)
             .collect::<String>();

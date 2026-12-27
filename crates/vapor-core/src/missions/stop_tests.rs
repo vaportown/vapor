@@ -832,3 +832,45 @@ fn a_planned_manager_refuses_an_unaware_reader() {
     assert!(serde_json::from_str::<Earlier>(&manager.json()).is_err());
     assert_eq!(Manager::decode(&manager.json()).unwrap(), manager);
 }
+
+// [missions.stop]
+#[test]
+fn a_completed_watch_replaces_the_earlier_poll_status() {
+    use crate::monitors::GithubRunObservation::{Error, Poll};
+    for earlier in [
+        Error("poll failure".into()),
+        Poll {
+            status: "in_progress".into(),
+            conclusion: None,
+        },
+    ] {
+        let mut bed = Bed::new(StopPolicy::default());
+        bed.mission.auto_stop = None;
+        let run = "demo/test#17";
+        bed.manager.plan.github_run = Some(run.into());
+        bed.manager.plan.notify_only = true;
+        let step = bed.view().observed(bed.mission.revision, run, &earlier);
+        bed.apply_step(step);
+        if matches!(earlier, Error(_)) {
+            let wake = &bed.manager.wake;
+            assert!(wake.reason.contains("access"));
+            assert!(!wake.reason.contains("poll failure"));
+            assert_eq!(wake.poll_at, bed.now + 120);
+        }
+        bed.wait(120);
+        let done = Poll {
+            status: "completed".into(),
+            conclusion: Some("success".into()),
+        };
+        let step = bed.view().observed(bed.mission.revision, run, &done);
+        bed.apply_step(step);
+        assert_eq!(bed.notices.len(), 1);
+        let message = &bed.notices[0].body;
+        assert!(
+            message.contains("success")
+                && !message.contains("Waiting")
+                && !message.contains("retry")
+        );
+        assert!(bed.asks.is_empty());
+    }
+}

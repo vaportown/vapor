@@ -1887,6 +1887,7 @@ async fn a_plan_is_atomic_and_a_retry_cannot_extend_the_deadline() {
     let (_home, state) = state();
     let now = DaemonState::now_secs();
     let launch = Launch {
+        relative_start: true,
         plan: Plan {
             target: Some(240),
             judge: true,
@@ -1967,4 +1968,50 @@ async fn a_notification_only_start_never_opens_a_chat_or_reuses_a_different_trig
             .len(),
         1
     );
+}
+
+// [missions.start-once]
+#[tokio::test]
+async fn planned_retries_cannot_silently_ignore_a_stricter_bound_or_changed_anchor() {
+    let (_home, state) = state();
+    let now = DaemonState::now_secs();
+    let create = |checks: u32, deadline: u64, delay: u64| Request::CreatePlanned {
+        brief: "Report a finding.".into(),
+        folder: folder(&state),
+        key: None,
+        auto_stop: Some(StopPolicy {
+            max_checks: Some(checks),
+            until: Some(now + deadline),
+        }),
+        require_checks: vec![],
+        launch: wire::Launch {
+            schedule: Some(Schedule::Every {
+                secs: 3600,
+                next: now + delay,
+            }),
+            ..Default::default()
+        },
+    };
+    assert!(!refused(
+        &ask(&state, "person", &create(100, 7200, 3600)).await
+    ));
+    for changed in [
+        Request::Create {
+            brief: "Report a finding.".into(),
+            folder: folder(&state),
+            key: None,
+            auto_stop: Some(StopPolicy {
+                max_checks: Some(1),
+                until: Some(now + 7200),
+            }),
+        },
+        create(1, 7200, 3600),
+        create(100, 6000, 3600),
+        create(100, 7200, 3300),
+    ] {
+        assert!(refused(&ask(&state, "person", &changed).await));
+    }
+    assert!(!refused(
+        &ask(&state, "person", &create(100, 7201, 3600)).await
+    ));
 }
