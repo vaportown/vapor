@@ -407,6 +407,52 @@ async fn an_opening_that_nobody_wants_any_more_is_never_sent() {
     assert_eq!(opened.unwrap(), Opened::Pane { group, block });
 }
 
+// [sessions.by-hand] [missions.start-once] A typed command may leave no
+// task at all. A worker can get a new pane before the old one closes.
+#[tokio::test]
+async fn sweep_panes_remembers_an_unanswered_open_and_forgets_absent_blocks() {
+    let fake = FakeRex::new();
+    let state = fake.daemon();
+    let _rex = fake.serve(groups(), willing);
+    until(&state, Rex::Connected).await;
+    // The script reports creation before the reply. Interrupt that sequence
+    // and give a new daemon only what reached disk.
+    for (block, group) in [("b-1", "s-1"), ("b-2", "s-2"), ("gone", "s-1")] {
+        let msg = json!({"session_pane":{"block":block,"group":group}});
+        heard(
+            &state,
+            serde_json::from_value(msg).unwrap(),
+            &mut Ended::default(),
+        );
+    }
+    let later = fake.after_restart();
+    let state = later.daemon();
+    let rex = later.serve(groups(), |ask| {
+        let mut reply = willing(ask)?;
+        // The next layout confirms closure.
+        reply["layout"] = json!({"groups":[{"id":"s-1","tabs":[tab("w-2","b-2")]}]});
+        Some(reply)
+    });
+    until(&state, Rex::Connected).await;
+    state.sweep_panes(0).await;
+    assert!(list(&rex).is_empty());
+    let at = DaemonState::now_secs() + KEEP_ERROR_SECS;
+    state.sweep_panes(at).await;
+    let asked = list(&rex);
+    assert_eq!(runs(&asked), ["close"]);
+    assert_eq!(
+        asked[0]["block"], "b-1",
+        "the moved and unrelated panes stay"
+    );
+    assert_eq!(asked[0]["ended_only"], true);
+    reported(&state, || layout(&state).unwrap().pane("b-1").is_none()).await;
+    state.sweep_panes(at).await;
+    assert_eq!(list(&rex).len(), 1);
+    let marks = Marks::read(&marks_file(&state.effective_home_dir()));
+    assert_eq!(marks.session_panes.len(), 1);
+    assert!(marks.session_panes.contains_key("b-2"));
+}
+
 // [sessions.rex-untouched]
 #[tokio::test]
 async fn vapor_makes_one_group_and_finds_it_again_by_its_id() {
@@ -744,6 +790,10 @@ fn a_late_or_busy_review_leaves_the_rex_connection_alone() {
     let other = link.send(JUMP, "focus", json!({})).unwrap();
     assert!(matches!(
         link.send(JUMP, "review", json!({})),
+        Err(Miss::Unsent)
+    ));
+    assert!(matches!(
+        link.send(JUMP, "close", json!({"ended_only": true})),
         Err(Miss::Unsent)
     ));
     assert_eq!(link.now().waiting.len(), 1);

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 import AppKit
+import Sparkle
 import Foundation
 
 public enum PopoverSizePreset: String, CaseIterable, Sendable {
@@ -39,6 +40,8 @@ public enum PopoverSizePreset: String, CaseIterable, Sendable {
 
 /// One header, terminal, and child process move between the menu bar and the window.
 public final class VaporPopoverController: NSViewController {
+    var onRequestSetup: (() -> Void)?
+    weak var updates: SPUStandardUpdaterController?
     public var onRequestOpenInRex: (() -> Void)?
     public var onRequestShow: (() -> Void)?
     public var onRequestClose: (() -> Void)?
@@ -421,6 +424,15 @@ public final class VaporPopoverController: NSViewController {
         restartTerminal()
     }
 
+    @objc private func setupClicked() { onRequestSetup?() }
+
+    @objc private func toggleUpdates() {
+        guard let updater = updates?.updater else { return }
+        let enable = !updater.automaticallyChecksForUpdates
+        updater.automaticallyChecksForUpdates = enable
+        updater.automaticallyDownloadsUpdates = enable
+    }
+
     @objc private func showOptionsMenu(_ sender: NSButton) {
         let menu = buildContextMenu()
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 4), in: sender)
@@ -439,6 +451,11 @@ public final class VaporPopoverController: NSViewController {
         let openRex = NSMenuItem(title: "Open Vapor in Rex", action: #selector(openInRexClicked), keyEquivalent: "o")
         openRex.target = self
         menu.addItem(openRex)
+        if onRequestSetup != nil, RexInstaller.installedURL() == nil {
+            let install = NSMenuItem(title: "Set up Rex…", action: #selector(setupClicked), keyEquivalent: "")
+            install.target = self
+            menu.addItem(install)
+        }
 
         let restart = NSMenuItem(title: "Restart screen", action: #selector(restartTerminalClicked), keyEquivalent: "")
         restart.target = self
@@ -490,6 +507,17 @@ public final class VaporPopoverController: NSViewController {
         let notifSettings = NSMenuItem(title: "Notification settings…", action: #selector(openNotificationSettings), keyEquivalent: "")
         notifSettings.target = self
         menu.addItem(notifSettings)
+        if let updates {
+            menu.addItem(.separator())
+            let check = NSMenuItem(title: "Check for updates…",
+                                   action: #selector(SPUStandardUpdaterController.checkForUpdates(_:)), keyEquivalent: "")
+            check.target = updates
+            menu.addItem(check)
+            let automatic = NSMenuItem(title: "Automatic updates", action: #selector(toggleUpdates), keyEquivalent: "")
+            automatic.target = self
+            automatic.state = updates.updater.automaticallyChecksForUpdates ? .on : .off
+            menu.addItem(automatic)
+        }
 
         menu.addItem(.separator())
 

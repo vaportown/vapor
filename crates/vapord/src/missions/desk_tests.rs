@@ -1726,6 +1726,29 @@ fn only_the_current_opening_can_send_while_mission_writes_wait() {
     assert_eq!(send(&start.key()), None);
 }
 
+#[test]
+fn tidy_collects_old_start_receipts_without_restarting_the_daemon() {
+    let bed = Bed::new();
+    let home = bed.home.path();
+    let old = |id: &str| {
+        let file = mission_receipts::hold(home, id, id, 11).unwrap().unwrap();
+        file.set_modified(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap();
+        file
+    };
+    let running = old("running");
+    old("ended").unlock().unwrap();
+    mission_receipts::prepare(home, "fresh").unwrap();
+    let starts = home.join(".local/state/vapor/starts");
+    bed.desk.carry_out(&Task::Tidy, bed.clock());
+    assert!(!starts.join("ended").exists());
+    assert!(starts.join("fresh").exists());
+    assert!(starts.join("running").exists());
+    running.unlock().unwrap();
+    bed.desk.carry_out(&Task::Tidy, bed.clock());
+    assert!(!starts.join("running").exists());
+}
+
 #[tokio::test]
 async fn settling_a_mission_closes_the_unclaimed_pane_only() {
     use crate::home::actions::settle;
@@ -2233,6 +2256,15 @@ fn after_a_restart_of_rex_only_the_tab_of_a_finished_worker_closes() {
     bed.wait(60);
     assert_eq!(bed.stand.world().cleared, [first]);
     assert_eq!(bed.stand.world().running, HashSet::from([chat, second]));
+    // The archive drops the worker from the manager's next pass. Its
+    // block must also leave the daemon's set of attempted shell cleanups.
+    let host = &bed.desk.state.host_id().0;
+    bed.db()
+        .set_mission(host, &id, MissionAct::Archive, bed.now())
+        .unwrap();
+    bed.run();
+    bed.wait(60);
+    assert!(lock(&bed.desk.cleared).is_empty());
 }
 
 #[test]

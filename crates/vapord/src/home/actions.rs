@@ -713,43 +713,56 @@ async fn launch(
         _ => {}
     };
     state.change_session(&task.id, change).await;
-    if opened.is_ok() {
-        settle_later(state, task, STARTING);
+    // Keep the original two-minute deadline even if the sweep is busy.
+    // The manager settles its workers. The sweep also catches a wrapper
+    // that outlives this timer, and starts left by another daemon.
+    if opened.is_ok() && !matches!(mission_of(task), Some((_, Role::Worker))) {
+        let (state, id) = (state.clone(), task.id.clone());
+        let opening = task.facets.get(OPENING).cloned();
+        crate::spawn_background(async move {
+            tokio::time::sleep(STARTING).await;
+            settle_timeout(&state, &id, opening.as_ref()).await;
+        });
     }
     opened.map(drop)
+}
+
+fn overdue(task: &TaskRecord, now: u64) -> bool {
+    now.saturating_sub(task.updated_at_secs) >= STARTING.as_secs()
+}
+
+fn starting_here(state: &DaemonState, task: &TaskRecord) -> bool {
+    starting(task) && task.host_id.as_ref() == Some(state.host_id())
+}
+
+fn pending_starts(
+    state: &DaemonState,
+    include: impl Fn(&TaskRecord) -> bool,
+) -> Vec<(String, Option<Value>)> {
+    state
+        .with_tasks(|tasks| {
+            tasks
+                .records()
+                .filter(|task| starting_here(state, task) && include(task))
+                .map(|task| (task.id.clone(), task.facets.get(OPENING).cloned()))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Goes on with the starts that were under way when Rex or this daemon went away.
 pub(crate) fn finish_starts(state: &DaemonState) {
     let state = state.clone();
     crate::spawn_background(async move {
-        let remaining = |task: &TaskRecord| {
-            let age = DaemonState::now_secs().saturating_sub(task.updated_at_secs);
-            STARTING.saturating_sub(Duration::from_secs(age))
-        };
-        let pending = state.with_tasks(|tasks| {
-            let left = tasks.records().filter(|task| starting(task));
-            left.filter_map(|task| {
-                let rest = remaining(task);
-                if task.rex_block.is_some() || rest.is_zero() {
-                    settle_later(&state, task, rest);
-                    return None;
-                }
-                Some((task.id.clone(), task.facets.get(OPENING).cloned()))
-            })
-            .collect::<Vec<_>>()
-        });
-        for (id, opening) in pending.unwrap_or_default() {
+        let missing =
+            |task: &TaskRecord| task.rex_block.is_none() && !overdue(task, DaemonState::now_secs());
+        for (id, opening) in pending_starts(&state, missing) {
             let program = session_program(&state).await;
             let _turn = state.session_turn().lock().await;
-            let Some(task) = state.get_task(&id).filter(starting) else {
+            let Some(task) = state.get_task(&id).filter(missing) else {
                 continue;
             };
-            if task.facets.get(OPENING) != opening.as_ref() {
-                continue;
-            }
-            let rest = remaining(&task);
-            if task.rex_block.is_none() && !rest.is_zero() {
+            if starting_here(&state, &task) && task.facets.get(OPENING) == opening.as_ref() {
                 // Rex knows the key if it opened a pane for it, and brings that one.
                 match program {
                     Ok(program) => {
@@ -770,34 +783,30 @@ pub(crate) fn finish_starts(state: &DaemonState) {
                         }
                     }
                 }
-            } else {
-                settle_later(&state, &task, rest);
             }
         }
+        // Check the wrapper for unanswered openings before waiting on the
+        // session lock for unrelated timeouts.
+        reap_starts(&state, DaemonState::now_secs()).await;
     });
 }
 
-/// Calls the start of this pane failed when no wrapper has registered by then. The manager of a
-/// mission does that for its workers.
-fn settle_later(state: &DaemonState, task: &TaskRecord, rest: Duration) {
-    if matches!(mission_of(task), Some((_, Role::Worker))) {
-        return;
+/// A wrapper can hold the claim past the start timeout, then die before it
+/// registers a PID. Revisit those starts until the wrapper registers or exits.
+pub(crate) async fn reap_starts(state: &DaemonState, now: u64) {
+    for (id, opening) in pending_starts(state, |task| overdue(task, now)) {
+        settle_timeout(state, &id, opening.as_ref()).await;
     }
-    let (state, id) = (state.clone(), task.id.clone());
-    let opening = task.facets.get(OPENING).cloned();
-    crate::spawn_background(async move {
-        tokio::time::sleep(rest).await;
-        settle_timeout(&state, &id, opening.as_ref()).await;
-    });
 }
 
 async fn settle_timeout(state: &DaemonState, id: &str, opening: Option<&Value>) {
-    // A reopen can replace the opening while this timer waits for its turn.
+    // A reopen can replace the opening while this sweep waits for its turn.
     let _turn = state.session_turn().lock().await;
     if let Some(task) = state.get_task(id)
+        && starting_here(state, &task)
         && task.facets.get(OPENING) == opening
     {
-        settle_locked(state, task).await;
+        settle_locked(state, task, false).await;
     }
 }
 
@@ -809,10 +818,10 @@ pub(crate) async fn settle(state: &DaemonState, key: &str) -> Settled {
     let Some(task) = state.get_task(&id) else {
         return Settled::Never;
     };
-    settle_locked(state, task).await
+    settle_locked(state, task, true).await
 }
 
-async fn settle_locked(state: &DaemonState, task: TaskRecord) -> Settled {
+async fn settle_locked(state: &DaemonState, task: TaskRecord, close_unclaimed: bool) -> Settled {
     let id = task.id.clone();
     if task.session_id.is_some() {
         return Settled::Started(id);
@@ -823,7 +832,8 @@ async fn settle_locked(state: &DaemonState, task: TaskRecord) -> Settled {
     }
     // A pause can arrive after Rex opened the pane but before the wrapper
     // claimed it. Only a successful fence proves this pane never ran.
-    if stopped
+    if close_unclaimed
+        && stopped
         && starting(&task)
         && mission_of(&task).is_some()
         && let Some(block) = &task.rex_block
@@ -836,6 +846,7 @@ async fn settle_locked(state: &DaemonState, task: TaskRecord) -> Settled {
             if task.session_id.is_none() {
                 task.state = TaskState::Failed;
                 task.headline = NEVER_STARTED.into();
+                task.updated_at_secs = DaemonState::now_secs();
                 lost::refused(task, NEVER_STARTED);
             }
         };
@@ -1333,8 +1344,10 @@ pub(crate) async fn clear(state: &DaemonState, session: &str) {
     // The person may have opened it again. A client that still runs only lost touch with Vapor.
     if let Some(block) = left()
         && !runs(state, session).await
+        && let Some(layout) = rex_link::layout(state)
+        && let Some(pane) = layout.pane(&block)
     {
-        let _ = rex_link::close(state, &block).await;
+        rex_link::close_ended(state, pane).await;
     }
 }
 

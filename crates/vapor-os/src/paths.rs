@@ -24,6 +24,14 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+/// The Mac app's private command directory, only for programs shipped inside it.
+pub fn app_helpers(program: &Path) -> Option<&Path> {
+    let helpers = program.parent()?;
+    let bundle = helpers.parent()?.parent()?;
+    (helpers.ends_with("Contents/Helpers") && bundle.extension().is_some_and(|s| s == "app"))
+        .then_some(helpers)
+}
+
 /// The platform whose folder layout applies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Platform {

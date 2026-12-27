@@ -14,19 +14,21 @@ Use this checkout’s app and CLI together. `vapor desktop` opens `/Applications
 
 ## Build and install
 
-On macOS 14 or later, [build the CLI and daemon](../README.md#build-from-source) and use Xcode Command Line Tools to build a signed bundle.
+On an Apple silicon Mac with Rust and Xcode Command Line Tools, build the app and its matching CLI, daemon, plugin host, and Trail helper together. The app runs on macOS 14 or later. Rex requires macOS 15 or later.
 
 ```sh
 bash scripts/build-mac-app.sh
 ```
 
-Vapor.app looks for `vapor` on its path and in common install folders, including `~/.local/bin`. To try the bundle from this checkout with a matching daemon already running, start the app directly. Quit any other copy of the app first.
+Open the app from Applications. If Vapor can’t find Rex, choose **Install Rex** to download it from Superlogical. Vapor verifies the disk image and the app before copying it to Applications. Choose **Later** to open the Vapor screen without installing Rex. From the screen, set up the service, choose a client, sign in or use a login on this Mac, and start a session.
+
+For development, pass `--app-only` to use a separate CLI from your path or `~/.local/bin`. To override the bundled CLI for one launch, quit any other copy of the app and run
 
 ```sh
 VAPOR_BIN="$PWD/target/debug/vapor" ./target/Vapor.app/Contents/MacOS/Vapor --window
 ```
 
-The script compiles `macos/VaporApp`, verifies the pinned `libghostty-vt` XCFramework checksum, generates the app icon, and writes a signed bundle to `target/Vapor.app`. Add `--install` to copy the bundle to `/Applications/Vapor.app`.
+The script compiles `macos/VaporApp`, verifies the pinned checksums for `libghostty-vt` and Sparkle, generates the app icon, and writes a signed bundle to `target/Vapor.app`. Add `--install` to copy the bundle to `/Applications/Vapor.app`.
 
 If that path is taken, the installer leaves it alone. Before moving an older app, [check whether Vapor Browser runs from its bundle](https://vapor.town/docs/mac-app) and install a standalone copy if needed. A custom output path must also be free.
 
@@ -34,7 +36,7 @@ If that path is taken, the installer leaves it alone. Before moving an older app
 bash scripts/build-mac-app.sh --install
 ```
 
-Set `VAPOR_SIGN_IDENTITY` to sign with a Developer ID certificate instead of an ad-hoc signature.
+Local builds use an ad hoc signature and leave update checks off. Distribution builds set `VAPOR_MAC_BUILD` to an increasing build number and sign the app and disk image with Developer ID. Sparkle checks the signed Mac feed for updates. Use **Check for updates…** in the menu to check by hand.
 
 ## Use the window and menu bar
 
@@ -68,6 +70,7 @@ VAPOR_MAC_TEST_TERMINAL="$terminal" swift test --package-path macos/VaporApp
 Verify a disposable copy of the bundle and exercise graphics, resizing, and terminal cleanup.
 
 ```sh
-python3 -I scripts/test-mac-app-install.py target/Vapor.app
+python3 -I scripts/test-mac-app-install.py target/Vapor.app --bundled
+VAPOR_TEST_MAC_BUNDLE="$PWD/target/Vapor.app" cargo test --locked -p vapor --test first_session -- --ignored someone_
 ./target/Vapor.app/Contents/MacOS/Vapor --self-test
 ```

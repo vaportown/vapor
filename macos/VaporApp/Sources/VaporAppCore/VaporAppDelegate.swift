@@ -5,6 +5,7 @@ import AppKit
 import Carbon
 import Foundation
 import ServiceManagement
+import Sparkle
 
 enum VaporLaunch {
     case menuBar, window, rex
@@ -37,6 +38,9 @@ public final class VaporAppDelegate: NSObject, NSApplicationDelegate {
     private var deferredFeed: (HomeFeedState, DaemonConnectionState)?
     private var memoryPressureSource: DispatchSourceMemoryPressure?
     private var launch: VaporLaunch
+    private var updates: SPUStandardUpdaterController?
+    private lazy var setup = MacSetup { [weak self] in self?.statusBarController?.showWindow() }
+    private let bundled = FileManager.default.isExecutableFile(atPath: Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/vapord").path)
 
     public convenience init(openRexOnLaunch: Bool = true) {
         self.init(arguments: openRexOnLaunch ? [] : ["--menu-bar-only"])
@@ -49,8 +53,8 @@ public final class VaporAppDelegate: NSObject, NSApplicationDelegate {
 
     public func application(_ application: NSApplication, open urls: [URL]) {
         let show = VaporLaunch.opensWindow(urls)
-        if let statusBarController {
-            if show { statusBarController.showWindow() }
+        if statusBarController != nil {
+            if show { showScreen(.window) }
         } else {
             // Launch Services can send the opening event before didFinishLaunching.
             launch = show ? .window : .menuBar
@@ -60,6 +64,20 @@ public final class VaporAppDelegate: NSObject, NSApplicationDelegate {
     public func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
 
+        // A LaunchAgent must never point into a disk image or App Translocation.
+        if bundled, Self.temporaryLocation(Bundle.main.bundleURL) {
+            let alert = NSAlert()
+            alert.messageText = "Move Vapor to Applications"
+            alert.informativeText = "Drag Vapor to Applications and open it there so its service can start at login. If you already have Vapor, keep that copy until you’ve reviewed the migration steps."
+            alert.addButton(withTitle: "Quit Vapor")
+            alert.addButton(withTitle: "Migration steps")
+            NSApp.activate()
+            if alert.runModal() == .alertSecondButtonReturn {
+                NSWorkspace.shared.open(URL(string: "https://vapor.town/docs/mac-app")!)
+            }
+            NSApp.terminate(nil)
+            return
+        }
         let deliverer: NotificationDelivering
         if let macDeliverer = MacUserNotificationDeliverer(onActivateTarget: { [weak self] target in
             self?.openTargetInRex(target, fallbackToPopoverOnFailure: true)
@@ -75,7 +93,6 @@ public final class VaporAppDelegate: NSObject, NSApplicationDelegate {
         }
 
         let coordinator = NotificationCoordinator(deliverer: deliverer)
-        coordinator.requestAuthorization()
         self.notificationCoordinator = coordinator
 
         let statusBar = StatusBarController(daemonClient: daemonClient)
@@ -92,6 +109,15 @@ public final class VaporAppDelegate: NSObject, NSApplicationDelegate {
             self?.toggleLaunchAtLogin()
         }
         self.statusBarController = statusBar
+        if bundled {
+            statusBar.popoverController.onRequestSetup = { [weak self] in self?.setup.show() }
+        }
+        if Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") != nil,
+           Self.allowsUpdates(Bundle.main.bundleURL) {
+            let controller = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: nil, userDriverDelegate: nil)
+            updates = controller
+            statusBar.popoverController.updates = controller
+        }
 
         let watcher = HomeFeedWatcher(client: daemonClient) { [weak self] feedState, connection in
             DispatchQueue.main.async {
@@ -111,21 +137,45 @@ public final class VaporAppDelegate: NSObject, NSApplicationDelegate {
 
         switch launch {
         case .window:
-            statusBar.showWindow()
+            showScreen(.window)
         case .rex where !launchedAsLoginItem():
-            openTargetInRex(nil, fallbackToPopoverOnFailure: true)
+            showScreen(.rex)
         default:
             break
         }
     }
 
     public func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        // Re-opening Vapor.app from Spotlight, Finder, or Applications focuses Rex with the Vapor screen.
-        openTargetInRex(nil, fallbackToPopoverOnFailure: true)
+        showScreen(.rex)
         return false
     }
 
+    // spec[impl update.apps.own-channel]
+    static func allowsUpdates(_ url: URL) -> Bool {
+        let directories = Set(url.resolvingSymlinksInPath().pathComponents)
+        return directories.isDisjoint(with: ["Cellar", "Caskroom", "NixStore"]) && !url.path.hasPrefix("/nix/store/")
+    }
+
+    static func temporaryLocation(_ url: URL) -> Bool {
+        url.pathComponents.contains("AppTranslocation") ||
+            (try? url.resourceValues(forKeys: [.volumeIsReadOnlyKey]).volumeIsReadOnly) == true
+    }
+
+    private func showScreen(_ requested: VaporLaunch) {
+        let plist = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/LaunchAgents/town.vapor.vapord.plist")
+        if bundled && (setup.busy || RexInstaller.installedURL() == nil ||
+            !FileManager.default.fileExists(atPath: plist.path)) {
+            setup.show()
+        } else if requested == .window {
+            statusBarController?.showWindow()
+        } else {
+            openTargetInRex(nil, fallbackToPopoverOnFailure: true)
+        }
+    }
+
     public func applicationWillTerminate(_ notification: Notification) {
+        setup.stop()
         memoryPressureSource?.cancel()
         memoryPressureSource = nil
         NSWorkspace.shared.notificationCenter.removeObserver(self)
@@ -172,6 +222,7 @@ public final class VaporAppDelegate: NSObject, NSApplicationDelegate {
             isRexFrontmost: isRexFront
         )
         if case .connected = connection, feedState.hasSnapshot {
+            if !feedIsLive { coordinator.requestAuthorization() }
             feedIsLive = true
             deferredFeed = coordinator.hasDeferredQuestions ? (feedState, connection) : nil
             bannerSubmissions?.resume()
