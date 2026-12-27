@@ -1,15 +1,17 @@
 # Follow a mission
 
-You or an agent in a regular Vapor session can start a mission from the project folder. The mission can keep using your logins after the session ends. This command requires a build of both `vapor` and `vapord` that supports `mission create`.
+Start a mission when you want a result even if you close the conversation. A mission can keep using your logins on this computer. If closing the conversation should end the check, use a [monitor](monitors.md).
+
+You or an agent in a regular Vapor session can start a mission from the project folder. First check for the same work, then preview the brief.
 
 ```sh
 vapor mission list
-vapor mission create "Check the tutorial examples and report failures." --json
+vapor mission create "Check the tutorial examples and report failures." --until-done --preview
 ```
 
-Use the returned `id` with `vapor mission show` to check progress. If the reply is lost, repeat the command from the same session. Vapor returns the same mission for the same brief, folder, and key. To start a separate copy, add `--key second`. Use `--folder PATH` to choose another folder or `-` to read a brief from standard input.
+Verify the folder and replace `--preview` with `--json` to start. Use the returned `id` with `vapor mission show` to check progress. If the reply is lost, repeat the command from the same session. Vapor returns the same mission for the same brief, folder, and key. To start a separate copy, add `--key second`. Use `--folder PATH` to choose another folder or `-` to read a brief from standard input.
 
-You can [track a review in a single session](work.md). Start a mission when you need a manager to choose the next step after you leave. Creating the mission leaves the request with its session until you [transfer it](work.md#change-who-follows-up).
+If you [track a request](work.md), creating a mission leaves that request with its session until you [transfer it](work.md#change-who-follows-up).
 
 The log records which session started the mission. You and its own chat can change it. The session that started it cannot change its settings, and mission workers and chats cannot start another mission. The chat and manager read the full brief, so keep credentials out of it. Vapor rejects an agent's brief if it detects a possible secret.
 
@@ -26,13 +28,18 @@ Replace `Tutorial` with the title or ID from the list. Add `--json` to either co
 
 ## Choose what wakes the mission
 
-Use a [monitor](monitors.md) to wake an open session for a timer or a GitHub Actions result. Use a mission when the work needs an owner after that session ends. The following creation options require matching builds of `vapor` and `vapord` from this source.
+Suppose a beta build is waiting for review. Ask your agent to “Check build 42 every six hours until approval. Report changes for up to six days. Leave submissions to me.”
+
+In this example the project supplies a read-only command, `./beta-status 42`. Substitute your own command and build number. In a Git project, make sure the command is in the commit the worker checks out. Use matching builds of `vapor` and `vapord` from this source.
 
 ```sh
-vapor mission create "Check the examples on a branch. Fix failing tests there. Report results and leave merging to me." --every 6h --judge --for 5d --preview
+vapor mission create "Run ./beta-status 42. Report changes or access errors. Finish only when the review says approved. Never submit a build." \
+  --every 6h --for 6d --until-done --preview
 ```
 
-The preview opens the folder, reads any required check definitions, and prints the brief, schedule, and stop conditions. It flags a deadline before the first wake and lists any checks that need a person. For a GitHub run, it prints a read-only command to test access. Check access to the project, test command, and services before you leave. Specify what the workers can change, what they should leave alone, how to check the outcome, and which problems need your attention. Keep credentials out of the brief. Remove `--preview` to start.
+Look for a 21,600-second interval. A worker fetches fresh status on each run. A successful lookup can return “pending.” With `--until-done`, the result wakes the manager to check whether the brief is met. If the review is pending at six days, Vapor pauses new assignments and reports progress.
+
+The preview flags a deadline before the first wake and lists required checks that need a person. For a GitHub run, it prints a read-only command to test access. Verify the worker can use the project and services it needs. Keep credentials out of the brief. Remove `--preview` to start. If you’re [replacing a monitor](monitors.md#move-a-check-to-a-mission), preserve its next check and remaining time.
 
 | What you want | What to use | Who decides |
 | --- | --- | --- |
@@ -50,7 +57,9 @@ For a fixed daily start, combine `--every 1d` with `--next` and a future timesta
 vapor mission create "Compare the two parsers on our test corpus. Record failures, small inputs that reproduce them, and remaining gaps." --for 5d --json
 ```
 
-At the deadline Vapor stops issuing assignments and posts the last status, worker count, and required check status. Running turns can finish. A report makes no claim that the work passed. With `--until-done`, the mission can finish earlier. Choose `--until` only when you want a decision about extending an unfinished mission at the bound.
+At the deadline Vapor stops issuing assignments and posts the last status, worker count, and required check status. Running turns can finish. A report makes no claim that the work passed. With `--until-done`, the mission can finish earlier.
+
+With `--until-done`, add `--until` or `--max-checks` if you want Vapor to ask whether to extend unfinished work. The latter counts manager checks that leave the brief unfinished. One check can review several worker results, and a problem can trigger another check between runs. If you leave the question unanswered, Vapor ends the mission as failed.
 
 Inspect `plan` and `progress` with `vapor mission show ID --json`. The next scheduler check is `check_at`. Read `progress.wake.reason` for the last wake, `progress.look_at` for the manager’s next review, `progress.retry_at` for a manager retry, and `progress.worker_retries` for failed workers. Read `progress.pace` for the forecast, reservations, allowance, and reason for a delay. Use `--log 12` to read the last twelve entries.
 
@@ -187,7 +196,9 @@ To change the requirements, review the definitions again and run `vapor mission 
 
 ## What happens without you
 
-The manager runs in `vapord`. Outside scheduled judgments, it uses Opus on Claude Code or Astra on Codex at your chosen effort. Each turn takes a login with room, so a mission goes on with Codex when all your logins for Claude Code are full, and with Claude Code when those for Codex are. It runs on a login that is billed per token only if you have no other login for these two. After two unsuccessful repairs, it tries the next repair at `max` on the same model. It wakes when a worker finishes, something goes wrong, you answer, or a check is due. Each turn lasts at most ten minutes. When the manager finds the brief met, it checks again after one day. Repeated successes extend the interval to two, four, then seven days.
+The manager runs in `vapord`. Outside scheduled judgments, it uses Opus on Claude Code or Astra on Codex at your chosen effort. Each turn takes a login with room, so a mission goes on with Codex when all your logins for Claude Code are full, and with Claude Code when those for Codex are. It runs on a login that is billed per token only if you have no other login for these two. After two unsuccessful repairs, it tries the next repair at `max` on the same model. Each turn lasts at most ten minutes.
+
+The manager wakes for problems, answers, due checks, and results from workers it assigned. With `--until-done`, it also reviews scheduled results and stops the mission once the brief is met and workers finish. Without that option, routine scheduled results wait in the log. When the manager finds the brief met, it checks again after one day. Repeated successes extend the interval to two, four, then seven days.
 
 Vapor looks for your chosen model or a stronger one for each new worker. Workers inherit the effort you chose in the mission chat, then your saved default or Model quality. The manager can raise that level. On another client, it picks that client's first model at medium effort or higher. Workers use Ultra only if you turn it on in the mission chat. You can limit workers to specific models with `vapor mission edit "Tutorial" --models opus,astra`. When its login is full, a worker moves to another client only if you allow the model that it would use there. OpenCode requires an OpenCode model on the mission's list, even if you saved one as your default.
 

@@ -195,6 +195,12 @@ fn parse(
                     );
                 }
                 let until = auto_stop.and_then(|p| p.until);
+                if launch.schedule.is_some() && auto_stop.is_some_and(|p| p.max_checks.is_some()) {
+                    review.push(
+                        "--max-checks counts manager checks. Scheduled worker runs can differ."
+                            .into(),
+                    );
+                }
                 if until.is_some() || auto_stop.is_some_and(|p| p.max_checks.is_some()) {
                     review.push("At the bound, an unfinished mission asks for an extension. Use --for for a report without a question.".into());
                 }
@@ -980,7 +986,7 @@ fn show(shown: &Shown, now: Secs, offset: i32) -> String {
         let mut parts = vec!["Stops automatically when done".to_owned()];
         if let Some(max) = policy.max_checks {
             let word = if max == 1 { "check" } else { "checks" };
-            parts.push(format!("at most {max} {word}"));
+            parts.push(format!("at most {max} manager {word}"));
         }
         if let Some(until) = policy.until {
             parts.push(format!("deadline {}", clock(until, now, offset)));

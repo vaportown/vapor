@@ -370,6 +370,20 @@ fn a_judge_checks_the_evidence_before_starting_work() {
     );
 }
 
+// [missions.stop]
+#[test]
+fn the_manager_reviews_scheduled_results_only_for_auto_stop() {
+    let mut bench = Bench::new();
+    bench.mission.every_secs = Some(3600);
+    bench.mission.run_at = Some(NOW + 3600);
+    let review = "Check each scheduled result against the brief";
+    assert!(!bench.prompt().contains(review));
+    bench.mission.auto_stop = Some(Default::default());
+    assert!(bench.prompt().contains(review));
+    bench.manager.plan.judge = true;
+    assert!(!bench.prompt().contains(review));
+}
+
 // [missions.limit]
 #[test]
 fn the_manager_knows_what_can_move_and_what_cannot() {

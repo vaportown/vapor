@@ -4,7 +4,7 @@ Vapor is one screen in [Rex](https://www.superlogical.com/rex), the terminal, an
 
 Each sentence below has a name. A test that proves one names it in a comment, such as `// [queue.answer-once]`, or starts its own name with it, such as `queue_answer_once_after_a_lost_reply`. `python3 scripts/spec.py` lists the sentences without a test. A change that makes a sentence false changes the sentence too.
 
-A **client** is the program that runs an agent: Claude Code, Codex, Antigravity, or OpenCode. A **login** is one AI subscription set up on this machine. OpenCode uses none, so Vapor never moves its sessions or answers their permission requests. A **connection** names a client, model, and payer for API or cloud access on this machine. A **judge** is a model, on another of your logins if one is ready, that says whether one request is safe. A **mission** is work that continues until you stop it. Its **manager** is a small program that wakes a model when something needs judgment. A **handoff** is a file that tells a new conversation what the old one did.
+A **client** is the program that runs an agent: Claude Code, Codex, Antigravity, or OpenCode. A **login** is one AI subscription set up on this machine. OpenCode uses none, so Vapor never moves its sessions or answers their permission requests. A **connection** names a client, model, and payer for API or cloud access on this machine. A **judge** is a model, on another of your logins if one is ready, that says whether one request is safe. A **monitor** wakes one open session. It follows login switches and ends when you reset or close that conversation. A **mission** follows a brief independently of the session that started it. Its **manager** is a small program that wakes a model when something needs judgment. A **handoff** is a file that tells a new conversation what the old one did.
 
 ## The screen
 
@@ -75,7 +75,7 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 - A mission's workers can run on any client with a model that you allow, at the mission's effort or a higher one. If no login has room at that strength, a new worker waits. It gets a weaker model only if you allowed that model for the mission, and a lower effort only if no login with room offers yours. The mission's row then says why, and the chat gets one message. Only you can turn on Ultra for a mission. Scheduled judgments use Sonnet or Sol at low effort by default. Outside those judgments its manager uses Opus on Claude Code or Astra on Codex at the chosen effort. After two unsuccessful repairs, the next repair uses max on the same model. `[missions.any-client]`
 - While a mission is active, the last login with room keeps 10% for managers until an hour before its reset. A session uses that only after you press Enter in it. `[missions.reserve]`
 - An active mission always has a time for its next check. When every login is empty, missions wait and go on at the first reset, and one item in the queue says so when that takes hours. A worker uses a login billed per token only when no other login could run its mission. `[missions.wait]`
-- A paused or archived mission starts nothing. At its report time Vapor pauses new work and posts a progress report without asking for an extension. `[missions.stop]`
+- With `--until-done`, a scheduled worker’s result wakes the manager to check the brief. A paused or archived mission starts nothing. At its report time Vapor pauses new work and posts a progress report without asking for an extension. `[missions.stop]`
 
 ## Usage
 

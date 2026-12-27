@@ -103,8 +103,8 @@ USAGE:
       After review and permission, use --merge with the full pull request URL.
   vapor land preference <url>            Check the base, head, and saved stopping point
   vapor prs list|track|untrack|sweep      Follow a review or request a reminder after it merges
-  vapor monitor add|ls|show|done|rm       Watch a schedule or GitHub run across harness switches
-  vapor mission --help                    Keep a piece of work going until it is done
+  vapor monitor add|ls|show|done|rm       Wake an open session on a timer or GitHub run
+  vapor mission --help                    Keep work going after the session closes
   vapor guidance [--help]                 Read standing instructions for this project
   vapor work [--help]                     See what blocks a request and what can move ahead
   vapor field [--help]                    Read project decisions, replay checks, and reserve files
