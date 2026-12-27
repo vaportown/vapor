@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2026 XTE Industries LLC
 # SPDX-License-Identifier: FSL-1.1-MIT
-"""Fail when a document has a dead link or names a `vapor` command that doesn't exist.
+"""Check links, commands, and release references in product instructions.
 
 Links count when they point inside this repository, to a file or a heading. Commands count
 in code blocks and in `code`, against the root help that the command line's own test pins.
@@ -49,6 +49,9 @@ def check(path, known):
     text = path.read_text()
     code = re.findall(r"(?ms)^ *```\w*\n(.*?)^ *```", text)
     prose = re.sub(r"(?ms)^ *```.*?^ *```", "", text)
+    if path == ROOT / "README.md" or path.is_relative_to(ROOT / "docs") or path.name == "guide.md":
+        for match in re.finditer(r"\b(?:Vapor v?\d+\.\d+|coming from Vapor|replacing Vapor|migration steps)\b", prose, re.I):
+            yield f"describe what to do without release history: {match.group()}"
     targets = re.findall(r"\]\(([^)\s]+)[^)]*\)", prose) + re.findall(r'(?:href|src|srcset)="([^"]+)"', prose)
     links = [t for t in targets if not re.match(r"[a-z+]+:", t)]
     for link in links:

@@ -64,7 +64,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
 
 fn external_update(method: InstallMethod) {
     if method == InstallMethod::Unknown {
-        println!("Check how this copy was installed before replacing it.");
+        println!("Use the same installation method to update Vapor.");
     } else {
         println!(
             "When a supported version is available, update with\n  {}",
@@ -78,7 +78,7 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
     let opts = parse(args)?;
     if opts.help {
         println!(
-            "{USAGE}\n\n  --check      Say whether a newer release is available; install nothing\n  --channel    Follow stable (default) or beta releases\n  --version X  Install release X\n  --yes        Install without asking\n  --rollback   Return to a previous release and pause automatic installs"
+            "{USAGE}\n\n  --check      Say whether a newer release is available; install nothing\n  --channel    Follow stable (default) or beta releases\n  --version X  Install release X\n  --yes        Install without asking\n  --rollback   Undo an update and pause automatic installs"
         );
         return Ok(0);
     }
@@ -127,10 +127,8 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
             return Err(vapor_update::UpdateError::Blocked(version.to_string()).to_string());
         }
         if opts.check_only {
-            if self_updates {
-                println!("Vapor {version} would replace {installed}.");
-            } else {
-                println!("You requested Vapor {version}. Vapor {installed} is installed.");
+            println!("You requested Vapor {version}. Vapor {installed} is installed.");
+            if !self_updates {
                 external_update(ctx.method);
             }
             return Ok(0);
@@ -312,18 +310,13 @@ async fn report_daemon(version: &Version) {
         return;
     }
     match daemon.running_jobs {
-        Some(0) => println!(
-            "vapord {} restarts into {version} within a minute. Your sessions keep running.",
-            daemon.version
-        ),
+        Some(0) => {
+            println!("vapord will start {version} within a minute. Your sessions keep running.")
+        }
         Some(jobs) => println!(
-            "vapord {} restarts into {version} when {jobs} job(s) are done. Your sessions keep running.",
-            daemon.version
+            "vapord will start {version} after the running jobs finish ({jobs} pending). Your sessions keep running."
         ),
-        None => println!(
-            "vapord {} predates self-update. Run `vapor daemon restart` to start {version}.",
-            daemon.version
-        ),
+        None => println!("Run `vapor daemon restart` to start {version}."),
     }
 }
 

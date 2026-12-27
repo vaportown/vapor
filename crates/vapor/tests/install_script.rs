@@ -294,7 +294,11 @@ fn an_update_says_what_becomes_of_the_daemon() {
         let says = |daemon| computer.script(&[], system, daemon, "report_daemon");
         assert_eq!(says(""), "");
         let update = says("0.7.84");
-        assert!(update.contains("0.7.84. 0.8.0 takes its place"), "{update}");
+        assert!(
+            update.contains("0.8.0") && update.contains("sessions"),
+            "{update}"
+        );
+        assert!(!update.contains("0.7.84"), "{update}");
         computer.service(system, &ours);
         assert_eq!([says(""), says("0.8.0"), says("0.7.84")], ["", "", &update]);
         // A restart would only end the daemon of a package that is gone.

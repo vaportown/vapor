@@ -160,7 +160,7 @@ USAGE:
       or can't confirm it is idle, --force restarts it anyway and can interrupt those jobs.
   vapor update [--check] [--channel stable|beta] [--version X] [--yes] | --rollback
       Install a signed release. Use --check to look for updates without installing.
-      --rollback returns to a previous release and pauses automatic installs.
+      --rollback undoes an update and pauses automatic installs.
   vapor agent setup                       Set up the local service and open Vapor in Rex
   vapor agent <claude|codex|agy> --stdio   Check a login and take one app request over pipes
   vapor rex status

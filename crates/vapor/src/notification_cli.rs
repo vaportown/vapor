@@ -367,7 +367,7 @@ async fn serves(client: &VaporClient) -> Result<(), String> {
     Err(match status {
         403 => "The daemon refused the request. It answers only at its own address on this computer."
             .into(),
-        200..=299 | 404 => "The running daemon predates notification records. Install this version of Vapor and run `vapor daemon restart`.".into(),
+        200..=299 | 404 => "The running daemon does not support notification records. Install a matching CLI and daemon. Run `vapor daemon restart`.".into(),
         status => format!("The daemon answered {status} for /v2/meta."),
     })
 }

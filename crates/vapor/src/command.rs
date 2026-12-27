@@ -202,8 +202,7 @@ enum Command {
 
 /// Running sessions and old prompts, also in other projects, still call these names. The sentence
 /// is what an agent acts on, so it says what to do instead. They go after one release.
-const FORUM_GONE: &str = "Forum left Vapor. Say it in your last message. Put a long report into a Markdown file, and name the file there.";
-const FILES_GONE: &str = "Files left Vapor: keep a report in a Markdown file in the project.";
+const FILES_GONE: &str = "Save the report in a Markdown file in the project.";
 
 fn parse_args<I>(args: I) -> Result<Command, String>
 where
@@ -261,7 +260,7 @@ where
                 .take_while(|a| *a != "--")
                 .any(|a| a == "--forum")
             {
-                return Err(FORUM_GONE.into());
+                return Err(vapor_notify::REPORT_GONE.into());
             }
             Ok(Command::Ask(args))
         }
@@ -277,16 +276,11 @@ where
         "msg" | "message" => Ok(Command::Msg(iter.collect())),
         "prs" | "pr" => Ok(Command::Prs(iter.collect())),
         "approve-hook" => Ok(Command::ApproveHook(iter.collect())),
-        "forum" => Err(FORUM_GONE.into()),
+        "forum" => Err(vapor_notify::REPORT_GONE.into()),
         "field" | "board" => Ok(Command::Field(iter.collect())),
         "work" => crate::work::parse(iter.as_slice()).map(Command::Work),
         "files" => Err(FILES_GONE.into()),
         "login" | "logout" => Err("Run `vapor harness login` to sign a login in.".into()),
-        gone @ ("links" | "notes" | "panel" | "trigger" | "workflow" | "health" | "routing"
-        | "sync" | "backup" | "facts" | "describe" | "cloud" | "plugin" | "fuel"
-        | "host" | "connection" | "index-media") => Err(format!(
-            "`vapor {gone}` left Vapor with 0.8. `vapor --help` shows what there is."
-        )),
         "guide" => match iter.next().as_deref() {
             None => Ok(Command::Guide),
             Some("-h" | "--help") => Ok(Command::Help),
@@ -303,9 +297,7 @@ where
             }
             _ => Err("A native resume wrapper requires its task ID.".into()),
         },
-        "model-wrapper" => {
-            Err("An older version of Vapor used this pane. You can close it.".into())
-        }
+        "model-wrapper" => Err("This pane cannot start a session. You can close it.".into()),
         "claude" => Ok(client(ProviderKind::Claude, iter.collect())),
         "codex" => Ok(client(ProviderKind::Codex, iter.collect())),
         "agy" | "antigravity" => Ok(client(ProviderKind::Antigravity, iter.collect())),
@@ -3188,10 +3180,17 @@ mod tests {
     use std::path::Path;
 
     #[test]
-    fn a_name_that_left_with_0_8_does_not_read_like_a_typo() {
+    fn unavailable_commands_point_to_the_command_list() {
         for name in ["links", "panel", "host"] {
             let said = parse_args(vec_s(&[name])).unwrap_err();
-            assert!(said.contains("left Vapor with 0.8"), "{said}");
+            assert!(
+                said.contains(name) && said.contains("vapor --help"),
+                "{said}"
+            );
+            assert!(
+                !said.contains("left Vapor") && !said.contains("0.8"),
+                "{said}"
+            );
         }
         let said = parse_args(vec_s(&["login"])).unwrap_err();
         assert!(said.contains("vapor harness login"), "{said}");
@@ -4077,14 +4076,21 @@ mod tests {
     #[test]
     fn retired_commands_say_what_to_use() {
         for (args, say) in [
-            (&["forum"][..], FORUM_GONE),
-            (&["forum", "post", "--title", "x"], FORUM_GONE),
-            (&["ask", "--forum", "Which one?"], FORUM_GONE),
+            (&["forum"][..], vapor_notify::REPORT_GONE),
+            (
+                &["forum", "post", "--title", "x"],
+                vapor_notify::REPORT_GONE,
+            ),
+            (&["ask", "--forum", "Which one?"], vapor_notify::REPORT_GONE),
             (&["report", "Done", "--problem"], vapor_notify::REPORT_GONE),
             (&["report", "--help"], vapor_notify::REPORT_GONE),
             (&["files", "add", "report.md"], FILES_GONE),
         ] {
             assert_eq!(parse_args(vec_s(args)).unwrap_err(), say, "{args:?}");
+            assert!(
+                say.contains("Markdown") && !say.contains("left Vapor") && !say.contains("is gone"),
+                "{say}"
+            );
         }
         assert!(parse_args(vec_s(&["ask", "--", "--forum"])).is_ok());
     }

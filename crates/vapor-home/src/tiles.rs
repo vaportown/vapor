@@ -280,7 +280,7 @@ fn about(
 ) -> Vec<Line> {
     let all = usize::from(cx.rows);
     if session.uses_current_settings {
-        let note = "Runs with your settings. Vapor 0.7.85 didn't keep this session's own.";
+        let note = "No settings were saved for this session. It will use your current settings.";
         rows.extend(
             wrap(note, under(cx), 0)
                 .into_iter()
