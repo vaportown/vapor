@@ -8,7 +8,7 @@
 //! mission logs, and open notifications, then delegates classification to
 //! `vapor_core::shepherd_sweep::evaluate_session_sweep`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -102,9 +102,13 @@ pub(crate) fn collect_and_evaluate(
     // The link retains its last layout for reconnection, even while Rex is down.
     let layout = rex_link::layout(state)
         .filter(|_| rex_link::status(state) == vapor_proto::home::Rex::Connected);
-    let (rex_status, live_blocks): (SweepRexStatus, BTreeSet<String>) = match &layout {
+    let (rex_status, live_blocks): (SweepRexStatus, BTreeSet<&str>) = match &layout {
         Some(layout) => {
-            let blocks: BTreeSet<String> = layout.panes.iter().map(|p| p.block.clone()).collect();
+            let blocks = layout
+                .panes
+                .iter()
+                .map(|p| p.block.as_str())
+                .collect::<BTreeSet<_>>();
             (
                 SweepRexStatus::Connected {
                     panes: blocks.len(),
@@ -117,7 +121,7 @@ pub(crate) fn collect_and_evaluate(
 
     // Snapshot all tasks belonging to this host, sorted with live sessions first and newest
     // first so bounded Git inspection always prioritizes active and recent checkouts.
-    let Some(mut raw_tasks) = state.with_tasks(|tasks| {
+    let Some(records) = state.with_tasks(|tasks| {
         tasks
             .records()
             .filter(|t| t.host_id.as_ref().is_none_or(|h| h == &host_id))
@@ -138,6 +142,7 @@ pub(crate) fn collect_and_evaluate(
             }],
         };
     };
+    let mut raw_tasks: Vec<_> = records.iter().collect();
     raw_tasks.sort_unstable_by(|a, b| {
         let live = |s: TaskState| {
             matches!(
@@ -154,9 +159,9 @@ pub(crate) fn collect_and_evaluate(
     // Snapshot SQLite facts (open notifications, landings, PRs, revivals, missions).
     let (
         open_notifs,
-        landings,
-        prs,
-        revivals,
+        mut landings,
+        mut prs,
+        mut revivals,
         mission_statuses,
         shepherd_ids,
         worker_reports,
@@ -198,7 +203,7 @@ pub(crate) fn collect_and_evaluate(
                                 cancel_requested: row.cancel_requested.is_some(),
                             }
                         })
-                        .collect()
+                        .collect::<Vec<_>>()
                 }
                 Err(e) => {
                     unknowns.push(SweepUnknown {
@@ -227,7 +232,7 @@ pub(crate) fn collect_and_evaluate(
                             last_action: r.last_action,
                             updated_at_secs: r.updated_at_secs,
                         })
-                        .collect()
+                        .collect::<Vec<_>>()
                 }
                 Err(e) => {
                     unknowns.push(SweepUnknown {
@@ -251,7 +256,7 @@ pub(crate) fn collect_and_evaluate(
                             origin_session: r.origin_session,
                             created_at_secs,
                         })
-                        .collect()
+                        .collect::<Vec<_>>()
                 }
                 Err(e) => {
                     unknowns.push(SweepUnknown {
@@ -381,7 +386,9 @@ pub(crate) fn collect_and_evaluate(
     }
 
     let mut sessions = Vec::with_capacity(raw_tasks.len());
-    for (task, (in_scope, folder_missing, canon_cwd, is_live)) in raw_tasks.iter().zip(task_scope) {
+    for (task, (in_scope, folder_missing, canon_cwd, is_live)) in
+        raw_tasks.into_iter().zip(task_scope)
+    {
         let canonical_worktree = canon_cwd.as_deref().and_then(|cwd| {
             if let Some(root) = git.folders.get(cwd) {
                 return root.clone();
@@ -390,7 +397,7 @@ pub(crate) fn collect_and_evaluate(
                 // Respect a nested repository inside an inspected parent.
                 let dot = dot_git(cwd).ok()??;
                 let root = dot.parent()?.to_str()?;
-                if git.roots.contains_key(root) {
+                if git.has_root(root) {
                     return Some(root.to_owned());
                 }
             }
@@ -414,7 +421,7 @@ pub(crate) fn collect_and_evaluate(
         };
 
         let pane_in_rex = match (&layout, &task.rex_block) {
-            (Some(_), Some(block)) => Some(live_blocks.contains(block)),
+            (Some(_), Some(block)) => Some(live_blocks.contains(block.as_str())),
             _ => None,
         };
 
@@ -546,39 +553,25 @@ pub(crate) fn collect_and_evaluate(
 
     // Scope review records too. Without a folder filter keep records whose
     // session disappeared, unless we know they came from an excluded mission.
-    let (prs, revivals, landings) = if folder_filter.is_some() || !request.include_missions {
-        let scope: BTreeMap<_, _> = sessions
-            .iter()
-            .flat_map(|s| {
-                std::iter::once(s.id.as_str())
-                    .chain(s.wrapper_session_id.as_deref())
-                    .map(move |id| (id, s.in_scope))
-            })
-            .collect();
+    if folder_filter.is_some() || !request.include_missions {
+        let mut scope = BTreeMap::new();
+        for (index, s) in sessions.iter().enumerate() {
+            scope.insert(s.id.as_str(), index);
+            if let Some(wrapper) = s.wrapper_session_id.as_deref() {
+                scope.insert(wrapper, index);
+            }
+        }
         let keep = |id: Option<&str>| {
             id.and_then(|id| scope.get(id))
-                .copied()
-                .unwrap_or(folder_filter.is_none())
+                .map_or(folder_filter.is_none(), |&index| sessions[index].in_scope)
         };
-        let prs = prs
-            .into_iter()
-            .filter(|pr| keep(pr.origin_session.as_deref()))
-            .collect();
-        let revivals = revivals
-            .into_iter()
-            .filter(|rv| keep(rv.origin_session.as_deref()))
-            .collect();
-        let landings = landings
-            .into_iter()
-            .filter(|l| {
-                (l.sessions.is_empty() && folder_filter.is_none())
-                    || l.sessions.iter().any(|s| keep(Some(s)))
-            })
-            .collect();
-        (prs, revivals, landings)
-    } else {
-        (prs, revivals, landings)
-    };
+        prs.retain(|pr| keep(pr.origin_session.as_deref()));
+        revivals.retain(|rv| keep(rv.origin_session.as_deref()));
+        landings.retain(|l| {
+            (l.sessions.is_empty() && folder_filter.is_none())
+                || l.sessions.iter().any(|s| keep(Some(s)))
+        });
+    }
 
     unknowns.extend(git.unknowns);
     let input = SweepInput {
@@ -589,7 +582,7 @@ pub(crate) fn collect_and_evaluate(
         include_missions: request.include_missions,
         rex_status,
         sessions,
-        worktrees: git.roots.into_values().collect(),
+        worktrees: git.roots,
         prs,
         revivals,
         landings,
@@ -603,14 +596,19 @@ pub(crate) fn collect_and_evaluate(
 
 #[derive(Default)]
 struct Inspections {
-    folders: BTreeMap<PathBuf, Option<String>>,
-    roots: BTreeMap<String, WorktreeFact>,
+    folders: HashMap<PathBuf, Option<String>>,
+    // At most MAX_WORKTREES entries. The classifier builds the ordered index.
+    roots: Vec<WorktreeFact>,
     unknowns: Vec<SweepUnknown>,
     unreadable: usize,
     truncated: bool,
 }
 
 impl Inspections {
+    fn has_root(&self, root: &str) -> bool {
+        self.roots.iter().any(|wt| wt.evidence.root == root)
+    }
+
     fn inspect(
         &mut self,
         folder: &Path,
@@ -652,7 +650,7 @@ impl Inspections {
             dot.as_deref().and_then(Path::parent).unwrap_or(folder)
         };
         let name = root.to_str().ok_or("Git folder is not UTF-8.")?;
-        if self.roots.contains_key(name) {
+        if self.has_root(name) {
             return Ok(Some(name.into()));
         }
         if self.truncated {
@@ -687,9 +685,8 @@ impl Inspections {
                 reason: "Check changes inside each submodule separately.".into(),
             });
         }
-        let key = wt.evidence.root.clone();
-        self.roots.insert(key.clone(), wt);
-        Ok(Some(key))
+        self.roots.push(wt);
+        Ok(Some(name.into()))
     }
 }
 

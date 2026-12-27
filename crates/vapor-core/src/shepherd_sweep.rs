@@ -394,20 +394,10 @@ pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
         if let Some(w) = s.wrapper_session_id.as_deref().filter(|w| !w.is_empty()) {
             ref_to_idx.entry(w).or_insert(idx);
         }
-        if let Some(conv) = s.native_conversation.as_deref().filter(|c| !c.is_empty()) {
-            if let Some(&first) = conv_first.get(conv) {
-                union(&mut parent, first, idx);
-            } else {
-                conv_first.insert(conv, idx);
-            }
-        }
-        for conv in &s.earlier_conversations {
+        for conv in s.native_conversation.iter().chain(&s.earlier_conversations) {
             if !conv.is_empty() {
-                if let Some(&first) = conv_first.get(conv.as_str()) {
-                    union(&mut parent, first, idx);
-                } else {
-                    conv_first.insert(conv.as_str(), idx);
-                }
+                let first = *conv_first.entry(conv.as_str()).or_insert(idx);
+                union(&mut parent, first, idx);
             }
         }
     }
@@ -481,32 +471,23 @@ pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
             .is_some_and(|ex| matches_session_ref(s, ex))
     };
 
-    // Index worktrees by canonical root in a sorted Vec (deduplicated keeping the last entry),
-    // enriching active session count and merged-by-record without extra BTreeMap codegen.
-    let mut worktrees: Vec<WorktreeFact> = input.worktrees.clone();
-    worktrees.sort_unstable_by(|a, b| {
-        a.evidence
-            .root
-            .cmp(&b.evidence.root)
-            .then_with(|| a.vapor_mission_id.cmp(&b.vapor_mission_id))
-            .then_with(|| a.head_sha.cmp(&b.head_sha))
-    });
-    let mut deduped: Vec<WorktreeFact> = Vec::with_capacity(worktrees.len());
-    for wt in worktrees {
-        if let Some(last) = deduped.last_mut()
-            && last.evidence.root == wt.evidence.root
+    // Prefer a mission record for each root. Keep the mission ID and head SHA
+    // as lexical tie-breakers. Copy only the selected facts for enrichment.
+    let mut roots = BTreeMap::new();
+    for (i, wt) in input.worktrees.iter().enumerate() {
+        let selected = roots.entry(wt.evidence.root.as_str()).or_insert(i);
+        let previous = &input.worktrees[*selected];
+        if (&wt.vapor_mission_id, &wt.head_sha) >= (&previous.vapor_mission_id, &previous.head_sha)
         {
-            *last = wt;
-        } else {
-            deduped.push(wt);
+            *selected = i;
         }
     }
-    let mut worktrees = deduped;
-    let find_wt = |worktrees: &[WorktreeFact], root: &str| -> Option<usize> {
-        worktrees
-            .binary_search_by(|wt| wt.evidence.root.as_str().cmp(root))
-            .ok()
-    };
+    let mut worktrees = Vec::with_capacity(roots.len());
+    for index in roots.values_mut() {
+        worktrees.push(input.worktrees[*index].clone());
+        *index = worktrees.len() - 1;
+    }
+    let find_wt = |root: &str| roots.get(root).copied();
 
     // Exclude Shepherd's own read-only monitoring sessions so Shepherd sitting in a repo never
     // masks unfinished work left by closed coding sessions.
@@ -515,7 +496,7 @@ pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
         if live_healthy_refs.contains(s.id.as_str())
             && !s.is_shepherd_session
             && let Some(root) = s.canonical_worktree.as_deref()
-            && let Some(wt_idx) = find_wt(&worktrees, root)
+            && let Some(wt_idx) = find_wt(root)
         {
             active_per_wt[wt_idx] += 1;
         }
@@ -651,15 +632,15 @@ pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
             && state_age >= input.stale_after_secs
             && !s.is_shepherd_session
             && s.mission_role != Some(MissionSessionRole::Chat);
-        let owned_wt_idx: Option<usize> = s
-            .canonical_worktree
-            .as_deref()
-            .and_then(|root| find_wt(&worktrees, root))
-            .filter(|&wt_idx| {
-                worktree_owner[wt_idx] == Some(idx)
-                    || (sole_idle_owner
-                        && worktrees[wt_idx].evidence.active_sessions_in_checkout == 1)
-            });
+        let owned_wt_idx: Option<usize> =
+            s.canonical_worktree
+                .as_deref()
+                .and_then(find_wt)
+                .filter(|&wt_idx| {
+                    worktree_owner[wt_idx] == Some(idx)
+                        || (sole_idle_owner
+                            && worktrees[wt_idx].evidence.active_sessions_in_checkout == 1)
+                });
         let owned_wt: Option<&WorktreeFact> = owned_wt_idx.map(|i| &worktrees[i]);
         let wt_reasons = owned_wt
             .map(|wt| worktree_reasons(&wt.evidence))
@@ -1700,6 +1681,20 @@ mod tests {
 
         let report = evaluate_session_sweep(&input);
         assert!(report.findings.is_empty(), "{:?}", report.findings);
+    }
+
+    // [shepherd.disk]
+    #[test]
+    fn a_mission_copy_and_its_checkout_remain_one_finding_in_either_order() {
+        let mut input = base_input();
+        let mut mission = dirty_wt("/one");
+        mission.vapor_mission_id = Some("m-one".into());
+        input.worktrees = vec![dirty_wt("/two"), mission, dirty_wt("/one")];
+        let report = evaluate_session_sweep(&input);
+        input.worktrees.reverse();
+        assert_eq!(evaluate_session_sweep(&input), report);
+        assert_eq!(report.findings.len(), 2);
+        assert_eq!(report.findings[0].mission_id.as_deref(), Some("m-one"));
     }
 
     // [shepherd.disk]
