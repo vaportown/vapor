@@ -213,11 +213,16 @@ fn address(login: &Login) -> String {
 /// The limit for the week, or for the month if that is what the plan has.
 fn week(login: &Login) -> Option<&Window> {
     let mut windows = login.windows.iter();
-    windows.find(|window| window.only.is_none() && window.name != FIVE_HOURS)
+    windows.find(|window| {
+        window.only.is_none() && window.families.is_empty() && !window.is_five_hours()
+    })
 }
 
 fn five_hours(login: &Login) -> Option<&Window> {
-    login.windows.iter().find(|w| w.name == FIVE_HOURS)
+    login
+        .windows
+        .iter()
+        .find(|w| w.families.is_empty() && w.name == FIVE_HOURS)
 }
 
 /// The limit in the login's row. Without a week it is the one for five hours.
@@ -503,13 +508,29 @@ fn facts(login: &Login, home: &Home, has_curve: bool, width: usize, cx: &Cx) -> 
         facts.push(("Cost", says.into()));
     }
     let others = login.windows.iter().skip(limit(login).is_some().into());
-    for window in others.filter(|window| !(has_curve && window.name == FIVE_HOURS)) {
+    for window in others
+        .filter(|window| !(has_curve && window.families.is_empty() && window.name == FIVE_HOURS))
+    {
         let resets = window.resets.map(|at| format!(", resets {}", when(at)));
         let left = match window.left {
             0 => "empty".into(),
             left => format!("{left}% left"),
         };
         facts.push((window.name.as_str(), left + &resets.unwrap_or_default()));
+        if !window.families.is_empty()
+            && !window.is_five_hours()
+            && let Some(recent) = window.speed
+            && (recent > 0 || window.usual_speed.is_some_and(|u| u > 0))
+        {
+            let says = match (recent, window.usual_speed) {
+                (_, None) => format!("{} over 3h", rate(recent)),
+                (_, Some(usual)) => {
+                    let (recent, usual) = (rate(recent), rate(usual));
+                    format!("{recent} over 3h, {usual} over 2 days")
+                }
+            };
+            facts.push(("Claude speed", says));
+        }
     }
     if let Some(recent) = login.speed {
         let says = match (recent, login.usual_speed) {

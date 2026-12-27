@@ -551,7 +551,7 @@ fn display_name(offer: &Offer) -> String {
 
 /// Without the date, because a later snapshot isn't a newer release.
 fn version(offer: &Offer) -> Option<Vec<u32>> {
-    let (_, version) = choice::release(&offer.release)?;
+    let (_, version) = choice::release_for(offer.family.client(), &offer.release)?;
     Some(version.into_iter().take(3).collect())
 }
 

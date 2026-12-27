@@ -51,7 +51,7 @@ impl Refusal {
     }
 
     /// Whether the login is open again. The daemon asks the same function about its limits.
-    fn renewed(&self, account: &AccountRecord, now: u64) -> bool {
+    fn renewed(&self, account: &AccountRecord, third_party: bool, now: u64) -> bool {
         let Some(fresh) = &account.usage else {
             return false;
         };
@@ -75,9 +75,11 @@ impl Refusal {
             .as_ref()
             .filter(|usage| windows(usage).next().is_some());
         if let Some(old) = previous {
-            // A session that comes to Antigravity runs a Gemini model. The limit of the
-            // Claude and GPT models there says nothing about it.
-            return vapor_providers::antigravity::only_third_party_limit(account, now)
+            // A Gemini session on Antigravity is unaffected by a 3p-only limit; a 3p session
+            // is not renewed just because Gemini still has room.
+            let third_party_only =
+                !third_party && vapor_providers::antigravity::only_third_party_limit(account, now);
+            return third_party_only
                 || vapor_providers::reset_eligibility::session_renewed(
                     account.provider,
                     old,
@@ -223,17 +225,21 @@ impl Snapshot {
 
     // Use the pool reading that prompted this decision, both while watching
     // for room and when the worker actually requests a lease.
-    pub(super) fn still_limited<T: PoolTransport>(
+    pub(super) fn still_limited<T: PoolTransport + 'static>(
         &self,
         runner: &PtySessionRunner<T>,
     ) -> Vec<AccountId> {
+        let third_party = runner
+            .picked()
+            .is_some_and(|s| s.family.is_antigravity_third_party());
         let mut limited = runner.limited.borrow_mut();
         limited.retain(|id, refusal| {
             let row = self.accounts.iter().find(|row| &row.id == id);
             if let Some(row) = row {
                 refusal.learn(row, self.at);
             }
-            refusal.until > self.at && !row.is_some_and(|row| refusal.renewed(row, self.at))
+            refusal.until > self.at
+                && !row.is_some_and(|row| refusal.renewed(row, third_party, self.at))
         });
         limited.keys().cloned().collect()
     }
@@ -645,9 +651,9 @@ mod tests {
         let mut login = account("claude:b");
         login.provider = ProviderKind::Claude;
         login.usage = Some(reading(now, (0, None), (100, days)));
-        assert!(!unknown.renewed(&login, now));
+        assert!(!unknown.renewed(&login, false, now));
         login.usage = Some(reading(now, (0, None), (100, Some(now + 604_800))));
-        assert!(unknown.renewed(&login, now));
+        assert!(unknown.renewed(&login, false, now));
         for (refused, renewed) in [
             // The five hours were full, and the week goes on.
             (
@@ -751,16 +757,16 @@ mod tests {
                 observed_at_secs: at,
                 ..Default::default()
             });
-            assert_eq!(refusal.renewed(&row, 102), at == 101);
+            assert_eq!(refusal.renewed(&row, false, 102), at == 101);
         }
         row.usage.as_mut().unwrap().observed_at_secs = 101;
         row.readiness = AccountReadiness::Held {
             reason: "hold".into(),
         };
-        assert!(!refusal.renewed(&row, 102));
+        assert!(!refusal.renewed(&row, false, 102));
         row.readiness = AccountReadiness::Ready;
         row.provider = ProviderKind::Codex;
-        assert!(!refusal.renewed(&row, 102));
+        assert!(!refusal.renewed(&row, false, 102));
     }
 
     // [limit.wait] The daemon can learn of a reset before our fallback timer expires.
@@ -822,9 +828,9 @@ mod tests {
 
         // With no meter to compare, a window that began after the refusal is enough.
         let unknown = Refusal::after_upgrade(refusal, old);
-        assert!(unknown.renewed(&other, now));
+        assert!(unknown.renewed(&other, false, now));
         other.usage = Some(reading(now, 600, old));
-        assert!(!unknown.renewed(&other, now));
+        assert!(!unknown.renewed(&other, false, now));
     }
 
     // [limit.wait] Antigravity too can give usage back without a new reset time.
@@ -870,9 +876,16 @@ mod tests {
                 until: end,
                 usage: login(refused - 60, before).usage,
             };
-            let renewed = refusal.renewed(&login(now, after), now);
+            let renewed = refusal.renewed(&login(now, after), false, now);
             assert_eq!(renewed, open, "from {before:?} to {after:?}");
         }
+        // A parked 3p session is not renewed when only Gemini has room while 3p is still full.
+        let tp_refusal = Refusal {
+            at: refused,
+            until: end,
+            usage: login(refused - 60, (2_000, 10_000)).usage,
+        };
+        assert!(!tp_refusal.renewed(&login(now, (2_000, 10_000)), true, now));
     }
 
     // [limit.wait] A login with room can have used up the week of the session's own model.

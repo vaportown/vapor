@@ -61,8 +61,8 @@ impl Spinner {
         use Family::*;
         let dots = match family {
             None | Some(Local | OpenRouter) => 2,
-            Some(Sonnet | Terra | Helium | Mistral) => 3,
-            Some(Opus | Sol | Neon | Glm) => 4,
+            Some(Sonnet | Terra | Helium | AntigravitySonnet | Mistral) => 3,
+            Some(Opus | Sol | Neon | AntigravityOpus | Glm) => 4,
             Some(Fable | Astra | Carbon | DeepSeek) => 5,
             Some(Kimi) => 6,
         };

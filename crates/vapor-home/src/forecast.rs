@@ -13,9 +13,7 @@ use crate::view::{CellWidth, age};
 use vapor_core::ranking::RESERVE_ENDS_SECS;
 use vapor_core::usage_outlook::{LATE, curves::empty_at};
 pub use vapor_core::usage_outlook::{about, clock, day, short, until, when};
-use vapor_proto::home::{
-    Curve, FIVE_HOURS, Family, Login, LoginState, Outlook, Secs, Usage, Window,
-};
+use vapor_proto::home::{Curve, Family, Login, LoginState, Outlook, Secs, Usage, Window};
 
 /// A limit of a login, and how long what is left of it is enough.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,12 +54,44 @@ impl Lasts {
 /// first.window.left      // 21
 /// first.lasts.word(now)  // "~1h40"
 /// ```
+/// Whether an independent quota pool (such as Antigravity's third-party Claude models) has
+/// room on `login`. Returns `None` for models that share the login's primary quota pool, or
+/// when no independent pool window has been reported yet.
+pub fn own_pool_room(login: &Login, family: Family) -> Option<bool> {
+    if !family.is_antigravity_third_party() {
+        return None;
+    }
+    let mut own = login
+        .windows
+        .iter()
+        .filter(|window| window.families.contains(&family))
+        .peekable();
+    own.peek()?;
+    Some(own.all(|window| window.left > 0))
+}
+
 pub fn lasts(login: &Login, family: Option<Family>, now: Secs) -> Option<Limit<'_>> {
+    // An independent quota pool (such as Antigravity's third-party Claude models) governs
+    // only its listed families, and those families are governed only by it (never falling
+    // back to Gemini's windows).
+    let use_own_pool = family.is_some_and(|f| {
+        f.is_antigravity_third_party()
+            || login
+                .windows
+                .iter()
+                .any(|window| window.families.contains(&f))
+    });
     let (short, long): (Vec<_>, Vec<_>) = login
         .windows
         .iter()
-        .filter(|window| window.only.is_none() || window.only == family)
-        .partition(|window| window.name == FIVE_HOURS);
+        .filter(|window| {
+            if use_own_pool {
+                family.is_some_and(|f| window.families.contains(&f))
+            } else {
+                window.families.is_empty() && (window.only.is_none() || window.only == family)
+            }
+        })
+        .partition(|window| window.is_five_hours());
     let week = long.into_iter().min_by_key(|window| window.left);
     let limits = week.into_iter().chain(short);
     let limits = limits.map(|window| limit(login, window, now));
@@ -75,11 +105,15 @@ pub fn lasts(login: &Login, family: Option<Family>, now: Secs) -> Option<Limit<'
 
 /// How long this one of the login's limits lasts.
 pub fn limit<'a>(login: &Login, window: &'a Window, now: Secs) -> Limit<'a> {
-    let curve = match window.only {
-        _ if window.name == FIVE_HOURS => login.day.as_ref(),
-        None => login.week.as_ref(),
-        // Nobody measures how fast the limit of one model goes.
-        Some(_) => None,
+    let curve = if !window.families.is_empty() {
+        window.curve.as_ref()
+    } else {
+        match window.only {
+            _ if window.is_five_hours() => login.day.as_ref(),
+            None => login.week.as_ref(),
+            // Nobody measures how fast the limit of one model goes.
+            Some(_) => None,
+        }
     };
     let new = login
         .read
@@ -354,6 +388,7 @@ mod tests {
 
     #[test]
     fn the_limit_that_ends_first_counts() {
+        use vapor_proto::home::FIVE_HOURS;
         let resets = NOW + 3 * DAY;
         let mut login = login(&[430, 400, 370], Some(resets));
         let window = |name: &str, left, only| Window {
@@ -361,6 +396,11 @@ mod tests {
             left,
             resets: Some(NOW + 4 * HOUR),
             only,
+            families: Vec::new(),
+            short: false,
+            speed: None,
+            usual_speed: None,
+            curve: None,
         };
         let first = |login: &Login, family| {
             let first = lasts(login, family, NOW).unwrap();
@@ -392,6 +432,49 @@ mod tests {
 
         login.windows.clear();
         assert_eq!(lasts(&login, None, NOW), None, "it is paid by use");
+    }
+
+    #[test]
+    fn independent_pool_windows_govern_only_their_own_families() {
+        let gem_resets = NOW + 2 * HOUR;
+        let tp_resets = NOW + 6 * DAY;
+        let mut login = login(&[630, 630, 630], Some(gem_resets));
+        login.client = vapor_proto::home::Client::Antigravity;
+        login.windows.push(Window {
+            name: "Claude week".into(),
+            left: 90,
+            resets: Some(tp_resets),
+            only: None,
+            families: vec![Family::AntigravityOpus, Family::AntigravitySonnet],
+            short: false,
+            speed: Some(30),
+            usual_speed: None,
+            curve: Some(Curve {
+                read: NOW,
+                step: HOUR,
+                past: vec![990, 960, 930, 900],
+                ahead: vec![870, 840, 810],
+            }),
+        });
+        // Gemini family sees Gemini's Week (63%), ignoring 3p.
+        let neon = lasts(&login, Some(Family::Neon), NOW).unwrap();
+        assert_eq!(neon.window.name, "Week");
+        assert_eq!(neon.window.left, 63);
+        // Antigravity 3P Claude models see ONLY Claude week (90%) with its own forecast curve.
+        let opus = lasts(&login, Some(Family::AntigravityOpus), NOW).unwrap();
+        assert_eq!(opus.window.name, "Claude week");
+        assert_eq!(opus.window.left, 90);
+        assert!(matches!(opus.lasts, Lasts::Until(_)));
+        let sonnet = lasts(&login, Some(Family::AntigravitySonnet), NOW).unwrap();
+        assert_eq!(sonnet.window.name, "Claude week");
+        assert_eq!(sonnet.window.left, 90);
+        assert_eq!(own_pool_room(&login, Family::AntigravityOpus), Some(true));
+        assert_eq!(own_pool_room(&login, Family::Neon), None);
+
+        // Without any 3p window reported yet, 3p families do not fall back to Gemini's Week.
+        login.windows.retain(|w| w.families.is_empty());
+        assert_eq!(lasts(&login, Some(Family::AntigravityOpus), NOW), None);
+        assert_eq!(own_pool_room(&login, Family::AntigravityOpus), None);
     }
 
     // Finding 5. [usage.line]
