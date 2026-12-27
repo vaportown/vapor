@@ -160,7 +160,7 @@ Run `vapor guide` for [the instructions available inside a session](docs/agents.
 
 ### Watch a schedule or GitHub run across switches
 
-Client-side timers and loops stop when a session switches clients at a usage limit. Register a workflow run or recurring check with [`vapor monitor`](docs/monitors.md) so `vapord` keeps watching across switches and restarts, then wakes whichever harness runs the session next.
+Client-side timers and loops stop when a session switches logins or clients at a usage limit. Register a workflow run or recurring check with [`vapor monitor`](docs/monitors.md) so `vapord` keeps watching across switches and restarts, then wakes whichever harness runs the session next.
 
 ```sh
 vapor monitor add --github-run owner/repo#123456 "Report any failed job."
