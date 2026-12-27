@@ -40,7 +40,9 @@ and landings without changing files, processes, or branches. Use --since (for
 example 24h, 7d, or all) to bound ended sessions, --stale (default 30m) for
 waiting or launching stalls, --dir to narrow to one folder, and --no-missions
 to skip mission workers and worktrees. Sweep excludes the calling session and
-reports unavailable Rex or Git checks as unknown.
+reports unavailable Rex or Git checks as unknown. A stalled_upgrade lacks a
+receipt after --stale. An expired_upgrade needs a new decision before a run.
+Check the original job with vapor work show before acting.
 
 Check exit codes
   0   Fits

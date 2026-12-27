@@ -87,6 +87,7 @@ enum Command {
     },
     Settings(Vec<String>),
     Mission(Vec<String>),
+    Guidance(Vec<String>),
     Field(Vec<String>),
     Work(crate::work::Plan),
     Search {
@@ -208,7 +209,8 @@ impl Command {
             Self::Agent(_) => "agent",
             Self::AgentSetup => "agent setup",
             Self::OpenCode(_) => "opencode",
-            Self::Grid(_)
+            Self::Guidance(_)
+            | Self::Grid(_)
             | Self::Desktop(_)
             | Self::Layout(_)
             | Self::Bug { .. }
@@ -359,6 +361,7 @@ where
         "prs" | "pr" => Ok(Command::Prs(iter.collect())),
         "approve-hook" => Ok(Command::ApproveHook(iter.collect())),
         "forum" => Err(vapor_notify::REPORT_GONE.into()),
+        "guidance" => Ok(Command::Guidance(iter.collect())),
         "field" | "board" => Ok(Command::Field(iter.collect())),
         "work" => crate::work::parse(iter.as_slice()).map(Command::Work),
         "files" => Err(FILES_GONE.into()),
@@ -1587,6 +1590,7 @@ https://vapor.town/docs/grid#host
         Command::View(args) => views::run(&args).await,
         Command::Desktop(args) => desktop::run(&args),
         Command::Settings(args) => settings::run(&args).await,
+        Command::Guidance(args) => crate::guidance::run(&args).await,
         Command::Field(args) => crate::field::run(&args).await,
         Command::Work(plan) => crate::work::run(plan).await,
         Command::Mission(args) => crate::mission::run(&args).await,
