@@ -1067,6 +1067,22 @@ fn parse_provider(raw: &str) -> Result<ProviderKind, String> {
     }
 }
 
+fn only_a_text(args: &[String], parsed: &Result<Command, String>) -> bool {
+    asks_for_help(args)
+        || matches!(parsed, Ok(Command::View(a)) if views::offline(a))
+        || matches!(
+            parsed,
+            Ok(Command::Help
+                | Command::Version
+                | Command::Grid(_)
+                | Command::Desktop(_)
+                | Command::Layout(_)
+                | Command::Bug { .. }
+                | Command::AskClient { .. }
+                | Command::OpenCode(opencode::Action::Version))
+        )
+}
+
 #[tokio::main]
 pub async fn run_from_env() -> ExitCode {
     let Ok(args) = env::args_os()
@@ -1127,18 +1143,7 @@ pub async fn run_from_env() -> ExitCode {
         return exit_code(result);
     }
     let parsed = parse_args(args.clone());
-    let only_a_text = asks_for_help(&args)
-        || matches!(&parsed, Ok(Command::View(a)) if views::offline(a))
-        || matches!(
-            parsed,
-            Ok(Command::Help
-                | Command::Grid(_)
-                | Command::Desktop(_)
-                | Command::Layout(_)
-                | Command::Bug { .. }
-                | Command::AskClient { .. }
-                | Command::OpenCode(opencode::Action::Version))
-        );
+    let only_a_text = only_a_text(&args, &parsed);
     let parsed = match parsed {
         // Nothing is opened, asked, or written down for it.
         Ok(cmd) if only_a_text && handed.is_none() => return exit_code(run_command(cmd).await),
@@ -3906,6 +3911,14 @@ mod tests {
         );
         assert_eq!(parse_args(vec_s(&["--help"])).unwrap(), Command::Help);
         assert_eq!(parse_args(vec_s(&["--version"])).unwrap(), Command::Version);
+        for args in [vec_s(&["--version"]), vec_s(&["-V"]), vec_s(&["version"])] {
+            let parsed = parse_args(args.clone());
+            assert_eq!(parsed.as_ref().ok(), Some(&Command::Version));
+            assert!(
+                only_a_text(&args, &parsed),
+                "expected no state for {args:?}"
+            );
+        }
 
         assert_eq!(
             parse_args(vec_s(&[

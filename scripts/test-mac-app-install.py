@@ -60,4 +60,4 @@ with tempfile.TemporaryDirectory() as tmp:
     assert [scheme for item in urls for scheme in item["CFBundleURLSchemes"]] == ["vapor"]
     copy(source, fresh, False)
     subprocess.run(["codesign", "--verify", "--deep", "--strict", fresh], check=True)
-    assert set(root.iterdir()) == {fresh, link, legacy}
+    assert set(root.iterdir()) == {fresh, link, legacy}, sorted(p.name for p in root.iterdir())
