@@ -10,11 +10,27 @@ use std::time::{Duration, Instant};
 use vapor_core::project::Index;
 use vapor_proto::home::ProjectMatch;
 
+const FRESH: Duration = Duration::from_secs(300);
+const FIRST_RETRY: Duration = Duration::from_secs(15);
+
+#[derive(Default, Clone, Copy)]
+enum Scan {
+    #[default]
+    Needed,
+    Reading {
+        deadline: Instant,
+    },
+    Ready {
+        expires: Instant,
+    },
+}
+
 #[derive(Default, Clone)]
 pub(crate) struct Catalog {
     wake: Option<Sender<Event>>,
     projects: Vec<ProjectMatch>,
-    requested: bool,
+    scan: Scan,
+    backoff: Duration,
     index: Index,
     pending: Arc<Mutex<Option<Index>>>,
     history: Vec<String>,
@@ -34,6 +50,21 @@ fn name(project: &ProjectMatch) -> &str {
         .file_name()
         .and_then(|p| p.to_str())
         .unwrap_or_default()
+}
+
+// Rebuild from names so removed files leave no evidence. A missing checkout
+// could share a word with any other checkout, invalidating its apparent match.
+fn scan(
+    roots: &[ProjectMatch],
+    mut read: impl FnMut(&ProjectMatch, &mut Index) -> bool,
+) -> Option<Index> {
+    let mut index = Index::new(roots.iter().map(|p| name(p).to_owned()));
+    for project in roots {
+        if !read(project, &mut index) {
+            return None;
+        }
+    }
+    Some(index)
 }
 
 impl Catalog {
@@ -66,48 +97,63 @@ impl Catalog {
             self.pending = Arc::default();
             self.history.clear();
             self.last = None;
-            self.requested = false;
+            self.scan = Scan::Needed;
+            self.backoff = Duration::ZERO;
         }
     }
 
-    // A new slot cancels old work. A late result cannot restore a withdrawn checkout.
+    // A failed spawn and a stalled reader both leave the same deadline.
+    fn begin(&mut self, now: Instant) -> Instant {
+        let deadline = now + Duration::from_secs(12);
+        self.scan = Scan::Reading { deadline };
+        self.backoff = (self.backoff * 2).clamp(FIRST_RETRY, FRESH);
+        self.pending = Arc::default();
+        deadline
+    }
+
     pub(crate) fn refresh(&mut self, history: &History, projects: &[ProjectMatch]) {
+        self.refresh_at(history, projects, Instant::now());
+    }
+
+    fn refresh_at(&mut self, history: &History, projects: &[ProjectMatch], now: Instant) {
         self.names(projects);
-        if !self.requested {
-            self.requested = true;
-            if let Some(wake) = self.wake.clone()
-                && !projects.is_empty()
-            {
-                let slot = Arc::downgrade(&self.pending);
-                let roots = self.projects.clone();
-                let mut index = self.index.clone();
-                let _ = std::thread::Builder::new()
-                    .name("project-files".into())
-                    .spawn(move || {
-                        let deadline = Instant::now() + Duration::from_secs(12);
-                        for project in roots {
-                            let folder = Path::new(&project.folder);
-                            if slot.strong_count() == 0
-                                || Instant::now() >= deadline
-                                || vapor_os::paths::checkout_identity(folder).as_ref()
-                                    != Some(&project.identity)
-                                || !files::tracked(
-                                    folder,
-                                    deadline.min(Instant::now() + Duration::from_secs(2)),
-                                    |path| index.add_path(name(&project), path),
-                                )
-                            {
-                                return;
-                            }
-                        }
-                        if let Some(slot) = slot.upgrade() {
-                            *slot.lock().unwrap() = Some(index);
-                            let _ = wake.send(Event::Learned);
-                        }
+        if matches!(self.scan, Scan::Needed)
+            && let Some(wake) = self.wake.clone()
+            && !projects.is_empty()
+        {
+            let deadline = self.begin(now);
+            let slot = Arc::downgrade(&self.pending);
+            let roots = self.projects.clone();
+            let _ = std::thread::Builder::new()
+                .name("project-files".into())
+                .spawn(move || {
+                    let complete = scan(&roots, |project, index| {
+                        let folder = Path::new(&project.folder);
+                        slot.strong_count() > 0
+                            && Instant::now() < deadline
+                            && vapor_os::paths::checkout_identity(folder).as_ref()
+                                == Some(&project.identity)
+                            && files::tracked(
+                                folder,
+                                deadline.min(Instant::now() + Duration::from_secs(2)),
+                                |path| index.add_path(name(project), path),
+                            )
                     });
-            }
-        }
-        if let Some(index) = self.pending.lock().unwrap().take() {
+                    if let Some(index) = complete
+                        && let Some(slot) = slot.upgrade()
+                    {
+                        *slot.lock().unwrap() = Some(index);
+                        let _ = wake.send(Event::Learned);
+                    }
+                });
+        } else if let Scan::Reading { deadline } = self.scan
+            && now < deadline
+            && let Some(index) = self.pending.lock().unwrap().take()
+        {
+            self.scan = Scan::Ready {
+                expires: now + FRESH,
+            };
+            self.backoff = Duration::ZERO;
             self.index = index;
             self.history.clear();
             self.last = None;
@@ -138,14 +184,34 @@ impl Catalog {
     }
 
     pub(crate) fn resolve(&mut self, text: &str) -> Option<ProjectMatch> {
+        self.resolve_at(text, Instant::now())
+    }
+
+    fn resolve_at(&mut self, text: &str, now: Instant) -> Option<ProjectMatch> {
+        // Only a draft schedules a retry. The screen starts the reader
+        // when it handles the wake, outside the key handler.
+        let due = match self.scan {
+            Scan::Needed => false,
+            Scan::Reading { deadline } => now >= deadline + self.backoff,
+            Scan::Ready { expires } => now >= expires,
+        };
+        if due {
+            self.scan = Scan::Needed;
+            self.last = None;
+            if let Some(wake) = &self.wake {
+                let _ = wake.send(Event::Learned);
+            }
+        }
         if let Some((draft, found)) = &self.last
             && draft == text
         {
             return found.clone();
         }
-        let found = self
-            .index
-            .find(text)
+        let target = match self.scan {
+            Scan::Ready { .. } => self.index.find(text),
+            Scan::Needed | Scan::Reading { .. } => self.index.named(text),
+        };
+        let found = target
             .and_then(|target| self.projects.iter().find(|p| name(p) == target))
             .cloned();
         self.last = (text.len() <= 8192).then(|| (text.to_owned(), found.clone()));
@@ -157,23 +223,84 @@ impl Catalog {
 mod tests {
     use super::*;
 
+    fn complete() -> Index {
+        let mut index = Index::new(["orchard.test".into()]);
+        index.add_path("orchard.test", "plum/blossom.png");
+        index
+    }
+
+    // [prompt.choice]
     #[test]
-    fn partial_or_withdrawn_indexes_cannot_influence_a_draft() {
+    fn failure_after_reading_one_checkout_discards_the_whole_scan() {
+        let mut roots = Catalog::fixture("/src/orchard.test").projects;
+        roots.extend(Catalog::fixture("/src/willow.test").projects);
+        let result = scan(&roots, |project, index| {
+            index.add_path(name(project), "plum/blossom.png");
+            name(project) == "orchard.test"
+        });
+        assert!(result.is_none());
+    }
+
+    // [prompt.choice] A failed scan must not disable matching for this screen.
+    #[test]
+    fn a_retry_needs_a_draft_and_waits_longer_after_repeated_failures() {
+        let mut catalog = Catalog::fixture("/src/orchard.test");
+        let (wake, events) = std::sync::mpsc::channel();
+        let projects = catalog.projects.clone();
+        let history = History::default();
+        let mut now = Instant::now();
+        catalog.wake = Some(wake);
+        for delay in [15, 30, 60, 120, 240, 300, 300] {
+            let deadline = catalog.begin(now);
+            now = deadline + Duration::from_secs(delay);
+            assert!(
+                catalog
+                    .resolve_at("plum", now - Duration::from_secs(1))
+                    .is_none()
+            );
+            assert!(events.try_recv().is_err());
+            catalog.refresh_at(&history, &projects, now);
+            assert!(events.try_recv().is_err());
+            assert!(catalog.resolve_at("plum blossom", now).is_none());
+            assert!(catalog.resolve_at("plum blossom", now).is_none());
+            assert!(matches!(events.try_recv(), Ok(Event::Learned)));
+            assert!(events.try_recv().is_err());
+        }
+    }
+
+    // [prompt.choice] An expired result must never replace the latest complete index.
+    #[test]
+    fn expired_or_withdrawn_indexes_cannot_influence_a_draft() {
         let mut history = History::default();
         history.started("Fix orchard.test plum selector");
         let mut catalog = Catalog::fixture("/src/orchard.test");
         let projects = catalog.projects.clone();
-        catalog.refresh(&history, &projects);
-        assert!(catalog.resolve("plum blossom").is_none());
-        let mut complete = Index::new(["orchard.test".into()]);
-        complete.add_path("orchard.test", "plum/blossom.png");
-        *catalog.pending.lock().unwrap() = Some(complete);
-        catalog.refresh(&history, &projects);
-        assert_eq!(catalog.resolve("plum blossom"), Some(projects[0].clone()));
+        let late = catalog.begin(Instant::now());
+        *catalog.pending.lock().unwrap() = Some(complete());
+        catalog.refresh_at(&history, &projects, late);
+        assert!(catalog.resolve_at("plum blossom", late).is_none());
+        let now = late + Duration::from_secs(15);
+        assert!(catalog.resolve_at("plum blossom", now).is_none());
+        catalog.begin(now);
+        *catalog.pending.lock().unwrap() = Some(complete());
+        catalog.refresh_at(&history, &projects, now);
+        assert_eq!(
+            catalog.resolve_at("plum blossom", now),
+            Some(projects[0].clone())
+        );
+        assert!(catalog.backoff.is_zero());
+        let stale = now + FRESH;
+        assert!(catalog.resolve_at("plum blossom", stale).is_none());
+        assert_eq!(
+            catalog.resolve_at("fix orchard.test", stale),
+            Some(projects[0].clone())
+        );
+
+        catalog.begin(stale);
         let previous = catalog.pending.clone();
-        catalog.refresh(&history, &[]);
-        *previous.lock().unwrap() = Some(Index::new(["orchard.test".into()]));
-        catalog.refresh(&history, &[]);
-        assert!(catalog.resolve("fix orchard.test").is_none());
+        catalog.refresh_at(&history, &[], stale);
+        *previous.lock().unwrap() = Some(complete());
+        catalog.refresh_at(&history, &[], stale);
+        assert!(catalog.resolve_at("fix orchard.test", stale).is_none());
     }
 }
