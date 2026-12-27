@@ -210,6 +210,7 @@ pub(super) fn wait_for_replacement_admission(
             }
             Ok(PtyEvent::Wake) => {}
             Ok(PtyEvent::Eof) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                rep.eof_seen = true;
                 // One read may include work or a question followed by a
                 // clear. On a fresh VT, each non-space cell requires one
                 // change. Overwrites, erases and scrolling cost extra.
