@@ -92,6 +92,7 @@ USAGE:
       only. Add --wait to wait for the result in this terminal.
       After approval, use `vapor land --merge <url>` with the full pull request URL.
   vapor prs list|track|untrack|sweep      Follow a review or request a reminder after it merges
+  vapor monitor add|ls|show|done|rm       Watch a schedule or GitHub run across harness switches
   vapor mission --help                    Keep a piece of work going until it is done
   vapor field [--help]                    Read project decisions, replay checks, and reserve files
   vapor board [--help]                    Another name for vapor field

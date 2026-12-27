@@ -15,6 +15,7 @@ mod history;
 pub mod landings;
 pub mod locks;
 pub mod missions;
+pub mod monitors;
 pub mod notifications;
 mod schema;
 pub mod scrub;

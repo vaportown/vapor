@@ -1308,8 +1308,8 @@ impl VaporStore {
             for row in &waiting {
                 let told = match row.source.as_str() {
                     "mission" => crate::missions::may_tell(conn, &row.session, &row.id)?,
-                    // A check that failed gives a worker something to do too.
-                    "landing" => !crate::missions::rests(conn, &row.session)?,
+                    // A check that failed or a monitor wake gives a worker something to do too.
+                    "landing" | "monitor" => !crate::missions::rests(conn, &row.session)?,
                     _ => true,
                 };
                 if !told {
@@ -1470,6 +1470,7 @@ impl VaporStore {
         now: u64,
     ) -> Result<usize, String> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let host = guard.clock.device_hex16().to_owned();
         let changed = guard.conn.with_tx(|conn| {
             let retired = conn.execute(
                 "UPDATE session_inbox SET state = 'failed', outcome = ?2, settled_at = ?3, \
@@ -1484,6 +1485,12 @@ impl VaporStore {
                 "UPDATE landing_sessions SET muted = 1 \
                  WHERE wrapper_session = ?1 OR (?2 IS NOT NULL AND session = ?2)",
                 &[wrapper_session.into(), opt_text(session_record)],
+            )?;
+            conn.execute(
+                "UPDATE session_monitors SET phase = 'cancelled', next_check_at_secs = NULL, \
+                 updated_at_secs = ?3, detail = 'conversation reset' \
+                 WHERE host = ?1 AND session_id = ?2 AND phase = 'active'",
+                &[host.as_str().into(), wrapper_session.into(), now.into()],
             )?;
             Ok(retired)
         })?;

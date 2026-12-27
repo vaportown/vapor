@@ -13,6 +13,7 @@ pub mod verification;
 pub use login::{FIRST_LOGIN, NATIVE_LOGIN, SHARING, Sharing, login_address, login_plan_code};
 pub mod messaging_shepherd;
 pub mod missions;
+pub mod monitors;
 pub mod pool_governor;
 pub mod selection_effects;
 pub mod session_approval;

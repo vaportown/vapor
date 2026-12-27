@@ -30,6 +30,7 @@ const SCRIPTS: &[&str] = &[
     include_str!("field.sql"),
     include_str!("verification.sql"),
     include_str!("views.sql"),
+    include_str!("monitors.sql"),
 ];
 
 /// The `_vapor_meta` value an open records once it has migrated a store: this version, its

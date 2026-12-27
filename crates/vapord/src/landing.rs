@@ -4938,6 +4938,28 @@ mod tests {
                         work(format_courteous_message(text, Some("manager"), None, false))
                     })
                     .collect(),
+                vapor_core::monitors::MESSAGE_SOURCE => vec![
+                    work(vapor_core::monitors::timer_wake_line(
+                        "mon-1",
+                        "TestFlight 158",
+                        1,
+                        24,
+                        "Check build 158 review status.",
+                    )),
+                    work(vapor_core::monitors::github_run_completed_line(
+                        "mon-2",
+                        "Release",
+                        "owner/name",
+                        42,
+                        "success",
+                        "Verify published release.",
+                    )),
+                    work(vapor_core::monitors::expired_line(
+                        "mon-3",
+                        "TestFlight 158",
+                        "reached expiry",
+                    )),
+                ],
                 "shepherd" => {
                     let lines: Vec<_> = [
                         TrackedPrAction::Conflict,

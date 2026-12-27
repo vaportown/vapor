@@ -271,6 +271,8 @@ struct RuntimeNotes {
     hook_judge_standby: StdMutex<vapor_providers::judge::JudgeStandby>,
     /// The forge landings read and the supervisor's wake.
     landing: crate::landing::LandingNotes,
+    /// The session monitors poller and supervisor wake.
+    monitors: crate::monitors::MonitorNotes,
     /// The usage pass `POST /v1/probe` starts or joins.
     usage_pass: crate::shared_pass::SharedPass,
     /// Held while one session is shown in Rex, with the last one shown.
@@ -329,6 +331,7 @@ impl Default for RuntimeNotes {
             approval_controls: crate::session_approval::Sessions::default(),
             hook_judge_standby: StdMutex::new(vapor_providers::judge::JudgeStandby::default()),
             landing: crate::landing::LandingNotes::default(),
+            monitors: crate::monitors::MonitorNotes::default(),
             usage_pass: crate::shared_pass::SharedPass::default(),
             focus_turn: Mutex::default(),
             focus_requests: AtomicU64::new(0),
@@ -818,6 +821,11 @@ impl DaemonState {
         &self.inner.runtime.landing
     }
 
+    /// The session monitor supervisor's in-memory notes.
+    pub(crate) fn monitor_notes(&self) -> &crate::monitors::MonitorNotes {
+        &self.inner.runtime.monitors
+    }
+
     /// A recovered session can have a new wrapper on the same record. Capture
     /// the wrapper that owns each notice before publishing it. Lock tasks
     /// before the store, in the same order as session recovery.
@@ -1137,6 +1145,15 @@ impl DaemonState {
             let ended = matches!(task.state, TaskState::Exited | TaskState::Failed);
             // The session's need is a record before any reader hears of the change.
             crate::notifications_v2::session_changed(self, &task);
+            if ended
+                && task
+                    .host_id
+                    .as_ref()
+                    .is_none_or(|host| host == self.host_id())
+                && let Some(wrapper) = task.session_id.as_ref()
+            {
+                crate::monitors::session_ended(self, &wrapper.0);
+            }
             self.before_session_publish(&task.id);
             if ended && crate::tasks::leaves_nothing(&task) {
                 if let Ok(mut store) = self.inner.tasks.write() {
@@ -4721,6 +4738,7 @@ impl DaemonState {
                 .collect()
         };
         for session in &ended_sessions {
+            crate::monitors::session_ended(self, session);
             let _order = self.approval_order();
             let closed = self.inner.runtime.approvals.settle_open(
                 session,

@@ -203,3 +203,81 @@ fn a_folders_name_is_printed_as_text_in_its_own_row() {
         printed(refuses, refused);
     }
 }
+
+#[test]
+fn monitor_reads_authenticate_with_local_token_or_session_token_without_auth_env() {
+    let home = tempfile::tempdir().unwrap();
+    let token_dir = home.path().join(".local/share/vapor");
+    std::fs::create_dir_all(&token_dir).unwrap();
+    std::fs::write(token_dir.join("local-token"), "person-local-secret\n").unwrap();
+    let session_tok = format!("vapor-session-{}.{}", "a".repeat(16), "b".repeat(64));
+
+    let sample = json!({
+        "id": "mon-1",
+        "session_id": "vapor-1-100",
+        "target": {"kind": "timer"},
+        "phase": "active",
+        "label": FOLDER,
+        "prompt": "Check release.",
+        "interval_secs": 300,
+        "checks_fired": 0,
+        "max_checks": 5,
+        "created_at_secs": 100,
+        "updated_at_secs": 100,
+        "next_check_at_secs": 400,
+        "expires_at_secs": 10000,
+        "consecutive_errors": 0
+    });
+    let list_json = serde_json::to_string(&json!([sample])).unwrap();
+    let one_json = serde_json::to_string(&sample).unwrap();
+
+    let expected_person = "Bearer person-local-secret".to_owned();
+    let expected_session = format!("Bearer {session_tok}");
+    let server = stand_in::serve(move |asked| {
+        let auth = asked.auth.as_deref().unwrap_or("");
+        if auth != expected_person && auth != expected_session {
+            asked.answer(401, "missing or wrong bearer token");
+            return;
+        }
+        if asked.what.starts_with("GET /v1/monitors/mon-1") {
+            asked.answer(200, &one_json);
+        } else if asked.what.starts_with("GET /v1/monitors") {
+            asked.answer(200, &list_json);
+        } else {
+            asked.answer(404, "not found");
+        }
+    });
+
+    // Person outside a session (VAPOR_AUTH_TOKEN unset) authenticates with local-token file.
+    for args in [&["monitor", "ls"][..], &["monitor", "show", "mon-1"][..]] {
+        let out = Command::new(env!("CARGO_BIN_EXE_vapor"))
+            .args(args)
+            .env_clear()
+            .env("HOME", home.path())
+            .env("VAPOR_DAEMON_URL", format!("http://{server}"))
+            .current_dir(home.path())
+            .output()
+            .unwrap();
+        let said = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+        assert!(out.status.success(), "{args:?}: {said}");
+        assert!(said.contains("api") && said.contains("end"), "{said:?}");
+        assert!(!said.contains('\u{202e}'), "{said:?}");
+    }
+
+    // Wrapped session (VAPOR_AUTH_TOKEN unset) authenticates with its session token.
+    for args in [&["monitor", "ls"][..], &["monitor", "show", "mon-1"][..]] {
+        let out = Command::new(env!("CARGO_BIN_EXE_vapor"))
+            .args(args)
+            .env_clear()
+            .env("HOME", home.path())
+            .env("VAPOR_DAEMON_URL", format!("http://{server}"))
+            .env("VAPOR_SESSION_ID", "vapor-1-100")
+            .env("VAPOR_SESSION_TOKEN", &session_tok)
+            .current_dir(home.path())
+            .output()
+            .unwrap();
+        let said = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+        assert!(out.status.success(), "{args:?}: {said}");
+        assert!(said.contains("mon-1"), "{said:?}");
+    }
+}

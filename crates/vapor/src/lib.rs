@@ -32,6 +32,7 @@ mod http1;
 pub mod land_cli;
 mod launch_choice;
 pub mod mission;
+pub mod monitor_cli;
 pub mod msg_cli;
 pub mod notification_cli;
 mod onboarding;
