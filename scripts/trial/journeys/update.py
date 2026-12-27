@@ -475,7 +475,7 @@ def came_over(me, cake):
     """Each old mission is there once. One with a date goes on, and every other one waits for the person, who hears why."""
     home, now, found = me.home, time.time(), now_missions(me)
     home.picture("missions-after-the-update", json.dumps([list(found.values()), me.feed()["needs"]], indent=1))
-    for name, words in (("paint", "It had no next date"), ("bell", "It had no next date"), ("news", "names Vapor Forum"), ("photos", "no longer checks for spare capacity"), ("plants", "")):
+    for name, words in (("paint", "It had no next date"), ("bell", "It had no next date"), ("news", "names Vapor Forum"), ("photos", "does not check for spare capacity"), ("plants", "")):
         state, line, _ = found[name]
         home.check(state == "paused" and words in line, f"“{name}” is {state} with “{line}”, not paused with “{words}”")
     state, _, links = found["links"]
@@ -512,9 +512,9 @@ def missions(home):
     found, needs = now_missions(me), me.feed()["needs"]
     home.picture("missions-after-the-second-update", json.dumps([list(found.values()), needs], indent=1))
     home.check("links" not in found or found["links"][0] == "archived", f"“links” ended in the old version and is {found.get('links')}")
-    home.check(found["cake"][0] == "paused" and "resumed in the previous version" in found["cake"][1], f"“cake” was resumed in the old version and is {found['cake']}")
+    home.check(found["cake"][0] == "paused" and "imported mission resumed" in found["cake"][1], f"“cake” was resumed in the old version and is {found['cake']}")
     home.check(found["paint"][0] == "paused" and found["paint"][2]["brief"] == "Paint the door", f"“paint” is {found['paint']}")
-    asks = [need for need in needs if "previous version" in json.dumps(need)]
+    asks = [need for need in needs if "imported mission" in json.dumps(need)]
     home.check(len(asks) == 2, f"two missions changed in the old version, and the queue names {len(asks)} of them")
     screen.picture("missions-again")
     ran = home.calls("manager turn") + home.calls("prompt")
@@ -623,7 +623,7 @@ def missions_at_work(home):
                         ("page", "The page is written."), ("roof", "The roof is tight.")):
         home.check(len(lines(name, words)) == 1, f"“{words}” stands in the log of “{name}” {len(lines(name, words))} times")
     state, line, _ = now_missions(me)["roof"]
-    home.check(state == "paused" and "previous version" in line, f"a mission whose session ended in the old version is {state} with “{line}”")
+    home.check(state == "paused" and "imported mission" in line, f"a mission whose session ended in the old version is {state} with “{line}”")
     home.check("brief changed" not in line, f"nobody changed the brief of this mission, and Vapor says: {line}")
     passes = [call["prompt"][:40] for call in home.calls("prompt") if "Mission: " in call["prompt"]]
     home.check(len(passes) == 4, f"four missions had one session each, and these started: {passes}")

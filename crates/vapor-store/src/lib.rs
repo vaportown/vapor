@@ -313,10 +313,15 @@ pub(crate) fn normalize_device_hex16(raw: &str) -> String {
     hex_encode(&Sha256::digest(trimmed.as_bytes())[..8])
 }
 
+// The WAL reader and writer need the same two forms of the device ID.
+// Landings use the host ID verbatim. The session clock uses 16 hex digits.
+struct StoreDevice {
+    host: String,
+    hex16: String,
+}
+
 struct StoreInner {
     conn: SqliteConn,
-    // Landings use the host ID verbatim. The session clock uses 16 hex digits.
-    host: String,
     landing_lookups: Vec<std::sync::Weak<landings::LandingRecipient>>,
 }
 
@@ -331,7 +336,7 @@ pub struct VaporStore {
     checkpointer: Arc<std::sync::Mutex<Option<SqliteConn>>>,
     inner: Arc<Mutex<StoreInner>>,
     gate: Arc<StoreGate>,
-    device: Arc<str>,
+    device: Arc<StoreDevice>,
     path: Option<Arc<PathBuf>>,
     commits: Arc<AtomicU64>,
     append_queue: Arc<events::AppendQueue>,
@@ -397,13 +402,15 @@ impl VaporStore {
         path: Option<PathBuf>,
         device_id: &str,
     ) -> Self {
-        let device: Arc<str> = Arc::from(normalize_device_hex16(device_id));
+        let device = Arc::new(StoreDevice {
+            host: device_id.into(),
+            hex16: normalize_device_hex16(device_id),
+        });
         Self {
             reader: reader.map(|r| Arc::new(Mutex::new(r))),
             checkpointer: Arc::new(std::sync::Mutex::new(None)),
             inner: Arc::new(Mutex::new(StoreInner {
                 conn,
-                host: device_id.into(),
                 landing_lookups: Vec::new(),
             })),
             gate: Arc::new(StoreGate::new()),
@@ -415,7 +422,7 @@ impl VaporStore {
     }
 
     pub(crate) fn device_hex16(&self) -> &str {
-        &self.device
+        &self.device.hex16
     }
 
     pub(crate) fn record_commit(&self) {

@@ -261,7 +261,7 @@ fn past_results_come_over_as_read() {
             (
                 vapor,
                 EntryKind::Note,
-                "Entries above were written for the old version."
+                "Vapor imported the entries above."
             ),
         ]
     );

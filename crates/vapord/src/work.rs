@@ -19,9 +19,9 @@ use vapor_proto::{
     TaskState,
     field::valid_id,
     missions::mission_of,
-    work::{Action, Card, Edit, Goal, Record, Reply, Report, Request, Subject},
+    work::{Action, Card, Edit, Record, Reply, Report, Request, Subject},
 };
-use vapor_store::VaporStore;
+use vapor_store::{VaporStore, work::WorkConditions};
 
 const DENIED: &str = "Choose work owned by this session or assigned for its review.";
 const FOLDER: &str = "Choose a local session or mission in the same project.";
@@ -382,12 +382,26 @@ impl<'a> Scope<'a> {
             crate::home::touch(self.state);
             self.state.mission_wake().notify_one();
         }
+        if !matches!(self.actor, Actor::Person) && records.iter().any(|r| !self.allowed(r)) {
+            return Err(DENIED.into());
+        }
+        let records = if list {
+            self.db.work_summaries(records)?
+        } else {
+            records
+                .into_iter()
+                .map(|record| {
+                    let checks = if self.reviewer(&record) {
+                        WorkConditions::default()
+                    } else {
+                        self.db.work_conditions(&record)
+                    };
+                    (record, checks)
+                })
+                .collect()
+        };
         let mut items = Vec::new();
-        for mut record in records {
-            let person = matches!(self.actor, Actor::Person);
-            if !person && !self.allowed(&record) {
-                return Err(DENIED.into());
-            }
+        for (mut record, checks) in records {
             let delivery = if opening || !list {
                 delivery::reports(self, &record, opening)?
             } else {
@@ -405,6 +419,7 @@ impl<'a> Scope<'a> {
                 } else {
                     "Review this commit and report your finding.".into()
                 };
+                record.merge_commit = None;
                 record.pending = None;
                 record.hold = None;
                 record.wait = None;
@@ -415,7 +430,7 @@ impl<'a> Scope<'a> {
                 }
                 blockers = work::blockers(&record);
             } else {
-                blockers = conditions(self.db, &record, list);
+                blockers = conditions(&record, checks);
                 if !list {
                     history = self
                         .db
@@ -447,29 +462,22 @@ impl<'a> Scope<'a> {
     }
 }
 
-fn conditions(db: &VaporStore, record: &Record, fast: bool) -> Vec<String> {
+fn conditions(record: &Record, checks: WorkConditions) -> Vec<String> {
     let mut reasons = work::blockers(record);
-    if record.open() {
-        for dep in &record.dependencies {
-            if db.work_decision(&record.project, &dep.topic) != Ok(Some(dep.number)) {
-                reasons.push(format!(
-                    "Read the current Field decision for {} before relying on #{}.",
-                    dep.topic, dep.number
-                ));
-            }
-        }
-        if fast && !record.checks.is_empty() {
-            reasons.push(db.work_evidence_hint(record).err().unwrap_or_else(|| {
-                format!("Verify the worktree with vapor work show {}.", record.id)
-            }));
-        }
-        if let Some(target) = &record.target
-            && let Some(url) = &target.url
-            && let Err(message) =
-                db.work_landing_goal(url, &target.head, record.until == Some(Goal::Merged))
-        {
-            reasons.push(message);
-        }
+    for dep in checks.changed {
+        reasons.push(format!(
+            "Read the current Field decision for {} before relying on #{}.",
+            dep.topic, dep.number
+        ));
+    }
+    if let Some(hint) = checks.evidence {
+        reasons.push(match hint {
+            Ok(()) => format!("Verify the worktree with vapor work show {}.", record.id),
+            Err(reason) => reason,
+        });
+    }
+    if let Some(message) = checks.landing_error {
+        reasons.push(message);
     }
     reasons
 }
@@ -479,10 +487,10 @@ pub(crate) fn cards(state: &DaemonState) -> Vec<Card> {
     let Ok(db) = state.vapor_store() else {
         return Vec::new();
     };
-    db.work_list(None)
+    db.work_overview()
         .unwrap_or_default()
         .into_iter()
-        .map(|r| work::card(&r, &conditions(&db, &r, true)))
+        .map(|(r, checks)| work::card(&r, &conditions(&r, checks)))
         .collect()
 }
 

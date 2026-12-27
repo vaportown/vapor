@@ -150,6 +150,57 @@ async fn review_reveals_only_the_assignment_and_requires_the_named_session() {
     assert!(cards(&f.state).is_empty());
 }
 
+// [work.request] The reviewed head belongs to the assignment. The owner's
+// completion receipt stays private after the assignment closes.
+#[tokio::test]
+async fn closed_review_hides_the_owners_merge_receipt() {
+    let f = Fixture::new();
+    let (_, writer) = f.session("writer", "app", None);
+    let (_, peer) = f.session("peer", "app", None);
+    f.send(&writer, start(), OK).await;
+    let head = "a".repeat(40);
+    let receipt = "b".repeat(40);
+    f.send(
+        &writer,
+        change(1, json!({"target":{"head":head,"reviewer":"peer"}})),
+        OK,
+    )
+    .await;
+    f.send(
+        &peer,
+        change(
+            2,
+            json!({"review":{"head":head,"pass":true,"finding":"Ready"}}),
+        ),
+        OK,
+    )
+    .await;
+    let db = f.state.vapor_store().unwrap();
+    db.work_change(
+        1,
+        3,
+        "person",
+        &Edit::Finish {
+            result: "Done".into(),
+        },
+        12,
+        None,
+        None,
+        |record| {
+            record.result = Some("Done".into());
+            record.merge_commit = Some(receipt.clone());
+            Ok(())
+        },
+    )
+    .unwrap();
+    let show = json!({"action":{"show":{"id":1}}});
+    let owner = f.send(&writer, show.clone(), OK).await;
+    assert_eq!(owner["items"][0]["record"]["merge_commit"], receipt);
+    let reviewer = f.send(&peer, show, OK).await;
+    assert_eq!(reviewer["items"][0]["record"]["target"]["head"], head);
+    assert!(!reviewer.to_string().contains(&receipt));
+}
+
 // [work.request]
 #[tokio::test]
 async fn one_off_to_mission_preserves_the_hold_and_retires_the_previous_owner() {

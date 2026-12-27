@@ -24,7 +24,7 @@ Vapor checks possible questions on this machine. To let a running Muse Glimmer 1
 - A shell tool may stop a long wait. Use `--key <key>` to find the same open question when you ask again. Changing it creates a new ID and tells the earlier caller that the question was replaced.
 - Use `--no-wait` to return at once. Add `--expires-at <UTC timestamp>` to keep the question open after the session ends until the person answers or the deadline passes.
 - Say what you did, and what went wrong, in your last message. Put a long report into a Markdown file in the project, and name the file there.
-- The person answers under **Needs you**. `vapor notification ls` lists what your session has waiting there.
+- The person answers under **Needs you**. `vapor notification ls` lists what your session has waiting there. The open Vapor screen tells Rex when a request arrives, so leave the tab badge to Rex.
 - Outside a mission, `vapor ask --permission "<one action and its target>?"` asks for permission to do that once. Only **Allow once** exits 0. Stop on any other result. The command changes nothing by itself.
 
 Interrupt only for what blocks your work: a sign-in, a decision, or an approval. Keep working where you can while you wait, and ask your questions together.
@@ -190,7 +190,7 @@ With **Approve routine permissions** on, Vapor answers the trust question for th
 - `VAPOR_SESSION_ID` stays the same across switches. `VAPOR_ACCOUNT_ID` names the current harness. `VAPOR_TASK_ID` is set in sessions Vapor started in a Rex pane.
 - `vapor doctor` checks the daemon, Rex, the logins, the last updates of Antigravity and Codex, and the settings files. It names the fix for each problem. With `--json`, read each check's `status`, because the command exits 0 even when it finds a problem. `vapor doctor codex` checks the Codex package.
 - Run `vapor sessions resume <id>` only when the person asks. A Vapor session ID reopens a closed session from any client if it has a saved conversation. An earlier ID of a Claude conversation leads to where it went on. If the agent went on in more than one copy, the command lists them, and the person picks one. Without an ID, the command lists only lost Claude sessions with saved conversations. `--all` reopens that list.
-- Reopening a session keeps its model, effort, permission mode, and limits on automatic help even when Rex recovery is off. If Vapor 0.7.85 saved no limits for that session, the preview says it will run with the person's current settings.
+- Reopening a session keeps its model, effort, permission mode, and limits on automatic help even when Rex recovery is off. If the session has no saved limits, the preview says it will run with the person's current settings.
 - The person can switch automatic help off. `--no-primer` or `VAPOR_PRIMER=0` drops the note that points here. `--no-auto-approve`, `--no-auto-continue`, and `--no-auto-followup` stop the matching behavior. `--approvals review` asks the person about each request, and `--approvals off` asks without a judge. Either flag also stops follow-ups for that session.
 
 ## Vapor Browser

@@ -10,7 +10,7 @@ A decision stays current until someone replaces it. A note can quote a discarded
 
 Use `vapor field work` to reserve a path. Use [`vapor work`](work.md) to follow a request through review or a handoff. They have separate numbers. Releasing a reservation leaves the request alone.
 
-Use a matching Vapor CLI and daemon. Run `vapor field --help` to check for the command. The name `vapor board` accepts the same arguments. If you have an older release, [check for an update](../README.md#update) or [build Vapor from source](../README.md#build-from-source). To work without Vapor, install the standalone command below.
+Use a matching Vapor CLI and daemon. Run `vapor field --help` to check for the command. The name `vapor board` accepts the same arguments. If the command is missing, [check for an update](../README.md#update) or [build Vapor from source](../README.md#build-from-source). To work without Vapor, install the standalone command below.
 
 ## Use Field on its own
 
@@ -65,7 +65,7 @@ In a second terminal, open the same folder and look up the file.
 vapor-field find --file src/upload.rs
 ```
 
-On a fresh database, Ada has reservation `#2` and decision `#1`. Use the numbers in your output. Numbers belong to the database, so another project may have used earlier ones. The [source build](../README.md#build-from-source) labels a reservation as shown below. Vapor 0.8.14 calls it work.
+On a fresh database, Ada has reservation `#2` and decision `#1`. Use the numbers in your output. Numbers belong to the database, so another project may have used earlier ones. If your output labels the reservation `work`, use the number on that line.
 
 ```text
 Vapor Field

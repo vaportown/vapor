@@ -168,7 +168,9 @@ jobs:
             Cargo.toml .github/workflows/release-build.yml scripts/trial 'crates/*/src/work*' \
             'crates/*/src/field*' crates/vapor-field 'crates/*/src/mission*' 'crates/*/src/landing*' \
             'crates/*/src/verification*' 'crates/*/src/messaging*' 'crates/vapord/src/tasks*' \
-            crates/vapord/src/inbox.rs crates/vapor-store/src/schema.rs; then
+            crates/vapord/src/inbox.rs crates/vapor-store/build.rs \
+            crates/vapor-store/src/schema.rs crates/vapor-store/src/schema_scripts.rs \
+            'crates/vapor-store/src/*.sql'; then
             python3 -B scripts/trial/test_run.py
             python3 -B scripts/trial/run.py --bins "dist/vapor-$TAG-$TARGET" \
               --out "$RUNNER_TEMP/work" --require work.transfer work.round-trip

@@ -241,7 +241,7 @@ fn the_printed_command_and_profile_entry_treat_the_install_folder_as_text() {
 }
 
 #[test]
-fn the_installer_only_shows_a_single_release_version_from_the_health_reply() {
+fn the_installer_requires_a_valid_daemon_version_without_printing_it() {
     let computer = Computer::new();
     let report = |version| computer.script(&[], "Linux", version, "report_daemon");
     for value in [
@@ -261,7 +261,11 @@ fn the_installer_only_shows_a_single_release_version_from_the_health_reply() {
                          report_daemon"#;
     assert_eq!(computer.script(&[], "Linux", "", interrupted), "");
     let preview = "0.8.0-rc.1+build.17";
-    assert!(report(preview).contains(preview));
+    let notice = report(preview);
+    assert!(
+        notice.contains("0.8.0") && !notice.contains(preview),
+        "{notice}"
+    );
 }
 
 #[test]
@@ -294,7 +298,11 @@ fn an_update_says_what_becomes_of_the_daemon() {
         let says = |daemon| computer.script(&[], system, daemon, "report_daemon");
         assert_eq!(says(""), "");
         let update = says("0.7.84");
-        assert!(update.contains("0.7.84. 0.8.0 takes its place"), "{update}");
+        assert!(
+            update.contains("0.8.0") && update.contains("sessions"),
+            "{update}"
+        );
+        assert!(!update.contains("0.7.84"), "{update}");
         computer.service(system, &ours);
         assert_eq!([says(""), says("0.8.0"), says("0.7.84")], ["", "", &update]);
         // A restart would only end the daemon of a package that is gone.

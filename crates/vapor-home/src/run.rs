@@ -32,6 +32,8 @@ use vapor_os::terminal::{self, Size};
 use vapor_proto::HarnessQuotaHistory;
 use vapor_proto::home::{HomeReply, HomeRequest, Refusal, Secs, TypedIn};
 
+mod needs;
+
 /// How the screen ended. The terminal is as it was before.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Exit {
@@ -457,6 +459,7 @@ fn drive_loop<'a>(
         pictures: options.pictures && look.is_some_and(|l| l.pictures),
     };
     let mut painter = Painter::new(own.theme(options));
+    let mut rex_needs = needs::RexNeeds::default();
     let (into, events) = channel();
     let mut prompt = match options.folder.clone() {
         Some(folder) => Prompt::opened_in(TypedIn {
@@ -756,10 +759,21 @@ fn drive_loop<'a>(
         {
             break gone(e)?;
         }
+        // Keep the frame terminator last in its write so Tty can recover an interrupted frame.
+        // A request can change even when no cells did.
+        if let Some(queue) = screen.take_rex_needs()
+            && let Some(report) = rex_needs.update(queue)
+            && let Err(e) = host.write(report.as_bytes())
+        {
+            break gone(e)?;
+        }
         screen.shown(clock.ms());
         feed.drawn(link, &screen);
     };
     let mut last = painter.close();
+    if let Some(clear) = rex_needs.update(&[]) {
+        last.push_str(&clear);
+    }
     if ended == Ended::Exit(Exit::Restart) {
         // A terminal without an alternate screen would leave the old setup buttons
         // under the new program's question about restarting the service.
@@ -1017,6 +1031,8 @@ mod tests {
     use std::collections::VecDeque;
     use vapor_proto::home::{Home, HomeChange, HomeEvent, HomeReply, HomeRequest};
     use vapor_vt::VtScreen;
+
+    mod needs;
 
     /// Shows the screen to a test.
     struct Paper<'a> {
@@ -1478,6 +1494,7 @@ mod tests {
     struct Played {
         shown: String,
         written: Vec<String>,
+        statuses: Vec<vapor_vt::StatusFrame>,
         wakes: u32,
         requests: Vec<HomeRequest>,
     }
@@ -1534,6 +1551,7 @@ mod tests {
         }
         let played = Played {
             shown: terminal.visible_lines().join("\n"),
+            statuses: terminal.take_status_frames(),
             written,
             wakes: clock.wakes.get(),
             requests: feeds.requests.into_inner().unwrap(),
