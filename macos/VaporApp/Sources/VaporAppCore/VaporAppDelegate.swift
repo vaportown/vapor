@@ -35,6 +35,7 @@ public final class VaporAppDelegate: NSObject, NSApplicationDelegate, SPUUpdater
     private let daemonClient = DaemonClient()
     private let actionQueue = DispatchQueue(label: "town.vapor.app.actions", qos: .userInitiated)
     private var statusBarController: StatusBarController?
+    private var missionChecksController: MissionChecksController?
     private var notificationCoordinator: NotificationCoordinator?
     private var bannerSubmissions: BannerSubmissions?
     private var feedIsLive = false
@@ -118,9 +119,29 @@ public final class VaporAppDelegate: NSObject, NSApplicationDelegate, SPUUpdater
         let coordinator = NotificationCoordinator(deliverer: deliverer)
         self.notificationCoordinator = coordinator
 
+        let client = daemonClient
+        let missionChecksModel = MissionChecksModel { folder in
+            await withCheckedContinuation { continuation in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    continuation.resume(returning: client.fetchFieldChecks(folder: folder))
+                }
+            }
+        }
+        let missionChecks = MissionChecksController(
+            model: missionChecksModel,
+            onOpenMission: { [weak self] missionID in
+                self?.openTargetInRex(missionID, fallbackToPopoverOnFailure: true)
+            }
+        )
+        self.missionChecksController = missionChecks
+
         let statusBar = StatusBarController(daemonClient: daemonClient)
         statusBar.onRequestOpenInRex = { [weak self] in
             self?.openTargetInRex(nil, fallbackToPopoverOnFailure: true)
+        }
+        statusBar.onRequestMissionChecks = { [weak self] in
+            self?.statusBarController?.closePopover()
+            self?.missionChecksController?.show()
         }
         statusBar.onRequestQuit = {
             NSApp.terminate(nil)
@@ -211,6 +232,7 @@ public final class VaporAppDelegate: NSObject, NSApplicationDelegate, SPUUpdater
         feedIsLive = false
         feedWatcher?.stop()
         feedWatcher = nil
+        missionChecksController?.close()
         statusBarController?.shutdown()
     }
 
@@ -241,7 +263,7 @@ public final class VaporAppDelegate: NSObject, NSApplicationDelegate, SPUUpdater
 
     private func checkIdleUpdate() {
         guard let screen = statusBarController?.popoverController else { return }
-        let idle = screen.readyForUpdate && !setup.inProgress && NSApp.modalWindow == nil
+        let idle = screen.readyForUpdate && !setup.inProgress && missionChecksController?.isVisible != true && NSApp.modalWindow == nil
         pendingUpdate.check(at: ProcessInfo.processInfo.systemUptime, idle: idle)
         if pendingUpdate.version == nil { stopUpdateTimer() }
     }
@@ -309,6 +331,8 @@ public final class VaporAppDelegate: NSObject, NSApplicationDelegate, SPUUpdater
             deferredFeed = nil
         }
         statusBar.updateBadge(badge)
+        missionChecksController?.update(missions: feedState.missions, connection: connection)
+        statusBar.popoverController.updateMissionCheckProblems(missionChecksController?.model.problemCount ?? 0)
     }
 
     private func openTargetInRex(_ target: String?, fallbackToPopoverOnFailure: Bool = false) {
