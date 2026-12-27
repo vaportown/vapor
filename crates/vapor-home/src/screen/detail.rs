@@ -12,11 +12,16 @@ use crate::voice::{State, Voice};
 use vapor_proto::home::{Client, Place, Refusal, Session, SessionInput};
 use vapor_proto::session_input::{self, Availability, InputKey, Phase, SendInput, Timing};
 
+mod document;
 mod draw;
+mod markdown;
+
+use document::Document;
 
 #[derive(Default)]
 pub(super) struct Replies {
     reader: Option<Reader>,
+    document: Document,
     drafts: HashMap<String, Draft>,
     pub(super) voice: Dictation,
 }
@@ -100,16 +105,11 @@ impl Pending {
 #[derive(Default)]
 struct Reader {
     id: String,
-    page: Page,
-    offset: usize,
-    height: usize,
-    lines: usize,
     offer: Option<Box<Availability>>,
     changed: Option<Since>,
     query: Option<u64>,
     checked: bool,
     next: Option<u64>,
-    cache: draw::Cache,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -121,18 +121,6 @@ enum Page {
 }
 
 impl Reader {
-    fn select(&mut self, page: Page) {
-        self.page = page;
-        self.offset = 0;
-    }
-
-    fn scroll(&mut self, by: isize) {
-        self.offset = self
-            .offset
-            .saturating_add_signed(by)
-            .min(self.lines.saturating_sub(self.height));
-    }
-
     fn timing(&self, session: &Session) -> Option<Timing> {
         let offer = self.offer.as_ref()?;
         match session.state {
@@ -152,6 +140,34 @@ impl Reader {
 }
 
 impl Replies {
+    pub(super) fn clear_preview(&mut self) {
+        self.document = Document::default();
+    }
+
+    pub(super) fn previewing(&self) -> Option<&str> {
+        let id = &self.document.id;
+        (!id.is_empty() && !self.open()).then_some(id)
+    }
+
+    pub(super) fn turn_page(&mut self, tap: &str) -> bool {
+        let doc = &mut self.document;
+        let page = doc.height.saturating_sub(1).max(1) as isize;
+        match tap {
+            "first-chapter" => doc.scroll(isize::MIN),
+            "previous" => doc.scroll(-page),
+            "next" => doc.scroll(page),
+            "history" => doc.select(Page::History),
+            "activity" => doc.select(Page::Activity),
+            "latest" => doc.select(Page::Latest),
+            _ => return false,
+        }
+        true
+    }
+
+    pub(super) fn scroll(&mut self, by: isize) {
+        self.document.scroll(by);
+    }
+
     pub(super) fn open(&self) -> bool {
         self.reader.is_some()
     }
@@ -179,9 +195,9 @@ impl Replies {
     }
 
     pub(super) fn disconnected(&mut self) {
+        self.document = Document::default();
         if let Some(reader) = &mut self.reader {
             reader.offer = None;
-            reader.cache = draw::Cache::default();
             reader.query = None;
             reader.checked = false;
             reader.next = Some(0);
@@ -352,6 +368,7 @@ impl Screen {
         // transcript can arrive while the guards on new controls stay active.
         self.still_until = self.ms;
         self.move_to(Which::Sessions);
+        self.side.pointed = None;
         self.replies.drafts.entry(id.clone()).or_default();
         self.replies.reader = Some(Reader {
             id,
@@ -374,6 +391,7 @@ impl Screen {
         {
             self.replies.drafts.remove(&reader.id);
         }
+        self.replies.clear_preview();
         self.keep_focus();
         self.prompt_returned = Some(Since::Pending);
         self.by_daemon = true;
@@ -516,7 +534,8 @@ impl Screen {
         if draft.pending.is_none() && voice.key(key, &mut draft.field) {
             return;
         }
-        let page = reader.height.saturating_sub(1).max(1) as isize;
+        let doc = &mut self.replies.document;
+        let page = doc.height.saturating_sub(1).max(1) as isize;
         match key.code {
             Code::Esc if !voice.is_open() => self.leave_detail(),
             Code::Char('r') if key.ctrl && !voice.is_open() => {
@@ -563,15 +582,15 @@ impl Screen {
             }
             Code::Char('l') if key.ctrl => self.check_reply(false),
             Code::Enter if plain => self.submit_reply(false, arrived),
-            Code::Tab => reader.select(match (reader.page, key.shift) {
+            Code::Tab => doc.select(match (doc.page, key.shift) {
                 (Page::Latest, false) | (Page::Activity, true) => Page::History,
                 (Page::History, false) | (Page::Latest, true) => Page::Activity,
                 _ => Page::Latest,
             }),
-            Code::PageUp => reader.scroll(-page),
-            Code::PageDown => reader.scroll(page),
+            Code::PageUp => doc.scroll(-page),
+            Code::PageDown => doc.scroll(page),
             Code::Up | Code::Down if draft.field.is_empty() || draft.pending.is_some() => {
-                reader.scroll(if key.code == Code::Up { -1 } else { 1 })
+                doc.scroll(if key.code == Code::Up { -1 } else { 1 })
             }
             _ => {
                 if draft.pending.is_none() && draft.field.key(key, &cx) == Typed::Changed {
@@ -594,7 +613,7 @@ impl Screen {
                 if self.columns.side.is_some() && self.columns.region(col) != Region::Side {
                     return false;
                 }
-                self.replies.reader.as_mut().unwrap().scroll(by.into());
+                self.replies.scroll(by.into());
             }
             Input::Tap { col, row } => {
                 if self.shown_at.is_none_or(|ms| ms > arrived) {
@@ -647,7 +666,7 @@ impl Screen {
                     }
                     return true;
                 }
-                if self.view_tap(&hit.tap.0) {
+                if self.view_tap(&hit.tap.0) || self.replies.turn_page(&hit.tap.0) {
                     return true;
                 }
                 let cx = self.reply_cx();
@@ -666,16 +685,6 @@ impl Screen {
                     "check" => ctrl('l'),
                     "cancel" => ctrl('x'),
                     "new" => ctrl('n'),
-                    "previous" => Key::plain(Code::PageUp),
-                    "next" => Key::plain(Code::PageDown),
-                    tab @ ("latest" | "history" | "activity") => {
-                        reader.select(match tab {
-                            "history" => Page::History,
-                            "activity" => Page::Activity,
-                            _ => Page::Latest,
-                        });
-                        return true;
-                    }
                     _ => {
                         if !self.replies.voice.is_open()
                             && self.replies.drafts[&reader.id].pending.is_none()

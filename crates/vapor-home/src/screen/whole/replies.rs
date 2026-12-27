@@ -252,7 +252,9 @@ fn session_detail_scrolls_through_the_answer_and_keeps_the_composer_on_resize() 
     screen.input(Input::Paste("Try it".into()), 1100);
     let first = text(&mut screen);
     assert!(
-        first.contains("Start here") && !first.contains("Final command"),
+        first.contains("Which command?")
+            && first.contains("Start here")
+            && !first.contains("Final command"),
         "{first}"
     );
     screen.input(Input::Wheel { by: 1000, col: 4 }, 1300);
@@ -263,7 +265,7 @@ fn session_detail_scrolls_through_the_answer_and_keeps_the_composer_on_resize() 
         let shown = text(&mut screen);
         assert!(
             shown.contains("Final command")
-                && shown.contains("Which command?")
+                && !shown.contains("Which command?")
                 && shown.contains("Try it")
                 && shown.contains("Send"),
             "{cols}\n{shown}"
@@ -608,6 +610,168 @@ fn a_lost_queue_receipt_has_a_bounded_wait_and_can_recover() {
     assert_eq!(key.request_id, id);
     receipt(&mut screen, *n, id, Phase::Submitted, 202_000);
     assert!(text(&mut screen).contains("✓ Submitted"));
+}
+
+// [sessions.open] [screen.tap] [sessions.chapters]
+#[test]
+fn pointing_reads_the_session_and_pinning_only_adds_the_reply_controls() {
+    for cols in [92, 120, 220] {
+        let mut home = sample::busy();
+        home.needs.clear();
+        home.chapters.reverse();
+        let moment = |kind: MomentKind, text: &str| {
+            serde_json::from_value(serde_json::json!({
+                "kind":kind,"text":text,"at":sample::NOW
+            }))
+            .unwrap()
+        };
+        home.recent = vec![Recent {
+            session: "s0".into(),
+            seq: 25,
+            more: false,
+            moments: vec![
+                moment(MomentKind::Asked, "What failed?"),
+                moment(
+                    MomentKind::Said,
+                    "## Result\n- **Two workers** held `lock`.",
+                ),
+            ],
+        }];
+        let mut screen = opened(home, true, cols, 42);
+        screen.input(Input::Paste("Launch something else".into()), 200);
+        screen.frame();
+        screen.settle(300);
+        screen.effects();
+        point_at_session(&mut screen, "s0", 1000);
+        let preview = text(&mut screen);
+        screen.settle(1500);
+        let effects = screen.effects();
+        assert!(effects.iter().any(|effect| matches!(effect,
+            Effect::Ask(_, HomeRequest::Look { sessions, detail: true, .. }) if sessions[0]=="s0"
+        )), "{effects:?}");
+        assert!(actions(effects).is_empty());
+        assert_eq!(screen.reading_session(), None);
+        assert!(!preview.contains("Reply to this session"));
+        let content = |screen: &mut Screen| {
+            screen
+                .frame()
+                .rows
+                .iter()
+                .filter(|r| r.region == Region::Side && r.key == "content")
+                .map(|r| (r.y, r.spots.clone()))
+                .collect::<Vec<_>>()
+        };
+        let before = content(&mut screen);
+        assert!(!before.is_empty());
+        assert!(!preview.contains("**Two workers**"), "{preview}");
+        let tap = session_tap(&mut screen, "s0");
+        screen.input(tap, 2000);
+        let pinned = text(&mut screen);
+        assert_eq!(screen.reading_session(), Some("s0"));
+        assert!(pinned.contains("Reply to this session"), "{pinned}");
+        assert_eq!(before, content(&mut screen));
+        for shown in [&preview, &pinned] {
+            let mut rest = shown.as_str();
+            for phrase in [
+                "Set up the branch",
+                "Tests pass on a fresh",
+                "Fix the race",
+                "What failed?",
+                "Result",
+                "Two workers",
+            ] {
+                rest = rest
+                    .split_once(phrase)
+                    .unwrap_or_else(|| {
+                        panic!("{phrase} missing or out of order at {cols}\n{shown}")
+                    })
+                    .1;
+            }
+        }
+        let Input::Tap { col, row } = session_tap(&mut screen, "s1") else {
+            unreachable!()
+        };
+        screen.input(Input::Point { col, row }, 3000);
+        assert_eq!(content(&mut screen), before);
+        assert_eq!(screen.reading_session(), Some("s0"));
+        assert_eq!(draft(&screen), "Launch something else");
+    }
+}
+
+// [sessions.open] [sessions.chapters] [screen.fast]
+#[test]
+fn a_full_answer_arrives_on_hover_and_keeps_its_place_on_pin() {
+    let mut home = sample::busy();
+    home.needs.clear();
+    let mut chapter = home.chapters[0].clone();
+    let mut recent = home.recent("s0").unwrap().clone();
+    recent.moments.retain(|m| m.kind == MomentKind::Said);
+    recent.moments.truncate(1);
+    recent.moments[0].text = format!("## Result\n{}All retries passed", "界 detail\n".repeat(600));
+    home.recent = vec![recent.clone()];
+    let mut screen = opened(home, true, 120, 32);
+    screen.frame();
+    screen.settle(0);
+    screen.effects();
+    point_at_session(&mut screen, "s0", 500);
+    assert!(text(&mut screen).to_lowercase().contains("excerpt"));
+    screen.settle(700);
+    let full_read = screen.effects();
+    assert!(full_read.iter().any(|e| matches!(e,
+        Effect::Ask(_, HomeRequest::Look { detail: true, sessions, .. })
+            if sessions.first().is_some_and(|id| id == "s0")
+    )));
+    assert!(actions(full_read).is_empty());
+    recent.seq += 1;
+    screen.daemon(
+        FromDaemon::Event(HomeEvent::Change(Box::new(HomeChange {
+            version: screen.home.version + 1,
+            recent: vec![recent],
+            ..Default::default()
+        }))),
+        701,
+    );
+    assert!(!text(&mut screen).to_lowercase().contains("excerpt"));
+    let col = Columns::of(120).conversation().left;
+    screen.input(Input::Wheel { by: 1000, col }, 1000);
+    let shown = text(&mut screen);
+    assert!(shown.contains("All retries passed"), "{shown}");
+    let tap = session_tap(&mut screen, "s0");
+    screen.input(tap, 2000);
+    let pinned = text(&mut screen);
+    assert!(
+        pinned.contains("All retries passed") && pinned.contains("Reply to this session"),
+        "{pinned}"
+    );
+    let chapter_link = screen
+        .frame()
+        .rows
+        .iter()
+        .find_map(|r| {
+            let button = r
+                .spots
+                .iter()
+                .find(|s| s.tap.as_ref().is_some_and(|tap| tap.0 == "first-chapter"))?;
+            Some(Input::Tap {
+                col: button.x,
+                row: r.y,
+            })
+        })
+        .expect("the latest answer links to earlier chapters");
+    screen.input(chapter_link, 2700);
+    assert!(text(&mut screen).contains(&chapter.title));
+    chapter.summary = "One worker retried twice.".into();
+    screen.daemon(
+        FromDaemon::Event(HomeEvent::Change(Box::new(HomeChange {
+            version: screen.home.version + 1,
+            chapters: vec![chapter],
+            ..Default::default()
+        }))),
+        3000,
+    );
+    screen.settle(3600);
+    let shown = text(&mut screen);
+    assert!(shown.contains("One worker retried twice."), "{shown}");
 }
 
 // [sessions.open] [screen.fast] An explicit open skips the pause for hovering

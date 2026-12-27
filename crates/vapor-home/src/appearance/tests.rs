@@ -422,13 +422,16 @@ fn resizing_and_reopening_after_a_gap_preserve_the_request_and_draft() {
                     2000,
                 )
             });
-            assert!(
-                screens[1]
-                    .frame()
-                    .rows
-                    .iter()
-                    .any(|r| r.region == Region::Side && r.which == Which::Queue)
-            );
+            // [sessions.open] The session shows the full pending question.
+            // Answering it remains a separate action in Needs you.
+            assert!(screens[1].frame().rows.iter().any(|row| {
+                row.region == Region::Side
+                    && row.which == Which::Sessions
+                    && row.spots.iter().any(|spot| {
+                        matches!(&spot.what, What::Words(t, Tone::Text)
+                        if t.as_str() == "Which store should hold the counters?")
+                    })
+            }));
         }
     }
     let shows = |s: &mut Screen, word: &str| {
