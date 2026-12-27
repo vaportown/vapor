@@ -104,6 +104,7 @@ public enum DaemonClientError: Error, Equatable, Sendable {
     case connectFailed
     case ioFailed
     case httpError(Int)
+    case httpMessage(Int, String)
     case decodeFailed
 }
 
@@ -487,19 +488,12 @@ public final class DaemonClient: @unchecked Sendable {
         guard let json = try? JSONEncoder().encode(request) else {
             return .failure(.decodeFailed)
         }
-        guard let token = tokenProvider() else {
-            return .failure(.missingToken)
-        }
-        guard let first = sendOneShot(method: "POST", path: "/v1/home/act", token: token, jsonBody: json) else {
-            return .failure(.connectFailed)
-        }
         let response: (Int, Data)
-        if first.0 == 401, let refreshed = tokenProvider(),
-           let retry = sendOneShot(method: "POST", path: "/v1/home/act", token: refreshed, jsonBody: json)
-        {
-            response = retry
-        } else {
-            response = first
+        switch sendAuthenticatedJSON(path: "/v1/home/act", jsonBody: json) {
+        case .success(let pair):
+            response = pair
+        case .failure(let error):
+            return .failure(error)
         }
         guard response.0 == 200 else {
             return .failure(.httpError(response.0))
@@ -508,6 +502,66 @@ public final class DaemonClient: @unchecked Sendable {
             return .failure(.decodeFailed)
         }
         return .success(reply)
+    }
+
+    public func fetchFieldChecks(
+        folder: String,
+        id: String? = nil,
+        file: String? = nil,
+        history: Bool = true
+    ) -> Result<FieldChecksReport, DaemonClientError> {
+        let payload = FieldChecksRequestPayload(
+            folder: folder,
+            action: FieldChecksActionPayload(
+                inspect: FieldChecksInspectPayload(id: id, file: file, history: history)
+            )
+        )
+        guard let json = try? JSONEncoder().encode(payload) else {
+            return .failure(.decodeFailed)
+        }
+        let response: (Int, Data)
+        switch sendAuthenticatedJSON(path: "/v1/field/checks", jsonBody: json) {
+        case .success(let pair):
+            response = pair
+        case .failure(let error):
+            return .failure(error)
+        }
+        guard response.0 == 200 else {
+            if let message = Self.decodeDaemonErrorMessage(from: response.1) {
+                return .failure(.httpMessage(response.0, message))
+            }
+            return .failure(.httpError(response.0))
+        }
+        guard let report = try? JSONDecoder().decode(FieldChecksReport.self, from: response.1) else {
+            return .failure(.decodeFailed)
+        }
+        return .success(report)
+    }
+
+    private func sendAuthenticatedJSON(path: String, jsonBody: Data) -> Result<(Int, Data), DaemonClientError> {
+        guard let token = tokenProvider() else {
+            return .failure(.missingToken)
+        }
+        guard let first = sendOneShot(method: "POST", path: path, token: token, jsonBody: jsonBody) else {
+            return .failure(.connectFailed)
+        }
+        if first.0 == 401, let refreshed = tokenProvider(),
+           let retry = sendOneShot(method: "POST", path: path, token: refreshed, jsonBody: jsonBody)
+        {
+            return .success(retry)
+        }
+        return .success(first)
+    }
+
+    private static func decodeDaemonErrorMessage(from data: Data) -> String? {
+        struct ErrorEnvelope: Decodable {
+            let error: String
+        }
+        guard let decoded = try? JSONDecoder().decode(ErrorEnvelope.self, from: data) else {
+            return nil
+        }
+        let trimmed = decoded.error.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
     }
 
     /// Ensures the local daemon is reachable, then shows the Vapor screen or opens a target session/mission in Rex.
@@ -659,6 +713,32 @@ public final class DaemonClient: @unchecked Sendable {
             return false
         }
     }
+}
+
+private struct FieldChecksInspectPayload: Encodable {
+    let id: String?
+    let file: String?
+    let history: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id, file, history
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(file, forKey: .file)
+        try container.encode(history, forKey: .history)
+    }
+}
+
+private struct FieldChecksActionPayload: Encodable {
+    let inspect: FieldChecksInspectPayload
+}
+
+private struct FieldChecksRequestPayload: Encodable {
+    let folder: String
+    let action: FieldChecksActionPayload
 }
 
 /// Environment variables cleared whenever `Vapor.app` spawns `vapor` on the person's behalf.
