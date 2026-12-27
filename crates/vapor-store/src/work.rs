@@ -10,7 +10,6 @@ use crate::{
     sqlite_ffi::{SqlRow, SqliteConn},
     verification::{Fence, decision},
 };
-use std::collections::HashMap;
 use vapor_proto::{
     LandingPhase,
     work::{Dependency, Edit, Event, Record, Subject},
@@ -444,8 +443,11 @@ impl WorkSnapshot {
         } else {
             conn.query_cached(
                 "SELECT id,project,topic FROM field_entries
-                 WHERE kind='decision' AND ended IS NULL AND id IN (SELECT value FROM json_each(?1))",
-                &[serde_json::to_string(&numbers).map_err(|e| e.to_string())?.into()],
+                 WHERE kind='decision' AND ended IS NULL AND id IN (SELECT value FROM json_each(?1))
+                 ORDER BY id",
+                &[serde_json::to_string(&numbers)
+                    .map_err(|e| e.to_string())?
+                    .into()],
             )?
         };
         // As in landing(), a missing or ambiguous URL cannot supply a receipt.
@@ -456,7 +458,7 @@ impl WorkSnapshot {
             conn.query_cached(
                 "SELECT repo,pr,phase,head_sha,state_json,url FROM landings
                  WHERE host=?1 AND url IN (SELECT value FROM json_each(?2)) AND cancel_requested IS NULL
-                 GROUP BY url HAVING count(*)=1",
+                 GROUP BY url HAVING count(*)=1 ORDER BY url",
                 &[host.into(), urls.into()],
             )?
         };
@@ -468,22 +470,30 @@ impl WorkSnapshot {
     }
 
     fn into_overview(self) -> Vec<(Record, WorkConditions)> {
-        let active: HashMap<_, _> = self
-            .decisions
-            .iter()
-            .map(|row| (row.get_u64(0), (row.text(1), row.text(2))))
-            .collect();
-        let by_url: HashMap<_, _> = self.watches.iter().map(|row| (row.text(5), row)).collect();
+        // The queries return keys in numeric and binary string order.
+        // Search those rows directly instead of allocating two more indexes.
+        let decisions = self.decisions;
+        let watches = self.watches;
         self.records
             .into_iter()
             .map(|record| {
                 let checks = WorkConditions::check(
                     &record,
                     |dep| {
-                        active.get(&dep.number)
-                            == Some(&(record.project.as_str(), dep.topic.as_str()))
+                        decisions
+                            .binary_search_by_key(&dep.number, |row| row.get_u64(0))
+                            .is_ok_and(|i| {
+                                decisions[i].text(1) == record.project
+                                    && decisions[i].text(2) == dep.topic
+                            })
                     },
-                    |url, head| check_landing(by_url.get(url).copied(), url, head),
+                    |url, head| {
+                        let row = watches
+                            .binary_search_by(|row| row.text(5).cmp(url))
+                            .ok()
+                            .map(|i| &watches[i]);
+                        check_landing(row, url, head)
+                    },
                 );
                 (record, checks)
             })
