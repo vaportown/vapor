@@ -547,7 +547,11 @@ impl Pick {
 
 /// The number of a release as people say it, such as `5.6` or `7`.
 pub(crate) fn number(id: &str) -> Option<String> {
-    let (_, mut version) = choice::release(id)?;
+    let (_, version) = choice::release(id)?;
+    version_number(version)
+}
+
+pub(crate) fn version_number(mut version: Vec<u32>) -> Option<String> {
     // The last part is the date of a snapshot.
     version.truncate(3);
     while version.len() > 1 && version.last() == Some(&0) {
