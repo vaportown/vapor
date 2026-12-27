@@ -15,7 +15,7 @@ Claude Code can keep working while you answer Codex. [Open the same Rex pane](ht
 
 You need a Mac with Apple silicon, or Linux on x86-64 or ARM64. Install [Rex](https://www.superlogical.com/rex/docs/installation) and a coding client there. One Claude Code, Codex, or Antigravity login is enough. OpenCode can use a local model.
 
-If you use Vapor 0.7, [read the migration steps](https://vapor.town/docs/mac-app) before upgrading.
+On Apple silicon with macOS 15 or later, you can [set up Vapor for Mac](https://vapor.town/docs/mac-app) and open it from the menu bar.
 
 The installer includes [Vapor Field](#share-a-decision-between-agents) and [Vapor Trail](https://vapor.town/trail). The Homebrew formula for Vapor omits Trail. [Vapor Grid](#queue-commands-across-terminals) and the [Vapor Browser](#finish-a-step-in-browser) Mac app have separate installers.
 
@@ -51,7 +51,7 @@ If setup did not open, run `vapor` in your project folder. Use the command the i
 
 After you add a login, review [what Vapor does by itself](docs/settings.md). If the choices are out of view, Enter shows them. Press Enter on **Keep these** to save them. To change them later, open **Settings** under **Usage** or run `vapor settings` outside an agent session.
 
-In [Vapor 0.8.13](https://github.com/vaportown/vapor/releases/tag/v0.8.13), setup selects **Run Vapor Shepherd**. Keeping it starts scheduled health checks that use your login allowance. Turn it off before confirming if you only want to run checks by hand.
+Setup selects **Run Vapor Shepherd**. Keeping it starts scheduled health checks that use your login allowance. Turn it off before confirming if you only want to run checks by hand.
 
 Before you send a prompt, check [which requests Vapor can approve](#permission-requests). Routine approvals can include a push or deployment.
 
@@ -158,7 +158,7 @@ Reviews of requests, mission managers, and the summaries that you allow run on y
 
 ### Report a problem
 
-Press `?` at an empty prompt, then Ctrl+B. In the source build, you can read the draft offline. Press Esc to cancel or Enter to edit it on GitHub. Vapor 0.8.7 opens GitHub directly. If the shortcut is missing, [open an issue on GitHub](https://github.com/vaportown/vapor/issues/new).
+Press `?` at an empty prompt, then Ctrl+B. Read the draft offline. Press Esc to cancel or Enter to edit it on GitHub. If the shortcut is missing, [open an issue on GitHub](https://github.com/vaportown/vapor/issues/new).
 
 In builds with the shortcut, `vapor bug` prints the draft link even if the service won’t start. An agent can read the same draft with `vapor bug --json`. It includes the Vapor version, operating system, and architecture. Review the public text before you submit it. [Report security problems privately](https://github.com/vaportown/vapor/security/policy).
 
@@ -226,9 +226,9 @@ mode = "notify"
 
 Run `vapor update --check` to see what's available and `vapor update` to install it. For a package manager, follow the instructions Vapor prints. If you installed as root or outside your home folder, rerun the installer.
 
-If Vapor learns that your release was withdrawn, `vapor update` returns to a previous release and keeps your update settings. To go back yourself and pause automatic installs, run `vapor update --rollback`. Both need a previous release on disk and skip known withdrawals. If vapor.town is unavailable, the updater can use a signed release from GitHub, but it lacks the withdrawal list. A manual rollback could then select a withdrawn release.
+If your release was withdrawn, `vapor update` switches to a saved installation and keeps your update settings. To undo an update and pause automatic installs, run `vapor update --rollback`. Both require a saved installation on disk and skip known withdrawals. If vapor.town is unavailable, the updater can use a signed release from GitHub, but it lacks the withdrawal list. A manual rollback could then select a withdrawn release.
 
-If Vapor can't pause automatic installs, it tells you how to set `notify` by hand. After you install a newer release with `vapor update`, the daemon restores your previous mode on startup unless you changed it.
+If Vapor can't pause automatic installs, it tells you how to set `notify` by hand. After the next installation with `vapor update`, the daemon restores your saved mode on startup unless you changed it.
 
 In its sessions, Vapor turns off Antigravity's own updater and Codex's question about updates. While you are signed in, `vapord` runs `agy update` and `codex update` in the background, at most every six hours. It updates only the copies that their own installers made. If you installed Codex another way, or chose a release, run `codex update` yourself. `vapor doctor` tells you if the last update failed.
 

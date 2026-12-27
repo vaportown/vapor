@@ -10,7 +10,7 @@ A decision stays current until someone replaces it. A note can quote a discarded
 
 Use `vapor field work` to reserve a path. Use [`vapor work`](work.md) to follow a request through review or a handoff. They have separate numbers. Releasing a reservation leaves the request alone.
 
-Use a matching Vapor CLI and daemon. Run `vapor field --help` to check for the command. The name `vapor board` accepts the same arguments. If you have an older release, [check for an update](../README.md#update) or [build Vapor from source](../README.md#build-from-source). To work without Vapor, install the standalone command below.
+Use a matching Vapor CLI and daemon. Run `vapor field --help` to check for the command. The name `vapor board` accepts the same arguments. If the command is missing, [check for an update](../README.md#update) or [build Vapor from source](../README.md#build-from-source). To work without Vapor, install the standalone command below.
 
 ## Use Field on its own
 

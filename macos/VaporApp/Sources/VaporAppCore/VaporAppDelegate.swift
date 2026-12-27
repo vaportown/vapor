@@ -68,13 +68,10 @@ public final class VaporAppDelegate: NSObject, NSApplicationDelegate {
         if bundled, Self.temporaryLocation(Bundle.main.bundleURL) {
             let alert = NSAlert()
             alert.messageText = "Move Vapor to Applications"
-            alert.informativeText = "Drag Vapor to Applications and open it there so its service can start at login. If you already have Vapor, keep that copy until you’ve reviewed the migration steps."
+            alert.informativeText = "Drag Vapor to Applications and open it there so its service can start at login."
             alert.addButton(withTitle: "Quit Vapor")
-            alert.addButton(withTitle: "Migration steps")
             NSApp.activate()
-            if alert.runModal() == .alertSecondButtonReturn {
-                NSWorkspace.shared.open(URL(string: "https://vapor.town/docs/mac-app")!)
-            }
+            alert.runModal()
             NSApp.terminate(nil)
             return
         }

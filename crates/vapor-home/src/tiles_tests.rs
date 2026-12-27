@@ -87,7 +87,7 @@ fn the_preview_explains_missing_settings_before_reopening() {
                 .join(" ");
             assert_eq!(
                 words.contains(
-                    "Runs with your settings. Vapor 0.7.85 didn't keep this session's own."
+                    "No settings were saved for this session. It will use your current settings."
                 ),
                 missing,
                 "{words}"
