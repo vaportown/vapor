@@ -135,6 +135,11 @@ fn a_change_of_the_session_itself_stands_alone_in_every_state() {
 fn a_session_that_works_always_has_something_to_say() {
     // An earlier daemon never sends what goes on.
     assert!(shown(Vec::new(), 60).contains("fix-upload-lock"));
+    let home = sample::busy();
+    let mut session = home.sessions[0].clone();
+    session.branch = Some("feature/restore-last-session-from-history".into());
+    let row = line(&session, &[], &home, &cx(22), 22).text();
+    assert!(row.starts_with("feature/") && row.ends_with('…'), "{row:?}");
 }
 
 #[test]
@@ -146,8 +151,8 @@ fn a_tile_has_what_goes_on_above_the_summary_and_not_in_it() {
     };
     let works = "flaky-upload 4/8 · Editing upload_test.rs  3 bg";
     assert_eq!(above("s0").as_deref(), Some(works));
-    // Nobody knows yet what it does.
-    assert_eq!(above("s9").as_deref(), Some("/src/api · main"));
+    // The badge and the last row carry the project and branch.
+    assert_eq!(above("s9"), None);
     // The pull request of a finished session went on without it.
     assert_eq!(above("s5").as_deref(), Some("PR #402 merged"));
     assert_eq!(above("s6"), None);

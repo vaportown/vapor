@@ -35,7 +35,7 @@ use vapor_proto::{AccountRecord, ProviderKind};
 use workflows::{Runs, Told};
 
 /// The most characters of a text, and of a line that came back or changed.
-const TEXT: usize = 4_000;
+const TEXT: usize = vapor_proto::home::Recent::PREVIEW;
 const WIDTH: usize = 200;
 /// An output keeps its last lines, and an edit its first ones.
 const OUTPUT: usize = 12;

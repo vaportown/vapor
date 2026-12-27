@@ -10,20 +10,6 @@ use crate::layout::{Margins, Region};
 use crate::view::{Code, Group, Line};
 use std::cmp::Reverse;
 
-/// The session reader and the author preview use the same text column.
-pub(crate) fn conversation(cols: u16) -> (Margins, Option<Margins>) {
-    if cols < 110 {
-        return (Margins::of(cols), None);
-    }
-    let total = cols.min(164);
-    let left = total * 5 / 8;
-    let from = (cols - total) / 2;
-    (
-        Margins::around(from, left - 4),
-        Some(Margins::around(from + left, total - left - 4)),
-    )
-}
-
 /// From this width on, the preview stands beside the small screen.
 const TWO: u16 = 92;
 /// From this width on, the sessions leave the small screen and stand beside each other.
@@ -64,6 +50,11 @@ pub struct Columns {
 }
 
 impl Columns {
+    /// The session reader and the view preview use the same text column.
+    pub(crate) fn conversation(&self) -> Margins {
+        self.side.unwrap_or(self.main)
+    }
+
     /// Only the small screen.
     pub fn one(cols: u16) -> Self {
         Self {

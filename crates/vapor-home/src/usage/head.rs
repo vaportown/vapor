@@ -161,9 +161,13 @@ pub(super) fn clients(usage: &Usage, cx: &Cx) -> Vec<Token> {
     let mut tokens = Vec::new();
     for (n, client) in (0_u8..).zip(clients) {
         let name = |cells| rows::client(client.client, cells);
-        let name = Token::new(Tone::Dim, name(11))
-            .or(SIX, name(6))
-            .or(THREE, name(3));
+        let name = if cx.pictures {
+            tiles::client_mark(client.client)
+        } else {
+            Token::new(Tone::Dim, name(11))
+                .or(SIX, name(6))
+                .or(THREE, name(3))
+        };
         let says = Says::of(client, usage, cx).token().gap(" ");
         let gone = |token: Token| match n {
             0 => token,
@@ -221,6 +225,7 @@ pub(super) fn foot(logins: &[Login], cx: &Cx) -> Vec<Token> {
         };
         let (long, short) = (form(clock), form(when));
         [
+            Token::none(),
             address(login, Tone::Text),
             Token::new(Tone::Dim, long).or(10, short),
         ]
@@ -231,20 +236,29 @@ pub(super) fn foot(logins: &[Login], cx: &Cx) -> Vec<Token> {
 /// One person has the same letters in every client, so these stand before them.
 pub(super) fn hidden(logins: Vec<&Login>, cx: &Cx) -> Vec<Token> {
     several(logins.into_iter(), |login| {
-        let who = format!("{}·{}", tiles::brief(login.client), rows::code(login));
-        [Token::new(Tone::Text, who), rows::brief(login, cx.now)]
+        let code = crate::ends::code(login);
+        let (mark, who) = if cx.pictures {
+            (
+                tiles::client_mark(login.client),
+                Token::new(Tone::Text, code).gap(" "),
+            )
+        } else {
+            let who = format!("{}·{code}", tiles::brief(login.client));
+            (Token::none(), Token::new(Tone::Text, who))
+        };
+        [mark, who, rows::brief(login, cx.now)]
     })
 }
 
 /// Logins beside each other, each with a word after it. The last ones give way first.
 fn several<'a>(
     logins: impl ExactSizeIterator<Item = &'a Login>,
-    says: impl Fn(&Login) -> [Token; 2],
+    says: impl Fn(&Login) -> [Token; 3],
 ) -> Vec<Token> {
     let count = logins.len().min(20) as u8;
     let tokens = (0_u8..).zip(logins).flat_map(|(n, login)| {
-        let [who, word] = says(login);
-        [who, word.gap(" ")].map(|token| match n {
+        let [mark, who, word] = says(login);
+        [mark, who, word.gap(" ")].map(|token| match n {
             0 => token,
             n => token.or(80 + count.saturating_sub(n), ""),
         })
@@ -259,7 +273,7 @@ pub(super) fn address(login: &Login, tone: Tone) -> Token {
     let short = whole.split('@').next().unwrap_or_default().to_owned();
     Token::new(tone, whole)
         .or(60, short)
-        .or(70, rows::code(login))
+        .or(70, crate::ends::code(login))
 }
 
 /// Why nothing can use the login, in a few words.
