@@ -174,6 +174,16 @@ Ask your agent in a session or a mission.
 
 In [Vapor 0.8.14](https://github.com/vaportown/vapor/releases/tag/v0.8.14), run `vapor work` to see open requests. A new commit needs a new review. You can [transfer the request](docs/work.md#change-who-follows-up) to a mission when you want its manager to keep it moving.
 
+### Leave the next decision with a mission
+
+Use a [mission](docs/missions.md#choose-what-wakes-the-mission) when work must continue after you close the session. With matching builds of the CLI and daemon from this source, preview a five-day assignment from the project folder.
+
+```sh
+vapor mission create "Check the example tests. Fix failures in a branch. Report the evidence. Leave publishing to me." --every 6h --judge --for 5d --preview
+```
+
+Read the folder and schedule. Remove `--preview` to start. Every six hours the manager checks for a reason to assign work. At five days Vapor pauses new assignments and sends a progress report. For a timer that wakes your open session, use a monitor.
+
 ### Watch a schedule or GitHub run across switches
 
 Client-side timers and loops stop when a session switches logins or clients at a usage limit. Register a workflow run or recurring check with [`vapor monitor`](docs/monitors.md) so `vapord` keeps watching across switches and restarts, then wakes whichever harness runs the session next.

@@ -15,7 +15,7 @@ fn plan(args: &[&str], stdin: &str) -> Result<Plan, String> {
 
 fn request(args: &[&str]) -> Request {
     match plan(args, "From standard input.") {
-        Ok(Plan::Send { request, .. }) => request,
+        Ok(Plan::Send { request, .. }) => *request,
         other => panic!("{args:?}: {other:?}"),
     }
 }
@@ -51,7 +51,7 @@ fn shepherd_mission_sends_the_preview_and_an_old_daemon_cannot_drop_the_schedule
         brief,
         schedule,
         folder,
-    } = &request
+    } = &*request
     else {
         panic!()
     };
@@ -91,7 +91,7 @@ fn missions_create_retries_keep_the_folder_brief_and_optional_key() {
             "Watch the tests."
         ),
         Ok(Plan::Send {
-            request: create(&folder, Some(key)),
+            request: Box::new(create(&folder, Some(key))),
             json: true,
         })
     );
@@ -102,9 +102,16 @@ fn missions_create_retries_keep_the_folder_brief_and_optional_key() {
     );
     assert!(plan(&["create", "x", "--key", &"a".repeat(128)], "").is_ok());
     let stdin = plan(&["create", "-"], "One line.\nAnother.\n");
-    assert!(matches!(stdin, Ok(Plan::Send {
-        request: Request::Create { brief, key: None, .. }, json: false
-    }) if brief == "One line.\nAnother.\n"));
+    let Ok(Plan::Send {
+        request: sent,
+        json: false,
+    }) = stdin
+    else {
+        panic!()
+    };
+    assert!(
+        matches!(*sent, Request::Create { brief, key: None, .. } if brief == "One line.\nAnother.\n")
+    );
     let args = ["create".into(), "-".into()];
     assert_eq!(
         parse(&args, NOW, || Err("Read interrupted.".into())),
@@ -259,7 +266,7 @@ fn a_mission_edit_receipt_names_the_request_and_its_status_command() {
     assert_eq!(
         plan(&["edit", "docs", "--workers", "1", "--json"], ""),
         Ok(Plan::Send {
-            request: edit.clone(),
+            request: Box::new(edit.clone()),
             json: true,
         })
     );
@@ -415,6 +422,8 @@ fn a_mission_reads_from_top_to_bottom() {
         key: None,
     };
     let shown = Shown {
+        plan: None,
+        progress: None,
         mission: MissionRecord {
             id: "m-0a1b2c3d".into(),
             title: "Ship 0.8".into(),
@@ -572,6 +581,8 @@ Log
     // No login has room, or the mission is at its limit.
     let until = Some(NOW + 30 * 3_600);
     let waits = Shown {
+        plan: None,
+        progress: None,
         state: MissionState::WaitingForUsage { until },
         ..shown
     };
@@ -676,6 +687,8 @@ fn auto_stop_create_edit_validation_and_show_output() {
     }
 
     let shown = Shown {
+        plan: None,
+        progress: None,
         mission: MissionRecord {
             id: "m-1".into(),
             title: "Verify DNS".into(),
@@ -744,4 +757,47 @@ fn mission_checks_are_opt_in_and_only_edit_can_clear_them() {
     }
     assert!(plan(&["create", "Ship.", "--clear-checks"], "").is_err());
     assert!(plan(&["edit", "--clear-checks", "--require-checks", "dns"], "").is_err());
+}
+
+// [missions.start-once]
+#[test]
+fn preview_validates_the_same_wakes_and_limits_as_start() {
+    let mut args = vec![
+        "create",
+        "Watch regressions",
+        "--every",
+        "2h",
+        "--judge",
+        "--target",
+        "200",
+        "--limit",
+        "300",
+        "--for",
+        "5d",
+    ];
+    let Request::CreatePlanned { launch, .. } = request(&args) else {
+        panic!()
+    };
+    assert_eq!(launch.plan.report_at, Some(NOW + 432_000));
+    assert_eq!(launch.limit, Some(300));
+    assert!(launch.plan.judge);
+    args.push("--preview");
+    assert!(matches!(plan(&args, ""), Ok(Plan::Preview(text)) if text.contains("200")));
+    for bad in [
+        &["--judge"][..],
+        &["--every", "0m"],
+        &["--target", "400", "--limit", "300"],
+        &["--notify-only"],
+        &[
+            "--github-run",
+            "https://untrusted.invalid/o/r/actions/runs/1",
+        ],
+        &["--for", "0m"],
+        &["--flex", "1h"],
+        &["--judge-model", "sol"],
+    ] {
+        let mut command = vec!["create", "Watch", "--preview"];
+        command.extend(bad);
+        assert!(plan(&command, "").is_err(), "{bad:?}");
+    }
 }

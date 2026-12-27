@@ -142,7 +142,8 @@ fn for_display(listed: &Listed) -> (std::borrow::Cow<'_, MissionRecord>, Manager
             full.words(now, vapor_os::terminal::utc_offset(now).unwrap_or(0))
         });
         let count = manager.limit.count.words().map(str::to_owned);
-        for why in weaker.into_iter().chain(full).chain(count) {
+        let pacing = manager.pace.waiting.then(|| manager.pace.reason.clone());
+        for why in weaker.into_iter().chain(full).chain(count).chain(pacing) {
             let line = format!("{why} {}", mission.status_line);
             mission.to_mut().status_line = line.trim_end().into();
         }
@@ -413,13 +414,55 @@ fn pin_folder(folder: &str) -> Result<String, String> {
 struct Settings {
     auto_stop: Option<StopPolicy>,
     schedule: Option<wire::Shepherd>,
+    launch: Option<wire::Launch>,
     require_checks: Vec<String>,
 }
 
 impl Settings {
     /// A retry returns the original mission. Never let a checked start
     /// silently reuse a mission that runs without those requirements.
-    fn same_requirements(&self, mission: &MissionRecord) -> Result<(), String> {
+    fn same_requirements(&self, db: &VaporStore, mission: &MissionRecord) -> Result<(), String> {
+        if self.schedule.is_none() {
+            let saved = db
+                .list_missions(Some(&mission.id), 0)?
+                .pop()
+                .ok_or("Mission disappeared.")?;
+            let prior = Manager::decode(&saved.manager)?.plan;
+            let Some(launch) = &self.launch else {
+                if prior != wire::Plan::default() {
+                    return Err(format!(
+                        "Mission {} has a plan. Inspect it with vapor mission show or choose a new --key.",
+                        mission.id
+                    ));
+                }
+                return self.checks_match(mission);
+            };
+            let mut request = launch.plan.clone();
+            // A relative duration shifts on a retry. Keep the earlier cutoff.
+            if let (Some(old), Some(new)) = (prior.report_at, request.report_at)
+                && old <= new
+            {
+                request.report_at = Some(old);
+            }
+            let every = match launch.schedule {
+                Some(wire::Schedule::Every { secs, .. }) => Some(secs),
+                _ => None,
+            };
+            if request != prior
+                || mission.every_secs != every
+                || mission.limit != launch.limit
+                || self.auto_stop.is_some() != mission.auto_stop.is_some()
+            {
+                return Err(format!(
+                    "Mission {} has a different plan. Inspect it with vapor mission show or choose a new --key.",
+                    mission.id
+                ));
+            }
+        }
+        self.checks_match(mission)
+    }
+
+    fn checks_match(&self, mission: &MissionRecord) -> Result<(), String> {
         if self.require_checks.is_empty()
             || mission.checks.as_ref().is_some_and(|c| {
                 self.require_checks
@@ -445,15 +488,17 @@ async fn create(
     settings: Settings,
 ) -> Result<String, No> {
     let schedule = settings.schedule;
+    let notify_only = settings.launch.as_ref().is_some_and(|l| l.plan.notify_only);
     if let Err(missing) = actions::exists(&folder) {
-        // The original start may have committed before the project moved.
-        let mission = db(state, move |db, _| db.mission_started_by(&key))
-            .await?
-            .ok_or(missing)?;
-        settings
-            .same_requirements(&mission)
-            .map_err(|why| No::new(Refusal::Failed, why))?;
-        return Ok(mission.id);
+        return db(state, move |db, _| {
+            let mission = db.mission_started_by(&key)?;
+            if let Some(existing) = &mission {
+                settings.same_requirements(db, existing)?;
+            }
+            Ok(mission.map(|m| m.id))
+        })
+        .await?
+        .ok_or(missing);
     }
     let mut new = NewMission {
         key,
@@ -472,16 +517,18 @@ async fn create(
         let pins = if settings.require_checks.is_empty() {
             Vec::new()
         } else if let Some(original) = db.mission_started_by(&new.key)? {
-            settings.same_requirements(&original)?;
+            settings.same_requirements(db, &original)?;
             return Ok(original);
         } else {
             new.folder = pin_folder(&new.folder)?;
             vapor_field::pin_checks(&new.folder, &settings.require_checks)?
         };
         let (mission, first) = usage::change_activity(&daemon, db, true, || {
-            db.create_mission_with_checks(&new, now, schedule, &pins)
+            db.create_mission_with_plan(&new, now, schedule, &pins, settings.launch.as_ref())
         })?;
-        settings.same_requirements(&mission)?;
+        if !first {
+            settings.same_requirements(db, &mission)?;
+        }
         if first && new.by == Author::Person && schedule.is_none() {
             let choice = Choice {
                 openrouter_model: None,
@@ -496,7 +543,8 @@ async fn create(
         Ok(mission)
     })
     .await?;
-    if mission.status == Status::Active
+    if !notify_only
+        && mission.status == Status::Active
         && mission.chat.is_none()
         && let Err(No(_, why)) = open_chat(state, &mission).await
     {
@@ -856,6 +904,7 @@ async fn command(
                 request,
                 wire::Request::Create { .. }
                     | wire::Request::CreateChecked { .. }
+                    | wire::Request::CreatePlanned { .. }
                     | wire::Request::Shepherd { .. }
             ) =>
         {
@@ -964,7 +1013,20 @@ async fn answer(
     request: wire::Request,
 ) -> Result<wire::Reply, No> {
     use wire::Request;
-    let require_checks = if let Request::CreateChecked { require_checks, .. } = &request {
+    let launch = if let Request::CreatePlanned { launch, .. } = &request {
+        let mut launch = launch.clone();
+        if let Some(run) = &mut launch.plan.github_run {
+            *run = vapor_core::missions::wake::target(run)
+                .map_err(|why| No::new(Refusal::Failed, why))?;
+        }
+        Some(launch)
+    } else {
+        None
+    };
+    let require_checks = if let Request::CreateChecked { require_checks, .. }
+    | Request::CreatePlanned { require_checks, .. } = &request
+        && (!require_checks.is_empty() || launch.is_none())
+    {
         if *caller != Caller::Person {
             return Err(No::new(
                 Refusal::Failed,
@@ -1023,6 +1085,13 @@ async fn answer(
             key,
             auto_stop,
         }
+        | Request::CreatePlanned {
+            brief,
+            folder,
+            key,
+            auto_stop,
+            ..
+        }
         | Request::CreateChecked {
             brief,
             folder,
@@ -1049,6 +1118,7 @@ async fn answer(
                 author,
                 Settings {
                     auto_stop,
+                    launch,
                     require_checks,
                     ..Settings::default()
                 },
@@ -1084,6 +1154,18 @@ async fn answer(
         Request::Edit { mission, mut edit } => {
             let mission = find(state, caller, mission, NAME).await?;
             let id = mission.id.clone();
+            if let Some(plan) = edit.plan.as_mut() {
+                if *caller != Caller::Person {
+                    return Err(No::new(
+                        Refusal::Failed,
+                        "Only the person can replace a mission plan.",
+                    ));
+                }
+                if let Some(run) = &mut plan.github_run {
+                    *run = vapor_core::missions::wake::target(run)
+                        .map_err(|why| No::new(Refusal::Failed, why))?;
+                }
+            }
             if edit.require_checks.is_some() && *caller != Caller::Person {
                 return Err(No::new(
                     Refusal::Failed,
@@ -1362,6 +1444,20 @@ async fn look(state: &DaemonState, id: Option<String>, log: usize) -> Result<Vec
                     session: w.session.clone(),
                 });
                 Shown {
+                    plan: (manager.plan != wire::Plan::default()).then(|| manager.plan.clone()),
+                    progress: Some(serde_json::json!({
+                        "wake": manager.wake,
+                        "pace": manager.pace,
+                        "look_at": manager.look_at,
+                        "turns": manager.turns,
+                        "read_through": mission.read_to,
+                        "decisions": manager.decisions.len(),
+                        "retry_at": manager.trouble.retry_at,
+                        "failures": manager.trouble.failed,
+                        "worker_retries": manager.workers.iter().filter(|w| w.failed > 0).map(|w| serde_json::json!({
+                            "worker": w.name, "failures": w.failed, "retry_at":w.retry_at
+                        })).collect::<Vec<_>>(),
+                    })),
                     state,
                     fuel: reader.used().of(&mission.id).fuel,
                     workers: workers.collect(),

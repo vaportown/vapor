@@ -2,7 +2,11 @@
 
 The [release page](https://github.com/vaportown/vapor/releases) describes the versions before 0.8.0.
 
-## Unreleased
+## 0.8.16 (prerelease)
+
+- **Choose when a mission works.** [Preview a mission](docs/missions.md#choose-what-wakes-the-mission) with a scheduled worker, a manager that checks for changes, or a GitHub Actions run. Use `--for 5d` to pause and receive a report after five days.
+- **Pace background work.** Set a weekly fuel target, an optional upper limit, and how long work can wait. Inspect the forecast and the next check with `vapor mission show ID --json`.
+- **Leave recovery with the manager.** The manager sees failed starts, retry times, and earlier answers that apply to the same brief and folder. A repeated worker failure goes to the manager before it reaches you.
 
 - **Follow a request to a reviewed draft, passing checks, or a confirmed merge.** Choose a stopping point with `vapor work start --until`. [Find earlier requests, check the queue, or preview a handoff](docs/work.md#choose-a-stopping-point) from a project folder. A review assignment or transfer to an eligible session queues a notice.
 - **Try a check without replacing another result.** Use [`vapor field replay` with `--diagnostic`](docs/field.md#try-a-check-without-replacing-the-result). Field shows how many open requests rely on a decision or require a check. File reservations keep the `work` command and JSON name.

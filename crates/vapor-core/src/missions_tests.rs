@@ -787,6 +787,142 @@ fn an_answer_acts_in_one_step() {
     assert_eq!(manager.count(), 5, "every action and the new status");
 }
 
+fn ask(key: &str, text: &str) -> Act {
+    Act::Ask {
+        key: key.into(),
+        question: text.into(),
+        choices: vec!["Yes".into(), "No".into()],
+    }
+}
+
+// [missions.turn]
+#[test]
+fn one_decision_survives_new_keys_restarts_and_more_work_in_the_same_scope() {
+    let mut bed = Bed::new();
+    bed.wait(120);
+    bed.answer(
+        0,
+        false,
+        vec![ask("release", "Go on?"), ask("again", "Go on?")],
+    );
+    assert_eq!(bed.asks.len(), 1);
+    bed.choose("release", "No");
+    bed.wait(WRITING);
+    bed.answer(
+        0,
+        false,
+        vec![ask("again", "Go on?"), start("Check the docs.")],
+    );
+    assert_eq!(bed.asks.len(), 1);
+    assert_eq!(bed.worker("w1").brief, "Check the docs.");
+    assert_eq!(bed.count(EntryKind::Question), 1);
+    bed.wait(5 * MINUTE);
+    bed.answer(0, false, vec![ask("release", "Go on?")]);
+    assert_eq!(bed.asks.len(), 1);
+    bed.edit("Release the other project.");
+    bed.wait(WRITING);
+    bed.answer(0, false, vec![ask("other", "Go on?")]);
+    assert_eq!(bed.asks.len(), 2, "different scope needs its own decision");
+}
+
+// [missions.turn]
+#[test]
+fn a_changed_question_is_distinct_and_withdrawal_releases_an_open_question() {
+    let mut bed = Bed::new();
+    bed.wait(120);
+    bed.answer(0, false, vec![ask("release", "Go on?")]);
+    bed.choose("release", "Yes");
+    bed.wait(WRITING);
+    bed.answer(0, false, vec![ask("release", "Publish the sample too?")]);
+    assert_eq!(bed.asks.len(), 2);
+    bed.wait(5 * MINUTE);
+    bed.answer(
+        0,
+        false,
+        vec![Act::Withdraw {
+            key: "release".into(),
+        }],
+    );
+    bed.wait(5 * MINUTE);
+    bed.answer(0, false, vec![ask("release", "Publish the sample too?")]);
+    assert_eq!(bed.asks.len(), 3);
+    assert_eq!(bed.withdrawn, ["release"]);
+}
+
+// [missions.turn]
+#[test]
+fn a_dismissal_or_a_partial_reply_does_not_authorize_other_answers() {
+    for (key, words) in [
+        (serde_json::json!({"dismissed":"scope"}), NO_ANSWER),
+        (
+            serde_json::json!(["scope", null, "Local review only."]),
+            "Answer: Local review only.",
+        ),
+    ] {
+        let mut bed = Bed::new();
+        bed.wait(120);
+        bed.answer(0, false, vec![ask("scope", "Allow local review?")]);
+        bed.write(
+            Author::Person,
+            EntryKind::Answer,
+            &format!("Allow local review?\n\n{words}"),
+        );
+        bed.log.last_mut().unwrap().key = Some(key.to_string());
+        bed.wait(WRITING);
+        bed.answer(0, false, vec![ask("again", "Allow local review?")]);
+        assert_eq!(bed.asks.len(), 1);
+        assert!(bed.todo().is_empty());
+        bed.wait(5 * MINUTE);
+        bed.answer(0, false, vec![ask("scope", "Also share results outside?")]);
+        assert_eq!(bed.asks.len(), 2);
+        assert!(bed.todo().is_empty());
+    }
+}
+
+// [missions.turn]
+proptest::proptest! {
+    #[test]
+    fn a_worker_cannot_turn_a_log_message_into_a_personal_decision(
+        key in ".{0,128}", words in ".{0,64}",
+    ) {
+        let mut bed = Bed::new();
+        bed.choose("review", "Yes");
+        let entry = bed.log.last_mut().unwrap();
+        let restore = |entry: &Entry| {
+            recovery::Decision::restore(
+                &bed.mission, "review", "Go on?", &["Yes".into(), "No".into()], entry,
+            )
+        };
+        proptest::prop_assert!(restore(entry).is_some());
+        entry.author = Author::Worker;
+        proptest::prop_assert!(restore(entry).is_none());
+        entry.author = Author::Person;
+        entry.session = Some(W1.into());
+        proptest::prop_assert!(restore(entry).is_none());
+        entry.session = None;
+        entry.key = Some(key);
+        entry.text = format!("A different question?\n\nAnswer: {words}");
+        proptest::prop_assert!(restore(entry).is_none());
+    }
+}
+
+// [missions.recover]
+#[test]
+fn an_older_failed_worker_retires_its_question_once() {
+    let mut bed = Bed::checked();
+    bed.hire();
+    bed.does(W1, crashed());
+    bed.look();
+    bed.opened("m-1-w1-2", Pane::Never("No client.".into()));
+    bed.manager.workers[0].failure = None;
+    bed.look();
+    assert_eq!(bed.withdrawn, ["failure/w1"]);
+    bed.wait(1);
+    assert_eq!(bed.withdrawn, ["failure/w1"]);
+    assert!(bed.asks.is_empty());
+    assert!(bed.todo().is_empty());
+}
+
 #[test]
 fn a_page_of_permission_choices_waits_for_the_next_check() {
     let mut bed = Bed::checked();
@@ -836,6 +972,7 @@ fn after_three_failures_the_person_gets_one_item_and_the_next_try_waits() {
     bed.wait(1);
     bed.fails();
     assert_eq!(bed.mission.check_at, Some(bed.now + 2 * HOUR));
+    assert_eq!(bed.asks.len(), 1, "the outage is already reported");
 
     // An answer starts the next try at once, and a success takes the item back.
     bed.write(
@@ -1182,8 +1319,8 @@ fn a_worker_opens_under_one_key_until_it_is_settled() {
     assert!(bed.todo().is_empty());
     assert_eq!(bed.last().kind, EntryKind::Problem);
     assert_eq!(bed.turn().why, "Something went wrong.");
-    assert_eq!(bed.asks.len(), 1);
-    assert!(bed.asks[0].question.contains("no client started"));
+    assert!(bed.asks.is_empty());
+    assert!(bed.last().text.contains("no client started"));
 }
 
 #[test]
@@ -1323,7 +1460,7 @@ fn a_crashed_worker_opens_again_once_and_then_the_manager_decides() {
 
 // [missions.recover]
 #[test]
-fn failed_starts_and_resumes_wait_longer_and_ask_once() {
+fn failed_starts_and_resumes_give_the_manager_the_cause_and_wait_longer() {
     assert_eq!(retry_at(T0, u32::MAX), T0 + 6 * HOUR);
     for resume in [false, true] {
         let mut bed = Bed::checked();
@@ -1349,9 +1486,10 @@ fn failed_starts_and_resumes_wait_longer_and_ask_once() {
                 continue;
             }
             assert!(bed.todo().is_empty());
-            assert_eq!(bed.asks.len(), 1);
-            let question = &bed.asks[0].question;
-            assert!(question.contains("w1") && question.contains("Client missing"));
+            assert!(bed.asks.is_empty());
+            let report = &bed.last().text;
+            assert!(report.contains("w1") && report.contains("Client missing"));
+            assert!(bed.turn().repair);
             bed.answer(bed.now + DAY, false, vec![tell("w1", "Try again.")]);
             let delay = if attempt == 2 { 30 } else { 60 };
             assert_eq!(bed.mission.check_at, Some(bed.now + delay));
@@ -1364,7 +1502,7 @@ fn failed_starts_and_resumes_wait_longer_and_ask_once() {
         bed.finishes(W1, "t1", "Done.");
         bed.wait(20);
         assert_eq!(bed.worker("w1").failed, 0);
-        assert!(bed.withdrawn.contains(&bed.asks[0].key));
+        assert!(bed.asks.is_empty());
     }
 }
 
@@ -2224,8 +2362,14 @@ fn a_crashed_chat_comes_back_once_then_as_a_new_one() {
     bed.opened("m-1-chat-3", Pane::Never("no client started".into()));
     assert!(bed.todo().is_empty());
     assert_eq!(bed.mission.status, Status::Active);
-    assert_eq!(bed.asks.len(), 1);
-    assert!(bed.asks[0].question.contains("no client started"));
+    assert!(bed.asks.is_empty());
+    assert!(bed.last().text.contains("no client started"));
+    assert_eq!(bed.last().kind, EntryKind::Problem);
+    assert!(bed.turn().repair);
+    bed.wait(MINUTE - 1);
+    assert!(bed.todo().is_empty());
+    bed.wait(1);
+    assert_eq!(bed.todo(), [open_chat("m-1-chat-4", None)]);
 }
 
 #[test]
@@ -2248,13 +2392,13 @@ fn settling_a_failed_chat_resume_counts_the_attempt_once() {
     bed.does(CHAT, failed());
     bed.look();
     bed.wait(HOUR);
-    assert!(bed.todo().is_empty());
-    assert_eq!(bed.asks.len(), 1);
-    assert!(bed.asks[0].question.contains("Client missing"));
+    assert_eq!(bed.todo(), [open_chat("m-1-chat-4", None)]);
+    assert!(bed.asks.is_empty());
+    assert!(bed.last().text.contains("Client missing"));
     bed.finishes(CHAT, "new", "Back.");
     bed.look();
     assert_eq!(bed.manager.chat.tries, 0);
-    assert!(bed.withdrawn.contains(&bed.asks[0].key));
+    assert!(bed.todo().is_empty());
 }
 
 #[test]
@@ -2276,11 +2420,11 @@ fn an_old_chat_turn_cannot_reset_the_count_of_failed_resumes() {
     assert_eq!(bed.manager.chat.tries, 2);
     bed.does(CHAT, crashed());
     bed.look();
-    assert_eq!(bed.asks.len(), 1);
+    assert!(bed.asks.is_empty());
     bed.finishes(CHAT, "new", "Back.");
     bed.look();
     assert_eq!(bed.manager.chat.tries, 0);
-    assert_eq!(bed.withdrawn, ["failure/chat"]);
+    assert!(bed.todo().is_empty());
 }
 
 #[test]
@@ -2420,8 +2564,8 @@ fn a_failed_resume_cannot_finish_work_with_an_old_turn() {
     bed.look();
     assert_eq!(bed.count(EntryKind::Result), 0);
     assert_eq!(bed.worker("w1").failed, WORKER_FAILURES);
-    assert_eq!(bed.asks.len(), 1);
-    assert_eq!(bed.asks[0].key, "failure/w1");
+    assert!(bed.asks.is_empty());
+    assert!(bed.turn().repair);
 }
 
 #[test]

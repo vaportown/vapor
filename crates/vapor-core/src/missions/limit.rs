@@ -5,11 +5,11 @@
 //!
 //! At its limit, a mission starts no worker and gives none more work. Turns that run come to
 //! their end. The chat goes on, and so does the manager, which can say what is left to do. The
-//! person is asked once whether to raise the limit, wait, or pause. When enough of the seven
-//! days is over, the mission goes on by itself.
+//! person can choose to raise the limit, wait, or pause. Paced missions wait without asking.
+//! When enough of the seven days is over, the mission goes on by itself.
 //!
 //! Without a count, a mission may be at its limit, so nothing new starts. When Vapor can't count
-//! at all, the person is asked once whether to go on without it.
+//! at all, a mission without a target asks once whether to go on without it.
 
 use super::*;
 
@@ -252,6 +252,9 @@ impl View<'_> {
     /// Nobody can say now whether the mission is at its limit, and the person hasn't let it go
     /// on all the same.
     pub(super) fn uncounted(&self, manager: &Manager) -> bool {
+        if manager.plan.target.is_some() {
+            return manager.pace.waiting || self.seen.week.is_none_or(|week| week.unsure);
+        }
         let waived = manager.limit.count == Count::Waived;
         self.mission.limit.is_some() && self.seen.week.is_none() && !waived
     }
@@ -296,6 +299,9 @@ impl Work<'_> {
     pub(super) fn limit(&mut self) {
         let limit = self.answers();
         let active = self.active();
+        if self.pace(limit) {
+            self.hold_openings();
+        }
         let limited = limit.filter(|_| active);
         let held = &mut self.step.manager.limit;
         if held.asked.is_some_and(|asked| limit != Some(asked)) {
@@ -357,7 +363,10 @@ impl Work<'_> {
             if held.full.take().is_some() && held.asked.take().is_some() {
                 self.step.withdraw.push(LIMIT.into());
             }
-            if held.count == Count::Works && !self.step.done {
+            if self.step.manager.plan.target.is_none()
+                && held.count == Count::Works
+                && !self.step.done
+            {
                 held.count = Count::Fails;
                 self.step.asks.push(Question {
                     key: COUNT.into(),
@@ -404,7 +413,11 @@ impl Work<'_> {
     /// Asks the person once. A mission that is done has nothing to ask for.
     fn ask_for_more(&mut self, full: Full, week: &Week, text: &str) {
         let held = &mut self.step.manager.limit;
-        if self.step.done || held.asked.is_some() || held.waits_at.is_some() {
+        if self.step.manager.plan.target.is_some()
+            || self.step.done
+            || held.asked.is_some()
+            || held.waits_at.is_some()
+        {
             return;
         }
         held.asked = Some(full.limit);

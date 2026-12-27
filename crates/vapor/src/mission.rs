@@ -16,8 +16,8 @@ use vapor_home::missions::doing;
 use vapor_home::view::age;
 use vapor_proto::home::{Effort, Family, MissionAct, MissionFuel, Secs, SessionState};
 use vapor_proto::missions::{
-    AutoStop, Bound, Checks, Edit, Entry, EntryKind, Limit, ROUTE, Reply, Request, Schedule,
-    Shepherd, Shown, check_ids, check_start_key,
+    AutoStop, Bound, Checks, Edit, Entry, EntryKind, Launch, Limit, Plan as MissionPlan, ROUTE,
+    Reply, Request, Schedule, Shepherd, Shown, check_ids, check_start_key,
 };
 use vapor_providers::antigravity::parse_rfc3339_to_unix_secs;
 
@@ -31,7 +31,7 @@ enum Plan {
         log: u32,
     },
     Send {
-        request: Request,
+        request: Box<Request>,
         json: bool,
     },
     /// The old spelling of `vapor ask --no-wait`.
@@ -110,10 +110,25 @@ fn parse(
         "create" => {
             let args = Args::read(
                 rest,
-                &["--json", "--until-done"],
+                &[
+                    "--json",
+                    "--until-done",
+                    "--judge",
+                    "--notify-only",
+                    "--preview",
+                ],
                 &[
                     "--folder",
                     "--key",
+                    "--every",
+                    "--next",
+                    "--limit",
+                    "--for",
+                    "--target",
+                    "--flex",
+                    "--judge-model",
+                    "--judge-effort",
+                    "--github-run",
                     "--max-checks",
                     "--until",
                     "--require-checks",
@@ -139,7 +154,43 @@ fn parse(
             check_brief(&brief)?;
             json = args.has("--json");
             let key = key.map(Into::into);
-            if let Some(require_checks) = requirements(&args)? {
+            let require_checks = requirements(&args)?;
+            let launch = Launch {
+                plan: mission_plan(&args, now)?,
+                schedule: schedule(&args, now)?,
+                limit: fuel_limit(&args)?.and_then(Limit::fuel),
+            };
+            launch.check(now)?;
+            if args.has("--preview") {
+                let root = std::path::Path::new(&folder);
+                if !root.is_dir() || root.read_dir().is_err() {
+                    return Err("Choose a mission folder that you can open.".into());
+                }
+                if let Some(ids) = &require_checks {
+                    vapor_field::pin_checks(&folder, ids)?;
+                }
+                if vapor_core::secrets::redact_secrets(&brief) != brief {
+                    return Err("Remove possible secrets before previewing a mission.".into());
+                }
+                let preview = serde_json::json!({
+                    "brief": brief, "folder": folder, "launch": launch, "auto_stop": auto_stop,
+                    "require_checks": require_checks, "key": key,
+                    "review": ["Confirm the outcome and evidence.", "Check access and allowed actions in the worker folder.", "Decide what to skip, retry, report, or escalate."],
+                });
+                return Ok(Plan::Preview(
+                    serde_json::to_string_pretty(&preview).map_err(|e| e.to_string())?,
+                ));
+            }
+            if launch != Launch::default() {
+                Request::CreatePlanned {
+                    brief,
+                    folder,
+                    key,
+                    auto_stop,
+                    require_checks: require_checks.unwrap_or_default(),
+                    launch,
+                }
+            } else if let Some(require_checks) = require_checks {
                 Request::CreateChecked {
                     brief,
                     folder,
@@ -201,11 +252,20 @@ fn parse(
                     "--until-done",
                     "--keep-going",
                     "--clear-checks",
+                    "--replace-plan",
+                    "--judge",
+                    "--notify-only",
                     "--json",
                 ],
                 &[
                     "--require-checks",
                     "--title",
+                    "--for",
+                    "--target",
+                    "--flex",
+                    "--judge-model",
+                    "--judge-effort",
+                    "--github-run",
                     "--folder",
                     "--every",
                     "--next",
@@ -245,7 +305,10 @@ fn parse(
             });
         }
     };
-    Ok(Plan::Send { request, json })
+    Ok(Plan::Send {
+        request: Box::new(request),
+        json,
+    })
 }
 
 fn start_folder(folder: Option<&str>) -> Result<String, String> {
@@ -300,13 +363,7 @@ fn check_brief(text: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn edit(args: &Args<'_>, brief: Option<String>, now: Secs) -> Result<Edit, String> {
-    if args.options.is_empty() {
-        return Err("Say what to change. See vapor mission --help.".into());
-    }
-    if let Some(text) = &brief {
-        check_brief(text)?;
-    }
+fn schedule(args: &Args<'_>, now: Secs) -> Result<Option<Schedule>, String> {
     let next = args.get("--next").map(|text| {
         parse_rfc3339_to_unix_secs(text)
             .ok_or("Write --next with a date, a time, and an offset: 2026-12-24T09:00:00-04:00.")
@@ -321,24 +378,81 @@ fn edit(args: &Args<'_>, brief: Option<String>, now: Secs) -> Result<Edit, Strin
         (None, Some(_)) => return Err("Use --next together with --every.".into()),
         (None, None) => None,
     };
-    let models = args.get("--models").map(|names| match names {
-        "all" => Ok(Vec::new()),
-        names => names.split(',').map(|n| model(n.trim())).collect(),
-    });
+    Ok(schedule)
+}
+
+fn fuel_limit(args: &Args<'_>) -> Result<Option<Limit>, String> {
     let limit = args.get("--limit").map(|fuel| match fuel {
         "off" => Ok(Limit::Off),
         fuel => Limit::read(fuel)
             .map(Limit::Fuel)
             .ok_or("Write --limit as a whole number of fuel, such as 500 or 1,500, or off."),
     });
+    Ok(limit.transpose()?)
+}
+
+fn mission_plan(args: &Args<'_>, now: Secs) -> Result<MissionPlan, String> {
+    let duration = |v: &str| {
+        interval(v)
+            .filter(|n| *n > 0)
+            .ok_or("Choose a duration such as 30m, 1h, or 5d.")
+    };
+    let report_at = args
+        .get("--for")
+        .map(duration)
+        .transpose()?
+        .map(|n| now.saturating_add(n));
+    let target = args
+        .get("--target")
+        .map(|v| Limit::read(v).ok_or("Choose a whole number of fuel for --target."))
+        .transpose()?;
+    let github_run = args
+        .get("--github-run")
+        .map(vapor_core::missions::wake::target)
+        .transpose()?;
+    Ok(MissionPlan {
+        target,
+        report_at,
+        github_run,
+        flex_secs: args
+            .get("--flex")
+            .map(duration)
+            .transpose()?
+            .unwrap_or_default(),
+        judge: args.has("--judge"),
+        judge_model: args.get("--judge-model").map(model).transpose()?,
+        judge_effort: args.get("--judge-effort").map(effort).transpose()?,
+        notify_only: args.has("--notify-only"),
+    })
+}
+
+fn edit(args: &Args<'_>, brief: Option<String>, now: Secs) -> Result<Edit, String> {
+    if args.options.is_empty() {
+        return Err("Say what to change. See vapor mission --help.".into());
+    }
+    if let Some(text) = &brief {
+        check_brief(text)?;
+    }
+    let schedule = schedule(args, now)?;
+    let plan = mission_plan(args, now)?;
+    if plan != MissionPlan::default() && !args.has("--replace-plan") {
+        return Err(
+            "Use --replace-plan and list every wake, report, and pacing option to keep.".into(),
+        );
+    }
+    let models = args.get("--models").map(|names| match names {
+        "all" => Ok(Vec::new()),
+        names => names.split(',').map(|n| model(n.trim())).collect(),
+    });
     Ok(Edit {
+        plan: args.has("--replace-plan").then_some(plan),
         title: args.get("--title").map(Into::into),
         brief,
         folder: args.get("--folder").map(Into::into),
         schedule,
         max_workers: number(args.get("--workers"), "--workers")?,
         models: models.transpose()?,
-        limit: limit.transpose()?,
+        limit: fuel_limit(args)?,
         auto_stop: stop_policy(args, now, true)?,
         require_checks: requirements(args)?,
     })
@@ -531,11 +645,11 @@ fn shepherd_plan(
     let json = args.has("--json");
     if args.has("--enable") {
         return Ok(Plan::Send {
-            request: Request::Shepherd {
+            request: Box::new(Request::Shepherd {
                 folder,
                 brief,
                 schedule,
-            },
+            }),
             json,
         });
     }
@@ -589,7 +703,7 @@ async fn run_plan(plan: Plan, now: Secs) -> Result<i32, String> {
         Plan::Ask(question) => {
             return crate::notification_cli::run_ask(&["--no-wait".into(), question]).await;
         }
-        Plan::Send { request, json } => (request, json),
+        Plan::Send { request, json } => (*request, json),
     };
     let reply = send(&request).await?;
     let text = if json {
@@ -699,6 +813,9 @@ fn answer(request: &Request, status: u16, reply: &[u8]) -> Result<Reply, String>
     {
         return Err("The daemon refused the project checks. Use a matching CLI and daemon, then run vapor mission list.".into());
     }
+    if matches!(status, 400 | 404 | 422 | 426) && matches!(request, Request::CreatePlanned { .. }) {
+        return Err("The daemon refused the mission plan. Check vapor mission list and use a matching CLI and daemon.".into());
+    }
     if matches!(status, 400 | 404 | 422 | 426) && matches!(request, Request::Shepherd { .. }) {
         return Err("The daemon refused the Shepherd mission. Check vapor mission list and use a matching CLI and daemon.".into());
     }
@@ -733,7 +850,10 @@ fn words(request: &Request, reply: &Reply, now: Secs, offset: i32) -> String {
             };
             missions.iter().map(row).collect::<Vec<_>>().join("\n")
         }
-        (Request::Create { .. } | Request::CreateChecked { .. }, Reply::Mission { mission }) => {
+        (
+            Request::Create { .. } | Request::CreateChecked { .. } | Request::CreatePlanned { .. },
+            Reply::Mission { mission },
+        ) => {
             let title = vapor_home::view::cut(&mission.mission.title, 48);
             let state = state(mission, now, offset);
             format!("{}  {title}  {state}", mission.mission.id)
@@ -786,7 +906,12 @@ fn show(shown: &Shown, now: Secs, offset: i32) -> String {
     if let (Some(every), Some(next)) = (mission.every_secs, mission.run_at) {
         let next = when(next, now, offset);
         lines.push(format!(
-            "A worker starts every {}, next {next}",
+            "{} every {}, next {next}",
+            if shown.plan.as_ref().is_some_and(|p| p.judge) {
+                "The manager checks"
+            } else {
+                "A worker starts"
+            },
             span(every)
         ));
     }
@@ -816,6 +941,24 @@ fn show(shown: &Shown, now: Secs, offset: i32) -> String {
             parts.push(format!("deadline {}", clock(until, now, offset)));
         }
         lines.push(parts.join(", "));
+    }
+    if let Some(plan) = &shown.plan {
+        if let Some(at) = plan.report_at {
+            lines.push(format!("Pause and report at {}", clock(at, now, offset)));
+        }
+        if let Some(run) = &plan.github_run {
+            lines.push(format!("GitHub Actions run {run}"));
+        }
+        if let Some(target) = plan.target {
+            lines.push(format!("Weekly target {} fuel", grouped(target)));
+        }
+    }
+    if let Some(progress) = &shown.progress {
+        for line in [&progress["wake"]["reason"], &progress["pace"]["reason"]] {
+            if let Some(why) = line.as_str().filter(|s| !s.is_empty()) {
+                lines.push(why.into());
+            }
+        }
     }
     lines.extend(used(mission.limit, shown.fuel));
     if !mission.status_line.is_empty() {

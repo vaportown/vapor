@@ -322,6 +322,107 @@ fn the_prompt_holds_what_the_next_decision_needs() {
     }
 }
 
+// [missions.recover]
+#[test]
+fn the_manager_sees_the_retry_clock_and_owns_continuation() {
+    let mut bench = Bench::new();
+    let worker = &mut bench.manager.workers[1];
+    worker.failed = 3;
+    worker.retry_at = NOW + 60;
+    worker.stage = Stage::Ended {
+        why: vapor_core::missions::Why::Failed,
+        closing: false,
+    };
+    let prompt = bench.prompt();
+    for words in [
+        "3 consecutive failures",
+        "retry at or after T1000060",
+        "verify the destination",
+        "never grants permission",
+        "without an answer",
+    ] {
+        assert!(prompt.contains(words), "missing {words}");
+    }
+}
+
+// [missions.turn]
+#[test]
+fn a_judge_checks_the_evidence_before_starting_work() {
+    let mut bench = Bench::new();
+    bench.mission.every_secs = Some(3600);
+    bench.mission.run_at = Some(NOW + 3600);
+    bench.manager.plan.judge = true;
+    bench.manager.wake.judging = true;
+    let prompt = bench.prompt();
+    assert!(prompt.contains("Start a worker only for an actionable change."));
+    assert!(prompt.contains("empty actions"));
+    assert!(!prompt.contains("Vapor starts a worker with the brief every"));
+    bench.manager.wake.judging = false;
+    assert!(
+        !bench
+            .prompt()
+            .contains("Start a worker only for an actionable change.")
+    );
+}
+
+// [missions.limit]
+#[test]
+fn the_manager_knows_what_can_move_and_what_cannot() {
+    let mut bench = Bench::new();
+    bench.mission.limit = Some(1_500);
+    bench.manager.plan.target = Some(1_000);
+    bench.manager.plan.report_at = Some(NOW + 3600);
+    bench.manager.plan.flex_secs = 3600;
+    bench.manager.pace.allowance = 1_100;
+    bench.manager.pace.used = Some(983);
+    bench.manager.pace.reserved = 75;
+    bench.manager.pace.projected = Some(1_402);
+    bench.manager.pace.waiting = true;
+    bench.manager.pace.until = Some(NOW + 300);
+    bench.manager.limit.count = Count::Fails;
+    let prompt = bench.prompt();
+    for words in [
+        "target 1,000",
+        "allowance 1,100",
+        "used 983",
+        "reserved 75",
+        "projected 1,402",
+        "limit 1,500",
+        "60 minutes",
+        "T1000300",
+        "T1003600",
+    ] {
+        assert!(prompt.contains(words), "missing {words}");
+    }
+    assert!(!prompt.contains("Vapor asks them"));
+}
+
+// [missions.turn]
+#[test]
+fn a_prior_answer_stays_visible_across_log_windows_but_only_for_its_scope() {
+    use vapor_core::missions::recovery::{Decision, Reply};
+    let mut bench = Bench::new();
+    bench.log.clear();
+    bench.manager.decisions.push(Decision {
+        key: "review".into(),
+        brief: bench.mission.brief_revision,
+        folder: bench.mission.folder.clone(),
+        question: "Include remote reviewers?".into(),
+        choices: vec![],
+        after: 2,
+        reply: Some(Reply {
+            seq: 4,
+            text: "Local review only.".into(),
+            dismissed: false,
+        }),
+    });
+    let prompt = bench.prompt();
+    assert!(prompt.contains("Local review only."));
+    assert!(prompt.contains("Include remote reviewers?"));
+    bench.mission.folder.push_str("/other");
+    assert!(!bench.prompt().contains("Local review only."));
+}
+
 #[test]
 fn the_manager_reads_why_a_worker_isnt_open() {
     let says = |stage: &Stage, silent, no_usage, retry_at| {

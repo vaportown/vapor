@@ -226,7 +226,7 @@ impl DaemonState {
             .unwrap_or_else(|e| e.into_inner()) = Some(poller);
     }
 
-    fn monitor_poller(&self) -> Arc<dyn MonitorPoller> {
+    pub(crate) fn monitor_poller(&self) -> Arc<dyn MonitorPoller> {
         self.monitor_notes()
             .poller
             .lock()
