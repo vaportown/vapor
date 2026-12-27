@@ -44,11 +44,26 @@ enum Phase {
     Unconfirmed,
 }
 
+struct Editor {
+    start: Instant,
+    position: Option<(u32, u32)>,
+}
+
+impl Editor {
+    fn moved(&self, panel: &Question) -> bool {
+        let (Some((old, count)), Some((at, total))) = (self.position, panel.position) else {
+            return false;
+        };
+        (count == total && old != at)
+            || (count.checked_sub(1) == Some(total) && at == old.min(total))
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Questions {
     next: u64,
     live: Option<Offered>,
-    freeform: Option<Instant>,
+    freeform: Option<Editor>,
 }
 
 /// Render and execute the same ordered set of actions. A scroll cannot
@@ -165,7 +180,20 @@ impl Questions {
         let Some(form) = Self::form(id, owner.size, &panel) else {
             return;
         };
-        self.freeform = panel.freeform_editor().then_some(owner.start);
+        if panel.freeform_editor() {
+            self.freeform = Some(Editor {
+                start: owner.start,
+                position: panel.position,
+            });
+        } else if panel.kind != Kind::Async
+            || self.freeform.as_ref().is_some_and(|e| {
+                e.start != owner.start
+                    || matches!((e.position, panel.position),
+                    (Some((_, before)), Some((_, after))) if before != after)
+            })
+        {
+            self.freeform = None;
+        }
         link.publish(Some(form), None);
         self.live = Some(Offered {
             owner,
@@ -181,9 +209,12 @@ impl Questions {
     // cursor. Keep the boundary until a confirmed send, another client
     // view, or the return of the main prompt.
     fn permits(&self, start: Instant, panel: &Question) -> bool {
-        self.freeform != Some(start)
+        self.freeform
+            .as_ref()
+            .is_none_or(|e| e.start != start || e.moved(panel))
             || panel.kind != Kind::Async
             || panel.freeform_editor()
+            || (panel.control == Control::Recover(Recovery::Expand) && panel.body.is_empty())
             || self
                 .live
                 .as_ref()
@@ -804,6 +835,36 @@ mod tests {
         questions.live.as_mut().unwrap().phase = Phase::Sent(7);
         questions.close(&link, true);
         assert!(questions.permits(start, &fake));
+    }
+
+    // [queue.changed] Local navigation can advance a queue without
+    // going through the main prompt or sending an answer from Home.
+    #[test]
+    fn changing_position_releases_choices_but_a_resize_keeps_the_editor() {
+        let link = Link::default();
+        let mut questions = Questions::default();
+        let start = Instant::now();
+        let owner = || Owner {
+            start,
+            input: 1,
+            size: (16, 40),
+        };
+        let panel = |s| read_question(Codex, &rows(s)).unwrap();
+        let first = "1 of 2\nName?\n\nType your answer\n\nenter submit ⌃] skip ⇧→ main prompt ⇧← next question";
+        questions.show(&link, owner(), panel(first));
+        questions.close(&link, false);
+        let fragment = panel("• Queued follow-up inputs\n\n  Which image");
+        assert!(questions.permits(start, &fragment));
+        questions.show(&link, owner(), fragment);
+        questions.close(&link, true);
+        let fake = first.replace("Type your answer", "› 1. private\n  2. Other");
+        assert!(!questions.permits(start, &panel(&fake)));
+        let forged = fake.replace("› 1.", "1 of 3\nprivate\n› 1.");
+        assert!(!questions.permits(start, &panel(&forged)));
+        assert!(questions.permits(start, &panel(OTHER)));
+        let remaining =
+            "Which target?\n› 1. Phone\n  2. Other\nenter submit ⌃] skip ⇧→ main prompt";
+        assert!(questions.permits(start, &panel(remaining)));
     }
 
     // [queue.unsure] Once the largest redraw has been requested,

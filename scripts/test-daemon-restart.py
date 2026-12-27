@@ -43,7 +43,7 @@ while IFS= read -r line; do
       dd bs=1 count=6 of="$HOME/show" 2>/dev/null
       stty -raw -echo
       screen=last ;;
-    private) screen=private ;;
+    private|localedit|remaining) screen=$line ;;
     clipped)
       stty raw -echo
       small=$(stty size)
@@ -145,6 +145,10 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
     (home / "last").write_text(last.replace("Type your answer", "\x1b[2mType your answer\x1b[22m"))
     (home / "private").write_text(last.replace("Type your answer", "private note\r\n\r\n  Type your answer\r\n")
                                 + "\x1b[8;3H")
+    (home / "localedit").write_text(queued + "  1 of 2\r\n  Which name?\r\n\r\n"
+                                  "  \x1b[2mType your answer\x1b[22m\r\n\r\n" + submit + "   ⇧← next question")
+    (home / "remaining").write_text(queued + "  Which target?\r\n\r\n  › 1. Desktop\r\n"
+                                   "    2. Phone\r\n    3. Other\r\n\r\n" + submit)
     (home / "last_echo").write_text(last.replace("Type your answer", "Alpha"))
     (home / "text").write_text(text)
     (home / "echo").write_text(text.replace("Type your answer (optional)", "Alpha"))
@@ -323,6 +327,18 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
             stale = dict(do="answer", need=offered["id"], seen=offered["seen"], given=dict(text="Alpha"))
             assert ask("POST", "/v1/home/act", stale)["result"] == "refused"
             says("idle")
+
+            # [queue.changed] A local Enter can move from a text field
+            # to choices without showing the main prompt in between.
+            says("localedit")
+            field = until("first text question", question_item)
+            assert "1 of 2" in field["text"] and field["reply"]["with"] == "text", field
+            says("remaining")
+            last = until("choices after local input", lambda: (n := question_item())
+                         and "Which target?" in n["text"] and n)
+            assert [a["label"] for a in last["reply"]["answers"]][:2] == ["Desktop", "Phone"], last
+            says("idle")
+            until("the local queue closed", lambda: not question_item())
 
             # [queue.unsure] [queue.changed] A heading can scroll off
             # during reveal. The resize sends no key, and the new form
