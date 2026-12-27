@@ -559,7 +559,7 @@ impl Screen {
         }
         // A command can hold a password. The line of the session that waits may say it, too.
         for need in home.iter_mut().flat_map(|home| &mut home.needs) {
-            if need.kind == NeedKind::Permission {
+            if need.kind == NeedKind::Permission || need.seen.starts_with("question-") {
                 (need.text, need.detail) = (String::new(), None);
                 (need.held, need.reply) = (None, Reply::Pane);
             }

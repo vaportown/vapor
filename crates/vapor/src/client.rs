@@ -79,6 +79,7 @@ pub const AUTH_TOKEN_ENV: &str = "VAPOR_AUTH_TOKEN";
 
 mod input;
 mod permission_menu;
+pub(crate) mod question;
 mod report;
 pub(crate) use report::{ReportCarry, Sent};
 pub(crate) mod session_access;

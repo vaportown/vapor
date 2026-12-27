@@ -16,6 +16,9 @@ use vapor_providers::{
     opencode::local::{Device, Installed},
 };
 
+#[path = "question_model.rs"]
+pub(crate) mod question_model;
+
 const PORT: u16 = 11434;
 const CHECK: Duration = Duration::from_secs(3);
 const FAILED: &str = "The local summary did not return a verified result";

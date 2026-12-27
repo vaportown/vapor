@@ -1,0 +1,774 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! [queue.person-answers] [queue.changed] [queue.answer-once]
+//! Keep a question bound to one child and one interval without local input.
+//! Each arrow requires the expected redraw before another key can leave.
+
+use super::*;
+use crate::client::question::Link;
+use vapor_notify::{
+    menu::Took,
+    question::{Answer, Form, Input, Value},
+};
+use vapor_vt::{
+    FolderStep,
+    question::{Control, Kind, Question, Submit, echo_fits, read_question},
+};
+
+#[derive(PartialEq, Eq)]
+struct Owner {
+    start: Instant,
+    input: u64,
+    size: (usize, usize),
+}
+
+struct Offered {
+    owner: Owner,
+    panel: Question,
+    id: u64,
+    answer: Option<Answer>,
+    phase: Phase,
+}
+
+#[derive(Clone, Copy)]
+enum Phase {
+    Ready,
+    Moving(usize),
+    Typing,
+    Scrolling(u64, usize),
+    Sent(u64),
+    Unconfirmed,
+}
+
+#[derive(Default)]
+pub(super) struct Questions {
+    next: u64,
+    live: Option<Offered>,
+}
+
+/// Render and execute the same ordered set of actions. A scroll cannot
+/// send an answer, even if the new list fits on the terminal.
+fn window(panel: &Question, selected: usize, total: usize) -> Vec<(String, Step<'static>)> {
+    let mut actions = Vec::new();
+    if panel.kind != Kind::Async || selected != total {
+        actions.push((format!("Choose option {selected}"), Step::Enter));
+    }
+    if selected > 1 {
+        actions.push((
+            "Previous option".into(),
+            Step::Scroll(FolderStep::MoveUp, selected - 1),
+        ));
+    }
+    if selected < total {
+        actions.push((
+            "Next option".into(),
+            Step::Scroll(FolderStep::MoveDown, selected + 1),
+        ));
+    }
+    actions
+}
+
+impl Questions {
+    fn close(&mut self, link: &Link, pressed: bool) {
+        if let Some(old) = self.live.take() {
+            link.publish(
+                None,
+                old.answer.map(|_| Took {
+                    id: old.id,
+                    pressed,
+                }),
+            );
+        }
+    }
+
+    fn show(&mut self, link: &Link, owner: Owner, panel: Question) {
+        let Some(id) = self.next.checked_add(1) else {
+            return;
+        };
+        self.next = id;
+        let mut form = Form {
+            id,
+            original: panel.original.clone(),
+            input: match &panel.control {
+                Control::Choices { labels, .. }
+                    if panel.kind == Kind::Async && labels.len() > 1 =>
+                {
+                    Input::WithOther(labels[..labels.len() - 1].to_vec())
+                }
+                Control::Choices { .. } if panel.kind == Kind::Async => Input::Preview,
+                Control::Choices { labels, .. } => Input::Choices(labels.clone()),
+                Control::Window { selected, total } => Input::Choices(
+                    window(&panel, *selected, *total)
+                        .into_iter()
+                        .map(|(label, _)| label)
+                        .collect(),
+                ),
+                Control::Notes { selected } => {
+                    Input::WithOther(vec![format!("Choose option {selected} without notes")])
+                }
+                Control::Text => Input::Text,
+                Control::Reveal => Input::Reveal,
+                Control::Preview => Input::Preview,
+            },
+        };
+        if matches!(panel.control, Control::Notes { .. }) {
+            form.original
+                .push_str("\nWrite an answer to add notes to the selected option.");
+        }
+        if vapor_core::secrets::redact_secrets(&form.original) != form.original {
+            form.original = "Hidden because this question may contain a secret.".into();
+            form.input = Input::Preview;
+        }
+        if !form.valid() {
+            form.input = Input::Preview;
+        }
+        if !form.valid() {
+            return;
+        }
+        link.publish(Some(form), None);
+        self.live = Some(Offered {
+            owner,
+            panel,
+            id,
+            answer: None,
+            phase: Phase::Ready,
+        });
+    }
+
+    pub(super) fn observe(
+        &mut self,
+        link: &Link,
+        pty: &LivePty,
+        view: &ScreenView,
+        local: MenuSelection<'_>,
+    ) {
+        if self.live.is_none() && !view.person_question() && !view.working_question {
+            return;
+        }
+        let owner = Owner {
+            start: pty.started,
+            input: local.generation,
+            size: (pty.screen.rows(), pty.screen.cols()),
+        };
+        if self.live.as_ref().is_some_and(|l| l.owner != owner)
+            || !local.current()
+            || pty.screen_reset
+            || pty.eof_seen
+            || pty.reserved()
+        {
+            self.close(link, false);
+            return;
+        }
+        if !pty.screen.frame_complete() || !pty.screen.drawn_since_resize() || !pty.output_current()
+        {
+            return;
+        }
+        if view.folder_question.is_some()
+            || view.approval.is_some()
+            || view.account_copy.is_some()
+            || view.model_change
+            || is_limit_state(view.classification).is_some()
+            || offers_paid_usage(&pty.screen)
+        {
+            self.close(link, false);
+            return;
+        }
+        let provider = to_vt_provider(pty.provider);
+        let lines = vapor_vt::client_rows(provider, &pty.screen);
+        let current = read_question(provider, &lines);
+        let Some(live) = self.live.as_mut() else {
+            if let Some(panel) = current {
+                self.show(link, owner, panel);
+            }
+            return;
+        };
+        let epoch = pty.screen.screen_epoch();
+        let quiet = pty.last_change.elapsed() >= APPROVAL_REDRAW_SETTLE;
+        if let Phase::Scrolling(before, target) = live.phase {
+            if quiet && before != epoch && current.as_ref() != Some(&live.panel) {
+                let arrived = current.as_ref().is_some_and(|q| live.scrolled(q, target));
+                self.close(link, arrived);
+            } else if live
+                .answer
+                .as_ref()
+                .is_some_and(|a| !a.current(continuous_millis()))
+            {
+                self.close(link, false);
+            }
+            return;
+        }
+        if let Phase::Sent(before) = live.phase {
+            // A write alone is not an acknowledgment. Wait for a fresh panel,
+            // the working indicator, or a restored editor.
+            if quiet
+                && before != epoch
+                && (current.as_ref().is_some_and(|p| live.advanced(p))
+                    || (live.panel.kind != Kind::Queue
+                        && current.is_none()
+                        && !view.person_question()
+                        && (view.at_empty_prompt || at_work(view.classification))))
+            {
+                self.close(link, true);
+            } else if live
+                .answer
+                .as_ref()
+                .is_some_and(|a| !a.current(continuous_millis()))
+            {
+                live.phase = Phase::Unconfirmed;
+            }
+            return;
+        }
+        if matches!(live.phase, Phase::Unconfirmed) {
+            if current.as_ref() != Some(&live.panel) {
+                self.live = None;
+                link.publish(None, None)
+            }
+            return;
+        }
+        if live.answer.is_none() {
+            live.answer = link.take();
+        }
+        let Some(answer) = live.answer.as_ref() else {
+            if current.as_ref() != Some(&live.panel) {
+                self.close(link, false);
+                if let Some(panel) = current {
+                    self.show(link, owner, panel);
+                }
+            }
+            return;
+        };
+        if answer.id != live.id || !answer.current(continuous_millis()) {
+            self.close(link, false);
+            return;
+        }
+        if !quiet {
+            return;
+        }
+        let step = live.step(current.as_ref(), provider, &lines);
+        let Some((bytes, phase)) = (match step {
+            Step::Wait => return,
+            Step::Stop => None,
+            Step::Move(key, n) => Some((pty.modes.key_for(key).to_vec(), Phase::Moving(n))),
+            Step::Scroll(key, n) => {
+                Some((pty.modes.key_for(key).to_vec(), Phase::Scrolling(epoch, n)))
+            }
+            Step::Reveal if !local.router.has_draft() => {
+                Some((b"\x1b[1;2D".to_vec(), Phase::Sent(epoch)))
+            }
+            Step::Reveal => None,
+            Step::Write(text)
+                if pty.modes.bracketed_paste && echo_fits(text, &live.panel, live.owner.size) =>
+            {
+                pty.modes.typed_text(text).ok().map(|b| (b, Phase::Typing))
+            }
+            Step::Write(_) => None,
+            Step::Enter => Some((
+                match live.panel.submit {
+                    Submit::Enter => pty.modes.key_for(FolderStep::Confirm).to_vec(),
+                    Submit::ControlJ => vec![b'\n'],
+                    Submit::F9 => b"\x1b[20~".to_vec(),
+                },
+                Phase::Sent(epoch),
+            )),
+        }) else {
+            self.close(link, false);
+            return;
+        };
+        match pty.write_bytes_if(&bytes, || {
+            local.current()
+                && pty.output_current()
+                && !pty.eof_seen
+                && !pty.reserved()
+                && answer.current(continuous_millis())
+        }) {
+            Ok(true) => live.phase = phase,
+            Ok(false) => self.close(link, false),
+            Err(_) => live.phase = Phase::Unconfirmed,
+        }
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum Step<'a> {
+    Move(FolderStep, usize),
+    Scroll(FolderStep, usize),
+    Write(&'a str),
+    Reveal,
+    Enter,
+    Wait,
+    Stop,
+}
+
+/// Undo only an exact, bounded echo. Codex indents a wrapped continuation
+/// and trims the separating space at the right edge of the grid. The entire
+/// original panel is parsed and compared again by the caller.
+fn restore_echo(rows: &mut Vec<String>, prefix: &str, text: &str, placeholder: &str) -> bool {
+    // A continuation may repeat the first words of the answer. Find a
+    // unique full match in the same bounded region as the question reader.
+    let mut found = None;
+    for start in (rows.len().saturating_sub(80)..rows.len()).rev() {
+        let Some(end) = echo_end(rows, start, prefix, text) else {
+            continue;
+        };
+        if found.replace(start..=end).is_some() {
+            return false;
+        }
+    }
+    let Some(range) = found else {
+        return false;
+    };
+    rows.splice(range, [placeholder.to_owned()]);
+    true
+}
+
+fn echo_end(rows: &[String], start: usize, prefix: &str, text: &str) -> Option<usize> {
+    let mut remaining = text;
+    let mut col = 0;
+    for (i, row) in rows.iter().enumerate().skip(start).take(6) {
+        let mut part = row.trim();
+        let indent = row.chars().take_while(|c| c.is_whitespace()).count();
+        if i == start {
+            col = indent + prefix.chars().count();
+            part = part.strip_prefix(prefix)?;
+        } else if indent != col {
+            return None;
+        }
+        if part.is_empty() {
+            return None;
+        }
+        let rest = remaining.strip_prefix(part)?;
+        if rest.is_empty() {
+            return Some(i);
+        }
+        remaining = rest.strip_prefix(' ')?;
+    }
+    None
+}
+
+impl Offered {
+    fn scrolled(&self, new: &Question, target: usize) -> bool {
+        let Control::Window { total, .. } = self.panel.control else {
+            return false;
+        };
+        let title = |q: &Question| {
+            q.body
+                .lines()
+                .take_while(|s| {
+                    !s.trim_start().starts_with(|c: char| c.is_ascii_digit()) || !s.contains(". ")
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        self.panel.kind == new.kind
+            && self.panel.submit == new.submit
+            && title(&self.panel) == title(new)
+            && match &new.control {
+                Control::Window { selected, total: n } => *selected == target && *n == total,
+                Control::Choices { labels, selected } => {
+                    *selected == target && labels.len() == total
+                }
+                _ => false,
+            }
+    }
+    fn advanced(&self, current: &Question) -> bool {
+        let old = &self.panel;
+        if old.kind == Kind::Queue {
+            return matches!(current.kind, Kind::Async | Kind::Request);
+        }
+        if matches!(
+            (&old.kind, &current.kind),
+            (Kind::Request, Kind::Confirm) | (Kind::Confirm, Kind::Request)
+        ) {
+            return true;
+        }
+        // Codex removes the answered question. The next one can have
+        // the same position, and the last has no position at all.
+        if old.kind == Kind::Async {
+            return current.control != Control::Preview
+                && matches!(current.kind, Kind::Async | Kind::Queue)
+                && old
+                    .pending
+                    .is_some_and(|n| n > 1 && current.pending == Some(n - 1));
+        }
+        if old.kind != current.kind || current.control == Control::Preview {
+            return false;
+        }
+        // Codex opens a second editor when the person chooses its write-in
+        // row. Acknowledge only that transition. The note needs its own send.
+        if let (
+            Control::Choices { labels, .. },
+            Control::Notes { selected },
+            Some(Value::Choice(n)),
+        ) = (
+            &old.control,
+            &current.control,
+            self.answer.as_ref().map(|a| &a.value),
+        ) {
+            let row = format!("{n}. ");
+            let through = |q: &Question| q.body.lines().position(|s| s.starts_with(&row));
+            let other_hint = |panel: &Question| {
+                through(panel).is_some_and(|i| {
+                    panel
+                        .body
+                        .lines()
+                        .skip(i)
+                        .flat_map(str::split_whitespace)
+                        .skip(1)
+                        .take(10)
+                        .eq("None of the above Optionally, add details in notes (tab)"
+                            .split_whitespace())
+                })
+            };
+            return old.kind == Kind::Request
+                && n == selected
+                && *n == labels.len()
+                && other_hint(old)
+                && other_hint(current)
+                && through(old).is_some_and(|i| {
+                    through(current) == Some(i)
+                        && old
+                            .body
+                            .lines()
+                            .take(i + 1)
+                            .eq(current.body.lines().take(i + 1))
+                });
+        }
+        let counter = |p: &Question| {
+            p.body.lines().next().and_then(|s| {
+                s.split(['/', ' '])
+                    .find_map(|part| part.parse::<u32>().ok())
+            })
+        };
+        // An updated shortcut, draft, or option is not proof of progress.
+        old.kind == Kind::Request
+            && counter(old).is_some_and(|n| counter(current).is_some_and(|next| next != n))
+    }
+    fn step(
+        &self,
+        current: Option<&Question>,
+        provider: vapor_vt::ProviderKind,
+        lines: &[String],
+    ) -> Step<'_> {
+        let Some(answer) = &self.answer else {
+            return Step::Stop;
+        };
+        if let (Phase::Typing, Value::Text(text)) = (&self.phase, &answer.value) {
+            if current == Some(&self.panel) {
+                return Step::Wait;
+            }
+            // Compare the entire form with only the input row restored.
+            let mut rows = lines.to_owned();
+            if let Control::Choices { labels, .. } = &self.panel.control {
+                // In the async editor bracketed paste focuses the final
+                // write-in row. An identically named choice is separate.
+                let Some(placeholder) = labels.last() else {
+                    return Step::Stop;
+                };
+                let prefix = format!("› {}. ", labels.len());
+                if !restore_echo(&mut rows, &prefix, text, &format!("{prefix}{placeholder}")) {
+                    return Step::Stop;
+                }
+                let Some(mut restored) = read_question(provider, &rows) else {
+                    return Step::Stop;
+                };
+                let Control::Choices { selected, .. } = &mut restored.control else {
+                    return Step::Stop;
+                };
+                if *selected != labels.len() {
+                    return Step::Stop;
+                }
+                if let Control::Choices {
+                    selected: before, ..
+                } = &self.panel.control
+                {
+                    *selected = *before;
+                }
+                return if restored.kind == self.panel.kind
+                    && restored.body == self.panel.body
+                    && restored.control == self.panel.control
+                {
+                    Step::Enter
+                } else {
+                    Step::Stop
+                };
+            }
+            let (prefix, placeholder) = match self.panel.kind {
+                Kind::Request if matches!(self.panel.control, Control::Notes { .. }) => {
+                    ("› ", "› Add notes")
+                }
+                Kind::Request => ("› ", "› Type your answer (optional)"),
+                Kind::Async => ("", "Type your answer"),
+                _ => return Step::Stop,
+            };
+            if !restore_echo(&mut rows, prefix, text, placeholder) {
+                return Step::Stop;
+            }
+            return if read_question(provider, &rows).as_ref() == Some(&self.panel) {
+                Step::Enter
+            } else {
+                Step::Stop
+            };
+        }
+        let Some(shown) = current else {
+            return Step::Stop;
+        };
+        if shown.kind != self.panel.kind || shown.body != self.panel.body {
+            return Step::Stop;
+        }
+        if matches!(self.phase, Phase::Ready) && shown != &self.panel {
+            return Step::Stop;
+        }
+        match (&answer.value, &shown.control, &self.panel.control) {
+            (Value::Reveal, Control::Reveal, Control::Reveal) => Step::Reveal,
+            (Value::Choice(n), Control::Window { selected, total }, _) if *n > 0 => {
+                window(shown, *selected, *total)
+                    .into_iter()
+                    .nth(*n - 1)
+                    .map_or(Step::Stop, |(_, step)| step)
+            }
+            (Value::Choice(1), Control::Notes { .. }, _) => Step::Enter,
+            (Value::Text(text), Control::Notes { .. }, _) if text != "Add notes" => {
+                Step::Write(text)
+            }
+            (Value::Text(text), Control::Text, Control::Text) => Step::Write(text),
+            (Value::Text(text), Control::Choices { labels, .. }, _)
+                if shown.kind == Kind::Async && labels.last() != Some(text) =>
+            {
+                Step::Write(text)
+            }
+            (
+                Value::Choice(n),
+                Control::Choices { labels, selected },
+                Control::Choices { labels: before, .. },
+            ) if labels == before
+                && (1..=labels.len()).contains(n)
+                && (shown.kind != Kind::Async || *n < labels.len()) =>
+            {
+                if let Phase::Moving(expected) = self.phase
+                    && expected != *selected
+                {
+                    return if expected.abs_diff(*selected) == 1 {
+                        Step::Wait
+                    } else {
+                        Step::Stop
+                    };
+                }
+                match selected.cmp(n) {
+                    std::cmp::Ordering::Less => Step::Move(FolderStep::MoveDown, selected + 1),
+                    std::cmp::Ordering::Greater => Step::Move(FolderStep::MoveUp, selected - 1),
+                    std::cmp::Ordering::Equal => Step::Enter,
+                }
+            }
+            _ => Step::Stop,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vapor_vt::ProviderKind::Codex;
+    fn rows(s: &str) -> Vec<String> {
+        s.lines().map(str::to_owned).collect()
+    }
+    fn offer(text: &str, value: Value) -> Offered {
+        Offered {
+            owner: Owner {
+                start: Instant::now(),
+                input: 1,
+                size: (40, 100),
+            },
+            panel: read_question(Codex, &rows(text)).unwrap(),
+            id: 1,
+            answer: Some(Answer {
+                id: 1,
+                issued_ms: 1,
+                value,
+            }),
+            phase: Phase::Ready,
+        }
+    }
+    const Q: &str = "Question 1/1 (1 unanswered)\nWhich target?\n› 1. Desktop\n  2. Phone\ntab to add notes | enter to submit answer | esc to interrupt";
+    const OTHER: &str = "2 of 2\nWhich target?\n› 1. Other\n  2. Other (write an answer)\nenter submit   ⌃] skip   ⇧→ prev question";
+
+    #[test]
+    fn submitting_a_queued_answer_leaves_one_fewer_question() {
+        let first = "1 of 2\nWhich target?\n\n› 1. Desktop\n  2. Phone\n  3. Other\n\nenter submit   ⌃] skip   ⇧→ main prompt   ⇧← next question";
+        let last = "• Queued follow-up inputs\n\nWhat date?\n\nType your answer\n\nenter submit   ⌃] skip   ⇧→ main prompt";
+        let live = offer(first, Value::Choice(2));
+        let three = offer(&first.replace("1 of 2", "1 of 3"), Value::Choice(2));
+        let current = read_question(Codex, &rows(last)).unwrap();
+        assert!(live.advanced(&current));
+        assert!(three.advanced(&live.panel));
+        assert!(!three.advanced(&current));
+        assert!(!live.advanced(&live.panel));
+        assert!(!live.advanced(&three.panel));
+        // Navigation in the same queue and a title beginning with a
+        // number are not receipts.
+        assert!(!live.advanced(&offer(OTHER, Value::Choice(1)).panel));
+        let numbered = last.replace("What date?", "2027 or later?");
+        let numbered = read_question(Codex, &rows(&numbered)).unwrap();
+        assert!(!offer(last, Value::Text("Today".into())).advanced(&numbered));
+    }
+
+    #[test]
+    fn a_scroll_has_no_submit_and_waits_for_its_own_cursor() {
+        let q = "2 of 2\nPick a color\n› 1. Red\n  2. Blue\nf9 submit ⌃] skip option 1/4 ⇧→ prev question";
+        let live = offer(q, Value::Choice(2));
+        assert!(live.panel.submit == Submit::F9);
+        assert!(matches!(
+            live.step(Some(&live.panel), Codex, &[]),
+            Step::Scroll(FolderStep::MoveDown, 2)
+        ));
+        let after = q
+            .replace("› 1.", "  1.")
+            .replace("  2.", "› 2.")
+            .replace("1/4", "2/4");
+        let arrival = |s: &str| live.scrolled(&read_question(Codex, &rows(s)).unwrap(), 2);
+        assert!(arrival(&after));
+        assert!(!arrival(q));
+        assert!(!arrival(&after.replace("color", "target")));
+        assert!(!arrival(&after.replace("f9", "enter")));
+        let choose = offer(&after, Value::Choice(1));
+        assert!(matches!(
+            choose.step(Some(&choose.panel), Codex, &[]),
+            Step::Enter
+        ));
+    }
+
+    #[test]
+    fn selecting_the_codex_write_in_row_opens_notes_on_the_same_question() {
+        let text = Q.replace(
+            "2. Phone",
+            "2. None of the above  Optionally, add details in notes (tab)",
+        );
+        let live = offer(&text, Value::Choice(2));
+        let notes = text
+            .replace(
+                "tab to add notes | enter to submit answer | esc to interrupt",
+                "› Add notes\ntab or esc to clear notes | enter to submit answer",
+            )
+            .replace("› 1.", "  1.")
+            .replace("  2.", "› 2.");
+        let opens = |s: &str| live.advanced(&read_question(Codex, &rows(s)).unwrap());
+        assert!(opens(&notes));
+        assert!(!opens(&notes.replace("Desktop", "Watch")));
+        assert!(!opens(&notes.replace("target", "platform")));
+        assert!(!opens(
+            &notes.replace("› 2.", "  2.").replace("  1.", "› 1.")
+        ));
+    }
+
+    #[test]
+    fn a_narrow_pane_must_echo_every_word_before_submit() {
+        let empty = "Question 1/1 (1 unanswered)\nWhich target?\n› 1. Desktop\n  2. Phone\n› Add notes\ntab or esc to clear notes\nenter to submit answer";
+        let note = "The plan for the project is to take 猫 home and then test the new release";
+        let mut live = offer(empty, Value::Text(note.into()));
+        live.owner.size = (24, 40);
+        assert!(echo_fits(note, &live.panel, live.owner.size));
+        assert!(!echo_fits(&"猫".repeat(1000), &live.panel, live.owner.size));
+        live.phase = Phase::Typing;
+        let after=empty.replace("› Add notes","  › The plan for the project is to\n    take 猫 home and then test the\n    new release");
+        let enters = |s: &str| matches!(live.step(None, Codex, &rows(s)), Step::Enter);
+        assert!(enters(&after));
+        assert!(!enters(&after.replace("new release", "new")));
+        assert!(!enters(&after.replace("猫", "犬")));
+        assert!(!enters(&after.replace("Desktop", "Tablet")));
+        assert!(!enters(&after.replace("    take", "  take")));
+    }
+
+    #[test]
+    fn repeated_words_cannot_steal_the_start_of_an_echo() {
+        let mut lines =
+            rows("  Which?\n  Use staging before rollout and\n  Use staging\n  enter submit");
+        assert!(restore_echo(
+            &mut lines,
+            "",
+            "Use staging before rollout and Use staging",
+            "Type your answer"
+        ));
+        assert_eq!(lines, rows("  Which?\nType your answer\n  enter submit"));
+        let mut ambiguous = rows("  one\n  one\n  enter submit");
+        assert!(!restore_echo(&mut ambiguous, "", "one", "Type your answer"));
+    }
+
+    #[test]
+    fn notes_must_echo_beside_the_selected_choice() {
+        let q = Q.replace(
+            "tab to add notes | enter to submit answer | esc to interrupt",
+            "› Add notes\ntab or esc to clear notes | enter to submit answer",
+        );
+        let mut live = offer(&q, Value::Text("Test both".into()));
+        assert!(matches!(
+            live.step(Some(&live.panel), Codex, &[]),
+            Step::Write("Test both")
+        ));
+        live.phase = Phase::Typing;
+        let after = q.replace("Add notes", "Test both");
+        assert!(matches!(live.step(None, Codex, &rows(&after)), Step::Enter));
+        assert!(matches!(
+            live.step(None, Codex, &rows(&after.replace("Desktop", "Laptop"))),
+            Step::Stop
+        ));
+    }
+
+    #[test]
+    fn navigation_waits_for_the_requested_position_and_cancels_on_change() {
+        let mut live = offer(Q, Value::Choice(2));
+        let after = Q.replace("› 1.", "  1.").replace("  2.", "› 2.");
+        let step = |live: &Offered, s: &str| {
+            let lines = rows(s);
+            matches!(
+                live.step(read_question(Codex, &lines).as_ref(), Codex, &lines),
+                Step::Stop
+            )
+        };
+        assert!(matches!(
+            live.step(Some(&live.panel), Codex, &[]),
+            Step::Move(FolderStep::MoveDown, 2)
+        ));
+        assert!(step(&live, &after));
+        live.phase = Phase::Moving(2);
+        assert!(matches!(
+            live.step(Some(&live.panel), Codex, &[]),
+            Step::Wait
+        ));
+        assert!(step(&live, &after.replace("target", "platform")));
+        assert!(step(&live, &after.replace("Phone", "Watch")));
+        assert!(step(&live, &after.replace("enter to", "f9 to")));
+        let lines = rows(&after);
+        assert!(matches!(
+            live.step(read_question(Codex, &lines).as_ref(), Codex, &lines),
+            Step::Enter
+        ));
+    }
+
+    #[test]
+    fn other_requires_a_distinct_exact_echo_and_never_selects_a_named_other() {
+        let mut live = offer(OTHER, Value::Text("Tablet".into()));
+        assert!(matches!(
+            live.step(Some(&live.panel), Codex, &[]),
+            Step::Write("Tablet")
+        ));
+        live.phase = Phase::Typing;
+        let after = OTHER
+            .replace("› 1.", "  1.")
+            .replace("  2. Other (write an answer)", "› 2. Tablet");
+        for (s, ok) in [
+            (after.clone(), true),
+            (after.replace("Tablet", "Table"), false),
+            (after.replace("target", "format"), false),
+            (after.replace("›", " "), false),
+        ] {
+            let lines = rows(&s);
+            assert_eq!(
+                matches!(
+                    live.step(read_question(Codex, &lines).as_ref(), Codex, &lines),
+                    Step::Enter
+                ),
+                ok
+            );
+        }
+    }
+}

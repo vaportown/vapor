@@ -15,6 +15,7 @@ pub mod folder_question;
 mod imports_question;
 mod menu_end;
 pub mod osc7501;
+pub mod question;
 mod resume_question;
 mod rows;
 pub mod samples;

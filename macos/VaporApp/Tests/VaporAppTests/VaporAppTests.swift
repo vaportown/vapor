@@ -245,6 +245,14 @@ final class VaporAppTests: XCTestCase {
 
     // MARK: Notification Coordinator
 
+    func testLiveQuestionTextStaysOutOfBanners() {
+        let need = Need(id: "q", kind: .question, from: "Build", session: "s",
+                        text: "private canary", reply: .text, seen: "question-instance-1")
+        let banner = NotificationCoordinator.makePayload(for: need)
+        XCTAssertFalse(banner.body.contains("canary"))
+        XCTAssertFalse(banner.subtitle.isEmpty)
+    }
+
     // [queue.next] [queue.changed]
     func testBrowserStepReplacesAnEarlierBannerEvenWhileRexIsVisible() {
         let deliverer = RecordingDeliverer()
