@@ -20,16 +20,15 @@
 //!   the tab and reports `sign_in = true` so `vapord` opens a `needs_you` record.
 
 use crate::browser::{BrowserTransport, TabGuard};
+use crate::login_url::{self, WaitError};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 const URL_TIMEOUT: Duration = Duration::from_secs(25);
-const URL_POLL: Duration = Duration::from_millis(25);
 const PAGE_POLL: Duration = Duration::from_millis(300);
 const PAGE_TIMEOUT: Duration = Duration::from_secs(30);
 const AFTER_CLICK_TIMEOUT: Duration = Duration::from_secs(120);
@@ -716,14 +715,7 @@ impl CliAgyLogin {
             pid_file,
             exited: None,
         };
-        let helper = login.dir.join("browser");
-        let quoted = |p: &Path| format!("'{}'", p.to_string_lossy().replace('\'', r"'\''"));
-        let script = format!(
-            "#!/bin/sh\numask 077\nprintf '%s' \"$1\" > {part} && mv {part} {url}\n",
-            part = quoted(&login.dir.join("url.part")),
-            url = quoted(&url_file),
-        );
-        write_helper(shell, &helper, &script)?;
+        let helper = login_url::write_helper(shell, &login.dir)?;
 
         let mut command = Command::new("python3");
         command
@@ -747,20 +739,16 @@ impl CliAgyLogin {
     /// Waits for the Google OAuth URL captured via `$BROWSER` or PTY output and removes it.
     pub fn wait_for_url(&mut self) -> Result<String, String> {
         let file = self.dir.join("url");
-        let deadline = Instant::now() + URL_TIMEOUT;
-        loop {
-            if let Ok(raw) = fs::read_to_string(&file) {
-                let _ = fs::remove_file(&file);
-                return validate_google_oauth_url(&raw);
-            }
-            if self.try_wait().is_some() {
-                return Err("Antigravity exited before it opened a Google sign-in page.".into());
-            }
-            if Instant::now() >= deadline {
-                return Err("Antigravity did not open a Google sign-in page.".into());
-            }
-            std::thread::sleep(URL_POLL);
-        }
+        let raw =
+            login_url::wait(&file, URL_TIMEOUT, || self.try_wait().is_some()).map_err(|error| {
+                match error {
+                    WaitError::Exited => {
+                        "Antigravity exited before it opened a Google sign-in page."
+                    }
+                    WaitError::TimedOut => "Antigravity did not open a Google sign-in page.",
+                }
+            })?;
+        validate_google_oauth_url(&raw)
     }
 }
 
@@ -839,32 +827,6 @@ impl SlotAuthDriver for AgySlotAuthDriver {
         let mut login = CliAgyLogin::start(&self.binary, home_dir).map_err(SwitchFailure::new)?;
         let url = login.wait_for_url().map_err(SwitchFailure::new)?;
         drive_google_oauth(browser, &mut login, &url, target, progress)
-    }
-}
-
-fn write_helper(shell: &Path, path: &Path, script: &str) -> Result<(), String> {
-    let failed =
-        |e: &dyn std::fmt::Display| format!("Vapor could not write the sign-in helper: {e}");
-    let mut child = Command::new(shell)
-        .args([
-            "-c",
-            "umask 077 && set -C && cat > \"$1\" && chmod 700 \"$1\"",
-            "sh",
-        ])
-        .arg(path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| failed(&e))?;
-    let written = child
-        .stdin
-        .take()
-        .map(|mut input| input.write_all(script.as_bytes()));
-    let status = child.wait().map_err(|e| failed(&e))?;
-    match written {
-        Some(Ok(())) if status.success() => Ok(()),
-        _ => Err(failed(&"the shell did not finish")),
     }
 }
 
@@ -1091,6 +1053,25 @@ mod tests {
         assert_eq!(shown.len(), 2);
         assert!(shown[0].0);
         assert!(!shown[1].0);
+    }
+
+    #[test]
+    fn a_completed_login_keeps_its_published_google_url() {
+        let dir = tempfile::tempdir().unwrap().keep();
+        let mut login = CliAgyLogin {
+            child: None,
+            done_file: dir.join("done.json"),
+            pid_file: dir.join("agy.pid"),
+            dir,
+            exited: None,
+        };
+        let file = login.dir.join("url");
+        let url = "https://accounts.google.com/o/oauth2/auth";
+        fs::write(&file, url).unwrap();
+        fs::write(&login.done_file, "{}").unwrap();
+        assert_eq!(login.wait_for_url().unwrap(), url);
+        assert!(!file.exists());
+        assert_eq!(login.try_wait(), Some(true));
     }
 
     #[test]

@@ -19,10 +19,10 @@
 //!   valid, so a stopped attempt changes nothing.
 
 use crate::browser::{BrowserTransport, TabGuard};
+use crate::login_url::{self, WaitError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -34,7 +34,6 @@ pub const RENEW_WITHIN_SECS: u64 = 7 * 86_400;
 pub const SHOW_WITHIN_SECS: u64 = RENEW_WITHIN_SECS;
 
 const URL_TIMEOUT: Duration = Duration::from_secs(20);
-const URL_POLL: Duration = Duration::from_millis(25);
 const PAGE_POLL: Duration = Duration::from_millis(300);
 const PAGE_TIMEOUT: Duration = Duration::from_secs(30);
 const ENABLE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -374,14 +373,7 @@ impl CliLogin {
             dir,
             exited: None,
         };
-        let helper = login.dir.join("browser");
-        let quoted = |p: &Path| format!("'{}'", p.to_string_lossy().replace('\'', r"'\''"));
-        let script = format!(
-            "#!/bin/sh\numask 077\nprintf '%s' \"$1\" > {part} && mv {part} {url}\n",
-            part = quoted(&login.dir.join("url.part")),
-            url = quoted(&login.dir.join("url")),
-        );
-        write_helper(shell, &helper, &script)?;
+        let helper = login_url::write_helper(shell, &login.dir)?;
         let mut command = Command::new(bin);
         // Keep --email so Claude opens the sign-in page for the right account.
         // The address appears in the arguments. Other programs running as this
@@ -404,58 +396,18 @@ impl CliLogin {
     /// Waits for the authorize URL the helper wrote, and deletes it once read.
     pub fn wait_for_url(&mut self) -> Result<String, String> {
         let file = self.dir.join("url");
-        let deadline = Instant::now() + URL_TIMEOUT;
-        loop {
-            if let Ok(url) = fs::read_to_string(&file) {
-                let _ = fs::remove_file(&file);
-                let url = url.trim().to_owned();
-                if !(url.starts_with("https://claude.com/")
-                    || url.starts_with("https://claude.ai/"))
-                {
-                    return Err(
-                        "Claude Code opened a sign-in page Vapor does not recognize.".into(),
-                    );
+        let raw =
+            login_url::wait(&file, URL_TIMEOUT, || self.try_wait().is_some()).map_err(|error| {
+                match error {
+                    WaitError::Exited => "Claude Code exited before it opened its sign-in page.",
+                    WaitError::TimedOut => "Claude Code did not open its sign-in page.",
                 }
-                return Ok(url);
-            }
-            if self.try_wait().is_some() {
-                return Err("Claude Code exited before it opened its sign-in page.".into());
-            }
-            if Instant::now() >= deadline {
-                return Err("Claude Code did not open its sign-in page.".into());
-            }
-            std::thread::sleep(URL_POLL);
+            })?;
+        let url = raw.trim();
+        if !(url.starts_with("https://claude.com/") || url.starts_with("https://claude.ai/")) {
+            return Err("Claude Code opened a sign-in page Vapor does not recognize.".into());
         }
-    }
-}
-
-/// Writes the helper from a child shell, so no descriptor of the file open for
-/// writing is ever held in this process. Another thread that forks while one is open
-/// would carry it into its child, and running the helper would then fail with "Text
-/// file busy" on Linux.
-fn write_helper(shell: &Path, path: &Path, script: &str) -> Result<(), String> {
-    let failed =
-        |e: &dyn std::fmt::Display| format!("Vapor could not write the sign-in helper: {e}");
-    let mut child = Command::new(shell)
-        .args([
-            "-c",
-            "umask 077 && set -C && cat > \"$1\" && chmod 700 \"$1\"",
-            "sh",
-        ])
-        .arg(path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| failed(&e))?;
-    let written = child
-        .stdin
-        .take()
-        .map(|mut input| input.write_all(script.as_bytes()));
-    let status = child.wait().map_err(|e| failed(&e))?;
-    match written {
-        Some(Ok(())) if status.success() => Ok(()),
-        _ => Err(failed(&"the shell did not finish")),
+        Ok(url.to_owned())
     }
 }
 
@@ -1231,6 +1183,23 @@ mod tests {
         let result = drive(&browser, &mut login, URL, &who(AUTO), &mut |_| {});
         assert!(result.is_err());
         assert_eq!(browser.clicks.get(), 1);
+    }
+
+    #[test]
+    fn a_failed_login_discards_an_unrecognized_url() {
+        let mut login = CliLogin {
+            child: None,
+            dir: tempfile::tempdir().unwrap().keep(),
+            exited: Some(false),
+        };
+        let file = login.dir.join("url");
+        fs::write(&file, "https://example.com/authorize").unwrap();
+        assert_eq!(
+            login.wait_for_url().unwrap_err(),
+            "Claude Code opened a sign-in page Vapor does not recognize."
+        );
+        assert!(!file.exists());
+        assert_eq!(login.try_wait(), Some(false));
     }
 
     #[test]

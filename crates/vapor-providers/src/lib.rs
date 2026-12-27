@@ -31,6 +31,7 @@ pub mod import;
 pub mod interrupted;
 pub mod judge;
 pub mod links;
+mod login_url;
 pub mod manager_turn;
 pub mod mission_receipts;
 pub mod mission_routing;
