@@ -368,109 +368,182 @@ impl SearchIndex {
         expected_previous_revision: u64,
         digest: DigestText,
     ) -> Result<DigestCommit, String> {
-        validate_source(s)?;
-        let admissible = |text: &str, limit: usize| {
-            !text.trim().is_empty()
-                && text.chars().take(limit + 1).count() <= limit
-                && !text.chars().any(|c| {
-                    c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-                })
-        };
-        let valid_pair = |chapter: &ChapterText| {
-            admissible(&chapter.title, 96)
-                && chapter.title.split_whitespace().count() <= 12
-                && admissible(&chapter.summary, 2048)
-        };
-        let distinct = |title: &str, project: &str, turn: &str| {
-            !title.trim().eq_ignore_ascii_case(project)
-                && title.trim().to_lowercase() != turn.trim().to_lowercase()
-        };
-        // The published Trail chapter reader accepts these scalar limits.
-        if ((s.turn == 1 || s.local_status.is_some()) && digest.finalized.is_some())
-            || s.local_status
-                .is_some_and(|label| digest.short_turn != label)
-            || !admissible(&digest.short_turn, 512)
-            || !valid_pair(&digest.chapter)
-            || !distinct(
-                &digest.chapter.title,
-                s.project.as_deref().unwrap_or(""),
-                &digest.short_turn,
-            )
-            || !digest.finalized.as_ref().is_none_or(valid_pair)
-        {
-            return Err("Invalid chapter digest".into());
-        }
+        validate_digest(s, &digest)?;
         self.conn.with_tx(|conn| {
-            if withheld(conn, host, s)? {
-                return Ok(DigestCommit::Withheld);
-            }
-            if !initialized(conn)? {
-                return Ok(DigestCommit::Stale);
-            }
-            let Some(row) = load_turn(conn, host, &s.session_id, s.turn)? else {
-                return Ok(DigestCommit::Stale);
-            };
-            let previous = load_turn(conn, host, &s.session_id, s.turn - 1)?;
-            if !matches_source(&row, s) || row.get_u64(3) != generation
-                || row.get_u64(6) != expected_previous_revision
-                || previous_revision(&previous, s) != Some(expected_previous_revision)
-            {
-                return Ok(DigestCommit::Stale);
-            }
-            if row.get_u64(4) > 0 {
-                return Ok(DigestCommit::Cached);
-            }
-            let first = match (previous, digest.finalized) {
-                (Some(prev), Some(finalized)) => {
-                    // Compare both names with their own chapter's last turn, even
-                    // when the new turn moved to a different project.
-                    let exchange = prev.get_string(0);
-                    let project = prev.get_string(9);
-                    let turn = read_text(conn, host, &s.session_id, &exchange, Kind::TurnSummary)?
-                        .ok_or("Missing previous turn summary")?;
-                    if !distinct(&finalized.title, &project, &turn) {
-                        return Err("Invalid final chapter title".into());
-                    }
-                    put(conn, host, &Document {
-                        session: &s.session_id,
-                        exchange,
-                        kind: Kind::ChapterSummary,
-                        project: &project,
-                        started_at_secs: prev.get_u64(8),
-                        title: &finalized.title,
-                        text: &finalized.summary,
-                    })?;
-                    s.turn
-                }
-                (Some(prev), None) => {
-                    let root = key(Kind::ChapterSummary, &s.session_id, &prev.get_string(0), host);
-                    remove_item(conn, &root)?;
-                    prev.get_u64(7)
-                }
-                (None, _) => s.turn,
-            };
-            for (kind, text, title) in [
-                (Kind::TurnSummary, &digest.short_turn, ""),
-                (Kind::ChapterSummary, &digest.chapter.summary, digest.chapter.title.as_str())
-            ] {
-                put(conn, host, &Document {
-                    session: &s.session_id,
-                    exchange: s.exchange_id.clone(),
-                    kind,
-                    project: s.project.as_deref().unwrap_or(""),
-                    started_at_secs: s.started_at_secs,
-                    title,
-                    text,
-                })?;
-            }
-            let revision = next_revision(conn)?;
-            conn.execute_cached(
-                "UPDATE digest_source SET digest_revision=?4,chapter_first=?5 WHERE host=?1 AND session=?2 AND turn=?3",
-                &[host.into(),s.session_id.as_str().into(),s.turn.into(),revision.into(),first.into()])?;
-            bump(conn)?;
-            Ok(DigestCommit::Applied {revision})
+            commit_digest_in(
+                conn,
+                host,
+                s,
+                generation,
+                expected_previous_revision,
+                digest,
+            )
         })
     }
+
+    /// [`Self::commit_digest`], failing immediately when another connection holds
+    /// the write lock on `history.db` so callers holding `VaporStore` never wait
+    /// up to five seconds on a nested database lock.
+    pub fn try_commit_digest(
+        &self,
+        host: &str,
+        s: &DigestSource,
+        generation: u64,
+        expected_previous_revision: u64,
+        digest: DigestText,
+    ) -> Result<DigestCommit, String> {
+        validate_digest(s, &digest)?;
+        self.conn.try_with_tx(|conn| {
+            commit_digest_in(
+                conn,
+                host,
+                s,
+                generation,
+                expected_previous_revision,
+                digest,
+            )
+        })
+    }
+}
+
+fn distinct_title(title: &str, project: &str, turn: &str) -> bool {
+    !title.trim().eq_ignore_ascii_case(project)
+        && title.trim().to_lowercase() != turn.trim().to_lowercase()
+}
+
+fn validate_digest(s: &DigestSource, digest: &DigestText) -> Result<(), String> {
+    validate_source(s)?;
+    let admissible = |text: &str, limit: usize| {
+        !text.trim().is_empty()
+            && text.chars().take(limit + 1).count() <= limit
+            && !text.chars().any(|c| {
+                c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            })
+    };
+    let valid_pair = |chapter: &ChapterText| {
+        admissible(&chapter.title, 96)
+            && chapter.title.split_whitespace().count() <= 12
+            && admissible(&chapter.summary, 2048)
+    };
+    // The published Trail chapter reader accepts these scalar limits.
+    if ((s.turn == 1 || s.local_status.is_some()) && digest.finalized.is_some())
+        || s.local_status
+            .is_some_and(|label| digest.short_turn != label)
+        || !admissible(&digest.short_turn, 512)
+        || !valid_pair(&digest.chapter)
+        || !distinct_title(
+            &digest.chapter.title,
+            s.project.as_deref().unwrap_or(""),
+            &digest.short_turn,
+        )
+        || !digest.finalized.as_ref().is_none_or(valid_pair)
+    {
+        return Err("Invalid chapter digest".into());
+    }
+    Ok(())
+}
+
+fn commit_digest_in(
+    conn: &SqliteConn,
+    host: &str,
+    s: &DigestSource,
+    generation: u64,
+    expected_previous_revision: u64,
+    digest: DigestText,
+) -> Result<DigestCommit, String> {
+    if withheld(conn, host, s)? {
+        return Ok(DigestCommit::Withheld);
+    }
+    if !initialized(conn)? {
+        return Ok(DigestCommit::Stale);
+    }
+    let Some(row) = load_turn(conn, host, &s.session_id, s.turn)? else {
+        return Ok(DigestCommit::Stale);
+    };
+    let previous = load_turn(conn, host, &s.session_id, s.turn - 1)?;
+    if !matches_source(&row, s)
+        || row.get_u64(3) != generation
+        || row.get_u64(6) != expected_previous_revision
+        || previous_revision(&previous, s) != Some(expected_previous_revision)
+    {
+        return Ok(DigestCommit::Stale);
+    }
+    if row.get_u64(4) > 0 {
+        return Ok(DigestCommit::Cached);
+    }
+    let first = match (previous, digest.finalized) {
+        (Some(prev), Some(finalized)) => {
+            // Compare both names with their own chapter's last turn, even
+            // when the new turn moved to a different project.
+            let exchange = prev.get_string(0);
+            let project = prev.get_string(9);
+            let turn = read_text(conn, host, &s.session_id, &exchange, Kind::TurnSummary)?
+                .ok_or("Missing previous turn summary")?;
+            if !distinct_title(&finalized.title, &project, &turn) {
+                return Err("Invalid final chapter title".into());
+            }
+            put(
+                conn,
+                host,
+                &Document {
+                    session: &s.session_id,
+                    exchange,
+                    kind: Kind::ChapterSummary,
+                    project: &project,
+                    started_at_secs: prev.get_u64(8),
+                    title: &finalized.title,
+                    text: &finalized.summary,
+                },
+            )?;
+            s.turn
+        }
+        (Some(prev), None) => {
+            let root = key(
+                Kind::ChapterSummary,
+                &s.session_id,
+                &prev.get_string(0),
+                host,
+            );
+            remove_item(conn, &root)?;
+            prev.get_u64(7)
+        }
+        (None, _) => s.turn,
+    };
+    for (kind, text, title) in [
+        (Kind::TurnSummary, &digest.short_turn, ""),
+        (
+            Kind::ChapterSummary,
+            &digest.chapter.summary,
+            digest.chapter.title.as_str(),
+        ),
+    ] {
+        put(
+            conn,
+            host,
+            &Document {
+                session: &s.session_id,
+                exchange: s.exchange_id.clone(),
+                kind,
+                project: s.project.as_deref().unwrap_or(""),
+                started_at_secs: s.started_at_secs,
+                title,
+                text,
+            },
+        )?;
+    }
+    let revision = next_revision(conn)?;
+    conn.execute_cached(
+        "UPDATE digest_source SET digest_revision=?4,chapter_first=?5 WHERE host=?1 AND session=?2 AND turn=?3",
+        &[
+            host.into(),
+            s.session_id.as_str().into(),
+            s.turn.into(),
+            revision.into(),
+            first.into(),
+        ],
+    )?;
+    bump(conn)?;
+    Ok(DigestCommit::Applied { revision })
 }
 
 #[derive(Serialize)]
@@ -1178,5 +1251,57 @@ mod tests {
             fresh.prepare_digest(HOST, &a).unwrap(),
             DigestState::Withheld
         ));
+    }
+
+    #[test]
+    fn try_commit_digest_returns_busy_immediately_without_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = path(&dir.path().join("vapor.db"));
+        let db = SearchIndex::open_history(&file, true).unwrap();
+        let turn1 = source(1);
+        let (generation, prev, _, _) = ready(&db, &turn1);
+
+        db.conn
+            .set_busy_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let other = SearchIndex::open_history(&file, false).unwrap();
+        let held = other.conn.try_immediate().unwrap();
+
+        let started = std::time::Instant::now();
+        let err = db
+            .try_commit_digest(
+                HOST,
+                &turn1,
+                generation,
+                prev,
+                text("First turn", "First chapter"),
+            )
+            .expect_err("expected immediate busy failure while another writer holds history.db");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "try_commit_digest waited {elapsed:?} instead of returning immediately ({err})"
+        );
+        let timeout = db.conn.query_cached("PRAGMA busy_timeout", &[]).unwrap()[0].get_u64(0);
+        assert_eq!(timeout, 5_000, "busy_timeout must be restored after busy");
+        assert!(
+            db.digest_lane(HOST, SESSION).unwrap().unwrap().is_empty(),
+            "database must remain untouched on contention"
+        );
+
+        drop(held);
+        drop(other);
+
+        let committed = db
+            .try_commit_digest(
+                HOST,
+                &turn1,
+                generation,
+                prev,
+                text("First turn", "First chapter"),
+            )
+            .unwrap();
+        assert!(matches!(committed, DigestCommit::Applied { .. }));
+        assert_eq!(db.digest_lane(HOST, SESSION).unwrap().unwrap().len(), 1);
     }
 }

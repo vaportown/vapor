@@ -532,8 +532,12 @@ impl LivePty {
             && shows_draft(provider, &self.screen)
             // Codex can draw a paste size instead of the words. Neither
             // Enter nor a change of ownership follows from that label.
-            && !(self.provider == ProviderKind::Codex && self.screen.visible_lines().iter()
-                .any(|row| row.trim_start().starts_with("› [Pasted Content ")))
+            && !(self.provider == ProviderKind::Codex
+                && self.screen.visible_lines().iter().any(|row| {
+                    let trimmed = row.trim_start();
+                    trimmed.starts_with("› [Pasted Content ")
+                        || trimmed.starts_with("» [Pasted Content ")
+                }))
             && (!typed
                 || vapor_vt::classify::prompt_progress(provider, &self.screen, &pending.line)
                     .is_none())

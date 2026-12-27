@@ -484,17 +484,21 @@ pub(crate) fn reconcile_at_start(state: &DaemonState) -> Result<(), String> {
     Ok(())
 }
 
+/// Maximum rows cleared per transaction while pruning expired notification text.
+const PRUNE_TEXT_BATCH: usize = 200;
+
 /// Clears the text of records resolved more than thirty days ago, in batches, until
 /// none is left or shutdown asks it to stop.
 pub(crate) fn prune_text(db: &VaporStore, at: u64, stop: &dyn Fn() -> bool) -> Result<u64, String> {
     let before = at.saturating_sub(vapor_store::notifications::TEXT_RETENTION_MS);
     let mut total = 0;
     while !stop() {
-        let changed = db.prune_notification_text(before, 500)?;
+        let changed = db.prune_notification_text(before, PRUNE_TEXT_BATCH)?;
         total += changed as u64;
-        if changed == 0 {
+        if changed < PRUNE_TEXT_BATCH || stop() {
             break;
         }
+        std::thread::sleep(Duration::from_millis(1));
     }
     Ok(total)
 }

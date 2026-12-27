@@ -42,11 +42,7 @@ fn read(conn: &SqliteConn, subject: &Subject) -> Result<(u32, bool), String> {
 
 impl VaporStore {
     pub fn session_approval(&self, subject: &Subject) -> Result<(u32, bool), String> {
-        let inner = self
-            .inner
-            .lock()
-            .map_err(|_| "session settings unavailable")?;
-        read(&inner.conn, subject)
+        self.read(|conn| read(conn, subject))
     }
 
     /// A successful duplicate selection is a no-op. A stale change must be reviewed again.
@@ -56,11 +52,7 @@ impl VaporStore {
         seen: u32,
         enabled: bool,
     ) -> Result<Option<(u32, bool)>, String> {
-        let inner = self
-            .inner
-            .lock()
-            .map_err(|_| "session settings unavailable")?;
-        inner.conn.with_tx(|db| {
+        self.write_tx(|db| {
             let (revision, current) = read(db, subject)?;
             if revision != seen {
                 return Ok(None);

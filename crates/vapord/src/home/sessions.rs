@@ -1200,7 +1200,9 @@ fn said(task: &TaskRecord) -> &str {
         "Ready" => "",
         said if said.starts_with("Running on ") => "",
         // The live row names the next login as soon as there is one.
-        said if said.starts_with("Switching harness: ") => "Looking for a login with room",
+        said if said == vapor_proto::SWITCHING_LOGIN || said.starts_with("Switching harness: ") => {
+            vapor_proto::SWITCHING_LOGIN
+        }
         said if marks.iter().any(|mark| mark.label() == said) => "",
         said => said,
     }

@@ -37,9 +37,10 @@ pub mod work;
 mod wrappers;
 
 use std::collections::BTreeMap;
-use std::path::Path;
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, TryLockError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -52,6 +53,251 @@ use locks::{Mutex, MutexGuard};
 pub use scrub::{scrub_secrets, scrub_text_secrets};
 use sqlite_ffi::{SqlVal, SqliteConn};
 pub use vapor_os::paths::default_vapor_db_path;
+
+/// Consecutive urgent writer grants allowed before reserving one turn for a
+/// waiting normal writer so background writes never starve.
+const MAX_URGENT_STREAK: usize = 8;
+
+/// Wal frame threshold above which `checkpoint_passive` also attempts a brief
+/// `TRUNCATE` checkpoint when no reader pins older frames.
+const WAL_TRUNCATE_MIN_FRAMES: i64 = 2000;
+
+struct GateState {
+    held: bool,
+    urgent_waiting: usize,
+    normal_waiting: usize,
+    urgent_streak: usize,
+    normal_turn: bool,
+}
+
+pub(crate) struct StoreGate {
+    state: std::sync::Mutex<GateState>,
+    urgent_cv: std::sync::Condvar,
+    normal_cv: std::sync::Condvar,
+    #[cfg(test)]
+    waiter_cv: std::sync::Condvar,
+}
+
+impl StoreGate {
+    fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new(GateState {
+                held: false,
+                urgent_waiting: 0,
+                normal_waiting: 0,
+                urgent_streak: 0,
+                normal_turn: false,
+            }),
+            urgent_cv: std::sync::Condvar::new(),
+            normal_cv: std::sync::Condvar::new(),
+            #[cfg(test)]
+            waiter_cv: std::sync::Condvar::new(),
+        }
+    }
+
+    fn acquire_normal(&self) -> GateGuard<'_> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.normal_waiting += 1;
+        #[cfg(test)]
+        self.waiter_cv.notify_all();
+        while state.held || (state.urgent_waiting > 0 && !state.normal_turn) {
+            state = self
+                .normal_cv
+                .wait(state)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        state.normal_waiting -= 1;
+        state.held = true;
+        state.urgent_streak = 0;
+        state.normal_turn = false;
+        GateGuard(self)
+    }
+
+    fn try_take_urgent(state: &mut GateState) -> bool {
+        if !state.held && !(state.normal_turn && state.normal_waiting > 0) {
+            state.held = true;
+            if state.normal_waiting > 0 {
+                state.urgent_streak += 1;
+            } else {
+                state.urgent_streak = 0;
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    fn acquire_urgent(&self) -> GateGuard<'_> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if Self::try_take_urgent(&mut state) {
+            return GateGuard(self);
+        }
+        state.urgent_waiting += 1;
+        #[cfg(test)]
+        self.waiter_cv.notify_all();
+        while !Self::try_take_urgent(&mut state) {
+            state = self
+                .urgent_cv
+                .wait(state)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        state.urgent_waiting -= 1;
+        GateGuard(self)
+    }
+
+    fn acquire_urgent_until(&self, deadline: &events::Deadline) -> Result<GateGuard<'_>, String> {
+        if deadline.clock.is_system() {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if Self::try_take_urgent(&mut state) {
+                return Ok(GateGuard(self));
+            }
+            state.urgent_waiting += 1;
+            #[cfg(test)]
+            self.waiter_cv.notify_all();
+            loop {
+                if Self::try_take_urgent(&mut state) {
+                    state.urgent_waiting -= 1;
+                    return Ok(GateGuard(self));
+                }
+                let left = deadline.left();
+                if left.is_zero() {
+                    state.urgent_waiting -= 1;
+                    self.notify_next(&state);
+                    return Err("the store is busy with other work".into());
+                }
+                let (next, _) = self
+                    .urgent_cv
+                    .wait_timeout(state, left)
+                    .unwrap_or_else(|e| e.into_inner());
+                state = next;
+            }
+        }
+
+        // Custom WaitClock path (deterministic tests): keep urgent priority in
+        // StoreGate while stepping time through `deadline.clock.pause`.
+        struct UrgentWaiter<'a> {
+            gate: &'a StoreGate,
+            armed: bool,
+        }
+        impl Drop for UrgentWaiter<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let mut state = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
+                    state.urgent_waiting -= 1;
+                    self.gate.notify_next(&state);
+                }
+            }
+        }
+
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if Self::try_take_urgent(&mut state) {
+                return Ok(GateGuard(self));
+            }
+            state.urgent_waiting += 1;
+            #[cfg(test)]
+            self.waiter_cv.notify_all();
+        }
+        let mut waiter = UrgentWaiter {
+            gate: self,
+            armed: true,
+        };
+        loop {
+            {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if Self::try_take_urgent(&mut state) {
+                    state.urgent_waiting -= 1;
+                    waiter.armed = false;
+                    return Ok(GateGuard(self));
+                }
+            }
+            if deadline.left().is_zero() {
+                return Err("the store is busy with other work".into());
+            }
+            deadline.clock.pause(Duration::from_micros(200));
+        }
+    }
+
+    fn release(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.held = false;
+        if state.normal_waiting > 0 && state.urgent_streak >= MAX_URGENT_STREAK {
+            state.normal_turn = true;
+        } else if state.normal_waiting == 0 {
+            state.normal_turn = false;
+            state.urgent_streak = 0;
+        }
+        self.notify_next(&state);
+    }
+
+    fn notify_next(&self, state: &GateState) {
+        if state.held {
+            return;
+        }
+        if state.normal_waiting > 0 && (state.urgent_waiting == 0 || state.normal_turn) {
+            self.normal_cv.notify_one();
+        } else if state.urgent_waiting > 0 {
+            self.urgent_cv.notify_one();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_for_waiters(&self, normal: usize, urgent: usize) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while state.normal_waiting < normal || state.urgent_waiting < urgent {
+            state = self
+                .waiter_cv
+                .wait(state)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_for_total_waiters(&self, total: usize) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while state.normal_waiting + state.urgent_waiting < total {
+            state = self
+                .waiter_cv
+                .wait(state)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn waiter_counts(&self) -> (usize, usize) {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        (state.normal_waiting, state.urgent_waiting)
+    }
+}
+
+struct GateGuard<'a>(&'a StoreGate);
+
+impl Drop for GateGuard<'_> {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+pub(crate) struct StoreGuard<'a> {
+    // Field drop order is declaration order: drop `inner` BEFORE `_gate` so a
+    // waiter woken by `StoreGate` immediately sees `self.inner` unlocked.
+    inner: MutexGuard<'a, StoreInner>,
+    _gate: GateGuard<'a>,
+}
+
+impl std::ops::Deref for StoreGuard<'_> {
+    type Target = StoreInner;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl std::ops::DerefMut for StoreGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.inner
+    }
+}
 
 pub(crate) fn hex_encode(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -66,27 +312,28 @@ pub(crate) fn normalize_device_hex16(raw: &str) -> String {
     hex_encode(&Sha256::digest(trimmed.as_bytes())[..8])
 }
 
-/// This host, as the rows that it writes name it.
-struct Device(String);
-
-impl Device {
-    fn device_hex16(&self) -> &str {
-        &self.0
-    }
-}
-
 struct StoreInner {
     conn: SqliteConn,
     // Landings use the host ID verbatim. The session clock uses 16 hex digits.
     host: String,
-    clock: Device,
     landing_lookups: Vec<std::sync::Weak<landings::LandingRecipient>>,
 }
 
-/// The daemon's database. Every clone uses the same connection.
+/// The daemon's database. Every clone shares the writer connection and, on
+/// file-backed stores, a dedicated read-only WAL connection.
 #[derive(Clone)]
 pub struct VaporStore {
+    // Field drop order is declaration order: drop `reader` and `checkpointer`
+    // BEFORE `inner` so the read-write connection closes last and finalizes
+    // and checkpoints the WAL on drop.
+    reader: Option<Arc<Mutex<SqliteConn>>>,
+    checkpointer: Arc<std::sync::Mutex<Option<SqliteConn>>>,
     inner: Arc<Mutex<StoreInner>>,
+    gate: Arc<StoreGate>,
+    device: Arc<str>,
+    path: Option<Arc<PathBuf>>,
+    commits: Arc<AtomicU64>,
+    append_queue: Arc<events::AppendQueue>,
 }
 
 impl std::fmt::Debug for VaporStore {
@@ -114,27 +361,162 @@ impl VaporStore {
         if std::fs::symlink_metadata(path).is_err() {
             return template::file(path, device_id);
         }
-        Self::from_conn(SqliteConn::open_durable(path)?, device_id)
+        Self::from_file(path, device_id)
     }
 
+    fn from_file(path: &Path, device_id: &str) -> Result<Self, String> {
+        let conn = SqliteConn::open_durable(path)?;
+        schema::migrate(&conn)?;
+        Self::with_file_conn(conn, path, device_id)
+    }
+
+    #[cfg(any(test, not(feature = "test-template")))]
     fn from_conn(conn: SqliteConn, device_id: &str) -> Result<Self, String> {
         schema::migrate(&conn)?;
         Ok(Self::with_conn(conn, device_id))
     }
 
+    fn with_file_conn(conn: SqliteConn, path: &Path, device_id: &str) -> Result<Self, String> {
+        let reader = SqliteConn::open_read_only(path)?;
+        Ok(Self::build(
+            conn,
+            Some(reader),
+            Some(path.to_path_buf()),
+            device_id,
+        ))
+    }
+
     fn with_conn(conn: SqliteConn, device_id: &str) -> Self {
+        Self::build(conn, None, None, device_id)
+    }
+
+    fn build(
+        conn: SqliteConn,
+        reader: Option<SqliteConn>,
+        path: Option<PathBuf>,
+        device_id: &str,
+    ) -> Self {
+        let device: Arc<str> = Arc::from(normalize_device_hex16(device_id));
         Self {
+            reader: reader.map(|r| Arc::new(Mutex::new(r))),
+            checkpointer: Arc::new(std::sync::Mutex::new(None)),
             inner: Arc::new(Mutex::new(StoreInner {
                 conn,
                 host: device_id.into(),
-                clock: Device(normalize_device_hex16(device_id)),
                 landing_lookups: Vec::new(),
             })),
+            gate: Arc::new(StoreGate::new()),
+            device,
+            path: path.map(Arc::new),
+            commits: Arc::new(AtomicU64::new(0)),
+            append_queue: Arc::new(events::AppendQueue::new()),
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, StoreInner> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    pub(crate) fn device_hex16(&self) -> &str {
+        &self.device
+    }
+
+    pub(crate) fn record_commit(&self) {
+        self.commits.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Number of committed write transactions recorded through this store
+    /// handle since it was opened.
+    pub fn commit_count(&self) -> u64 {
+        self.commits.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn lock(&self) -> StoreGuard<'_> {
+        let gate = self.gate.acquire_normal();
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        StoreGuard { inner, _gate: gate }
+    }
+
+    pub(crate) fn lock_urgent(&self) -> StoreGuard<'_> {
+        let gate = self.gate.acquire_urgent();
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        StoreGuard { inner, _gate: gate }
+    }
+
+    pub(crate) fn lock_until(&self, deadline: &events::Deadline) -> Result<StoreGuard<'_>, String> {
+        loop {
+            let gate = self.gate.acquire_urgent_until(deadline)?;
+            match self.inner.try_lock() {
+                Ok(inner) => return Ok(StoreGuard { inner, _gate: gate }),
+                Err(TryLockError::Poisoned(poisoned)) => {
+                    return Ok(StoreGuard {
+                        inner: poisoned.into_inner(),
+                        _gate: gate,
+                    });
+                }
+                Err(TryLockError::WouldBlock) => {
+                    // A test locked `self.inner` directly, bypassing `StoreGate`.
+                    drop(gate);
+                    let left = deadline.left();
+                    if left.is_zero() {
+                        return Err("the store is busy with other work".into());
+                    }
+                    let step = if deadline.clock.is_system() {
+                        Duration::from_micros(200).min(left)
+                    } else {
+                        Duration::from_micros(200)
+                    };
+                    deadline.clock.pause(step);
+                }
+            }
+        }
+    }
+
+    /// Runs a pure read on the dedicated WAL reader connection when file-backed,
+    /// falling back to the writer connection for in-memory and local field stores.
+    pub(crate) fn read<T>(
+        &self,
+        f: impl FnOnce(&SqliteConn) -> Result<T, String>,
+    ) -> Result<T, String> {
+        if let Some(reader) = &self.reader {
+            let conn = reader.lock().unwrap_or_else(|e| e.into_inner());
+            f(&conn)
+        } else {
+            let guard = self.lock();
+            f(&guard.conn)
+        }
+    }
+
+    pub(crate) fn write_tx<T>(
+        &self,
+        apply: impl FnOnce(&SqliteConn) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let guard = self.lock();
+        let res = guard.conn.with_tx(apply)?;
+        self.record_commit();
+        Ok(res)
+    }
+
+    /// Disables synchronous WAL autocheckpoints on the writer connection so a
+    /// background checkpointer can run `checkpoint_passive` off the writer lock.
+    pub fn enable_background_checkpoint(&self) -> Result<(), String> {
+        self.lock().conn.exec_batch("PRAGMA wal_autocheckpoint=0;")
+    }
+
+    /// Runs a `PASSIVE` WAL checkpoint on a dedicated connection without
+    /// acquiring the writer mutex. Returns `(busy, log, checkpointed)`.
+    pub fn checkpoint_passive(&self) -> Result<(i64, i64, i64), String> {
+        let Some(path) = &self.path else {
+            return Ok((0, 0, 0));
+        };
+        let mut slot = self.checkpointer.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            *slot = Some(SqliteConn::open_checkpointer(path)?);
+        }
+        let conn = slot.as_ref().expect("checkpointer connection initialized");
+        let result = conn.checkpoint_passive()?;
+        if result.1 >= WAL_TRUNCATE_MIN_FRAMES && result.2 == result.1 {
+            let _ = conn.set_busy_timeout(Duration::from_millis(10));
+            let _ = conn.checkpoint_truncate();
+            let _ = conn.set_busy_timeout(Duration::from_millis(50));
+        }
+        Ok(result)
     }
 
     /// Brings over the sessions from the `tasks.json` of an old version, once. A session that
@@ -145,8 +527,7 @@ impl VaporStore {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
             Err(e) => return Err(e.to_string()),
         };
-        let guard = self.lock();
-        guard.conn.with_tx(|conn| {
+        let count = self.write_tx(|conn| {
             let known = |sql: &str, key: &str| -> Result<bool, String> {
                 Ok(!conn.query(sql, &[key.into()])?.is_empty())
             };
@@ -163,7 +544,7 @@ impl VaporStore {
             let mut count = 0;
             for record in records {
                 if !known("SELECT 1 FROM core_tasks WHERE id=?1", &record.id)? {
-                    write_task(conn, guard.clock.device_hex16(), &record)?;
+                    write_task(conn, self.device_hex16(), &record)?;
                     count += 1;
                 }
             }
@@ -172,50 +553,78 @@ impl VaporStore {
                 &[done.into()],
             )?;
             Ok(count)
-        })
+        })?;
+        Ok(count)
     }
 
     /// Stores a session. Nothing removes old ones.
     pub fn upsert_task(&self, task: &TaskRecord) -> Result<(), String> {
-        let guard = self.lock();
-        guard
-            .conn
-            .with_tx(|conn| write_task(conn, guard.clock.device_hex16(), task))
+        self.write_tx(|conn| write_task(conn, self.device_hex16(), task))
+    }
+
+    /// Applies task upserts (`Some`) and soft removals (`None`) in a single
+    /// transaction.
+    pub fn apply_task_batch(
+        &self,
+        ops: &[(String, Option<TaskRecord>)],
+        now_secs: u64,
+    ) -> Result<(), String> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        self.write_tx(|conn| {
+            for (id, op) in ops {
+                match op {
+                    Some(task) => write_task(conn, self.device_hex16(), task)?,
+                    None => {
+                        let stamp = HlcStamp::format(now_ms(), 0, self.device_hex16());
+                        conn.execute_cached(
+                            "UPDATE core_tasks SET deleted=1, hlc=?2, updated_at_secs=?3
+                             WHERE id=?1 AND deleted=0",
+                            &[id.as_str().into(), stamp.as_str().into(), now_secs.into()],
+                        )?;
+                    }
+                }
+            }
+            Ok(())
+        })
     }
 
     /// Stores a session that is about to start. Its ID must be new: that of a session that was
     /// removed counts too.
     pub fn add_task(&self, task: &TaskRecord) -> Result<(), String> {
-        let guard = self.lock();
-        guard.conn.with_tx(|conn| {
+        self.write_tx(|conn| {
             let known = "SELECT 1 FROM core_tasks WHERE id=?1";
             if !conn.query(known, &[task.id.as_str().into()])?.is_empty() {
                 return Err("a session with this ID already exists".into());
             }
-            write_task(conn, guard.clock.device_hex16(), task)
+            write_task(conn, self.device_hex16(), task)
         })
     }
 
     pub fn get_task(&self, id: &str) -> Result<Option<TaskRecord>, String> {
-        get_task_locked(&self.lock().conn, id)
+        self.read(|conn| get_task_locked(conn, id))
     }
 
     /// [`Self::get_task`], giving up at `deadline` when other work holds the store.
+    /// Deliberately uses the writer lock so callers can probe writer contention.
     pub fn get_task_until(
         &self,
         id: &str,
         deadline: &events::Deadline,
     ) -> Result<Option<TaskRecord>, String> {
-        let guard = events::lock_until(&self.inner, deadline)?;
+        let guard = self.lock_until(deadline)?;
         get_task_locked(&guard.conn, id)
     }
 
     /// Every session that wasn't removed, the latest change first.
     pub fn list_tasks(&self) -> Result<Vec<TaskRecord>, String> {
-        let rows = self.lock().conn.query(
-            "SELECT record_json, facets_json FROM core_tasks WHERE deleted = 0",
-            &[],
-        )?;
+        let rows = self.read(|conn| {
+            conn.query(
+                "SELECT record_json, facets_json FROM core_tasks WHERE deleted = 0",
+                &[],
+            )
+        })?;
         // One row that can't be read doesn't hide the others.
         let mut tasks: Vec<_> = rows
             .iter()
@@ -233,12 +642,13 @@ impl VaporStore {
     /// Takes a session out of the list. Its row stays, marked as removed.
     pub fn remove_task(&self, id: &str, now_secs: u64) -> Result<bool, String> {
         let guard = self.lock();
-        let stamp = HlcStamp::format(now_ms(), 0, guard.clock.device_hex16());
+        let stamp = HlcStamp::format(now_ms(), 0, self.device_hex16());
         let changed = guard.conn.execute(
             "UPDATE core_tasks SET deleted=1, hlc=?2, updated_at_secs=?3
              WHERE id=?1 AND deleted=0",
             &[id.into(), stamp.as_str().into(), now_secs.into()],
         )?;
+        self.record_commit();
         Ok(changed == 1)
     }
 }
@@ -525,5 +935,247 @@ mod tests {
             .unwrap();
         let row = "UPDATE notifications SET state=state";
         store.lock().conn.exec_batch(row).unwrap();
+    }
+
+    #[test]
+    fn query_plans_use_indexes_for_hot_tables() {
+        let store = VaporStore::open_in_memory("host").unwrap();
+        let guard = store.lock();
+        let plan = |sql: &str, params: &[SqlVal]| -> Vec<String> {
+            guard
+                .conn
+                .query(&format!("EXPLAIN QUERY PLAN {sql}"), params)
+                .unwrap()
+                .iter()
+                .map(|row| row.get_string(3))
+                .collect()
+        };
+
+        let newest = plan(
+            "SELECT id FROM notifications WHERE key = ?1 ORDER BY opened DESC, rowid DESC LIMIT 1",
+            &["session/s1/ask/1".into()],
+        );
+        assert!(
+            newest
+                .iter()
+                .any(|step| step
+                    .contains("SEARCH notifications USING INDEX notifications_key_opened")),
+            "newest_notification plan: {newest:?}"
+        );
+        assert!(
+            !newest
+                .iter()
+                .any(|step| step.contains("SCAN notifications")),
+            "newest_notification must not scan notifications: {newest:?}"
+        );
+
+        let usage_prune = plan(
+            "DELETE FROM usage_readings WHERE to_secs < ?1",
+            &[1_000u64.into()],
+        );
+        assert!(
+            usage_prune
+                .iter()
+                .any(|step| step.contains("SEARCH usage_readings USING INDEX usage_readings_to")),
+            "usage_readings prune plan: {usage_prune:?}"
+        );
+        assert!(
+            !usage_prune
+                .iter()
+                .any(|step| step.contains("SCAN usage_readings")),
+            "usage_readings prune must not scan: {usage_prune:?}"
+        );
+
+        let used_prune = plan("DELETE FROM used_answers WHERE day < ?1", &[100i64.into()]);
+        assert!(
+            used_prune
+                .iter()
+                .any(|step| step.contains("SEARCH used_answers USING INDEX used_answers_day")),
+            "used_answers prune plan: {used_prune:?}"
+        );
+        assert!(
+            !used_prune
+                .iter()
+                .any(|step| step.contains("SCAN used_answers")),
+            "used_answers prune must not scan: {used_prune:?}"
+        );
+
+        let inbox_prune = plan(
+            "DELETE FROM session_inbox WHERE created < ?1",
+            &[1_000u64.into()],
+        );
+        assert!(
+            inbox_prune
+                .iter()
+                .any(|step| step.contains("SEARCH session_inbox USING INDEX session_inbox_created")),
+            "session_inbox prune plan: {inbox_prune:?}"
+        );
+        assert!(
+            !inbox_prune
+                .iter()
+                .any(|step| step.contains("SCAN session_inbox")),
+            "session_inbox prune must not scan: {inbox_prune:?}"
+        );
+
+        let meta_prune = plan(
+            "DELETE FROM session_inbox_meta WHERE created < ?1",
+            &[1_000u64.into()],
+        );
+        assert!(
+            meta_prune.iter().any(|step| {
+                step.contains("SEARCH session_inbox_meta USING INDEX session_inbox_meta_created")
+            }),
+            "session_inbox_meta prune plan: {meta_prune:?}"
+        );
+        assert!(
+            !meta_prune
+                .iter()
+                .any(|step| step.contains("SCAN session_inbox_meta")),
+            "session_inbox_meta prune must not scan: {meta_prune:?}"
+        );
+
+        let session_inbox = plan(
+            "SELECT id FROM session_inbox AS i WHERE session=?1 ORDER BY created, rowid",
+            &["s1".into()],
+        );
+        assert!(
+            session_inbox
+                .iter()
+                .any(|step| step.contains("SEARCH i USING INDEX session_inbox_session")),
+            "inbox(session) plan: {session_inbox:?}"
+        );
+        assert!(
+            !session_inbox.iter().any(|step| step.contains("SCAN")),
+            "inbox(session) must not scan: {session_inbox:?}"
+        );
+        assert!(
+            !session_inbox
+                .iter()
+                .any(|step| step.contains("TEMP B-TREE")),
+            "inbox(session) should avoid temp sort: {session_inbox:?}"
+        );
+    }
+
+    #[test]
+    fn apply_task_batch_commits_all_dirty_tasks_atomically() {
+        let store = VaporStore::open_in_memory("host").unwrap();
+        let keep = sample_task("keep", "Before", 10);
+        let gone = sample_task("gone", "Remove me", 11);
+        store.upsert_task(&keep).unwrap();
+        store.upsert_task(&gone).unwrap();
+
+        let before = store.commit_count();
+        let updated = sample_task("keep", "After", 20);
+        let added = sample_task("added", "Fresh", 21);
+        store
+            .apply_task_batch(
+                &[
+                    ("keep".into(), Some(updated.clone())),
+                    ("added".into(), Some(added.clone())),
+                    ("gone".into(), None),
+                ],
+                30,
+            )
+            .unwrap();
+        assert_eq!(
+            store.commit_count(),
+            before + 1,
+            "apply_task_batch must commit all ops in one transaction"
+        );
+        assert_eq!(store.get_task("keep").unwrap(), Some(updated));
+        assert_eq!(store.get_task("added").unwrap(), Some(added));
+        assert_eq!(store.get_task("gone").unwrap(), None);
+
+        // Atomicity: a failure mid-batch rolls back earlier ops in the same batch.
+        store
+            .lock()
+            .conn
+            .exec_batch(
+                "CREATE TEMP TRIGGER abort_bad_task BEFORE INSERT ON core_tasks
+                 WHEN NEW.id = 'bad-task'
+                 BEGIN SELECT RAISE(ABORT, 'abort bad task'); END;",
+            )
+            .unwrap();
+        let err = store
+            .apply_task_batch(
+                &[
+                    (
+                        "rolled-back".into(),
+                        Some(sample_task("rolled-back", "No", 40)),
+                    ),
+                    ("bad-task".into(), Some(sample_task("bad-task", "Bad", 41))),
+                ],
+                42,
+            )
+            .expect_err("trigger failure must fail the batch");
+        assert!(err.contains("abort bad task"), "{err}");
+        assert_eq!(
+            store.get_task("rolled-back").unwrap(),
+            None,
+            "failed batch must roll back earlier writes"
+        );
+    }
+
+    #[test]
+    fn off_mutex_passive_checkpoint_does_not_block_writer() {
+        let dir = TestDir::new("vapor-off-mutex-ckpt");
+        let path = dir.join("vapor.db");
+        let store = VaporStore::open(&path, "host").unwrap();
+        store.enable_background_checkpoint().unwrap();
+
+        {
+            let guard = store.lock();
+            let pragma = |name: &str| {
+                guard.conn.query(&format!("PRAGMA {name}"), &[]).unwrap()[0].get_i64(0)
+            };
+            assert_eq!(pragma("wal_autocheckpoint"), 0);
+            assert_eq!(pragma("journal_size_limit"), 8_388_608);
+            assert_eq!(pragma("synchronous"), 2);
+        }
+
+        for i in 0..10u64 {
+            let task = sample_task(&format!("t-{i}"), "Checkpoint test", 100 + i);
+            store.upsert_task(&task).unwrap();
+        }
+        assert!(store.commit_count() >= 10);
+
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let holder = {
+            let store = store.clone();
+            std::thread::spawn(move || {
+                let _guard = store.inner.lock().unwrap();
+                held_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            })
+        };
+        held_rx.recv().unwrap();
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let checkpointer = {
+            let store = store.clone();
+            std::thread::spawn(move || {
+                let res = store.checkpoint_passive();
+                let _ = done_tx.send(res);
+            })
+        };
+
+        let result = done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("checkpoint_passive must not block on store.inner");
+        let _ = release_tx.send(());
+        holder.join().unwrap();
+        checkpointer.join().unwrap();
+
+        let (busy, log, checkpointed) = result.unwrap();
+        assert_eq!(busy, 0, "expected unblocked passive checkpoint");
+        assert!(log > 0, "expected WAL frames before checkpoint");
+        assert_eq!(
+            checkpointed, log,
+            "expected all committed frames checkpointed"
+        );
+
+        let mem = VaporStore::open_in_memory("host").unwrap();
+        assert_eq!(mem.checkpoint_passive().unwrap(), (0, 0, 0));
     }
 }

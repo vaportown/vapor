@@ -21,11 +21,21 @@ pub(crate) fn read(
         .spawn()?;
     let output = child.stdout.take().expect("requested piped stdout");
     let result = collect(output, &mut child, deadline, limit);
-    if result.is_err() && child.try_wait()?.is_none() {
-        child.kill()?;
-        child.wait()?;
+    if result.is_err() {
+        let _ = reap_after_error(&mut child, Child::kill);
     }
     result
+}
+
+fn reap_after_error(
+    child: &mut Child,
+    kill: impl FnOnce(&mut Child) -> io::Result<()>,
+) -> io::Result<()> {
+    if !matches!(child.try_wait(), Ok(Some(_))) {
+        let _ = kill(child);
+        child.wait()?;
+    }
+    Ok(())
 }
 
 fn collect(
@@ -114,5 +124,28 @@ mod tests {
         fs::remove_dir_all(directory).unwrap();
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
         assert_eq!(marker.trim(), "closed");
+    }
+
+    #[test]
+    fn reap_after_error_waits_even_if_kill_errors() {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "IFS= read -r line; exit 0"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let stdin = child.stdin.take().unwrap();
+        let result = reap_after_error(&mut child, |_| {
+            drop(stdin);
+            Err(io::ErrorKind::PermissionDenied.into())
+        });
+        assert!(
+            result.is_ok(),
+            "wait must run even if kill errors: {result:?}"
+        );
+        assert!(child.try_wait().unwrap().is_some());
+        assert_eq!(vapor_os::process::is_alive(pid), Some(false));
     }
 }

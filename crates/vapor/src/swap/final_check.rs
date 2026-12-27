@@ -8,6 +8,7 @@ use super::{Duration, ProviderKind, RotationInput};
 pub(super) struct Observation {
     pub switching: bool,
     pub replacement_ready: bool,
+    pub replacement_settling: bool,
     pub replacement_current: bool,
     pub original_current: bool,
     pub still_limited: bool,
@@ -27,8 +28,16 @@ pub(super) enum Withdrawal {
 /// Both other outcomes release it before the caller can wait or pump output.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Decision<G> {
-    ObserveAgain { delay: Duration, drain: bool },
-    Discard { record_miss: bool },
+    ObserveAgain {
+        delay: Duration,
+        drain_original: bool,
+        drain_replacement: bool,
+    },
+    Discard {
+        record_miss: bool,
+        replacement_ready: bool,
+        replacement_current: bool,
+    },
     Report(Report<G>),
 }
 
@@ -64,16 +73,20 @@ impl Observation {
             && !(self.switching && self.replacement_ready && self.replacement_current);
         if self.switching
             && retries < 8
-            && (!self.original_current || (missing && self.replacement_ready))
+            && (!self.original_current
+                || (missing && (self.replacement_ready || self.replacement_settling)))
         {
             return Decision::ObserveAgain {
                 delay: Duration::from_millis(5 * (retries + 1)),
-                drain: !self.original_current,
+                drain_original: !self.original_current,
+                drain_replacement: self.original_current && self.replacement_settling,
             };
         }
         if missing {
             return Decision::Discard {
                 record_miss: self.switching,
+                replacement_ready: self.replacement_ready,
+                replacement_current: self.replacement_current,
             };
         }
         let withdrawal = if self.rewritten && self.still_limited {
@@ -103,7 +116,7 @@ mod tests {
     #[test]
     fn only_a_report_keeps_the_writer_locked() {
         let writer = Mutex::new(());
-        for bits in 0..256 {
+        for bits in 0..512 {
             let has = |n| bits & (1 << n) != 0;
             let o = Observation {
                 switching: has(0),
@@ -114,6 +127,7 @@ mod tests {
                 transcript_advanced: has(5),
                 rewritten: has(6),
                 agy_changed: has(7),
+                replacement_settling: has(8),
             };
             for provider in [
                 ProviderKind::Claude,
@@ -123,17 +137,28 @@ mod tests {
                 for retries in 0..=8 {
                     let missing = has(4) && !has(5) && !(has(0) && has(1) && has(2));
                     let result = o.decide(writer.lock().unwrap(), provider, retries);
-                    let again = has(0) && (!has(3) || missing && has(1)) && retries < 8;
+                    let again = has(0) && (!has(3) || missing && (has(1) || has(8))) && retries < 8;
                     assert_eq!(writer.try_lock().is_ok(), again || missing);
                     match result {
-                        Decision::ObserveAgain { delay, drain } => {
+                        Decision::ObserveAgain {
+                            delay,
+                            drain_original,
+                            drain_replacement,
+                        } => {
                             assert!(again);
-                            assert_eq!(drain, !has(3));
+                            assert_eq!(drain_original, !has(3));
+                            assert_eq!(drain_replacement, has(3) && has(8));
                             assert_eq!(delay.as_millis(), u128::from(5 * (1 + retries)));
                         }
-                        Decision::Discard { record_miss } => {
+                        Decision::Discard {
+                            record_miss,
+                            replacement_ready,
+                            replacement_current,
+                        } => {
                             assert!(missing && !again);
                             assert_eq!(record_miss, has(0));
+                            assert_eq!(replacement_ready, has(1));
+                            assert_eq!(replacement_current, has(2));
                         }
                         Decision::Report(report) => {
                             assert!(!again && !missing);

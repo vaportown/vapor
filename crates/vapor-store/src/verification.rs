@@ -139,11 +139,13 @@ impl VaporStore {
         topic: &str,
         all: bool,
     ) -> Result<(Option<u64>, Vec<Attempt>), String> {
-        self.lock().conn.with_snapshot(|c| {
-            Ok((
-                decision(c, project, topic)?,
-                history(c, project, topic, if all { 20 } else { 1 })?,
-            ))
+        self.read(|conn| {
+            conn.with_snapshot(|c| {
+                Ok((
+                    decision(c, project, topic)?,
+                    history(c, project, topic, if all { 20 } else { 1 })?,
+                ))
+            })
         })
     }
 
@@ -188,7 +190,7 @@ impl VaporStore {
         topic: &str,
         attempt: &Attempt,
     ) -> Result<u64, String> {
-        self.lock().conn.with_tx(|c| {
+        self.write_tx(|c| {
             let current = decision(c, project, topic)?;
             let rows = c.query(
                 "INSERT INTO field_attempts(project,topic,revision,clean,digest,decision,author,started,worktree)
@@ -215,7 +217,7 @@ impl VaporStore {
         topic: &str,
         attempt: &Attempt,
     ) -> Result<(), String> {
-        self.lock().conn.with_tx(|c| {
+        self.write_tx(|c| {
             let outcome = match attempt.outcome {
                 CheckOutcome::Passed => "passed",
                 CheckOutcome::Failed => "failed",
@@ -263,9 +265,7 @@ impl VaporStore {
         if !fence.matches(folder, pins) {
             return Err("Missing Field attempt.".into());
         }
-        self.lock()
-            .conn
-            .with_snapshot(|conn| fence.validate(conn))?;
+        self.read(|conn| conn.with_snapshot(|conn| fence.validate(conn)))?;
         Ok(fence)
     }
 }

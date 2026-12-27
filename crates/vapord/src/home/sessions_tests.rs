@@ -211,6 +211,74 @@ fn a_session_says_only_what_its_mark_does_not() {
     }
 }
 
+#[test]
+fn switching_session_maps_to_working_even_when_prior_chapters_exist() {
+    use vapor_proto::home::{Changing, Live, Now};
+
+    let book = Book::new();
+    let mut row = task("a");
+    row.session_id = Some(SessionId("wrapper".into()));
+    row.account_id = Some(AccountId("claude:one".into()));
+    row.state = TaskState::Working;
+    row.headline = vapor_proto::SWITCHING_LOGIN.into();
+    row.updated_at_secs = 1_000;
+    let id = book.talk(&mut row, 1);
+
+    let live_for = |sessions: &[Session], clock| {
+        let mut lines = crate::home::live::Lines::default();
+        lines.look(&crate::home::recent::View {
+            rows: vec!["a".into()],
+            count: 1,
+            ..Default::default()
+        });
+        lines.sessions(sessions);
+        let mut changes = crate::home::live::Changes::default();
+        lines.read(
+            "a",
+            crate::home::live::Facts {
+                change: changes.read(&book.state, "a"),
+                ..Default::default()
+            },
+        );
+        lines.news(tokio::time::Instant::now(), clock)
+    };
+
+    // Before any chapters exist, `said(task)` surfaces `SWITCHING_LOGIN`, the session
+    // maps to `Working`, and the live row reports `Changing::Switching`.
+    let (_, sessions, ..) = open(&book.state, None);
+    assert_eq!(sessions[0].state, SessionState::Working);
+    assert_eq!(sessions[0].summary, vapor_proto::SWITCHING_LOGIN);
+    assert_eq!(
+        live_for(&sessions, 1_000),
+        [Now {
+            id: "a".into(),
+            live: vec![Live::Changing(Changing::Switching)],
+        }]
+    );
+
+    // Once prior chapters exist, `Story::fill` populates `summary` from the latest turn,
+    // while `SessionState::Working` and `Live::Changing(Changing::Switching)` stay visible.
+    book.write(&id, 1, "Find the race", None);
+    for headline in [
+        vapor_proto::SWITCHING_LOGIN,
+        "Switching harness: Claude usage limit reached",
+    ] {
+        row.headline = headline.into();
+        put(&book.state, &row);
+        let (_, sessions, ..) = open(&book.state, None);
+        assert_eq!(sessions[0].state, SessionState::Working, "{headline}");
+        assert_eq!(sessions[0].summary, "Turn 1 ended.", "{headline}");
+        assert_eq!(
+            live_for(&sessions, 1_000),
+            [Now {
+                id: "a".into(),
+                live: vec![Live::Changing(Changing::Switching)],
+            }],
+            "{headline}"
+        );
+    }
+}
+
 /// A wrapper can be newer than its daemon.
 #[test]
 fn a_status_that_the_daemon_does_not_know_is_work() {

@@ -223,16 +223,34 @@ impl TaskStore {
         }
     }
 
-    /// Writes only pending mutations. Unrelated rows inserted by other clients are preserved.
-    pub fn flush(&mut self, db: &VaporStore, now: u64) -> io::Result<()> {
-        while let Some(id) = self.dirty.first().cloned() {
-            match self.tasks.get(&id) {
-                Some(record) => db.upsert_task(record),
-                None => db.remove_task(&id, now).map(|_| ()),
+    /// Captures every dirty task's current state (or `None` for a pending removal)
+    /// so persistence can commit without holding the task-table lock.
+    pub(crate) fn snapshot_dirty(&self) -> Vec<(String, Option<TaskRecord>)> {
+        self.dirty
+            .iter()
+            .map(|id| (id.clone(), self.tasks.get(id).cloned()))
+            .collect()
+    }
+
+    /// Clears each dirty id only when the in-memory entry still matches the
+    /// snapshot that was written, preserving concurrent updates made during I/O.
+    pub(crate) fn clear_persisted(&mut self, committed: &[(String, Option<TaskRecord>)]) {
+        for (id, written) in committed {
+            if self.tasks.get(id) == written.as_ref() {
+                self.dirty.remove(id);
             }
-            .map_err(io::Error::other)?;
-            self.dirty.remove(&id);
         }
+    }
+
+    /// Writes only pending mutations in one transaction. Unrelated rows inserted by other
+    /// clients are preserved.
+    pub fn flush(&mut self, db: &VaporStore, now: u64) -> io::Result<()> {
+        let ops = self.snapshot_dirty();
+        if ops.is_empty() {
+            return Ok(());
+        }
+        db.apply_task_batch(&ops, now).map_err(io::Error::other)?;
+        self.clear_persisted(&ops);
         Ok(())
     }
 
@@ -754,7 +772,12 @@ impl TaskStore {
                     .tasks
                     .values_mut()
                     .find(|t| t.session_id.as_ref() == Some(session_id))?;
+                if matches!(task.state, TaskState::Exited | TaskState::Failed) {
+                    return None;
+                }
                 let before = state_of(task);
+                task.state = TaskState::Working;
+                task.attention = None;
                 task.headline = format!("Switching harness: {reason}");
                 record_update(task, before, now_secs);
                 self.dirty.insert(task.id.clone());
@@ -798,10 +821,14 @@ impl TaskStore {
                         _ => task.headline.clone(),
                     },
                 };
-                // Registration and SessionStarted also set Working. Only a report
-                // from the client means the session has actually worked again.
+                // Registration, SessionStarted, and wrapper switching also set Working.
+                // Only a report from the client means the session has actually worked again.
+                // [sessions.reopen]
+                let switching = detail.as_deref() == Some(vapor_proto::SWITCHING_LOGIN)
+                    || headline.starts_with("Switching harness: ");
                 let resumed = state == TaskState::Working
                     && detail.as_deref() != Some(vapor_proto::AWAITING_CLIENT)
+                    && !switching
                     && task.facets.remove(CUT_OFF).is_some();
                 if !resumed
                     && task.state == state
@@ -1706,5 +1733,127 @@ mod tests {
         );
         assert_eq!(std::fs::read(source).unwrap(), original);
         drop(db);
+    }
+
+    #[test]
+    fn limit_hit_from_idle_or_waiting_transitions_task_to_working_and_clears_attention() {
+        let limit_event = |reason: &str| PoolEvent::LimitHit {
+            session_id: SessionId("sess-1".into()),
+            account_id: AccountId("claude:a".into()),
+            provider: ProviderKind::Claude,
+            reason: reason.into(),
+            resolved_by_reset: false,
+        };
+
+        // Starting from Idle (after native idle status arrived before rotation started).
+        let mut store = attached_store();
+        let idle = store
+            .apply_pool_event(&status(SessionActivity::Idle, None, None), 200)
+            .expect("idle");
+        assert_eq!(idle.state, TaskState::Idle);
+        let limited = store
+            .apply_pool_event(&limit_event("5h limit"), 210)
+            .expect("limit from idle");
+        assert_eq!(limited.state, TaskState::Working);
+        assert_eq!(limited.attention, None);
+        assert_eq!(limited.headline, "Switching harness: 5h limit");
+        assert_eq!(state_of(&limited), SessionState::Working);
+
+        // Starting from Waiting with AttentionKind::Limit (rewalk from parked limit).
+        let mut store = attached_store();
+        let parked = store
+            .apply_pool_event(
+                &status(
+                    SessionActivity::NeedsYou,
+                    Some((AttentionKind::Limit, "No login has room")),
+                    None,
+                ),
+                200,
+            )
+            .expect("parked limit");
+        assert_eq!(parked.state, TaskState::Waiting);
+        assert!(parked.attention.is_some());
+        let limited = store
+            .apply_pool_event(&limit_event("weekly limit"), 210)
+            .expect("limit from waiting");
+        assert_eq!(limited.state, TaskState::Working);
+        assert_eq!(limited.attention, None);
+        assert_eq!(limited.headline, "Switching harness: weekly limit");
+        assert_eq!(state_of(&limited), SessionState::Working);
+
+        // Exited and Failed tasks must remain unchanged.
+        for terminal in [TaskState::Exited, TaskState::Failed] {
+            let mut store = attached_store();
+            let mut task = store.get("task-1").unwrap();
+            task.state = terminal;
+            task.headline = "Finished".into();
+            store.upsert(task);
+            assert!(
+                store
+                    .apply_pool_event(&limit_event("late limit"), 220)
+                    .is_none(),
+                "{terminal:?} task must ignore LimitHit"
+            );
+            let after = store.get("task-1").unwrap();
+            assert_eq!(after.state, terminal);
+            assert_eq!(after.headline, "Finished");
+        }
+    }
+
+    // [sessions.reopen]
+    #[test]
+    fn switching_session_status_does_not_clear_cut_off() {
+        let mut store = attached_store();
+        let mut task = store.get("task-1").unwrap();
+        task.facets.insert(CUT_OFF.into(), true.into());
+        store.upsert(task);
+        assert!(cut_off(&store.get("task-1").unwrap()));
+
+        let switching = store
+            .apply_pool_event(
+                &status(
+                    SessionActivity::Working,
+                    None,
+                    Some(vapor_proto::SWITCHING_LOGIN),
+                ),
+                210,
+            )
+            .expect("switching status");
+        assert!(
+            cut_off(&switching),
+            "wrapper switching status does not prove the client worked again"
+        );
+
+        let switching_reason = store
+            .apply_pool_event(
+                &status(
+                    SessionActivity::Working,
+                    None,
+                    Some("Switching harness: 5h limit"),
+                ),
+                215,
+            )
+            .expect("switching reason status");
+        assert!(
+            cut_off(&switching_reason),
+            "switching harness headline must not clear cut_off"
+        );
+
+        // Working with detail: None preserves the "Switching harness: ..." headline.
+        assert!(
+            store
+                .apply_pool_event(&status(SessionActivity::Working, None, None), 218)
+                .is_none()
+        );
+        assert!(cut_off(&store.get("task-1").unwrap()));
+
+        // A real client working report clears cut_off.
+        let working = store
+            .apply_pool_event(
+                &status(SessionActivity::Working, None, Some("Running commands")),
+                220,
+            )
+            .expect("client working");
+        assert!(!cut_off(&working));
     }
 }

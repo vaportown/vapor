@@ -70,6 +70,7 @@ fn event_type(event: &PoolEvent) -> &'static str {
         PoolEvent::SessionEnded { .. } => "session.ended",
         PoolEvent::SessionTitle { .. } => "session.titled",
         PoolEvent::NativeSessionCopied(_) => "session.native.copied",
+        PoolEvent::SwitchAttemptRejected(_) => "session.switch.attempt.rejected",
         PoolEvent::SwitchMissed(miss) if miss.why.failed() => "session.switch.failed",
         PoolEvent::SwitchMissed(_) => "session.switch.cancelled",
         PoolEvent::ScreenRedrawn(_) => "session.screen.redrawn",
@@ -431,6 +432,94 @@ async fn a_reported_missed_switch_is_recorded_with_its_reason() {
             })
         );
     }
+}
+
+// Each candidate login tried during a switch that did not take over is recorded under
+// the session record, indexed by the rejected harness, deduplicated by report id, and
+// broadcast to v1 subscribers as sent.
+#[tokio::test]
+async fn a_reported_rejected_switch_attempt_is_recorded_and_broadcast() {
+    use vapor_proto::{
+        SwapEpoch, SwitchAttemptBlocker, SwitchAttemptReason, SwitchAttemptRejected,
+        SwitchAttemptStage, SwitchScreenState, SwitchStartQuestion,
+    };
+
+    let state = crate::refusing_state();
+    let addr = serve(state.clone(), TOKEN).await;
+    adopt(&state, "s1").await;
+    let record = state.list_tasks()[0].id.clone();
+    let mut rx = state.subscribe();
+
+    let rejected = PoolEvent::SwitchAttemptRejected(SwitchAttemptRejected {
+        session_id: SessionId("s1".into()),
+        swap_epoch: SwapEpoch(0),
+        attempt: 1,
+        from_account: AccountId("claude:work".into()),
+        from_provider: ProviderKind::Claude,
+        account_id: AccountId("claude:backup".into()),
+        provider: ProviderKind::Claude,
+        stage: SwitchAttemptStage::Admission,
+        reason: SwitchAttemptReason::Asks,
+        question: Some(SwitchStartQuestion::Folder),
+        elapsed_ms: 4_250,
+        at_secs: 1_765_000_120,
+        same_conversation: Some(true),
+        opening_history: Some(true),
+        screen: Some(SwitchScreenState::FolderTrustDialog),
+        blocker: Some(SwitchAttemptBlocker::FolderQuestion),
+        has_text: Some(true),
+        frame_complete: Some(true),
+        drawn_since_resize: Some(true),
+        exit_code: None,
+    });
+
+    let (status, first) = report(addr, TOKEN, "a1", &rejected).await;
+    assert_eq!(status, 200, "{first}");
+    assert_eq!(drain(&mut rx), [serde_json::to_value(&rejected).unwrap()]);
+
+    // Repeating the same report id returns the same answer without recording or
+    // broadcasting a second event.
+    assert_eq!(report(addr, TOKEN, "a1", &rejected).await, (200, first));
+    assert!(drain(&mut rx).is_empty());
+
+    let logged = events_of(addr, "session.switch.attempt.rejected").await;
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    assert_eq!(logged[0].trust.as_str(), "internal");
+    assert_eq!(logged[0].id, "report/s1/a1");
+    assert_eq!(logged[0].subject.to_string(), format!("session/{record}"));
+    assert_eq!(logged[0].refs.session.as_deref(), Some(record.as_str()));
+    assert_eq!(logged[0].refs.harness.as_deref(), Some("claude:backup"));
+    assert_eq!(
+        logged[0].data,
+        json!({
+            "swap_epoch": 0,
+            "attempt": 1,
+            "from_harness": "claude:work",
+            "from_provider": "claude",
+            "harness": "claude:backup",
+            "provider": "claude",
+            "stage": "admission",
+            "reason": "asks",
+            "question": "folder",
+            "elapsed_ms": 4_250,
+            "same_conversation": true,
+            "opening_history": true,
+            "screen": "folder_trust_dialog",
+            "blocker": "folder_question",
+            "has_text": true,
+            "frame_complete": true,
+            "drawn_since_resize": true,
+            "exit_code": null,
+            "wrapper_session": "s1",
+        })
+    );
+
+    let family = events_of(addr, "session.switch.").await;
+    assert_eq!(family.len(), 1, "{family:?}");
+    assert_eq!(
+        family[0].event_type.as_str(),
+        "session.switch.attempt.rejected"
+    );
 }
 
 // The daemon restarts in the middle of a session. The wrapper's token is gone with

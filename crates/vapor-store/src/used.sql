@@ -18,6 +18,7 @@ CREATE TABLE IF NOT EXISTS used_answers (
     cache_write_hour INTEGER NOT NULL,
     output INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS used_answers_day ON used_answers(day);
 -- The sums. `largest` is the most that one answer read, because a long context can cost more.
 -- `unknown` counts the answers without numbers.
 CREATE TABLE IF NOT EXISTS used_days (

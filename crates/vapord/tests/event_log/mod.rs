@@ -660,7 +660,7 @@ impl vapor_store::WaitClock for Stepping {
 
 // Another process holds `vapor.db`'s write lock, and the daemon's own store write
 // waits on it holding the store's lock. Each broadcast still goes out while that write
-// is waiting: the emit gives up on the log at its own 50 ms deadline, on a clock that
+// is waiting: the emit gives up on the log at its own 250 ms deadline, on a clock that
 // moves only while the emit waits, instead of waiting for the store. Nothing here
 // reads the wall clock: the store answers a lookup that has no time to wait only while
 // its lock is free, so every emit starts with the lock held; and the other process
@@ -702,7 +702,7 @@ async fn a_locked_database_never_holds_up_a_broadcast_and_the_loss_is_counted() 
         });
         assert_eq!(
             clock.moved() - before,
-            Duration::from_millis(50),
+            Duration::from_millis(250),
             "emit {n} gave up on the log at its deadline"
         );
         assert!(
@@ -903,4 +903,285 @@ async fn wrapper_reports_and_record_updates_share_the_session_subject() {
     assert_eq!(unknown.subject.to_string(), "wrapper-session/nobody");
     assert_eq!(unknown.refs.session, None);
     server.abort();
+}
+
+// Concurrent Home reads, burst wrapper SessionStatus reports, and a lease acquisition
+// on a file-backed store must drop zero events, return 200 for every report, commit
+// every event to `vapor.db` before its broadcast, and keep every `cause` link intact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn home_feed_reads_and_burst_reports_record_every_event_in_order() {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    const REPORTS: usize = 20;
+    const TOKEN: &str = "burst-local-secret";
+    const WRAPPER: &str = "burst-wrap-1";
+
+    let dir = temp_dir("burst");
+    let state =
+        DaemonState::load_or_new(RoutingPolicy::default(), Some(dir.join("pool.json")), None)
+            .unwrap()
+            .with_rex_client(Arc::new(crate::RefusingRex));
+    state.set_local_token(TOKEN.into());
+    state
+        .upsert_account(account("claude:work", AccountReadiness::Ready))
+        .await
+        .unwrap();
+    let record = state
+        .adopt_session(AdoptSessionRequest {
+            native_session_id: None,
+            pid: std::process::id(),
+            host_id: Some(state.host_id().clone()),
+            session_id: SessionId(WRAPPER.into()),
+            account_id: AccountId("claude:work".into()),
+            provider: ProviderKind::Claude,
+            cwd: "/work/burst".into(),
+            rex_session: None,
+            rex_block: None,
+        })
+        .await
+        .unwrap();
+
+    let (addr, server) = serve(state.clone()).await;
+
+    // Enroll the wrapper session through /v2/events/reports to obtain its scoped token.
+    let started_body = serde_json::json!({
+        "id": "r-start",
+        "type": "session.started",
+        "event": PoolEvent::SessionStarted {
+            session_id: SessionId(WRAPPER.into()),
+            account_id: AccountId("claude:work".into()),
+            provider: ProviderKind::Claude,
+            cwd: "/work/burst".into(),
+            started_at_secs: 1_765_000_000,
+        },
+    })
+    .to_string();
+    let (status, reply) = raw(
+        addr,
+        &format!(
+            "POST /v2/events/reports HTTP/1.1\r\nHost: {addr}\r\n\
+             Content-Type: application/json\r\nAuthorization: Bearer {TOKEN}"
+        ),
+        &started_body,
+    )
+    .await;
+    assert_eq!(status, 200, "enrollment failed: {reply}");
+    let enrolled: serde_json::Value = serde_json::from_str(&reply).unwrap();
+    let wrapper_token = enrolled["wrapper_token"].as_str().unwrap().to_owned();
+
+    let db = state.vapor_store().unwrap();
+    let host = state.host_id().0.clone();
+    let mut rx = state.subscribe();
+    let burst_start_head = db.event_head().unwrap();
+
+    // Verify event-before-broadcast ordering live as each broadcast arrives.
+    // `SessionStatus` is host-local (recorded in `vapor.db` without a direct
+    // broadcast), so the live broadcasts are `LeaseAcquired` plus one caused
+    // `TaskUpdated` for each of the 20 status reports and the lease acquisition.
+    let verifier = {
+        let db = db.clone();
+        let host = host.clone();
+        tokio::spawn(async move {
+            let mut seen_lease = 0usize;
+            let mut seen_updated = 0usize;
+            while seen_lease < 1 || seen_updated < REPORTS + 1 {
+                let event = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                    .await
+                    .expect("broadcast arrived within timeout")
+                    .expect("broadcast channel stayed in sync");
+                match &event {
+                    PoolEvent::LeaseAcquired(lease) if lease.session_id.0 == WRAPPER => {
+                        seen_lease += 1;
+                    }
+                    PoolEvent::TaskUpdated(task) if task.id == record.id => {
+                        seen_updated += 1;
+                    }
+                    _ => continue,
+                }
+                let logged = db
+                    .events_after(
+                        &host,
+                        burst_start_head,
+                        500,
+                        &vapor_store::EventFilter::default(),
+                    )
+                    .unwrap()
+                    .events;
+                let logged_lease = logged
+                    .iter()
+                    .filter(|e| e.event_type.as_str() == "harness.lease.acquired")
+                    .count();
+                let logged_updated = logged
+                    .iter()
+                    .filter(|e| e.event_type.as_str() == "session.updated")
+                    .count();
+                let logged_causes = logged
+                    .iter()
+                    .filter(|e| {
+                        matches!(
+                            e.event_type.as_str(),
+                            "session.activity.changed" | "harness.lease.acquired"
+                        )
+                    })
+                    .count();
+                assert!(
+                    logged_lease >= seen_lease,
+                    "harness.lease.acquired broadcast before commit ({logged_lease} < {seen_lease})"
+                );
+                assert!(
+                    logged_updated >= seen_updated,
+                    "session.updated broadcast before commit ({logged_updated} < {seen_updated})"
+                );
+                assert!(
+                    logged_causes >= seen_updated,
+                    "cause event missing from vapor.db before TaskUpdated broadcast ({logged_causes} < {seen_updated})"
+                );
+                if let PoolEvent::LeaseAcquired(lease) = &event {
+                    assert!(
+                        logged.iter().any(|e| {
+                            e.event_type.as_str() == "harness.lease.acquired"
+                                && e.data["token"] == lease.token.0
+                        }),
+                        "lease {} missing from vapor.db at broadcast time",
+                        lease.token.0
+                    );
+                }
+            }
+            (seen_lease, seen_updated)
+        })
+    };
+
+    // Hammer `home::read` concurrently on two background threads without sleeping.
+    let stop_reads = Arc::new(AtomicBool::new(false));
+    let home_reads = Arc::new(AtomicUsize::new(0));
+    let readers: Vec<_> = (0..2)
+        .map(|_| {
+            let state = state.clone();
+            let stop = stop_reads.clone();
+            let count = home_reads.clone();
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let home = state.read_home();
+                    assert!(!home.sessions.is_empty());
+                    count.fetch_add(1, Ordering::Relaxed);
+                }
+            })
+        })
+        .collect();
+
+    // Concurrently fire 20 wrapper SessionStatus reports and one LeaseAcquired.
+    let mut report_handles = Vec::with_capacity(REPORTS);
+    for i in 0..REPORTS {
+        let token = wrapper_token.clone();
+        report_handles.push(tokio::spawn(async move {
+            let body = serde_json::json!({
+                "id": format!("s-{i}"),
+                "type": "session.activity.changed",
+                "event": PoolEvent::SessionStatus {
+                    session_id: SessionId(WRAPPER.into()),
+                    activity: SessionActivity::Working,
+                    attention: None,
+                    detail: Some(format!("Step {i}")),
+                },
+            })
+            .to_string();
+            raw(
+                addr,
+                &format!(
+                    "POST /v2/events/reports HTTP/1.1\r\nHost: {addr}\r\n\
+                     Content-Type: application/json\r\nAuthorization: Bearer {token}"
+                ),
+                &body,
+            )
+            .await
+        }));
+    }
+    let lease_handle = {
+        let state = state.clone();
+        tokio::spawn(async move { state.acquire_lease(lease_request(&state, WRAPPER)).await })
+    };
+
+    for (i, handle) in report_handles.into_iter().enumerate() {
+        let (status, body) = handle.await.unwrap();
+        assert_eq!(status, 200, "report {i} returned {status}: {body}");
+    }
+    let lease = lease_handle
+        .await
+        .unwrap()
+        .expect("acquire_lease succeeded")
+        .expect("a lease was granted");
+
+    // Guarantee at least one concurrent Home read executed, then stop the reader threads.
+    while home_reads.load(Ordering::Relaxed) == 0 {
+        std::thread::yield_now();
+    }
+    stop_reads.store(true, Ordering::Relaxed);
+    for reader in readers {
+        reader.join().unwrap();
+    }
+
+    let (seen_lease, seen_updated) = verifier.await.unwrap();
+    assert_eq!((seen_lease, seen_updated), (1, REPORTS + 1));
+
+    let (meta_status, meta_body) = get(addr, "/v2/meta").await;
+    assert_eq!(meta_status, 200, "{meta_body}");
+    let meta: Meta = serde_json::from_str(&meta_body).unwrap();
+    assert_eq!(meta.log.lost, 0);
+    assert_eq!(meta.log.last_lost, None);
+
+    let events = all_events(addr, burst_start_head).await;
+    let by_seq: HashMap<u64, &Event> = events.iter().map(|e| (e.seq, e)).collect();
+
+    // Every report id and the lease acquisition exist in `vapor.db`.
+    let mut activity_seqs = Vec::with_capacity(REPORTS);
+    for i in 0..REPORTS {
+        let expected_id = format!("report/{WRAPPER}/s-{i}");
+        let activity = events
+            .iter()
+            .find(|e| e.id == expected_id && e.event_type.as_str() == "session.activity.changed")
+            .unwrap_or_else(|| panic!("missing logged event {expected_id}"));
+        activity_seqs.push(activity.seq);
+    }
+    let lease_event = events
+        .iter()
+        .find(|e| {
+            e.event_type.as_str() == "harness.lease.acquired" && e.data["token"] == lease.token.0
+        })
+        .expect("missing harness.lease.acquired event");
+
+    // Every caused event references an earlier event in `vapor.db`, and each
+    // report plus the lease acquisition produced a caused `session.updated`.
+    for event in events.iter().filter(|e| e.cause.is_some()) {
+        let cause = event.cause.unwrap();
+        assert!(
+            cause < event.seq,
+            "cause {cause} must precede seq {}",
+            event.seq
+        );
+        assert!(
+            by_seq.contains_key(&cause),
+            "missing cause event {cause} for seq {}",
+            event.seq
+        );
+    }
+    for seq in activity_seqs {
+        assert!(
+            events
+                .iter()
+                .any(|e| { e.event_type.as_str() == "session.updated" && e.cause == Some(seq) }),
+            "missing session.updated caused by session.activity.changed seq {seq}"
+        );
+    }
+    assert!(
+        events.iter().any(|e| {
+            e.event_type.as_str() == "session.updated" && e.cause == Some(lease_event.seq)
+        }),
+        "missing session.updated caused by harness.lease.acquired seq {}",
+        lease_event.seq
+    );
+
+    server.abort();
+    let _ = server.await;
 }
