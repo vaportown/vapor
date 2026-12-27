@@ -13,7 +13,7 @@ use vapor_proto::settings::{Quality, Row};
 
 /// Only here so that a broken part fails the test instead of hanging it.
 const PATIENCE: Duration = Duration::from_secs(20);
-const CONNECTIONS: &str = "For API or cloud setup, run vapor connections --help";
+const CONNECTIONS: &str = "In another terminal, run vapor connections add";
 
 /// So wide that no words wrap, except those beside a name.
 const WIDE: Cx = Cx {
@@ -72,12 +72,14 @@ fn it_shows_only_the_next_thing() {
         ..here(SignedIn, SignedIn, NotInstalled)
     };
     let list = [
-        "Add a login to start your first session.",
+        "API or cloud (no subscription)",
+        CONNECTIONS,
+        "Options · vapor connections --help",
+        "Use a subscription login",
         "> Add Claude Code and Codex",
         "Claude Code  signed in  Add",
         "Codex        signed in  Add",
         "Antigravity  not installed  Install",
-        CONNECTIONS,
         "Adding a login starts a small Vapor service that runs while you are logged in to this \
          computer.",
     ];
@@ -92,9 +94,9 @@ fn it_shows_only_the_next_thing() {
     };
     assert_eq!(row(33, "Codex"), "Codex        signed in  Add");
     assert_eq!(row(33, "Antigravity"), "Antigravity    Install");
-    assert_eq!(row(35, "Antigravity"), list[4]);
+    assert_eq!(row(35, "Antigravity"), list[7]);
 
-    let button = |here| shown(&new, here).swap_remove(1);
+    let button = |here| shown(&new, here).swap_remove(4);
     let all = "> Add Claude Code, Codex, and Antigravity";
     assert_eq!(button(here(SignedIn, SignedIn, SignedIn)), all);
     let one = here(SignedOut, SignedIn, SignedOut);
@@ -105,8 +107,8 @@ fn it_shows_only_the_next_thing() {
     assert_eq!(button(nothing), "> Claude Code  not installed  Install");
     let asking = shown(&new, here(Asking, SignedOut, NotInstalled));
     let looking = ["Looking for your sign-ins…", "Claude Code"];
-    assert_eq!(asking[1..3], looking);
-    assert_eq!(asking[3], "> Codex        not signed in  Sign in");
+    assert_eq!(asking[4..6], looking);
+    assert_eq!(asking[6], "> Codex        not signed in  Sign in");
 
     // Rex comes first, whoever noticed that it is missing.
     let steps = |home: &Home, here| {
@@ -114,7 +116,7 @@ fn it_shows_only_the_next_thing() {
         (rows.len(), rows.last().cloned().unwrap_or_default())
     };
     let without = |rex| Home { rex, ..new.clone() };
-    let get = (3, "> Get Rex".to_owned());
+    let get = (4, "> Get Rex".to_owned());
     assert_eq!(steps(&without(Rex::NotInstalled), found.clone()), get);
     let mut missing = found.clone();
     missing.rex = Rex::NotInstalled;
@@ -124,7 +126,7 @@ fn it_shows_only_the_next_thing() {
         (Rex::NotRunning, "Open Rex, and run `vapor` in it."),
         (Rex::TooOld, "Update Rex, and open it again."),
     ] {
-        assert_eq!(steps(&without(rex), found.clone()), (2, then.to_owned()));
+        assert_eq!(steps(&without(rex), found.clone()), (3, then.to_owned()));
     }
 
     // With a login, only the service can be missing.
@@ -142,7 +144,7 @@ fn it_shows_only_the_next_thing() {
 // [settings.first-run] [screen.widths] [prompt.choice]
 #[test]
 fn a_fresh_screen_keeps_the_sign_in_action_and_api_setup_command_in_view() {
-    for width in [27, 40, 60, 80] {
+    for width in [24, 27, 37, 40, 60, 80] {
         let cx = Cx {
             width,
             rows: 16,
@@ -157,15 +159,13 @@ fn a_fresh_screen_keeps_the_sign_in_action_and_api_setup_command_in_view() {
                 .iter()
                 .any(|line| line.marked && line.text().contains("Sign in to Claude Code"))
         );
+        for command in ["vapor connections add", "vapor connections --help"] {
+            assert!(visible.iter().any(|line| line.text().contains(command)));
+        }
         assert!(
             visible
                 .iter()
-                .any(|line| line.text().contains("vapor connections --help"))
-        );
-        assert!(
-            visible
-                .iter()
-                .all(|line| line.text().len() <= usize::from(width))
+                .all(|line| line.text().width() <= usize::from(width))
         );
         let configured = sample::connections();
         part.changed(&configured, &cx);
@@ -185,13 +185,13 @@ fn arrows_leave_at_the_ends_and_a_tap_presses_a_row() {
             .position(|row| row.starts_with('>'));
         (did, marked.unwrap())
     };
-    assert_eq!(press(Code::Up), (Did::Pass, 1));
-    assert_eq!(press(Code::Char('x')), (Did::Pass, 1));
-    assert_eq!(press(Code::Down), (Did::Done, 2));
-    assert_eq!(press(Code::Right), (Did::Done, 3));
-    assert_eq!(press(Code::Down), (Did::Done, 4));
-    assert_eq!(press(Code::Down), (Did::Pass, 4));
-    assert_eq!(press(Code::Up), (Did::Done, 3));
+    assert_eq!(press(Code::Up), (Did::Pass, 4));
+    assert_eq!(press(Code::Char('x')), (Did::Pass, 4));
+    assert_eq!(press(Code::Down), (Did::Done, 5));
+    assert_eq!(press(Code::Right), (Did::Done, 6));
+    assert_eq!(press(Code::Down), (Did::Done, 7));
+    assert_eq!(press(Code::Down), (Did::Pass, 7));
+    assert_eq!(press(Code::Up), (Did::Done, 6));
 
     let codex = part.lines(&home, &WIDE);
     let codex = codex.iter().find(|line| line.key == "Codex").unwrap();
@@ -282,8 +282,8 @@ fn tab_goes_around_and_leaves_a_single_button_to_the_prompt() {
         let rows = rows(&part, &home);
         rows.iter().position(|row| row.starts_with('>')).unwrap()
     };
-    assert_eq!([(); 5].map(|()| press(false)), [2, 3, 4, 1, 2]);
-    assert_eq!([(); 3].map(|()| press(true)), [1, 4, 3]);
+    assert_eq!([(); 5].map(|()| press(false)), [5, 6, 7, 4, 5]);
+    assert_eq!([(); 3].map(|()| press(true)), [4, 7, 6]);
 
     let without_service = Here {
         startup: Startup::Install,
@@ -521,15 +521,15 @@ fn a_manual_daemon_needs_no_install_and_explains_the_next_restart_once() {
 fn a_button_says_that_it_works_and_then_what_came_of_it() {
     let found = here(SignedIn, NotInstalled, NotInstalled);
     let mut stage = Stage::new(sample::first_run(), found.clone());
-    assert_eq!(stage.row(1), "> Add Claude Code");
+    assert_eq!(stage.row(4), "> Add Claude Code");
     stage.enter();
-    assert_eq!(stage.row(1), "> Adding Claude Code…");
+    assert_eq!(stage.row(4), "> Adding Claude Code…");
     // A second press does nothing while the first one works.
     stage.enter();
     let failed = Err("The service didn't start.".to_owned());
     stage.answers.send(failed).unwrap();
     stage.wait();
-    assert_eq!(stage.row(1), "> Add Claude Code");
+    assert_eq!(stage.row(4), "> Add Claude Code");
     assert_eq!(stage.last(), "The service didn't start.");
 
     stage.finds(Here {
@@ -552,7 +552,7 @@ fn signing_in_and_installing_say_what_to_do_next() {
 
     stage.finds(here(SignedOut, NotInstalled, NotInstalled));
     stage.later();
-    assert_eq!(stage.row(1), "> Sign in to Claude Code");
+    assert_eq!(stage.row(4), "> Sign in to Claude Code");
     assert_eq!(stage.does(Ok(())), "sign in to Claude Code");
     let next = "Sign in to Claude Code in the pane that opened.";
     assert_eq!(stage.last(), next);
@@ -560,7 +560,7 @@ fn signing_in_and_installing_say_what_to_do_next() {
     stage.finds(here(Asking, NotInstalled, NotInstalled));
     stage.part.enter(From::Above, &stage.home, &WIDE);
     stage.wait();
-    assert_eq!(stage.row(1), "> Sign in to Claude Code");
+    assert_eq!(stage.row(4), "> Sign in to Claude Code");
     assert_eq!(stage.last(), next);
 
     // The daemon has the login, and the next question is about something else.
@@ -584,17 +584,19 @@ fn the_list_follows_what_the_person_does_elsewhere() {
     stage.finds(here(NotInstalled, SignedOut, NotInstalled));
     stage.later();
     let list = [
-        "Add a login to start your first session.",
+        "API or cloud (no subscription)",
+        CONNECTIONS,
+        "Options · vapor connections --help",
+        "Use a subscription login",
         "Sign in to Codex",
         "Claude Code  not installed  Install",
         "> Codex        not signed in  Sign in",
         "Antigravity  not installed  Install",
-        CONNECTIONS,
     ];
     assert_eq!(rows(&stage.part, &stage.home), list);
     stage.finds(here(NotInstalled, SignedIn, NotInstalled));
     stage.later();
-    assert_eq!(stage.row(3), "> Codex        signed in  Add");
+    assert_eq!(stage.row(6), "> Codex        signed in  Add");
 }
 
 #[test]
@@ -609,7 +611,7 @@ fn it_looks_again_when_the_last_login_is_gone() {
     stage.home = sample::first_run();
     stage.part.changed(&stage.home, &WIDE);
     stage.wait();
-    assert_eq!(stage.row(1), "> Sign in to Claude Code");
+    assert_eq!(stage.row(4), "> Sign in to Claude Code");
 }
 
 #[test]
@@ -1074,7 +1076,7 @@ fn the_list_comes_after_the_login_and_before_the_key() {
     let defaults = sample::defaults();
     for (home, here, last) in [
         (&rex, &here, "> Get Rex"),
-        (&sample::first_run(), &here, CONNECTIONS),
+        (&sample::first_run(), &here, "Antigravity  signed in  Add"),
         (&defaults, &install, "> Install the service"),
         (&defaults, &here, KEEPS),
         (&sample::quiet(), &here, "> Add the key    No"),
@@ -1357,4 +1359,39 @@ fn the_button_counts_with_the_price_and_an_item_without_it() {
         assert_eq!(button.text().trim(), "Keep these");
         assert!(others.iter().all(|line| is_blank(line) || line == button));
     }
+}
+
+// [settings.first-run] [sessions.by-hand]
+#[test]
+fn the_defaults_explain_what_vapor_skips_for_a_connection() {
+    let mut home = sample::connections();
+    home.settings = sample::defaults().settings;
+    let mut part = asked(&home);
+    let shown = rows(&part, &home).join(" ");
+    for words in ["connections", "approvals", "summaries", "switching", KEEPS] {
+        assert!(shown.contains(words), "missing {words}\n{shown}");
+    }
+    assert_eq!(press(&mut part, &home, &[Code::Enter]), keeps(None, &[]));
+}
+
+// [settings.first-run] [screen.widths]
+#[test]
+fn adding_multiple_logins_fits_a_short_row_while_it_runs() {
+    let home = sample::first_run();
+    let part = FirstRun::showing(here(SignedIn, SignedIn, SignedIn));
+    let cx = Cx { width: 24, ..WIDE };
+    let button = || {
+        part.lines(&home, &cx)
+            .into_iter()
+            .find(|line| line.marked)
+            .unwrap()
+            .text()
+    };
+    assert_eq!(button().trim(), "Add all 3 logins");
+    lock(&part.local).running = Some(Act::Add(vec![
+        Client::Claude,
+        Client::Codex,
+        Client::Antigravity,
+    ]));
+    assert_eq!(button().trim(), "Adding 3 logins…");
 }

@@ -67,6 +67,9 @@ impl Screen {
             if which == page && lines.is_empty() {
                 let hint = match page {
                     Which::Sessions => "Type a prompt to start a session.",
+                    Which::Missions if self.home.models.is_empty() => {
+                        "Missions need a subscription login."
+                    }
                     Which::Missions => "Use @mission in the prompt to start a mission.",
                     _ => return (which, lines),
                 };

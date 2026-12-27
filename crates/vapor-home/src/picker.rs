@@ -21,7 +21,7 @@ use vapor_proto::home::{
     Choice, Client, Cost, Effort, Family, Home, Instead, Login, LoginState, Model, OpenRouterModel,
     ProjectMatch, Room, Target, Window,
 };
-use vapor_proto::settings::Quality;
+use vapor_proto::settings::{Quality, Setting};
 
 /// How many earlier choices the list of models offers.
 const RECENT: usize = 3;
@@ -92,6 +92,67 @@ pub(crate) fn has_connections(home: &Home) -> bool {
     !home.choices.connections.is_empty() || home.choices.connections_invalid
 }
 
+/// The same command on first run and when adding another login.
+pub(crate) fn setup_help(width: u16) -> Vec<Line> {
+    let line = |tone, words| Line::new("setup", vec![Piece::new(tone, words)]);
+    let title = "API or cloud (no subscription)";
+    let mut lines = if usize::from(width) >= title.len() {
+        vec![line(Tone::Title, title)]
+    } else {
+        vec![
+            line(Tone::Title, "API or cloud"),
+            line(Tone::Dim, "No subscription needed"),
+        ]
+    };
+    lines.extend(command("In another terminal, run", ADD_CONNECTION, width));
+    let options = "Options · vapor connections --help";
+    let words = if usize::from(width) >= options.width() {
+        options
+    } else {
+        "vapor connections --help"
+    };
+    lines.push(line(Tone::Dim, words));
+    lines
+}
+
+/// A one-line reminder for a screen with another main action.
+pub(crate) fn add_hint(width: u16) -> Vec<Line> {
+    command("API or cloud ·", ADD_CONNECTION, width)
+}
+
+/// Keep the command together when its introduction has to go on its own row.
+pub(crate) fn command(label: &str, words: &str, width: u16) -> Vec<Line> {
+    let command = Piece::new(Tone::Text, words);
+    if usize::from(width) > label.width() + words.width() {
+        let label = Piece::new(Tone::Dim, format!("{label} "));
+        vec![Line::new("setup", vec![label, command])]
+    } else {
+        vec![
+            Line::new(
+                "setup",
+                vec![Piece::new(Tone::Dim, label.trim_end_matches(" ·"))],
+            ),
+            Line::new("setup", vec![command]),
+        ]
+    }
+}
+
+const ADD_CONNECTION: &str = "vapor connections add";
+pub(crate) const CHECK_CONNECTIONS: &str = "vapor connections list";
+pub(crate) const CHECK_FOLDER: &str = "vapor connections here";
+
+fn switches_logins(home: &Home) -> Option<bool> {
+    home.settings.row(Setting::SwitchLogins).map(|row| row.on)
+}
+
+pub(crate) fn switching(home: &Home) -> &'static str {
+    match switches_logins(home) {
+        Some(true) => "Subscription logins can switch.",
+        Some(false) => "Subscription login switching is off.",
+        None => "Settings control subscription login switching.",
+    }
+}
+
 /// This is a preview. Only the daemon can follow symlinks and check local configuration.
 pub(crate) fn binding<'a>(choice: &Choice, home: &'a Home) -> Option<&'a str> {
     let projects = &home.choices.connection_projects;
@@ -118,7 +179,7 @@ pub(crate) fn connections<'a>(
     home.choices
         .connections
         .iter()
-        .filter(move |c| required.is_none_or(|id| id == c.id))
+        .filter(move |c| !home.choices.connections_invalid && required.is_none_or(|id| id == c.id))
 }
 
 pub(crate) fn selected<'a>(choice: &Choice, home: &'a Home) -> Option<&'a Selection> {
@@ -812,7 +873,9 @@ fn refuses(login: &Login, target: Target, model: &str) -> Option<String> {
 pub(crate) fn refusal(pick: &Pick, home: &Home, cx: &Cx) -> Option<String> {
     let choice = pick.choice(home);
     if home.choices.connections_invalid {
-        return Some("Check your connections with `vapor connections list`.".into());
+        return Some(format!(
+            "Check your connections with `{CHECK_CONNECTIONS}`."
+        ));
     }
     if matches!(choice.target, Target::Connection(_)) && choice.login.is_some() {
         return selected(&choice, home)
@@ -898,16 +961,42 @@ pub(crate) fn preview(pick: &Pick, home: &Home, cx: &Cx) -> Vec<Line> {
         let rows = wrap(text, cx.width.into(), 0).into_iter();
         rows.map(|row| Line::new("", vec![Piece::new(Tone::Dim, row)]))
     };
+    if home.choices.connections_invalid {
+        return about(
+            "Vapor couldn't read the connections. Check the settings in another terminal.",
+        )
+        .chain(about(CHECK_CONNECTIONS))
+        .collect();
+    }
     if let Some(c) = selected(&choice, home) {
         lines.extend(about(&format!("{} · {}", source(c), c.model)));
-        lines.extend(about(&format!("Payer · {}", c.payer)));
+        lines.extend(about(&format!("Payer label · {}", c.payer)));
+        lines.extend(about("Only the provider or gateway can confirm billing."));
+        lines.push(Line::blank());
         lines.extend(about(
-            "Pinned to this connection. Vapor won't switch logins or clients.",
+            "Vapor keeps this session on one connection. It won't switch destinations or use this one as a fallback.",
         ));
-        return lines;
+        lines.extend(about(
+            "You handle approvals. Vapor skips session summaries.",
+        ));
+    } else if needs_connection(&choice, home) {
+        lines = about(if home.choices.connections.is_empty() {
+            "That connection is gone. Choose a model or set up another connection."
+        } else if choice.connection_id().is_some() {
+            "The connection changed. Review the model and payer before choosing again."
+        } else {
+            "Choose one API or cloud connection for this session. Check its model and payer label first."
+        }).collect();
     }
     if connections_only(&choice, home) || matches!(choice.target, Target::Connection(_)) {
-        return about(&refusal(pick, home, cx).unwrap_or_default()).collect();
+        if let Some(id) = binding(&choice, home) {
+            lines.push(Line::blank());
+            lines.extend(about(&format!(
+                "This folder requires {id}. To see where the binding comes from, run this command in the folder."
+            )));
+            lines.extend(about(CHECK_FOLDER));
+        }
+        return lines;
     }
     let Target::Model(family) = choice.target else {
         lines.extend(about(
@@ -942,9 +1031,16 @@ pub(crate) fn preview(pick: &Pick, home: &Home, cx: &Cx) -> Vec<Line> {
         (None, []) if family == Family::Local => "It runs here, so it has no limit.".into(),
         (None, []) => String::new(),
         (None, [only]) => format!("Uses {only}."),
+        (None, [first, ..]) if switches_logins(home) == Some(false) => format!("Uses {first}."),
         (None, [first, then @ ..]) => format!("Uses {first} first, then {}.", then.join(", then ")),
     };
     lines.extend(about(&who));
+    if !home.choices.connections.is_empty() && family.client() != Client::OpenCode {
+        lines.extend(about(switching(home)));
+        lines.extend(about(
+            "Vapor never switches to an API or cloud connection at a limit.",
+        ));
+    }
     lines.extend(less(pick, home).iter().flat_map(|why| about(why)));
 
     let named = logins.iter().zip(&names);

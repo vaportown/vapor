@@ -50,7 +50,8 @@ const HELP: &str = "look [--width N] [--height N] [--dark | --light] [--plain] [
      [--frame N] [--state busy|view|proposal|widgets|activity|projects|team|nine|evening|answered|one|many|crowd|stopped|old-daemon|rough|morning|quiet|awake|unlocked|low]
      [--state careful|queue|needs|twenty|long-request|spoken|download|offline|prompt]
      [--state started|uncounted|voice|voice-paused|voice-asks|voice-denied|used-up|instead]
-     [--state first-run|connections|sign-in|no-rex|defaults|key|remote-control]
+     [--state first-run|sign-in|no-rex|defaults|key|remote-control]
+     [--state connections|mixed|bound|blocked]
      [--type TEXT] [--tap WORDS] [--keys \"tab right ctrl+f\"] [--point WORDS] [--svg FILE] [--overlay FILE]
 look --all FOLDER";
 
@@ -158,6 +159,17 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         ("offline", "offline", "", "", ""),
         ("board", "busy", "", "tab", ""),
         ("connections", "connections", "", "tab down", ""),
+        ("choose-connection", "connections", "", "tab", ""),
+        ("mixed", "mixed", "", "tab", ""),
+        (
+            "mixed-connection",
+            "mixed",
+            "",
+            "tab down down down down",
+            "",
+        ),
+        ("bound", "bound", "", "tab", ""),
+        ("blocked", "blocked", "", "tab", ""),
         ("used-up", "busy", "", "tab down down enter", ""),
         ("names", "busy", "", "space @ s", ""),
         ("folders", "busy", "", "space @ f o l d e r enter", ""),
@@ -184,6 +196,17 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         ("first-run", "first-run", "", "", ""),
         ("board", "busy", "", "tab", ""),
         ("connections", "connections", "", "tab down", ""),
+        ("choose-connection", "connections", "", "tab", ""),
+        ("mixed", "mixed", "", "tab", ""),
+        (
+            "mixed-connection",
+            "mixed",
+            "",
+            "tab down down down down",
+            "",
+        ),
+        ("bound", "bound", "", "tab", ""),
+        ("blocked", "blocked", "", "tab", ""),
         ("search", "busy", "", "ctrl+f l o c k", ""),
         ("tile", "busy", "", "ctrl+u right right down", ""),
         ("session", "busy", "", "", "Found the race"),
@@ -517,14 +540,14 @@ impl Shot {
     fn here(&self) -> Here {
         let (rex, found) = match self.state.as_str() {
             "no-rex" => (Rex::NotInstalled, Found::Asking),
-            "sign-in" | "connections" => (Rex::Connected, Found::SignedOut),
+            "sign-in" | "connections" | "blocked" => (Rex::Connected, Found::SignedOut),
             _ => (Rex::Connected, Found::SignedIn),
         };
         Here {
             rex,
             startup: if matches!(
                 self.state.as_str(),
-                "defaults" | "update" | "key" | "remote-control" | "connections"
+                "defaults" | "update" | "key" | "remote-control" | "connections" | "blocked"
             ) {
                 Startup::Automatic
             } else {
@@ -571,6 +594,21 @@ impl Shot {
             "quiet" | "awake" | "unlocked" | "key" | "remote-control" => (sample::quiet(), ""),
             "first-run" | "sign-in" | "no-rex" => (sample::first_run(), ""),
             "connections" => (sample::connections(), "Check the build"),
+            "mixed" | "bound" => {
+                let mut home = sample::quiet();
+                home.choices.connections = sample::connections().choices.connections;
+                if self.state == "bound" {
+                    home.choices
+                        .connection_projects
+                        .insert("/src".into(), "tools".into());
+                }
+                (home, "Check the build")
+            }
+            "blocked" => {
+                let mut home = sample::first_run();
+                home.choices.connections_invalid = true;
+                (home, "Check the build")
+            }
             "defaults" => (sample::defaults(), ""),
             "update" => {
                 let mut home = sample::busy();

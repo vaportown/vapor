@@ -160,7 +160,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "connections",
         description: "Set up local API and cloud connections",
-        subcommands: &["list", "show", "add", "remove", "bind", "unbind"],
+        subcommands: &["here", "list", "show", "add", "remove", "bind", "unbind"],
         flags: &[
             "--json",
             "--source",
