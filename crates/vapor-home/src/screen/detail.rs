@@ -100,6 +100,7 @@ impl Pending {
 #[derive(Default)]
 struct Reader {
     id: String,
+    from_feed: bool,
     page: Page,
     offset: usize,
     height: usize,
@@ -355,6 +356,7 @@ impl Screen {
         self.replies.drafts.entry(id.clone()).or_default();
         self.replies.reader = Some(Reader {
             id,
+            from_feed: self.side.feed.showing(),
             next: Some(0),
             ..Reader::default()
         });
@@ -373,6 +375,9 @@ impl Screen {
             && self.replies.drafts[&reader.id].pending.is_none()
         {
             self.replies.drafts.remove(&reader.id);
+        }
+        if reader.from_feed {
+            self.move_to(Which::Prompt);
         }
         self.keep_focus();
         self.prompt_returned = Some(Since::Pending);

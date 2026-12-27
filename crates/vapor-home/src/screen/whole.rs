@@ -3412,6 +3412,7 @@ fn session_detail_opens_here_and_keeps_the_new_session_draft() {
 
 mod columns;
 mod replies;
+mod updates;
 
 // [sessions.open] When the last tile disappears, focus stays on the reader
 // until Escape, including across a resize to a single column.
