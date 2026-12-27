@@ -2138,3 +2138,35 @@ fn idle_skips_a_draft_input_stale_version_reconnect_and_the_off_switch() {
         }
     }
 }
+
+// [screen.restart] Replay the same producer frames as the menu app.
+#[test]
+fn a_gap_in_the_shared_home_feed_reopens_once() {
+    #[derive(serde::Deserialize)]
+    struct Sample {
+        format: u32,
+        events: Vec<HomeEvent>,
+    }
+    let sample: Sample =
+        serde_json::from_str(include_str!("../../../vapor-proto/fixtures/home-feed.json")).unwrap();
+    assert_eq!(sample.format, vapor_proto::home::FORMAT);
+    let expected: [&[&str]; 5] = [&["a", "b"], &["a", "b"], &[], &[], &["c", "d"]];
+    assert_eq!(sample.events.len(), expected.len());
+    let mut stage = Stage::empty();
+    for (i, (event, needs)) in sample.events.into_iter().zip(expected).enumerate() {
+        stage.event(event, (i + 1) as u64 * 1000);
+        assert_eq!(stage.screen.home.version, [1, 2, 3, 3, 1][i]);
+        assert_eq!(
+            stage
+                .screen
+                .home
+                .needs
+                .iter()
+                .map(|n| n.id.as_str())
+                .collect::<Vec<_>>(),
+            needs
+        );
+        assert_eq!(stage.screen.missed, i == 3);
+        assert_eq!(stage.screen.effects().contains(&Effect::Reopen), i == 3);
+    }
+}

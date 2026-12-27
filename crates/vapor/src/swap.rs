@@ -29,7 +29,9 @@ mod delivery;
 mod doubt;
 mod look;
 use delivery::{RolloutValidation, TranscriptWatch};
+mod final_check;
 mod keeper;
+use final_check::{Decision, Observation, Withdrawal};
 mod mode;
 mod own_login;
 mod paid;
@@ -7764,17 +7766,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
 
                 RotationEffect::CheckOriginalBeforeStop => {
-                    let SwapCheck {
-                        mut destination,
-                        switching,
-                        replacement_ready,
-                        replacement_current,
-                        original_current,
-                        still_limited,
-                        transcript_advanced,
-                        rewritten,
-                        agy_changed,
-                    } = before.check(
+                    let mut report = match before.check(
                         active,
                         pending_pty.as_mut(),
                         host_out,
@@ -7782,70 +7774,51 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         &evidence,
                         rotation.watermark(),
                         staged.as_ref().filter(|_| !launch_only),
-                    )?;
-                    // Recovery or a person's input takes priority over trying another
-                    // harness. Otherwise retire only this unavailable replacement.
-                    let replacement_missing = still_limited
-                        && !transcript_advanced
-                        && !(switching && replacement_ready && replacement_current);
-                    // Either client can print while Vapor looks at it, for example a title or
-                    // a line about a helper. Then the look proves nothing, so look again
-                    // outside the lock. A client that prints without end gets eight looks.
-                    if switching
-                        && (!original_current || replacement_missing && replacement_ready)
-                        && looks_again < 8
-                    {
-                        drop(destination);
-                        looks_again += 1;
-                        let delay = Duration::from_millis(5 * looks_again);
-                        if original_current {
-                            std::thread::sleep(delay);
-                        } else {
-                            // A workflow can report again while we draw its last update.
-                            // Drain the burst between looks without holding the input lock.
-                            active.pump(host_out, false, delay, |_| false)?;
+                        looks_again,
+                    )? {
+                        Decision::ObserveAgain { delay, drain } => {
+                            looks_again += 1;
+                            if drain {
+                                active.pump(host_out, false, delay, |_| false)?;
+                            } else {
+                                std::thread::sleep(delay);
+                            }
+                            queue.push_front(RotationEffect::CheckOriginalBeforeStop);
+                            continue;
                         }
-                        queue.push_front(RotationEffect::CheckOriginalBeforeStop);
-                        continue;
-                    }
-                    if replacement_missing {
-                        drop(destination);
-                        if switching && let Some(rep) = pending_pty.as_ref() {
-                            self.note_miss(rep.account.label.clone(), SwitchMiss::DidNotStart);
+                        Decision::Discard { record_miss } => {
+                            if record_miss && let Some(rep) = pending_pty.as_ref() {
+                                self.note_miss(rep.account.label.clone(), SwitchMiss::DidNotStart);
+                            }
+                            let (next, _) = rotation.step(RotationInput::ReplacementTimedOut {
+                                now_secs: now_secs(),
+                            });
+                            queue.extend(next);
+                            continue;
                         }
-                        let (next, _) = rotation.step(RotationInput::ReplacementTimedOut {
-                            now_secs: now_secs(),
-                        });
-                        queue.extend(next);
-                        continue;
-                    }
-                    let (next, _) = rotation.step(RotationInput::OriginalCheckResult {
-                        now_secs: now_secs(),
-                        still_limited,
-                        transcript_advanced,
-                        quota_renewed: false,
-                    });
+                        Decision::Report(report) => report,
+                    };
+                    let (next, _) = rotation.step(report.input(now_secs()));
                     if next
                         .iter()
                         .any(|effect| matches!(effect, RotationEffect::CommitInPlaceSwap { .. }))
                     {
                         retargeted_at = Some(Instant::now());
                         if let Some(replacement) = pending_pty.as_ref() {
-                            *destination = Arc::clone(&replacement.writer);
+                            *report.destination = Arc::clone(&replacement.writer);
                         }
                     } else {
                         outcome = WalkOutcome::Withdrawn;
-                        if rewritten && still_limited {
-                            self.note_miss(String::new(), SwitchMiss::Changed);
-                            delivered = SwitchDelivery::Changed;
-                        } else if (transcript_advanced
-                            && active.provider != ProviderKind::Antigravity)
-                            || (still_limited && agy_changed)
-                        {
-                            delivered = SwitchDelivery::RecheckLog;
+                        match report.withdrawal {
+                            Withdrawal::Changed => {
+                                self.note_miss(String::new(), SwitchMiss::Changed);
+                                delivered = SwitchDelivery::Changed;
+                            }
+                            Withdrawal::RecheckLog => delivered = SwitchDelivery::RecheckLog,
+                            Withdrawal::Keep => {}
                         }
                     }
-                    drop(destination);
+                    drop(report.destination);
                     queue.extend(next);
                 }
 
@@ -10017,20 +9990,6 @@ struct BeforeSwap {
     agy_id: Option<String>,
 }
 
-/// Keep the keys locked from the last input check until the caller commits or withdraws.
-struct SwapCheck<'a> {
-    destination: std::sync::MutexGuard<'a, SharedPtyWriter>,
-    switching: bool,
-    replacement_ready: bool,
-    replacement_current: bool,
-    /// The original printed nothing during this look, and its last frame is whole.
-    original_current: bool,
-    still_limited: bool,
-    transcript_advanced: bool,
-    rewritten: bool,
-    agy_changed: bool,
-}
-
 impl BeforeSwap {
     fn new(active: &LivePty) -> Self {
         Self {
@@ -10053,7 +10012,8 @@ impl BeforeSwap {
         evidence: &WalkEvidence<'_>,
         watermark: Option<&vapor_proto::TranscriptWatermark>,
         staged: Option<&HandoffBundle>,
-    ) -> Result<SwapCheck<'a>, String> {
+        retries: u64,
+    ) -> Result<Decision<std::sync::MutexGuard<'a, SharedPtyWriter>>, String> {
         // The private client can ask about terminal capabilities.
         // Finish that exchange before sampling the original's
         // transcript, pending screen output and watermark.
@@ -10183,8 +10143,7 @@ impl BeforeSwap {
             && router.input_current(evidence.input_at_detection);
         let original_current = active.eof_seen
             || (caught_up && active.screen.frame_complete() && active.output_current());
-        Ok(SwapCheck {
-            destination,
+        Ok(Observation {
             switching,
             replacement_ready,
             replacement_current,
@@ -10193,7 +10152,8 @@ impl BeforeSwap {
             transcript_advanced,
             rewritten,
             agy_changed: agy_writer_appeared || agy_changed,
-        })
+        }
+        .decide(destination, active.provider, retries))
     }
 }
 

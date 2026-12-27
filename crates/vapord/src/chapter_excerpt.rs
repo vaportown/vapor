@@ -5,7 +5,7 @@
 //! indexed group against the protected native source. Never decode prompts,
 //! request inference, or write the reply into the task or the history index.
 
-use super::{DaemonState, Path, Turn, pipe, redact};
+use super::{DaemonState, Path, Turn, redact};
 use crate::trail::revisions::verify_turn;
 use serde::Deserialize;
 use serde_json::json;
@@ -123,11 +123,8 @@ pub(super) async fn read(
     latest: &Turn,
 ) -> Option<Candidate> {
     let selection = json!({"session_id":sid,"exchange_id":latest.exchange_id});
-    let body = serde_json::to_vec(&selection).ok()?;
-    let mut cmd = tokio::process::Command::new(bin);
-    cmd.arg("summary-input");
-    let bytes = pipe(cmd, Some(&body), 512 * 1024).await?;
-    let selected: Reply = serde_json::from_slice(&bytes).ok()?;
+    let selected: Reply =
+        crate::trail::revisions::summary_input(bin, &selection, 512 * 1024).await?;
     let (revision, full) = selected.selected(sid, latest)?;
     Some(Candidate {
         turn: Turn {

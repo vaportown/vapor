@@ -277,7 +277,7 @@ mod tests {
             .unwrap();
         db.field_write(
             "app",
-            None,
+            crate::field::Author::Person,
             &Draft {
                 topic: "retry".into(),
                 text: "Wait.".into(),

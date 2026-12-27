@@ -19,6 +19,7 @@ use vapor_proto::{
     TaskState,
     field::{Action, Board, Citation, PAGE, Query, Request, chapter_id},
 };
+use vapor_store::field::Author;
 
 pub(crate) async fn handle(
     State(state): State<DaemonState>,
@@ -40,8 +41,13 @@ pub(crate) async fn handle(
                 "Vapor could not find the project folder.".into(),
             ));
         };
-        answer(&state, &project, session.as_deref(), request.action)
-            .map_err(|message| (StatusCode::CONFLICT, message))
+        answer(
+            &state,
+            &project,
+            session.as_deref().map_or(Author::Person, Author::Session),
+            request.action,
+        )
+        .map_err(|message| (StatusCode::CONFLICT, message))
     })
     .await;
     match result {
@@ -147,7 +153,7 @@ fn caller(
 fn answer(
     state: &DaemonState,
     project: &str,
-    session: Option<&str>,
+    author: Author<'_>,
     action: Action,
 ) -> Result<Board, String> {
     let db = state
@@ -195,7 +201,7 @@ fn answer(
                     return Err("That chapter changed or is unavailable. Search again with vapor field find.".into());
                 }
             }
-            let entry = db.field_write(project, session, &draft, now)?;
+            let entry = db.field_write(project, author, &draft, now)?;
             if draft.kind == vapor_proto::field::Kind::Decision {
                 state
                     .mission_memory()
@@ -203,7 +209,7 @@ fn answer(
             }
             entry
         }
-        Action::Done(id) => db.field_done(project, session, id, now)?,
+        Action::Done(id) => db.field_done(project, author, id, now)?,
     };
     Ok(Board {
         entries: vec![entry],

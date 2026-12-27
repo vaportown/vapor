@@ -339,6 +339,68 @@ mod tests {
         }
     }
 
+    // [sessions.open] The paired editor sends only the public fields. The host adds
+    // the reviewed target before writing. Neither send gets its first response.
+    #[test]
+    fn paired_queue_and_steer_recover_after_both_replies_are_lost() {
+        use serde_json::{Value, json};
+        let example: Value =
+            serde_json::from_str(include_str!("../../vapor-proto/fixtures/paired-input.json"))
+                .unwrap();
+        let request = |name: &str| -> SendInput {
+            let mut body = example[name]["send"].clone();
+            body["target"] = json!(input().target);
+            serde_json::from_value(body).unwrap()
+        };
+        let queue = request("queue");
+        let steer = request("steer");
+        let dir = crate::TestDir::new("paired-input");
+        let path = dir.join("vapor.db");
+        {
+            let db = VaporStore::open(&path, "host").unwrap();
+            db.queue_input(&queue, 10).unwrap();
+            assert!(db.reserve_steer(&steer, true, 10).unwrap().1);
+        }
+        let db = VaporStore::open(&path, "host").unwrap();
+        let status = |send: &SendInput, now| {
+            let key = InputKey {
+                subject: send.target.subject.clone(),
+                request_id: send.request_id.clone(),
+            };
+            db.input_status(&key, now, false).unwrap()
+        };
+        let queued = status(&queue, 11);
+        let steering = status(&steer, 11);
+        assert_eq!(json!(queued), example["queue"]["recovered"]);
+        assert_eq!(json!(steering), example["steer"]["recovered"]);
+        assert_eq!(db.queue_input(&queue, 12).unwrap(), queued);
+        assert_eq!(
+            db.reserve_steer(&steer, true, 12).unwrap(),
+            (steering, false)
+        );
+
+        let mut edited = queue.clone();
+        edited.text = edited.text.replace("  ", " ");
+        assert_eq!(db.queue_input(&edited, 12), Err(Refusal::Conflict));
+        let mut changed = steer.clone();
+        changed.timing = Timing::Queue;
+        changed.steer_turn = None;
+        assert_eq!(db.queue_input(&changed, 12), Err(Refusal::Conflict));
+        let claim = || db.claim_input(&queue.target, &receiver(), 13).unwrap();
+        let only = claim().unwrap();
+        assert_eq!(only.request_id, queue.request_id);
+        assert_eq!(only.text, queue.text);
+        assert!(claim().is_none());
+        for (name, send) in [("steer", &steer), ("queue", &queue)] {
+            let done = SettleInput {
+                request_id: send.request_id.clone(),
+                observation: WrapperObservation::Submitted,
+            };
+            db.settle_input(&send.target, &done).unwrap();
+            assert_eq!(json!(status(send, 14)), example[name]["confirmed"]);
+        }
+    }
+
     #[test]
     fn steering_never_enters_the_queue_and_cannot_replay() {
         let db = VaporStore::open_in_memory("host").unwrap();

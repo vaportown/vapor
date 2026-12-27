@@ -49,16 +49,54 @@ pub(crate) async fn verify(bin: &Path, sid: &str, rows: &[SourceRevision]) -> bo
 pub(crate) async fn verify_turn(bin: &Path, sid: &str, exchange: &str, revision: &str) -> bool {
     let query = json!({"session_id":sid,"exchange_id":exchange,
         "expected_revision":revision});
-    let Ok(body) = serde_json::to_vec(&query) else {
-        return false;
-    };
+    summary_input::<serde_json::Value>(bin, &query, 1024)
+        .await
+        .is_some_and(|r| r["action"] == "verified" && r["revision"] == revision)
+}
+
+pub(crate) async fn summary_input<T: serde::de::DeserializeOwned>(
+    bin: &Path,
+    selection: &serde_json::Value,
+    limit: u64,
+) -> Option<T> {
+    let data = serde_json::to_vec(selection).ok()?;
     let mut cmd = tokio::process::Command::new(bin);
     cmd.arg("summary-input");
-    let Some(reply) = pipe(cmd, Some(&body), 1024).await else {
-        return false;
+    serde_json::from_slice(&pipe(cmd, Some(&data), limit).await?).ok()
+}
+
+pub(crate) enum Chapters<'a> {
+    Completion,
+    Activity {
+        digests: Option<&'a [u8]>,
+        expand: Option<u32>,
+    },
+}
+
+pub(crate) async fn chapters(
+    bin: &Path,
+    sid: &str,
+    request: Chapters<'_>,
+    limit: u64,
+) -> Option<Vec<u8>> {
+    let mut cmd = tokio::process::Command::new(bin);
+    cmd.args(["chapters", "--from-session", sid]);
+    let input = match request {
+        Chapters::Completion => {
+            cmd.arg("--completion-only");
+            None
+        }
+        Chapters::Activity { digests, expand } => {
+            if digests.is_some() {
+                cmd.arg("--verify-digests");
+            }
+            if let Some(n) = expand {
+                cmd.args(["--expand", &n.to_string()]);
+            }
+            digests
+        }
     };
-    serde_json::from_slice::<serde_json::Value>(&reply)
-        .is_ok_and(|r| r["action"] == "verified" && r["revision"] == revision)
+    pipe(cmd, input, limit).await
 }
 
 pub(crate) async fn pipe(

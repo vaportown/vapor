@@ -128,17 +128,7 @@ pub fn parse(args: &[String]) -> Result<(Action, bool), String> {
     let file = options.remove("--file").map(str::to_owned);
     let source = options.remove("--source").map(str::to_owned);
     let action = match words.as_slice() {
-        ["ask", words] if source.is_none() => {
-            let q = Query {
-                suggest: true,
-                words: (*words).into(),
-                kind: Some(Kind::Decision),
-                file,
-                ..Query::default()
-            };
-            q.check()?;
-            Action::Read(q)
-        }
+        ["ask", words] if source.is_none() => Action::Read(Query::ask((*words).into(), file)?),
         [] | ["find"] | ["find", _] => {
             let kind = match options.remove("--kind") {
                 Some("note") => Some(Kind::Note),
@@ -156,13 +146,10 @@ pub fn parse(args: &[String]) -> Result<(Action, bool), String> {
                 None => 0,
             };
             let q = Query {
-                file,
                 source,
                 kind,
                 page,
-                suggest: false,
                 chapters: !words.is_empty(),
-                words: words.get(1).copied().unwrap_or_default().to_owned(),
                 topic: options.remove("--topic").map(str::to_owned),
                 session: options.remove("--session").map(str::to_owned),
                 history: options.remove("--history").is_some(),
@@ -172,6 +159,7 @@ pub fn parse(args: &[String]) -> Result<(Action, bool), String> {
                     .transpose()?
                     .unwrap_or(0),
                 until: options.remove("--until").map(time).transpose()?,
+                ..Query::find(words.get(1).copied().unwrap_or_default().to_owned(), file)
             };
             q.check()?;
             Action::Read(q)
