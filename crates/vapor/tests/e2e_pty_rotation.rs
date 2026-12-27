@@ -4146,7 +4146,9 @@ perl -0777 -e '
         fs::write(dir.join("idle.frame"), samples::CLAUDE_IDLE).unwrap();
         fs::write(dir.join("draft.frame"), draft).unwrap();
         fs::write(dir.join("working.frame"), samples::CLAUDE_WORKING).unwrap();
-        write_executable_script(
+        // Pass the script as input to Perl. Launching a freshly written
+        // executable here can outlast the original client's watchdog.
+        fs::write(
             &ready,
             r#"#!/usr/bin/env perl
 use strict;
@@ -4186,7 +4188,8 @@ exit 2 unless defined($ack) && $ack eq "committed\n";
 exit 5 if IO::Select->new(\*STDIN)->can_read(0.04);
 print "\033[2J\033[HRECEIVED_HANDOFF: $handoff\r\n";
 "#,
-        );
+        )
+        .unwrap();
 
         let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().as_ref());
         config.session_id = SessionId("e2e-stuck-1".to_string());
@@ -4215,7 +4218,11 @@ print "\033[2J\033[HRECEIVED_HANDOFF: $handoff\r\n";
                 spec.program = match account.id.0.as_str() {
                     "claude:a" => scripts[0].clone(),
                     "claude:b" => scripts[1].clone(),
-                    "claude:c" => scripts[2].clone(),
+                    "claude:c" => {
+                        spec.argv.insert(0, scripts[2].clone());
+                        spec.argv.insert(0, "perl".into());
+                        "/usr/bin/env".into()
+                    }
                     other => panic!("unexpected account {other}"),
                 };
                 spec
