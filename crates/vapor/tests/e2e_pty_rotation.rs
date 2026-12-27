@@ -7694,6 +7694,130 @@ dd bs=1 count={size} of=$name-words 2>/dev/null
         );
     }
 
+    // [sessions.open] The first Enter fell into the paste. Keep the next
+    // redraw open past the retry time, then restore the complete draft.
+    fn check_inbox_redraw(provider: ProviderKind, synchronized: bool) {
+        let dir = unique_temp_dir("inbox-repaint");
+        let (idle, mark, working) = match provider {
+            ProviderKind::Claude => (samples::CLAUDE_IDLE, "❯ ", samples::CLAUDE_WORKING),
+            ProviderKind::Codex => (
+                samples::CODEX_IDLE,
+                "› Ask Codex to do anything",
+                samples::CODEX_WORKING,
+            ),
+            ProviderKind::Antigravity => {
+                (samples::ANTIGRAVITY_IDLE, ">", samples::ANTIGRAVITY_WORKING)
+            }
+        };
+        let message = InboxMessage::simple(INBOX_E2E_ID, "Check the build. Read the log.");
+        let draft = idle.replace(
+            mark,
+            &format!(
+                "{} Vapor: Check the build.\r\n  Read the log.",
+                mark.chars().next().unwrap()
+            ),
+        );
+        let script = format!(
+            "#!/bin/sh\n\
+             {WATCHDOG}\n\
+             stty raw -echo min 0 time 40\n\
+             cat '{idle}'\n\
+             {READ_TEXT}\n\
+             [ \"$text\" = 'Vapor: Check the build. Read the log.' ] || exit 2\n\
+             cat '{draft}'\n\
+             {READ_ENTER}\n\
+             printf '{begin}\\033[2J\\033[H'\n\
+             stty raw -echo min 0 time 10\n\
+             {READ_TEXT}\n\
+             test -z \"$text\" || exit 3\n\
+             cat '{draft}'\n\
+             printf '{end}'\n\
+             {READ_ENTER}\n\
+             cat '{working}'\n\
+             {READ_TEXT}\n\
+             test -z \"$text\"\n",
+            begin = if synchronized { "\\033[?2026h" } else { "" },
+            end = if synchronized { "\\033[?2026l" } else { "" },
+            idle = frame_file(&dir, "idle", idle),
+            draft = frame_file(&dir, "draft", &draft),
+            working = frame_file(&dir, "working", working),
+        );
+        let (_, settled) = run_inbox_message(
+            &dir,
+            &script,
+            (provider, None),
+            80,
+            Duration::from_millis(60),
+            message,
+            None,
+        );
+        assert_eq!(
+            settled,
+            vec![(INBOX_E2E_ID.to_owned(), InboxSettle::SENT); 2]
+        );
+    }
+
+    fn real_pty_inbox_waits_through_claude_redraw() {
+        check_inbox_redraw(ProviderKind::Claude, true);
+    }
+
+    fn real_pty_inbox_waits_through_codex_redraw() {
+        check_inbox_redraw(ProviderKind::Codex, true);
+    }
+
+    fn real_pty_inbox_waits_through_antigravity_redraw() {
+        check_inbox_redraw(ProviderKind::Antigravity, true);
+    }
+
+    fn real_pty_inbox_waits_through_an_erase_without_synchronized_output() {
+        check_inbox_redraw(ProviderKind::Claude, false);
+    }
+
+    // A new client layout can hide the entire editor from the reader.
+    // No key should go there. The person must hear that delivery stopped.
+    fn real_pty_inbox_reports_a_draft_it_cannot_verify() {
+        let dir = unique_temp_dir("inbox-unknown");
+        let frames = inbox_frames(&dir);
+        let script = format!(
+            "#!/bin/sh\n\
+             {WATCHDOG}\n\
+             stty raw -echo min 0 time 40\n\
+             cat '{idle}'\n\
+             {READ_TEXT}\n\
+             [ \"$text\" = 'Vapor: Check the build.' ] || exit 2\n\
+             printf '\\033[2J\\033[HNew editor | %s' \"$text\"\n\
+             stty raw -echo min 0 time 17\n\
+             {READ_TEXT}\n\
+             test -z \"$text\" || exit 3\n\
+             cat '{idle}'\n\
+             {READ_TEXT}\n\
+             test -z \"$text\"\n",
+            idle = frames.idle,
+        );
+        let (_, settled, events) = run_inbox_events(
+            &dir,
+            &script,
+            (ProviderKind::Claude, None),
+            80,
+            Duration::from_millis(60),
+            InboxMessage::simple(INBOX_E2E_ID, "Check the build."),
+            None,
+        );
+        assert_eq!(
+            settled,
+            vec![(INBOX_E2E_ID.to_owned(), InboxSettle::LEFT_IN_EDITOR); 2]
+        );
+        let mut statuses = events.iter().filter_map(|event| match event {
+            PoolEvent::SessionStatus { attention, .. } => Some(attention.as_ref()),
+            _ => None,
+        });
+        assert!(
+            statuses.any(|why| why.is_some_and(|why| why.message.contains("Review the draft"))),
+            "{events:?}"
+        );
+        assert_eq!(statuses.next(), Some(None));
+    }
+
     /// The sender hears that the message was left in the editor. The session says it, too.
     fn real_pty_a_message_that_stays_in_the_editor_asks_for_the_person() {
         let dir = unique_temp_dir("inbox-left");
@@ -18132,6 +18256,11 @@ exec perl -e '
         real_pty_skips_an_empty_editor_that_reports_a_turn_in_progress,
         real_pty_rotation_sends_the_handoff_with_an_enter_of_its_own,
         real_pty_inbox_presses_enter_again_when_the_client_swallowed_the_first,
+        real_pty_inbox_waits_through_claude_redraw,
+        real_pty_inbox_waits_through_codex_redraw,
+        real_pty_inbox_waits_through_antigravity_redraw,
+        real_pty_inbox_waits_through_an_erase_without_synchronized_output,
+        real_pty_inbox_reports_a_draft_it_cannot_verify,
         real_pty_a_message_that_stays_in_the_editor_asks_for_the_person,
         real_pty_mission_prompt_gets_one_enter_across_a_lost_redraw,
         real_pty_rotation_leaves_a_new_question_alone_before_first_enter,
