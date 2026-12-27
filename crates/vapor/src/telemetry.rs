@@ -39,7 +39,7 @@ const CODEX_DOCTOR: &str = "doctor codex";
 fn passive(command: &str) -> bool {
     matches!(
         command,
-        "telemetry" | "shepherd" | TRAIL_WAIT_REPORT | CODEX_DOCTOR
+        "telemetry" | "shepherd" | "version" | TRAIL_WAIT_REPORT | CODEX_DOCTOR
     )
 }
 
@@ -333,5 +333,8 @@ mod tests {
         assert_eq!(name(&["claude", "--resume", "abc"]), "claude");
         assert_eq!(name(&["/Users/me/some/path"]), "unknown");
         assert_eq!(name(&["--version"]), "version");
+        assert!(passive(name(&["--version"])));
+        assert!(passive(name(&["-V"])));
+        assert!(passive(name(&["version"])));
     }
 }

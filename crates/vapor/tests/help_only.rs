@@ -243,6 +243,23 @@ async fn every_command_prints_its_help_and_does_nothing_else() {
 }
 
 #[tokio::test]
+async fn vapor_prints_its_own_version_and_does_nothing_else() {
+    let expected = format!("vapor {}\n", env!("CARGO_PKG_VERSION"));
+    for ran in run_all(["--version", "-V", "version"].map(String::from)).await {
+        assert_eq!(ran.exit(), Some(0), "vapor {}: {:?}", ran.typed, ran.output);
+        assert_eq!(ran.said(), expected, "vapor {}", ran.typed);
+        assert!(ran.complained().is_empty(), "vapor {}", ran.typed);
+        assert!(
+            ran.touched_nothing(),
+            "vapor {}: asked={} left={:?}",
+            ran.typed,
+            ran.asked,
+            ran.left
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_client_prints_its_own_help_and_version() {
     let expected = [
         ("claude --help", "claude --help"),
