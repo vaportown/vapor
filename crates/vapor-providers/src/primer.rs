@@ -304,6 +304,8 @@ mod tests {
         assert!(words <= 110, "primer has {words} words");
         assert!(!PRIMER.contains('\u{2014}'), "no em dashes");
         assert!(PRIMER.contains("vapor guide"));
+        assert!(PRIMER.contains("vapor mission create"));
+        assert!(PRIMER.contains("vapor monitor"));
         assert_eq!(PRIMER.matches("`vapor work`").count(), 1);
         assert!(PRIMER.contains("vapor field find --file PATH"));
         assert!(PRIMER.contains("vapor land --no-merge"));
