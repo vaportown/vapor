@@ -71,7 +71,7 @@ impl Job<'_> {
             "session_id": sid, "exchange_id": next_id,
             "metadata_only": true, "terminal_status": true,
         });
-        let next = trail(&self.path, "summary-input", &request)
+        let next = revisions::summary_input::<Value>(&self.path, &request, 512 * 1024)
             .await
             .ok_or(automatic::QUOTE_EXCEEDED)?;
         if !waiting(
@@ -105,7 +105,7 @@ impl Job<'_> {
                     &grant,
                     (generation, previous),
                     DaemonState::now_secs(),
-                    || db.commit_digest(&host, &record, generation, previous, text),
+                    || db.try_commit_digest(&host, &record, generation, previous, text),
                 )?
                 .unwrap_or(Ok(DigestCommit::Withheld))
         })

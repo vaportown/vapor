@@ -203,3 +203,175 @@ fn a_folders_name_is_printed_as_text_in_its_own_row() {
         printed(refuses, refused);
     }
 }
+
+#[test]
+fn monitor_reads_authenticate_with_local_token_or_session_token_without_auth_env() {
+    let home = tempfile::tempdir().unwrap();
+    let token_dir = home.path().join(".local/share/vapor");
+    std::fs::create_dir_all(&token_dir).unwrap();
+    std::fs::write(token_dir.join("local-token"), "person-local-secret\n").unwrap();
+    let session_tok = format!("vapor-session-{}.{}", "a".repeat(16), "b".repeat(64));
+
+    let sample = json!({
+        "id": "mon-1",
+        "session_id": "vapor-1-100",
+        "target": {"kind": "timer"},
+        "phase": "active",
+        "label": FOLDER,
+        "prompt": "Check release.",
+        "interval_secs": 300,
+        "checks_fired": 0,
+        "max_checks": 5,
+        "created_at_secs": 100,
+        "updated_at_secs": 100,
+        "next_check_at_secs": 400,
+        "expires_at_secs": 10000,
+        "consecutive_errors": 0
+    });
+    let list_json = serde_json::to_string(&json!([sample])).unwrap();
+    let one_json = serde_json::to_string(&sample).unwrap();
+
+    let expected_person = "Bearer person-local-secret".to_owned();
+    let expected_session = format!("Bearer {session_tok}");
+    let server = stand_in::serve(move |asked| {
+        let auth = asked.auth.as_deref().unwrap_or("");
+        if auth != expected_person && auth != expected_session {
+            asked.answer(401, "missing or wrong bearer token");
+            return;
+        }
+        if asked.what.starts_with("GET /v1/monitors/mon-1") {
+            asked.answer(200, &one_json);
+        } else if asked.what.starts_with("GET /v1/monitors") {
+            asked.answer(200, &list_json);
+        } else {
+            asked.answer(404, "not found");
+        }
+    });
+
+    // Person outside a session (VAPOR_AUTH_TOKEN unset) authenticates with local-token file.
+    for args in [&["monitor", "ls"][..], &["monitor", "show", "mon-1"][..]] {
+        let out = Command::new(env!("CARGO_BIN_EXE_vapor"))
+            .args(args)
+            .env_clear()
+            .env("HOME", home.path())
+            .env("VAPOR_DAEMON_URL", format!("http://{server}"))
+            .current_dir(home.path())
+            .output()
+            .unwrap();
+        let said = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+        assert!(out.status.success(), "{args:?}: {said}");
+        assert!(said.contains("api") && said.contains("end"), "{said:?}");
+        assert!(!said.contains('\u{202e}'), "{said:?}");
+    }
+
+    // Wrapped session (VAPOR_AUTH_TOKEN unset) authenticates with its session token.
+    for args in [&["monitor", "ls"][..], &["monitor", "show", "mon-1"][..]] {
+        let out = Command::new(env!("CARGO_BIN_EXE_vapor"))
+            .args(args)
+            .env_clear()
+            .env("HOME", home.path())
+            .env("VAPOR_DAEMON_URL", format!("http://{server}"))
+            .env("VAPOR_SESSION_ID", "vapor-1-100")
+            .env("VAPOR_SESSION_TOKEN", &session_tok)
+            .current_dir(home.path())
+            .output()
+            .unwrap();
+        let said = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+        assert!(out.status.success(), "{args:?}: {said}");
+        assert!(said.contains("mon-1"), "{said:?}");
+    }
+}
+
+// [work.request]
+#[test]
+fn work_uses_the_callers_credential_and_only_expands_the_record_on_request() {
+    use std::sync::mpsc;
+    let home = tempfile::tempdir().unwrap();
+    let head = "a".repeat(40);
+    let reply = json!({"items":[{
+        "card":{"id":8,"owner":{"mission":"m"},"title":"Retry once",
+                "status":"Review needed","next":"Test the delay"},
+        "record":{"id":8,"key":"retry","revision":4,"created":10,"updated":12,
+                  "origin":{"session":"author"},"owner":{"mission":"m"},"project":"",
+                  "title":"Retry once","next":"Test the delay","dependencies":[],"checks":[],
+                  "target":{"head":head,"reviewer":"task-2","author":"author","review":null,
+                            "url":"https://github.com/example/demo/pull/8"},"cancelled":false},
+        "blockers":["Review needed","CI pending"],
+        "history":[{"at":12,"actor":"author","revision":4,"edit":{"progress":{"next":"Test the delay"}}}]
+    }]});
+    let mut review = reply.clone();
+    let item = &mut review["items"][0];
+    item["record"]["key"] = json!("");
+    item["record"]["origin"] = json!({"mission":"m"});
+    item["record"]["next"] = json!("Review the commit");
+    item["card"]["next"] = json!("Review the commit");
+    item["blockers"] = json!(["Review needed"]);
+    item["history"] = json!([]);
+    let (tx, rx) = mpsc::channel();
+    let server = stand_in::serve(move |asked| {
+        let body: Value = serde_json::from_slice(&asked.body).unwrap();
+        let auth = match asked.auth.as_deref() {
+            Some("Bearer fixture-session") => "session",
+            Some("Bearer fixture-local") => "person",
+            _ => "unexpected",
+        };
+        tx.send((asked.what.clone(), auth, body.clone())).unwrap();
+        if body["action"].get("change").is_some() {
+            asked.answer(409, r#"{"error":"Read revision 5 before editing"}"#);
+        } else if auth == "session" {
+            asked.answer(200, &review.to_string());
+        } else {
+            asked.answer(200, &reply.to_string());
+        }
+    });
+    let run = |session: bool, args: &[&str], ok: bool, action: Value| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_vapor"));
+        cmd.env_clear()
+            .env("HOME", home.path())
+            .env("DO_NOT_TRACK", "1")
+            .env("VAPOR_DAEMON_URL", format!("http://{server}"))
+            .env("VAPOR_AUTH_TOKEN", "fixture-local")
+            .current_dir(home.path());
+        if session {
+            cmd.env("VAPOR_SESSION_CREDENTIAL", "fixture-session");
+        }
+        let out = cmd.arg("work").args(args).output().unwrap();
+        assert_eq!(out.status.success(), ok);
+        let (route, auth, body) = rx.try_recv().unwrap();
+        assert_eq!(route, "POST /v1/work");
+        assert_eq!(auth, if session { "session" } else { "person" });
+        assert_eq!(body, json!({"owner":null,"action":action}));
+        assert!(rx.try_recv().is_err());
+        let text = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+        assert!(!text.contains("fixture-"));
+        text
+    };
+    let list = run(false, &[], true, json!("list"));
+    assert!(
+        list.contains("8  rev 4")
+            && list.contains("Review needed")
+            && list.contains("Test the delay")
+    );
+    assert!(!list.contains("CI pending") && !list.contains(&head));
+    let shown = run(false, &["show", "8"], true, json!({"show":{"id":8}}));
+    assert!(shown.contains(&head) && shown.contains("task-2") && shown.contains("CI pending"));
+    assert!(shown.contains("History") && shown.contains("progress"));
+    let assigned = run(true, &["show", "8"], true, json!({"show":{"id":8}}));
+    assert!(assigned.contains(&format!("vapor work review 8 4 {head}")));
+    assert!(!assigned.contains("History") && !assigned.contains("Test the delay"));
+    let full = run(
+        false,
+        &["show", "8", "--json"],
+        true,
+        json!({"show":{"id":8}}),
+    );
+    let report: Value = serde_json::from_str(&full).unwrap();
+    assert_eq!(report["items"][0]["history"][0]["revision"], 4);
+    let refused = run(
+        true,
+        &["review", "8", "4", &head, "changes", "Duplicate"],
+        false,
+        json!({"change":{"id":8,"revision":4,"edit":{"review":{"head":head,"pass":false,"finding":"Duplicate"}}}}),
+    );
+    assert!(refused.contains("revision 5"));
+}

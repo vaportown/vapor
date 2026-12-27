@@ -10,7 +10,11 @@ use vapor_core::RoutingPolicy;
 use vapor_proto::{AccountRecord, AcquireLeaseRequest, Lease, ModelTier, ProviderKind};
 
 fn change(what: Changing, since: Secs) -> Change {
-    Change { what, since }
+    Change {
+        what,
+        since,
+        switching: None,
+    }
 }
 
 fn to(login: &str) -> Changing {
@@ -215,4 +219,124 @@ fn a_change_stands_for_a_second_and_ends_with_the_next_work() {
     let says = Some(Live::Changing(Changing::Compacting));
     assert_eq!(compacts.live(None, 1_600), says);
     assert_eq!(compacts.live(Some(&does(1_605)), 1_610), None);
+}
+
+#[test]
+fn switching_headline_shows_immediately_and_transitions_smoothly_across_candidates() {
+    let mut a = Bench::new();
+    let start = a.now - 10;
+    let first = a.takes("claude:1", 100);
+    a.put(|row| {
+        row.state = TaskState::Working;
+        row.headline = vapor_proto::SWITCHING_LOGIN.into();
+        row.updated_at_secs = start;
+    });
+
+    // Switching shows immediately at clock == since, with zero dwell.
+    let switching = a.read().expect("switching headline must yield a Change");
+    assert_eq!(
+        switching.live(None, start),
+        Some(Live::Changing(Changing::Switching))
+    );
+    // Even a long multi-candidate walk stays visible past LONGEST until cleared.
+    assert_eq!(
+        switching.live(None, start + LONGEST + 60),
+        Some(Live::Changing(Changing::Switching))
+    );
+
+    // Acquiring candidate 1 shows Switching during its 2-second dwell, then Login("claude:2"),
+    // never dropping to None.
+    let cand1_since = a.now - 5;
+    let cand1 = a.takes("claude:2", 5);
+    let trying1 = a.read().expect("candidate 1 must yield a Change");
+    assert_eq!(
+        trying1.live(None, cand1_since),
+        Some(Live::Changing(Changing::Switching))
+    );
+    assert_eq!(
+        trying1.live(None, cand1_since + 1),
+        Some(Live::Changing(Changing::Switching))
+    );
+    assert_eq!(
+        trying1.live(None, cand1_since + 2),
+        Some(Live::Changing(to("claude:2")))
+    );
+
+    // Releasing candidate 1 falls back immediately to Switching with zero blank gap.
+    a.leaves(&cand1);
+    let between = a
+        .read()
+        .expect("releasing candidate 1 must keep Switching active");
+    assert_eq!(
+        between.live(None, cand1_since + 3),
+        Some(Live::Changing(Changing::Switching))
+    );
+
+    // Acquiring candidate 2 keeps Switching during dwell, then shows Login("claude:3").
+    let cand2_since = a.now - 1;
+    let cand2 = a.takes("claude:3", 1);
+    let trying2 = a.read().expect("candidate 2 must yield a Change");
+    assert_eq!(
+        trying2.live(None, cand2_since),
+        Some(Live::Changing(Changing::Switching))
+    );
+    assert_eq!(
+        trying2.live(None, cand2_since + 1),
+        Some(Live::Changing(Changing::Switching))
+    );
+    assert_eq!(
+        trying2.live(None, cand2_since + 2),
+        Some(Live::Changing(to("claude:3")))
+    );
+
+    // Legacy "Switching harness: ..." headline also maps to Switching.
+    a.leaves(&cand2);
+    a.put(|row| {
+        row.headline = "Switching harness: Claude usage limit reached".into();
+        row.updated_at_secs = cand2_since + 4;
+    });
+    let legacy = a.read().expect("Switching harness headline must map");
+    assert_eq!(
+        legacy.live(None, cand2_since + 4),
+        Some(Live::Changing(Changing::Switching))
+    );
+
+    // Committing to candidate 2 clears both Switching and Login.
+    let cand2_commit = a.takes("claude:3", 0);
+    a.put(|row| {
+        row.account_id = Some(AccountId("claude:3".into()));
+        row.headline = "Running on claude:3".into();
+    });
+    assert_eq!(a.read(), None);
+    a.leaves(&first);
+    assert_eq!(a.read(), None);
+
+    // Reopening and compacting take precedence over a replacement lease, and an attention-held
+    // task does not report Switching.
+    a.leaves(&cand2_commit);
+    a.runs("claude:1");
+    let hold_lease = a.takes("claude:2", 5);
+    a.put(|row| {
+        row.state = TaskState::Working;
+        row.headline = LiveActivity::Compacting.label().into();
+        row.updated_at_secs = start;
+    });
+    assert_eq!(a.read(), Some(change(Changing::Compacting, start)));
+    a.put(|row| {
+        row.state = TaskState::Launching;
+        row.headline = REOPENING.into();
+        row.updated_at_secs = start + 1;
+    });
+    assert_eq!(a.read(), Some(change(Changing::Reopening, start + 1)));
+    a.leaves(&hold_lease);
+    a.put(|row| {
+        row.state = TaskState::Working;
+        row.headline = vapor_proto::SWITCHING_LOGIN.into();
+        row.attention = Some(vapor_proto::TaskAttention {
+            kind: vapor_proto::AttentionKind::Limit,
+            message: "Usage limit reached".into(),
+            since_secs: start + 2,
+        });
+    });
+    assert_eq!(a.read(), None);
 }

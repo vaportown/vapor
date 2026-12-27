@@ -101,6 +101,19 @@ pub struct Board {
     pub entries: Vec<Entry>,
     pub chapters: Vec<Citation>,
     pub more: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub request_impact: Vec<RequestImpact>,
+}
+
+/// Counts only. A board reader may have no access to the requests.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestImpact {
+    pub topic: String,
+    /// Distinct open requests citing this topic or requiring its check.
+    pub requests: u64,
+    /// Subsets can overlap when a request both cites and checks the topic.
+    pub stale: u64,
+    pub checks: u64,
 }
 
 fn line(value: &str, max: usize) -> bool {
@@ -201,8 +214,43 @@ impl Draft {
     }
 }
 
+/// A question is always about current decisions. Only a search can request
+/// history, chapters, or another page. Query remains the serialized form.
+#[derive(Debug)]
+pub enum Read<'a> {
+    Ask {
+        question: &'a str,
+        file: Option<&'a str>,
+    },
+    Find(&'a Query),
+}
+
 impl Query {
+    pub fn find(words: String, file: Option<String>) -> Self {
+        Self {
+            words,
+            file,
+            ..Self::default()
+        }
+    }
+
+    pub fn ask(words: String, file: Option<String>) -> Result<Self, &'static str> {
+        let query = Self {
+            suggest: true,
+            kind: Some(Kind::Decision),
+            words,
+            file,
+            ..Self::default()
+        };
+        query.read()?;
+        Ok(query)
+    }
+
     pub fn check(&self) -> Result<(), &'static str> {
+        self.read().map(|_| ())
+    }
+
+    pub fn read(&self) -> Result<Read<'_>, &'static str> {
         fields(
             self.topic.as_deref(),
             self.file.as_deref(),
@@ -232,6 +280,35 @@ impl Query {
         {
             return Err("Use a start time before the end time.");
         }
-        Ok(())
+        if self.suggest {
+            Ok(Read::Ask {
+                question: &self.words,
+                file: self.file.as_deref(),
+            })
+        } else {
+            Ok(Read::Find(self))
+        }
     }
+}
+
+// [field.project] A question cannot select withdrawn decisions or attach chapters.
+#[test]
+fn questions_use_the_same_wire_fields_but_cannot_select_history() {
+    let mut q = Query::ask("Which retry?".into(), Some("lib.rs".into())).unwrap();
+    assert!(matches!(
+        q.read(),
+        Ok(Read::Ask {
+            question: "Which retry?",
+            file: Some("lib.rs")
+        })
+    ));
+    assert_eq!(q.kind, Some(Kind::Decision));
+    q.history = true;
+    assert!(q.read().is_err());
+    q.suggest = false;
+    assert!(matches!(q.read(), Ok(Read::Find(_))));
+    q.suggest = true;
+    q.history = false;
+    q.chapters = true;
+    assert!(q.read().is_err());
 }

@@ -82,6 +82,7 @@ fn view(sha: &str) -> PrView {
     PrView {
         state: PrState::Open,
         draft: false,
+        merge_commit: None,
         head_sha: sha.into(),
         labels: Vec::new(),
         auto_merge: false,

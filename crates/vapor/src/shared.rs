@@ -71,16 +71,35 @@ pub(crate) async fn send(
         let token = client.bearer_token();
         return client.v2_send(method, path, body, token, wait).await;
     }
+    send_authenticated(client, method, path, body, wait).await
+}
+
+/// Sends an authenticated request (including `GET` routes that require a caller principal)
+/// using the session credential inside a wrapped session or the local daemon token outside one.
+pub(crate) async fn send_authenticated(
+    client: &VaporClient,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    wait: Duration,
+) -> Result<(u16, Vec<u8>), String> {
     let newest = || token(client);
-    let send = |token: String| async move {
-        let token = Some(token.as_str());
-        client.v2_send(method, path, body, token, wait).await
+    let dispatch = |tok: String| async move {
+        let tok = Some(tok.as_str());
+        client.v2_send(method, path, body, tok, wait).await
     };
     if crate::client::has_session_credential_env() {
-        send_with_newest(newest, send).await
-    } else {
-        send(newest().await?).await
+        return send_with_newest(newest, dispatch).await;
     }
+    let first = newest().await?;
+    let (status, reply) = dispatch(first.clone()).await?;
+    if status == 401
+        && let Ok(refreshed) = newest().await
+        && refreshed != first
+    {
+        return dispatch(refreshed).await;
+    }
+    Ok((status, reply))
 }
 
 /// A daemon that restarted refuses the tokens it gave out before, and a session's wrapper needs

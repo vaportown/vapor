@@ -1,0 +1,53 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! [work.request] Read-only lines in the detail that owns the work.
+//! Keep the order of the feed. Nothing here adds an action or a request.
+
+use crate::view::{CellWidth, Tone, cut, wrap};
+use vapor_proto::work::Card;
+
+fn fields(card: &Card) -> [(Tone, String); 3] {
+    let line = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let title = format!("Request #{} · {}", card.id, line(&card.title));
+    let status = line(&card.status);
+    let mut next = line(&card.next);
+    if !next.is_empty() {
+        next.insert_str(0, "Next · ");
+    }
+    [
+        (Tone::Title, title),
+        (Tone::Text, status),
+        (Tone::Text, next),
+    ]
+}
+
+/// The latest answer shares its space with at most three lines of work.
+pub(crate) fn summary(cards: &[Card], width: usize, tab: &str) -> Vec<(Tone, String)> {
+    let Some(card) = cards.first() else {
+        return Vec::new();
+    };
+    let mut rows = fields(card);
+    if cards.len() > 1 || rows.iter().any(|(_, text)| text.width() > width) {
+        let more = format!(" · More in {tab}");
+        rows[0].1 = cut(&rows[0].1, width.saturating_sub(more.width())) + &more;
+    }
+    rows.into_iter()
+        .filter(|(_, text)| !text.is_empty())
+        .map(|(tone, text)| (tone, cut(&text, width)))
+        .collect()
+}
+
+/// Mission details and session activity can scroll through all the work.
+pub(crate) fn details<'a>(
+    cards: impl IntoIterator<Item = &'a Card>,
+    width: usize,
+) -> Vec<(Tone, String)> {
+    let mut rows = Vec::new();
+    for card in cards {
+        for (tone, text) in fields(card) {
+            rows.extend(wrap(&text, width, 0).into_iter().map(|s| (tone, s)));
+        }
+    }
+    rows
+}

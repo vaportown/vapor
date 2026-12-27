@@ -78,11 +78,11 @@ impl VaporStore {
     /// everything back. A daemon whose database file was replaced takes nothing, because the
     /// new file doesn't know what this one has typed already.
     fn input_tx<T>(&self, host: &str, work: impl FnOnce(&SqliteConn) -> Result<T>) -> Result<T> {
-        let db = self.lock();
-        if normalize_device_hex16(host) != db.clock.device_hex16() {
+        if normalize_device_hex16(host) != self.device_hex16() {
             return Err(Refusal::Unavailable);
         }
-        db.conn.with_tx(|tx| {
+        let db = self.lock();
+        let res = db.conn.with_tx(|tx| {
             if !tx.file_current()? {
                 return Ok(Err(Refusal::Unavailable));
             }
@@ -90,7 +90,9 @@ impl VaporStore {
                 Err(Refusal::Storage) => Err("the database refused a session's input".to_owned()),
                 result => Ok(result),
             }
-        })?
+        })?;
+        self.record_commit();
+        res
     }
 
     /// Retire undeliverable turns when a replacement first registers, even
@@ -336,6 +338,68 @@ mod tests {
             child_pid: 3,
             provider: ProviderKind::Codex,
             payer: "codex:test".into(),
+        }
+    }
+
+    // [sessions.open] The paired editor sends only the public fields. The host adds
+    // the reviewed target before writing. Neither send gets its first response.
+    #[test]
+    fn paired_queue_and_steer_recover_after_both_replies_are_lost() {
+        use serde_json::{Value, json};
+        let example: Value =
+            serde_json::from_str(include_str!("../../vapor-proto/fixtures/paired-input.json"))
+                .unwrap();
+        let request = |name: &str| -> SendInput {
+            let mut body = example[name]["send"].clone();
+            body["target"] = json!(input().target);
+            serde_json::from_value(body).unwrap()
+        };
+        let queue = request("queue");
+        let steer = request("steer");
+        let dir = crate::TestDir::new("paired-input");
+        let path = dir.join("vapor.db");
+        {
+            let db = VaporStore::open(&path, "host").unwrap();
+            db.queue_input(&queue, 10).unwrap();
+            assert!(db.reserve_steer(&steer, true, 10).unwrap().1);
+        }
+        let db = VaporStore::open(&path, "host").unwrap();
+        let status = |send: &SendInput, now| {
+            let key = InputKey {
+                subject: send.target.subject.clone(),
+                request_id: send.request_id.clone(),
+            };
+            db.input_status(&key, now, false).unwrap()
+        };
+        let queued = status(&queue, 11);
+        let steering = status(&steer, 11);
+        assert_eq!(json!(queued), example["queue"]["recovered"]);
+        assert_eq!(json!(steering), example["steer"]["recovered"]);
+        assert_eq!(db.queue_input(&queue, 12).unwrap(), queued);
+        assert_eq!(
+            db.reserve_steer(&steer, true, 12).unwrap(),
+            (steering, false)
+        );
+
+        let mut edited = queue.clone();
+        edited.text = edited.text.replace("  ", " ");
+        assert_eq!(db.queue_input(&edited, 12), Err(Refusal::Conflict));
+        let mut changed = steer.clone();
+        changed.timing = Timing::Queue;
+        changed.steer_turn = None;
+        assert_eq!(db.queue_input(&changed, 12), Err(Refusal::Conflict));
+        let claim = || db.claim_input(&queue.target, &receiver(), 13).unwrap();
+        let only = claim().unwrap();
+        assert_eq!(only.request_id, queue.request_id);
+        assert_eq!(only.text, queue.text);
+        assert!(claim().is_none());
+        for (name, send) in [("steer", &steer), ("queue", &queue)] {
+            let done = SettleInput {
+                request_id: send.request_id.clone(),
+                observation: WrapperObservation::Submitted,
+            };
+            db.settle_input(&send.target, &done).unwrap();
+            assert_eq!(json!(status(send, 14)), example[name]["confirmed"]);
         }
     }
 

@@ -21,7 +21,7 @@ Use one line of up to 500 UTF-8 bytes. Press Ctrl+R to open the pane in Rex for 
 
 If a closed session has no saved conversation, press Tab until the list shows the closed sessions, select it, and press Enter to put its request back in the prompt. Check the request, client, and folder before pressing Enter again to start it. `vapor sessions resume <id>` requires a saved conversation.
 
-A session that you start by hand takes its title from the first line of your first request, with keys and passwords removed. Its client’s own title or its first chapter replaces it. A name that you give the session stays.
+Vapor shortens your first request on this machine while the client works. The client can supply a title too. With **Summarize sessions** on, the first available chapter title replaces that draft. Follow-ups update the summary and keep the session title until a new chapter starts. A name you give the pane in Rex stays.
 
 ## Read a local record
 

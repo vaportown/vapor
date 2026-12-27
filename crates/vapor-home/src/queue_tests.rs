@@ -3915,3 +3915,49 @@ fn switching_between_page_buttons_and_keys_never_skips_a_partial_page() {
         }
     }
 }
+
+// [queue.changed] [queue.person-answers]
+#[test]
+fn a_terminal_draft_never_becomes_a_saved_or_reusable_answer() {
+    for width in [30, 40, 60, 80, 120] {
+        let mut q = name();
+        q.seen = "question-example-1".into();
+        let mut screen = home([q]);
+        let mut queue = entered(&screen);
+        let context = cx(width);
+        read(&mut queue, &screen, &context);
+        press_in(
+            &mut queue,
+            &screen,
+            &"Canary".chars().map(Code::Char).collect::<Vec<_>>(),
+            &context,
+        );
+        assert!(draw(&queue, &screen, width).contains("Canary"));
+        assert!(!queue.save().to_string().contains("Canary"));
+        screen.needs[0].seen = "question-example-2".into();
+        screen.needs[0].text = "Which file?".into();
+        queue.changed(&screen, &context);
+        assert!(!draw(&queue, &screen, width).contains("Canary"));
+        assert!(!queue.save().to_string().contains("Canary"));
+    }
+}
+
+// [queue.changed]
+#[test]
+fn an_unsent_client_choice_has_no_saved_position_or_ticks() {
+    let reply = Reply::Several {
+        answers: answers(&[("0", "Docs"), ("1", "Tests")]),
+    };
+    let mut n = need("native-canary", "Private source", "What should go?", reply);
+    n.seen = "question-private".into();
+    let home = home([n]);
+    let mut queue = entered(&home);
+    press(&mut queue, &home, &[Code::Right, Code::Enter]);
+    assert!(draw(&queue, &home, WIDE).contains("✓ Tests"));
+    let saved = queue.save();
+    assert!(!saved.to_string().contains("question-private"));
+    assert!(!saved.to_string().contains("native-canary"));
+    let mut restored = entered(&home);
+    restored.restore(saved);
+    assert!(restored.ticked.is_empty());
+}

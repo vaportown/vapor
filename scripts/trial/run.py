@@ -4,6 +4,7 @@
 """Uses Vapor as a person would: the built programs, Rex, and stand-ins for the clients, on a made-up person's computer.
 
     python3 scripts/trial/run.py --bins DIR --out DIR [--shard I/N] [NAME …]
+    python3 scripts/trial/run.py --bins DIR --out DIR --require work.transfer work.round-trip
     python3 scripts/trial/run.py --list
 
 `--bins` holds `vapor`, `vapord`, and what else a release holds. Every journey in `journeys/` gets a new home under /tmp with
@@ -37,9 +38,10 @@ def alone(name, root, programs, out):
         print(traceback.format_exc(), flush=True)
         home.keep()
     home.end()
-    if wrong:
-        print(" ".join(wrong.split()), flush=True)
-    return 1 if wrong else 0
+    if wrong is not None:
+        print(" ".join(wrong.split()) or "Trial failed without a message", flush=True)
+        return 1
+    return 0
 
 
 def keep(root, out):
@@ -50,7 +52,7 @@ def keep(root, out):
     shutil.copytree(root / ".trial/logs", out / "logs", dirs_exist_ok=True)
 
 
-def together(names, programs, out):
+def together(names, programs, out, *, require=False):
     """Runs these journeys side by side, each in its own process and home. Returns how many failures count."""
     # They mostly wait, so three fit on a core. GitHub's Mac is slower: with three, `git init` took a minute there.
     room, running, failed = (os.cpu_count() or 2) * (2 if sys.platform == "darwin" else 3), {}, 0
@@ -75,10 +77,12 @@ def together(names, programs, out):
             program.wait()
             last = ((out / name / "steps.txt").read_text().strip().splitlines() or ["nothing"])[-1]
             if program.returncode == SKIPPED:
+                failed += require
                 line = f"SKIP {name}: {last}"
             elif late or program.returncode:
-                failed += not JOURNEYS[name].new
-                line = f"FAIL {name}{' (new, so it does not count)' if JOURNEYS[name].new else ''}: " + (f"not over after {took:.0f} s, and the last step was: {last}" if late else last)
+                counts = require or not JOURNEYS[name].new
+                failed += counts
+                line = f"FAIL {name}{' (new, so it does not count)' if not counts else ''}: " + (f"not over after {took:.0f} s, and the last step was: {last}" if late else last)
                 try:
                     keep(root, out / name)
                 except Exception:  # The other journeys go on.
@@ -91,6 +95,7 @@ def together(names, programs, out):
             shutil.rmtree(root, ignore_errors=True)
             print(line, flush=True)
             print(line, file=result, flush=True)
+    result.close()
     return failed
 
 
@@ -100,6 +105,7 @@ def main():
     ask.add_argument("--out", type=Path)
     ask.add_argument("--shard", default="1/1")
     ask.add_argument("--list", action="store_true")
+    ask.add_argument("--require", action="store_true", help="fail if any named trial fails or skips, including new trials")
     ask.add_argument("--home", help=argparse.SUPPRESS)
     ask.add_argument("names", nargs="*")
     a = ask.parse_args()
@@ -107,6 +113,8 @@ def main():
     wrong = [n for n in a.names if n not in JOURNEYS] + [s for j in JOURNEYS.values() for s in j.says if f"[{s}]" not in spec]
     if wrong:
         ask.error(f"nobody knows {', '.join(wrong)}")
+    if a.require and (not a.names or a.list or a.home or a.shard != "1/1" or len(a.names) != len(set(a.names))):
+        ask.error("--require needs distinct trial names in one run without --list or sharding")
     if a.list:
         for name, walk in JOURNEYS.items():
             print(f"{name}  [{' '.join(walk.says)}]")
@@ -129,7 +137,7 @@ def main():
         folder.mkdir()
         for program in [fetch(cache), *a.bins.iterdir()]:
             shutil.copy2(program, folder)
-        return 1 if together(names[part - 1::parts], folder, a.out.resolve()) else 0
+        return 1 if together(names[part - 1::parts], folder, a.out.resolve(), require=a.require) else 0
 
 
 if __name__ == "__main__":

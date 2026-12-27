@@ -1,0 +1,34 @@
+Follow a request in a session or mission.
+
+  vapor work [list]                       See the first blocker and next step
+  vapor work show ID [BEFORE_REV]         Read current details and 32 earlier edits
+  vapor work find REF [BEFORE_ID]         Look up a key, topic, check, PR URL, or commit
+  vapor work start KEY "TITLE" "NEXT"     Reuse the same key for a retry
+    [--until reviewed|checks|merged]        Keep this stopping point through transfers
+
+Use the ID and revision (REV) you read. Quote each value that contains spaces.
+  vapor work progress ID REV NEXT
+  vapor work wait ID REV REASON NEXT
+  vapor work target ID REV HEAD REVIEWER [URL]
+  vapor work review ID REV HEAD pass|changes FINDING
+  vapor work rely ID REV TOPIC NUMBER
+  vapor work pending ID REV KEY EFFECT
+  vapor work resolve ID REV KEY RECEIPT
+  vapor work finish ID REV RESULT
+  vapor work cancel ID REV
+
+From your own terminal, add --session ID or --mission ID to start a request
+or narrow the list. Only you can change these controls.
+  vapor work stats [DAYS]                 Project counts over 1 to 365 days (default 7)
+  vapor work share ID                     Print a Field note with the key, title, state,
+                                          goal, update time, and any next step. No upload.
+  vapor work hold ID REV REASON
+  vapor work release ID REV
+  vapor work require ID REV CHECK[,CHECK]  (or --none to remove them)
+  vapor work transfer ID REV session|mission DESTINATION_ID
+
+Use lowercase keys, a full commit ID for HEAD, and a task ID for REVIEWER.
+A target or transfer to a session queues a notice. Open the request with show.
+Use a watched URL for checks or merged. Only merged waits for the merge commit.
+A goal grants no permission. Only you can cancel a request with conditions.
+Add --json for the full reply. Keep secrets out. See vapor guide for examples.

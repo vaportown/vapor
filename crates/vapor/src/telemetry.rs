@@ -39,7 +39,7 @@ const CODEX_DOCTOR: &str = "doctor codex";
 fn passive(command: &str) -> bool {
     matches!(
         command,
-        "telemetry" | "shepherd" | TRAIL_WAIT_REPORT | CODEX_DOCTOR
+        "telemetry" | "shepherd" | "version" | TRAIL_WAIT_REPORT | CODEX_DOCTOR
     )
 }
 
@@ -113,6 +113,7 @@ const AGENT_COMMANDS: &[&str] = &[
     "attention",
     "ask",
     "land",
+    "monitor",
 ];
 
 const HARNESS: &[(&str, &str)] = &[
@@ -162,6 +163,7 @@ pub(crate) fn command_name(args: &[String]) -> &'static str {
         "attention" => "attention",
         "ask" => "ask",
         "land" => "land",
+        "monitor" | "monitors" => "monitor",
         "mission" | "missions" => "mission",
         "claude" => "claude",
         "codex" => "codex",
@@ -333,5 +335,8 @@ mod tests {
         assert_eq!(name(&["claude", "--resume", "abc"]), "claude");
         assert_eq!(name(&["/Users/me/some/path"]), "unknown");
         assert_eq!(name(&["--version"]), "version");
+        assert!(passive(name(&["--version"])));
+        assert!(passive(name(&["-V"])));
+        assert!(passive(name(&["version"])));
     }
 }

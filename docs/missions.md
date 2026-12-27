@@ -1,6 +1,6 @@
 # Follow a mission
 
-You or an agent in a regular Vapor session can start a mission from the project folder. The mission can keep using your logins after the session ends. This command requires a build of both `vapor` and `vapord` that supports `mission create`. In 0.8.4 and earlier, start from the Vapor screen.
+You or an agent in a regular Vapor session can start a mission from the project folder. The mission can keep using your logins after the session ends. This command requires a build of both `vapor` and `vapord` that supports `mission create`.
 
 ```sh
 vapor mission list
@@ -8,6 +8,8 @@ vapor mission create "Check the tutorial examples and report failures." --json
 ```
 
 Use the returned `id` with `vapor mission show` to check progress. If the reply is lost, repeat the command from the same session. Vapor returns the same mission for the same brief, folder, and key. To start a separate copy, add `--key second`. Use `--folder PATH` to choose another folder or `-` to read a brief from standard input.
+
+You can [track a review in a single session](work.md). Start a mission when you need a manager to choose the next step after you leave. Creating the mission leaves the request with its session until you [transfer it](work.md#change-who-follows-up).
 
 The log records which session started the mission. You and its own chat can change it. The session that started it cannot change its settings, and mission workers and chats cannot start another mission. The chat and manager read the full brief, so keep credentials out of it. Vapor rejects an agent's brief if it detects a possible secret.
 
@@ -21,6 +23,47 @@ vapor mission show "Tutorial" --log 5
 ```
 
 Replace `Tutorial` with the title or ID from the list. Add `--json` to either command to inspect the result from a script. Use `vapor mission list --all` to include archived missions.
+
+## Find unfinished work with Vapor Shepherd
+
+Suppose you close a Rex pane after an agent edits a file. To find the checkout, run a sweep from the project folder. Use a project you trust.
+
+```sh
+vapor shepherd sweep --dir .
+```
+
+Look for `closed_in_rex_with_work`. The report names the session, folder, and signs of unfinished work. If another live session shares that checkout, Shepherd leaves those changes out of the closed session’s report. To inspect a known checkout directly, run `git status --short` there.
+
+Shepherd disables Git file monitors and clean filters during inspection. It reports when it reaches the worktree limit.
+
+A sweep uses local records and Git. It starts no agent, reopens no pane, and changes no branch. Run `vapor shepherd sweep --json` for the whole computer. Check `unknowns` and `summary.truncated` before relying on an empty list. For example, while Rex is disconnected, Shepherd can’t tell which panes are missing. Check changes inside Git submodules separately.
+
+By default, Shepherd looks back seven days for ended sessions and uses 30 minutes for a stalled wait. Use `--since all` to include older records, `--stale 1h` to allow a longer wait, or `--no-missions` to skip mission work. The report also covers tracked pull requests and [landings](landing.md). Check the current branch and review before acting.
+
+### Choose scheduled health checks
+
+Setup selects **Run Vapor Shepherd**. Turn it off before choosing **Keep these** if you only want manual sweeps. If you run `vapor settings shepherd off` before setup, Vapor saves that choice.
+
+The default mission queues a low-effort worker when you confirm and every two hours after that. It checks Vapor, login health, disk space, and unfinished work, then writes to the mission log. The worker and manager use your login allowance.
+
+Outside an agent session, inspect the setting and list your missions.
+
+```sh
+vapor settings shepherd
+vapor mission list
+```
+
+Open Shepherd under **Missions** to read its log. Run `vapor settings shepherd off` to pause all active Shepherd missions. Turning it on reuses an active mission or resumes one paused mission, keeping edits to the brief. If you want a separate schedule for a folder, preview it there with `vapor shepherd mission`. Add `--enable` to start it. Repeating that command preserves a pause.
+
+### Check disk space before a build
+
+For a build that needs 2 GiB of scratch space, check whether the volume would have 10 GiB left. This works without the service.
+
+```sh
+vapor shepherd check --scratch 2GiB --reserve 10GiB --dir .
+```
+
+A successful check reserves no space. The optional disk watch starts off. Outside an agent session, run `vapor shepherd status` to inspect it. The command `vapor shepherd pause` stops the disk watch only. Use [Settings](settings.md) to pause scheduled checks.
 
 ## Look over your missions
 
@@ -57,6 +100,14 @@ Pausing stops new starts. Check the log for work already in progress. Archive a 
 The heading of the list counts the archived missions. Select that number to see them. After you archive the last mission, the heading stays on the screen for seven days. Press Enter on an archived mission to read its chat while the mission stays paused, or press → and choose **Resume** to start work again.
 
 ## Require a passing test before a mission finishes
+
+If the tests pass and the mission stays open, look for unfinished requests. From your terminal, replace `ID` with the mission ID from `vapor mission list`.
+
+```sh
+vapor work --mission ID
+```
+
+A mission can’t finish while it has an open request. Inspect each blocker with `vapor work show` followed by the request number. [Resolve or transfer the request](work.md) before moving the mission to another folder. A check required for one request travels with it. A requirement set on the mission stays with the mission.
 
 A worker says the fix is ready, but the branch changed after the tests ran. Add `--require-checks` to keep the mission open until [Vapor Field](field.md) has a passing result for the current commit. Add `--until-done` if you also want Vapor to stop the mission and notify you when the manager finds the brief met and workers finish.
 
@@ -116,7 +167,7 @@ When you allow or deny a permission request, Vapor logs your choice. The choice 
 - After three failed manager turns in a row, you can choose **Try again now** or **Pause the mission** in **Needs you**. If you leave the question open, the workers carry on, and the manager tries again after an hour.
 - After a restart of Vapor, Rex, or the computer, the mission goes on from its log. Sessions that went away with Rex open again.
 - If Vapor can't read a mission's saved records, the list shows why. Open workers keep their folders. Vapor checks again on each pass and alerts you in **Needs you** after ten minutes. When it can read the records again, the alert clears and the mission follows its previous schedule. A mission you paused stays paused.
-- If Vapor can't read missions from a previous version, managers and new workers wait. Open sessions stay open. Vapor retries after a minute. After two failures, **Needs you** shows one notice until the import succeeds or you dismiss it.
+- If Vapor can't import saved missions, managers and new workers wait. Open sessions stay open. Vapor retries after a minute. After two failures, **Needs you** shows one notice until the import succeeds or you dismiss it.
 
 If you close the chat, Vapor archives the mission a minute later. If you close the whole Missions group in Rex, its missions pause, and **Needs you** asks whether to resume them.
 

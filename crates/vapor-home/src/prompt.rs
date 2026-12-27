@@ -317,10 +317,7 @@ fn runs(started: &Started, home: &Home) -> String {
     let logins = &home.usage.logins;
     let login = session.login.as_ref();
     if let Some(login) = login.and_then(|id| logins.iter().find(|login| login.id == *id)) {
-        let code = [&login.code, &login.name]
-            .into_iter()
-            .find(|n| !n.is_empty());
-        words += &format!(" on {}", code.unwrap_or(&login.id));
+        words += &format!(" on {}", ends::code(login));
     }
     words
 }
@@ -1454,7 +1451,7 @@ impl Part for Prompt {
             };
             let enter = ends::key(cx, "Enter", "↵");
             let keys = self.voice.keys(&now, enter, "start", taps);
-            return ends::foot_of_voice(keys, &self.pick, home);
+            return ends::foot_of_voice(keys, &self.pick, home, cx);
         }
         // The name that is being typed goes away, so it is no prompt yet.
         let text = self.field.text();
@@ -2293,7 +2290,7 @@ mod tests {
  Effort                                                     Shift+Tab cycle
  low  medium  high  xhigh  max  persistent                       U  Ultra off
  Recent       1 Sol xhigh  2 Fable max  3 Terra low
- gpt-6.3-astra persistent · Codex A                    Esc undo · Enter start
+ gpt-6.3-astra persistent · coa                        Esc undo · Enter start
 ";
         assert_eq!(drawing().drawn(80), want);
     }
@@ -2315,7 +2312,7 @@ mod tests {
  low  med  high  xhigh  max
  persistent  Ultra off
  Recent  1 Sol xhigh  2 Fable max  3 Terra low
- gpt-6.3-astra persistent · Codex A         ↵ start
+ gpt-6.3-astra persistent · coa  Esc undo · ↵ start
 ";
         assert_eq!(drawing().drawn(54), want);
     }
@@ -2357,7 +2354,7 @@ mod tests {
  Recent  1 Sol xhigh  2 Fable max
 
  Make this the default
- Codex A                   ↵ start
+ coa                       ↵ start
 ";
         assert_eq!(drawing().drawn(36), want);
     }
@@ -2503,7 +2500,7 @@ Claude A   1 session                    resets Mon 7pm   71%
  @ Pick                                 arrows · Tab/Space apply · Esc text
 ▸@sol     Codex · Sol                                           coa 18% ~25h
  @sonnet  Claude · Sonnet                                       cla 62% lasts
- Sol max · Codex A                                                Enter start
+ Sol max · coa                                                    Enter start
 ";
         assert_eq!(t.drawn(80), want);
     }
@@ -2522,7 +2519,7 @@ Claude A   1 session                    resets Mon 7pm   71%
  /default  make this choice the default                                Ctrl+S
  /resume   reopen a closed session
  /clear    clear the prompt and the choice                             Ctrl+C
- claude-opus-5-6 max · Claude A                                     Enter run
+ claude-opus-5-6 max · cla                                          Enter run
 ";
         assert_eq!(t.drawn(80), want);
     }
@@ -3182,7 +3179,7 @@ Claude A   1 session                    resets Mon 7pm   71%
         t.cx.tall = true;
         let lines = t.prompt.lines(&t.home, &t.cx);
         assert_eq!(lines[1].text(), "~/src/api  Tab models · Shift+Tab effort");
-        let whole = "claude-opus-5-6 max · Claude A";
+        let whole = "claude-opus-5-6 max · cla";
         assert_eq!(t.foot(), format!("{whole}  Enter start"));
         // So does a low one while a list is open.
         t.cx.tall = false;
@@ -3203,7 +3200,7 @@ Claude A   1 session                    resets Mon 7pm   71%
         // A tall pane has its row for that, and the last one spells it out.
         t.cx.tall = true;
         assert_eq!(rows(&t), 2);
-        assert_eq!(t.foot(), "claude-opus-5-6 max · Claude A  ↵ open");
+        assert_eq!(t.foot(), "claude-opus-5-6 max · cla  ↵ open");
         t.cx.tall = false;
         t.press("x");
         assert_eq!((rows(&t), &t.foot()[..9]), (1, "~/src/api"));
@@ -3226,7 +3223,7 @@ Claude A   1 session                    resets Mon 7pm   71%
         assert!(t.head().contains("cla 62%"), "{}", t.head());
         assert!(t.foot().contains("~/src/api"));
         t.press("tab");
-        assert!(t.foot().contains("Claude A"), "{}", t.foot());
+        assert!(t.foot().contains(" · cla"), "{}", t.foot());
         // The login goes with the models that it runs, and the list stays.
         t.press("down");
         assert!(!t.head().contains("cla"), "{}", t.head());

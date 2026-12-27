@@ -13,16 +13,99 @@ use crate::{
 };
 use std::collections::HashSet;
 use vapor_proto::field::{
-    Action, Board, Draft, Entry, Kind, PAGE, Query, chapter_id, valid_id, valid_topic,
+    Action, Board, Draft, Entry, Kind, PAGE, Query, Read, RequestImpact, chapter_id, valid_id,
+    valid_topic,
 };
+
+/// Chosen by the authenticated caller, never read from an action.
+#[derive(Debug, Clone, Copy)]
+pub enum Author<'a> {
+    Person,
+    Session(&'a str),
+    Local(LocalName<'a>),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct LocalName<'a>(&'a str);
+
+impl<'a> Author<'a> {
+    fn local(name: Option<&'a str>) -> Result<Self, String> {
+        match name {
+            Some(name) if valid_topic(name) && crate::scrub_text_secrets(name).1 == 0 => {
+                Ok(Self::Local(LocalName(name)))
+            }
+            _ => Err("Start with vapor-field --as NAME and a short lowercase name.".into()),
+        }
+    }
+
+    fn identity(self) -> Result<Option<String>, String> {
+        match self {
+            Self::Person => Ok(None),
+            Self::Session(id) if !id.is_empty() && !id.starts_with("local:") => Ok(Some(id.into())),
+            Self::Local(LocalName(name)) => Ok(Some(format!("local:{name}"))),
+            Self::Session(_) => Err("Use a Vapor session ID.".into()),
+        }
+    }
+}
 
 pub struct FieldPage {
     pub entries: Vec<Entry>,
     pub more: bool,
+    pub request_impact: Vec<RequestImpact>,
     /// A chapter can match even if its record is on another page or uses
     /// different words. Read both on one SQLite snapshot so another
     /// writer cannot change the source between reads.
     pub sources: HashSet<String>,
+}
+
+/// [field.project] Only count explicit dependencies. Topic names can match
+/// unrelated start keys, notes, or reservation labels. None of those count.
+fn request_impact(
+    conn: &SqliteConn,
+    project: &str,
+    topics: &[&str],
+) -> Result<Vec<RequestImpact>, String> {
+    if topics.is_empty()
+        || conn
+            .query_cached(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='work_records'",
+                &[],
+            )?
+            .is_empty()
+    {
+        return Ok(Vec::new());
+    }
+    let allowed = serde_json::to_string(topics).map_err(|e| e.to_string())?;
+    let rows = conn.query_cached(
+        "WITH active AS (
+            SELECT id,state FROM work_records WHERE open=1 AND json_valid(state)
+            AND json_extract(state,'$.project')=?1
+        ), refs AS (
+            SELECT w.id, json_extract(d.value,'$.topic') AS topic,
+                   json_extract(d.value,'$.number') AS cited, 0 AS pinned
+            FROM active w, json_each(w.state,'$.dependencies') d
+            UNION ALL
+            SELECT w.id, json_extract(c.value,'$.id'), NULL, 1
+            FROM active w, json_each(w.state,'$.checks') c
+        )
+        SELECT r.topic, count(DISTINCT r.id),
+            count(DISTINCT CASE WHEN r.cited IS NOT NULL AND r.cited IS NOT e.id THEN r.id END),
+            count(DISTINCT CASE WHEN r.pinned THEN r.id END)
+        FROM refs r LEFT JOIN field_entries e ON e.project=?1 AND e.topic=r.topic
+            AND e.kind='decision' AND e.ended IS NULL
+        WHERE r.topic IN (SELECT value FROM json_each(?2))
+        GROUP BY r.topic ORDER BY r.topic",
+        &[project.into(), allowed.into()],
+    )?;
+    Ok(rows
+        .iter()
+        .map(|r| RequestImpact {
+            topic: r.get_string(0),
+            requests: r.get_u64(1),
+            stale: r.get_u64(2),
+            checks: r.get_u64(3),
+        })
+        .collect())
 }
 
 const SELECT: &str =
@@ -84,42 +167,44 @@ impl VaporStore {
         action: Action,
         now: impl FnOnce() -> u64,
     ) -> Result<Board, String> {
-        let author = match (&action, name) {
-            (Action::Read(_), None) => String::new(),
-            (Action::Read(_), Some(_)) => return Err("Use --as only when writing a record.".into()),
-            (_, Some(name)) if valid_topic(name) && crate::scrub_text_secrets(name).1 == 0 => {
-                format!("local:{name}")
+        let open = || -> Result<Self, String> {
+            let conn = SqliteConn::open_durable(path)?;
+            if conn
+                .query(
+                    "SELECT id FROM field_entries INDEXED BY field_latest LIMIT 0",
+                    &[],
+                )
+                .is_err()
+            {
+                conn.with_tx(|c| c.exec_batch(include_str!("field.sql")))?;
             }
-            _ => return Err("Start with vapor-field --as NAME and a short lowercase name.".into()),
+            Ok(Self::with_conn(conn, "field"))
         };
-        let conn = SqliteConn::open_durable(path)?;
-        if conn
-            .query(
-                "SELECT id FROM field_entries INDEXED BY field_latest LIMIT 0",
-                &[],
-            )
-            .is_err()
-        {
-            conn.with_tx(|c| c.exec_batch(include_str!("field.sql")))?;
-        }
-        let db = Self::with_conn(conn, "field");
         let entry = match action {
-            Action::Read(mut q) => {
-                q.chapters = false;
-                let page = db.field_read(project, &q, now())?;
+            Action::Read(q) => {
+                if name.is_some() {
+                    return Err("Use --as only when writing a record.".into());
+                }
+                let read = q.read()?;
+                let page = open()?.field_page(project, read, now(), false)?;
                 return Ok(Board {
                     entries: page.entries,
                     more: page.more,
                     chapters: Vec::new(),
+                    request_impact: page.request_impact,
                 });
             }
             Action::Write(draft) => {
+                let author = Author::local(name)?;
                 if draft.source.as_deref().is_some_and(chapter_id) {
                     return Err("Use vapor field in Vapor to cite a chapter.".into());
                 }
-                db.field_write(project, Some(&author), &draft, now)?
+                return open()?.field_write_board(project, author, &draft, now);
             }
-            Action::Done(id) => db.field_done(project, Some(&author), id, now)?,
+            Action::Done(id) => {
+                let author = Author::local(name)?;
+                open()?.field_done(project, author, id, now)?
+            }
         };
         Ok(Board {
             entries: vec![entry],
@@ -130,12 +215,40 @@ impl VaporStore {
     pub fn field_write(
         &self,
         project: &str,
-        session: Option<&str>,
+        author: Author<'_>,
         draft: &Draft,
         now: impl FnOnce() -> u64,
     ) -> Result<Entry, String> {
+        self.save_entry(project, author, draft, now)
+            .map(|(entry, _)| entry)
+    }
+
+    pub fn field_write_board(
+        &self,
+        project: &str,
+        author: Author<'_>,
+        draft: &Draft,
+        now: impl FnOnce() -> u64,
+    ) -> Result<Board, String> {
+        let (entry, request_impact) = self.save_entry(project, author, draft, now)?;
+        Ok(Board {
+            entries: vec![entry],
+            request_impact,
+            ..Board::default()
+        })
+    }
+
+    fn save_entry(
+        &self,
+        project: &str,
+        author: Author<'_>,
+        draft: &Draft,
+        now: impl FnOnce() -> u64,
+    ) -> Result<(Entry, Vec<RequestImpact>), String> {
         draft.check()?;
-        self.lock().conn.with_tx(|conn| {
+        let identity = author.identity()?;
+        let session = identity.as_deref();
+        self.write_tx(|conn| {
             let at = project_time(conn, project, now())?;
             let mut expires = SqlVal::Null;
             let mut file = draft.file.clone();
@@ -149,7 +262,7 @@ impl VaporStore {
                         if row.get_opt_string(1).is_none() && session.is_some() {
                             return Err("Only the person can replace this decision. Add a note instead.".into());
                         }
-                        if session.is_some_and(|s| s.starts_with("local:"))
+                        if matches!(author, Author::Local(_))
                             && !row.text(1).starts_with("local:") {
                             return Err("Use a Vapor session to replace a session's decision. Add a note instead.".into());
                         }
@@ -167,7 +280,7 @@ impl VaporStore {
                         "SELECT id FROM field_entries WHERE project=?1 AND file=?2 AND kind='work' AND ended IS NULL AND expires>?3 LIMIT 1",
                         &[project.into(), file.clone().into(), at.into()])?;
                     if let Some(row) = active.first() {
-                        return Err(format!("Work #{} is in progress. Look up the file with --file to see who reserved it.", row.get_u64(0)));
+                        return Err(format!("Reservation #{} is active. Look up the file with --file to see who reserved it.", row.get_u64(0)));
                     }
                     expires = (at + 3600).into();
                 }
@@ -178,7 +291,7 @@ impl VaporStore {
                     if let Some(row) = last.first() {
                         let last = entry(row, at)?;
                         if last.draft == *draft {
-                            return Ok(last);
+                            return Ok((last, Vec::new()));
                         }
                     }
                 }
@@ -189,21 +302,26 @@ impl VaporStore {
                 &[project.into(), session.map(str::to_owned).into(), at.into(), draft.kind.name().into(),
                   draft.topic.as_str().into(), draft.text.as_str().into(), file.into(), draft.source.clone().into(),
                   draft.replaces.map_or(SqlVal::Null, Into::into), expires])?;
-            one(conn, project, saved[0].get_u64(0), at)
+            let impact = if draft.kind == Kind::Decision {
+                request_impact(conn, project, &[&draft.topic])?
+            } else { Vec::new() };
+            Ok((one(conn, project, saved[0].get_u64(0), at)?, impact))
         })
     }
 
     pub fn field_done(
         &self,
         project: &str,
-        session: Option<&str>,
+        author: Author<'_>,
         id: u64,
         now: impl FnOnce() -> u64,
     ) -> Result<Entry, String> {
+        let identity = author.identity()?;
+        let session = identity.as_deref();
         if !valid_id(id) {
-            return Err("Give the number of the work to finish.".into());
+            return Err("Give the number of the reservation to release.".into());
         }
-        self.lock().conn.with_tx(|conn| {
+        self.write_tx(|conn| {
             let at = project_time(conn, project, now())?;
             let found = one(conn, project, id, at)?;
             if found.draft.kind != Kind::Work
@@ -211,7 +329,7 @@ impl VaporStore {
                 || (session.is_some() && session != found.session.as_deref())
             {
                 return Err(
-                    "Only the session doing this work or the person can finish active work.".into(),
+                    "Only the writer or the person can release an active reservation.".into(),
                 );
             }
             conn.execute(
@@ -227,12 +345,32 @@ impl VaporStore {
     }
 
     pub fn field_read(&self, project: &str, q: &Query, now: u64) -> Result<FieldPage, String> {
-        q.check()?;
-        if q.suggest {
-            return self.lock().conn.with_snapshot(|conn| {
-                suggest::suggestions(conn, project, q, project_time(conn, project, now)?)
-            });
-        }
+        self.field_page(project, q.read()?, now, q.chapters)
+    }
+
+    fn field_page(
+        &self,
+        project: &str,
+        read: Read<'_>,
+        now: u64,
+        chapters: bool,
+    ) -> Result<FieldPage, String> {
+        let q = match read {
+            Read::Ask { question, file } => {
+                return self.read(|conn| {
+                    conn.with_snapshot(|conn| {
+                        suggest::suggestions(
+                            conn,
+                            project,
+                            question,
+                            file,
+                            project_time(conn, project, now)?,
+                        )
+                    })
+                });
+            }
+            Read::Find(filters) => filters,
+        };
         // An ordered index can look cheaper to SQLite than finding a single
         // file and sorting its matches, especially on a fresh database without
         // statistics. Keep exact lookups proportional to their own records.
@@ -280,24 +418,42 @@ impl VaporStore {
         sql.push_str(" LIMIT ? OFFSET ?");
         args.push((PAGE as u64 + 1).into());
         args.push((u64::from(q.page) * PAGE as u64).into());
-        let store = self.lock();
-        let (rows, sources, at) = store.conn.with_snapshot(|conn| {
-            let current = project_time(conn, project, now)?;
-            let at = q.until.map_or(current, |until| current.min(until - 1));
-            args[2] = at.into();
-            let rows = conn.query(&sql, &args)?;
-            let sources = if q.chapters
-                && q.kind.is_none()
-                && (q.file.is_some() || q.topic.is_some())
-                && q.source.as_deref().is_none_or(chapter_id)
-            {
-                field_sources(conn, project, q, at)?
-            } else {
-                HashSet::new()
-            };
-            Ok((rows, sources, at))
+        let (rows, sources, at, request_impact) = self.read(|conn| {
+            conn.with_snapshot(|conn| {
+                let current = project_time(conn, project, now)?;
+                let at = q.until.map_or(current, |until| current.min(until - 1));
+                args[2] = at.into();
+                let rows = conn.query(&sql, &args)?;
+                let sources = if chapters
+                    && q.kind.is_none()
+                    && (q.file.is_some() || q.topic.is_some())
+                    && q.source.as_deref().is_none_or(chapter_id)
+                {
+                    field_sources(conn, project, q, at)?
+                } else {
+                    HashSet::new()
+                };
+                // A historical cutoff cannot show who relied on a topic at that time.
+                let impact = if q.until.is_some() {
+                    Vec::new()
+                } else {
+                    let mut topics = rows
+                        .iter()
+                        .take(PAGE)
+                        .filter(|r| r.text(3) == "decision")
+                        .map(|r| r.text(4))
+                        .collect::<Vec<_>>();
+                    if let Some(topic) = q.topic.as_deref()
+                        && q.file.is_none()
+                        && q.page == 0
+                    {
+                        topics.push(topic);
+                    }
+                    request_impact(conn, project, &topics)?
+                };
+                Ok((rows, sources, at, impact))
+            })
         })?;
-        drop(store);
         let entries = rows
             .iter()
             .take(PAGE)
@@ -307,6 +463,7 @@ impl VaporStore {
             entries,
             more: rows.len() > PAGE,
             sources,
+            request_impact,
         })
     }
 }

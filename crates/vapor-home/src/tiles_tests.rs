@@ -87,7 +87,7 @@ fn the_preview_explains_missing_settings_before_reopening() {
                 .join(" ");
             assert_eq!(
                 words.contains(
-                    "Runs with your settings. Vapor 0.7.85 didn't keep this session's own."
+                    "No settings were saved for this session. It will use your current settings."
                 ),
                 missing,
                 "{words}"
@@ -106,7 +106,6 @@ fn a_tile_says_what_a_session_does_what_it_said_and_what_it_did_since() {
             "flaky-upload 4/8 · Editing upload_test.rs  3 bg",
             "Found the race: the retry starts before the…",
             "",
-            "",
             "The retry starts before the lock is released,",
             "so two jobs write the same part.",
             "",
@@ -117,6 +116,7 @@ fn a_tile_says_what_a_session_does_what_it_said_and_what_it_did_since() {
             "",
             "",
             "",
+            "Cld·clb · Opus high  fix-upload-lock",
         ]
     );
     let open = Some(Tap("open s0".into()));
@@ -137,7 +137,8 @@ fn second_look_a_launch_that_changed_nothing_takes_no_line_of_a_tile() {
         ..session(SessionState::Working)
     };
     let rows = tile(&ran, Some(&upload()), &busy(), &cx(49, 15));
-    assert_eq!(text(&rows), text(&upload_tile(15)));
+    assert_eq!(text(&rows)[..14], text(&upload_tile(15))[..14]);
+    assert_eq!(text(&rows)[14], "Cld·clb · Opus 5.6 high  fix-upload-lock");
 }
 
 #[test]
@@ -160,7 +161,7 @@ fn a_lower_tile_loses_what_it_did_then_what_it_said_and_then_its_summary() {
         (9, 3),
         (7, 3),
         (6, 2),
-        (3, 2),
+        (3, 1),
         (2, 1),
         (1, 1),
     ] {
@@ -169,11 +170,11 @@ fn a_lower_tile_loses_what_it_did_then_what_it_said_and_then_its_summary() {
         }
     }
     let last = |rows| text(&upload_tile(rows)).pop().unwrap();
-    assert_eq!(last(3), "Found the race: the retry starts before the…");
+    assert_eq!(last(3), "Cld·clb · Opus high  fix-upload-lock");
     // What goes on right now stays longest.
     assert_eq!(last(2), "flaky-upload 4/8 · Editing upload_test.rs  3 bg");
     assert_eq!(
-        text(&upload_tile(7))[5],
+        text(&upload_tile(7))[4],
         "The retry starts before the lock is released,…"
     );
 }
@@ -190,9 +191,10 @@ fn the_ground_shows_who_needs_the_person_and_who_works() {
     ] {
         let session = session(state);
         let rows = tile(&session, Some(&upload()), &busy(), &cx(49, 12));
-        assert!(rows[..4].iter().all(|row| row.ground == Ground::None));
+        let start = if state == SessionState::Closed { 4 } else { 3 };
+        assert!(rows[..start].iter().all(|row| row.ground == Ground::None));
         assert!(
-            rows[4..].iter().all(|row| row.ground == ground),
+            rows[start..].iter().take(8).all(|row| row.ground == ground),
             "{state:?}"
         );
         let grounds = |rows: &[Line]| rows.iter().filter(|r| r.ground == ground).count();
@@ -223,7 +225,7 @@ fn the_last_step_shows_the_newest_line_that_came_back() {
     recent.moments.last_mut().unwrap().lines = vec![line("Run 30 of 50"), line("Run 31 of 50")];
     let session = session(SessionState::Working);
     let rows = tile(&session, Some(&recent), &busy(), &cx(49, 15));
-    assert_eq!(text(&rows)[10], "        Run 31 of 50");
+    assert_eq!(text(&rows)[9], "        Run 31 of 50");
     assert!(!text(&rows).iter().any(|row| row.contains("Run 30")));
 }
 
@@ -453,7 +455,9 @@ fn a_long_title_goes_on_where_a_summary_is_missing() {
         "the customer list … covers more than one page",
         "flaky-upload 4/8 · Editing upload_test.rs  3 bg",
     ];
-    assert_eq!(rows(3), title);
+    assert_eq!(rows(3)[..2], title[..2]);
+    let metadata = "Cld·clb · Opus high  fix-upload-lock";
+    assert_eq!(rows(3)[2], metadata);
     assert_eq!(rows(12)[..3], title);
     // One that fits has its row, as ever.
     let short = Session {
@@ -463,7 +467,7 @@ fn a_long_title_goes_on_where_a_summary_is_missing() {
     let rows = text(&tile(&short, None, &home, &cx(49, 3)));
     assert_eq!(
         rows,
-        ["● Fix the flaky upload test  vapor  2m", title[2], ""]
+        ["● Fix the flaky upload test  vapor  2m", title[2], metadata]
     );
 }
 
@@ -629,7 +633,7 @@ fn the_preview_has_the_chapters_and_the_whole_record() {
         text(&rows)[..18],
         [
             "● Fix the flaky upload test  2m",
-            "Opus high   Claude B 43% left   /src/vapor   fix-upload-lock",
+            "Cld·clb · Opus high · 43% left  fix-upload-lock",
             "",
             "Now  3 in the background",
             "flaky-upload 4/8",
@@ -725,8 +729,7 @@ fn a_session_without_chapters_needs_no_heading_above_what_goes_on() {
         rows,
         [
             "● Fix the flaky upload test  2m",
-            "Opus high   Claude B 43% left   /src/vapor",
-            "fix-upload-lock",
+            "Cld·clb · Opus high · 43% left  fix-upload-lock",
             "",
             "flaky-upload 4/8  3 in the background",
             "Editing upload_test.rs",
@@ -1084,20 +1087,17 @@ fn facts_break_between_each_other() {
 fn the_facts_name_the_login_and_what_it_has_left() {
     let mut home = busy();
     let session = session(SessionState::Working);
-    let rows = |home: &Home, width| text(&facts(&session, home, width));
-    let wide = ["Opus high   Claude B 43% left   /src/vapor   fix-upload-lock"];
+    let rows = |home: &Home, width| text(&facts(&session, home, &cx(width as u16, 20), width));
+    let wide = ["Cld·clb · Opus high · 43% left  fix-upload-lock"];
     assert_eq!(rows(&home, 79), wide);
-    let narrow = [
-        "Opus high   Claude B 43% left   /src/vapor",
-        "fix-upload-lock",
-    ];
+    let narrow = ["Cld·clb · Opus high · 43%"];
     assert_eq!(rows(&home, 45), narrow);
     // The five hours end before the week does.
     let mut soon = home.clone();
     for login in &mut soon.usage.logins {
         login.windows[1].left = 12;
     }
-    let five = ["Opus high   Claude B 12% left   /src/vapor   fix-upload-lock"];
+    let five = ["Cld·clb · Opus high · 12% left  fix-upload-lock"];
     assert_eq!(rows(&soon, 79), five);
     // This model has a week of its own, and nothing of it is left.
     let fable = Session {
@@ -1105,18 +1105,18 @@ fn the_facts_name_the_login_and_what_it_has_left() {
         ..session.clone()
     };
     let own = [
-        "Fable high   Claude B 43% left   Fable week 0% left   /src/vapor",
-        "fix-upload-lock",
+        "Cld·clb · Fable high · 43% left  fix-upload-lock",
+        "Fable week 0% left",
     ];
-    assert_eq!(text(&facts(&fable, &home, 79)), own);
+    assert_eq!(text(&facts(&fable, &home, &cx(79, 20), 79)), own);
     // Nothing has read its usage yet.
     for login in &mut home.usage.logins {
         login.windows.clear();
     }
-    let unread = ["Opus high   Claude B   /src/vapor   fix-upload-lock"];
+    let unread = ["Cld·clb · Opus high  fix-upload-lock"];
     assert_eq!(rows(&home, 79), unread);
     home.usage.logins.clear();
-    let removed = ["Opus high   /src/vapor   fix-upload-lock"];
+    let removed = ["Cld · Opus high  fix-upload-lock"];
     assert_eq!(rows(&home, 79), removed);
 }
 
@@ -1145,7 +1145,7 @@ fn a_new_session_leaves_no_holes_and_a_long_title_is_there_in_full() {
             "● Find out why the nightly export of the customer  2m",
             "list stops after the first thousand rows, and add",
             "a test that covers more than one page",
-            "Opus high   /src/vapor",
+            "Cld · Opus high",
             "",
             "flaky-upload 4/8  3 in the background",
             "Editing upload_test.rs",
@@ -1304,4 +1304,177 @@ fn review_and_input_stay_above_the_chapters_of_the_selected_session() {
             .unwrap();
         assert!(rows[..at].iter().any(|row| row == end.label()), "{rows:?}");
     }
+}
+
+// [sessions.live] [screen.foot] [screen.widths]
+#[test]
+fn changing_switching_and_login_surface_in_tiles_preview_and_footer_at_40_60_and_80_columns() {
+    let cases = [
+        (
+            Changing::Switching,
+            vapor_proto::SWITCHING_LOGIN,
+            "looking for a login with room",
+        ),
+        (
+            Changing::Login("codex-a".into()),
+            "Moving to Codex coa",
+            "moving to Codex coa",
+        ),
+        (
+            Changing::Compacting,
+            "Compacting its conversation",
+            "compacting its conversation",
+        ),
+        (Changing::Reopening, "Reopening", "reopening"),
+    ];
+    for (change, expected_row, expected_foot) in cases {
+        let mut home = busy();
+        home.live = vec![Now {
+            id: "s0".into(),
+            live: vec![
+                Live::Doing("Editing upload_test.rs".into()),
+                Live::Changing(change.clone()),
+                Live::Beside(3),
+            ],
+        }];
+        let task = session(SessionState::Working);
+        let chapters: Vec<_> = home
+            .chapters
+            .iter()
+            .rev()
+            .filter(|c| c.session == "s0")
+            .collect();
+        let labels = Labels {
+            group: Some("Vapor"),
+            project: Some("vapor"),
+        };
+        for width in [40, 60, 80] {
+            // Tile in_group (both low and full-height tiles).
+            for height in [3, 12] {
+                let tile_rows = in_group(
+                    &task,
+                    Some(&upload()),
+                    &home,
+                    &cx(width, height),
+                    Labels { ..labels },
+                );
+                let live_row = tile_rows
+                    .iter()
+                    .find(|row| row.text() == expected_row)
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "missing {expected_row:?} in tile at {width}x{height}: {:?}",
+                            text(&tile_rows)
+                        )
+                    });
+                assert_eq!(live_row.indent, 2, "{width}x{height}");
+                assert!(
+                    usize::from(live_row.indent) + live_row.text().width() <= usize::from(width),
+                    "{width}x{height}: {}",
+                    live_row.text()
+                );
+            }
+
+            // Preview now section.
+            let prev_rows = preview(&task, None, &chapters, &home, &cx(width, 40));
+            let now_at = prev_rows
+                .iter()
+                .position(|row| row.text() == "Now")
+                .expect("preview has Now heading");
+            let now_row = &prev_rows[now_at + 1];
+            assert_eq!(now_row.text(), expected_row, "preview at {width}");
+            assert!(
+                usize::from(now_row.indent) + now_row.text().width() <= usize::from(width),
+                "preview at {width}: {}",
+                now_row.text()
+            );
+
+            // Footer in_full (alone and beside Enter details).
+            let foot_cx = cx(width, 3);
+            let bare = fit::line(in_full(&task, &home, &foot_cx), Vec::new(), width).text();
+            assert!(
+                bare.starts_with(expected_foot),
+                "bare footer at {width}: {bare:?}"
+            );
+            assert!(
+                bare.width() <= usize::from(width),
+                "bare at {width}: {bare:?}"
+            );
+            assert!(!bare.contains('…'), "bare at {width}: {bare:?}");
+
+            let enter = vec![Token::new(Tone::Dim, "Enter details").or(9, "↵")];
+            let with_enter = fit::line(in_full(&task, &home, &foot_cx), enter, width).text();
+            assert!(
+                with_enter.starts_with(expected_foot),
+                "footer with Enter at {width}: {with_enter:?}"
+            );
+            assert!(
+                with_enter.width() <= usize::from(width),
+                "footer with Enter at {width}: {with_enter:?}"
+            );
+            assert!(
+                !with_enter.contains('…'),
+                "footer with Enter at {width}: {with_enter:?}"
+            );
+        }
+
+        // Switching also takes precedence in the footer when the session still reports waiting for usage.
+        let waiting = session(SessionState::WaitingForUsage { until: None });
+        let foot = fit::line(in_full(&waiting, &home, &cx(60, 3)), Vec::new(), 60).text();
+        assert!(foot.starts_with(expected_foot), "waiting footer: {foot:?}");
+    }
+}
+
+// [sessions.live] [sessions.options]
+#[test]
+fn session_column_tile_fits_the_client_login_and_branch_together() {
+    let mut home = busy();
+    let mut s = session(SessionState::Working);
+    let login = home
+        .usage
+        .logins
+        .iter_mut()
+        .find(|l| Some(&l.id) == s.login.as_ref())
+        .unwrap();
+    login.name = "Example Person <mail@example.org>".into();
+    login.code = "exp".into();
+    s.launch = Some(vapor_proto::dispatch::Launched {
+        client: s.client,
+        model: "claude-opus-5-6".into(),
+        effort: s.effort,
+        changed: true,
+    });
+    for pictures in [true, false] {
+        let cx = Cx {
+            pictures,
+            ..cx(47, 3)
+        };
+        let rows = tile(&s, None, &home, &cx);
+        let last = rows.last().unwrap();
+        let words = last.text();
+        assert!(words.contains("exp") && words.contains("high"), "{words}");
+        assert!(words.ends_with("fix-upload-lock"), "{words}");
+        assert!(!words.contains('@') && !text(&rows).join(" ").contains("/src/"));
+        assert_eq!(
+            last.left.iter().any(|p| matches!(p, Piece::Mark(_))),
+            pictures
+        );
+    }
+}
+
+// [sessions.options] [screen.widths]
+#[test]
+fn session_column_shortens_ultra_before_losing_the_icon_or_login() {
+    let home = busy();
+    let s = home.session("s7").unwrap();
+    let cx = Cx {
+        pictures: true,
+        ..cx(38, 30)
+    };
+    let status = vec![
+        Token::of(sign(s, &home)),
+        Token::new(Tone::Text, "Working").gap(" "),
+    ];
+    let line = fit::line(identity(s, &home, &cx), status, cx.width);
+    assert_eq!(line.text(), "(Claude) clb · Fable max·u  ● Working");
 }

@@ -19,16 +19,30 @@ pub fn classify(
     else {
         return (CheckOutcome::Incomplete, None);
     };
+    // Node escapes both backslashes and hashes in each TAP name. Looking
+    // up the unescaped spelling too would let a different test satisfy a pin.
+    let mut reported = std::collections::HashMap::new();
+    if let Runner::Node = runner {
+        for (index, case) in cases.iter().enumerate() {
+            let name = case.replace('\\', "\\\\").replace('#', "\\#");
+            if reported.insert(name, index).is_some() {
+                return (CheckOutcome::Incomplete, None);
+            }
+        }
+    }
     let mut found = Vec::new();
     let mut failed = None;
     let mut record = |name: &str, pass: bool| {
-        let index = cases.iter().position(|case| case == name)?;
+        let index = match runner {
+            Runner::Node => *reported.get(name)?,
+            Runner::Rust => cases.iter().position(|case| case == name)?,
+        };
         if found.contains(&index) {
             return None;
         }
         found.push(index);
         if !pass && failed.is_none() {
-            failed = Some(name.to_owned());
+            failed = Some(cases[index].clone());
         }
         Some(())
     };
@@ -140,6 +154,31 @@ mod tests {
     use proptest::prelude::*;
     const TAP: &str = "TAP version 13\n# Subtest: control\nok 1 - control\n  ---\n  duration_ms: 1.23\n  type: 'test'\n  ...\n1..1\n# tests 1\n# suites 0\n# pass 1\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 123\n";
     const RUST: &str = "\nrunning 1 test\ntest control ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.01s\n";
+
+    // [field.project]
+    #[test]
+    fn node_matches_only_the_reported_spelling_of_the_requested_case() {
+        for (name, printed) in [
+            (r"issue #42", r"issue \#42"),
+            (r"issue \#42", r"issue \\\#42"),
+            (r"a\b", r"a\\b"),
+        ] {
+            let report = TAP.replace("control", printed);
+            let classify_node = |case: &str, text: &str, success| {
+                classify(Runner::Node, &[case.to_owned()], success, text.as_bytes())
+            };
+            assert_eq!(classify_node(printed, &report, true), (Incomplete, None));
+            assert_eq!(classify_node(name, &report, true), (Passed, None));
+            assert_eq!(
+                classify_node(name, &report.replace("ok 1", "not ok 1"), false),
+                (Failed, Some(name.into()))
+            );
+            assert_eq!(
+                classify_node(name, &report.replacen(printed, name, 1), true),
+                (Incomplete, None)
+            );
+        }
+    }
 
     // [field.project]
     #[test]

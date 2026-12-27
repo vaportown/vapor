@@ -202,6 +202,7 @@ impl Grid {
     /// `rows` has the cells of the names in each row, and `ends` those of its right end.
     fn new(rows: &[Vec<usize>], ends: usize, cx: &Cx) -> Self {
         let label = match cx.width {
+            _ if cx.pictures && !rows.is_empty() => 5,
             ..TINY => 5,
             WIDE.. => 13,
             _ => 8,
@@ -367,19 +368,24 @@ impl Chooser {
                     pieces
                 })
                 .collect();
-            let label = client(row.client, cx);
-            let mut label = Some(Piece::tap(
-                Tone::Dim,
-                label,
-                Hit::Pick(Word::Client(row.client)).tap(),
-            ));
+            let choose = Hit::Pick(Word::Client(row.client)).tap();
+            let mut label = Some(if cx.pictures {
+                Piece::Mark(crate::view::Mark::Client(row.client))
+            } else {
+                Piece::tap(Tone::Dim, client(row.client, cx), &choose)
+            });
             // Names that are too long for the columns follow each other instead.
             let flow = grid.fit(&words, false, width(&end)) < words.len();
             let (mut rest, mut end) = (&words[..], Some(end));
             while !rest.is_empty() {
                 let room = end.as_ref().map_or(0, |end| width(end));
                 let (now, after) = rest.split_at(grid.fit(rest, flow, room));
+                let icon = cx.pictures && label.is_some();
                 let mut line = grid.row(row.client.name(), label.take(), now, flow);
+                if icon {
+                    // The model names have their own targets over the client row.
+                    line.tap = Some(Tap(choose.clone()));
+                }
                 line.marked = now.iter().flatten().any(is_on);
                 line.right = end.take().unwrap_or_default();
                 lines.push(line);

@@ -255,6 +255,11 @@ fn scoped_router(
             .merge(crate::events_v2::guarded_read(
                 crate::prompt_history::routes()
                     .route(
+                        vapor_proto::work::ROUTE,
+                        post(crate::work::handle)
+                            .layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
+                    )
+                    .route(
                         vapor_proto::field::ROUTE,
                         post(crate::field::handle)
                             .layer(axum::extract::DefaultBodyLimit::max(32 * 1024)),
@@ -313,6 +318,12 @@ fn scoped_router(
             ))
             .merge(crate::events_v2::guarded(
                 crate::landing::routes(),
+                state.clone(),
+                rule,
+                auth_token.clone(),
+            ))
+            .merge(crate::events_v2::guarded_read(
+                crate::monitors::routes(),
                 state.clone(),
                 rule,
                 auth_token.clone(),

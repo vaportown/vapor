@@ -243,6 +243,23 @@ async fn every_command_prints_its_help_and_does_nothing_else() {
 }
 
 #[tokio::test]
+async fn vapor_prints_its_own_version_and_does_nothing_else() {
+    let expected = format!("vapor {}\n", env!("CARGO_PKG_VERSION"));
+    for ran in run_all(["--version", "-V", "version"].map(String::from)).await {
+        assert_eq!(ran.exit(), Some(0), "vapor {}: {:?}", ran.typed, ran.output);
+        assert_eq!(ran.said(), expected, "vapor {}", ran.typed);
+        assert!(ran.complained().is_empty(), "vapor {}", ran.typed);
+        assert!(
+            ran.touched_nothing(),
+            "vapor {}: asked={} left={:?}",
+            ran.typed,
+            ran.asked,
+            ran.left
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_client_prints_its_own_help_and_version() {
     let expected = [
         ("claude --help", "claude --help"),
@@ -570,13 +587,33 @@ async fn grid_forwards_the_command_without_opening_vapor() {
     let dir = programs();
     let missing = run(dir.path(), "grid status".into()).await;
     assert_ne!(missing.exit(), Some(0));
-    assert!(missing.complained().contains("https://vapor.town/grid"));
+    let install = "brew install vaportown/tap/vapor-grid";
+    assert!(
+        missing
+            .complained()
+            .contains("https://vapor.town/grid#install")
+    );
+    assert!(missing.complained().contains(install));
+    assert!(missing.complained().contains("Linux"));
+    assert!(missing.complained().contains("uv tool install --python"));
+    let grid = COMMANDS.iter().find(|cmd| cmd.name == "grid").unwrap();
+    assert!(grid.subcommands.contains(&"check"));
     assert!(missing.touched_nothing());
+    let help = run(dir.path(), "grid --help".into()).await;
+    assert_eq!(help.exit(), Some(0));
+    assert!(help.said().contains(install));
+    assert!(help.said().contains("vapor grid check [NAME]"));
+    assert!(help.said().contains("npm test"));
+    assert!(help.touched_nothing());
     write_executable(
         dir.path().join("vapor-grid"),
         "#!/bin/sh\nprintf '<%s>' \"$@\"\nexit 75\n",
         0o755,
     );
+    let check = run(dir.path(), "grid check web".into()).await;
+    assert_eq!(check.said(), "<check><web>");
+    assert_eq!(check.exit(), Some(75));
+    assert!(check.touched_nothing());
     let ran = run(dir.path(), "grid run -- echo * --help".into()).await;
     assert_eq!(ran.said(), "<run><--><echo><*><--help>");
     assert_eq!(ran.exit(), Some(75));

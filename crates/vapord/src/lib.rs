@@ -29,6 +29,7 @@ pub mod http;
 pub mod inbox;
 pub mod landing;
 mod missions;
+pub mod monitors;
 mod presence;
 mod prompt_history;
 mod session_approval;
@@ -38,6 +39,7 @@ pub mod shepherd;
 mod shepherd_sweep;
 mod signins;
 mod summary_writer;
+mod work;
 
 #[cfg(test)]
 #[must_use]

@@ -215,7 +215,7 @@ fn is(need: &Need, version: &(String, String)) -> bool {
     (&need.id, &need.seen) == (&version.0, &version.1)
 }
 
-fn version(need: &Need) -> (String, String) {
+pub(crate) fn version(need: &Need) -> (String, String) {
     (need.id.clone(), need.seen.clone())
 }
 
@@ -664,7 +664,7 @@ fn whole<'a>(need: &Need, home: &'a Home, cx: &Cx) -> (Vec<Line>, Cow<'a, [Momen
     let mut past: &[Moment] = &[];
     let session = need.session.as_ref().and_then(|id| home.session(id));
     if let Some(session) = session {
-        lines.extend(tiles::facts(session, home, width));
+        lines.extend(tiles::facts(session, home, cx, width));
         past = tiles::past(session, home.recent(&session.id));
     }
     if !lines.is_empty() {
@@ -2028,8 +2028,10 @@ impl Part for Queue {
             if self.spoken.as_ref() == Some(at) {
                 self.voice.stop(&mut field);
             }
-            self.finished
-                .push_front((std::mem::take(&mut self.from), field));
+            if !at.1.starts_with("question-") {
+                self.finished
+                    .push_front((std::mem::take(&mut self.from), field));
+            }
         }
         self.sent.retain_mut(|sent| {
             if needs.iter().any(|n| is(n, &sent.version)) {
@@ -2045,6 +2047,7 @@ impl Part for Queue {
                 return true;
             }
             if let Some(field) = self.written.remove(v)
+                && !v.1.starts_with("question-")
                 && !field.is_empty()
             {
                 self.finished.push_back((std::mem::take(from), field));
@@ -2119,7 +2122,9 @@ impl Part for Queue {
                     if self.at.as_ref() == Some(&sent.version) {
                         self.writing = false;
                     }
-                    self.finished.push_back((sent.from, field));
+                    if !sent.version.1.starts_with("question-") {
+                        self.finished.push_back((sent.from, field));
+                    }
                 }
             }
             message
@@ -2137,14 +2142,17 @@ impl Part for Queue {
 
     /// Keep the field and its title. The body of a request can contain a secret.
     fn save(&self) -> Value {
-        let written = self.written.iter().filter(|(_, field)| !field.is_empty());
+        let written = self
+            .written
+            .iter()
+            .filter(|((_, seen), field)| !seen.starts_with("question-") && !field.is_empty());
         let written: Value = written
             .map(|((id, seen), field)| (id.clone(), serde_json::json!([seen, field.save()])))
             .collect();
         let place = self
             .at
             .as_ref()
-            .filter(|_| self.finished().is_none())
+            .filter(|(_, seen)| self.finished().is_none() && !seen.starts_with("question-"))
             .map(|at| Place {
                 version: at.clone(),
                 from: self.from.clone(),
@@ -2161,14 +2169,20 @@ impl Part for Queue {
             .iter()
             .map(|(title, field)| (title, field.save()))
             .collect();
-        let ticked: Vec<_> = self.ticked.iter().collect();
+        let ticked: Vec<_> = self
+            .ticked
+            .iter()
+            .filter(|((_, seen), _)| !seen.starts_with("question-"))
+            .collect();
         serde_json::json!({ "written": written, "place": place, "finished": finished, "ticked": ticked })
     }
 
     fn restore(&mut self, mut saved: Value) {
         // Older screens saved just the map of drafts, with a pair for each ID.
         if saved["written"].is_object() {
-            if let Ok(place) = serde_json::from_value::<Place>(saved["place"].take()) {
+            if let Ok(place) = serde_json::from_value::<Place>(saved["place"].take())
+                && !place.version.1.starts_with("question-")
+            {
                 self.at = Some(place.version);
                 self.from = place.from;
                 self.on = place.choice;
@@ -2185,9 +2199,13 @@ impl Part for Queue {
                     self.finished.push_back((title, field));
                 }
             }
-            if let Ok(ticked) = serde_json::from_value::<Vec<_>>(saved["ticked"].take()) {
+            if let Ok(ticked) = serde_json::from_value::<Vec<((String, String), Vec<usize>)>>(
+                saved["ticked"].take(),
+            ) {
                 for (version, picks) in ticked {
-                    self.ticked.insert(version, picks);
+                    if !version.1.starts_with("question-") {
+                        self.ticked.insert(version, picks);
+                    }
                 }
             }
             saved = saved["written"].take();
@@ -2197,7 +2215,9 @@ impl Part for Queue {
         };
         for (id, value) in saved {
             // Older saves have only the ID. We cannot tell which question they answered.
-            if let Ok((seen, field)) = serde_json::from_value::<(String, Value)>(value) {
+            if let Ok((seen, field)) = serde_json::from_value::<(String, Value)>(value)
+                && !seen.starts_with("question-")
+            {
                 self.written.entry((id, seen)).or_default().restore(field);
             }
         }

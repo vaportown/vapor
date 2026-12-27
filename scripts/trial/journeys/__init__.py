@@ -9,7 +9,7 @@ JOURNEYS = {}
 
 def journey(*says, limit=60, new=False, classic=False):
     """`says` names the sentences of SPEC.md that the journey shows. After `limit` seconds it counts as stuck.
-    A `new` one hasn't passed three times in a row on every machine yet. When it fails, that is told and doesn't count.
+    A `new` one hasn't passed three times in a row on every machine yet. A sweep reports failures. Use --require to count them.
     With `classic` it is walked a second time with Claude Code's classic screen, in conversations that the person gave a title."""
     def add(walk):
         walk.says, walk.limit, walk.new = says, limit, new

@@ -105,6 +105,11 @@
         {
           "class": "fact",
           "emitted": true,
+          "name": "session.switch.attempt.rejected"
+        },
+        {
+          "class": "fact",
+          "emitted": true,
           "name": "session.switch.committed"
         },
         {
@@ -720,6 +725,12 @@
       "types": [
         "session.switch.failed",
         "session.switch.cancelled"
+      ]
+    },
+    {
+      "alias": "switch_attempt_rejected",
+      "types": [
+        "session.switch.attempt.rejected"
       ]
     },
     {

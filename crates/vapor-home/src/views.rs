@@ -167,7 +167,7 @@ pub(crate) fn conversation_room(free: usize) -> usize {
 /// Three rows for the session, model and tabs, then the draft and its controls.
 /// The actual conversation and a wrapped draft take precedence over the result.
 pub fn conversation_preview(doc: &Document, columns: u16, rows: u16) -> Preview {
-    let (margins, _) = crate::columns::conversation(columns);
+    let margins = crate::columns::Columns::of(columns).conversation();
     let room = conversation_room(usize::from(rows.saturating_sub(5)));
     render_preview(doc, columns, rows, margins, Region::Main, room)
 }

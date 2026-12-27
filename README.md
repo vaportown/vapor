@@ -15,11 +15,15 @@ Claude Code can keep working while you answer Codex. [Open the same Rex pane](ht
 
 You need a Mac with Apple silicon, or Linux on x86-64 or ARM64. Install [Rex](https://www.superlogical.com/rex/docs/installation) and a coding client there. One Claude Code, Codex, or Antigravity login is enough. OpenCode can use a local model.
 
-If you use Vapor 0.7, [read the migration steps](https://vapor.town/docs/mac-app) before upgrading.
+On Apple silicon with macOS 15 or later, you can [set up Vapor for Mac](https://vapor.town/docs/mac-app) and open it from the menu bar.
+
+The installer includes [Vapor Field](#share-a-decision-between-agents) and [Vapor Trail](https://vapor.town/trail). The Homebrew formula for Vapor omits Trail. [Vapor Grid](#queue-commands-across-terminals) and the [Vapor Browser](#finish-a-step-in-browser) Mac app have separate installers.
 
 ### Ask your agent
 
-> Check whether Rex, Vapor, and my coding client are installed on this machine. Show me what is missing. Ask before installing software or starting a service. Leave sign-in to me. Then run `vapor harness status` and tell me which logins are ready.
+```text
+Use https://vapor.town/docs#install to check for Rex, Vapor, and my coding client on this machine. Reuse working installations. Show me what is missing and the next step. Ask before installing software or starting a service. Leave sign-in to me.
+```
 
 ### Install by hand
 
@@ -47,6 +51,8 @@ If setup did not open, run `vapor` in your project folder. Use the command the i
 
 After you add a login, review [what Vapor does by itself](docs/settings.md). If the choices are out of view, Enter shows them. Press Enter on **Keep these** to save them. To change them later, open **Settings** under **Usage** or run `vapor settings` outside an agent session.
 
+Setup selects **Run Vapor Shepherd**. Keeping it starts scheduled health checks that use your login allowance. Turn it off before confirming if you only want to run checks by hand.
+
 Before you send a prompt, check [which requests Vapor can approve](#permission-requests). Routine approvals can include a push or deployment.
 
 ## Start a session
@@ -63,6 +69,8 @@ Run `vapor` to return to the screen in Rex. Use `vapor --here` for the current t
 
 - **Answer an agent.** Vapor checks that the pane shows the same request before sending your answer.
 - **Find a session.** Search titles and [chapter summaries](docs/prompt-history.md), including those of closed sessions. After a Rex restart, Vapor offers to reopen sessions that ended with it.
+- **Pick up a request.** Open the session or mission to see what’s blocking it and what to try next. [Keep the review when you hand off the work](docs/work.md).
+- **Find unfinished work.** [Vapor Shepherd](docs/missions.md#find-unfinished-work-with-vapor-shepherd) can flag a closed Rex pane with uncommitted changes. In a trusted project, run `vapor shepherd sweep --dir .` once without starting a mission.
 - **Check usage.** A forecast such as `Codex ~Sat 11am` estimates when you’ll run out. [At a limit](#at-a-usage-limit), Vapor can switch logins or wait in the same pane.
 - **Keep a job running.** Give a [mission](docs/missions.md) a brief. Its manager starts agents, checks their work, and tries another approach when a worker fails.
 
@@ -150,7 +158,7 @@ Reviews of requests, mission managers, and the summaries that you allow run on y
 
 ### Report a problem
 
-Press `?` at an empty prompt, then Ctrl+B. In the source build, you can read the draft offline. Press Esc to cancel or Enter to edit it on GitHub. Vapor 0.8.7 opens GitHub directly. If the shortcut is missing, [open an issue on GitHub](https://github.com/vaportown/vapor/issues/new).
+Press `?` at an empty prompt, then Ctrl+B. Read the draft offline. Press Esc to cancel or Enter to edit it on GitHub. If the shortcut is missing, [open an issue on GitHub](https://github.com/vaportown/vapor/issues/new).
 
 In builds with the shortcut, `vapor bug` prints the draft link even if the service won’t start. An agent can read the same draft with `vapor bug --json`. It includes the Vapor version, operating system, and architecture. Review the public text before you submit it. [Report security problems privately](https://github.com/vaportown/vapor/security/policy).
 
@@ -158,28 +166,54 @@ In builds with the shortcut, `vapor bug` prints the draft link even if the servi
 
 Run `vapor guide` for [the instructions available inside a session](docs/agents.md). Use `vapor land --no-merge` to [watch GitHub checks](docs/landing.md) without authorizing a merge. The [event log](docs/events.md) distinguishes a request someone saw from one they answered.
 
+### Keep a review through a handoff
+
+Ask your agent in a session or a mission.
+
+> Fix the upload retry. Have a second session check that two timeouts produce one upload. Track the review with Vapor and stop at a reviewed draft.
+
+Run `vapor work` to see open requests. A new commit needs a new review. You can [transfer the request](docs/work.md#change-who-follows-up) to a mission when you want its manager to keep it moving.
+
+### Watch a schedule or GitHub run across switches
+
+Client-side timers and loops stop when a session switches logins or clients at a usage limit. Register a workflow run or recurring check with [`vapor monitor`](docs/monitors.md) so `vapord` keeps watching across switches and restarts, then wakes whichever harness runs the session next.
+
+```sh
+vapor monitor add --github-run owner/repo#123456 "Report any failed job."
+vapor monitor add --every 10m --max-checks 24 --key release-review "Check release status."
+```
+
 ### Share a decision between agents
 
-Look up a file before a second agent edits it. [Vapor Field](https://vapor.town/field) shows the work in progress, the current decision, and any session chapters that explain it.
+Look up a file before a second agent edits it. [Vapor Field](https://vapor.town/field) shows who reserved it, the current decision, and any session chapters that explain it.
 
 ```sh
 vapor field ask "When should uploads retry?"
 vapor field find --file src/upload.rs
 ```
 
-To [replay a project check](docs/field.md#replay-a-project-check), run `vapor field checks` in this repository. Review the example that failed, the control, and the exact test names. You can [require these tests on a mission](docs/missions.md) before it finishes.
+To [replay a project check](docs/field.md#replay-a-project-check), run `vapor field checks` in this repository. Review the example that failed, the control, and the exact test names. You can require these tests for [one request](docs/work.md#require-a-project-check) or [a mission](docs/missions.md#require-a-passing-test-before-a-mission-finishes).
 
 Git worktrees share one board on this computer. Check suggestions against your branch. Commit rules that other clones need. For a board without Rex or a running Vapor service, [install the standalone command](docs/field.md#use-field-on-its-own).
 
-### Queue builds on a busy Mac
+### Queue commands across terminals
 
-[Vapor Grid](https://vapor.town/grid) queues jobs across terminals. On an Apple silicon Mac, [install Grid separately](https://github.com/vaportown/vapor-grid) and check the queue before launching another build.
+Give commands that share an output folder the same lane. In a Node project with a test script, run this in two terminals. The second test waits for the first to finish.
 
 ```sh
-vapor-grid status
+vapor grid run --lane web -- npm test
 ```
 
-With Vapor built from this source, use `vapor grid status` or `vapor grid run -- cargo test`. Grid uses this Mac by default. [Configure a trusted Mac](https://vapor.town/docs/grid) to run eligible checks over SSH when this one is busy.
+[Install Vapor Grid](https://vapor.town/grid#install) separately on macOS or Linux. Vapor looks for `vapor-grid` on your path. On an Apple silicon Mac with Homebrew, install it and check the queue.
+
+```sh
+brew install vaportown/tap/vapor-grid &&
+  vapor grid status
+```
+
+Use [named checks](https://vapor.town/docs/grid#checks) to save a command or let a trusted computer run it when yours is busy. Grid runs commands locally by default.
+
+On Windows or without Vapor, use `vapor-grid` in place of `vapor grid`. The [Grid repository on GitHub](https://github.com/vaportown/vapor-grid) covers standalone setup.
 
 ## Update
 
@@ -192,9 +226,9 @@ mode = "notify"
 
 Run `vapor update --check` to see what's available and `vapor update` to install it. For a package manager, follow the instructions Vapor prints. If you installed as root or outside your home folder, rerun the installer.
 
-If Vapor learns that your release was withdrawn, `vapor update` returns to a previous release and keeps your update settings. To go back yourself and pause automatic installs, run `vapor update --rollback`. Both need a previous release on disk and skip known withdrawals. If vapor.town is unavailable, the updater can use a signed release from GitHub, but it lacks the withdrawal list. A manual rollback could then select a withdrawn release.
+If your release was withdrawn, `vapor update` switches to a saved installation and keeps your update settings. To undo an update and pause automatic installs, run `vapor update --rollback`. Both require a saved installation on disk and skip known withdrawals. If vapor.town is unavailable, the updater can use a signed release from GitHub, but it lacks the withdrawal list. A manual rollback could then select a withdrawn release.
 
-If Vapor can't pause automatic installs, it tells you how to set `notify` by hand. After you install a newer release with `vapor update`, the daemon restores your previous mode on startup unless you changed it.
+If Vapor can't pause automatic installs, it tells you how to set `notify` by hand. After the next installation with `vapor update`, the daemon restores your saved mode on startup unless you changed it.
 
 In its sessions, Vapor turns off Antigravity's own updater and Codex's question about updates. While you are signed in, `vapord` runs `agy update` and `codex update` in the background, at most every six hours. It updates only the copies that their own installers made. If you installed Codex another way, or chose a release, run `codex update` yourself. `vapor doctor` tells you if the last update failed.
 

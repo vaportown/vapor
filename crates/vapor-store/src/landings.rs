@@ -20,7 +20,7 @@ use crate::sqlite_ffi::{SqlRow, SqlVal, SqliteConn};
 
 /// A claim the wrapper has not settled after this long returns to the queue.
 pub const INBOX_CLAIM_SECS: u64 = InboxMessage::LIVE_SECS;
-/// Messages older than this are deleted, whatever became of them.
+/// Retention for inbox messages other than pending, unread work notices.
 pub const INBOX_KEEP_SECS: u64 = 7 * 24 * 60 * 60;
 /// The outcome of a message settled untyped because a newer message of the same
 /// sender says more.
@@ -373,12 +373,20 @@ fn landing_rows(
 }
 
 fn inbox_row(row: &SqlRow) -> InboxRow {
+    let id = row.get_string(0);
+    // [work.request] Older daemons route the stored source to the mission
+    // guard, which withholds every key outside the mission/ namespace.
+    // Restore the work sender for both authorization and display.
+    let source = match row.text(4) {
+        "mission" if id.starts_with("work/") => "work",
+        source => source,
+    };
     InboxRow {
-        id: row.get_string(0),
+        id,
         session: row.get_string(1),
         wrapper_session: row.get_string(2),
         text: row.get_string(3),
-        source: row.get_string(4),
+        source: source.to_owned(),
         state: row.get_string(5),
         created: row.get_u64(6),
         claimed_at: opt_u64(row, 7),
@@ -447,7 +455,7 @@ impl VaporStore {
     /// request and its reader share the daemon's store, including across clones.
     #[must_use]
     pub fn landing_recipient(&self, record: &str, wrapper: Option<&str>) -> Arc<LandingRecipient> {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.lock();
         Self::recipient(&mut guard.landing_lookups, record, wrapper)
     }
 
@@ -459,7 +467,7 @@ impl VaporStore {
         id: &str,
         wrapper_for: impl Fn(&str) -> Option<&'a str>,
     ) -> Result<Option<(LandingRow, LandingReaders)>, String> {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.lock();
         let Some(row) = landing_rows(&guard.conn, "WHERE id = ?1", &[id.into()])?.pop() else {
             return Ok(None);
         };
@@ -511,7 +519,7 @@ impl VaporStore {
         recipient: Option<Arc<LandingRecipient>>,
         before: Option<&LandingRow>,
     ) -> Result<LandingJoin, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.lock();
         let muted = recipient.is_some_and(|reader| {
             let pending = Arc::downgrade(&reader);
             new.session != Some((reader.record.as_str(), reader.wrapper.as_deref()))
@@ -520,7 +528,7 @@ impl VaporStore {
                     .iter()
                     .any(|entry| entry.ptr_eq(&pending))
         });
-        guard.conn.with_tx(|conn| {
+        let joined = guard.conn.with_tx(|conn| {
             let key: [SqlVal; 3] = [new.host.into(), new.repo.into(), new.pr.into()];
             let existing = conn.query(
                 "SELECT id, next_poll IS NOT NULL, cancel_requested IS NOT NULL, url, merge, person_watch, withdrawals FROM landings \
@@ -664,7 +672,9 @@ impl VaporStore {
                 .pop()
                 .ok_or("the registered landing is missing")?;
             Ok(LandingJoin::Joined(Box::new(row), created))
-        })
+        })?;
+        self.record_commit();
+        Ok(joined)
     }
 
     /// On startup, bring forward watches this build can no longer poll.
@@ -675,8 +685,7 @@ impl VaporStore {
         now: u64,
         wake: impl Fn(&str) -> bool,
     ) -> Result<(), String> {
-        let guard = self.lock();
-        guard.conn.with_tx(|conn| {
+        self.write_tx(|conn| {
             let future = conn.query(
                 "SELECT id, url FROM landings WHERE host = ?1 AND next_poll > ?2",
                 &[host.into(), now.into()],
@@ -701,13 +710,16 @@ impl VaporStore {
         now: u64,
         limit: usize,
     ) -> Result<Vec<LandingRow>, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        landing_rows(
-            &guard.conn,
-            "WHERE host = ?1 AND next_poll IS NOT NULL AND next_poll <= ?2 \
-             ORDER BY next_poll, id LIMIT ?3",
-            &[host.into(), now.into(), (limit as u64).into()],
-        )
+        self.read(|conn| {
+            conn.with_snapshot(|conn| {
+                landing_rows(
+                    conn,
+                    "WHERE host = ?1 AND next_poll IS NOT NULL AND next_poll <= ?2 \
+                     ORDER BY next_poll, id LIMIT ?3",
+                    &[host.into(), now.into(), (limit as u64).into()],
+                )
+            })
+        })
     }
 
     /// Stores what a step left. Returns `false` when the landing is gone.
@@ -724,8 +736,7 @@ impl VaporStore {
         seq: u64,
         waiting: &[LandingWaitMessage<'_>],
     ) -> Result<bool, String> {
-        let guard = self.lock();
-        guard.conn.with_tx(|conn| {
+        self.write_tx(|conn| {
             // A withdrawal can arrive while GitHub is enabling auto-merge.
             // Do not postpone it when the in-flight step saves its receipt.
             let changed = conn.execute(
@@ -801,6 +812,7 @@ impl VaporStore {
                     want_merge.into(),
                 ],
             )?;
+            self.record_commit();
         }
         Ok(())
     }
@@ -812,8 +824,7 @@ impl VaporStore {
         host: &str,
         mut held: impl FnMut(&str, &str, &str, u64) -> bool,
     ) -> Result<(), String> {
-        let guard = self.lock();
-        guard.conn.with_tx(|conn| {
+        self.write_tx(|conn| {
             let pending = conn.query(
                 "SELECT rowid, landing_id, session, wrapper_session, seq, message_id
                  FROM landing_wait_messages WHERE host = ?1 ORDER BY rowid",
@@ -857,8 +868,7 @@ impl VaporStore {
     /// transaction. A reset mutes messages but leaves the session free to cancel.
     /// A join racing the last cancellation sees the cancel.
     pub fn landing_leave(&self, id: &str, record: &str, now: u64) -> Result<LandingLeave, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.conn.with_tx(|conn| {
+        self.write_tx(|conn| {
             let key = [id.into(), record.into()];
             let rows = conn.query(
                 "SELECT next_poll IS NOT NULL AND (person_watch OR EXISTS (
@@ -904,22 +914,25 @@ impl VaporStore {
 
     /// A session can withdraw its request after the last read of the forge.
     pub fn landing_begin_merge(&self, id: &str, sha: &str) -> Result<bool, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(guard.conn.execute(
+        let guard = self.lock();
+        let changed = guard.conn.execute(
             "UPDATE landings SET merge_sha = ?2, merge_event = NULL, recall_started = NULL, recall_failures = 0 WHERE id = ?1
             AND merge = 1 AND next_poll IS NOT NULL AND cancel_requested IS NULL",
             &[id.into(), sha.into()],
-        )? != 0)
+        )?;
+        self.record_commit();
+        Ok(changed != 0)
     }
 
     /// Save the receipt before the rest of the step, including when a
     /// cancellation arrived while the forge was answering.
     pub fn landing_confirm_merge(&self, id: &str, sha: &str, event: &str) -> Result<(), String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.lock();
         guard.conn.execute(
             "UPDATE landings SET merge_event = ?3 WHERE id = ?1 AND merge_sha = ?2 AND next_poll IS NOT NULL",
             &[id.into(), sha.into(), event.into()],
         )?;
+        self.record_commit();
         Ok(())
     }
 
@@ -928,23 +941,25 @@ impl VaporStore {
     /// or gone. [`Self::landing_save`] leaves the record alone, so a step that is
     /// stored while the cancel waits does not lose it.
     pub fn landing_cancel(&self, id: &str, now: u64) -> Result<bool, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.lock();
         let changed = guard.conn.execute(
             "UPDATE landings SET cancel_requested = COALESCE(cancel_requested, ?2), \
              next_poll = ?2 WHERE id = ?1 AND next_poll IS NOT NULL",
             &[id.into(), now.into()],
         )?;
+        self.record_commit();
         Ok(changed > 0)
     }
 
     /// Records the head commit a merge is about to be queued for, or was last
     /// queued for, apart from a step. Returns `false` when the landing is gone.
     pub fn landing_merge_sha(&self, id: &str, merge_sha: Option<&str>) -> Result<bool, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.lock();
         let changed = guard.conn.execute(
             "UPDATE landings SET merge_sha = ?2, merge_event = NULL, recall_started = NULL, recall_failures = 0 WHERE id = ?1",
             &[id.into(), opt_text(merge_sha)],
         )?;
+        self.record_commit();
         Ok(changed > 0)
     }
 
@@ -956,6 +971,7 @@ impl VaporStore {
              AND next_poll IS NOT NULL",
             &[id.into(), now.into()],
         )?;
+        self.record_commit();
         Ok(())
     }
 
@@ -966,17 +982,19 @@ impl VaporStore {
             "UPDATE landings SET next_poll = ?2 WHERE id = ?1 AND next_poll IS NOT NULL",
             &[id.into(), at.into()],
         )?;
+        self.record_commit();
         Ok(())
     }
 
     /// When the next landing of `host` is due, or `None` when none is running.
     pub fn landing_next_due(&self, host: &str) -> Result<Option<u64>, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let rows = guard.conn.query(
-            "SELECT MIN(next_poll) FROM landings WHERE host = ?1 AND next_poll IS NOT NULL",
-            &[host.into()],
-        )?;
-        Ok(rows.first().and_then(|row| opt_u64(row, 0)))
+        self.read(|conn| {
+            let rows = conn.query(
+                "SELECT MIN(next_poll) FROM landings WHERE host = ?1 AND next_poll IS NOT NULL",
+                &[host.into()],
+            )?;
+            Ok(rows.first().and_then(|row| opt_u64(row, 0)))
+        })
     }
 
     /// All running watches the old CLI could select by repository and number.
@@ -986,22 +1004,27 @@ impl VaporStore {
         repo: &str,
         pr: u64,
     ) -> Result<Vec<String>, String> {
-        let rows = self.lock().conn.query(
-            "SELECT url FROM landings WHERE host = ?1 AND repo = ?2 COLLATE NOCASE
-             AND pr = ?3 AND next_poll IS NOT NULL",
-            &[host.into(), repo.into(), pr.into()],
-        )?;
+        let rows = self.read(|conn| {
+            conn.query(
+                "SELECT url FROM landings WHERE host = ?1 AND repo = ?2 COLLATE NOCASE
+                 AND pr = ?3 AND next_poll IS NOT NULL",
+                &[host.into(), repo.into(), pr.into()],
+            )
+        })?;
         Ok(rows.iter().map(|row| row.get_string(0)).collect())
     }
 
     /// The landings of `host`, running or over, the newest first, at most `limit`.
     pub fn landings(&self, host: &str, limit: usize) -> Result<Vec<LandingRow>, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        landing_rows(
-            &guard.conn,
-            "WHERE host = ?1 ORDER BY created DESC, id LIMIT ?2",
-            &[host.into(), (limit as u64).into()],
-        )
+        self.read(|conn| {
+            conn.with_snapshot(|conn| {
+                landing_rows(
+                    conn,
+                    "WHERE host = ?1 ORDER BY created DESC, id LIMIT ?2",
+                    &[host.into(), (limit as u64).into()],
+                )
+            })
+        })
     }
 
     /// The landings of `host` that a session's conversation asked for, running or over, the
@@ -1012,21 +1035,23 @@ impl VaporStore {
         session: &str,
         limit: usize,
     ) -> Result<Vec<LandingRow>, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        landing_rows(
-            &guard.conn,
-            "WHERE host = ?1 AND id IN (
-                 SELECT landing_id FROM landing_sessions WHERE session = ?2 AND NOT muted
-             ) ORDER BY created DESC, id LIMIT ?3",
-            &[host.into(), session.into(), (limit as u64).into()],
-        )
+        self.read(|conn| {
+            conn.with_snapshot(|conn| {
+                landing_rows(
+                    conn,
+                    "WHERE host = ?1 AND id IN (
+                         SELECT landing_id FROM landing_sessions WHERE session = ?2 AND NOT muted
+                     ) ORDER BY created DESC, id LIMIT ?3",
+                    &[host.into(), session.into(), (limit as u64).into()],
+                )
+            })
+        })
     }
 
     /// Deletes the landings of `host` that were over before `before`, with their
     /// registrations, and returns their ids. A running landing is never deleted.
     pub fn landing_prune(&self, host: &str, before: u64) -> Result<Vec<String>, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.conn.with_tx(|conn| {
+        self.write_tx(|conn| {
             let over: [SqlVal; 2] = [host.into(), before.into()];
             let ids: Vec<String> = conn
                 .query(
@@ -1050,8 +1075,9 @@ impl VaporStore {
 
     /// One landing by id.
     pub fn landing(&self, id: &str) -> Result<Option<LandingRow>, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(landing_rows(&guard.conn, "WHERE id = ?1", &[id.into()])?.pop())
+        self.read(|conn| {
+            conn.with_snapshot(|conn| Ok(landing_rows(conn, "WHERE id = ?1", &[id.into()])?.pop()))
+        })
     }
 
     /// One landing by host, repository, and pull request number.
@@ -1061,37 +1087,41 @@ impl VaporStore {
         repo: &str,
         pr: u64,
     ) -> Result<Option<LandingRow>, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(landing_rows(
-            &guard.conn,
-            "WHERE host = ?1 AND repo = ?2 AND pr = ?3",
-            &[host.into(), repo.into(), pr.into()],
-        )?
-        .pop())
+        self.read(|conn| {
+            conn.with_snapshot(|conn| {
+                Ok(landing_rows(
+                    conn,
+                    "WHERE host = ?1 AND repo = ?2 AND pr = ?3",
+                    &[host.into(), repo.into(), pr.into()],
+                )?
+                .pop())
+            })
+        })
     }
 
     /// Recent delivery failures for a landing's detail. The range is its exact
     /// slash-terminated key prefix in the inbox's binary primary-key index.
     /// Deliberately retired and coalesced lines are already accounted for.
     pub fn landing_failed_lines(&self, id: &str) -> Result<Vec<(String, String)>, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let rows = guard.conn.query_cached(
-            "SELECT id, outcome FROM session_inbox
-             WHERE id >= ?1 AND id < ?2 AND source = 'landing' AND state = 'failed'
-               AND outcome NOT IN (?3, ?4, ?5)
-             ORDER BY settled_at DESC, id DESC LIMIT 3",
-            &[
-                format!("landing/{id}/").into(),
-                format!("landing/{id}0").into(),
-                INBOX_STALE.into(),
-                INBOX_SUPERSEDED.into(),
-                INBOX_COALESCED.into(),
-            ],
-        )?;
-        Ok(rows
-            .iter()
-            .map(|row| (row.get_string(0), row.get_string(1)))
-            .collect())
+        self.read(|conn| {
+            let rows = conn.query_cached(
+                "SELECT id, outcome FROM session_inbox
+                 WHERE id >= ?1 AND id < ?2 AND source = 'landing' AND state = 'failed'
+                   AND outcome NOT IN (?3, ?4, ?5)
+                 ORDER BY settled_at DESC, id DESC LIMIT 3",
+                &[
+                    format!("landing/{id}/").into(),
+                    format!("landing/{id}0").into(),
+                    INBOX_STALE.into(),
+                    INBOX_SUPERSEDED.into(),
+                    INBOX_COALESCED.into(),
+                ],
+            )?;
+            Ok(rows
+                .iter()
+                .map(|row| (row.get_string(0), row.get_string(1)))
+                .collect())
+        })
     }
 
     /// Deletes a landing and its registrations. Returns whether it was there.
@@ -1099,8 +1129,7 @@ impl VaporStore {
     /// typed, since it stays true, and the rest are settled untyped when they are
     /// claimed.
     pub fn landing_remove(&self, id: &str) -> Result<bool, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.conn.with_tx(|conn| {
+        self.write_tx(|conn| {
             conn.execute(
                 "DELETE FROM landing_sessions WHERE landing_id = ?1",
                 &[id.into()],
@@ -1112,16 +1141,18 @@ impl VaporStore {
     /// A correlation id identifies a message, but only the session it was
     /// addressed to can send a reply.
     pub fn inbox_recipient(&self, id: &str, session: &str, wrapper: &str) -> Result<bool, String> {
-        let rows = self.lock().conn.query(
-            "SELECT 1 FROM session_inbox WHERE id = ?1 AND session = ?2 AND wrapper_session = ?3",
-            &[id.into(), session.into(), wrapper.into()],
-        )?;
-        Ok(!rows.is_empty())
+        self.read(|conn| {
+            let rows = conn.query(
+                "SELECT 1 FROM session_inbox WHERE id = ?1 AND session = ?2 AND wrapper_session = ?3",
+                &[id.into(), session.into(), wrapper.into()],
+            )?;
+            Ok(!rows.is_empty())
+        })
     }
 
     /// Queues a message. Returns `false`, storing nothing, when a message was
     /// already stored under `put.id`, whatever became of it. Also deletes messages
-    /// older than [`INBOX_KEEP_SECS`].
+    /// older than [`INBOX_KEEP_SECS`], except pending notices for unread work.
     pub fn inbox_put(&self, put: &InboxPut<'_>, now: u64) -> Result<bool, String> {
         self.inbox_put_with_meta(put, None, now)
     }
@@ -1161,8 +1192,7 @@ impl VaporStore {
         landing: Option<LandingNotice<'_>>,
         now: u64,
     ) -> Result<Queued, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.conn.with_tx(|conn| {
+        self.write_tx(|conn| {
             if put.source == "mission" && !crate::missions::may_tell(conn, put.session, put.id)? {
                 return Ok(Queued::NoSession);
             }
@@ -1181,7 +1211,18 @@ impl VaporStore {
                 message_id = Self::landing_message_id(conn, put.id, put.session)?;
             }
             let cutoff = [now.saturating_sub(INBOX_KEEP_SECS).into()];
-            conn.execute("DELETE FROM session_inbox WHERE created < ?1", &cutoff)?;
+            // A hold or pause can outlast inbox retention. Preserve the
+            // original claim ID until this delivery settles or is superseded.
+            conn.execute(
+                "DELETE FROM session_inbox WHERE created < ?1 AND NOT (
+                    source = 'mission' AND state IN ('queued', 'claimed') AND EXISTS (
+                        SELECT 1 FROM work_delivery d JOIN work_records w ON w.id = d.work
+                        WHERE d.message = session_inbox.id AND d.session = session_inbox.session
+                          AND d.opened IS NULL AND w.open = 1
+                    )
+                 )",
+                &cutoff,
+            )?;
             conn.execute("DELETE FROM session_inbox_meta WHERE created < ?1", &cutoff)?;
             let added = conn.execute(
                 "INSERT OR IGNORE INTO session_inbox (id, session, wrapper_session, text, source, \
@@ -1267,8 +1308,7 @@ impl VaporStore {
             &mut dyn FnMut(&str) -> Result<Option<LandingRow>, String>,
         ) -> Result<InboxPlan, String>,
     {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.conn.with_tx(|conn| {
+        self.write_tx(|conn| {
             conn.execute(
                 "UPDATE session_inbox SET state = 'queued', carrier = NULL \
                  WHERE wrapper_session = ?1 AND state = 'claimed' AND claimed_at <= ?2",
@@ -1308,8 +1348,9 @@ impl VaporStore {
             for row in &waiting {
                 let told = match row.source.as_str() {
                     "mission" => crate::missions::may_tell(conn, &row.session, &row.id)?,
-                    // A check that failed gives a worker something to do too.
-                    "landing" => !crate::missions::rests(conn, &row.session)?,
+                    "work" => crate::work::delivery::may_tell(conn, row)?,
+                    // A check that failed or a monitor wake gives a worker something to do too.
+                    "landing" | "monitor" => !crate::missions::rests(conn, &row.session)?,
                     _ => true,
                 };
                 if !told {
@@ -1424,8 +1465,7 @@ impl VaporStore {
         } else {
             "failed"
         };
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.conn.with_tx(|conn| {
+        self.write_tx(|conn| {
             let changed = conn.execute(
                 "UPDATE session_inbox SET state = ?3, outcome = ?4, settled_at = ?5 \
                  WHERE id = ?1 AND wrapper_session = ?2 AND state IN ('queued', 'claimed')",
@@ -1469,7 +1509,8 @@ impl VaporStore {
         session_record: Option<&str>,
         now: u64,
     ) -> Result<usize, String> {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.lock();
+        let host = self.device_hex16();
         let changed = guard.conn.with_tx(|conn| {
             let retired = conn.execute(
                 "UPDATE session_inbox SET state = 'failed', outcome = ?2, settled_at = ?3, \
@@ -1485,8 +1526,15 @@ impl VaporStore {
                  WHERE wrapper_session = ?1 OR (?2 IS NOT NULL AND session = ?2)",
                 &[wrapper_session.into(), opt_text(session_record)],
             )?;
+            conn.execute(
+                "UPDATE session_monitors SET phase = 'cancelled', next_check_at_secs = NULL, \
+                 updated_at_secs = ?3, detail = 'conversation reset' \
+                 WHERE host = ?1 AND session_id = ?2 AND phase = 'active'",
+                &[host.into(), wrapper_session.into(), now.into()],
+            )?;
             Ok(retired)
         })?;
+        self.record_commit();
         // The same lock covers the join and the successful reset. Match
         // either identity, as for registrations already stored above.
         guard.landing_lookups.retain(|entry| {
@@ -1505,8 +1553,7 @@ impl VaporStore {
     /// Records that a wrapper session asks for its messages, and forgets those
     /// last recorded more than [`INBOX_READER_KEEP_SECS`] ago.
     pub fn inbox_reader_put(&self, wrapper_session: &str, now: u64) -> Result<(), String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.conn.with_tx(|conn| {
+        self.write_tx(|conn| {
             conn.execute(
                 "DELETE FROM session_inbox_readers WHERE seen < ?1",
                 &[now.saturating_sub(INBOX_READER_KEEP_SECS).into()],
@@ -1522,29 +1569,30 @@ impl VaporStore {
 
     /// Whether a wrapper session was recorded as asking for its messages.
     pub fn inbox_reader(&self, wrapper_session: &str) -> Result<bool, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let rows = guard.conn.query(
-            "SELECT 1 FROM session_inbox_readers WHERE wrapper_session = ?1",
-            &[wrapper_session.into()],
-        )?;
-        Ok(!rows.is_empty())
+        self.read(|conn| {
+            let rows = conn.query(
+                "SELECT 1 FROM session_inbox_readers WHERE wrapper_session = ?1",
+                &[wrapper_session.into()],
+            )?;
+            Ok(!rows.is_empty())
+        })
     }
 
     /// Every stored message for one session record, the oldest first.
     pub fn inbox(&self, session: &str) -> Result<Vec<InboxRow>, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(guard
-            .conn
-            .query(
-                &format!(
-                    "SELECT {INBOX_COLUMNS}, {INBOX_MODE} FROM session_inbox AS i
-                     WHERE session=?1 ORDER BY created,rowid"
-                ),
-                &[session.into()],
-            )?
-            .iter()
-            .map(inbox_row)
-            .collect())
+        self.read(|conn| {
+            Ok(conn
+                .query(
+                    &format!(
+                        "SELECT {INBOX_COLUMNS}, {INBOX_MODE} FROM session_inbox AS i
+                         WHERE session=?1 ORDER BY created,rowid"
+                    ),
+                    &[session.into()],
+                )?
+                .iter()
+                .map(inbox_row)
+                .collect())
+        })
     }
 }
 

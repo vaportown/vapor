@@ -73,6 +73,7 @@ enum Command {
     Attention(Vec<String>),
     Ask(Vec<String>),
     Land(Vec<String>),
+    Monitor(Vec<String>),
     Msg(Vec<String>),
     Prs(Vec<String>),
     ApproveHook(Vec<String>),
@@ -87,6 +88,7 @@ enum Command {
     Settings(Vec<String>),
     Mission(Vec<String>),
     Field(Vec<String>),
+    Work(crate::work::Plan),
     Search {
         query: String,
         project: Option<String>,
@@ -200,8 +202,7 @@ enum Command {
 
 /// Running sessions and old prompts, also in other projects, still call these names. The sentence
 /// is what an agent acts on, so it says what to do instead. They go after one release.
-const FORUM_GONE: &str = "Forum left Vapor. Say it in your last message. Put a long report into a Markdown file, and name the file there.";
-const FILES_GONE: &str = "Files left Vapor: keep a report in a Markdown file in the project.";
+const FILES_GONE: &str = "Save the report in a Markdown file in the project.";
 
 fn parse_args<I>(args: I) -> Result<Command, String>
 where
@@ -259,7 +260,7 @@ where
                 .take_while(|a| *a != "--")
                 .any(|a| a == "--forum")
             {
-                return Err(FORUM_GONE.into());
+                return Err(vapor_notify::REPORT_GONE.into());
             }
             Ok(Command::Ask(args))
         }
@@ -271,18 +272,15 @@ where
             _ => Err("usage: vapor bug [--json]".into()),
         },
         "land" => Ok(Command::Land(iter.collect())),
+        "monitor" | "monitors" => Ok(Command::Monitor(iter.collect())),
         "msg" | "message" => Ok(Command::Msg(iter.collect())),
         "prs" | "pr" => Ok(Command::Prs(iter.collect())),
         "approve-hook" => Ok(Command::ApproveHook(iter.collect())),
-        "forum" => Err(FORUM_GONE.into()),
+        "forum" => Err(vapor_notify::REPORT_GONE.into()),
         "field" | "board" => Ok(Command::Field(iter.collect())),
+        "work" => crate::work::parse(iter.as_slice()).map(Command::Work),
         "files" => Err(FILES_GONE.into()),
         "login" | "logout" => Err("Run `vapor harness login` to sign a login in.".into()),
-        gone @ ("links" | "notes" | "panel" | "trigger" | "workflow" | "health" | "routing"
-        | "sync" | "backup" | "facts" | "describe" | "cloud" | "plugin" | "fuel"
-        | "host" | "connection" | "index-media") => Err(format!(
-            "`vapor {gone}` left Vapor with 0.8. `vapor --help` shows what there is."
-        )),
         "guide" => match iter.next().as_deref() {
             None => Ok(Command::Guide),
             Some("-h" | "--help") => Ok(Command::Help),
@@ -299,9 +297,7 @@ where
             }
             _ => Err("A native resume wrapper requires its task ID.".into()),
         },
-        "model-wrapper" => {
-            Err("An older version of Vapor used this pane. You can close it.".into())
-        }
+        "model-wrapper" => Err("This pane cannot start a session. You can close it.".into()),
         "claude" => Ok(client(ProviderKind::Claude, iter.collect())),
         "codex" => Ok(client(ProviderKind::Codex, iter.collect())),
         "agy" | "antigravity" => Ok(client(ProviderKind::Antigravity, iter.collect())),
@@ -1067,6 +1063,22 @@ fn parse_provider(raw: &str) -> Result<ProviderKind, String> {
     }
 }
 
+fn only_a_text(args: &[String], parsed: &Result<Command, String>) -> bool {
+    asks_for_help(args)
+        || matches!(parsed, Ok(Command::View(a)) if views::offline(a))
+        || matches!(
+            parsed,
+            Ok(Command::Help
+                | Command::Version
+                | Command::Grid(_)
+                | Command::Desktop(_)
+                | Command::Layout(_)
+                | Command::Bug { .. }
+                | Command::AskClient { .. }
+                | Command::OpenCode(opencode::Action::Version))
+        )
+}
+
 #[tokio::main]
 pub async fn run_from_env() -> ExitCode {
     let Ok(args) = env::args_os()
@@ -1127,18 +1139,7 @@ pub async fn run_from_env() -> ExitCode {
         return exit_code(result);
     }
     let parsed = parse_args(args.clone());
-    let only_a_text = asks_for_help(&args)
-        || matches!(&parsed, Ok(Command::View(a)) if views::offline(a))
-        || matches!(
-            parsed,
-            Ok(Command::Help
-                | Command::Grid(_)
-                | Command::Desktop(_)
-                | Command::Layout(_)
-                | Command::Bug { .. }
-                | Command::AskClient { .. }
-                | Command::OpenCode(opencode::Action::Version))
-        );
+    let only_a_text = only_a_text(&args, &parsed);
     let parsed = match parsed {
         // Nothing is opened, asked, or written down for it.
         Ok(cmd) if only_a_text && handed.is_none() => return exit_code(run_command(cmd).await),
@@ -1434,9 +1435,24 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
         Command::SessionApproval(args) => crate::session_approval::run(&args).await,
         Command::SessionInput(args) => crate::session_approval::input(&args).await,
         Command::Grid(args) => {
+            const INSTALL: &str = "Install Grid separately. Choose one command.
+Apple silicon Mac with Homebrew
+  brew install vaportown/tap/vapor-grid
+Linux or macOS with uv
+  uv tool install --python 3.13 https://github.com/vaportown/vapor-grid/archive/refs/heads/main.zip
+Check the install with vapor grid hosts.
+https://vapor.town/grid#install";
             if args.is_empty() || asks_for_help(&args) || args == ["help"] {
                 println!(
-                    "vapor grid status | hosts | jobs\nvapor grid files cargo|swift\nvapor grid run [--mem GB] [--lane NAME] [--verify-only] -- COMMAND\nQueue a build with Vapor Grid on macOS. Install it separately from https://vapor.town/grid"
+                    "Queue a command across terminals with Vapor Grid.
+  vapor grid run --lane web -- npm test
+
+vapor grid status | hosts | jobs
+vapor grid check [NAME]        List saved checks or run one
+vapor grid files cargo|swift   Preview a Mac source transfer
+vapor grid run [--mem GB] [--lane NAME] [--verify-only] -- COMMAND
+
+{INSTALL}"
                 );
                 return Ok(0);
             }
@@ -1448,9 +1464,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                         })
                         .map(|dir| dir.join("vapor-grid"))
                 })
-                .ok_or(
-                    "Install Vapor Grid from https://vapor.town/grid and put `vapor-grid` on PATH.",
-                )?;
+                .ok_or_else(|| format!("Vapor couldn't find `vapor-grid` on PATH.\n{INSTALL}"))?;
             let error = vapor_os::update::exec(std::process::Command::new(path).args(args));
             Err(format!("Vapor couldn't start `vapor-grid`: {error}"))
         }
@@ -1462,6 +1476,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
         Command::Attention(args) => Ok(crate::presence_cli::run("attention", &args)),
         Command::Ask(args) => crate::notification_cli::run_ask(&args).await,
         Command::Land(args) => crate::land_cli::run(&args).await,
+        Command::Monitor(args) => crate::monitor_cli::run(&args).await,
         Command::Msg(args) => crate::msg_cli::run(&args).await,
         Command::Prs(args) => crate::prs_cli::run(&args).await,
         Command::ApproveHook(args) => crate::approve_hook::run(&args).await,
@@ -1478,6 +1493,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
         Command::Desktop(args) => desktop::run(&args),
         Command::Settings(args) => settings::run(&args).await,
         Command::Field(args) => crate::field::run(&args).await,
+        Command::Work(plan) => crate::work::run(plan).await,
         Command::Mission(args) => crate::mission::run(&args).await,
         Command::Help => {
             println!("{}", crate::embedded_text::help()?);
@@ -3169,10 +3185,17 @@ mod tests {
     use std::path::Path;
 
     #[test]
-    fn a_name_that_left_with_0_8_does_not_read_like_a_typo() {
+    fn unavailable_commands_point_to_the_command_list() {
         for name in ["links", "panel", "host"] {
             let said = parse_args(vec_s(&[name])).unwrap_err();
-            assert!(said.contains("left Vapor with 0.8"), "{said}");
+            assert!(
+                said.contains(name) && said.contains("vapor --help"),
+                "{said}"
+            );
+            assert!(
+                !said.contains("left Vapor") && !said.contains("0.8"),
+                "{said}"
+            );
         }
         let said = parse_args(vec_s(&["login"])).unwrap_err();
         assert!(said.contains("vapor harness login"), "{said}");
@@ -3906,6 +3929,14 @@ mod tests {
         );
         assert_eq!(parse_args(vec_s(&["--help"])).unwrap(), Command::Help);
         assert_eq!(parse_args(vec_s(&["--version"])).unwrap(), Command::Version);
+        for args in [vec_s(&["--version"]), vec_s(&["-V"]), vec_s(&["version"])] {
+            let parsed = parse_args(args.clone());
+            assert_eq!(parsed.as_ref().ok(), Some(&Command::Version));
+            assert!(
+                only_a_text(&args, &parsed),
+                "expected no state for {args:?}"
+            );
+        }
 
         assert_eq!(
             parse_args(vec_s(&[
@@ -4050,14 +4081,21 @@ mod tests {
     #[test]
     fn retired_commands_say_what_to_use() {
         for (args, say) in [
-            (&["forum"][..], FORUM_GONE),
-            (&["forum", "post", "--title", "x"], FORUM_GONE),
-            (&["ask", "--forum", "Which one?"], FORUM_GONE),
+            (&["forum"][..], vapor_notify::REPORT_GONE),
+            (
+                &["forum", "post", "--title", "x"],
+                vapor_notify::REPORT_GONE,
+            ),
+            (&["ask", "--forum", "Which one?"], vapor_notify::REPORT_GONE),
             (&["report", "Done", "--problem"], vapor_notify::REPORT_GONE),
             (&["report", "--help"], vapor_notify::REPORT_GONE),
             (&["files", "add", "report.md"], FILES_GONE),
         ] {
             assert_eq!(parse_args(vec_s(args)).unwrap_err(), say, "{args:?}");
+            assert!(
+                say.contains("Markdown") && !say.contains("left Vapor") && !say.contains("is gone"),
+                "{say}"
+            );
         }
         assert!(parse_args(vec_s(&["ask", "--", "--forum"])).is_ok());
     }
@@ -5157,6 +5195,7 @@ mod tests {
         let guide = crate::embedded_text::guide().unwrap();
         assert!(guide.starts_with("# Working in a Vapor session"));
         assert!(guide.contains("vapor land --no-merge"));
+        assert!(guide.contains("`vapor work`") && guide.contains("vapor work show"));
         assert!(guide.contains("vapor ask \"<question>\""));
         assert!(guide.contains("vapor msg send"));
         assert!(!guide.contains("Forum") && !guide.contains("vapor files"));

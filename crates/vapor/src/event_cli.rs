@@ -142,10 +142,10 @@ fn parse(args: &[String]) -> Result<EventCommand, String> {
 
 /// What to tell a person whose daemon does not serve the event log.
 fn meta_refusal(status: u16, meta: Option<&Meta>) -> Option<String> {
-    const RESTART: &str = "Install this version of Vapor and run `vapor daemon restart`.";
+    const RESTART: &str = "Install a matching CLI and daemon. Run `vapor daemon restart`.";
     match (status, meta) {
         (404, _) => Some(format!(
-            "The running daemon predates the event log: it answered 404 for /v2/meta. {RESTART}"
+            "Vapor cannot read the event log. The daemon returned 404 for /v2/meta. {RESTART}"
         )),
         (200..=299, Some(meta)) if meta.has_feature(vapor_events::EVENTS_FEATURE) => None,
         (200..=299, Some(_)) => Some(format!(
@@ -410,7 +410,10 @@ mod tests {
     #[test]
     fn an_older_daemon_is_explained_from_the_feature_list() {
         let older = meta_refusal(404, None).unwrap();
-        assert!(older.contains("predates the event log"), "{older}");
+        assert!(
+            older.contains("event log") && older.contains("404") && !older.contains("predates"),
+            "{older}"
+        );
         assert!(older.contains("vapor daemon restart"), "{older}");
         let mut meta = Meta::for_host("h", vapor_events::LogStatus::default());
         assert_eq!(meta_refusal(200, Some(&meta)), None);

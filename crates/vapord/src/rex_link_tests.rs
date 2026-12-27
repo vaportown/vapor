@@ -654,6 +654,30 @@ fn seen(groups: Value) -> Seen {
     serde_json::from_value(json!({ "groups": groups })).unwrap()
 }
 
+// [shepherd.disk]
+#[test]
+fn shepherd_ignores_the_cached_layout_when_rex_disconnects() {
+    use vapor_proto::shepherd_sweep::SweepRexStatus;
+    let home = tempfile::tempdir().unwrap();
+    let state = DaemonState::new(Default::default(), None, None).with_home_dir(home.path().into());
+    sessions(&state);
+    let link = state.rex_link();
+    link.now().layout = Some(Arc::new(Layout::default()));
+    link.rex.send_replace(Rex::NotRunning);
+    let sweep = || crate::shepherd_sweep::collect_and_evaluate(&state, &Default::default());
+    let offline = sweep();
+    assert_eq!(offline.rex_status, SweepRexStatus::Disconnected);
+    assert!(offline.unknowns.iter().any(|u| u.scope == "rex"));
+    assert!(
+        offline
+            .findings
+            .iter()
+            .all(|f| f.kind != vapor_proto::shepherd_sweep::SweepKind::OrphanedRexPane)
+    );
+    link.rex.send_replace(Rex::Connected);
+    assert_eq!(sweep().rex_status, SweepRexStatus::Connected { panes: 0 });
+}
+
 #[tokio::test]
 async fn a_closed_pane_ends_its_session_at_once_and_an_undo_brings_it_back() {
     use crate::home::actions::{Ended as Why, ended};

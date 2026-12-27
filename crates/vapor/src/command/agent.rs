@@ -281,6 +281,15 @@ async fn read_turn() -> Result<Option<(Prompt, Arc<AtomicBool>)>, &'static str> 
     Ok(request.map(|prompt| (prompt, connected)))
 }
 
+fn greeting(provider: ProviderKind, issue: Option<&str>) -> Value {
+    let name = if provider == ProviderKind::Antigravity {
+        "agy"
+    } else {
+        provider.as_str()
+    };
+    json!({"version":VERSION, "provider":name, "ready":issue.is_none(), "issue":issue})
+}
+
 pub(super) async fn run(provider: ProviderKind) -> Result<i32, String> {
     if io::stdin().is_terminal() || io::stdout().is_terminal() {
         return Err("Connect the app through private input and output pipes.".into());
@@ -288,14 +297,7 @@ pub(super) async fn run(provider: ProviderKind) -> Result<i32, String> {
     let host = timeout(Duration::from_secs(5), Host::connect(provider))
         .await
         .unwrap_or(Err(TIMEOUT));
-    let name = if provider == ProviderKind::Antigravity {
-        "agy"
-    } else {
-        provider.as_str()
-    };
-    let greeting = json!({
-        "version": VERSION, "provider": name, "ready": host.is_ok(), "issue": host.as_ref().err()
-    });
+    let greeting = greeting(provider, host.as_ref().err().copied());
     let write = |value: &Value| {
         send(io::stdout().lock(), value).map_err(|_| "The app disconnected.".to_owned())
     };
@@ -318,6 +320,23 @@ mod tests {
     use super::*;
     use crate::client::LocalPoolStore;
     use vapor_proto::{AccountId, AccountReadiness};
+
+    #[test]
+    fn desktop_clients_and_host_share_the_same_frames() {
+        let frames: Value =
+            serde_json::from_str(include_str!("../../../../sdk/qt/tests/agent-v1.json")).unwrap();
+        assert_eq!(frames["limit"], FRAME);
+        assert_eq!(frames["greeting"], greeting(ProviderKind::Codex, None));
+        let mut bytes = Vec::new();
+        send(&mut bytes, &frames["request"]).unwrap();
+        assert_eq!(
+            u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize,
+            bytes.len() - 4
+        );
+        let prompt = receive(&bytes[..]).unwrap().unwrap();
+        assert_eq!(prompt.user, frames["request"]["prompt"]["user"]);
+        assert_eq!(prompt.max_tokens, 2048);
+    }
 
     #[test]
     fn one_request_rejects_unknown_keys_bad_lengths_and_old_versions() {

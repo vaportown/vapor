@@ -368,7 +368,7 @@ fn each_command_from_before_names_what_replaces_it() {
         "request",
     ] {
         let error = plan(&[old, "--json-stdin"], "").unwrap_err();
-        assert!(error.starts_with(&format!("vapor mission {old} is gone. ")));
+        assert!(error.starts_with(&format!("Unknown command vapor mission {old}. ")));
         for named in error.split("vapor mission ").skip(2) {
             let verb = named.split([' ', '.']).next().unwrap();
             assert!(plan(&[verb, "x"], "").is_ok(), "{error}");

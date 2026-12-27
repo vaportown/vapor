@@ -339,10 +339,7 @@ fn author_preview_uses_the_allocated_column_and_text_for_every_value() {
         }
         assert!(!preview.text.contains("Notes stay"));
         let detail = crate::views::conversation_preview(&document(false), cols, 30);
-        assert_eq!(
-            detail.panel_width,
-            crate::columns::conversation(cols).0.width
-        );
+        assert_eq!(detail.panel_width, c.side.unwrap_or(c.main).width);
         if cols >= 27 {
             assert_eq!(detail.inline_items, 3);
             assert!(detail.text.contains("missing"));

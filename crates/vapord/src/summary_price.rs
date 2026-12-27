@@ -4,66 +4,16 @@
 //! Ask Trail for a summary's reference price without changing the model that runs.
 
 use super::{
-    ModelFamily, Path, PathBuf, ProviderKind, Value, automatic::QUOTE_UNAVAILABLE, json,
-    mission_routing, trail,
+    ModelFamily, Path, ProviderKind, Value, automatic::QUOTE_UNAVAILABLE, mission_routing,
 };
-use std::{
-    io::{BufReader, Read},
-    time::Duration,
-};
+use crate::trail::pricing::{Counts, Receipt, price_references};
+use std::time::Duration;
 use vapor_providers::digest::Usage;
 
-// Trail 0.6.17 exposes individual forecasts but no catalog command. These are
-// the summary releases in its data/rates.json. Only Trail supplies the rates.
-const BUNDLED: &[&str] = &[
-    "claude-sonnet-4-6",
-    "claude-sonnet-5",
-    "claude-sonnet-5-5",
-    "gpt-5.6-terra",
-    "gpt-6.1-terra",
-    "gemini-4-hydrogen",
-];
-
-// Trail can learn additional releases between updates. Its cache only gives
-// us names to ask about. A stale or malformed entry cannot authorize a call.
-pub(super) fn cache_path() -> Option<PathBuf> {
-    if cfg!(test)
-        || ["VAPOR_TRAIL_NO_CACHE", "TRAIL_PARITY_HARNESS"]
-            .iter()
-            .any(|key| std::env::var_os(key).is_some_and(|v| v == "1"))
-    {
-        return None;
-    }
-    let dir = |key: &str| {
-        std::env::var_os(key)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    };
-    if let Some(path) = dir("VAPOR_TRAIL_RATES_CACHE") {
-        return match path.strip_prefix("~") {
-            Ok(rest) => Some(dir("HOME")?.join(rest)),
-            Err(_) => Some(path),
-        };
-    }
-    let root = dir("XDG_CACHE_HOME").or_else(|| dir("HOME").map(|home| home.join(".cache")))?;
-    Some(root.join("vapor-trail/rates.json"))
-}
-
-fn candidates(cache: Option<PathBuf>, family: ModelFamily, exact: &str) -> Vec<String> {
-    let data: Option<Value> = cache.and_then(|path| {
-        let file = vapor_os::private_file::open_regular(&path).ok()?;
-        serde_json::from_reader(BufReader::new(file.take(4 * 1024 * 1024))).ok()
-    });
-    let provider = vapor_providers::trail::provider(family.provider());
-    let cached = data
-        .as_ref()
-        .and_then(|v| v["providers"][provider].as_object())
-        .into_iter()
-        .flat_map(|models| models.keys().map(String::as_str));
-    let mut releases: Vec<_> = BUNDLED
+fn candidates(names: Vec<String>, family: ModelFamily, exact: &str) -> Vec<String> {
+    let mut releases: Vec<_> = names
         .iter()
-        .copied()
-        .chain(cached)
+        .map(String::as_str)
         .filter_map(|id| {
             let (kind, version) = ModelFamily::release(id)?;
             (kind == family && id != exact).then_some((version, id))
@@ -92,7 +42,6 @@ pub(super) async fn forecast(
     fuel: f64,
     provider: ProviderKind,
     native: &str,
-    cache: Option<PathBuf>,
 ) -> Result<(Reference, Value), &'static str> {
     let exact = mission_routing::forecast_model(provider, native).ok_or("model")?;
     let (family, _) = ModelFamily::release(exact).ok_or("model")?;
@@ -108,11 +57,10 @@ pub(super) async fn forecast(
         if reference.has_price(path).await? {
             return Ok(reference);
         }
-        let id = reference.model.clone();
-        let releases = crate::blocking::run(move || candidates(cache, family, &id))
+        let releases = price_references(path, provider)
             .await
-            .map_err(|_| QUOTE_UNAVAILABLE)?;
-        for model in releases {
+            .ok_or(QUOTE_UNAVAILABLE)?;
+        for model in candidates(releases, family, exact) {
             reference.model = model;
             if reference.has_price(path).await? {
                 return Ok(reference);
@@ -142,34 +90,24 @@ impl Reference {
             cache_creation_input_tokens: 0,
             cache_creation: None,
         };
-        let quote = self.receipt(path, &probe).await.ok_or(QUOTE_UNAVAILABLE)?;
-        if quote.get("microfuel") == Some(&Value::Null) && quote["reason"] == "unpriced_call" {
-            return Ok(false);
+        match self.receipt(path, &probe).await {
+            Some(Receipt::Unpriced) => Ok(false),
+            Some(Receipt::Priced { .. }) => Ok(true),
+            _ => Err(QUOTE_UNAVAILABLE),
         }
-        Self::amount(&quote).map(|_| true).ok_or(QUOTE_UNAVAILABLE)
     }
 
-    async fn receipt(&self, path: &Path, usage: &Usage) -> Option<Value> {
-        let body = json!({
-            "provider": self.provider, "model": self.model,
-            "input": usage.input_tokens, "output": usage.output_tokens,
-            "cache_read": usage.cache_read_input_tokens,
-            "cache_write": usage.cache_creation_input_tokens,
-            "cache_write_1h": usage.cache_creation.as_ref().map(|c| c.ephemeral_1h_input_tokens)
-        });
-        trail(path, "helper-receipt", &body).await
+    async fn receipt(&self, path: &Path, usage: &Usage) -> Option<Receipt> {
+        Counts::total(usage)?
+            .quote(path, self.provider, &self.model)
+            .await
     }
 
     pub(super) async fn price(&self, path: &Path, usage: &Usage) -> Option<(u64, String)> {
-        Self::amount(&self.receipt(path, usage).await?)
-    }
-
-    fn amount(quote: &Value) -> Option<(u64, String)> {
-        let amount = quote["microfuel"].as_u64()?;
-        let basis = quote["basis"]
-            .as_str()
-            .filter(|s| !s.is_empty() && s.len() <= 128)?;
-        Some((amount, basis.to_owned()))
+        match self.receipt(path, usage).await? {
+            Receipt::Priced { microfuel, basis } => Some((microfuel, basis)),
+            Receipt::Unpriced | Receipt::NoUsage => None,
+        }
     }
 }
 
@@ -177,8 +115,22 @@ impl Reference {
 mod tests {
     use super::*;
 
-    #[test]
-    fn backup_helpers_use_only_their_own_family_for_pricing() {
+    #[tokio::test]
+    async fn backup_helpers_use_only_their_own_family_for_pricing() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("trail");
+        vapor_test_support::write_executable(
+            &bin,
+            r#"#!/bin/sh
+set -eu
+case "$*" in
+    "price-references --provider openai") echo '["gpt-5.6-terra","gpt-6.1-terra","gpt-6.1-terra"]' ;;
+    "price-references --provider google") echo '["gemini-4-hydrogen"]' ;;
+    *) exit 1 ;;
+esac
+"#,
+            0o700,
+        );
         for (provider, native, expected) in [
             (
                 ProviderKind::Codex,
@@ -194,24 +146,38 @@ mod tests {
         ] {
             let exact = mission_routing::forecast_model(provider, native).unwrap();
             let (family, _) = ModelFamily::release(exact).unwrap();
-            assert_eq!(candidates(None, family, exact), expected);
+            assert_eq!(
+                candidates(
+                    price_references(&bin, vapor_providers::trail::provider(provider))
+                        .await
+                        .unwrap(),
+                    family,
+                    exact
+                ),
+                expected
+            );
         }
     }
 
-    #[test]
-    fn only_helium_releases_can_supply_a_missing_helium_price() {
+    #[tokio::test]
+    async fn only_helium_releases_can_supply_a_missing_helium_price() {
         let dir = tempfile::tempdir().unwrap();
-        let cache = dir.path().join("rates.json");
-        std::fs::write(
-            &cache,
-            json!({"providers":{"google":{
-                "gemini-4-hydrogen":{}, "gemini-5-helium":{}, "gemini-6-helium-preview":{}
-            }}})
-            .to_string(),
-        )
-        .unwrap();
+        let bin = dir.path().join("trail");
+        vapor_test_support::write_executable(
+            &bin,
+            r#"#!/bin/sh
+set -eu
+test "$*" = "price-references --provider google"
+echo '["gemini-4-hydrogen","gemini-5-helium","gemini-6-helium-preview"]'
+"#,
+            0o700,
+        );
         assert_eq!(
-            candidates(Some(cache), ModelFamily::Helium, "gemini-helium"),
+            candidates(
+                price_references(&bin, "google").await.unwrap(),
+                ModelFamily::Helium,
+                "gemini-helium"
+            ),
             ["gemini-5-helium"]
         );
     }
@@ -220,21 +186,16 @@ mod tests {
     async fn an_unpriced_family_waits_and_new_prices_take_effect_on_the_next_forecast() {
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("trail");
-        let cache = dir.path().join("rates.json");
-        std::fs::write(
-            &cache,
-            json!({"providers":{"anthropic":{
-                "claude-sonnet-5-9":{}, "claude-sonnet-5-10":{}, "claude-opus-6":{},
-                "claude-sonnet-6-preview":{}
-            }}})
-            .to_string(),
-        )
-        .unwrap();
         vapor_test_support::write_executable(
             &bin,
             r#"#!/bin/sh
 set -eu
 case "$1" in
+    price-references)
+        test "$2 $3" = "--provider anthropic"
+        echo q >> "$0.catalog"
+        if test -f "$0.bad"; then echo '["claude-sonnet-5-10",null]'; exit 0; fi
+        echo '["claude-sonnet-5-9","claude-sonnet-5-10","claude-opus-6","claude-sonnet-6-preview","claude-sonnet-5-5","claude-sonnet-5","claude-sonnet-4-6"]' ;;
     helper-receipt)
         model=$(sed -n 's/.*"model":"\([^"]*\)".*/\1/p')
         echo "$model" >> "$0.asked"
@@ -255,17 +216,10 @@ esac
 "#,
             0o700,
         );
-        let check = || {
-            forecast(
-                &bin,
-                "login",
-                4.0,
-                ProviderKind::Claude,
-                "claude-sonnet-6",
-                Some(cache.clone()),
-            )
-        };
+        let check = || forecast(&bin, "login", 4.0, ProviderKind::Claude, "claude-sonnet-6");
         assert_eq!(check().await.err(), Some("price"));
+        let catalog = dir.path().join("trail.catalog");
+        assert_eq!(std::fs::read_to_string(&catalog).unwrap(), "q\n");
         let forecasts = dir.path().join("trail.forecasts");
         assert!(!forecasts.exists());
         let asked = dir.path().join("trail.asked");
@@ -285,11 +239,19 @@ esac
         );
         assert!(!forecasts.exists());
         std::fs::remove_file(broken).unwrap();
+        let bad = dir.path().join("trail.bad");
+        std::fs::write(&bad, "").unwrap();
+        assert_eq!(check().await.err(), Some(QUOTE_UNAVAILABLE));
+        assert!(!forecasts.exists());
+        std::fs::remove_file(&bad).unwrap();
         let (reference, report) = check().await.unwrap();
         assert_eq!(reference.model, "claude-sonnet-5-10");
         assert_eq!(report["fit"], "no");
         std::fs::write(priced, "claude-sonnet-5-10\nclaude-sonnet-6\n").unwrap();
+        // An exact price needs no catalog, even if its output is broken.
+        std::fs::write(&bad, "").unwrap();
         assert_eq!(check().await.unwrap().0.model, "claude-sonnet-6");
+        assert_eq!(std::fs::read_to_string(catalog).unwrap(), "q\nq\nq\n");
         assert_eq!(
             std::fs::read_to_string(forecasts).unwrap(),
             "claude-sonnet-5-10\nclaude-sonnet-6\n"
@@ -308,6 +270,9 @@ esac
             r#"#!/bin/sh
 set -eu
 case "$1" in
+    price-references)
+        test "$2 $3" = "--provider anthropic"
+        echo '["claude-sonnet-5-5"]' ;;
     helper-receipt)
         case "$(cat)" in
             *'"model":"claude-sonnet-5-5"'*) echo '{"microfuel":1,"basis":"test"}' ;;
@@ -324,7 +289,7 @@ esac
             0o700,
         );
         let native = "claude-sonnet-5-6";
-        let (reference, _) = forecast(&bin, "login", 4.0, ProviderKind::Claude, native, None)
+        let (reference, _) = forecast(&bin, "login", 4.0, ProviderKind::Claude, native)
             .await
             .unwrap();
         assert_eq!(reference.model, "claude-sonnet-5-5");

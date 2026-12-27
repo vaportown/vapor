@@ -57,6 +57,7 @@ private slots:
         // The process under test can execute only the fixture in this folder.
         QVERIFY(dir.isValid());
         QVERIFY(QFile::copy(QFINDTESTDATA("fixture.py"), program));
+        QVERIFY(QFile::copy(QFINDTESTDATA("agent-v1.json"), dir.filePath("agent-v1.json")));
         QVERIFY(QFile::setPermissions(program, QFileDevice::ReadOwner | QFileDevice::ExeOwner));
         for (auto key : QProcessEnvironment::systemEnvironment().keys())
             if (key.startsWith("VAPOR_"))
@@ -148,7 +149,7 @@ private slots:
     }
     void reject() {
         open();
-        for (auto bad : {"wrong", "oversize"}) {
+        for (auto bad : {"wrong", "old", "oversize"}) {
             click("Review");
             mode(bad);
             click("Send");
@@ -157,6 +158,16 @@ private slots:
             mode("ready");
             click("Check");
         }
+    }
+    void lostReply() {
+        open();
+        click("Review");
+        mode("lost");
+        QSignalSpy replies(panel.get(), &Vapor::AgentPanel::replyReady);
+        click("Send");
+        QTRY_VERIFY(button("Review") && !button("Review")->isEnabled());
+        QCOMPARE(events().count("What should I cut to?"), 1);
+        QVERIFY(replies.isEmpty());
     }
     void interrupt() {
         open();

@@ -1156,23 +1156,68 @@ async fn title(bed: &Bed, session: &str) -> String {
 
 const THIRD: &str = "01a29d31-8d00-7000-8000-000000000003";
 
+// [sessions.chapters]
+#[tokio::test(start_paused = true)]
+async fn opencode_can_send_a_shortened_request_as_its_only_draft() {
+    let bed = Bed::new().await;
+    let mut row = started("hand", "claude", OTHER);
+    row.account_id = Some(AccountId(crate::home::models::OPENCODE.into()));
+    bed.put(row);
+    let request = "Please compare retry policies across mobile uploads and desktop uploads";
+    let draft = vapor_core::naming::title_from_intent(request).unwrap();
+    assert!(draft.ends_with('…'));
+    bed.state.emit_event(PoolEvent::SessionTitle {
+        session_id: SessionId("hand".into()),
+        title: draft.clone(),
+    });
+    assert_eq!(title(&bed, "hand").await, draft);
+}
+
+// [sessions.chapters]
+#[tokio::test]
+async fn a_late_first_request_cannot_name_the_next_conversation() {
+    let bed = Bed::new().await;
+    let source = crate::trail::trail_session_id("claude", OTHER).unwrap();
+    bed.put(started("hand", "claude", OTHER));
+    bed.asks_codex(TALK, "A different conversation");
+    bed.put(started("hand", "codex", TALK));
+    let reader = bed.state.clone();
+    let prior = source.clone();
+    let read = crate::blocking::run(move || first_request(&reader, "hand", &prior));
+    assert_eq!(read.await.unwrap(), None);
+    let old = TitleFrom::Request(&source);
+    assert!(
+        !bed.state
+            .retitle_from("hand", "api", "Old request".into(), Some(old))
+            .await
+    );
+    assert_eq!(bed.state.get_task("hand").unwrap().title, "api");
+}
+
 #[tokio::test(start_paused = true)]
 async fn the_first_request_names_a_session_that_a_person_started() {
     let bed = Bed::new().await;
     let asked = "@src/up.rs fails with sk-ant-api03-abcdefgh why\nAnd write a test";
     bed.asks(OTHER, asked);
     bed.asks(OTHER, "Now something else");
-    bed.asks_codex(TALK, "Explain the upload test");
     starts(&bed, "b", "claude", OTHER).await;
     starts(&bed, "c", "codex", TALK).await;
+    // A record written just after the activity report gets a title within a second.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    bed.asks_codex(TALK, "Could you please explain the upload test?");
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    assert_eq!(
+        bed.state.get_task("c").unwrap().title,
+        "Explain the upload test"
+    );
     let named = title(&bed, "b").await;
     assert_eq!(named, "up.rs fails with [REDACTED] why");
     assert_eq!(title(&bed, "c").await, "Explain the upload test");
 
-    // The client writes the request a moment after it begins to work.
+    // A slow client may take longer than the first retries, with no new activity.
     starts(&bed, "late", "claude", THIRD).await;
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    bed.asks(THIRD, "Rename the column");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    bed.asks(THIRD, "I want to rename the column");
     assert_eq!(title(&bed, "late").await, "Rename the column");
 }
 
@@ -1221,6 +1266,10 @@ async fn a_better_name_replaces_the_first_request_and_a_persons_name_stays() {
     mine.facets.insert(NAMED.into(), true.into());
     bed.put(mine);
     turns(&bed, "mine", TaskState::Working).await;
+    bed.state.emit_event(PoolEvent::SessionTitle {
+        session_id: SessionId("mine".into()),
+        title: "A late window title".into(),
+    });
     for session in ["b", "c"] {
         starts(&bed, session, "claude", OTHER).await;
     }
@@ -1236,7 +1285,10 @@ async fn a_better_name_replaces_the_first_request_and_a_persons_name_stays() {
     }
     let source = crate::trail::trail_session_id("claude", OTHER).unwrap();
     for (session, old) in [("b", "Fix the upload"), ("c", "Look at this")] {
-        let from = Some(TitleFrom::Chapter(&source));
+        let from = Some(TitleFrom::Chapter {
+            source: &source,
+            first: 1,
+        });
         let chapter = "The upload race".to_owned();
         assert!(bed.state.retitle_from(session, old, chapter, from).await);
     }
@@ -1495,5 +1547,99 @@ async fn phone_snapshot_needs_a_local_person_and_only_reads_the_chosen_session()
         } else {
             assert_eq!(value["moments"], json!([]));
         }
+    }
+}
+
+// [sessions.open] [screen.fast]
+#[tokio::test(start_paused = true)]
+async fn session_column_reads_past_a_large_tool_result_without_a_poll_interval() {
+    let bed = Bed::new().await;
+    bed.asks(TALK, &"x".repeat(200 << 10));
+    bed.asks(TALK, "Two");
+    let mut screen = Screen::open(&bed, None).await;
+    let mut detail = view(&["a"], &[]);
+    detail.detail = true;
+    let start = Instant::now();
+    bed.state.home_signal().looks.update(None, detail, None);
+    while !screen.words("a").contains(&"One") {
+        assert!(screen.next().await);
+    }
+    assert!(start.elapsed() < PACE, "{:?}", start.elapsed());
+}
+
+// [sessions.open] [sessions.live]
+#[tokio::test(start_paused = true)]
+async fn session_column_reads_the_selection_first_and_keeps_neighbours_small() {
+    let bed = Bed::new().await;
+    bed.put(talks("b", "claude", OTHER));
+    let text = "long message ".repeat(800) + "end";
+    bed.asks(TALK, &text);
+    bed.asks(OTHER, &text);
+    let mut eyes = Eyes::new(&bed.state, None);
+    let select = |ids: &[&str]| {
+        let mut detail = view(ids, &[]);
+        detail.detail = true;
+        bed.state.home_signal().looks.update(None, detail, None);
+    };
+    select(&["a", "b"]);
+    let first = eyes.news().await.recent;
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].session, "a");
+    assert_eq!(first[0].moments.last().unwrap().text, text);
+    let other = eyes.news().await.recent;
+    assert_eq!(other[0].session, "b");
+    assert!(other[0].moments.last().unwrap().text.ends_with('…'));
+    bed.asks(TALK, "Late");
+    let release = eyes.hold_read().await;
+    select(&["b", "a"]);
+    assert!(
+        eyes.all()
+            .iter()
+            .all(|r| r.moments.last().unwrap().text.ends_with('…'))
+    );
+    release.send(()).unwrap();
+    assert!(eyes.news().await.recent.is_empty());
+    let next = eyes.news().await.recent;
+    assert_eq!(next[0].session, "b");
+    assert_eq!(next[0].moments.last().unwrap().text, text);
+}
+
+// [sessions.open] [screen.fast] The screen keeps only a preview once B is requested.
+// The daemon can see just the last of two quick selections, even with a read underway.
+#[tokio::test(start_paused = true)]
+async fn session_column_returns_the_whole_unchanged_answer_after_a_quick_switch_back() {
+    let bed = Bed::new().await;
+    let text = "long message ".repeat(800) + "end";
+    bed.asks(TALK, &text);
+    let mut eyes = Eyes::new(&bed.state, None);
+    let select = |id: &str| {
+        let mut detail = view(&[id], &[]);
+        detail.detail = true;
+        bed.state.home_signal().looks.update(None, detail, None);
+    };
+    select("a");
+    let first = eyes.news().await.recent;
+    assert_eq!(first[0].moments.last().unwrap().text, text);
+    let mut seq = first[0].seq;
+    for reading in [false, true] {
+        let release = if reading {
+            Some(eyes.hold_read().await)
+        } else {
+            None
+        };
+        let start = Instant::now();
+        select("b");
+        select("a");
+        if let Some(release) = release {
+            release.send(()).unwrap();
+            assert!(eyes.news().await.recent.is_empty());
+        }
+        let next = eyes.news().await.recent;
+        assert!(start.elapsed() < PACE, "{:?}", start.elapsed());
+        assert_eq!(next.len(), 1);
+        assert!(next[0].seq > seq);
+        seq = next[0].seq;
+        assert_eq!(next[0].moments.last().unwrap().text, text);
+        assert!(eyes.news().await.recent.is_empty());
     }
 }

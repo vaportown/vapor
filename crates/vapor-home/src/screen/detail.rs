@@ -348,6 +348,9 @@ impl Screen {
             return;
         }
         self.idle.cancel();
+        // The tap has already been resolved against the painted row. Its
+        // transcript can arrive while the guards on new controls stay active.
+        self.still_until = self.ms;
         self.move_to(Which::Sessions);
         self.replies.drafts.entry(id.clone()).or_default();
         self.replies.reader = Some(Reader {
@@ -370,11 +373,6 @@ impl Screen {
             && self.replies.drafts[&reader.id].pending.is_none()
         {
             self.replies.drafts.remove(&reader.id);
-        }
-        // A quick visit can end before a new look goes out. Keep the old
-        // preview in that case, since the feed has no reason to send it twice.
-        if self.look.sent.as_ref().is_some_and(|look| look.detail) {
-            self.home.recent.retain(|r| r.session != reader.id);
         }
         self.keep_focus();
         self.prompt_returned = Some(Since::Pending);
@@ -592,13 +590,34 @@ impl Screen {
                 self.detail_key(key, arrived);
             }
             Input::Point { .. } => {}
-            Input::Wheel { by, .. } => self.replies.reader.as_mut().unwrap().scroll(by.into()),
+            Input::Wheel { by, col } => {
+                if self.columns.side.is_some() && self.columns.region(col) != Region::Side {
+                    return false;
+                }
+                self.replies.reader.as_mut().unwrap().scroll(by.into());
+            }
             Input::Tap { col, row } => {
                 if self.shown_at.is_none_or(|ms| ms > arrived) {
                     return true;
                 }
+                if self.columns.side.is_some() && self.columns.region(col) != Region::Side {
+                    if self.paste_notice.is_some() || self.replies.voice.is_open() {
+                        return true;
+                    }
+                    if let Some(hit) = targets::hit(&self.frame, col, row) {
+                        if !self.targets.settled(hit.row, arrived)
+                            || hit.tap.0.strip_prefix("open ") == self.reading_session()
+                        {
+                            return true;
+                        }
+                    } else if self.columns.region(col) != Region::Main {
+                        return true;
+                    }
+                    self.leave_detail();
+                    return false;
+                }
                 let Some(hit) = targets::hit(&self.frame, col, row) else {
-                    let (margin, _) = crate::columns::conversation(self.cols);
+                    let margin = self.columns.conversation();
                     let in_main = col >= margin.from && col < margin.end() && row < self.rows;
                     if in_main && self.paste_notice.is_none() && !self.replies.voice.is_open() {
                         let reader = self.replies.reader.as_ref().unwrap();

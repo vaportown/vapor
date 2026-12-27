@@ -437,7 +437,7 @@ impl Pick {
 // ---- Words ----
 
 /// The number of a release as people say it, such as `5.6` or `7`.
-fn number(id: &str) -> Option<String> {
+pub(crate) fn number(id: &str) -> Option<String> {
     let (_, mut version) = choice::release(id)?;
     // The last part is the date of a snapshot.
     version.truncate(3);

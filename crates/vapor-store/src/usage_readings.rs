@@ -175,7 +175,7 @@ impl VaporStore {
             return Ok(());
         }
         let five_hour = usage.five_hour.as_ref();
-        self.lock().conn.with_tx(|conn| {
+        self.write_tx(|conn| {
             if let Some(weekly) = &usage.weekly {
                 keep_window_reading(conn, id.0.as_str(), at, weekly, five_hour, latest)?;
             }
@@ -193,9 +193,8 @@ impl VaporStore {
         since_secs: u64,
         now: u64,
     ) -> Result<BTreeMap<AccountId, Vec<UsageReading>>, String> {
-        let guard = self.lock();
-        let load = || {
-            guard.conn.query(
+        let load = |conn: &SqliteConn| {
+            conn.query(
                 &format!(
                     "SELECT {COLUMNS} FROM usage_readings AS r
                  WHERE to_secs >= ?1 OR from_secs = (
@@ -205,11 +204,13 @@ impl VaporStore {
                 &[SqlVal::from(since_secs)],
             )
         };
-        let mut rows = load()?;
+        let mut rows = self.read(load)?;
         let latest = latest_reading_time(now);
         if rows.iter().any(|row| row.get_u64(2) > latest) {
-            guard.conn.with_tx(|conn| discard_future(conn, latest))?;
-            rows = load()?;
+            rows = self.write_tx(|conn| {
+                discard_future(conn, latest)?;
+                load(conn)
+            })?;
         }
         let mut readings = BTreeMap::<_, Vec<_>>::new();
         for row in &rows {
@@ -228,18 +229,19 @@ impl VaporStore {
         at_secs: u64,
         until_secs: u64,
     ) -> Result<Vec<UsageReading>, String> {
-        let guard = self.lock();
-        let rows = guard.conn.query(
-            &format!(
-                "SELECT {COLUMNS} FROM usage_readings WHERE account_id = ?1
-                 AND from_secs BETWEEN COALESCE((
-                     SELECT MAX(from_secs) FROM usage_readings
-                     WHERE account_id = ?1 AND from_secs <= ?2
-                 ), ?2) AND ?3
-                 ORDER BY from_secs"
-            ),
-            &[id.0.as_str().into(), at_secs.into(), until_secs.into()],
-        )?;
+        let rows = self.read(|conn| {
+            conn.query(
+                &format!(
+                    "SELECT {COLUMNS} FROM usage_readings WHERE account_id = ?1
+                     AND from_secs BETWEEN COALESCE((
+                         SELECT MAX(from_secs) FROM usage_readings
+                         WHERE account_id = ?1 AND from_secs <= ?2
+                     ), ?2) AND ?3
+                     ORDER BY from_secs"
+                ),
+                &[id.0.as_str().into(), at_secs.into(), until_secs.into()],
+            )
+        })?;
         Ok(rows.iter().filter_map(reading).collect())
     }
 }

@@ -258,7 +258,8 @@ fn session_detail_scrolls_through_the_answer_and_keeps_the_composer_on_resize() 
     screen.input(Input::Wheel { by: 1000, col: 4 }, 1300);
     for (cols, rows) in [(30, 20), (40, 23), (60, 24), (80, 24), (120, 40), (240, 48)] {
         screen.resize(cols, rows);
-        screen.input(Input::Wheel { by: 1000, col: 4 }, 1600);
+        let col = Columns::of(cols).conversation().left + 4;
+        screen.input(Input::Wheel { by: 1000, col }, 1600);
         let shown = text(&mut screen);
         assert!(
             shown.contains("Final command")
@@ -607,4 +608,282 @@ fn a_lost_queue_receipt_has_a_bounded_wait_and_can_recover() {
     assert_eq!(key.request_id, id);
     receipt(&mut screen, *n, id, Phase::Submitted, 202_000);
     assert!(text(&mut screen).contains("✓ Submitted"));
+}
+
+// [sessions.open] [screen.fast] An explicit open skips the pause for hovering
+// and the pause for moving rows. Simulate a feed that answers in one millisecond.
+#[test]
+fn session_column_shows_the_first_answer_on_arrival() {
+    let mut home = sample::busy();
+    home.needs.clear();
+    home.recent.clear();
+    home.sessions[0].summary.clear();
+    let mut screen = opened(home, true, 120, 40);
+    screen.frame();
+    screen.settle(0);
+    screen.effects();
+    let tap = session_tap(&mut screen, "s0");
+    screen.input(tap, 1000);
+    let first = text(&mut screen);
+    let mut asked = None;
+    let mut shown = None;
+    for elapsed in 0..=500 {
+        let ms = 1000 + elapsed;
+        screen.settle(ms);
+        if screen.effects().iter().any(|effect| matches!(effect,
+            Effect::Ask(_, HomeRequest::Look { sessions, detail: true, .. }) if sessions == &["s0"]
+        )) {
+            asked = Some(elapsed);
+        }
+        if asked == elapsed.checked_sub(1) && elapsed > 0 {
+            let answer = Recent {
+                session: "s0".into(),
+                seq: 23,
+                more: false,
+                moments: vec![
+                    serde_json::from_value(serde_json::json!({
+                        "kind":MomentKind::Said,"text":"The fixture passed","at":sample::NOW
+                    }))
+                    .unwrap(),
+                ],
+            };
+            screen.daemon(
+                FromDaemon::Event(HomeEvent::Change(Box::new(HomeChange {
+                    version: screen.home.version + 1,
+                    recent: vec![answer],
+                    ..HomeChange::default()
+                }))),
+                ms,
+            );
+        }
+        if screen.stale && text(&mut screen).contains("The fixture passed") {
+            shown = Some(elapsed);
+            break;
+        }
+    }
+    assert_eq!((asked, shown), (Some(0), Some(1)));
+    assert!(first.contains("Waiting for an answer."), "{first}");
+    press(&mut screen, Code::Esc, 2100);
+    screen.read_session("s0".into());
+    assert!(text(&mut screen).contains("The fixture passed"));
+}
+
+// [sessions.open] [screen.fast]
+#[test]
+fn session_column_a_quick_return_retains_the_end_until_the_preview_request() {
+    let mut screen = pinned(true, 120);
+    let words = "界".repeat(Recent::PREVIEW + 100);
+    screen.home.recent = vec![Recent {
+        session: "s0".into(),
+        seq: 27,
+        more: false,
+        moments: vec![
+            serde_json::from_value(serde_json::json!({
+                "kind":MomentKind::Said,"text":words,"at":sample::NOW
+            }))
+            .unwrap(),
+        ],
+    }];
+    let answer = |screen: &Screen| screen.home.recent("s0").unwrap().moments[0].text.clone();
+    press(&mut screen, Code::Esc, 1000);
+    screen.frame();
+    screen.read_session("s0".into());
+    screen.frame();
+    assert_eq!(answer(&screen), words);
+    press(&mut screen, Code::Esc, 2000);
+    screen.frame();
+    screen.settle(2200);
+    assert!(answer(&screen).ends_with('…'));
+    assert!(answer(&screen).chars().count() <= Recent::PREVIEW + 1);
+}
+
+fn session_tap(screen: &mut Screen, id: &str) -> Input {
+    let row = screen
+        .frame()
+        .rows
+        .iter()
+        .find(|r| {
+            r.region != Region::Side
+                && r.tap
+                    .as_ref()
+                    .is_some_and(|tap| tap.0 == format!("open {id}"))
+        })
+        .unwrap();
+    Input::Tap {
+        col: row.margins.left + 4,
+        row: row.y,
+    }
+}
+
+// [sessions.open] [screen.widths] [screen.tap]
+#[test]
+fn session_column_keeps_the_list_and_switches_drafts_by_id() {
+    for width in [40, 60, 80, 91, 92, 120, 176, 240] {
+        let mut home = sample::busy();
+        home.needs.clear();
+        let mut screen = opened(home, true, width, 42);
+        screen.input(Input::Paste("Start something else".into()), 500);
+        let tap = session_tap(&mut screen, "s0");
+        screen.input(tap, 1000);
+        screen.input(Input::Paste("First draft".into()), 1100);
+        let shown = text(&mut screen);
+        assert!(
+            shown.contains("Back") && shown.contains("First draft"),
+            "{width}\n{shown}"
+        );
+        assert_eq!(
+            shown.contains("Start something else"),
+            width >= 92,
+            "{width}\n{shown}"
+        );
+        if width >= 92 {
+            let side = Columns::of(width).side.unwrap();
+            let reply = screen
+                .frame()
+                .rows
+                .iter()
+                .find(|r| r.key == "reply")
+                .unwrap();
+            assert_eq!((reply.region, reply.margins), (Region::Side, side));
+            let tap = session_tap(&mut screen, "s1");
+            screen.input(tap, 2000);
+            assert_eq!(screen.reading_session(), Some("s1"));
+            assert!(!text(&mut screen).contains("First draft"));
+            let tap = session_tap(&mut screen, "s0");
+            screen.input(tap, 3000);
+            assert!(text(&mut screen).contains("First draft"));
+        }
+        screen.resize(40, 26);
+        let back = screen
+            .frame()
+            .rows
+            .iter()
+            .find_map(|row| {
+                let spot = row
+                    .spots
+                    .iter()
+                    .find(|s| s.tap.as_ref().is_some_and(|t| t.0 == "back"))?;
+                Some(Input::Tap {
+                    col: spot.x,
+                    row: row.y,
+                })
+            })
+            .unwrap();
+        screen.input(back, 4000);
+        assert_eq!(screen.reading_session(), None);
+        assert_eq!(draft(&screen), "Start something else");
+    }
+}
+
+fn update_work(screen: &mut Screen, work: Vec<vapor_proto::work::Card>, ms: u64) -> String {
+    let next = HomeChange {
+        version: screen.home.version + 1,
+        work: Some(work),
+        ..Default::default()
+    };
+    screen.daemon(FromDaemon::Event(HomeEvent::Change(Box::new(next))), ms);
+    text(screen)
+}
+
+// [work.request] Keep an answer cached while a review changes, then remove the work.
+#[test]
+fn session_work_follows_its_owner_without_replacing_a_reply() {
+    use vapor_proto::work::{Card, Subject};
+    let mut screen = pinned(true, 40);
+    screen.home.recent = vec![Recent {
+        session: "s0".into(),
+        seq: 999,
+        more: false,
+        moments: vec![
+            serde_json::from_value(serde_json::json!({
+                "kind":MomentKind::Said,"text":"Answer here","at":sample::NOW
+            }))
+            .unwrap(),
+        ],
+    }];
+    screen.input(Input::Paste("Draft".into()), 1000);
+    let before = text(&mut screen);
+    assert!(before.contains("Answer here") && !before.contains("Request #"));
+    let mut card = Card {
+        id: 7,
+        owner: Subject::Session("s0".into()),
+        title: "Restore".into(),
+        status: "Waiting for review".into(),
+        next: "Test recovery".into(),
+    };
+    let shown = update_work(&mut screen, vec![card.clone()], 2000);
+    assert!(shown.contains("Waiting for review"), "{shown}");
+    assert!(screen.save(None).home.unwrap().work.is_empty());
+    card.status = "Result unknown".into();
+    card.next = "Check the log".into();
+    update_work(&mut screen, vec![card.clone()], 3000);
+    for (cols, rows) in [
+        (27, 12),
+        (40, 23),
+        (80, 24),
+        (109, 24),
+        (110, 24),
+        (219, 40),
+    ] {
+        screen.resize(cols, rows);
+        let shown = text(&mut screen);
+        for words in [
+            "Restore",
+            "Result unknown",
+            "Next · Check the log",
+            "Answer here",
+            "Draft",
+            "Send",
+        ] {
+            assert!(
+                shown.contains(words),
+                "{cols}x{rows} missing {words}\n{shown}"
+            );
+        }
+        assert!(!shown.contains("Waiting for review"));
+    }
+    screen.resize(40, 23);
+    let other = Card {
+        id: 8,
+        title: "Deploy".into(),
+        ..card.clone()
+    };
+    let shown = update_work(&mut screen, vec![card.clone(), other], 4000);
+    assert!(
+        shown.contains("More in Activity") && !shown.contains("Deploy"),
+        "{shown}"
+    );
+    press(&mut screen, Code::Tab, 5000);
+    assert!(!text(&mut screen).contains("Request #"));
+    press(&mut screen, Code::Tab, 6000);
+    let shown = text(&mut screen);
+    assert!(
+        shown.contains("Restore") && shown.contains("Deploy") && shown.contains("Draft"),
+        "{shown}"
+    );
+    card.owner = Subject::Mission("s0".into());
+    let shown = update_work(&mut screen, vec![card.clone()], 7000);
+    assert!(!shown.contains("Request #"), "{shown}");
+    press(&mut screen, Code::Tab, 8000);
+    assert!(!text(&mut screen).contains("Request #"));
+    card.owner = Subject::Session("s0".into());
+    assert!(update_work(&mut screen, vec![card.clone()], 9000).contains("Request #"));
+    let shown = update_work(&mut screen, vec![], 10000);
+    assert!(
+        !shown.contains("Request #") && shown.contains("Draft"),
+        "{shown}"
+    );
+    update_work(&mut screen, vec![card], 11000);
+    screen.daemon(
+        FromDaemon::Offline {
+            words: "Offline".into(),
+            stuck: true,
+        },
+        12000,
+    );
+    let shown = text(&mut screen);
+    assert!(
+        shown.contains("Offline") && !shown.contains("Check the log") && shown.contains("Draft"),
+        "{shown}"
+    );
 }

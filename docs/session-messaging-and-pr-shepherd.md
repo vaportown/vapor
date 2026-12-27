@@ -74,7 +74,7 @@ Put flags before `--` when the message begins with a dash, as in `vapor msg send
 
 For `btw` and `urgent`, the host wakes the recipient when it queues a message. The wrapper can type into the first free editor it recognizes during a turn. It checks the full draft before pressing Enter. Both modes expire two minutes after the host queues the message, even if a side question falls back to a main prompt. The inbox records the outcome as `expired`. Use `--mode main` for work that can wait longer.
 
-An older host can omit the deadline. In that case, an updated wrapper can limit only the time it holds a message marked `btw` or `urgent`. A running wrapper keeps its launch version until it [moves to a newer release](../README.md#update) at an idle prompt.
+If the host omits the deadline, the wrapper can limit only the time it holds a `btw` or `urgent` message. The wrapper applies [updates](../README.md#update) at an idle prompt.
 
 ### Delivery readiness states
 

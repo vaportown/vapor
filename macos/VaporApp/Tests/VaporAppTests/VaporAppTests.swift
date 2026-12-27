@@ -175,12 +175,27 @@ final class VaporAppTests: XCTestCase {
     }
 
     // [screen.restart] The daemon refuses a different format with HTTP 426, even for the same release.
-    func testMenuBarRequestsTheDaemonsHomeFormat() throws {
+    func testMenuBarReplaysTheDaemonsHomeFeed() throws {
+        struct Sample: Decodable {
+            let format: UInt32
+            let events: [HomeEvent]
+        }
         let source = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-            .appendingPathComponent("../../../../crates/vapor-proto/src/home.rs").standardizedFileURL
-        let rust = try String(contentsOf: source, encoding: .utf8)
-        let format = try XCTUnwrap(rust.firstMatch(of: #/pub const FORMAT: u32 = ([0-9]+);/#))
-        XCTAssertEqual(homeWireFormat, try XCTUnwrap(UInt32(format.1)))
+            .appendingPathComponent("../../../../crates/vapor-proto/fixtures/home-feed.json").standardizedFileURL
+        let sample = try JSONDecoder().decode(Sample.self, from: Data(contentsOf: source))
+        XCTAssertEqual(homeWireFormat, sample.format)
+        let expected = [["a", "b"], ["a", "b"], [], [], ["c", "d"]]
+        // [work.visible] The second event omits work. The third clears it.
+        let owners: [[WorkSummary.Owner]] = [[.session("a")], [.session("a")], [], [], [.mission("m")]]
+        XCTAssertEqual(sample.events.count, expected.count)
+        var state = HomeFeedState()
+        for (index, pair) in zip(sample.events, expected).enumerated() {
+            XCTAssertEqual(state.apply(pair.0), index != 3)
+            XCTAssertEqual(state.needs.map(\.id), pair.1)
+            XCTAssertEqual(state.work.map(\.owner), owners[index])
+            XCTAssertEqual(state.version, [1, 2, 3, 3, 1][index])
+        }
+        XCTAssertEqual(state.rex, .connected)
     }
 
     // [missions.list]
@@ -229,6 +244,14 @@ final class VaporAppTests: XCTestCase {
     }
 
     // MARK: Notification Coordinator
+
+    func testLiveQuestionTextStaysOutOfBanners() {
+        let need = Need(id: "q", kind: .question, from: "Build", session: "s",
+                        text: "private canary", reply: .text, seen: "question-instance-1")
+        let banner = NotificationCoordinator.makePayload(for: need)
+        XCTAssertFalse(banner.body.contains("canary"))
+        XCTAssertFalse(banner.subtitle.isEmpty)
+    }
 
     // [queue.next] [queue.changed]
     func testBrowserStepReplacesAnEarlierBannerEvenWhileRexIsVisible() {

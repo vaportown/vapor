@@ -1,0 +1,214 @@
+{
+  "events": [
+    {
+      "all": {
+        "chapters": [],
+        "choices": {
+          "default": {
+            "effort": "max",
+            "target": {
+              "model": "opus"
+            }
+          },
+          "efforts": [],
+          "folders": [],
+          "models": [],
+          "quality": "best",
+          "recent": []
+        },
+        "closed": 0,
+        "groups": [],
+        "missions": [],
+        "models": [],
+        "needs": [
+          {
+            "from": "Example",
+            "id": "a",
+            "kind": "question",
+            "reply": {
+              "with": "pane"
+            },
+            "seen": "1",
+            "session": "a",
+            "since": 1,
+            "text": "Continue?"
+          },
+          {
+            "from": "Example",
+            "id": "b",
+            "kind": "question",
+            "reply": {
+              "with": "pane"
+            },
+            "seen": "1",
+            "session": "b",
+            "since": 1,
+            "text": "Continue?"
+          }
+        ],
+        "recently_closed": 0,
+        "rex": "connecting",
+        "sessions": [],
+        "settings": {
+          "confirmed": true,
+          "rows": []
+        },
+        "usage": {
+          "logins": [],
+          "outlook": {
+            "is": "not_set_up"
+          }
+        },
+        "version": 1,
+        "wake": {
+          "mode": "automatic",
+          "support": "unavailable"
+        },
+        "work": [
+          {
+            "id": 1,
+            "next": "Test recovery",
+            "owner": {
+              "session": "a"
+            },
+            "status": "Waiting for review",
+            "title": "Restore backups"
+          }
+        ]
+      }
+    },
+    {
+      "change": {
+        "rex": "connected",
+        "version": 2
+      }
+    },
+    {
+      "change": {
+        "needs": [],
+        "version": 3,
+        "work": []
+      }
+    },
+    {
+      "change": {
+        "needs": [
+          {
+            "from": "Example",
+            "id": "c",
+            "kind": "question",
+            "reply": {
+              "with": "pane"
+            },
+            "seen": "1",
+            "session": "c",
+            "since": 1,
+            "text": "Continue?"
+          },
+          {
+            "from": "Example",
+            "id": "d",
+            "kind": "question",
+            "reply": {
+              "with": "pane"
+            },
+            "seen": "1",
+            "session": "d",
+            "since": 1,
+            "text": "Continue?"
+          }
+        ],
+        "version": 5,
+        "work": [
+          {
+            "id": 1,
+            "next": "Test recovery",
+            "owner": {
+              "mission": "m"
+            },
+            "status": "Waiting for review",
+            "title": "Restore backups"
+          }
+        ]
+      }
+    },
+    {
+      "all": {
+        "chapters": [],
+        "choices": {
+          "default": {
+            "effort": "max",
+            "target": {
+              "model": "opus"
+            }
+          },
+          "efforts": [],
+          "folders": [],
+          "models": [],
+          "quality": "best",
+          "recent": []
+        },
+        "closed": 0,
+        "groups": [],
+        "missions": [],
+        "models": [],
+        "needs": [
+          {
+            "from": "Example",
+            "id": "c",
+            "kind": "question",
+            "reply": {
+              "with": "pane"
+            },
+            "seen": "1",
+            "session": "c",
+            "since": 1,
+            "text": "Continue?"
+          },
+          {
+            "from": "Example",
+            "id": "d",
+            "kind": "question",
+            "reply": {
+              "with": "pane"
+            },
+            "seen": "1",
+            "session": "d",
+            "since": 1,
+            "text": "Continue?"
+          }
+        ],
+        "recently_closed": 0,
+        "rex": "connected",
+        "sessions": [],
+        "settings": {
+          "confirmed": true,
+          "rows": []
+        },
+        "usage": {
+          "logins": [],
+          "outlook": {
+            "is": "not_set_up"
+          }
+        },
+        "version": 1,
+        "wake": {
+          "mode": "automatic",
+          "support": "unavailable"
+        },
+        "work": [
+          {
+            "id": 1,
+            "next": "Test recovery",
+            "owner": {
+              "mission": "m"
+            },
+            "status": "Waiting for review",
+            "title": "Restore backups"
+          }
+        ]
+      }
+    }
+  ],
+  "format": 8
+}

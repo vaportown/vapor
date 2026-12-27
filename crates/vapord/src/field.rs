@@ -19,6 +19,7 @@ use vapor_proto::{
     TaskState,
     field::{Action, Board, Citation, PAGE, Query, Request, chapter_id},
 };
+use vapor_store::field::Author;
 
 pub(crate) async fn handle(
     State(state): State<DaemonState>,
@@ -40,8 +41,13 @@ pub(crate) async fn handle(
                 "Vapor could not find the project folder.".into(),
             ));
         };
-        answer(&state, &project, session.as_deref(), request.action)
-            .map_err(|message| (StatusCode::CONFLICT, message))
+        answer(
+            &state,
+            &project,
+            session.as_deref().map_or(Author::Person, Author::Session),
+            request.action,
+        )
+        .map_err(|message| (StatusCode::CONFLICT, message))
     })
     .await;
     match result {
@@ -88,6 +94,7 @@ pub(crate) async fn checks(
             vapor_field::verification::answer(&db, &folder, session.as_deref(), request.action)
                 .map_err(|message| (StatusCode::CONFLICT, message))?;
         if writing && let Some(finding) = report.checks.first() {
+            crate::home::touch(&state);
             state.mission_memory().invalidate_checks(
                 &state,
                 project(&folder).as_deref(),
@@ -106,7 +113,7 @@ pub(crate) async fn checks(
     }
 }
 
-fn caller(
+pub(crate) fn caller(
     state: &DaemonState,
     writer: &Writer,
     peer: Option<crate::http::Peer>,
@@ -147,7 +154,7 @@ fn caller(
 fn answer(
     state: &DaemonState,
     project: &str,
-    session: Option<&str>,
+    author: Author<'_>,
     action: Action,
 ) -> Result<Board, String> {
     let db = state
@@ -162,6 +169,7 @@ fn answer(
                 entries: page.entries,
                 more: page.more,
                 chapters: Vec::new(),
+                request_impact: page.request_impact,
             };
             if q.chapters && q.kind.is_none() && q.source.as_deref().is_none_or(chapter_id) {
                 let linked = q.topic.is_some() || q.file.is_some();
@@ -195,15 +203,16 @@ fn answer(
                     return Err("That chapter changed or is unavailable. Search again with vapor field find.".into());
                 }
             }
-            let entry = db.field_write(project, session, &draft, now)?;
+            let reply = db.field_write_board(project, author, &draft, now)?;
             if draft.kind == vapor_proto::field::Kind::Decision {
+                crate::home::touch(state);
                 state
                     .mission_memory()
                     .invalidate_checks(state, Some(project), &draft.topic);
             }
-            entry
+            return Ok(reply);
         }
-        Action::Done(id) => db.field_done(project, session, id, now)?,
+        Action::Done(id) => db.field_done(project, author, id, now)?,
     };
     Ok(Board {
         entries: vec![entry],
