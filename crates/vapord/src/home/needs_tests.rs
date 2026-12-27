@@ -916,3 +916,217 @@ async fn the_local_person_can_turn_both_idle_requests_on_and_off() {
         assert_eq!(crate::home::read(&state).wake.mode, to);
     }
 }
+
+// [queue.changed] [queue.answer-once]
+#[tokio::test]
+async fn only_the_current_client_question_can_receive_a_choice() {
+    let state = state();
+    session(&state, "q1").await;
+    let (token, _) = state.tokens().issue("q1", "report").unwrap().unwrap();
+    state.emit_event(PoolEvent::SessionStatus {
+        session_id: SessionId("q1".into()),
+        activity: SessionActivity::NeedsYou,
+        attention: Some(TaskAttention {
+            kind: AttentionKind::Question,
+            message: "A question is waiting.".into(),
+            since_secs: 1,
+        }),
+        detail: None,
+    });
+    let initial = read(&state).remove(0);
+    let path = "/v2/question/timed";
+    let report = json!({"session_id":"q1", "instance":INSTANCE, "form":{
+        "id":1,"original":"Which target?", "input":{"choices":["Desktop","Phone"]}
+    }});
+    let show = post(&state, wrapper(), &token, path, &report);
+    let person = async {
+        let need = until(&state, |needs| needs[0].seen != initial.seen)
+            .await
+            .remove(0);
+        assert_eq!(need.text, "Which target?");
+        assert_eq!(labels(&need.reply), ["Desktop", "Phone"]);
+        for (seen, choice) in [(initial.seen, "pick-2"), (need.seen.clone(), ALLOW)] {
+            assert!(
+                answer(&state, need.id.clone(), seen, Given::One(choice.into()))
+                    .await
+                    .is_err()
+            );
+        }
+        let given = Given::One("pick-2".into());
+        let ok = answer(&state, need.id.clone(), need.seen.clone(), given.clone()).await;
+        assert!(ok.is_ok());
+        assert!(answer(&state, need.id, need.seen, given).await.is_err());
+    };
+    let reply = async {
+        let (status, bytes) = show.await;
+        assert_eq!(status, StatusCode::OK);
+        let received: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(received["answer"]["value"], json!({"choice":2}));
+        let receipt =
+            json!({"session_id":"q1","instance":INSTANCE, "took":{"id":1,"pressed":true}});
+        assert_eq!(
+            post(&state, wrapper(), &token, path, &receipt).await.0,
+            StatusCode::OK
+        );
+    };
+    tokio::join!(person, reply);
+}
+
+// [queue.answer-once]
+#[tokio::test]
+async fn session_question_returns_only_the_persons_reply_to_the_calling_hook() {
+    let state = state();
+    session(&state, "native-test").await;
+    let (_, agent) = state
+        .tokens()
+        .issue("native-test", "report")
+        .unwrap()
+        .unwrap();
+    let path = "/v2/question/ask";
+    let request = json!({"prompt":"Which targets?","labels":["Phone","Desktop"],"many":true});
+    let call = post(&state, wrapper(), &agent, path, &request);
+    let person = async {
+        let item = until(&state, |ns| !ns.is_empty()).await.remove(0);
+        assert_eq!(item.text, "Which targets?");
+        assert!(matches!(item.reply, wire::Reply::Several { .. }));
+        let send = |given| answer(&state, item.id.clone(), item.seen.clone(), given);
+        assert!(send(Given::One(ALLOW.into())).await.is_err());
+        assert!(
+            send(Given::Several(vec!["0".into(), "0".into()]))
+                .await
+                .is_err()
+        );
+        assert!(
+            send(Given::Several(vec!["0".into(), "1".into()]))
+                .await
+                .is_ok()
+        );
+        assert!(send(Given::Several(vec!["0".into()])).await.is_err());
+    };
+    let hook = async {
+        let (status, body) = call.await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            json!(["Phone", "Desktop"])
+        );
+    };
+    tokio::join!(hook, person);
+    assert!(read(&state).is_empty());
+}
+
+// [queue.person-answers] [queue.changed]
+#[tokio::test]
+async fn opencode_needs_a_wrapper_and_a_separate_persons_permission() {
+    let state = state();
+    let session = "opencode-test";
+    state
+        .adopt_session(AdoptSessionRequest {
+            pid: std::process::id(),
+            host_id: Some(state.host_id().clone()),
+            session_id: SessionId(session.into()),
+            account_id: AccountId("opencode".into()),
+            provider: ProviderKind::Claude,
+            cwd: "/w".into(),
+            rex_session: None,
+            rex_block: None,
+            native_session_id: None,
+        })
+        .await
+        .unwrap();
+    let (token, agent) = state.tokens().issue(session, "report").unwrap().unwrap();
+    let path = vapor_notify::question::OPENCODE;
+    let open = vapor_notify::question::OpenCode::PermitQuestion;
+    assert_eq!(
+        post(&state, wrapper(), &agent, path, &open).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        post(&state, Peer::Process(u32::MAX), &token, path, &open)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    let show = post(&state, wrapper(), &token, path, &open);
+    let person = async {
+        let n = until(&state, |ns| !ns.is_empty()).await.remove(0);
+        assert_eq!(n.kind, NeedKind::Permission);
+        assert_eq!(labels(&n.reply), ["Allow once", "Decline"]);
+        assert!(
+            answer(
+                &state,
+                n.id.clone(),
+                n.seen.clone(),
+                Given::Text("Allow once".into())
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            answer(&state, n.id, n.seen, Given::One("0".into()))
+                .await
+                .is_ok()
+        );
+    };
+    let response = async {
+        let (status, body) = show.await;
+        assert_eq!(status, StatusCode::OK);
+        let selection: vapor_notify::question::Selection = serde_json::from_slice(&body).unwrap();
+        assert_eq!(selection.values, ["Allow once"]);
+        let receipt = vapor_notify::question::OpenCode::Receipt {
+            id: selection.id,
+            accepted: true,
+        };
+        assert_eq!(
+            post(&state, wrapper(), &token, path, &receipt).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            post(&state, wrapper(), &token, path, &receipt).await.0,
+            StatusCode::GONE
+        );
+    };
+    tokio::join!(response, person);
+    assert!(read(&state).is_empty());
+}
+
+// [queue.answer-once]
+#[tokio::test]
+async fn independent_questions_disappear_on_disconnect_and_cannot_exchange_answers() {
+    let state = state();
+    session(&state, "same").await;
+    let (_, agent) = state.tokens().issue("same", "report").unwrap().unwrap();
+    let path = vapor_notify::question::ASK;
+    let item = json!({"prompt":"Which target?","labels":["Desktop","Phone"],"many":false});
+    let mut first = Box::pin(post(&state, wrapper(), &agent, path, &item));
+    let mut second = Box::pin(post(&state, wrapper(), &agent, path, &item));
+    let both = tokio::select! {
+        _=&mut first=>panic!("first returned before the person answered"),
+        _=&mut second=>panic!("second returned before the person answered"),
+        all=until(&state,|ns|ns.len()==2)=>all,
+    };
+    assert_ne!(both[0].seen, both[1].seen);
+    assert!(
+        answer(
+            &state,
+            both[0].id.clone(),
+            both[1].seen.clone(),
+            Given::One("0".into())
+        )
+        .await
+        .is_err()
+    );
+    drop(first);
+    let mut left = read(&state);
+    assert_eq!(left.len(), 1);
+    let n = left.remove(0);
+    assert!(
+        answer(&state, n.id, n.seen, Given::One("1".into()))
+            .await
+            .is_ok()
+    );
+    let (status, data) = second.await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(data, br#"["Phone"]"#);
+    assert!(read(&state).is_empty());
+}

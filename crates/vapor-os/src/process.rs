@@ -639,6 +639,20 @@ pub fn has_children(pid: u32) -> bool {
     !children(pid).is_empty()
 }
 
+/// Process IDs of this process's direct children, including any that have ended and
+/// have not yet been reaped. Returns an empty list where the platform cannot enumerate
+/// them.
+#[must_use]
+pub fn direct_children() -> Vec<u32> {
+    let mut pids: Vec<u32> = children(std::process::id())
+        .into_iter()
+        .filter_map(|pid| (pid > 0).then_some(pid.cast_unsigned()))
+        .collect();
+    pids.sort_unstable();
+    pids.dedup();
+    pids
+}
+
 /// The programs that `pid` started, with those that ended and that it hasn't cleared away.
 fn children(pid: u32) -> Vec<i32> {
     #[cfg(target_os = "linux")]
@@ -829,10 +843,13 @@ mod tests {
     fn a_program_has_children_while_one_of_them_runs() {
         let piped = std::process::Stdio::piped();
         let mut child = Command::new("cat").stdin(piped).spawn().unwrap();
+        let child_pid = child.id();
         assert!(has_children(std::process::id()));
-        assert!(!has_children(child.id()));
+        assert!(direct_children().contains(&child_pid));
+        assert!(!has_children(child_pid));
         drop(child.stdin.take());
         child.wait().unwrap();
+        assert!(!direct_children().contains(&child_pid));
         assert!(!has_children(u32::MAX));
     }
 

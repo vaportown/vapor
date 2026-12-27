@@ -275,7 +275,7 @@ impl Menus {
     }
 }
 
-fn registration() -> Option<u128> {
+pub(super) fn registration() -> Option<u128> {
     let mut bytes = [0; 16];
     vapor_os::secrets::fill_random(&mut bytes).ok()?;
     Some(u128::from_le_bytes(bytes))
@@ -355,7 +355,11 @@ pub(crate) async fn report(
 
 /// The session's record, when the process that asks is the wrapper that runs it. A program
 /// inside the session must not be able to show the person another command.
-fn wrapper(state: &DaemonState, session: &str, peer: Option<Peer>) -> Option<(String, u32)> {
+pub(super) fn wrapper(
+    state: &DaemonState,
+    session: &str,
+    peer: Option<Peer>,
+) -> Option<(String, u32)> {
     let id = state.task_id_for_session(session)?;
     let pid = crate::session_approval::peer_pid(state, &id, peer).ok()?;
     let task = state.get_task(&id)?;

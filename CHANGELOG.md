@@ -2,6 +2,11 @@
 
 The [release page](https://github.com/vaportown/vapor/releases) describes the versions before 0.8.0.
 
+## 0.8.15 (prerelease)
+
+- **Answer a client question in Needs you.** Choose a reply or type one when Vapor can verify the prompt and its controls. Choose Show question to reveal a queued Codex question. When a layout is unfamiliar, Vapor can show the original wording without sending keys.
+- **Spot possible questions in a reply.** Vapor highlights lines on this machine without a download. The optional Muse Glimmer reader uses a local model that is already running. Neither reader sends an answer.
+
 ## 0.8.14 (prerelease)
 
 - **Check Node tests by their source names.** Field matches hashes and backslashes in test names against the Node TAP report. [Review and replay affected checks](docs/field.md#add-a-check-to-another-project) to refresh their pins.

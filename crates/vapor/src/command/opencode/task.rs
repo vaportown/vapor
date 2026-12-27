@@ -79,7 +79,7 @@ pub(super) async fn run(id: &str) -> Result<i32, String> {
     };
     let prompted = conversation.prompt.is_some();
     let native = conversation.id.clone();
-    let (reports, sender) = Reports::new(Some(id), &home, task.cwd.clone(), client);
+    let (reports, sender) = Reports::new(Some(id), &home, task.cwd.clone(), client.clone());
     let resumes = task.facets.contains_key(vapor_proto::RESUME_FACET);
     reports.starting(resumes.then(|| native.clone()));
     let saved_options = saved_options(&task);
@@ -90,7 +90,7 @@ pub(super) async fn run(id: &str) -> Result<i32, String> {
     if let Ok(Some(running)) = &started {
         reports.launched(Some(native), running.model(), running.policy());
     }
-    let result = run_client(started, prompted, &reports).await;
+    let result = run_client(started, prompted, &reports, client).await;
     reports.ended(&result, sender).await;
     result
 }
@@ -114,10 +114,10 @@ pub(super) async fn by_hand(action: Action) -> Result<i32, String> {
         running.policy(),
     );
     let folder = folder.to_string_lossy().into_owned();
-    let (reports, sender) = Reports::new(None, &home, folder, client);
+    let (reports, sender) = Reports::new(None, &home, folder, client.clone());
     reports.launched(None, &model, policy);
     let result = {
-        let runs = run_client(Ok(Some(running)), false, &reports);
+        let runs = run_client(Ok(Some(running)), false, &reports, client);
         tokio::pin!(runs);
         tokio::select! {
             result = &mut runs => result,
@@ -289,13 +289,19 @@ async fn run_client(
     started: Result<Option<super::Running>, String>,
     prompted: bool,
     reports: &Reports<'_>,
+    client: VaporClient,
 ) -> Result<i32, String> {
     let Some(running) = started? else {
         // Report an interrupt to the shell and the mission. No client ran a turn.
         return Ok(130);
     };
     let works = running.works();
-    let finished = finish(Some(running));
+    let questions = running.questions(client, reports.request.session_id.0.clone());
+    let finished = async {
+        let client = finish(Some(running));
+        tokio::pin!(client);
+        tokio::select! {result=&mut client=>result,()=questions=>client.await}
+    };
     tokio::pin!(finished);
     tokio::select! {
         result = &mut finished => result,
@@ -490,10 +496,14 @@ mod tests {
     #[tokio::test]
     async fn canceling_setup_reports_an_interruption_without_starting_a_client() {
         let (reports, messages) = reports(Some("task"));
-        assert_eq!(run_client(Ok(None), true, &reports).await, Ok(130));
+        let client = VaporClient::new("http://127.0.0.1:1", None).unwrap();
+        assert_eq!(
+            run_client(Ok(None), true, &reports, client.clone()).await,
+            Ok(130)
+        );
         let error = "Could not start OpenCode.".to_owned();
         assert_eq!(
-            run_client(Err(error.clone()), true, &reports).await,
+            run_client(Err(error.clone()), true, &reports, client).await,
             Err(error)
         );
         assert!(messages.is_empty());

@@ -643,17 +643,7 @@ async fn advance(
     }
     let report = indexed(&sid).await?;
     let rows = report.chapters.first()?.turns.as_ref()?;
-    let path = history::path(&state.database_path()?);
-    let host = w.host.clone();
-    let session = sid.clone();
-    let n = crate::blocking::run(move || {
-        SearchIndex::open_history(&path, true)?
-            .digest_lane(&host, &session)
-            .map(|lane| lane.map(|v| v.len()))
-    })
-    .await
-    .ok()?
-    .ok()??;
+    let n = crate::home::sessions::summarized_turns(state, &w.record, &sid).await?;
     let Some(row) = rows.get(n) else {
         return Some(Progress::Pending);
     };

@@ -42,16 +42,18 @@ impl VaporStore {
         since: u64,
         now: u64,
     ) -> Result<SessionLimitSummary, String> {
-        let rows = self.lock().conn.query(
-            "SELECT session_id, seen_at_secs, outcome, person_typed FROM session_limit_history
-             WHERE seen_at_secs BETWEEN ?1 AND ?2 AND (?3 IS NULL OR account_id = ?3)
-             ORDER BY seen_at_secs DESC, session_id, account_id",
-            &[
-                since.into(),
-                now.into(),
-                account.map_or(SqlVal::Null, login_id),
-            ],
-        )?;
+        let rows = self.read(|conn| {
+            conn.query(
+                "SELECT session_id, seen_at_secs, outcome, person_typed FROM session_limit_history
+                 WHERE seen_at_secs BETWEEN ?1 AND ?2 AND (?3 IS NULL OR account_id = ?3)
+                 ORDER BY seen_at_secs DESC, session_id, account_id",
+                &[
+                    since.into(),
+                    now.into(),
+                    account.map_or(SqlVal::Null, login_id),
+                ],
+            )
+        })?;
         let mut summary = SessionLimitSummary::default();
         for row in rows {
             summary.total += 1;
@@ -132,6 +134,7 @@ impl VaporStore {
                         typed.into(),
                     ],
                 )?;
+                self.record_commit();
                 Ok(())
             }
             PoolEvent::SessionStatus { session_id, .. }
@@ -144,7 +147,7 @@ impl VaporStore {
                 if let Some(progress) = progress
                     && (answer.is_some() || typed || waited)
                 {
-                    self.lock().conn.with_tx(|db| {
+                    self.write_tx(|db| {
                         // An older wrapper only names the second. Accept that
                         // when it identifies exactly one limit for the session.
                         // An answer can also arrive after the daemon gave up on it.
@@ -242,7 +245,7 @@ impl VaporStore {
     /// Nobody answers once the session's program is gone. A closed pane takes it away before it
     /// can say so.
     pub fn end_session_limits(&self, session: &str, now: u64) -> Result<usize, String> {
-        self.lock().conn.execute(
+        let changed = self.lock().conn.execute(
             "UPDATE session_limit_history SET outcome =
               CASE WHEN moved_at_secs + ?3 <= ?2 THEN 'stood' ELSE 'closed' END
              WHERE session_id = ?1 AND outcome IS NULL",
@@ -251,17 +254,21 @@ impl VaporStore {
                 now.into(),
                 LimitProgress::ANSWER_WAIT_SECS.into(),
             ],
-        )
+        )?;
+        self.record_commit();
+        Ok(changed)
     }
 
     /// A move that never answered survives a daemon restart. Waiting for
     /// room on the original login has no ten-minute deadline.
     pub fn expire_session_limits(&self, now: u64) -> Result<usize, String> {
-        self.lock().conn.execute(
+        let changed = self.lock().conn.execute(
             "UPDATE session_limit_history SET outcome = 'stood'
              WHERE outcome IS NULL AND moved_at_secs <= ?1 - ?2",
             &[now.into(), LimitProgress::ANSWER_WAIT_SECS.into()],
-        )
+        )?;
+        self.record_commit();
+        Ok(changed)
     }
 
     pub fn session_waiting_for_room(
@@ -275,8 +282,9 @@ impl VaporStore {
                 "UPDATE session_limit_history SET action = 'waited'
                  WHERE session_id = ?1 AND account_id = ?2 AND outcome IS NULL AND action = 'nothing'",
                 &[session.into(), login_id(account)],
-            )
-            .map(drop)
+            )?;
+        self.record_commit();
+        Ok(())
     }
 
     /// Keep the first sighting across retries, including while the session waits.
@@ -305,7 +313,7 @@ impl VaporStore {
             None => SqlVal::Null,
         };
         let oldest = now_secs.saturating_sub(QUOTA_HISTORY_RETENTION_SECS);
-        self.lock().conn.with_tx(|db| {
+        self.write_tx(|db| {
             db.execute(
                 "DELETE FROM session_limit_history WHERE seen_at_secs < ?1",
                 &[oldest.into()],

@@ -37,6 +37,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS notifications_one_open ON notifications(key) W
 CREATE INDEX IF NOT EXISTS notifications_due ON notifications(due) WHERE due IS NOT NULL;
 CREATE INDEX IF NOT EXISTS notifications_session ON notifications(session, key) WHERE state <> 'resolved';
 CREATE INDEX IF NOT EXISTS notifications_resolved ON notifications(changed) WHERE state = 'resolved';
+CREATE INDEX IF NOT EXISTS notifications_key_opened ON notifications(key, opened DESC);
 -- Native answer forms page eligible records in stable creation order.
 CREATE INDEX IF NOT EXISTS notifications_mailbox_opened ON notifications(opened DESC, id)
     WHERE state <> 'resolved' AND kind = 'needs_you' AND json_extract(request, '$.answer_path') = 'mailbox';

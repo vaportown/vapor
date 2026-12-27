@@ -36,12 +36,12 @@ pub(super) fn file(path: &Path, device_id: &str) -> Result<VaporStore, String> {
         .map_err(Clone::clone)?;
     // Another opener can be faster. Then its database is the one that counts.
     if !SqliteConn::seed_bytes_to_file(path, empty)? {
-        return VaporStore::from_conn(SqliteConn::open_durable(path)?, device_id);
+        return VaporStore::from_file(path, device_id);
     }
     let conn = SqliteConn::open_existing_unsynced(path)?;
     own_event_log(&conn)?;
-    conn.exec_batch("PRAGMA synchronous=FULL;")?;
-    Ok(VaporStore::with_conn(conn, device_id))
+    conn.exec_batch("PRAGMA synchronous=FULL; PRAGMA journal_size_limit=8388608;")?;
+    VaporStore::with_file_conn(conn, path, device_id)
 }
 
 /// A migrated database without rows.

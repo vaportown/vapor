@@ -426,6 +426,28 @@ fn prepare<W>(slot: &Mutex<StandbySlot<W>>, spawn: impl FnOnce() -> Option<W>) {
     drop(replaced);
 }
 
+/// Whether no background Antigravity conversation cleanup job is queued or running.
+#[must_use]
+pub fn cleanup_is_quiet() -> bool {
+    forget::is_quiet()
+}
+
+/// Holds the standby slot reference across off-thread worker teardown so
+/// [`JudgeStandby::is_idle_for_handover`] stays false until worker drop and any
+/// Antigravity cleanup enqueue complete.
+struct RetireGuard {
+    worker: Option<StandbyWorker>,
+    _hold: Arc<Mutex<StandbySlot<StandbyWorker>>>,
+}
+
+impl Drop for RetireGuard {
+    fn drop(&mut self) {
+        // Drop the worker (killing the child and enqueueing cleanup) before releasing
+        // the slot hold.
+        drop(self.worker.take());
+    }
+}
+
 /// Owns the single-use standby for one wrapper. Dropping it retires even
 /// preparations that are waiting for the account snapshot.
 pub struct JudgeStandby {
@@ -509,6 +531,41 @@ impl JudgeStandby {
         }
     }
 
+    /// Whether no warm standby worker is held and no prewarm or worker teardown is active.
+    #[must_use]
+    pub fn is_idle_for_handover(&self) -> bool {
+        let Ok(state) = self.slot.lock() else {
+            return false;
+        };
+        state.ready.is_none()
+            && state.queued.is_none()
+            && !state.running
+            && Arc::strong_count(&self.slot) == 1
+    }
+
+    /// Retire any warm standby worker and cancel queued prewarming without blocking the
+    /// caller. Passes teardown to `reap` if a warm worker was present and returns `true`.
+    pub fn retire_for_handover(&self, reap: impl FnOnce(Box<dyn FnOnce() + Send>)) -> bool {
+        let worker = {
+            let Ok(mut state) = self.slot.lock() else {
+                return false;
+            };
+            state.resting = true;
+            state.queued = None;
+            state.ready.take()
+        };
+        if let Some(worker) = worker {
+            let guard = RetireGuard {
+                worker: Some(worker),
+                _hold: Arc::clone(&self.slot),
+            };
+            reap(Box::new(move || drop(guard)));
+            true
+        } else {
+            false
+        }
+    }
+
     /// Return true once at the start of a turn. A permission prompt can
     /// interrupt the working status while the review still needs the standby.
     /// Reap unused workers off the terminal thread, outside the slot lock.
@@ -534,7 +591,11 @@ impl JudgeStandby {
         let unused = state.take_unused(now);
         drop(state);
         if let Some(worker) = unused {
-            reap(Box::new(move || drop(worker)));
+            let guard = RetireGuard {
+                worker: Some(worker),
+                _hold: Arc::clone(&self.slot),
+            };
+            reap(Box::new(move || drop(guard)));
         }
         started
     }
@@ -706,8 +767,16 @@ fn end_reviewer(
     child: &mut Child,
     signal: impl FnOnce(u32) -> io::Result<()>,
 ) -> io::Result<std::process::ExitStatus> {
+    end_reviewer_with(child, signal, Child::kill)
+}
+
+fn end_reviewer_with(
+    child: &mut Child,
+    signal: impl FnOnce(u32) -> io::Result<()>,
+    kill: impl FnOnce(&mut Child) -> io::Result<()>,
+) -> io::Result<std::process::ExitStatus> {
     if signal(child.id()).is_err() {
-        child.kill()?;
+        let _ = kill(child);
     }
     child.wait()
 }
@@ -4411,6 +4480,76 @@ mod tests {
         .unwrap();
         assert!(!status.success());
         assert_eq!(child.try_wait().unwrap(), Some(status));
+    }
+
+    #[test]
+    fn end_reviewer_reaps_even_if_kill_errors() {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let status = end_reviewer_with(
+            &mut child,
+            |_| Err(io::ErrorKind::Unsupported.into()),
+            |_| Err(io::ErrorKind::PermissionDenied.into()),
+        )
+        .unwrap();
+        assert!(status.success());
+        assert_eq!(child.try_wait().unwrap(), Some(status));
+        assert_eq!(vapor_os::process::is_alive(pid), Some(false));
+    }
+
+    #[test]
+    fn standby_is_idle_for_handover_tracks_warm_and_retired_workers() {
+        let mut standby = JudgeStandby::default();
+        standby.enable(|| true);
+        assert!(standby.is_idle_for_handover());
+
+        let worker = standby_fixture("printf x >&2; IFS= read -r line");
+        let pid = worker.process.child.id();
+        standby.slot.lock().unwrap().ready = Some(worker);
+        assert!(!standby.is_idle_for_handover());
+
+        let mut deferred_reap = None;
+        assert!(standby.retire_for_handover(|reap| deferred_reap = Some(reap)));
+        assert!(standby.slot.lock().unwrap().ready.is_none());
+        assert!(standby.slot.lock().unwrap().resting);
+        assert!(!standby.is_idle_for_handover());
+        assert_eq!(vapor_os::process::is_alive(pid), Some(true));
+
+        deferred_reap.take().unwrap()();
+        assert_eq!(vapor_os::process::is_alive(pid), Some(false));
+        assert!(standby.is_idle_for_handover());
+
+        // begin_turn off-thread retirement also holds handover idle false until complete.
+        let worker2 = standby_fixture("printf x >&2; IFS= read -r line");
+        let pid2 = worker2.process.child.id();
+        standby.slot.lock().unwrap().ready = Some(worker2);
+        let mut turn_reap = None;
+        let _ = standby.begin_turn(Some(SessionActivity::Idle), Instant::now(), |reap| {
+            turn_reap = Some(reap)
+        });
+        assert!(turn_reap.is_some());
+        assert!(!standby.is_idle_for_handover());
+        turn_reap.take().unwrap()();
+        assert_eq!(vapor_os::process::is_alive(pid2), Some(false));
+        assert!(standby.is_idle_for_handover());
+
+        // Queued or running prewarm blocks handover until cleared.
+        standby.slot.lock().unwrap().running = true;
+        assert!(!standby.is_idle_for_handover());
+        {
+            let mut state = standby.slot.lock().unwrap();
+            state.running = false;
+            state.queued = Some(Box::new(|| None));
+        }
+        assert!(!standby.is_idle_for_handover());
+        assert!(!standby.retire_for_handover(|_| panic!("no warm worker to reap")));
+        assert!(standby.is_idle_for_handover());
     }
 
     #[test]

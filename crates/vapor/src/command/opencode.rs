@@ -449,7 +449,7 @@ struct Profile {
 }
 
 impl Profile {
-    fn launch(
+    fn configured(
         &self,
         target: &Target,
         address: SocketAddr,
@@ -531,8 +531,24 @@ impl Profile {
             .env("OPENCODE_DISABLE_CLAUDE_CODE", "1")
             .env("OPENCODE_DISABLE_MODELS_FETCH", "1")
             .env(CHILD, "1")
-            .env("OPENCODE_CONFIG_CONTENT", config.to_string())
-            .arg("--standalone");
+            .env("OPENCODE_CONFIG_CONTENT", config.to_string());
+        cmd
+    }
+
+    fn launch(
+        &self,
+        target: &Target,
+        address: SocketAddr,
+        token: &str,
+        automation: Automation,
+    ) -> Command {
+        let mut cmd = self.configured(target, address, token, automation);
+        cmd.arg("--standalone");
+        self.add_tui_args(&mut cmd, automation);
+        cmd
+    }
+
+    fn add_tui_args(&self, cmd: &mut Command, automation: Automation) {
         if automation.auto_approve {
             cmd.arg("--auto");
         }
@@ -542,7 +558,6 @@ impl Profile {
                 cmd.arg(format!("--prompt={prompt}"));
             }
         }
-        cmd
     }
 }
 

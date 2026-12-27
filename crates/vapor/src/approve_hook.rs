@@ -220,6 +220,20 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
     let Some(provider) = parse_provider(args) else {
         return Ok(0);
     };
+    if args.last().is_some_and(|s| s == "--question") {
+        let mut raw = Vec::new();
+        if std::io::stdin()
+            .take(MAX_STDIN_BYTES + 1)
+            .read_to_end(&mut raw)
+            .is_ok()
+            && raw.len() as u64 <= MAX_STDIN_BYTES
+            && let Ok(request) = serde_json::from_slice(&raw)
+            && let Some(answer) = crate::client_questions::run(provider, &request).await
+        {
+            println!("{answer}");
+        }
+        return Ok(0);
+    }
     let emit_fallback = |reason: Option<&str>| {
         if let Some(line) = format_hook_output(provider, false, reason) {
             println!("{line}");

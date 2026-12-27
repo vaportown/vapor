@@ -17,6 +17,7 @@ pub mod approve_hook;
 pub mod autopilot;
 mod bug;
 pub mod client;
+mod client_questions;
 pub mod completions;
 pub mod daemon;
 pub mod doctor;

@@ -11,6 +11,7 @@
 
 pub mod machine;
 pub mod menu;
+pub mod question;
 pub mod record;
 
 pub use machine::{Command, Effect, Lifecycle, Refusal, Resolution};

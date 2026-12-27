@@ -83,11 +83,15 @@ fn pulls(live: &[Live]) -> Vec<Token> {
 
 /// A change of the session itself stands alone, in every state. One that stopped at a limit still
 /// waits for usage while it moves to another login.
-fn change(live: &[Live], home: &Home) -> Option<Token> {
+pub(crate) fn changing_in(live: &[Live], home: &Home) -> Option<String> {
     live.iter().find_map(|live| match live {
-        Live::Changing(change) => Some(words(&changing(change, home))),
+        Live::Changing(change) => Some(changing(change, home)),
         _ => None,
     })
+}
+
+fn change(live: &[Live], home: &Home) -> Option<Token> {
+    changing_in(live, home).map(|text| words(&text))
 }
 
 /// Each thing that goes on, for the rows of the preview, and how much runs beside them.
@@ -175,6 +179,7 @@ fn told(live: &Live, nth: usize) -> Option<Token> {
 
 pub(crate) fn changing(change: &Changing, home: &Home) -> String {
     match change {
+        Changing::Switching => vapor_proto::SWITCHING_LOGIN.into(),
         Changing::Login(id) => {
             let login = home.usage.logins.iter().find(|login| login.id == *id);
             let name = login.map(|login| format!("{} {}", login.client.name(), ends::code(login)));
