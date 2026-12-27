@@ -6811,9 +6811,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         None
                     };
                     match sent {
-                        Some(Ok(true)) if bytes == b"\r" => continuation.submitted(seen),
                         Some(Ok(true)) => {
-                            followup.watch(CONTINUE_PROMPT, router.typing().generation);
+                            continuation.written(Instant::now(), seen.now_ms);
+                            if bytes != b"\r" {
+                                followup.watch(CONTINUE_PROMPT, router.typing().generation);
+                            }
                         }
                         Some(Ok(false)) | None => continuation.refused(),
                         // Part of the text can be in the editor.
@@ -6921,6 +6923,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             inbox.write_current(Instant::now(), unix_ms(SystemTime::now()))
                         }) {
                             Ok(true) => {
+                                inbox.written(Instant::now());
                                 if let Some(text) = inbox.needs_enter() {
                                     followup.watch(text, router.typing().generation);
                                 }
@@ -7107,7 +7110,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     FollowupAction::Paste { .. } | FollowupAction::Enter
                         if allowed == Allowed::Unknown =>
                     {
-                        followup.written(Some(Ok(false)));
+                        followup.written(Some(Ok(false)), Duration::ZERO);
                     }
                     // The settings are read once more before anything it says is typed.
                     FollowupAction::StartJudge {
@@ -7196,19 +7199,21 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         if inbox.holding() {
                             followup.withheld();
                         } else {
-                            followup.written(self.approval_control.if_current(policy, || {
+                            let sent = self.approval_control.if_current(policy, || {
                                 active.send_turn_if(&bytes, || {
                                     !router.has_draft() && followup_typing.current()
                                 })
-                            }));
+                            });
+                            followup.written(sent, seen.now.elapsed());
                         }
                     }
                     FollowupAction::Enter => {
-                        followup.written(self.approval_control.if_current(policy, || {
+                        let sent = self.approval_control.if_current(policy, || {
                             active.send_turn_if(b"\r", || {
                                 !router.has_draft() && followup_typing.current()
                             })
-                        }));
+                        });
+                        followup.written(sent, seen.now.elapsed());
                     }
                 }
             }

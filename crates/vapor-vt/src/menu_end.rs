@@ -11,8 +11,8 @@ use std::borrow::Cow;
 
 use crate::approval::{may_wrap_into, numbered};
 use crate::rows::{
-    above_title_rule, hint_clauses, is_blank, is_decorative, menu_option, starts_with_ci,
-    strip_box_frame,
+    above_title_rule, enter_answers, hint_clauses, is_blank, is_decorative, menu_option,
+    starts_with_ci, strip_box_frame,
 };
 use crate::{ProviderKind, antigravity_screen, claude_screen, codex_screen};
 
@@ -154,10 +154,6 @@ fn answer_keys(row: &str) -> Option<Key> {
 /// The key that `clause` names for an answer, as in `Press enter to confirm`. Keys that
 /// scroll, send a draft, or interrupt a turn answer nothing.
 fn answer_key(clause: &str) -> Option<Key> {
-    const ENTER: [&str; 19] = [
-        "confirm", "select", "submit", "continue", "accept", "choose", "approve", "allow", "open",
-        "start", "session", "save", "apply", "proceed", "go", "close", "dismiss", "exit", "retry",
-    ];
     const ESC: [&str; 12] = [
         "cancel", "exit", "skip", "close", "dismiss", "decline", "reject", "deny", "go", "back",
         "quit", "continue",
@@ -173,8 +169,8 @@ fn answer_key(clause: &str) -> Option<Key> {
     let verb = words
         .next()?
         .trim_end_matches(|c: char| !c.is_alphanumeric());
-    if is(key, &["enter", "return", "⏎", "↵"]) {
-        return is(verb, &ENTER).then_some(Key::Enter);
+    if enter_answers(key, verb) {
+        return Some(Key::Enter);
     }
     let answers = (is(key, &["esc", "escape"]) && is(verb, &ESC))
         || (key.chars().all(|c| "↑↓←→/".contains(c)) && is(verb, &ARROWS))

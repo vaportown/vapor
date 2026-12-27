@@ -604,19 +604,38 @@ pub(crate) fn menu_option(row: &str) -> Option<MenuOption<'_>> {
     opens_like_a_choice.then_some(MenuOption { digit, label: rest })
 }
 
-/// Words that tell which keys answer a dialog. A status row that shows one is a dialog's.
+/// Forms and composer footers must agree on which keys answer a question.
+pub(crate) fn enter_answers(key: &str, verb: &str) -> bool {
+    const ENTER: [&str; 19] = [
+        "confirm", "select", "submit", "continue", "accept", "choose", "approve", "allow", "open",
+        "start", "session", "save", "apply", "proceed", "go", "close", "dismiss", "exit", "retry",
+    ];
+    ["enter", "return", "⏎", "↵"]
+        .iter()
+        .any(|name| key.eq_ignore_ascii_case(name))
+        && ENTER.iter().any(|name| verb.eq_ignore_ascii_case(name))
+}
+
+/// A dialog hint can also be in a second column after an ordinary shortcut.
 pub(crate) fn is_dialog_hint(line: &str) -> bool {
-    [
-        "enter to confirm",
-        "enter to select",
-        "enter to submit answer",
-        "esc to cancel",
-        "press enter to continue",
-        "[y/n]",
-        "(y/n)",
-    ]
-    .iter()
-    .any(|hint| split_once_norm(line, hint).is_some())
+    if contains_ci(line, "[y/n]") || contains_ci(line, "(y/n)") {
+        return true;
+    }
+    hint_clauses(strip_box_frame(line)).any(|clause| {
+        let mut words = clause.split_whitespace();
+        while let Some(key) = words.next() {
+            let mut rest = words.clone().peekable();
+            rest.next_if(|word| word.eq_ignore_ascii_case("to"));
+            let Some(verb) = rest.next() else { break };
+            let verb = verb.trim_end_matches(|c: char| !c.is_alphanumeric());
+            if enter_answers(key, verb)
+                || (key.eq_ignore_ascii_case("esc") && verb.eq_ignore_ascii_case("cancel"))
+            {
+                return true;
+            }
+        }
+        false
+    })
 }
 
 #[cfg(test)]

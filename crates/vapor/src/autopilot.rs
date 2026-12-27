@@ -1823,10 +1823,15 @@ impl Continuation {
         self.next_read = None;
     }
 
-    /// Only the wrapper can confirm the write itself succeeded.
-    pub(crate) fn submitted(&mut self, seen: Observed) {
+    /// Wait from the successful write. Keep the earlier observation time
+    /// for detecting keys typed while the writer was busy.
+    pub(crate) fn written(&mut self, now: Instant, observed_ms: u64) {
+        if let Some((due, ..)) = &mut self.pending_enter {
+            *due = now + self.pace.enter_delay;
+            return;
+        }
         let wait = (self.pace.answer_grace * 2).max(enter_pause(self.enters));
-        self.submitted = Some((seen.now + wait, seen.now_ms));
+        self.submitted = Some((now + wait, observed_ms));
         self.enters += 1;
     }
 
@@ -2087,7 +2092,7 @@ enum InboxWrite {
 enum InboxStep {
     /// The text went in and Enter has not.
     Enter,
-    /// The echo deadline fell inside a redraw. Read its first complete frame.
+    /// A redraw started before the first Enter. It may cross the echo deadline.
     Redrawing,
     /// Enter went in; the session has until this instant to start working.
     Started { until: Instant },
@@ -2115,12 +2120,16 @@ struct InboxTyping {
 }
 
 impl InboxTyping {
+    fn started(&self, now: Instant) -> InboxStep {
+        InboxStep::Started {
+            until: (now + self.grace).min(self.settle_by),
+        }
+    }
+
     fn enter(&mut self, now: Instant) -> InboxWrite {
         let previous = self.step;
         self.enters += 1;
-        self.step = InboxStep::Started {
-            until: (now + self.grace).min(self.settle_by),
-        };
+        self.step = self.started(now);
         InboxWrite::Enter { previous }
     }
 }
@@ -2342,6 +2351,19 @@ impl Inbox {
         }
     }
 
+    /// Time spent waiting for the writer cannot count as time the client
+    /// had to process a paste or Enter. Keep both original deadlines.
+    pub(crate) fn written(&mut self, now: Instant) {
+        match (self.unconfirmed.take(), &mut self.typing) {
+            (Some(InboxWrite::Text), Some(typing)) => {
+                typing.typed_at = now;
+                typing.enter_due = now + self.pace.enter_delay;
+            }
+            (Some(InboxWrite::Enter { .. }), Some(typing)) => typing.step = typing.started(now),
+            _ => {}
+        }
+    }
+
     /// Whether the message currently in the composer may be submitted while the
     /// client is actively working (`/btw` side-chat or urgent interrupt).
     #[must_use]
@@ -2521,21 +2543,27 @@ impl Inbox {
                 && clear_to_submit
                 && (!working || allows_while_working)
                 && !typing.message.expired(now_ms / 1000);
+            // Remember a redraw across observations on opposite sides of
+            // the deadline. A complete frame before it ends the exception.
+            match typing.step {
+                InboxStep::Enter if !current && typing.message.selection_binding.is_none() => {
+                    typing.step = InboxStep::Redrawing;
+                }
+                InboxStep::Redrawing if current && now < typing.enter_by => {
+                    typing.step = InboxStep::Enter;
+                }
+                _ => {}
+            }
             let outcome = match typing.step {
                 InboxStep::Enter | InboxStep::Redrawing
                     if !may_enter || now >= typing.settle_by =>
                 {
                     InboxSettle::LEFT_IN_EDITOR
                 }
-                InboxStep::Enter if now < typing.enter_due => return InboxAction::Nothing,
-                InboxStep::Enter if now >= typing.enter_by => {
-                    if !current && typing.message.selection_binding.is_none() {
-                        typing.step = InboxStep::Redrawing;
-                        return InboxAction::Nothing;
-                    }
-                    InboxSettle::LEFT_IN_EDITOR
+                InboxStep::Enter if now >= typing.enter_by => InboxSettle::LEFT_IN_EDITOR,
+                InboxStep::Enter | InboxStep::Redrawing if !current || now < typing.enter_due => {
+                    return InboxAction::Nothing;
                 }
-                InboxStep::Enter | InboxStep::Redrawing if !current => return InboxAction::Nothing,
                 InboxStep::Enter | InboxStep::Redrawing if draft_shown(&typing.message.text) => {
                     typing.grace = self
                         .pace
@@ -4328,6 +4356,42 @@ mod tests {
     }
 
     #[test]
+    fn a_continuation_waits_after_each_delayed_write() {
+        let (mut c, at, ms) = typed_and_awaiting_enter();
+        let seen = |wait: Duration| Observed {
+            now: at + wait,
+            now_ms: ms + u64::try_from(wait.as_millis()).unwrap(),
+            at_empty_prompt: false,
+            working: false,
+            last_typed_ms: None,
+            clear_to_submit: true,
+        };
+        let modes = TermModes::default();
+        let mut read = || Some(failure("f1", STARTED_MS + 60_000, 1));
+        let pasted = Duration::from_secs(8);
+        c.written(at + pasted, ms);
+        assert_eq!(
+            c.tick(seen(pasted), &modes, &mut read),
+            ContinueAction::Nothing
+        );
+        let selected = seen(pasted + ENTER_DELAY);
+        assert_eq!(
+            c.tick(selected, &modes, &mut read),
+            ContinueAction::Type(b"\r".to_vec())
+        );
+        let entered = pasted * 2;
+        c.written(at + entered, selected.now_ms);
+        assert_eq!(
+            c.tick(seen(entered), &modes, &mut read),
+            ContinueAction::Nothing
+        );
+        assert_eq!(
+            c.tick(seen(entered + ANSWER_GRACE * 2), &modes, &mut read),
+            ContinueAction::Type(b"\r".to_vec())
+        );
+    }
+
+    #[test]
     fn a_slow_echo_keeps_the_continuation_until_the_failure_is_rechecked() {
         for same in [true, false] {
             let (mut c, at, ms) = typed_and_awaiting_enter();
@@ -4465,7 +4529,7 @@ mod tests {
                 let entered = action != ContinueAction::Nothing;
                 if entered {
                     assert_eq!(action, ContinueAction::Type(b"\r".to_vec()));
-                    c.submitted(seen);
+                    c.written(seen.now, seen.now_ms);
                 }
                 entered
             };
@@ -5825,6 +5889,36 @@ mod tests {
     }
 
     #[test]
+    fn a_redraw_can_span_the_echo_deadline_between_observations() {
+        for completed_early in [false, true] {
+            let (mut inbox, start, typed) = inbox_typed();
+            let at = typed + ECHO_WAIT;
+            let before = drafted(start, at - Duration::from_millis(1));
+            assert_eq!(
+                inbox.tick_frame(
+                    before,
+                    &TermModes::default(),
+                    false,
+                    &mut |_| unreachable!()
+                ),
+                InboxAction::Nothing
+            );
+            if completed_early {
+                assert_eq!(step(&mut inbox, before, false), InboxAction::Nothing);
+            }
+            let after = drafted(start, at + Duration::from_millis(1));
+            assert_eq!(
+                step(&mut inbox, after, true),
+                if completed_early {
+                    settled(INBOX_ID, InboxSettle::LEFT_IN_EDITOR)
+                } else {
+                    enter()
+                }
+            );
+        }
+    }
+
+    #[test]
     fn a_redraw_cannot_outlast_the_inbox_budget_or_hide_an_interruption() {
         let modes = TermModes::default();
         for entered in [false, true] {
@@ -5873,6 +5967,29 @@ mod tests {
             InboxAction::Type(INBOX_TYPED.as_bytes().to_vec())
         );
         assert!(inbox.write_current(next.now, next.now_ms));
+    }
+
+    #[test]
+    fn a_delayed_successful_write_starts_its_wait_when_the_bytes_go_in() {
+        for paste in [false, true] {
+            let (mut inbox, start, typed) = inbox_typed();
+            if !paste {
+                assert_eq!(
+                    step(&mut inbox, drafted(start, typed + ENTER_DELAY), true),
+                    enter()
+                );
+            }
+            let sent = typed + Duration::from_secs(4);
+            let delayed = drafted(start, sent);
+            assert!(inbox.write_current(delayed.now, delayed.now_ms));
+            inbox.written(delayed.now);
+            let wait = if paste { ENTER_DELAY } else { ANSWER_GRACE };
+            assert_eq!(
+                step(&mut inbox, drafted(start, sent + wait / 2), true),
+                InboxAction::Nothing
+            );
+            assert_eq!(step(&mut inbox, drafted(start, sent + wait), true), enter());
+        }
     }
 
     #[test]

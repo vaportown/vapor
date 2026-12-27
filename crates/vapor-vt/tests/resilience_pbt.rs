@@ -170,6 +170,13 @@ fn a_right_aligned_dialog_below_the_draft_blocks_enter_in_every_client() {
             "Enter to confirm",
             "Enter\u{a0}to\u{a0}confirm",
             "Enter to select",
+            "Enter  to  confirm",
+            "Enter to accept",
+            "enter confirm",
+            "enter Select",
+            "Press Return to approve",
+            "↑/↓ navigate · ⏎ choose",
+            "? for shortcuts    Enter to accept",
         ] {
             let mut screen = VtScreen::new(10, 64, 0);
             let editor = format!("{rule}\r\n{mark} {prompt}\r\n{rule}\r\n{hint:>60}");
