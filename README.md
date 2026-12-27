@@ -158,6 +158,15 @@ In builds with the shortcut, `vapor bug` prints the draft link even if the servi
 
 Run `vapor guide` for [the instructions available inside a session](docs/agents.md). Use `vapor land --no-merge` to [watch GitHub checks](docs/landing.md) without authorizing a merge. The [event log](docs/events.md) distinguishes a request someone saw from one they answered.
 
+### Watch a schedule or GitHub run across switches
+
+Client-side timers and loops stop when a session switches clients at a usage limit. Register a workflow run or recurring check with [`vapor monitor`](docs/monitors.md) so `vapord` keeps watching across switches and restarts, then wakes whichever harness runs the session next.
+
+```sh
+vapor monitor add --github-run owner/repo#123456 "Report any failed job."
+vapor monitor add --every 10m --max-checks 24 --key release-review "Check release status."
+```
+
 ### Share a decision between agents
 
 Look up a file before a second agent edits it. [Vapor Field](https://vapor.town/field) shows the work in progress, the current decision, and any session chapters that explain it.
