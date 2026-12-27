@@ -42,8 +42,36 @@ public enum PopoverSizePreset: String, CaseIterable, Sendable {
 public final class VaporPopoverController: NSViewController {
     var onRequestSetup: (() -> Void)?
     weak var telemetry: DesktopTelemetry?
-    weak var updates: SPUStandardUpdaterController?
-    weak var pendingUpdate: IdleUpdate?
+    struct UpdateCheck {
+        var enabled: Bool
+        let perform: () -> Void
+    }
+
+    private var updateObservation: NSKeyValueObservation?
+    var updateCheck: UpdateCheck? { didSet { refreshHeader() } }
+    weak var updates: SPUStandardUpdaterController? {
+        didSet {
+            updateObservation = updates?.updater.observe(\.canCheckForUpdates) { [weak self] _, _ in
+                DispatchQueue.main.async { [weak self] in self?.refreshUpdateCheck() }
+            }
+            refreshUpdateCheck()
+        }
+    }
+    weak var pendingUpdate: IdleUpdate? {
+        didSet {
+            oldValue?.onChange = nil
+            pendingUpdate?.onChange = { [weak self] in self?.refreshHeader() }
+            refreshHeader()
+        }
+    }
+    var confirmRestart: (String) -> Bool = { version in
+        let alert = NSAlert()
+        alert.messageText = "Restart Vapor to install \(version)?"
+        alert.informativeText = "This closes the Vapor screen. Save any unsent text before restarting."
+        alert.addButton(withTitle: "Restart and install")
+        alert.addButton(withTitle: "Cancel")
+        return alert.runModal() == .alertFirstButtonReturn
+    }
 
     private var automaticUpdates: Bool {
         guard let updater = updates?.updater else { return false }
@@ -126,7 +154,7 @@ public final class VaporPopoverController: NSViewController {
         self.view = root
         buildLayout(in: root)
         updateBannerAppearance()
-        headerView.update(currentBadge)
+        refreshHeader()
     }
 
     private func buildLayout(in root: NSView) {
@@ -138,6 +166,8 @@ public final class VaporPopoverController: NSViewController {
         layoutButton.action = #selector(layoutClicked)
         headerView.menuButton.target = self
         headerView.menuButton.action = #selector(showOptionsMenu(_:))
+        headerView.recoveryButton.target = self
+        headerView.recoveryButton.action = #selector(recoverNotifications)
         headerView.onBackgroundClick = { [weak self] in
             guard let self else { return }
             self.view.window?.makeFirstResponder(self.terminalView)
@@ -253,7 +283,35 @@ public final class VaporPopoverController: NSViewController {
     public func updateBadge(_ badge: BadgeState) {
         guard currentBadge != badge else { return }
         currentBadge = badge
-        if isViewLoaded { headerView.update(badge) }
+        refreshHeader()
+    }
+
+    private func refreshUpdateCheck() {
+        guard let updates else { updateCheck = nil; return }
+        updateCheck = UpdateCheck(enabled: updates.updater.canCheckForUpdates) { [weak updates] in
+            guard let updates, updates.updater.canCheckForUpdates else { return }
+            updates.checkForUpdates(nil)
+        }
+    }
+
+    private var recoveryAction: ScreenHeader.Recovery {
+        if let version = pendingUpdate?.version { return .restart(version) }
+        guard let updateCheck else { return .openRex }
+        return updateCheck.enabled ? .check : .busy
+    }
+
+    private func refreshHeader() {
+        if isViewLoaded { headerView.update(currentBadge, recoveryAction: recoveryAction) }
+    }
+
+    @objc private func recoverNotifications() {
+        guard currentBadge.connection == .formatMismatch else { return }
+        switch recoveryAction {
+        case .check: updateCheck?.perform()
+        case .busy: break
+        case .restart: pendingUpdate?.installIfConfirmed(confirmRestart)
+        case .openRex: onRequestOpenInRex?()
+        }
     }
 
     public func applySizePreset(_ preset: PopoverSizePreset) {
