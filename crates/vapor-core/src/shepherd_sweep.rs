@@ -169,6 +169,7 @@ pub struct SweepInput {
     pub worker_reports_known: bool,
 }
 
+#[inline(never)]
 fn sanitize(raw: &str, max_chars: usize) -> String {
     let redacted = redact_secrets(raw);
     let mut out = String::new();
@@ -219,7 +220,8 @@ fn is_failed_or_blocked_landing(phase: &str, cancel_requested: bool) -> bool {
         )
 }
 
-fn landing_is_actionable(landing: &LandingFact, live_healthy_refs: &BTreeSet<String>) -> bool {
+#[inline(never)]
+fn landing_is_actionable(landing: &LandingFact, live_healthy_refs: &BTreeSet<&str>) -> bool {
     if is_merged_phase(&landing.phase) || is_closed_phase(&landing.phase) {
         return false;
     }
@@ -239,9 +241,10 @@ fn landing_is_actionable(landing: &LandingFact, live_healthy_refs: &BTreeSet<Str
     !landing
         .sessions
         .iter()
-        .any(|s| live_healthy_refs.contains(s))
+        .any(|s| live_healthy_refs.contains(s.as_str()))
 }
 
+#[inline(never)]
 fn worktree_reasons(wt: &WorktreeEvidence) -> Vec<SweepReason> {
     let mut reasons = Vec::new();
     if let Some(err) = &wt.error {
@@ -319,6 +322,7 @@ enum LiveHealth {
     StuckLaunching,
 }
 
+#[inline(never)]
 fn assess_live_health(session: &SessionFact, input: &SweepInput) -> LiveHealth {
     let age = input.now_secs.saturating_sub(session.updated_at_secs);
     let state_age = input.now_secs.saturating_sub(session.state_since_secs);
@@ -347,28 +351,29 @@ fn assess_live_health(session: &SessionFact, input: &SweepInput) -> LiveHealth {
 
 /// Evaluates all host facts and returns a deterministic, read-only [`SessionSweepReport`].
 #[must_use]
+#[inline(never)]
 pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
     let mut sessions = input.sessions.clone();
     // Canonical input order so tie-breaks never depend on storage iteration order.
-    sessions.sort_by(|a, b| a.id.cmp(&b.id));
+    sessions.sort_unstable_by(|a, b| a.id.cmp(&b.id));
 
-    let mut live_health: BTreeMap<String, LiveHealth> = BTreeMap::new();
-    let mut live_healthy_refs: BTreeSet<String> = BTreeSet::new();
-    for s in &sessions {
+    let mut live_health: Vec<Option<LiveHealth>> = vec![None; sessions.len()];
+    let mut live_healthy_refs: BTreeSet<&str> = BTreeSet::new();
+    for (idx, s) in sessions.iter().enumerate() {
         if is_live_state(s.state) {
             let health = assess_live_health(s, input);
-            live_health.insert(s.id.clone(), health);
+            live_health[idx] = Some(health);
             if health == LiveHealth::Healthy {
-                live_healthy_refs.insert(s.id.clone());
-                if let Some(w) = &s.wrapper_session_id {
-                    live_healthy_refs.insert(w.clone());
+                live_healthy_refs.insert(s.id.as_str());
+                if let Some(w) = s.wrapper_session_id.as_deref() {
+                    live_healthy_refs.insert(w);
                 }
             }
         }
     }
 
-    // Build superseded set across ALL sessions (including excluded and out-of-scope ones) using
-    // connected components across conversation IDs and `resumed_from` edges so transitive
+    // Build superseded flags across ALL sessions (including excluded and out-of-scope ones)
+    // using connected components across conversation IDs and `resumed_from` edges so transitive
     // multi-hop chains and native conversation resumes never produce false positives.
     let mut parent: Vec<usize> = (0..sessions.len()).collect();
     let find = |parent: &mut [usize], mut x: usize| -> usize {
@@ -421,13 +426,13 @@ pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
         }
     }
 
-    let mut components: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    let mut components: Vec<Vec<usize>> = vec![Vec::new(); sessions.len()];
     for idx in 0..sessions.len() {
         let root = find(&mut parent, idx);
-        components.entry(root).or_default().push(idx);
+        components[root].push(idx);
     }
-    let mut superseded: BTreeSet<String> = BTreeSet::new();
-    for group in components.values() {
+    let mut superseded: Vec<bool> = vec![false; sessions.len()];
+    for group in &components {
         if group.len() < 2 {
             continue;
         }
@@ -437,7 +442,7 @@ pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
             .max_by_key(|&&idx| {
                 let s = &sessions[idx];
                 (
-                    live_healthy_refs.contains(&s.id),
+                    live_healthy_refs.contains(s.id.as_str()),
                     is_live_state(s.state),
                     s.updated_at_secs,
                     s.id.as_str(),
@@ -446,8 +451,8 @@ pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
             .expect("group has at least 2 entries");
         for &idx in group {
             let s = &sessions[idx];
-            if idx != winner_idx && !live_healthy_refs.contains(&s.id) {
-                superseded.insert(s.id.clone());
+            if idx != winner_idx && !live_healthy_refs.contains(s.id.as_str()) {
+                superseded[idx] = true;
             }
         }
     }
@@ -480,23 +485,46 @@ pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
             .is_some_and(|ex| matches_session_ref(s, ex))
     };
 
-    // Index worktrees by canonical root, enriching active session count and merged-by-record.
-    // Exclude Shepherd's own read-only monitoring sessions so Shepherd sitting in a repo never
-    // masks unfinished work left by closed coding sessions.
-    let mut active_per_root: BTreeMap<String, usize> = BTreeMap::new();
-    for s in &sessions {
-        if live_healthy_refs.contains(&s.id)
-            && !s.is_shepherd_session
-            && let Some(root) = &s.canonical_worktree
+    // Index worktrees by canonical root in a sorted Vec (deduplicated keeping the last entry),
+    // enriching active session count and merged-by-record without extra BTreeMap codegen.
+    let mut worktrees: Vec<WorktreeFact> = input.worktrees.clone();
+    worktrees.sort_unstable_by(|a, b| {
+        a.evidence
+            .root
+            .cmp(&b.evidence.root)
+            .then_with(|| a.vapor_mission_id.cmp(&b.vapor_mission_id))
+            .then_with(|| a.head_sha.cmp(&b.head_sha))
+    });
+    let mut deduped: Vec<WorktreeFact> = Vec::with_capacity(worktrees.len());
+    for wt in worktrees {
+        if let Some(last) = deduped.last_mut()
+            && last.evidence.root == wt.evidence.root
         {
-            *active_per_root.entry(root.clone()).or_insert(0) += 1;
+            *last = wt;
+        } else {
+            deduped.push(wt);
         }
     }
+    let mut worktrees = deduped;
+    let find_wt = |worktrees: &[WorktreeFact], root: &str| -> Option<usize> {
+        worktrees
+            .binary_search_by(|wt| wt.evidence.root.as_str().cmp(root))
+            .ok()
+    };
 
-    let mut worktrees: BTreeMap<String, WorktreeFact> = BTreeMap::new();
-    for mut wt in input.worktrees.clone() {
-        let root = wt.evidence.root.clone();
-        let active = active_per_root.get(&root).copied().unwrap_or(0);
+    // Exclude Shepherd's own read-only monitoring sessions so Shepherd sitting in a repo never
+    // masks unfinished work left by closed coding sessions.
+    let mut active_per_wt: Vec<usize> = vec![0; worktrees.len()];
+    for s in &sessions {
+        if live_healthy_refs.contains(s.id.as_str())
+            && !s.is_shepherd_session
+            && let Some(root) = s.canonical_worktree.as_deref()
+            && let Some(wt_idx) = find_wt(&worktrees, root)
+        {
+            active_per_wt[wt_idx] += 1;
+        }
+    }
+    for (wt, active) in worktrees.iter_mut().zip(active_per_wt) {
         wt.evidence.active_sessions_in_checkout =
             wt.evidence.active_sessions_in_checkout.max(active);
         if wt
@@ -506,72 +534,68 @@ pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
         {
             wt.evidence.merged_by_record = true;
         }
-        worktrees.insert(root, wt);
     }
 
     // Attribute each unowned checkout (0 active healthy non-Shepherd sessions) with unfinished
     // Git work to AT MOST ONE session: prefer an orphaned live session, then the newest
     // non-superseded, non-Shepherd, non-excluded session in that checkout.
-    // This prevents N historical closed sessions in the main repo from producing N duplicate
-    // findings for the same dirty working tree.
-    let mut worktree_owner: BTreeMap<String, String> = BTreeMap::new();
-    for (root, wt) in &worktrees {
-        if wt.evidence.active_sessions_in_checkout > 0 {
-            continue;
-        }
-        if worktree_reasons(&wt.evidence).is_empty() {
+    let mut worktree_owner: Vec<Option<usize>> = vec![None; worktrees.len()];
+    for (wt_idx, wt) in worktrees.iter().enumerate() {
+        if wt.evidence.active_sessions_in_checkout > 0 || worktree_reasons(&wt.evidence).is_empty()
+        {
             continue;
         }
         let owner = sessions
             .iter()
-            .filter(|s| {
-                s.canonical_worktree.as_deref() == Some(root.as_str())
-                    && !superseded.contains(&s.id)
+            .enumerate()
+            .filter(|(idx, s)| {
+                s.canonical_worktree.as_deref() == Some(wt.evidence.root.as_str())
+                    && !superseded[*idx]
                     && !s.is_shepherd_session
                     && !is_excluded(s)
             })
-            .max_by_key(|s| {
+            .max_by_key(|(idx, s)| {
                 (
-                    live_health.contains_key(&s.id),
+                    live_health[*idx].is_some(),
                     s.updated_at_secs,
                     s.id.as_str(),
                 )
-            });
-        if let Some(owner) = owner {
-            worktree_owner.insert(root.clone(), owner.id.clone());
-        }
+            })
+            .map(|(idx, _)| idx);
+        worktree_owner[wt_idx] = owner;
     }
 
     let mut findings: Vec<SweepFinding> = Vec::new();
-    let mut covered_worktrees: BTreeSet<String> = BTreeSet::new();
-    let mut covered_prs: BTreeSet<String> = BTreeSet::new();
-    let mut covered_revivals: BTreeSet<String> = BTreeSet::new();
-    let mut covered_landings: BTreeSet<String> = BTreeSet::new();
+    let mut covered_worktrees: Vec<bool> = vec![false; worktrees.len()];
+    let mut covered_prs: Vec<bool> = vec![false; input.prs.len()];
+    let mut covered_revivals: Vec<bool> = vec![false; input.revivals.len()];
+    let mut covered_landings: Vec<bool> = vec![false; input.landings.len()];
 
     let mut sessions_scanned = 0usize;
     let mut active_healthy = 0usize;
     let mut superseded_skipped = 0usize;
 
-    for s in &sessions {
+    for (idx, s) in sessions.iter().enumerate() {
         if is_excluded(s) {
             continue;
         }
         sessions_scanned += 1;
 
-        if superseded.contains(&s.id) {
+        if superseded[idx] {
             superseded_skipped += 1;
             continue;
         }
 
-        let health = live_health.get(&s.id).copied();
+        let health = live_health[idx];
         let age = input.now_secs.saturating_sub(s.updated_at_secs);
         let state_age = input.now_secs.saturating_sub(s.state_since_secs);
 
         // Linked open PRs, unacknowledged revivals, and unmerged landings for this session.
-        let linked_prs: Vec<&PrFact> = input
+        let linked_prs: Vec<(usize, &PrFact)> = input
             .prs
             .iter()
-            .filter(|pr| {
+            .enumerate()
+            .filter(|(_, pr)| {
                 pr.state.eq_ignore_ascii_case("open")
                     && pr
                         .origin_session
@@ -579,19 +603,21 @@ pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
                         .is_some_and(|o| matches_session_ref(s, o))
             })
             .collect();
-        let linked_revivals: Vec<&RevivalFact> = input
+        let linked_revivals: Vec<(usize, &RevivalFact)> = input
             .revivals
             .iter()
-            .filter(|rv| {
+            .enumerate()
+            .filter(|(_, rv)| {
                 rv.origin_session
                     .as_deref()
                     .is_some_and(|o| matches_session_ref(s, o))
             })
             .collect();
-        let linked_landings: Vec<&LandingFact> = input
+        let linked_landings: Vec<(usize, &LandingFact)> = input
             .landings
             .iter()
-            .filter(|l| {
+            .enumerate()
+            .filter(|(_, l)| {
                 landing_is_actionable(l, &live_healthy_refs)
                     && l.sessions.iter().any(|ls| matches_session_ref(s, ls))
             })
@@ -609,16 +635,16 @@ pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
             && state_age >= input.stale_after_secs
             && !s.is_shepherd_session
             && s.mission_role != Some(MissionSessionRole::Chat);
-        let owned_wt: Option<&WorktreeFact> = s
+        let owned_wt_idx: Option<usize> = s
             .canonical_worktree
             .as_deref()
-            .and_then(|root| worktrees.get(root))
-            .filter(|wt| {
-                worktree_owner
-                    .get(&wt.evidence.root)
-                    .is_some_and(|id| id == &s.id)
-                    || (sole_idle_owner && wt.evidence.active_sessions_in_checkout == 1)
+            .and_then(|root| find_wt(&worktrees, root))
+            .filter(|&wt_idx| {
+                worktree_owner[wt_idx] == Some(idx)
+                    || (sole_idle_owner
+                        && worktrees[wt_idx].evidence.active_sessions_in_checkout == 1)
             });
+        let owned_wt: Option<&WorktreeFact> = owned_wt_idx.map(|i| &worktrees[i]);
         let wt_reasons = owned_wt
             .map(|wt| worktree_reasons(&wt.evidence))
             .unwrap_or_default();
@@ -817,18 +843,18 @@ pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
             reasons.push(SweepReason::FolderMissing);
         }
 
-        if let Some(wt) = owned_wt
+        if let Some(wt_idx) = owned_wt_idx
             && !wt_reasons.is_empty()
         {
-            if worktree_has_high_risk(&wt.evidence) {
+            if worktree_has_high_risk(&worktrees[wt_idx].evidence) {
                 severity = severity.max(SweepSeverity::High);
             }
             reasons.extend(wt_reasons);
-            covered_worktrees.insert(wt.evidence.root.clone());
+            covered_worktrees[wt_idx] = true;
         }
 
-        for pr in &linked_prs {
-            covered_prs.insert(pr.id.clone());
+        for &(pr_idx, pr) in &linked_prs {
+            covered_prs[pr_idx] = true;
             if pr.conflicting || pr.checks_failed {
                 severity = severity.max(SweepSeverity::High);
             }
@@ -840,8 +866,8 @@ pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
                 checks_failed: pr.checks_failed,
             });
         }
-        for rv in &linked_revivals {
-            covered_revivals.insert(rv.event_key.clone());
+        for &(rv_idx, rv) in &linked_revivals {
+            covered_revivals[rv_idx] = true;
             if matches!(
                 rv.action,
                 TrackedPrAction::Conflict | TrackedPrAction::ChecksFailed
@@ -854,8 +880,8 @@ pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
                 action: rv.action,
             });
         }
-        for landing in &linked_landings {
-            covered_landings.insert(landing.id.clone());
+        for &(l_idx, landing) in &linked_landings {
+            covered_landings[l_idx] = true;
             if is_failed_or_blocked_landing(&landing.phase, landing.cancel_requested) {
                 severity = severity.max(SweepSeverity::High);
             }
@@ -887,10 +913,9 @@ pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
 
     // Standalone orphaned worktrees (e.g. Vapor-managed mission worktrees whose session record
     // disappeared or whose mission was archived/paused, or unowned dirty/unmerged worktrees).
-    for (root, wt) in &worktrees {
-        if !wt.in_scope
-            || covered_worktrees.contains(root)
-            || wt.evidence.active_sessions_in_checkout > 0
+    for (wt_idx, wt) in worktrees.iter().enumerate() {
+        let root = &wt.evidence.root;
+        if !wt.in_scope || covered_worktrees[wt_idx] || wt.evidence.active_sessions_in_checkout > 0
         {
             continue;
         }
@@ -943,8 +968,8 @@ pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
     }
 
     // Standalone orphaned open PRs whose originating session is dead, closed, or absent.
-    for pr in &input.prs {
-        if covered_prs.contains(&pr.id) || !pr.state.eq_ignore_ascii_case("open") {
+    for (pr_idx, pr) in input.prs.iter().enumerate() {
+        if covered_prs[pr_idx] || !pr.state.eq_ignore_ascii_case("open") {
             continue;
         }
         if pr
@@ -999,8 +1024,8 @@ pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
     }
 
     // Standalone unacknowledged PR revivals.
-    for rv in &input.revivals {
-        if covered_revivals.contains(&rv.event_key) {
+    for (rv_idx, rv) in input.revivals.iter().enumerate() {
+        if covered_revivals[rv_idx] {
             continue;
         }
         if rv
@@ -1045,10 +1070,8 @@ pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
     }
 
     // Standalone stalled landings whose listeners are all dead/closed or whose phase stopped.
-    for landing in &input.landings {
-        if covered_landings.contains(&landing.id)
-            || !landing_is_actionable(landing, &live_healthy_refs)
-        {
+    for (l_idx, landing) in input.landings.iter().enumerate() {
+        if covered_landings[l_idx] || !landing_is_actionable(landing, &live_healthy_refs) {
             continue;
         }
         let failed = is_failed_or_blocked_landing(&landing.phase, landing.cancel_requested);
@@ -1085,7 +1108,7 @@ pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
     }
 
     // Deterministic sort: highest severity first, newest first, then stable ID.
-    findings.sort_by(|a, b| {
+    findings.sort_unstable_by(|a, b| {
         b.severity
             .cmp(&a.severity)
             .then_with(|| a.age_secs.cmp(&b.age_secs))
@@ -1108,7 +1131,7 @@ pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
             reason: "Rex pane layout was unavailable; missing panes could not be verified.".into(),
         });
     }
-    unknowns.sort_by(|a, b| a.scope.cmp(&b.scope).then_with(|| a.reason.cmp(&b.reason)));
+    unknowns.sort_unstable_by(|a, b| a.scope.cmp(&b.scope).then_with(|| a.reason.cmp(&b.reason)));
     unknowns.dedup();
 
     let (mut high, mut medium, mut low) = (0, 0, 0);
@@ -1144,6 +1167,7 @@ pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
     }
 }
 
+#[inline(never)]
 fn sanitize_worktree(wt: &WorktreeEvidence) -> WorktreeEvidence {
     WorktreeEvidence {
         root: sanitize_path(&wt.root),
@@ -1155,6 +1179,7 @@ fn sanitize_worktree(wt: &WorktreeEvidence) -> WorktreeEvidence {
     }
 }
 
+#[inline(never)]
 fn session_next_step(s: &SessionFact, kind: SweepKind, wt: Option<&WorktreeEvidence>) -> String {
     let id = sanitize(&s.id, 120);
     if let Some(mission) = &s.mission_id {

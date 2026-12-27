@@ -48,12 +48,61 @@ impl Default for SessionSweepRequest {
 }
 
 /// Whether live Rex pane state could be verified during the sweep.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "state", rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SweepRexStatus {
     Connected { panes: usize },
     Disconnected,
     Unknown,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SweepRexState {
+    Connected,
+    Disconnected,
+    Unknown,
+}
+
+#[derive(Serialize, Deserialize)]
+struct WireRexStatus {
+    state: SweepRexState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    panes: Option<usize>,
+}
+
+impl Serialize for SweepRexStatus {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let wire = match *self {
+            Self::Connected { panes } => WireRexStatus {
+                state: SweepRexState::Connected,
+                panes: Some(panes),
+            },
+            Self::Disconnected => WireRexStatus {
+                state: SweepRexState::Disconnected,
+                panes: None,
+            },
+            Self::Unknown => WireRexStatus {
+                state: SweepRexState::Unknown,
+                panes: None,
+            },
+        };
+        wire.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for SweepRexStatus {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = WireRexStatus::deserialize(deserializer)?;
+        Ok(match wire.state {
+            SweepRexState::Connected => Self::Connected {
+                panes: wire
+                    .panes
+                    .ok_or_else(|| serde::de::Error::missing_field("panes"))?,
+            },
+            SweepRexState::Disconnected => Self::Disconnected,
+            SweepRexState::Unknown => Self::Unknown,
+        })
+    }
 }
 
 /// Relative urgency of a sweep finding. Higher variants sort first.
@@ -115,8 +164,7 @@ impl SweepKind {
 }
 
 /// Concrete observable signal supporting a [`SweepFinding`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "code", rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SweepReason {
     ProcessDead {
         pid: u32,
@@ -134,7 +182,6 @@ pub enum SweepReason {
     GroupClosedInRex,
     CutOffMidTurn,
     SessionFailed {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         exit_code: Option<i32>,
     },
     LostWithoutRecovery,
@@ -192,6 +239,274 @@ pub enum SweepReason {
     MissionNotActive {
         status: String,
     },
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SweepReasonCode {
+    ProcessDead,
+    PidReused,
+    PaneMissingFromRex,
+    StuckInLaunching,
+    PaneClosedInRex,
+    GroupClosedInRex,
+    CutOffMidTurn,
+    SessionFailed,
+    LostWithoutRecovery,
+    RecoveryExhausted,
+    UncommittedChanges,
+    UntrackedFiles,
+    UnpushedCommits,
+    UnmergedCommits,
+    DetachedHeadUnmerged,
+    KeptIgnoredFiles,
+    BrokenWorktree,
+    FolderMissing,
+    OpenPr,
+    UnackedRevival,
+    StalledLanding,
+    MissingNeedsNotification,
+    WaitingTooLong,
+    WorkingWithoutUpdate,
+    MissionWorkerNoReport,
+    MissionNotActive,
+}
+
+/// Flat wire projection for [`SweepReason`]: keeps the exact `{"code": "..."}` JSON format
+/// without instantiating 26 internally-tagged serde `ContentDeserializer` visitors.
+#[derive(Default, Serialize, Deserialize)]
+struct WireReason {
+    code: Option<SweepReasonCode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    block: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    age_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    base: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sample: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    repo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pr: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    draft: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    conflicting: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    checks_failed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    action: Option<TrackedPrAction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    phase: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    status: Option<String>,
+}
+
+impl Serialize for SweepReason {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut w = WireReason::default();
+        match self {
+            Self::ProcessDead { pid } => {
+                w.code = Some(SweepReasonCode::ProcessDead);
+                w.pid = Some(*pid);
+            }
+            Self::PidReused { pid } => {
+                w.code = Some(SweepReasonCode::PidReused);
+                w.pid = Some(*pid);
+            }
+            Self::PaneMissingFromRex { block } => {
+                w.code = Some(SweepReasonCode::PaneMissingFromRex);
+                w.block = Some(block.clone());
+            }
+            Self::StuckInLaunching { age_secs } => {
+                w.code = Some(SweepReasonCode::StuckInLaunching);
+                w.age_secs = Some(*age_secs);
+            }
+            Self::PaneClosedInRex => w.code = Some(SweepReasonCode::PaneClosedInRex),
+            Self::GroupClosedInRex => w.code = Some(SweepReasonCode::GroupClosedInRex),
+            Self::CutOffMidTurn => w.code = Some(SweepReasonCode::CutOffMidTurn),
+            Self::SessionFailed { exit_code } => {
+                w.code = Some(SweepReasonCode::SessionFailed);
+                w.exit_code = *exit_code;
+            }
+            Self::LostWithoutRecovery => w.code = Some(SweepReasonCode::LostWithoutRecovery),
+            Self::RecoveryExhausted => w.code = Some(SweepReasonCode::RecoveryExhausted),
+            Self::UncommittedChanges { count } => {
+                w.code = Some(SweepReasonCode::UncommittedChanges);
+                w.count = Some(*count);
+            }
+            Self::UntrackedFiles { count } => {
+                w.code = Some(SweepReasonCode::UntrackedFiles);
+                w.count = Some(*count);
+            }
+            Self::UnpushedCommits { count } => {
+                w.code = Some(SweepReasonCode::UnpushedCommits);
+                w.count = Some(*count);
+            }
+            Self::UnmergedCommits {
+                branch,
+                base,
+                count,
+            } => {
+                w.code = Some(SweepReasonCode::UnmergedCommits);
+                w.branch = Some(branch.clone());
+                w.base = Some(base.clone());
+                w.count = Some(*count);
+            }
+            Self::DetachedHeadUnmerged { base, count } => {
+                w.code = Some(SweepReasonCode::DetachedHeadUnmerged);
+                w.base = Some(base.clone());
+                w.count = Some(*count);
+            }
+            Self::KeptIgnoredFiles { sample } => {
+                w.code = Some(SweepReasonCode::KeptIgnoredFiles);
+                w.sample = Some(sample.clone());
+            }
+            Self::BrokenWorktree { detail } => {
+                w.code = Some(SweepReasonCode::BrokenWorktree);
+                w.detail = Some(detail.clone());
+            }
+            Self::FolderMissing => w.code = Some(SweepReasonCode::FolderMissing),
+            Self::OpenPr {
+                repo,
+                pr,
+                draft,
+                conflicting,
+                checks_failed,
+            } => {
+                w.code = Some(SweepReasonCode::OpenPr);
+                w.repo = Some(repo.clone());
+                w.pr = Some(*pr);
+                w.draft = Some(*draft);
+                w.conflicting = Some(*conflicting);
+                w.checks_failed = Some(*checks_failed);
+            }
+            Self::UnackedRevival { repo, pr, action } => {
+                w.code = Some(SweepReasonCode::UnackedRevival);
+                w.repo = Some(repo.clone());
+                w.pr = Some(*pr);
+                w.action = Some(*action);
+            }
+            Self::StalledLanding { repo, pr, phase } => {
+                w.code = Some(SweepReasonCode::StalledLanding);
+                w.repo = Some(repo.clone());
+                w.pr = Some(*pr);
+                w.phase = Some(phase.clone());
+            }
+            Self::MissingNeedsNotification => {
+                w.code = Some(SweepReasonCode::MissingNeedsNotification);
+            }
+            Self::WaitingTooLong { age_secs } => {
+                w.code = Some(SweepReasonCode::WaitingTooLong);
+                w.age_secs = Some(*age_secs);
+            }
+            Self::WorkingWithoutUpdate { age_secs } => {
+                w.code = Some(SweepReasonCode::WorkingWithoutUpdate);
+                w.age_secs = Some(*age_secs);
+            }
+            Self::MissionWorkerNoReport => w.code = Some(SweepReasonCode::MissionWorkerNoReport),
+            Self::MissionNotActive { status } => {
+                w.code = Some(SweepReasonCode::MissionNotActive);
+                w.status = Some(status.clone());
+            }
+        }
+        w.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for SweepReason {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let w = WireReason::deserialize(deserializer)?;
+        let req = |field: &'static str| Error::missing_field(field);
+        let code = w.code.ok_or_else(|| req("code"))?;
+        Ok(match code {
+            SweepReasonCode::ProcessDead => Self::ProcessDead {
+                pid: w.pid.ok_or_else(|| req("pid"))?,
+            },
+            SweepReasonCode::PidReused => Self::PidReused {
+                pid: w.pid.ok_or_else(|| req("pid"))?,
+            },
+            SweepReasonCode::PaneMissingFromRex => Self::PaneMissingFromRex {
+                block: w.block.ok_or_else(|| req("block"))?,
+            },
+            SweepReasonCode::StuckInLaunching => Self::StuckInLaunching {
+                age_secs: w.age_secs.ok_or_else(|| req("age_secs"))?,
+            },
+            SweepReasonCode::PaneClosedInRex => Self::PaneClosedInRex,
+            SweepReasonCode::GroupClosedInRex => Self::GroupClosedInRex,
+            SweepReasonCode::CutOffMidTurn => Self::CutOffMidTurn,
+            SweepReasonCode::SessionFailed => Self::SessionFailed {
+                exit_code: w.exit_code,
+            },
+            SweepReasonCode::LostWithoutRecovery => Self::LostWithoutRecovery,
+            SweepReasonCode::RecoveryExhausted => Self::RecoveryExhausted,
+            SweepReasonCode::UncommittedChanges => Self::UncommittedChanges {
+                count: w.count.ok_or_else(|| req("count"))?,
+            },
+            SweepReasonCode::UntrackedFiles => Self::UntrackedFiles {
+                count: w.count.ok_or_else(|| req("count"))?,
+            },
+            SweepReasonCode::UnpushedCommits => Self::UnpushedCommits {
+                count: w.count.ok_or_else(|| req("count"))?,
+            },
+            SweepReasonCode::UnmergedCommits => Self::UnmergedCommits {
+                branch: w.branch.ok_or_else(|| req("branch"))?,
+                base: w.base.ok_or_else(|| req("base"))?,
+                count: w.count.ok_or_else(|| req("count"))?,
+            },
+            SweepReasonCode::DetachedHeadUnmerged => Self::DetachedHeadUnmerged {
+                base: w.base.ok_or_else(|| req("base"))?,
+                count: w.count.ok_or_else(|| req("count"))?,
+            },
+            SweepReasonCode::KeptIgnoredFiles => Self::KeptIgnoredFiles {
+                sample: w.sample.ok_or_else(|| req("sample"))?,
+            },
+            SweepReasonCode::BrokenWorktree => Self::BrokenWorktree {
+                detail: w.detail.ok_or_else(|| req("detail"))?,
+            },
+            SweepReasonCode::FolderMissing => Self::FolderMissing,
+            SweepReasonCode::OpenPr => Self::OpenPr {
+                repo: w.repo.ok_or_else(|| req("repo"))?,
+                pr: w.pr.ok_or_else(|| req("pr"))?,
+                draft: w.draft.ok_or_else(|| req("draft"))?,
+                conflicting: w.conflicting.ok_or_else(|| req("conflicting"))?,
+                checks_failed: w.checks_failed.ok_or_else(|| req("checks_failed"))?,
+            },
+            SweepReasonCode::UnackedRevival => Self::UnackedRevival {
+                repo: w.repo.ok_or_else(|| req("repo"))?,
+                pr: w.pr.ok_or_else(|| req("pr"))?,
+                action: w.action.ok_or_else(|| req("action"))?,
+            },
+            SweepReasonCode::StalledLanding => Self::StalledLanding {
+                repo: w.repo.ok_or_else(|| req("repo"))?,
+                pr: w.pr.ok_or_else(|| req("pr"))?,
+                phase: w.phase.ok_or_else(|| req("phase"))?,
+            },
+            SweepReasonCode::MissingNeedsNotification => Self::MissingNeedsNotification,
+            SweepReasonCode::WaitingTooLong => Self::WaitingTooLong {
+                age_secs: w.age_secs.ok_or_else(|| req("age_secs"))?,
+            },
+            SweepReasonCode::WorkingWithoutUpdate => Self::WorkingWithoutUpdate {
+                age_secs: w.age_secs.ok_or_else(|| req("age_secs"))?,
+            },
+            SweepReasonCode::MissionWorkerNoReport => Self::MissionWorkerNoReport,
+            SweepReasonCode::MissionNotActive => Self::MissionNotActive {
+                status: w.status.ok_or_else(|| req("status"))?,
+            },
+        })
+    }
 }
 
 /// Read-only Git inspection summary for one canonical worktree root.
@@ -343,5 +658,85 @@ mod tests {
         let encoded = serde_json::to_string(&report).unwrap();
         let decoded: SessionSweepReport = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, report);
+    }
+
+    #[test]
+    fn all_reasons_and_rex_statuses_round_trip_with_flat_tagged_json() {
+        for status in [
+            SweepRexStatus::Connected { panes: 4 },
+            SweepRexStatus::Disconnected,
+            SweepRexStatus::Unknown,
+        ] {
+            let encoded = serde_json::to_string(&status).unwrap();
+            assert!(encoded.contains("\"state\""), "{encoded}");
+            let decoded: SweepRexStatus = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, status);
+        }
+        assert!(serde_json::from_str::<SweepRexStatus>(r#"{"state":"connected"}"#).is_err());
+
+        let reasons = vec![
+            SweepReason::ProcessDead { pid: 10 },
+            SweepReason::PidReused { pid: 11 },
+            SweepReason::PaneMissingFromRex { block: "b1".into() },
+            SweepReason::StuckInLaunching { age_secs: 180 },
+            SweepReason::PaneClosedInRex,
+            SweepReason::GroupClosedInRex,
+            SweepReason::CutOffMidTurn,
+            SweepReason::SessionFailed { exit_code: None },
+            SweepReason::SessionFailed { exit_code: Some(1) },
+            SweepReason::LostWithoutRecovery,
+            SweepReason::RecoveryExhausted,
+            SweepReason::UncommittedChanges { count: 2 },
+            SweepReason::UntrackedFiles { count: 3 },
+            SweepReason::UnpushedCommits { count: 4 },
+            SweepReason::UnmergedCommits {
+                branch: "feat/a".into(),
+                base: "origin/main".into(),
+                count: 5,
+            },
+            SweepReason::DetachedHeadUnmerged {
+                base: "origin/main".into(),
+                count: 1,
+            },
+            SweepReason::KeptIgnoredFiles {
+                sample: "out.pdf".into(),
+            },
+            SweepReason::BrokenWorktree {
+                detail: "missing".into(),
+            },
+            SweepReason::FolderMissing,
+            SweepReason::OpenPr {
+                repo: "vaportown/vapor".into(),
+                pr: 42,
+                draft: true,
+                conflicting: false,
+                checks_failed: true,
+            },
+            SweepReason::UnackedRevival {
+                repo: "vaportown/vapor".into(),
+                pr: 42,
+                action: TrackedPrAction::Conflict,
+            },
+            SweepReason::StalledLanding {
+                repo: "vaportown/vapor".into(),
+                pr: 42,
+                phase: "failed".into(),
+            },
+            SweepReason::MissingNeedsNotification,
+            SweepReason::WaitingTooLong { age_secs: 1800 },
+            SweepReason::WorkingWithoutUpdate { age_secs: 7200 },
+            SweepReason::MissionWorkerNoReport,
+            SweepReason::MissionNotActive {
+                status: "paused".into(),
+            },
+        ];
+        for reason in reasons {
+            let encoded = serde_json::to_string(&reason).unwrap();
+            assert!(encoded.contains("\"code\""), "{encoded}");
+            let decoded: SweepReason = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, reason);
+        }
+        assert!(serde_json::from_str::<SweepReason>(r#"{"code":"process_dead"}"#).is_err());
+        assert!(serde_json::from_str::<SweepReason>(r#"{}"#).is_err());
     }
 }

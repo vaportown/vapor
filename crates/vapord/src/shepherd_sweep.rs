@@ -124,7 +124,7 @@ pub(crate) fn collect_and_evaluate(
                 .collect()
         })
         .unwrap_or_default();
-    raw_tasks.sort_by(|a, b| {
+    raw_tasks.sort_unstable_by(|a, b| {
         let live = |s: TaskState| {
             matches!(
                 s,
