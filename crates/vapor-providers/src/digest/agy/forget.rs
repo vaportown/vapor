@@ -24,6 +24,12 @@ pub(crate) fn wait_for_idle(timeout: Duration) {
     }
 }
 
+/// Whether no Antigravity cleanup job is queued or currently running.
+#[must_use]
+pub fn is_quiet() -> bool {
+    PENDING.lock().is_ok_and(|pending| *pending == 0)
+}
+
 // Summaries, managers, and reviewers update the same list, one removal at a time.
 fn enqueue(job: impl FnOnce() + Send + 'static) {
     type Job = Box<dyn FnOnce() + Send>;
@@ -124,4 +130,47 @@ pub(crate) fn later(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forget_is_quiet_reflects_queued_and_running_cleanup() {
+        const CHILD: &str = "VAPOR_TEST_FORGET_IS_QUIET";
+        let name = std::thread::current()
+            .name()
+            .expect("libtest names its test threads")
+            .to_owned();
+        if std::env::var(CHILD).as_deref() != Ok(name.as_str()) {
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &name, "--test-threads=1", "--nocapture"])
+                .env(CHILD, &name)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                out.status.success() && stdout.contains("1 passed"),
+                "isolated forget test failed: {stdout}{stderr}"
+            );
+            return;
+        }
+
+        assert!(is_quiet());
+        let drain = hold();
+        assert!(!is_quiet());
+
+        let (ran_tx, ran_rx) = mpsc::channel();
+        enqueue(move || {
+            let _ = ran_tx.send(());
+        });
+        assert!(!is_quiet());
+
+        drain();
+        ran_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        wait_for_idle(Duration::from_secs(5));
+        assert!(is_quiet());
+    }
 }

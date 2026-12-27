@@ -4,7 +4,41 @@
 //! Bounded output from short-lived helpers. The deadline covers inherited pipes too.
 
 use std::io;
-use std::process::{Command, Output};
+use std::process::{Command, ExitStatus, Output};
+
+/// Run one helper with stdin, stdout, and stderr discarded. Poll until the child exits
+/// or the caller's deadline expires, killing and reaping the child synchronously on
+/// timeout or error.
+pub fn status(command: &mut Command, mut expired: impl FnMut() -> bool) -> io::Result<ExitStatus> {
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    loop {
+        if expired() {
+            if !matches!(child.try_wait(), Ok(Some(_))) {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "command timed out"));
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(err) => {
+                if !matches!(child.try_wait(), Ok(Some(_))) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                return Err(err);
+            }
+        }
+    }
+}
 
 /// Run one helper with no stdin. Stop reading at EOF on both pipes, at the byte
 /// limit on either, or at the caller's deadline. Only the helper itself belongs
@@ -219,6 +253,51 @@ mod tests {
         }
         let result = capture(&mut Command::new("/usr/bin/true"), 1024, || true);
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn status_timeout_kills_and_reaps_synchronously_without_zombie() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let pid_tmp = dir.path().join("pid.tmp");
+        let mut command = Command::new("/bin/sh");
+        command.args([
+            "-c",
+            r#"echo $$ > "$1" && mv "$1" "$2"; exec sleep 60"#,
+            "_",
+            pid_tmp.to_str().unwrap(),
+            pid_file.to_str().unwrap(),
+        ]);
+        let safety_deadline = Instant::now() + Duration::from_secs(5);
+        let mut child_pid = None;
+        let err = status(&mut command, || {
+            if let Ok(text) = std::fs::read_to_string(&pid_file)
+                && let Ok(pid) = text.trim().parse::<u32>()
+            {
+                child_pid = Some(pid);
+                return true;
+            }
+            Instant::now() >= safety_deadline
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        let pid = child_pid.expect("helper wrote its pid before expiry");
+        let mut raw = 0;
+        // SAFETY: checks whether this process still holds a zombie entry for `pid`.
+        let waited = unsafe { libc::waitpid(pid as libc::pid_t, &mut raw, libc::WNOHANG) };
+        assert_eq!(waited, -1, "child must already be reaped");
+        assert_eq!(
+            io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+        assert_eq!(crate::process::is_alive(pid), Some(false));
+
+        // Verify normal exit codes are preserved as well.
+        let start = Instant::now();
+        let mut ok_cmd = Command::new("/bin/sh");
+        ok_cmd.args(["-c", "exit 7"]);
+        let exit = status(&mut ok_cmd, || start.elapsed() >= Duration::from_secs(5)).unwrap();
+        assert_eq!(exit.code(), Some(7));
     }
 }
 

@@ -196,32 +196,14 @@ impl NativeSource {
                 if !claude_billing_settings_clear(&self.profile, cwd) {
                     return None;
                 }
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .ok()?;
-                let mut command = tokio::process::Command::new(&self.bin);
-                vapor_providers::claude_auth::use_folder(
-                    command.as_std_mut(),
-                    &self.bin,
-                    &self.profile,
-                );
-                let output = runtime
-                    .block_on(async {
-                        tokio::time::timeout(
-                            std::time::Duration::from_secs(4),
-                            command
-                                .args(["auth", "status", "--json"])
-                                .current_dir(cwd)
-                                .stdin(std::process::Stdio::null())
-                                .stderr(std::process::Stdio::null())
-                                .kill_on_drop(true)
-                                .output(),
-                        )
-                        .await
-                    })
-                    .ok()?
-                    .ok()?;
+                let mut command = std::process::Command::new(&self.bin);
+                vapor_providers::claude_auth::use_folder(&mut command, &self.bin, &self.profile);
+                command.args(["auth", "status", "--json"]).current_dir(cwd);
+                let deadline = std::time::Instant::now() + Duration::from_secs(4);
+                let output = vapor_os::command_output::capture(&mut command, 65536, || {
+                    std::time::Instant::now() >= deadline
+                })
+                .ok()?;
                 if !output.status.success() || output.stdout.len() > 65536 {
                     return None;
                 }
@@ -455,23 +437,20 @@ impl MetadataIndex {
         let Ok(helper) = vapor_providers::trail::executable_path() else {
             return source.conversation_id();
         };
-        self.observe_with(source, &helper, |cmd| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        self.observe_helper(source, &helper, || std::time::Instant::now() >= deadline)
+    }
+
+    fn observe_helper(
+        &mut self,
+        source: &NativeSource,
+        helper: &std::path::Path,
+        expired: impl FnMut() -> bool,
+    ) -> Option<String> {
+        self.observe_with(source, helper, |mut cmd| {
             // The sampler runs off the PTY and lease renewal threads. A busy
             // index can miss this wake, but must leave the next one eligible.
-            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            else {
-                return false;
-            };
-            runtime.block_on(async {
-                let mut child = tokio::process::Command::from(cmd);
-                let attempt = child.kill_on_drop(true).status();
-                matches!(
-                    tokio::time::timeout(Duration::from_secs(10), attempt).await,
-                    Ok(Ok(status)) if status.success()
-                )
-            })
+            vapor_os::command_output::status(&mut cmd, expired).is_ok_and(|status| status.success())
         })
     }
 
@@ -1595,5 +1574,71 @@ mod tests {
                 vapor_providers::primer::launch_options(kind, &plain.argv)
             );
         }
+    }
+
+    #[test]
+    fn metadata_observe_timeout_leaves_no_zombie_without_tokio_runtime() {
+        use std::io::Write;
+
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().canonicalize().unwrap();
+        let id = "00000000-0000-4000-8000-000000000001";
+        let path = profile
+            .join("projects")
+            .join(vapor_providers::claude::slug_for_cwd("/sample"))
+            .join(format!("{id}.jsonl"));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut file = std::fs::File::create(&path).unwrap();
+        writeln!(file, "{{}}").unwrap();
+
+        let pid_tmp = profile.join("helper.pid.tmp");
+        let pid_file = profile.join("helper.pid");
+        let helper = profile.join("synthetic-trail");
+        let script = format!(
+            "#!/bin/sh\necho $$ > '{}' && mv '{}' '{}'\nexec sleep 60\n",
+            pid_tmp.display(),
+            pid_tmp.display(),
+            pid_file.display(),
+        );
+        vapor_test_support::write_executable(&helper, script, 0o755);
+
+        let source = NativeSource {
+            pid: 0,
+            profile: profile.clone(),
+            bin: "fixture".into(),
+            cwd: "/sample".into(),
+            profile_key: vapor_providers::trail::profile_key(&profile).unwrap(),
+            kind: ProviderKind::Claude,
+            explicit_id: Some(id.to_owned()),
+        };
+
+        let helper_path = helper.clone();
+        let pid_check = pid_file.clone();
+        let (seen, remained_eligible, child_pid) = std::thread::spawn(move || {
+            let mut index = MetadataIndex::default();
+            let safety_deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let mut recorded_pid = None;
+            let seen = index.observe_helper(&source, &helper_path, || {
+                if let Ok(text) = std::fs::read_to_string(&pid_check)
+                    && let Ok(pid) = text.trim().parse::<u32>()
+                {
+                    recorded_pid = Some(pid);
+                    return true;
+                }
+                std::time::Instant::now() >= safety_deadline
+            });
+            (seen, index.last.is_none(), recorded_pid)
+        })
+        .join()
+        .unwrap();
+
+        assert_eq!(seen.as_deref(), Some(id));
+        assert!(remained_eligible);
+        let pid = child_pid.expect("synthetic helper wrote its pid before timeout");
+        assert_eq!(
+            vapor_os::process::is_alive(pid),
+            Some(false),
+            "timed-out trail helper pid {pid} remained alive or zombie after observe returned"
+        );
     }
 }

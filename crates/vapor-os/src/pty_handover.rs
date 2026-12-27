@@ -84,10 +84,57 @@ pub fn read_payload(fd: i32, limit: usize) -> io::Result<Vec<u8>> {
 /// `master_fd` and the child `child_pid`, which is still this process's child.
 pub type Adopted = (Box<dyn MasterPty + Send>, Box<dyn Child + Send + Sync>);
 
+/// Still-running direct children inherited across `exec` from an older wrapper release,
+/// excluding the handed-over terminal child.
+///
+/// Poll [`Self::reap_ready`] periodically until [`Self::is_empty`] is true. It polls
+/// only those exact pre-exec PIDs and never calls `waitpid(-1)`, so it cannot race with
+/// the adopted terminal child or any child spawned after `exec`.
+#[derive(Debug, Default)]
+pub struct LegacyOrphans {
+    pids: Vec<u32>,
+}
+
+impl LegacyOrphans {
+    /// Whether no pre-exec orphan children remain to be reaped.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.pids.is_empty()
+    }
+
+    /// Number of tracked pre-exec orphan children not yet reaped.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.pids.len()
+    }
+
+    /// Poll each tracked pre-exec PID with `WNOHANG` and reap any that have exited.
+    /// Returns the number of orphan children reaped in this call.
+    pub fn reap_ready(&mut self) -> usize {
+        #[cfg(unix)]
+        {
+            imp::reap_legacy_orphans(&mut self.pids)
+        }
+        #[cfg(not(unix))]
+        {
+            self.pids.clear();
+            0
+        }
+    }
+}
+
 /// Takes over the terminal `master_fd` and the child `child_pid` a previous program in
 /// this process started. Refuses a descriptor that is not a terminal and a process that
 /// is not this process's child. A child that ended meanwhile keeps its exit status.
 pub fn adopt(master_fd: i32, child_pid: u32) -> io::Result<Adopted> {
+    adopt_with_orphans(master_fd, child_pid).map(|(adopted, _)| adopted)
+}
+
+/// Takes over the terminal `master_fd` and the child `child_pid` a previous program in
+/// this process started, reaps pre-exec zombie children without losing `child_pid`'s
+/// exit status, and returns any still-running pre-exec direct children in
+/// [`LegacyOrphans`] for targeted reaping.
+pub fn adopt_with_orphans(master_fd: i32, child_pid: u32) -> io::Result<(Adopted, LegacyOrphans)> {
     #[cfg(unix)]
     {
         imp::adopt(master_fd, child_pid)
@@ -101,7 +148,7 @@ pub fn adopt(master_fd: i32, child_pid: u32) -> io::Result<Adopted> {
 
 #[cfg(unix)]
 mod imp {
-    use super::Adopted;
+    use super::{Adopted, LegacyOrphans};
     use portable_pty::{Child, ChildKiller, ExitStatus, MasterPty, PtySize};
     use std::fs::File;
     use std::io::{self, Read, Write};
@@ -184,7 +231,62 @@ mod imp {
         }
     }
 
-    pub(super) fn adopt(master_fd: RawFd, child_pid: u32) -> io::Result<Adopted> {
+    const MAX_PRE_EXEC_REAPS: usize = 1024;
+
+    pub(super) fn drain_pre_exec_zombies(handed_pid: libc::pid_t, status: &mut Option<ExitStatus>) {
+        for _ in 0..MAX_PRE_EXEC_REAPS {
+            let mut raw = 0;
+            // SAFETY: reaps only already-exited direct children of this process right
+            // after exec, before the new image spawns any children of its own.
+            let rc = unsafe { libc::waitpid(-1, &mut raw, libc::WNOHANG) };
+            if rc > 0 {
+                if rc == handed_pid {
+                    *status = Some(exit_status(raw));
+                }
+                continue;
+            }
+            if rc == 0 {
+                break;
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+    }
+
+    pub(super) fn reap_legacy_orphans(pids: &mut Vec<u32>) -> usize {
+        let mut reaped = 0;
+        pids.retain(|&raw_pid| {
+            let Ok(pid) = libc::pid_t::try_from(raw_pid) else {
+                return false;
+            };
+            if pid <= 0 {
+                return false;
+            }
+            loop {
+                let mut status = 0;
+                // SAFETY: polls only this one pre-exec child PID without blocking.
+                let rc = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+                if rc > 0 {
+                    reaped += 1;
+                    return false;
+                }
+                if rc == 0 {
+                    return true;
+                }
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return false;
+            }
+        });
+        reaped
+    }
+
+    pub(super) fn adopt(master_fd: RawFd, child_pid: u32) -> io::Result<(Adopted, LegacyOrphans)> {
         // SAFETY: isatty only inspects the descriptor.
         if unsafe { libc::isatty(master_fd) } != 1 {
             return Err(io::Error::new(
@@ -193,17 +295,23 @@ mod imp {
             ));
         }
         let pid = libc::pid_t::try_from(child_pid)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad child process id"))?;
+            .ok()
+            .filter(|&pid| pid > 0)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "bad child process id"))?;
         let mut child = AdoptedChild { pid, status: None };
         child.try_wait()?;
         // SAFETY: the descriptor was inherited across exec and is owned from here on.
         let fd = unsafe { OwnedFd::from_raw_fd(master_fd) };
         set_cloexec(fd.as_raw_fd(), true)?;
+        drain_pre_exec_zombies(pid, &mut child.status);
+        let mut orphan_pids = crate::process::direct_children();
+        orphan_pids.retain(|&orphan| orphan != child_pid);
+        let orphans = LegacyOrphans { pids: orphan_pids };
         let master = AdoptedMaster {
             fd,
             took_writer: AtomicBool::new(false),
         };
-        Ok((Box::new(master), Box::new(child)))
+        Ok(((Box::new(master), Box::new(child)), orphans))
     }
 
     struct AdoptedMaster {
@@ -414,46 +522,46 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_child_that_ended_keeps_its_exit_status() {
-        let pair = portable_pty::native_pty_system()
-            .openpty(Default::default())
-            .unwrap();
-        let mut command = portable_pty::CommandBuilder::new("sh");
-        command.args(["-c", "exit 5"]);
-        let ended = pair.slave.spawn_command(command).unwrap();
-        let ended = ended.process_id().unwrap();
-        let mut info = std::mem::MaybeUninit::zeroed();
-        let leave = libc::WEXITED | libc::WNOWAIT;
-        // SAFETY: waits for this test's own child, and leaves its status to be read below.
-        let waited = unsafe { libc::waitid(libc::P_PID, ended, info.as_mut_ptr(), leave) };
-        assert_eq!(waited, 0);
-        // SAFETY: the copy of the descriptor belongs to the adopted terminal.
-        let master = unsafe { libc::dup(pair.master.as_raw_fd().unwrap()) };
-        let (_terminal, mut child) = adopt(master, ended).unwrap();
-        assert_eq!(child.wait().unwrap().exit_code(), 5);
+        crate::isolated_ownership_test(|| {
+            let pair = portable_pty::native_pty_system()
+                .openpty(Default::default())
+                .unwrap();
+            let mut command = portable_pty::CommandBuilder::new("sh");
+            command.args(["-c", "exit 5"]);
+            let ended = pair.slave.spawn_command(command).unwrap();
+            let ended = ended.process_id().unwrap();
+            wait_for_zombie(ended);
+            // SAFETY: the copy of the descriptor belongs to the adopted terminal.
+            let master = unsafe { libc::dup(pair.master.as_raw_fd().unwrap()) };
+            let (_terminal, mut child) = adopt(master, ended).unwrap();
+            assert_eq!(child.wait().unwrap().exit_code(), 5);
+        });
     }
 
     /// After an update of Vapor the client is an adopted one, and nothing else would end it.
     #[cfg(unix)]
     #[test]
     fn an_adopted_child_that_ignores_the_hangup_is_stopped() {
-        use std::io::Read;
-        let pair = portable_pty::native_pty_system()
-            .openpty(Default::default())
-            .unwrap();
-        let mut command = portable_pty::CommandBuilder::new("sh");
-        command.args(["-c", "trap '' HUP; echo ready; exec sleep 30"]);
-        let running = pair.slave.spawn_command(command).unwrap();
-        let mut ready = [0; 5];
-        let mut output = pair.master.try_clone_reader().unwrap();
-        output.read_exact(&mut ready).unwrap();
-        assert_eq!(&ready, b"ready");
-        // A session reads on meanwhile. macOS lets a process end only once its output was read.
-        std::thread::spawn(move || std::io::copy(&mut output, &mut std::io::sink()));
-        // SAFETY: the copy of the descriptor belongs to the adopted terminal.
-        let master = unsafe { libc::dup(pair.master.as_raw_fd().unwrap()) };
-        let (_terminal, mut child) = adopt(master, running.process_id().unwrap()).unwrap();
-        child.kill().unwrap();
-        assert!(!child.wait().unwrap().success());
+        crate::isolated_ownership_test(|| {
+            use std::io::Read;
+            let pair = portable_pty::native_pty_system()
+                .openpty(Default::default())
+                .unwrap();
+            let mut command = portable_pty::CommandBuilder::new("sh");
+            command.args(["-c", "trap '' HUP; echo ready; exec sleep 30"]);
+            let running = pair.slave.spawn_command(command).unwrap();
+            let mut ready = [0; 5];
+            let mut output = pair.master.try_clone_reader().unwrap();
+            output.read_exact(&mut ready).unwrap();
+            assert_eq!(&ready, b"ready");
+            // A session reads on meanwhile. macOS lets a process end only once its output was read.
+            std::thread::spawn(move || std::io::copy(&mut output, &mut std::io::sink()));
+            // SAFETY: the copy of the descriptor belongs to the adopted terminal.
+            let master = unsafe { libc::dup(pair.master.as_raw_fd().unwrap()) };
+            let (_terminal, mut child) = adopt(master, running.process_id().unwrap()).unwrap();
+            child.kill().unwrap();
+            assert!(!child.wait().unwrap().success());
+        });
     }
 
     #[test]
@@ -464,5 +572,194 @@ mod tests {
         }
         let fd = payload_pipe(b"").unwrap();
         assert!(adopt(fd, std::process::id()).is_err());
+    }
+
+    #[cfg(unix)]
+    fn wait_for_zombie(pid: u32) {
+        let mut info = std::mem::MaybeUninit::zeroed();
+        let leave = libc::WEXITED | libc::WNOWAIT;
+        loop {
+            // SAFETY: waits for this test's own child while keeping its exit status for reap.
+            let waited = unsafe { libc::waitid(libc::P_PID, pid, info.as_mut_ptr(), leave) };
+            if waited == 0 {
+                return;
+            }
+            let err = io::Error::last_os_error();
+            assert_eq!(
+                err.kind(),
+                io::ErrorKind::Interrupted,
+                "waitid failed: {err}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adopt_reaps_pre_exec_zombies_without_losing_handed_child_status() {
+        crate::isolated_ownership_test(|| {
+            use std::io::Read;
+            use std::process::{Command, Stdio};
+
+            // (a) PTY child still running while an orphan already exited before exec.
+            let pair = portable_pty::native_pty_system()
+                .openpty(Default::default())
+                .unwrap();
+            let mut cmd = portable_pty::CommandBuilder::new("sh");
+            cmd.args(["-c", "echo ready; exec sleep 30"]);
+            let running = pair.slave.spawn_command(cmd).unwrap();
+            let pty_pid = running.process_id().unwrap();
+            let mut ready = [0; 5];
+            let mut output = pair.master.try_clone_reader().unwrap();
+            output.read_exact(&mut ready).unwrap();
+            assert_eq!(&ready, b"ready");
+            std::thread::spawn(move || std::io::copy(&mut output, &mut std::io::sink()));
+
+            let orphan = Command::new("/usr/bin/true")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let orphan_pid = orphan.id();
+            std::mem::forget(orphan);
+            wait_for_zombie(orphan_pid);
+            assert_eq!(crate::process::is_alive(orphan_pid), Some(true));
+
+            // SAFETY: the copy of the descriptor belongs to the adopted terminal.
+            let master = unsafe { libc::dup(pair.master.as_raw_fd().unwrap()) };
+            let ((_terminal, mut child), orphans) = adopt_with_orphans(master, pty_pid).unwrap();
+            assert!(orphans.is_empty());
+            assert_eq!(crate::process::is_alive(orphan_pid), Some(false));
+            let mut raw = 0;
+            // SAFETY: checks that the orphan zombie has already been reaped.
+            assert_eq!(
+                unsafe { libc::waitpid(orphan_pid as libc::pid_t, &mut raw, libc::WNOHANG) },
+                -1
+            );
+            assert_eq!(
+                io::Error::last_os_error().raw_os_error(),
+                Some(libc::ECHILD)
+            );
+            assert!(child.try_wait().unwrap().is_none());
+            child.kill().unwrap();
+            assert!(!child.wait().unwrap().success());
+            drop(pair);
+
+            // (b) PTY child exited with non-zero code 7 alongside a pre-exec zombie orphan.
+            let pair = portable_pty::native_pty_system()
+                .openpty(Default::default())
+                .unwrap();
+            let mut cmd = portable_pty::CommandBuilder::new("sh");
+            cmd.args(["-c", "exit 7"]);
+            let exited = pair.slave.spawn_command(cmd).unwrap();
+            let exited_pid = exited.process_id().unwrap();
+            wait_for_zombie(exited_pid);
+
+            let orphan2 = Command::new("/usr/bin/true")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let orphan2_pid = orphan2.id();
+            std::mem::forget(orphan2);
+            wait_for_zombie(orphan2_pid);
+
+            // SAFETY: the copy of the descriptor belongs to the adopted terminal.
+            let master = unsafe { libc::dup(pair.master.as_raw_fd().unwrap()) };
+            let ((_terminal, mut child), orphans) = adopt_with_orphans(master, exited_pid).unwrap();
+            assert!(orphans.is_empty());
+            assert_eq!(crate::process::is_alive(orphan2_pid), Some(false));
+            assert_eq!(child.wait().unwrap().exit_code(), 7);
+
+            // (c) Direct drain preserves handed child exit status if it exits right before
+            // the waitpid(-1) loop runs.
+            let handed = Command::new("/bin/sh")
+                .args(["-c", "exit 9"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let handed_pid = handed.id();
+            std::mem::forget(handed);
+            wait_for_zombie(handed_pid);
+
+            let orphan3 = Command::new("/usr/bin/true")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let orphan3_pid = orphan3.id();
+            std::mem::forget(orphan3);
+            wait_for_zombie(orphan3_pid);
+
+            let mut captured = None;
+            imp::drain_pre_exec_zombies(handed_pid as libc::pid_t, &mut captured);
+            assert_eq!(crate::process::is_alive(orphan3_pid), Some(false));
+            assert_eq!(
+                captured.expect("handed child status preserved").exit_code(),
+                9
+            );
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_orphans_reaped_after_delayed_exit_without_touching_adopted_child() {
+        crate::isolated_ownership_test(|| {
+            use std::io::Read;
+            use std::process::{Command, Stdio};
+
+            let pair = portable_pty::native_pty_system()
+                .openpty(Default::default())
+                .unwrap();
+            let mut cmd = portable_pty::CommandBuilder::new("sh");
+            cmd.args(["-c", "echo ready; exec sleep 30"]);
+            let running = pair.slave.spawn_command(cmd).unwrap();
+            let pty_pid = running.process_id().unwrap();
+            let mut ready = [0; 5];
+            let mut output = pair.master.try_clone_reader().unwrap();
+            output.read_exact(&mut ready).unwrap();
+            assert_eq!(&ready, b"ready");
+            std::thread::spawn(move || std::io::copy(&mut output, &mut std::io::sink()));
+
+            // Still-running orphan from before exec that exits when its stdin closes.
+            let mut orphan = Command::new("/bin/sh")
+                .args(["-c", "IFS= read -r line; exit 0"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let orphan_pid = orphan.id();
+            let orphan_stdin = orphan.stdin.take().unwrap();
+            std::mem::forget(orphan);
+
+            // SAFETY: the copy of the descriptor belongs to the adopted terminal.
+            let master = unsafe { libc::dup(pair.master.as_raw_fd().unwrap()) };
+            let ((_terminal, mut child), mut orphans) =
+                adopt_with_orphans(master, pty_pid).unwrap();
+            assert!(!orphans.is_empty());
+            assert_eq!(orphans.len(), 1);
+            assert_eq!(orphans.reap_ready(), 0);
+            assert_eq!(orphans.len(), 1);
+            assert!(child.try_wait().unwrap().is_none());
+
+            // Let the orphan exit into a zombie, then reap it via LegacyOrphans.
+            drop(orphan_stdin);
+            wait_for_zombie(orphan_pid);
+            assert_eq!(crate::process::is_alive(orphan_pid), Some(true));
+            assert_eq!(orphans.reap_ready(), 1);
+            assert!(orphans.is_empty());
+            assert_eq!(orphans.len(), 0);
+            assert_eq!(crate::process::is_alive(orphan_pid), Some(false));
+
+            // The adopted terminal child remains untouched until we stop it.
+            assert!(child.try_wait().unwrap().is_none());
+            child.kill().unwrap();
+            assert!(!child.wait().unwrap().success());
+        });
     }
 }
