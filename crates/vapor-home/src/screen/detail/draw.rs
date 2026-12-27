@@ -5,176 +5,8 @@ use super::*;
 use crate::dictation::Taps;
 use crate::screen::panels::OPEN;
 use crate::view::Tap;
-use vapor_proto::home::{Moment, MomentKind};
-use vapor_proto::work::{Card, Subject};
 
-/// Wrap once per width and update. Each keystroke visits only the visible rows.
-#[derive(Default)]
-pub(super) struct Cache {
-    stamp: Option<(u64, u64, Page, u16)>,
-    work: Vec<Card>,
-    rows: Vec<(Tone, String)>,
-}
-
-impl Cache {
-    fn words(&mut self, title: &str, text: &str, width: usize) {
-        if text.is_empty() {
-            return;
-        }
-        if !title.is_empty() {
-            if !self.rows.is_empty() {
-                self.rows.push((Tone::Dim, String::new()));
-            }
-            self.rows.push((Tone::Name, title.to_owned()));
-        }
-        self.rows
-            .extend(wrap(text, width, 0).into_iter().map(|s| (Tone::Text, s)));
-    }
-
-    fn read(&mut self, page: Page, session: &Session, home: &Home, cx: &Cx) {
-        let recent = home.recent(&session.id);
-        // Routine updates elsewhere shouldn't rewrap a long answer.
-        let version = match page {
-            Page::Latest
-                if matches!(session.state, SessionState::Working | SessionState::Done)
-                    && recent
-                        .is_some_and(|r| r.moments.iter().any(|m| m.kind == MomentKind::Said)) =>
-            {
-                0
-            }
-            Page::Activity if session.state != SessionState::NeedsYou => 0,
-            _ => home.version,
-        };
-        let stamp = (version, recent.map_or(0, |r| r.seq), page, cx.width);
-        // A review or handoff can arrive without a new line in the conversation.
-        let work = home.work.iter().filter(|card| {
-            page != Page::History
-                && matches!(&card.owner, Subject::Session(id) if id == &session.id)
-        });
-        if self.stamp == Some(stamp) && self.work.iter().eq(work.clone()) {
-            return;
-        }
-        self.work.clear();
-        self.work.extend(work.cloned());
-        self.stamp = Some(stamp);
-        self.rows.clear();
-        let width = usize::from(cx.width).saturating_sub(1);
-        let moments = tiles::past(session, recent);
-        let said = moments.iter().rposition(|m| m.kind == MomentKind::Said);
-        let asked = moments.iter().rposition(|m| m.kind == MomentKind::Asked);
-        let moment = |this: &mut Self, title: &str, m: &Moment| {
-            let when = tiles::time(m.at, cx.now, cx.utc_offset);
-            this.words(&format!("{title} · {when}"), &m.text, width);
-        };
-        match page {
-            Page::Latest => {
-                let current = matches!(
-                    session.state,
-                    SessionState::NeedsYou | SessionState::WaitingForUsage { .. }
-                );
-                if current {
-                    if let Some(need) = tiles::need(session, home) {
-                        self.words("Needs you", &need.text, width);
-                        if let Some(detail) = &need.detail {
-                            self.words("", detail, width);
-                        }
-                    } else {
-                        self.words(status(session), &tiles::doing(session, home, cx), width);
-                    }
-                }
-                // Requests stay first. The activity tab has room for every detail.
-                let tab = if cx.width < 35 { "Log" } else { "Activity" };
-                self.rows
-                    .extend(crate::work::summary(&self.work, width, tab));
-                let start = asked.max(said).map_or(0, |i| i + 1);
-                if let Some(update) = moments[start..]
-                    .iter()
-                    .rfind(|m| m.kind == MomentKind::Update)
-                {
-                    moment(self, "Latest update", update);
-                }
-                if let Some(i) = asked.filter(|_| asked > said) {
-                    moment(self, "You asked", &moments[i]);
-                }
-                if let Some(i) = said {
-                    let label = if asked > said {
-                        "Previous answer"
-                    } else {
-                        "Latest answer"
-                    };
-                    moment(self, label, &moments[i]);
-                } else if !current && !session.summary.is_empty() {
-                    self.words("Summary", &session.summary, width);
-                }
-                if let Some(i) = asked.filter(|_| asked < said) {
-                    moment(self, "You asked", &moments[i]);
-                }
-                if self.rows.is_empty() {
-                    let message = match session.state {
-                        _ if recent.is_some_and(|r| r.more) => "Reading earlier messages…",
-                        SessionState::Working => "Waiting for an answer.",
-                        _ => "No answer to show yet.",
-                    };
-                    self.words("", message, width);
-                }
-            }
-            Page::History => {
-                self.words("Session", &session.title, width);
-                self.words("", &session.folder, width);
-                if let Some(branch) = &session.branch {
-                    self.words("", branch, width);
-                }
-                if session.state != SessionState::NeedsYou {
-                    self.words("Summary", &session.summary, width);
-                }
-                for chapter in home
-                    .chapters
-                    .iter()
-                    .rev()
-                    .filter(|c| c.session == session.id)
-                {
-                    self.words(
-                        &format!("Chapter {}", chapter.number),
-                        &chapter.title,
-                        width,
-                    );
-                    self.words("", &chapter.summary, width);
-                }
-                for m in moments.iter().rev() {
-                    match m.kind {
-                        MomentKind::Asked => moment(self, "You", m),
-                        MomentKind::Said => moment(self, "Answer", m),
-                        _ => {}
-                    }
-                }
-            }
-            Page::Activity => {
-                self.rows.extend(crate::work::details(&self.work, width));
-                for m in moments.iter().rev() {
-                    let label = match m.kind {
-                        MomentKind::Said | MomentKind::Asked => continue,
-                        MomentKind::Update => "Update",
-                        MomentKind::ReasoningSummary => "Thinking summary",
-                        MomentKind::Agent => "Agent",
-                        MomentKind::Edited => "Edit",
-                        MomentKind::Ran => "Command",
-                        MomentKind::Read => "Read",
-                        MomentKind::Used => "Tool",
-                    };
-                    moment(self, label, m);
-                    for line in &m.lines {
-                        self.words("", &line.text, width);
-                    }
-                }
-                if self.rows.is_empty() {
-                    self.words("", "No recorded activity yet.", width);
-                }
-            }
-        }
-    }
-}
-
-fn status(session: &Session) -> &'static str {
+pub(super) fn status(session: &Session) -> &'static str {
     match session.state {
         SessionState::Working => "Working",
         SessionState::NeedsYou => "Needs you",
@@ -182,10 +14,6 @@ fn status(session: &Session) -> &'static str {
         SessionState::Done => "Done",
         SessionState::Closed => "Closed",
     }
-}
-
-fn words(tone: Tone, text: impl Into<String>) -> Line {
-    Line::new("content", vec![Piece::new(tone, text)])
 }
 
 impl Screen {
@@ -198,68 +26,14 @@ impl Screen {
         }
     }
 
-    pub(in crate::screen) fn draw_detail(&mut self) {
+    fn reply_rows(&self) -> Vec<Line> {
         let mut cx = self.reply_cx();
-        let margin = self.columns.conversation();
-        let region = if self.columns.side.is_some() {
-            Region::Side
-        } else {
-            Region::Main
-        };
-        let reader = self.replies.reader.as_mut().unwrap();
+        let reader = self.replies.reader.as_ref().unwrap();
         let session = self.home.session(&reader.id);
         let draft = &self.replies.drafts[&reader.id];
         cx.focused = draft.pending.is_none();
         let voice = &self.replies.voice;
-        let narrow = margin.width < 46;
-        let mut header = vec![Piece::tap(Tone::Changed, " ‹ Back ", "back")];
-        let attachment = session.and_then(|s| crate::sessions::attachment(&self.home, &s.id));
-        let mut rex = Vec::new();
-        if let Some(card) = attachment {
-            let label = if narrow {
-                " View "
-            } else if card.offer {
-                " Ctrl+T Proposal "
-            } else {
-                " Ctrl+T View "
-            };
-            rex.push(Piece::tap(
-                Tone::Changed,
-                label,
-                format!("{OPEN}{}", card.subject.key()),
-            ));
-        }
-        let mut head = vec![];
-        if let Some(s) = session {
-            header.push(Piece::new(Tone::Title, format!("  {}", s.title)));
-            if matches!(s.place, Place::Rex { .. }) && s.state != SessionState::Closed {
-                rex.push(Piece::tap(
-                    Tone::Text,
-                    if narrow {
-                        " Rex "
-                    } else {
-                        " Ctrl+R Open in Rex "
-                    },
-                    "rex",
-                ));
-            }
-            head.push(Line::new("session", header).right(rex));
-            let mut label = Token::new(Tone::Text, status(s)).gap(" ");
-            if matches!(s.state, SessionState::WaitingForUsage { .. }) {
-                label = label.or(2, "Waiting");
-            }
-            let state = vec![Token::of(tiles::sign(s, &self.home)), label];
-            let model = fit::line(tiles::identity(s, &self.home, &cx), state, cx.width);
-            head.push(Line {
-                key: "model".into(),
-                ..model
-            });
-            reader.cache.read(reader.page, s, &self.home, &cx);
-        } else {
-            header.push(Piece::new(Tone::Caution, " Session closed"));
-            head.push(Line::new("session", header));
-            reader.cache = Cache::default();
-        }
+        let narrow = cx.width < 46;
         let field = voice.shown(&draft.field);
         let mut input =
             field
@@ -318,7 +92,7 @@ impl Screen {
                     0..0,
                     few(&note, usize::from(cx.width), 3)
                         .into_iter()
-                        .map(|s| words(Tone::Caution, s)),
+                        .map(|s| Line::new("notice", vec![Piece::new(Tone::Caution, s)])),
                 );
             }
         } else {
@@ -420,24 +194,128 @@ impl Screen {
                 input.push(Line::new("buttons", label).right(buttons));
             }
         }
-        let bottom = self.rows.saturating_sub(input.len() as u16);
+        input
+    }
+
+    pub(in crate::screen) fn draw_detail(&mut self) {
+        let id = self.reading_session().unwrap().to_owned();
+        self.draw_session(&id, self.rows);
+    }
+
+    pub(in crate::screen) fn draw_session(&mut self, id: &str, end: u16) {
+        let cx = self.reply_cx();
+        let margin = self.columns.conversation();
+        let region = if self.columns.side.is_some() {
+            Region::Side
+        } else {
+            Region::Main
+        };
+        let pinned = self.replies.open();
+        let input = if pinned {
+            self.reply_rows()
+        } else {
+            Vec::new()
+        };
+        let bottom = end.saturating_sub(input.len() as u16);
+        let narrow = margin.width < 46;
+        let session = self.home.session(id);
+        let attachment = session.and_then(|s| crate::sessions::attachment(&self.home, &s.id));
+        let doc = &mut self.replies.document;
+        let mut head = Vec::new();
+        let pin = format!("open {id}");
+        let action = if pinned {
+            Piece::tap(Tone::Changed, " ‹ Back ", "back")
+        } else {
+            Piece::tap(Tone::Changed, " Pin ", &pin)
+        };
+        if let Some(s) = session {
+            let mut actions = Vec::new();
+            if let Some(card) = attachment {
+                let label = if narrow || !pinned {
+                    " View "
+                } else if card.offer {
+                    " Ctrl+T Proposal "
+                } else {
+                    " Ctrl+T View "
+                };
+                actions.push(Piece::tap(
+                    Tone::Changed,
+                    label,
+                    format!("{OPEN}{}", card.subject.key()),
+                ));
+            }
+            if pinned && matches!(s.place, Place::Rex { .. }) && s.state != SessionState::Closed {
+                actions.push(Piece::tap(
+                    Tone::Text,
+                    if narrow {
+                        " Rex "
+                    } else {
+                        " Ctrl+R Open in Rex "
+                    },
+                    "rex",
+                ));
+            }
+            let mut title = vec![Piece::new(Tone::Match, &s.title)];
+            // Below 30 cells, put Back before the title so View and Rex both fit.
+            if attachment.is_some() && cx.width < 30 {
+                title.insert(0, action);
+            } else {
+                actions.push(action);
+            }
+            head.push(Line::new(id, title).right(actions));
+            let label = if self.away.is_some() || self.missed {
+                Token::new(Tone::Caution, "Offline")
+            } else if matches!(s.state, SessionState::WaitingForUsage { .. }) {
+                Token::new(Tone::Text, status(s)).or(2, "Waiting")
+            } else if s.state == SessionState::Done
+                && let Some(end) = s.turn_end
+            {
+                Token::new(Tone::Text, end.label()).or(2, status(s))
+            } else {
+                Token::new(Tone::Text, status(s))
+            }
+            .gap(" ");
+            let (tone, age) = tiles::updated(s, self.home.live(id), &cx);
+            let state = vec![
+                Token::of(tiles::sign(s, &self.home)),
+                label,
+                Token::new(tone, age).or(1, ""),
+            ];
+            let model = fit::line(tiles::identity(s, &self.home, &cx), state, cx.width);
+            head.push(Line {
+                key: "model".into(),
+                ..model
+            });
+            let (left, right) = crate::doing::each(s, &self.home);
+            if (!left.is_empty() || !right.is_empty()) && bottom >= 12 {
+                head.push(Line {
+                    key: "live".into(),
+                    ..fit::line(left, right, cx.width)
+                });
+            }
+            doc.read(s, &self.home, &cx);
+        } else {
+            head.push(Line::new(
+                "session",
+                vec![action, Piece::new(Tone::Caution, " Session closed")],
+            ));
+            *doc = Document::default();
+        }
         let top = bottom.min(head.len() as u16 + 1);
-        reader.height = usize::from(bottom - top);
-        reader.lines = reader.cache.rows.len();
-        reader.scroll(0);
+        doc.fit(usize::from(bottom - top));
         let pages = [
             (Page::Latest, "Latest", "latest"),
             (Page::History, "History", "history"),
             (Page::Activity, "Activity", "activity"),
         ];
-        let compact = cx.width < 35;
+        let compact = cx.width < 35 || (cx.width < 50 && doc.chapters_above());
         let tabs = pages.map(|(page, label, tap)| {
             let label = if compact && page == Page::Activity {
                 "Log"
             } else {
                 label
             };
-            let tone = if reader.page == page {
+            let tone = if doc.page == page {
                 Tone::On
             } else {
                 Tone::Dim
@@ -453,36 +331,49 @@ impl Screen {
             )
         });
         let mut navigation = Vec::new();
-        if reader.lines > reader.height {
-            navigation.push(Piece::tap(Tone::Text, " ↑ ", "previous"));
-            if !narrow {
+        if doc.rows.len() > doc.height {
+            if doc.chapters_above() && cx.width >= 36 {
+                navigation.push(Piece::tap(Tone::Changed, " Chapters ", "first-chapter"));
+            }
+            navigation.push(Piece::tap(
+                Tone::Text,
+                if compact { "↑ " } else { " ↑ " },
+                "previous",
+            ));
+            if !narrow && (!doc.chapters_above() || cx.width >= 66) {
                 navigation.push(Piece::new(
                     Tone::Dim,
                     format!(
                         "{}–{} / {}",
-                        reader.offset + 1,
-                        (reader.offset + reader.height).min(reader.lines),
-                        reader.lines
+                        doc.offset + 1,
+                        (doc.offset + doc.height).min(doc.rows.len()),
+                        doc.rows.len()
                     ),
                 ));
             }
-            navigation.push(Piece::tap(Tone::Text, " ↓ ", "next"));
+            navigation.push(Piece::tap(
+                Tone::Text,
+                if compact { "↓ " } else { " ↓ " },
+                "next",
+            ));
         }
         head.push(Line::new("pages", tabs.into()).right(navigation));
-        let mut add = |y, line| self.frame.foot(region, margin, y, (Which::Sessions, line));
+        let mut add = |y, mut line: Line| {
+            if !pinned && line.tap.is_none() {
+                line.tap = Some(Tap(pin.clone()));
+            }
+            self.frame.foot(region, margin, y, (Which::Sessions, line));
+        };
         for (y, line) in (0..top).zip(head) {
             add(y, line);
         }
-        for (y, (tone, text)) in (top..bottom).zip(reader.cache.rows.iter().skip(reader.offset)) {
-            add(y, words(*tone, text));
+        for (y, index) in (top..bottom).zip(doc.offset..doc.rows.len()) {
+            add(y, doc.rows.line(index));
         }
         // The reply field stays mounted. Only use rows left after the conversation.
         if let Some(card) = attachment {
-            let visible = reader
-                .lines
-                .saturating_sub(reader.offset)
-                .min(reader.height);
-            let free = reader.height - visible;
+            let visible = doc.rows.len().saturating_sub(doc.offset).min(doc.height);
+            let free = doc.height - visible;
             let room = crate::views::conversation_room(free);
             let rows = crate::views::compact(card, margin.width.into(), room);
             let start = bottom.saturating_sub(rows.len() as u16);
@@ -494,6 +385,9 @@ impl Screen {
         }
         for (y, line) in (bottom..self.rows).zip(input) {
             add(y, line);
+        }
+        if !pinned {
+            return;
         }
         if region == Region::Main {
             self.watch(InView {

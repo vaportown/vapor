@@ -1814,7 +1814,7 @@ fn a_row_asks_what_goes_on_and_the_preview_asks_for_the_words_too() {
     let look = |sessions: &[&str], rows: &[&str]| {
         let own = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect();
         Some(InView {
-            detail: false,
+            detail: !sessions.is_empty(),
             sessions: own(sessions),
             rows: own(rows),
         })
@@ -1824,7 +1824,7 @@ fn a_row_asks_what_goes_on_and_the_preview_asks_for_the_words_too() {
     let live = vec![Live::Doing("Editing usage.rs".into())];
     let id = "s1".to_owned();
     stage.screen.home.live.push(Now { id, live });
-    // A session that the preview shows is asked for once, and its row keeps what it said.
+    // [sessions.open] Only the session under the pointer requests the full exchange.
     stage.parts[SESSIONS].0.borrow_mut().looks = true;
     stage.screen.resize(120, 40);
     stage.point(Which::Sessions, "s1", 2_000);

@@ -149,6 +149,11 @@ enum LiveNeeds {
 /// A part, and the key of the lines that belong to one of its items.
 type Item = (Which, String);
 
+enum Preview {
+    Session,
+    Lines(Vec<Line>),
+}
+
 /// The column beside the list. It shows more about one item.
 #[derive(Debug, Default)]
 struct Side {
@@ -911,7 +916,9 @@ impl Screen {
             self.draw_detail();
         } else {
             self.beside();
-            self.add_views();
+            if self.replies.previewing().is_none() {
+                self.add_views();
+            }
         }
         // Keep the live fields of the compared rows current while reviewing them.
         self.want();
@@ -1478,6 +1485,7 @@ impl Screen {
     fn beside(&mut self) {
         let Some(margins) = self.columns.side else {
             self.side.shown = None;
+            self.replies.clear_preview();
             self.shade();
             return;
         };
@@ -1521,11 +1529,20 @@ impl Screen {
             .shown
             .as_ref()
             .map_or(Which::Prompt, |item| item.0);
-        let (lines, scroll) = (lines.unwrap_or_default(), &mut self.side.scroll);
-        // All headings begin in the first row. Without one, that row stays empty.
-        let top = u16::from(lines.first().is_none_or(|line| line.form != Form::Rule));
-        let rows = top..rows.saturating_sub(1);
-        self.frame.beside(margins, rows, which, lines, scroll);
+        let end = rows.saturating_sub(1);
+        match lines.unwrap_or_else(|| Preview::Lines(Vec::new())) {
+            Preview::Session => {
+                let id = self.side.shown.as_ref().unwrap().1.clone();
+                self.draw_session(&id, end);
+            }
+            Preview::Lines(lines) => {
+                self.replies.clear_preview();
+                // All headings begin in the first row. Without one, that row stays empty.
+                let top = u16::from(lines.first().is_none_or(|line| line.form != Form::Rule));
+                self.frame
+                    .beside(margins, top..end, which, lines, &mut self.side.scroll);
+            }
+        }
         if let Some(title) = hidden {
             let words = Piece::new(Tone::Dim, format!("Enter: show {title}"));
             let line = (Which::Prompt, Line::new("", vec![words]));
@@ -1594,9 +1611,18 @@ impl Screen {
         Some(need.map_or_else(|| "the request".into(), |need| need.from.clone()))
     }
 
-    /// More about this item. Not every item has more. A session that asks for something stands
-    /// for its request.
-    fn more(&self, item: Item) -> Option<(Item, Vec<Line>)> {
+    /// [sessions.open] A live session uses the same document before and after
+    /// pinning. Chapter and search matches keep the context of the match.
+    fn more(&self, item: Item) -> Option<(Item, Preview)> {
+        if self.known
+            && self.columns.side.is_some()
+            && item.0 == Which::Sessions
+            && (self.side.pointed.as_ref() == Some(&item)
+                || !self.parts[Which::Sessions as usize].open())
+            && self.home.session(&item.1).is_some_and(sessions::readable)
+        {
+            return Some((item, Preview::Session));
+        }
         let mut needs = self.home.needs.iter();
         let asks = needs.find(|need| need.session.as_ref() == Some(&item.1));
         let asks = asks.filter(|_| item.0 == Which::Sessions);
@@ -1604,7 +1630,7 @@ impl Screen {
         let all = [asks, Some(item)].into_iter().flatten();
         let mut all = all.map(|item| (self.preview(&item), item));
         let (lines, item) = all.find(|(lines, _)| !lines.is_empty())?;
-        Some((item, lines))
+        Some((item, Preview::Lines(lines)))
     }
 
     fn preview(&self, (which, key): &Item) -> Vec<Line> {
@@ -1634,6 +1660,18 @@ impl Screen {
     }
 
     // ---- What the daemon sends only when it is asked ----
+
+    /// A resting pointer can request the full text. Only a pin can request input.
+    fn full_session(&self) -> Option<&str> {
+        self.reading_session().or_else(|| {
+            let id = self.replies.previewing()?;
+            self.side
+                .pointed
+                .as_ref()
+                .filter(|(part, key)| *part == Which::Sessions && key == id)
+                .map(|_| id)
+        })
+    }
 
     /// Notes what the new frame needs from the daemon.
     fn want(&mut self) {
@@ -1679,7 +1717,7 @@ impl Screen {
         });
         sessions.sort_unstable();
         sessions.dedup();
-        let detail = self.reading_session();
+        let detail = self.full_session();
         if let Some(id) = detail {
             // The selected session goes first. Other visible tiles keep their previews.
             sessions.retain(|key| key != id);
@@ -1707,7 +1745,8 @@ impl Screen {
             self.look.due = Some(self.ms + if self.look.sent.is_some() { LOOK } else { 0 });
         }
         // [screen.fast] Do not debounce an explicit selection behind a hover.
-        let opening = wanted.detail
+        let opening = self.replies.open()
+            && wanted.detail
             && wanted.selected() != self.look.sent.as_ref().and_then(InView::selected);
         self.look.wanted = wanted;
         if opening {
@@ -1728,6 +1767,12 @@ impl Screen {
             && let Some(recent) = self.home.recent.iter_mut().find(|r| r.session == id)
         {
             recent.keep_preview();
+            // A highlighted row may keep the same session on screen after
+            // Escape. Its preview has the same sequence but fewer words.
+            if self.replies.previewing() == Some(id) {
+                self.replies.clear_preview();
+                self.stale = true;
+            }
         }
         self.look.sent = Some(look.clone());
         self.look.reset = false;
@@ -1859,7 +1904,12 @@ impl Screen {
             Input::Point { col, row } => self.point(col, row),
             Input::Wheel { by, col } => {
                 self.still_until = ms + HOLD;
-                let scroll = self.scroll_of(self.columns.region(col));
+                let region = self.columns.region(col);
+                if region == Region::Side && self.replies.previewing().is_some() {
+                    self.replies.scroll(by.into());
+                    return;
+                }
+                let scroll = self.scroll_of(region);
                 (scroll.free, scroll.tapped) = (true, None);
                 scroll.offset = scroll.offset.saturating_add_signed(isize::from(by));
             }
@@ -2056,8 +2106,12 @@ impl Screen {
                 } else {
                     page
                 };
-                let offset = &mut self.side.scroll.offset;
-                *offset = offset.saturating_add_signed(by.into());
+                if self.replies.previewing().is_some() {
+                    self.replies.scroll(by.into());
+                } else {
+                    let offset = &mut self.side.scroll.offset;
+                    *offset = offset.saturating_add_signed(by.into());
+                }
             }
             Code::Esc if self.focus != Which::Prompt => self.move_to(Which::Prompt),
             // The prompt has nothing to close, but a list under it or beside it does.
@@ -2338,6 +2392,12 @@ impl Screen {
         let Some(tap) = read.then_some(hit.tap).or(whole) else {
             return;
         };
+        if region == Region::Side
+            && self.replies.previewing().is_some()
+            && self.replies.turn_page(&tap.0)
+        {
+            return;
+        }
         if settled && !again && self.view_tap(&tap.0) {
             return;
         }
@@ -2615,7 +2675,7 @@ impl Screen {
     fn take_in(&mut self, ms: u64) {
         while let Some(event) = self.held.pop_front() {
             let selected = matches!(&event, FromDaemon::Event(HomeEvent::Change(change))
-                if self.reading_session().is_some_and(|id| change.recent.iter().any(|r| r.session == id)));
+                if self.full_session().is_some_and(|id| change.recent.iter().any(|r| r.session == id)));
             if !selected && self.away.is_none() && only_words(&event) {
                 let pace = if self.elsewhere { GLANCE } else { WORDS };
                 self.words_due = Some(ms.max(self.words_at + pace));
@@ -2734,7 +2794,7 @@ impl Screen {
         };
         match event {
             HomeEvent::All(mut home) => {
-                keep_previews(&mut home.recent, self.reading_session());
+                keep_previews(&mut home.recent, self.full_session());
                 self.idle.cancel();
                 self.replies.disconnected();
                 self.home = *home;
