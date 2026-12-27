@@ -300,13 +300,16 @@ fn display(
                     logins: Vec::new(),
                     clients: Vec::new(),
                     curve: None,
+                    rates: None,
                 },
                 Vec::new(),
             );
         }
     };
     let last = shown.insert(last);
-    (last.usage.clone(), last.facts.rows.clone())
+    let mut usage = last.usage.clone();
+    usage.rates = state.used().rates();
+    (usage, last.facts.rows.clone())
 }
 
 /// Keeps each time that the screen shows, until it has moved by enough. Once every login is
@@ -595,6 +598,7 @@ mod tests {
             };
             Usage {
                 outlook: depleted(all),
+                rates: None,
                 logins: Vec::new(),
                 clients: vec![ClientUse {
                     client: Client::Codex,

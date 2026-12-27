@@ -8,7 +8,7 @@
 
 use crate::grid::Safe;
 use crate::pictures::{Image, SOLID};
-use crate::theme::{Look, Paper, Rgb};
+use crate::theme::{Colors, Look, Paint, Paper};
 use crate::view::{Cx, Line, Piece, Tone};
 use std::ops::Range;
 use std::sync::Arc;
@@ -24,7 +24,7 @@ const DAY: Reach = (DAY_BACK, DAY_AHEAD);
 const AHEAD: Reach = (0, WEEK_AHEAD);
 
 /// How much of the text's color each thing has.
-const LINE: f32 = 0.82;
+const LINE: f32 = 1.0;
 const FORECAST: f32 = 0.55;
 const HAIR: f32 = 0.15;
 const WASH: f32 = 0.075;
@@ -211,7 +211,7 @@ impl Slice {
     }
 
     /// The row as a picture, for cells of this size.
-    pub fn draw(&self, cell: (u16, u16), ink: Rgb) -> Image {
+    pub fn draw(&self, cell: (u16, u16), colors: Colors) -> Image {
         let (wide, high) = (f32::from(cell.0) * f32::from(self.cells), f32::from(cell.1));
         let [thick, dot, ring] = self.form.pen().map(|part| part * high);
         let thick = thick.max(1.0);
@@ -286,7 +286,22 @@ impl Slice {
             sheet.round(*now, dot, |old, cover| old.max(solid(LINE * cover)));
         }
         let size = (sheet.wide as u32, sheet.high as u32);
-        Image::of_one_ink(size, ink, sheet.pixels)
+        // Sample the same scale in every slice, in coordinates of the whole
+        // plot. Keep the grid and wash neutral. A reset crosses every hue.
+        let mut palette = [colors.ink; 16];
+        for (index, color) in (0..15).zip(&mut palette[1..]) {
+            let y = sheet.above + high * index as f32 / 14.0;
+            *color = colors.remaining(100.0 * (1.0 - (y - edge) / tall));
+        }
+        for (y, row) in sheet.pixels.chunks_mut(sheet.wide.max(1)).enumerate() {
+            let index = 1 + ((y as f32 + 0.5) * 14.0 / high).round() as u8;
+            for pixel in row {
+                if *pixel > solid(HAIR) {
+                    *pixel |= index << 4;
+                }
+            }
+        }
+        Image::indexed(size, palette, sheet.pixels)
     }
 
     /// The row in Braille dots: two beside each other in a cell, and four under each other. The
@@ -299,12 +314,14 @@ impl Slice {
             return Vec::new();
         }
         let mut cells = vec![[0_u8; 2]; usize::from(self.cells)];
+        let mut levels = vec![0_u8; cells.len()];
         for (which, path) in self.paths().into_iter().enumerate() {
             let place = |(x, left): Point| (x * wide as f32, (1.0 - left) * tall as f32);
             let mut dot = |(x, y): (f32, f32)| {
                 let (x, y) = ((x as usize).min(wide - 1), (y as usize).min(tall - 1));
                 if y / 4 == usize::from(self.row) && (which == 0 || (x + y) % 2 == 0) {
                     cells[x / 2][which] |= DOTS[y % 4][x % 2];
+                    levels[x / 2] = (100 * (tall - 1 - y) / (tall - 1)) as u8;
                 }
             };
             for pair in path.windows(2) {
@@ -323,7 +340,16 @@ impl Slice {
         let looks = [Tone::Text, Tone::Dim].map(|tone| paper.look(tone));
         let mut runs: Vec<(u16, String, Look)> = Vec::new();
         for (at, [past, ahead]) in (0_u16..).zip(cells) {
-            let look = looks[usize::from(past == 0)];
+            let mut look = looks[usize::from(past == 0)];
+            if past | ahead != 0 {
+                let color = paper.look(Tone::Remaining(levels[usize::from(at)]));
+                if matches!(color.ink, Some(Paint::Rgb(_))) {
+                    look = Look {
+                        faint: past == 0,
+                        ..color
+                    };
+                }
+            }
             let glyph = match past | ahead {
                 0 => ' ',
                 dots => char::from_u32(0x2800 + u32::from(dots)).unwrap_or(' '),
@@ -357,6 +383,11 @@ impl Slice {
         (fits && row as u16 == self.row).then_some((at, words))
     }
 
+    pub(crate) fn label_tone(&self) -> Tone {
+        let left = self.curve.past.last().copied().unwrap_or(0);
+        Tone::Remaining(rounded(left))
+    }
+
     /// For a host that shows only text. The words around a curve say the same.
     pub fn text(&self) -> String {
         let left = self.curve.past.last().filter(|_| self.row == 0);
@@ -366,8 +397,11 @@ impl Slice {
 
 /// `0%` says that nothing is left, so a rest below one percent shows as 1%.
 fn percent(tenths: u16) -> String {
-    let percent = ((tenths + 5) / 10).max(u16::from(tenths > 0));
-    format!("{percent}%")
+    format!("{}%", rounded(tenths))
+}
+
+fn rounded(tenths: u16) -> u8 {
+    ((tenths.min(1_000) + 5) / 10).max(u16::from(tenths > 0)) as u8
 }
 
 /// How solid the ink is, in the steps that a picture has.

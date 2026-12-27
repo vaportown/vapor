@@ -128,18 +128,22 @@ fn continued_on(task: &mut TaskRecord, account: &AccountId) {
     }
 }
 
-/// The conversations that a mission's session had before its present one, each as
-/// [`NATIVE_SESSION_FACET`] named it. What they used counts for the mission, also when it moved
-/// on before anybody looked at them.
+/// [usage.line] A login can change before the first look at its transcript.
+/// Keep the last conversations so their tokens and mission fuel count too.
 pub(crate) const EARLIER: &str = "vapor.earlier_sessions";
 const MOST_EARLIER: usize = 16;
 
 fn keep_earlier(task: &mut TaskRecord, new: Option<&serde_json::Value>) {
     let old = task.facets.get(NATIVE_SESSION_FACET);
-    let old = old.filter(|old| new != Some(*old)).cloned();
-    let Some(old) = old.filter(|_| vapor_proto::missions::mission_of(task).is_some()) else {
+    let Some(old) = old.filter(|old| {
+        new != Some(*old)
+            && old["id"]
+                .as_str()
+                .is_some_and(vapor_proto::is_conversation_id)
+    }) else {
         return;
     };
+    let old = old.clone();
     let earlier = task.facets.entry(EARLIER.to_owned());
     let earlier = earlier.or_insert_with(|| serde_json::json!([]));
     if let Some(earlier) = earlier.as_array_mut() {
@@ -999,8 +1003,14 @@ mod tests {
         let mut plain = sample_task("p", 1, TaskState::Launching);
         note_conversation(&mut plain, ProviderKind::Claude, &b, Some(copy));
         assert!(!plain.facets.contains_key(vapor_proto::RESUME_FACET));
-        // Only a mission needs to know what its sessions ran before.
-        assert!(!task.facets.contains_key(EARLIER));
+        // [usage.line] Preserve the earlier conversation for accounting, even
+        // if the next wrapper has no ID. Never retain malformed paths.
+        assert_eq!(
+            task.facets[EARLIER],
+            serde_json::json!([{
+                "provider": "claude", "id": copy, "account_id": "claude:b"
+            }])
+        );
     }
 
     #[test]

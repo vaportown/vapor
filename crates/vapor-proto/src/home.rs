@@ -1200,6 +1200,27 @@ pub struct Usage {
     /// All logins together that can take work.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub curve: Option<Curve>,
+    /// Tokens reported by local sessions over the last hour, day, and week.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rates: Option<[TokenRate; 3]>,
+}
+
+/// One rolling interval, compared with the preceding interval of equal length.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenRate {
+    pub tokens: u64,
+    /// Absent until both intervals have been observed.
+    pub trend: Option<Trend>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Trend {
+    Up,
+    Down,
+    Same,
+    /// Higher than every earlier window of this length on this machine.
+    Record,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1395,6 +1416,7 @@ impl Home {
                 logins: Vec::new(),
                 clients: Vec::new(),
                 curve: None,
+                rates: None,
             },
             models: Vec::new(),
             choices: Choices {

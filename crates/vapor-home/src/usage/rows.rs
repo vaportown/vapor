@@ -18,8 +18,6 @@ use crate::forecast::{self, Lasts, Limit};
 use crate::view::{Cx, Line, Piece, Tone};
 use vapor_proto::home::{Client, ClientUse, Login, LoginState, Secs};
 
-/// Under this share, what is left has the color of a warning.
-const LOW: u8 = 25;
 /// Under this share, the five hours have a row of their own.
 const SHORT: u8 = 15;
 const DAY: Secs = 24 * 3_600;
@@ -70,25 +68,6 @@ pub(super) const fn indent(width: u16) -> u16 {
     match tag(width) {
         0 => 0,
         cells => cells as u16 + 1,
-    }
-}
-
-/// How much is left, as a color. The number says it, too.
-pub(super) const fn tone(left: u8) -> Tone {
-    match left {
-        0 => Tone::Low,
-        1..LOW => Tone::Caution,
-        100.. => Tone::Good,
-        _ => Tone::Text,
-    }
-}
-
-/// The same in a row, where the word at its end says why nothing can be done with the login. So
-/// one that is empty or stands still doesn't draw the eye.
-const fn ink(left: Option<u8>) -> Tone {
-    match left {
-        None | Some(0) => Tone::Dim,
-        Some(left) => tone(left),
     }
 }
 
@@ -358,7 +337,10 @@ pub(super) fn list(
         }
         let left = limit(login).map(|limit| limit.left);
         let works = is_usable(login);
-        let color = ink(left.filter(|_| works));
+        // A held or signed-out login can have a full bar but cannot take work.
+        let color = left
+            .filter(|_| works || is_empty(login))
+            .map_or(Tone::Dim, Tone::Remaining);
         let [lasts, resets] = times(&says, cx);
         rows.push((
             vec![
@@ -390,8 +372,8 @@ pub(super) fn list(
             vec![
                 Token::none(),
                 Token::new(Tone::Dim, "↳5h"),
-                bar(left, ink(Some(left))),
-                percent(Some(left), ink(Some(left))),
+                bar(left, Tone::Remaining(left)),
+                percent(Some(left), Tone::Remaining(left)),
                 lasts,
                 resets,
             ],

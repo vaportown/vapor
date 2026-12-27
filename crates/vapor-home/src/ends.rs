@@ -17,9 +17,6 @@ use vapor_proto::home::{Choice, Client, Effort, Family, Home, Login, LoginState,
 /// From this width on, keys are words, such as `Shift+Tab`.
 const WORDS: u16 = 63;
 
-/// With less than this left, the percentage stands out.
-const LITTLE: u8 = 25;
-
 /// The login that the person chose for this start, or else the one that the daemon would take.
 /// Without it in the list, nobody says a name, because a wrong one is worse than none.
 pub(crate) fn login<'a>(choice: &Choice, home: &'a Home) -> Option<&'a Login> {
@@ -110,11 +107,7 @@ fn left_on(login: &Login, family: Family, cx: &Cx) -> Vec<Token> {
         return words;
     };
     let left = limit.window.left;
-    let tone = if left < LITTLE {
-        Tone::Caution
-    } else {
-        Tone::Text
-    };
+    let tone = Tone::Remaining(left);
     words.push(Token::new(tone, format!("{left}%")).gap(" "));
     if let Some(lasts) = limit.lasts.word(cx.now) {
         words.push(Token::new(Tone::Dim, lasts).or(40, "").gap(" "));

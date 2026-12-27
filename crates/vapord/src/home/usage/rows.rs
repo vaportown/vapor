@@ -212,6 +212,7 @@ impl Facts {
             clients: clients.collect(),
             logins: grouped,
             curve: forecast.curve,
+            rates: None,
         }
     }
 
