@@ -25,7 +25,7 @@ Each summary uses the plan allowance of the login that writes it. Vapor uses Tra
 
 ## What each setting controls
 
-After you add a login, the [source build](../README.md#build-from-source) suggests **Best** for **Model quality** and selects the first six switches below. To change one, select the row and press Space. Press Enter on **Keep these** to confirm. Vapor waits for confirmation before starting Shepherd or sending text for automatic summaries. An update from 0.7.85 keeps your earlier choices, including a decision to turn summaries off.
+After you add a login, [Vapor 0.8.13](https://github.com/vaportown/vapor/releases/tag/v0.8.13) suggests **Best** for **Model quality** and selects the first six switches below. To change one, select the row and press Space. Press Enter on **Keep these** to confirm. Vapor waits for confirmation before starting Shepherd or sending text for automatic summaries. An update from 0.7.85 keeps your earlier choices, including a decision to turn summaries off.
 
 **Model quality** sets the effort for new sessions. **Best** uses persistent on Codex models that offer it and the highest effort otherwise. **Balanced** uses medium. A saved effort for the model takes precedence.
 
