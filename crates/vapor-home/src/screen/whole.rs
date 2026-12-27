@@ -935,6 +935,23 @@ fn a_command_that_waits_for_the_person_is_never_kept() {
     assert_eq!(screen.home, sent, "it stays on screen");
 }
 
+// [prompt.choice] [prompt.start]
+#[test]
+fn cached_project_names_work_before_the_first_feed() {
+    let mut home = sample::quiet();
+    let project = vapor_proto::home::ProjectMatch {
+        folder: "/src/orchard.test".into(),
+        identity: "known".into(),
+    };
+    home.choices.projects.push(project.clone());
+    let saved = Saved::new(Some(home), Default::default(), None);
+    let mut screen = Screen::new(parts(), Some(saved), None);
+    screen.input(Input::Paste("Fix orchard.test".into()), 0);
+    screen.input(Input::Key(Key::plain(Code::Enter)), 1);
+    assert!(screen.effects().into_iter().any(|e| matches!(e,
+        Effect::Ask(_,HomeRequest::StartInProject{project:chosen,..}) if *chosen==project)));
+}
+
 fn start_from_prompt(screen: &mut Screen, ms: u64) -> (u64, String) {
     screen.input(Input::Paste("Check the build".into()), ms);
     screen.input(Input::Key(Key::plain(Code::Enter)), ms + 10);

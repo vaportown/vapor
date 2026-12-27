@@ -158,6 +158,7 @@ pub(crate) async fn start(
     (family, mut choice): (Family, Choice),
     from: Option<String>,
     instead_of: Option<Choice>,
+    project: Option<vapor_proto::home::ProjectMatch>,
 ) -> Reply {
     // The key becomes the session's ID. Only the sessions of a mission have readable ones.
     let key = DispatchRequestId::try_from(key).map_err(|why| No::new(Refusal::Failed, why))?;
@@ -190,7 +191,7 @@ pub(crate) async fn start(
         (new.family, new.effort, new.ultra) = (wanted, effort, ultra);
     }
     let stands_in = instead_of.clone().map(|default| (default, choice.clone()));
-    let id = begin_from(state, new, from, stands_in).await?;
+    let id = begin_from(state, new, from, stands_in, project).await?;
     // Nobody chose what stood in for the default.
     if let Some(default) = instead_of {
         let folder = choice.folder;
@@ -340,7 +341,7 @@ fn unknown() -> No {
 /// Returns the session's ID once its record is written and Rex has the request. An error means
 /// that nothing started and nothing will.
 pub(crate) async fn begin(state: &DaemonState, new: NewSession) -> Result<String, No> {
-    begin_from(state, new, None, None).await
+    begin_from(state, new, None, None, None).await
 }
 
 /// `stands_in` is the default and what the person saw in its place.
@@ -349,6 +350,7 @@ async fn begin_from(
     new: NewSession,
     from: Option<String>,
     stands_in: Option<(Choice, Choice)>,
+    project: Option<vapor_proto::home::ProjectMatch>,
 ) -> Result<String, No> {
     let state = state.clone();
     // A start goes on when the screen that asked for it is gone.
@@ -358,13 +360,37 @@ async fn begin_from(
         // A slow --version must leave other sessions free. Its answer matters only
         // if we still need a new pane when we get the lock.
         let program = session_program(&state).await;
+        // A failed launch returned to the editor retains its checkout check.
+        let project = project.or_else(|| {
+            let prior = state.get_task(from.as_ref()?)?;
+            if prior.cwd != new.folder {
+                return None;
+            }
+            let identity = prior.facets.get(vapor_proto::home::PROJECT_IDENTITY)?;
+            Some(vapor_proto::home::ProjectMatch {
+                folder: prior.cwd,
+                identity: identity.as_str().unwrap_or_default().into(),
+            })
+        });
+        let identity = project.as_ref().map(|p| p.identity.clone());
+        let trusted = match project {
+            Some(project) => super::projects::valid(&state, project).await,
+            None => true,
+        };
         let _turn = state.session_turn().lock().await;
         let known = state.get_task(&id);
         if known.as_ref().is_some_and(done) {
             return Ok(id);
         }
+        if !trusted {
+            return Err(super::projects::changed());
+        }
         let (family, login) = (new.family, new.login.clone());
         let mut task = record(&state, id, new)?;
+        if let Some(identity) = identity {
+            task.facets
+                .insert(vapor_proto::home::PROJECT_IDENTITY.into(), identity.into());
+        }
         if let Some(from) = from {
             let mut original = state.get_task(&from).ok_or_else(unknown)?;
             recover_limits(&state, &mut original, None).await?;

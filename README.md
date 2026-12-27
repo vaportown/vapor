@@ -80,6 +80,8 @@ Press Tab for models, Shift+Tab for effort, and Up for earlier prompts. Each ses
 
 Run `vapor` in your project folder. An empty prompt takes that folder. From your home folder, the prompt keeps the last one you used. The heading above the prompt names the client, model, and effort that Enter will use, and the login that takes the session with what it has left. While your default has no room, the heading names an equal model that has, and the prompt says why.
 
+Name a trusted project in a new prompt, such as `Fix the menu on orchard.test`. When Vapor shows **Auto · orchard.test**, Enter starts there. Esc brings back the previous folder. You can also describe the work. Vapor checks earlier prompts and tracked file names on this computer. A folder you choose takes priority.
+
 Type `@` to see available names. If the list includes Sol, max, and the folder `api`, this prompt selects all three. Unknown names stay in the prompt.
 
 ```text
@@ -164,7 +166,7 @@ In builds with the shortcut, `vapor bug` prints the draft link even if the servi
 
 ## Work with an agent
 
-Run `vapor guide` for [the instructions available inside a session](docs/agents.md). Use `vapor land --no-merge` to [watch GitHub checks](docs/landing.md) without authorizing a merge. The [event log](docs/events.md) distinguishes a request someone saw from one they answered.
+Run `vapor guide` for [the instructions available inside a session](docs/agents.md). Use `vapor land` to [watch GitHub checks](docs/landing.md). Save a stopping point for each repository and base branch with `vapor land preference`. A merge requires a separate request. The [event log](docs/events.md) distinguishes a request someone saw from one they answered.
 
 ### Keep a review through a handoff
 

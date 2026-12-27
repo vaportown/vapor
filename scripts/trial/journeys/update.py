@@ -712,13 +712,14 @@ def pull_requests(home):
 
     home.plan(**{"Say hello": [["say", "Hello."], ["wait"]]})
     painter, buyer, hanger = (me.session(name, "Say hello", client) for name, client in (("painter", "claude"), ("buyer", "codex"), ("hanger", "agy")))
+    # 0.7.85 requested a merge without a flag. The update preserves that watch.
     land(painter, "12")
     land(buyer, "13", "--no-merge")
     screen = me.update()
     fails(painter, "12", "a", then="b")
     merges(painter, "12", "b")
     pull("13", "a", "pass")
-    land(hanger, "14")
+    land(hanger, "14", "--merge")
     screen.end()
     me.go_back()
     merges(hanger, "14", "a")

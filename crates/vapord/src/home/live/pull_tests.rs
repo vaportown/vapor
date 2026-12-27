@@ -123,6 +123,7 @@ async fn a_line_follows_the_pull_request_from_its_first_check_to_its_end() {
     let home = tempfile::tempdir().unwrap();
     let state = daemon().with_home_dir(home.path().to_owned());
     let pull = PrView {
+        base_ref: "main".into(),
         state: PrState::Open,
         draft: false,
         merge_commit: None,

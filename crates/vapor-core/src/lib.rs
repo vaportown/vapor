@@ -22,6 +22,7 @@ pub mod missions;
 pub mod monitors;
 pub mod naming;
 pub mod order;
+pub mod project;
 pub mod question;
 pub mod quota_history;
 pub mod ranking;

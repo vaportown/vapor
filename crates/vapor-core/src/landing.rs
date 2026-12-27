@@ -11,14 +11,14 @@
 //! The rules, in the order `step` applies them to a poll:
 //!
 //! 1. A final phase (`merged`, `abandoned`) changes nothing and returns no effects.
-//! 2. A new head commit clears everything known about the previous one and returns
+//! 2. A new head commit or base branch clears the previous checks and returns
 //!    the landing to `checking`.
 //! 3. A merged pull request is reported once. It is `advisory` while checks still
 //!    run, for at most [`ADVISORY_SECS`], and `merged` after.
 //! 4. A pull request closed without merging, or a landing older than
 //!    [`MAX_AGE_SECS`], is `abandoned`.
 //! 5. Any failed or cancelled check on the head commit, required or not, makes the
-//!    landing `failed`, and only a new head commit leaves that phase.
+//!    landing `failed` until the head commit or base branch changes.
 //! 6. No check at all [`NO_CHECKS_SECS`] after the head commit was first seen
 //!    abandons the landing and says so once.
 //! 7. The merge is queued once every member of the required set passed, and never
@@ -177,6 +177,9 @@ pub enum PrState {
 pub struct PrView {
     pub state: PrState,
     pub draft: bool,
+    /// The case-sensitive destination branch on the forge.
+    #[serde(default)]
+    pub base_ref: String,
     /// The head commit. An empty one makes the poll count as a forge error.
     pub head_sha: String,
     /// Resulting commit reported by the forge after a merge. It may differ from the head.
@@ -339,6 +342,14 @@ pub enum Line<'a> {
     NoChecks,
 }
 
+// Original keys have no counter. A counter only appears after a retarget.
+fn notice_version(key: &str) -> Option<(&str, u64)> {
+    match key.split_once("/base/") {
+        Some((key, n)) => Some((key, n.parse().ok()?)),
+        None => Some((key, 0)),
+    }
+}
+
 impl<'a> Line<'a> {
     /// The line sent under `key`, or `None` for a key this build does not send.
     #[must_use]
@@ -346,6 +357,7 @@ impl<'a> Line<'a> {
         let failed = NotifyKind::Failed.as_str();
         let merge_failed = NotifyKind::MergeFailed.as_str();
         let conflicting = NotifyKind::Conflicting.as_str();
+        let (key, _) = notice_version(key)?;
         match key.split_once('/') {
             Some((kind, sha)) if kind == failed => Some(Self::Failed { sha }),
             Some((kind, sha)) if kind == merge_failed => Some(Self::MergeFailed { sha }),
@@ -436,7 +448,10 @@ pub fn judge_lines(keys: &[&str], now: LandingNow<'_>) -> Vec<LineFate> {
                             LineFate::Wait
                         };
                     }
-                    let on_head = |sha: &str| state.head_sha == sha;
+                    let on_head = |sha: &str| {
+                        state.head_sha == sha
+                            && notice_version(key).is_some_and(|(_, n)| n == state.retargets)
+                    };
                     let holds = match Line::parse(key) {
                         Some(Line::Failed { sha }) if on_head(sha) && merged => {
                             if state.merged_with_failure() {
@@ -579,6 +594,14 @@ pub struct LandingState {
     /// The head commit the rest describes, empty before the first poll.
     #[serde(default)]
     pub head_sha: String,
+    /// Destination branch observed alongside the checks. Empty before the
+    /// first poll and on a watch stored before this field was recorded.
+    #[serde(default)]
+    pub base_ref: String,
+    /// Distinguish pending notices for different bases of the same commit,
+    /// including a move back to a branch that failed earlier.
+    #[serde(default)]
+    retargets: u64,
     /// The head on the first observation of a merge. Older cancellations
     /// could leave the queued commit in `head_sha`, so never infer this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -648,6 +671,8 @@ impl LandingState {
             phase: LandingPhase::Checking,
             created: now,
             head_sha: String::new(),
+            base_ref: String::new(),
+            retargets: 0,
             merged_head: None,
             merge_commit: None,
             sha_since: now,
@@ -728,7 +753,7 @@ impl LandingState {
             self.detail.clear();
         }
         if !self.head_sha.is_empty() {
-            let key = format!("{}/{}", NotifyKind::MergeFailed.as_str(), self.head_sha);
+            let key = self.head_notice(NotifyKind::MergeFailed);
             self.notified.remove(&key);
         }
     }
@@ -826,8 +851,16 @@ impl LandingState {
         false
     }
 
+    fn head_notice(&self, kind: NotifyKind) -> String {
+        let mut key = format!("{}/{}", kind.as_str(), self.head_sha);
+        if self.retargets > 0 {
+            key.push_str(&format!("/base/{}", self.retargets));
+        }
+        key
+    }
+
     fn new_head(&mut self, sha: String, now: u64) {
-        if !self.head_sha.is_empty() && self.seen_heads.len() < 32 {
+        if sha != self.head_sha && !self.head_sha.is_empty() && self.seen_heads.len() < 32 {
             self.seen_heads.insert(self.head_sha.clone());
         }
         self.head_sha = sha;
@@ -855,9 +888,17 @@ impl LandingState {
         now: u64,
         out: &mut Vec<Effect>,
     ) {
-        if pr.head_sha != self.head_sha {
+        // [land.commit] A retarget can change every required check without
+        // changing the commit. Preserve the evidence on a legacy watch until
+        // the first observation establishes its base.
+        let moved = !self.base_ref.is_empty() && pr.base_ref != self.base_ref;
+        if moved {
+            self.retargets = self.retargets.saturating_add(1);
+        }
+        if moved || pr.head_sha != self.head_sha {
             self.new_head(pr.head_sha.clone(), now);
         }
+        self.base_ref = pr.base_ref;
         self.in_merge_queue = pr.in_merge_queue && pr.state == PrState::Open;
         // Every read of this head adds to its required names, whatever comes of it.
         self.required_seen
@@ -885,8 +926,7 @@ impl LandingState {
         }
         let failure = worst(checks);
         if self.phase == LandingPhase::Failed {
-            // Refresh the explanation alongside the counts. A new commit alone
-            // can reopen the landing. Keep the original notification and log.
+            // Keep the original notification and log for this head and base.
             self.required_ready = false;
             self.rerun_failure_name = failure
                 .filter(|check| self.failed_check.as_ref() != Some(*check))
@@ -909,7 +949,7 @@ impl LandingState {
             }
             self.phase = LandingPhase::Failed;
             self.detail = failure_detail(check, checks);
-            let key = format!("{}/{}", NotifyKind::Failed.as_str(), self.head_sha);
+            let key = self.head_notice(NotifyKind::Failed);
             if !self.notify_failure(key, NotifyKind::Failed, check, out) {
                 self.failed_check = Some(check.clone());
             }
@@ -922,7 +962,7 @@ impl LandingState {
             self.required_ready = false;
             self.phase = LandingPhase::Checking;
             self.detail = CONFLICTING.to_owned();
-            let key = format!("{}/{}", NotifyKind::Conflicting.as_str(), self.head_sha);
+            let key = self.head_notice(NotifyKind::Conflicting);
             self.notify(key, NotifyKind::Conflicting, out);
             return;
         }
@@ -1030,7 +1070,7 @@ impl LandingState {
         if let Some(check) = worst(checks) {
             // A failure the session already heard about is not reported again, unless the
             // earlier failure on this head cleared before merge and a check failed later.
-            let heard = format!("{}/{}", NotifyKind::Failed.as_str(), self.head_sha);
+            let heard = self.head_notice(NotifyKind::Failed);
             let already_failed = self.failed_check.is_some() && self.notified.contains(&heard);
             let told = !already_failed
                 && self.notify_failure(
@@ -1147,7 +1187,7 @@ pub fn step(state: &mut LandingState, seen: Observation, now: u64) -> Vec<Effect
                 if state.merge_attempts >= MERGE_ATTEMPTS {
                     state.merge_blocked = true;
                     state.detail = "the merge could not be queued".to_owned();
-                    let key = format!("{}/{sha}", NotifyKind::MergeFailed.as_str());
+                    let key = state.head_notice(NotifyKind::MergeFailed);
                     state.notify(key, NotifyKind::MergeFailed, &mut out);
                 }
             }
@@ -1245,6 +1285,48 @@ pub fn valid_repo(repo: &str) -> bool {
         && name.bytes().all(|b| plain(b) || b == b'.' || b == b'_')
 }
 
+/// The saved stopping point describes the person's request. It never queues a merge.
+pub const LANDING_PREFERENCES: &[&str] = &["local", "draft", "review", "checks", "merge"];
+
+/// One GitHub repository URL, with no credentials, query, or pull request suffix.
+#[must_use]
+pub fn landing_repository_url(url: &str) -> Option<String> {
+    let url = url.strip_suffix('/').unwrap_or(url);
+    let (host, repo) = url.strip_prefix("https://")?.split_once('/')?;
+    (host == host.trim()
+        && crate::forge::valid_forge_host(host)
+        && valid_repo(repo)
+        && !repo.to_ascii_lowercase().ends_with(".git"))
+    .then(|| {
+        format!(
+            "https://{}/{}",
+            host.strip_suffix(":443").unwrap_or(host),
+            repo
+        )
+        .to_ascii_lowercase()
+    })
+}
+
+/// An exact git branch name. Reject ref patterns and revision expressions.
+#[must_use]
+pub fn valid_base_ref(base: &str) -> bool {
+    !matches!(base, "" | "@" | "HEAD")
+        && base.len() <= 1024
+        && !base.starts_with('-')
+        && !base.ends_with('.')
+        && !base.contains("..")
+        && !base.contains("@{")
+        && !base.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || "~^:?*[\\".contains(c)
+                || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+        && base
+            .split('/')
+            .all(|s| !s.is_empty() && !s.starts_with('.') && !s.ends_with(".lock"))
+}
+
 /// Whether `sha` is a full commit id: 40 or 64 lowercase hex digits.
 #[must_use]
 pub fn valid_sha(sha: &str) -> bool {
@@ -1324,8 +1406,11 @@ pub fn verify_step(
                 {
                     return Err("a merge was queued for a pull request that takes none".into());
                 }
-                if before.phase == Failed && before.head_sha == *sha {
-                    return Err("a merge was queued from failed on the same head".into());
+                if before.phase == Failed
+                    && before.head_sha == *sha
+                    && before.base_ref == pr.base_ref
+                {
+                    return Err("a merge was queued from failed on the same head and base".into());
                 }
                 if after.phase != Merging {
                     return Err("a queued merge did not enter merging".into());
@@ -1466,8 +1551,9 @@ pub fn verify_step(
     if before.phase == Failed
         && matches!(after.phase, Checking | Merging)
         && after.head_sha == before.head_sha
+        && after.base_ref == before.base_ref
     {
-        return Err("failed was left without a new head commit".into());
+        return Err("failed was left without a new head commit or base".into());
     }
     if before.phase == Advisory && !matches!(after.phase, Advisory | Merged) {
         return Err("a merged pull request left the merged phases".into());
@@ -1513,6 +1599,7 @@ mod tests {
 
     fn open(sha: &str) -> PrView {
         PrView {
+            base_ref: "main".into(),
             state: PrState::Open,
             draft: false,
             merge_commit: None,
@@ -1553,6 +1640,104 @@ mod tests {
         Effect::Notify {
             key: key.into(),
             kind,
+        }
+    }
+
+    // [land.commit]
+    #[test]
+    fn changing_the_base_restarts_checks_on_the_same_commit() {
+        let mut state = new();
+        go(
+            &mut state,
+            poll(open(A), &[check("old", Bucket::Fail)], &["old"]),
+            1_001,
+        );
+        assert_eq!(state.phase, Failed);
+        let mut state: LandingState =
+            serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+        state.merge = false;
+        let release = PrView {
+            base_ref: "release".into(),
+            ..open(A)
+        };
+        let checks = [check("release", Bucket::Pass)];
+        assert!(
+            go(
+                &mut state,
+                poll(release.clone(), &checks, &["release"]),
+                1_002
+            )
+            .is_empty()
+        );
+        assert!(state.required_ready && state.failed_check.is_none());
+        assert_eq!(state.phase, Checking);
+        state.merge = true;
+        assert_eq!(
+            go(&mut state, poll(release, &checks, &["release"]), 1_003),
+            [queue(A)]
+        );
+    }
+
+    // [land.commit]
+    #[test]
+    fn a_retarget_reports_its_own_failure_and_retires_the_old_line() {
+        let mut state = new();
+        let mut keys = Vec::new();
+        for (branch, check_name) in [("main", "lint"), ("release", "build"), ("main", "unit")] {
+            let pr = PrView {
+                base_ref: branch.into(),
+                ..open(A)
+            };
+            let failed = check(check_name, Bucket::Fail);
+            let effects = go(&mut state, poll(pr, &[failed], &[check_name]), 1_001);
+            let Some(Effect::Notify {
+                key,
+                kind: NotifyKind::Failed,
+            }) = effects.last()
+            else {
+                panic!("missing notice for {branch}");
+            };
+            assert_eq!(Line::parse(key), Some(Line::Failed { sha: A }));
+            keys.push(key.clone());
+        }
+        let messages: Vec<_> = keys.iter().map(String::as_str).collect();
+        assert_eq!(
+            judge_lines(&messages, LandingNow::Stored(&state)),
+            [LineFate::Stale, LineFate::Stale, LineFate::Type]
+        );
+    }
+
+    #[test]
+    fn landing_preferences_name_one_exact_destination() {
+        assert_eq!(
+            landing_repository_url("https://Git.Example:443/Org/Name/").as_deref(),
+            Some("https://git.example/org/name")
+        );
+        for bad in [
+            "https://git.example/org/name/pull/1",
+            "https://git.example/org/name.git",
+            "http://git.example/org/name",
+            "https://user@git.example/org/name",
+            "https://git.example/a/b?x",
+            "https://git.example/a//b",
+        ] {
+            assert_eq!(landing_repository_url(bad), None, "{bad}");
+        }
+        assert!(valid_base_ref("release/v1.0"));
+        for bad in [
+            "",
+            "-",
+            "HEAD",
+            "*",
+            "release/*",
+            "@{x}",
+            "a..b",
+            "a/b.lock",
+            ".hide",
+            "a\nb",
+            "a//b",
+        ] {
+            assert!(!valid_base_ref(bad), "{bad}");
         }
     }
 

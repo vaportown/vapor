@@ -17,6 +17,7 @@ mod live;
 pub(crate) mod missions;
 pub(crate) mod models;
 pub(crate) mod needs;
+pub(crate) mod projects;
 mod recent;
 pub(crate) mod sessions;
 mod snapshot;
@@ -47,6 +48,7 @@ use vapor_proto::home::{self as wire, Home, HomeReply, HomeRequest, Refusal, Tar
 pub(crate) struct Signal {
     wake: tokio::sync::watch::Sender<u64>,
     screen_opened: tokio::sync::Notify,
+    projects: std::sync::Mutex<Vec<wire::ProjectMatch>>,
     looks: recent::Looks,
     sights: live::Sights,
     disk: disk::Monitor,
@@ -183,9 +185,30 @@ pub(crate) async fn carry_out(state: &DaemonState, request: HomeRequest) -> Home
             instead_of,
         } => match choice.target {
             Target::Model(family) => {
-                actions::start(state, key, prompt, (family, choice), from, instead_of).await
+                actions::start(state, key, prompt, (family, choice), from, instead_of, None).await
             }
             Target::Mission => missions::start(state, key, prompt, choice.folder).await,
+        },
+        HomeRequest::StartInProject {
+            key,
+            prompt,
+            choice,
+            project,
+            instead_of,
+        } => match choice.target {
+            Target::Model(family) if choice.folder.as_ref() == Some(&project.folder) => {
+                actions::start(
+                    state,
+                    key,
+                    prompt,
+                    (family, choice),
+                    None,
+                    instead_of,
+                    Some(*project),
+                )
+                .await
+            }
+            _ => Err(projects::changed()),
         },
         HomeRequest::Open { session, from } => match missions::chat(state, session).await {
             Ok(session) => actions::open(state, session, from).await,

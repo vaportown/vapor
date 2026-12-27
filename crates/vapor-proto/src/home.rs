@@ -3,7 +3,7 @@
 
 //! What Vapor's one screen shows, and what a person can ask it to do.
 //!
-//! `GET /v1/home/feed?format=8` answers with one JSON object per line: [`HomeEvent::All`]
+//! `GET /v1/home/feed?format=9` answers with one JSON object per line: [`HomeEvent::All`]
 //! first, then a [`HomeEvent::Change`] whenever something changes. A quiet feed sends
 //! nothing. `POST /v1/home/act` takes one [`HomeRequest`] and answers with a [`HomeReply`].
 //! Only the person's own token may use either route. A session never can.
@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 
 /// Raise this for an incompatible feed and in each release that changes the screen.
 /// Older screens rely on a 426 response to start the installed program.
-pub const FORMAT: u32 = 8;
+pub const FORMAT: u32 = 9;
 
 /// [queue.first] Minimum age of a request and of the last local input.
 pub const IDLE_MS: u64 = 6_000;
@@ -384,6 +384,16 @@ pub struct ModelRow {
     pub models: Vec<Model>,
 }
 
+/// The checkout the wrapper must verify before handing over a fresh prompt.
+pub const PROJECT_IDENTITY: &str = "vapor.project_identity";
+
+/// A trusted main checkout on this computer. The daemon checks both fields again at Enter.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectMatch {
+    pub folder: String,
+    pub identity: String,
+}
+
 /// What the board opens with. The person changes these with "Make default".
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Choices {
@@ -403,6 +413,9 @@ pub struct Choices {
     pub recent: Vec<Choice>,
     /// Folders to offer, most recently used first.
     pub folders: Vec<String>,
+    /// Only on the local screen. An older daemon offers no automatic matches.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub projects: Vec<ProjectMatch>,
     /// Where the person typed `vapor` last.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub typed: Option<TypedIn>,
@@ -1420,6 +1433,7 @@ impl Home {
             },
             models: Vec::new(),
             choices: Choices {
+                projects: Vec::new(),
                 default: Choice {
                     openrouter_model: None,
                     target: Target::Model(Family::Opus),
@@ -1686,6 +1700,15 @@ pub enum HomeRequest {
         from: Option<String>,
         /// The default, while `choice` stands in for it as [`Choices::instead`] said. The session
         /// goes back to it later. When something else would start by then, nothing does.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        instead_of: Option<Choice>,
+    },
+    /// A separate request so an older daemon cannot skip the checkout check on retry.
+    StartInProject {
+        key: String,
+        prompt: String,
+        choice: Choice,
+        project: Box<ProjectMatch>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         instead_of: Option<Choice>,
     },

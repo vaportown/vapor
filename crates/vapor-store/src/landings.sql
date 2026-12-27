@@ -1,5 +1,12 @@
 -- Landings (pull requests `vapord` watches until they merge) and the messages it
 -- holds for a session's wrapper to type.
+CREATE TABLE IF NOT EXISTS landing_preferences (
+    host TEXT NOT NULL,
+    repository_url TEXT NOT NULL,
+    base TEXT NOT NULL,
+    preference TEXT NOT NULL,
+    PRIMARY KEY(host, repository_url, base)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS landings (
     id TEXT PRIMARY KEY,
     host TEXT NOT NULL,

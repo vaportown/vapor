@@ -39,6 +39,10 @@ fn keep(text: &str, adjacent: Option<&String>) -> bool {
 }
 
 impl History {
+    pub(crate) fn sent(&self) -> impl Iterator<Item = &str> {
+        self.sent.iter().map(String::as_str)
+    }
+
     /// Call on a successful start reply. Refused and pending prompts stay with the field.
     pub fn started(&mut self, prompt: &str) {
         if !keep(prompt, self.sent.front()) {

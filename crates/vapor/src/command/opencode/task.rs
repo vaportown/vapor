@@ -70,7 +70,8 @@ pub(super) async fn run(id: &str) -> Result<i32, String> {
         return Ok(1);
     }
     let task = own_record(&client, id).await?;
-    let conversation = match conversation(&task) {
+    let conversation = match crate::command::check_project(&task).and_then(|()| conversation(&task))
+    {
         Ok(conversation) => conversation,
         Err(why) => {
             let _ = client.task_launch_failed(id).await;
