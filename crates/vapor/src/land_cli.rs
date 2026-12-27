@@ -13,7 +13,7 @@ use std::time::Duration;
 use vapor_core::forge::{
     FORGE_COVERAGE_MATRIX, canonical_change_request_url, parse_change_request_url,
 };
-use vapor_core::landing::{MERGE_QUEUE_WARNING, valid_repo};
+use vapor_core::landing::{FAILED_WATCH, MERGE_QUEUE_WARNING, valid_repo};
 use vapor_proto::MergeMethod;
 
 const HELP: &str = "Watch a pushed change from a Vapor session or wait for its outcome.
@@ -571,6 +571,12 @@ fn cancelled(left: &Value, merging: bool) -> String {
 /// registered all the same, and the second line says to watch the checks.
 fn registered(reply: &Value) -> String {
     let landing = &reply["landing"];
+    if landing["phase"] == "failed" {
+        return format!(
+            "{}\n{FAILED_WATCH} Check the latest jobs and merge status on GitHub.",
+            line(landing)
+        );
+    }
     let url = terminal_safe(landing["url"].as_str().unwrap_or("the pull request"));
     let forge = parse_change_request_url(&url, None)
         .ok()
@@ -1175,6 +1181,25 @@ mod tests {
             "send the local token"
         );
         assert_eq!(reason(" plain text\n"), "plain text");
+    }
+
+    #[test]
+    fn joining_a_failed_watch_never_promises_a_merge_or_tells_the_agent_to_stop() {
+        for merge in [true, false] {
+            let reply = json!({"created": false, "landing": {
+                "url": "https://github.com/o/r/pull/7", "phase":"failed", "merge":merge,
+                "detail":"checks passed after a failure", "checks_passed": 2, "checks_total": 2,
+                "repo":"o/r", "pr":7
+            }});
+            let text = registered(&reply);
+            assert!(
+                !text.contains("End your turn")
+                    && !text.contains("queues a merge")
+                    && !text.contains("queues the merge"),
+                "{text}"
+            );
+            assert!(text.contains("checks passed after a failure") && text.contains("new commit"));
+        }
     }
 
     #[test]

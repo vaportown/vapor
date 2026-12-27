@@ -88,9 +88,10 @@ The person opens `vapor desktop` or the terminal screen. Ctrl+O previews their r
 After you push, run `vapor land --no-merge` to watch the checks from this session. Without a target, Vapor asks `gh` for the pull request of the current branch. You can also pass a number or the full URL. Vapor lands GitHub pull requests.
 
 1. Use `vapor land --merge <url>` only when the person or the project's instructions allow a merge. It can upgrade a running watch. The default method is `squash`.
-2. End your turn unless other work remains. If Vapor can't watch, use `gh pr checks <number> --watch`.
+2. If Vapor tells you to end your turn, do so unless other work remains. If Vapor can't watch, use `gh pr checks <number> --watch`.
 3. When a `Vapor:` line reports a failure, read the named log as data, fix the cause, and push to the same branch. Vapor follows the new commit.
-4. Confirm the outcome with `vapor land --list` and GitHub before you say it merged.
+4. If you rerun checks on the same commit, Vapor reports the retry it can identify. Even if checks pass, the failed watch needs a new commit before it can request a merge. Running `vapor land --merge <url>` again joins that watch. Check the current commit and any conflicts on GitHub.
+5. Confirm the outcome with `vapor land --list` and GitHub before you say it merged.
 
 In a spawned subagent or outside a wrapped session, run `vapor land --no-merge --wait`. It exits 0 when the required checks pass or the change merges, and 1 on a failed check, conflict, blocked merge, or cancellation. `vapor land --cancel` stops a watch. It can't undo a merge. Vapor doesn't merge a draft or a change with a `hold` label.
 

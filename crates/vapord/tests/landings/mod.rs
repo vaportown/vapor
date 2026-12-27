@@ -732,8 +732,7 @@ async fn a_failing_check_sends_one_message_and_a_new_commit_merges_once() {
     assert_eq!(world.inbox(&record).len(), 1);
     assert!(world.forge.merges().is_empty());
 
-    // A successful rerun on the same commit updates the session and list,
-    // without sending another message or requesting a merge.
+    // A successful rerun reports the blocked watch without requesting a merge.
     world.forge.head(SHA_A, Bucket::Pass);
     world.tick().await;
     let (status, body) = world.call("GET", "/v1/landings", None).await;
@@ -747,7 +746,8 @@ async fn a_failing_check_sends_one_message_and_a_new_commit_merges_once() {
     assert_eq!(listed["checks_total"], 1);
 
     assert!(world.forge.merges().is_empty());
-    assert_eq!(world.inbox(&record).len(), 1);
+    assert_eq!(world.inbox(&record).len(), 2);
+    assert!(world.inbox(&record)[1].text.contains("passed"));
 
     // A new head commit is watched again, and nothing merges while its check runs.
     world.forge.head(SHA_B, Bucket::Pending);
@@ -769,7 +769,7 @@ async fn a_failing_check_sends_one_message_and_a_new_commit_merges_once() {
     world.tick().await;
     world.tick().await;
     assert_eq!(world.forge.merges().len(), 1);
-    assert_eq!(world.inbox(&record).len(), 1);
+    assert_eq!(world.inbox(&record).len(), 2);
 
     // The forge merges it: one message, and the landing is over.
     world
@@ -778,9 +778,9 @@ async fn a_failing_check_sends_one_message_and_a_new_commit_merges_once() {
     world.tick().await;
     assert_eq!(world.phase(&record), (LandingPhase::Merged, String::new()));
     let rows = world.inbox(&record);
-    assert_eq!(rows.len(), 2);
-    assert_eq!(rows[1].id, format!("landing/{id}/merged"));
-    assert_eq!(rows[1].text, "Pull request vaportown/vapor#84 merged.");
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[2].id, format!("landing/{id}/merged"));
+    assert_eq!(rows[2].text, "Pull request vaportown/vapor#84 merged.");
     // The session asks only now. The failure on the first commit is no longer
     // true and is never typed: the merge is the one line.
     let (key, text) = world.claim("w1").await.unwrap();
@@ -791,6 +791,7 @@ async fn a_failing_check_sends_one_message_and_a_new_commit_merges_once() {
     assert_eq!(
         settled(&world.inbox(&record)),
         [
+            ("failed".to_owned(), Some("stale".to_owned())),
             ("failed".to_owned(), Some("stale".to_owned())),
             ("delivered".to_owned(), Some("sent".to_owned())),
         ]
@@ -803,7 +804,7 @@ async fn a_failing_check_sends_one_message_and_a_new_commit_merges_once() {
         reads,
         "a landing that is over is not read"
     );
-    assert_eq!(world.inbox(&record).len(), 2);
+    assert_eq!(world.inbox(&record).len(), 3);
     assert_eq!(world.forge.merges().len(), 1);
 
     let (_, list) = world.call("GET", "/v1/landings", None).await;
@@ -942,6 +943,50 @@ async fn a_landing_that_only_watches_and_a_draft_queue_no_merge() {
     world.forge.set(|a| a.pr.as_mut().unwrap().labels.clear());
     world.tick().await;
     assert_eq!(world.forge.merges(), [(REPO.into(), PR, SHA_A.into())]);
+}
+
+// [land.commit]
+#[tokio::test]
+async fn a_rerun_wakes_the_original_watcher_after_a_restart() {
+    let mut world = World::on_disk("rerun-wake").await;
+    let record = world.session("w1").await;
+    let id = world.land("w1").await;
+    world.forge.head(SHA_A, Bucket::Fail);
+    world.tick().await;
+    let (first, _) = world.claim("w1").await.unwrap();
+    world.settle("w1", &first, "sent").await;
+    world.forge.head(SHA_A, Bucket::Pending);
+    world.tick().await;
+    assert_eq!(world.claim("w1").await, None);
+    let now = world.now;
+    let mut world = world.restart().await;
+    world.now = now;
+    world.forge.head(SHA_A, Bucket::Fail);
+    world.tick().await;
+    let (again, text) = world.claim("w1").await.expect("rerun failed again");
+    assert!(
+        text.contains("failed") && text.contains("aaaaaaa"),
+        "{text}"
+    );
+    world.settle("w1", &again, "sent").await;
+    assert_eq!(world.land("w1").await, id);
+    world.forge.head(SHA_A, Bucket::Pass);
+    world.tick().await;
+    // The base branch changes before the session can read the result.
+    world
+        .forge
+        .set(|a| a.pr.as_mut().unwrap().conflicting = true);
+    world.tick().await;
+    let (key, text) = world.claim("w1").await.expect("rerun passed");
+    assert!(
+        text.contains("passed") && text.contains("conflict"),
+        "{text}"
+    );
+    world.settle("w1", &key, "sent").await;
+    world.tick().await;
+    assert_eq!(world.claim("w1").await, None);
+    assert_eq!(world.phase(&record).0, LandingPhase::Failed);
+    assert!(world.forge.merges().is_empty());
 }
 
 #[tokio::test]

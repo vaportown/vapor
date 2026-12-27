@@ -37,11 +37,11 @@ use axum::{
 use futures_util::{StreamExt, stream};
 use serde_json::Value;
 use vapor_core::landing::{
-    Bucket, CHECK_NAME_MAX, Check, CommitChecks, Effect, LandingNow, LandingState, Line, LineFate,
-    MERGE_QUEUE_WARNING, MESSAGE_SOURCE, NotifyKind, Observation, PrState, PrView, RECALL_LIMIT,
-    RERUN_INCOMPLETE, RERUN_PASSED, RERUN_PENDING, RETRY_SECS, ReviewBlock, facet, job_ref,
-    judge_lines, message_key, next_poll_secs, sanitize_check_name, split_message_key, step,
-    valid_repo, valid_sha,
+    Bucket, CHECK_NAME_MAX, Check, CommitChecks, Effect, FAILED_WATCH, LandingNow, LandingState,
+    Line, LineFate, MERGE_QUEUE_WARNING, MESSAGE_SOURCE, NotifyKind, Observation, PrState, PrView,
+    RECALL_LIMIT, RERUN_CONFLICT, RERUN_INCOMPLETE, RERUN_PASSED, RERUN_PENDING, RETRY_SECS,
+    ReviewBlock, facet, job_ref, judge_lines, message_key, next_poll_secs, sanitize_check_name,
+    split_message_key, step, valid_repo, valid_sha,
 };
 use vapor_proto::{
     LANDING_FACET, LandRequest, LandResponse, LandingPhase, LandingRecord, MergeMethod,
@@ -1629,7 +1629,7 @@ pub(crate) fn merged_head(
 
 /// Strips any trailing [`UNDELIVERED`] suffix appended when no live session was
 /// registered to receive an earlier message.
-fn base_detail(detail: &str) -> &str {
+pub(crate) fn base_detail(detail: &str) -> &str {
     detail
         .strip_suffix(UNDELIVERED)
         .map_or(detail, |prefix| prefix.strip_suffix("; ").unwrap_or(prefix))
@@ -1977,6 +1977,16 @@ pub fn message(kind: NotifyKind, state: &LandingState, log: Option<&Path>) -> St
     let phrases = Log::of(log).phrases(&state.repo, pr);
     fit(&labels, &phrases, |label, log| match kind {
         NotifyKind::Failed => failure_line(FailedOn::Watched, label, &check, sha, log),
+        NotifyKind::Rerun => {
+            let result = match base_detail(&state.detail) {
+                RERUN_CONFLICT => {
+                    "Checks passed on retry, but the branch has merge conflicts. Resolve the conflicts and push."
+                }
+                RERUN_PASSED => "Checks passed on retry. Verify the pull request on GitHub.",
+                _ => "Checks failed again. Inspect the latest jobs on GitHub.",
+            };
+            format!("Pull request {label} at commit {sha}. {result} {FAILED_WATCH}")
+        }
         NotifyKind::AdvisoryFailed => format!(
             "Pull request {label} merged, and the check {check} failed after the merge at commit {sha}. {log}"
         ),
@@ -2160,6 +2170,10 @@ pub(crate) fn plan_inbox(
                         texts.insert(at, text);
                         kept = (on == FailedOn::Merged).then_some(at);
                     }
+                }
+                (Some(Line::Rerun { .. }), _, Some(state)) => {
+                    // A conflict can appear or clear while the session is busy.
+                    texts.insert(at, message(NotifyKind::Rerun, state, None));
                 }
                 (Some(Line::MergeFailed { .. }), _, Some(state)) if state.timed_out() => {
                     texts.insert(at, merge_failed_again(state));
@@ -2415,6 +2429,7 @@ impl DaemonState {
         for (id, outcome) in db.landing_failed_lines(&row.id).map_err(store_error)? {
             let label = match notice_key(&id).and_then(|(_, key)| Line::parse(key)) {
                 Some(Line::Failed { .. }) => "Check failure message",
+                Some(Line::Rerun { .. }) => "Check rerun message",
                 Some(Line::MergeFailed { .. }) => "Merge failure message",
                 Some(Line::Conflicting { .. }) => "Merge-conflict message",
                 Some(Line::Merged) => "Merge message",
@@ -2965,7 +2980,7 @@ impl DaemonState {
                 RERUN_PENDING => summary.push_str(
                     "\nChecks are running again. Vapor waits for a new commit.",
                 ),
-                RERUN_PASSED => summary.push_str(&format!(
+                RERUN_PASSED | RERUN_CONFLICT => summary.push_str(&format!(
                     "\nThe {core_detail}. Vapor keeps the landing marked as failed until you push a new commit."
                 )),
                 RERUN_INCOMPLETE => summary.push_str(
@@ -4925,6 +4940,7 @@ mod tests {
             match kind {
                 NotifyKind::Merged => news(line),
                 NotifyKind::Failed
+                | NotifyKind::Rerun
                 | NotifyKind::AdvisoryFailed
                 | NotifyKind::NoChecks
                 | NotifyKind::MergeFailed
@@ -5039,6 +5055,7 @@ mod tests {
                     let again = |on| work(failure_again(&failed, &state, on).unwrap());
                     vec![
                         landing(NotifyKind::Failed),
+                        landing(NotifyKind::Rerun),
                         landing(NotifyKind::Merged),
                         landing(NotifyKind::AdvisoryFailed),
                         landing(NotifyKind::NoChecks),
