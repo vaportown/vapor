@@ -622,12 +622,15 @@ pub(crate) fn is_dialog_hint(line: &str) -> bool {
         return true;
     }
     hint_clauses(strip_box_frame(line)).any(|clause| {
-        let mut words = clause.split_whitespace();
+        // A key can be drawn as [Enter], (Return), or a boxed arrow.
+        // Keep the Enter glyphs when separating words from punctuation.
+        let mut words = clause
+            .split(|c: char| !c.is_alphanumeric() && !matches!(c, '⏎' | '↵'))
+            .filter(|word| !word.is_empty());
         while let Some(key) = words.next() {
             let mut rest = words.clone().peekable();
             rest.next_if(|word| word.eq_ignore_ascii_case("to"));
             let Some(verb) = rest.next() else { break };
-            let verb = verb.trim_end_matches(|c: char| !c.is_alphanumeric());
             if enter_answers(key, verb)
                 || (key.eq_ignore_ascii_case("esc") && verb.eq_ignore_ascii_case("cancel"))
             {
