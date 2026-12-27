@@ -147,7 +147,13 @@ fn catalog(root: &Path) -> Result<Vec<Check>, String> {
 
 fn digest(root: &Path, check: &Check) -> Result<String, String> {
     let mut hash = Sha256::new();
-    hash.update(b"vapor-field-check-v1\0");
+    // An older reader could accept an escaped spelling as a literal case.
+    // Refresh only pins whose meaning depends on TAP name escaping.
+    if check.runner == Runner::Node && check.cases.iter().any(|name| name.contains(['#', '\\'])) {
+        hash.update(b"vapor-field-check-node-tap-v2\0");
+    } else {
+        hash.update(b"vapor-field-check-v1\0");
+    }
     hash.update(serde_json::to_vec(check).map_err(|_| INVALID)?);
     for path in &check.tests {
         hash.update(Sha256::digest(read(root, path, 1024 * 1024)?));
@@ -759,6 +765,36 @@ pub fn exit_ok(action: &Action, report: &Report) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // [field.project]
+    #[test]
+    fn only_node_names_with_tap_escapes_need_a_new_pin() {
+        let mut check: Check =
+            serde_json::from_str::<Catalog>(include_str!("../../../.vapor/checks.json"))
+                .unwrap()
+                .checks
+                .remove(0);
+        let temp = tempfile::tempdir().unwrap();
+        check.tests = vec!["fixture".into()];
+        fs::write(temp.path().join("fixture"), "source").unwrap();
+        for (runner, case, unchanged) in [
+            (Runner::Node, "abc", true),
+            (Runner::Rust, r"issue \#42", true),
+            (Runner::Node, "issue #42", false),
+            (Runner::Node, r"a\b", false),
+        ] {
+            check.runner = runner;
+            check.cases = vec![case.into()];
+            let mut old = Sha256::new();
+            old.update(b"vapor-field-check-v1\0");
+            old.update(serde_json::to_vec(&check).unwrap());
+            old.update(Sha256::digest(b"source"));
+            assert_eq!(
+                digest(temp.path(), &check).unwrap() == format!("{:x}", old.finalize()),
+                unchanged
+            );
+        }
+    }
 
     // [field.project]
     #[test]
