@@ -1156,23 +1156,68 @@ async fn title(bed: &Bed, session: &str) -> String {
 
 const THIRD: &str = "01a29d31-8d00-7000-8000-000000000003";
 
+// [sessions.chapters]
+#[tokio::test(start_paused = true)]
+async fn opencode_can_send_a_shortened_request_as_its_only_draft() {
+    let bed = Bed::new().await;
+    let mut row = started("hand", "claude", OTHER);
+    row.account_id = Some(AccountId(crate::home::models::OPENCODE.into()));
+    bed.put(row);
+    let request = "Please compare retry policies across mobile uploads and desktop uploads";
+    let draft = vapor_core::naming::title_from_intent(request).unwrap();
+    assert!(draft.ends_with('…'));
+    bed.state.emit_event(PoolEvent::SessionTitle {
+        session_id: SessionId("hand".into()),
+        title: draft.clone(),
+    });
+    assert_eq!(title(&bed, "hand").await, draft);
+}
+
+// [sessions.chapters]
+#[tokio::test]
+async fn a_late_first_request_cannot_name_the_next_conversation() {
+    let bed = Bed::new().await;
+    let source = crate::trail::trail_session_id("claude", OTHER).unwrap();
+    bed.put(started("hand", "claude", OTHER));
+    bed.asks_codex(TALK, "A different conversation");
+    bed.put(started("hand", "codex", TALK));
+    let reader = bed.state.clone();
+    let prior = source.clone();
+    let read = crate::blocking::run(move || first_request(&reader, "hand", &prior));
+    assert_eq!(read.await.unwrap(), None);
+    let old = TitleFrom::Request(&source);
+    assert!(
+        !bed.state
+            .retitle_from("hand", "api", "Old request".into(), Some(old))
+            .await
+    );
+    assert_eq!(bed.state.get_task("hand").unwrap().title, "api");
+}
+
 #[tokio::test(start_paused = true)]
 async fn the_first_request_names_a_session_that_a_person_started() {
     let bed = Bed::new().await;
     let asked = "@src/up.rs fails with sk-ant-api03-abcdefgh why\nAnd write a test";
     bed.asks(OTHER, asked);
     bed.asks(OTHER, "Now something else");
-    bed.asks_codex(TALK, "Explain the upload test");
     starts(&bed, "b", "claude", OTHER).await;
     starts(&bed, "c", "codex", TALK).await;
+    // A record written just after the activity report gets a title within a second.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    bed.asks_codex(TALK, "Could you please explain the upload test?");
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    assert_eq!(
+        bed.state.get_task("c").unwrap().title,
+        "Explain the upload test"
+    );
     let named = title(&bed, "b").await;
     assert_eq!(named, "up.rs fails with [REDACTED] why");
     assert_eq!(title(&bed, "c").await, "Explain the upload test");
 
-    // The client writes the request a moment after it begins to work.
+    // A slow client may take longer than the first retries, with no new activity.
     starts(&bed, "late", "claude", THIRD).await;
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    bed.asks(THIRD, "Rename the column");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    bed.asks(THIRD, "I want to rename the column");
     assert_eq!(title(&bed, "late").await, "Rename the column");
 }
 
@@ -1221,6 +1266,10 @@ async fn a_better_name_replaces_the_first_request_and_a_persons_name_stays() {
     mine.facets.insert(NAMED.into(), true.into());
     bed.put(mine);
     turns(&bed, "mine", TaskState::Working).await;
+    bed.state.emit_event(PoolEvent::SessionTitle {
+        session_id: SessionId("mine".into()),
+        title: "A late window title".into(),
+    });
     for session in ["b", "c"] {
         starts(&bed, session, "claude", OTHER).await;
     }
@@ -1236,7 +1285,10 @@ async fn a_better_name_replaces_the_first_request_and_a_persons_name_stays() {
     }
     let source = crate::trail::trail_session_id("claude", OTHER).unwrap();
     for (session, old) in [("b", "Fix the upload"), ("c", "Look at this")] {
-        let from = Some(TitleFrom::Chapter(&source));
+        let from = Some(TitleFrom::Chapter {
+            source: &source,
+            first: 1,
+        });
         let chapter = "The upload race".to_owned();
         assert!(bed.state.retitle_from(session, old, chapter, from).await);
     }

@@ -86,7 +86,7 @@ impl VaporStore {
         marks: &[HarnessQuotaMark],
         prune_now_secs: u64,
     ) -> Result<Vec<HarnessQuotaMark>, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.lock();
         let mut added = Vec::new();
         for mark in marks {
             // One reset per pair of readings: a restart that finds it again compares
@@ -142,6 +142,7 @@ impl VaporStore {
                 &[SqlVal::from(prune_before)],
             );
         }
+        self.record_commit();
         Ok(added)
     }
 
@@ -153,20 +154,21 @@ impl VaporStore {
         account_id: Option<&AccountId>,
         since_secs: u64,
     ) -> Result<Vec<HarnessQuotaMark>, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let rows = guard.conn.query(
-            &format!(
-                "SELECT {COLUMNS} FROM harness_quota_history
-                 WHERE observed_at_secs >= ?1 AND (?2 IS NULL OR account_id = ?2)
-                 ORDER BY observed_at_secs DESC, id DESC
-                 LIMIT ?3"
-            ),
-            &[
-                SqlVal::from(since_secs),
-                SqlVal::from(account_id.map(|a| a.0.clone())),
-                SqlVal::from(MAX_QUOTA_MARKS_PER_QUERY as i64),
-            ],
-        )?;
+        let rows = self.read(|conn| {
+            conn.query(
+                &format!(
+                    "SELECT {COLUMNS} FROM harness_quota_history
+                     WHERE observed_at_secs >= ?1 AND (?2 IS NULL OR account_id = ?2)
+                     ORDER BY observed_at_secs DESC, id DESC
+                     LIMIT ?3"
+                ),
+                &[
+                    SqlVal::from(since_secs),
+                    SqlVal::from(account_id.map(|a| a.0.clone())),
+                    SqlVal::from(MAX_QUOTA_MARKS_PER_QUERY as i64),
+                ],
+            )
+        })?;
         let mut marks: Vec<HarnessQuotaMark> = rows.iter().filter_map(row_to_mark).collect();
         marks.reverse();
         Ok(marks)

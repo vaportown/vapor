@@ -36,6 +36,7 @@ pub(super) fn suggestions(
             entries: Vec::new(),
             more: false,
             sources: Default::default(),
+            request_impact: Vec::new(),
         });
     }
     let mut hits = Vec::new();
@@ -110,6 +111,14 @@ pub(super) fn suggestions(
         }
     }
     Ok(FieldPage {
+        request_impact: super::request_impact(
+            db,
+            project,
+            &entries
+                .iter()
+                .map(|e| e.draft.topic.as_str())
+                .collect::<Vec<_>>(),
+        )?,
         entries,
         more: false,
         sources: Default::default(),

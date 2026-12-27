@@ -1,0 +1,242 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+use vapor_vt::{ClientDialog, ProviderKind, VtScreen, client_dialog_lines};
+
+#[test]
+fn multiple_and_async_questions_are_not_permissions() {
+    for panel in [
+        "Question 1/2 (2 unanswered)\nPick one.\n› 1. Desktop\n  2. Phone\ntab to add notes | enter to submit answer | ←/→ to navigate questions | esc to interrupt",
+        "2 of 2\nSecond\n› 1. Other\n  2. Other (write an answer)\nenter submit   ⌃] skip   ⇧→ prev question",
+        "Question 1/1 (1 unanswered)\nWhat name?\n› Type your answer (optional)\nenter to submit answer | esc to interrupt",
+    ] {
+        let mut screen = VtScreen::new(24, 120, 0);
+        screen.feed(panel.replace('\n', "\r\n").as_bytes());
+        assert_eq!(
+            client_dialog_lines(ProviderKind::Codex, &screen.visible_lines()),
+            Some(ClientDialog::Question),
+            "{panel}"
+        );
+    }
+}
+
+use vapor_vt::question::{Control, Kind, read_question};
+
+fn read(panel: &str) -> Option<vapor_vt::question::Question> {
+    read_question(
+        ProviderKind::Codex,
+        &panel.lines().map(String::from).collect::<Vec<_>>(),
+    )
+}
+const TARGET: &str = "Question 1/1 (1 unanswered)\nWhich target?\n› 1. Desktop\n  2. Phone\ntab to add notes | enter to submit answer | esc to interrupt";
+
+#[test]
+fn only_a_known_queue_length_can_confirm_an_answer() {
+    let last = "What date?\n\nType your answer\n\nenter submit   ⌃] skip   ⇧→ main prompt";
+    let clipped = format!("{last}   ⇧← next question");
+    assert_eq!(read(last).unwrap().pending, Some(1));
+    assert_eq!(read(&clipped).unwrap().pending, None);
+    assert_eq!(
+        read(&format!("1 of 3\n{clipped}")).unwrap().pending,
+        Some(3)
+    );
+    assert_eq!(read(TARGET).unwrap().pending, None);
+}
+
+#[test]
+fn original_is_scoped_and_bindings_are_separate() {
+    let panel = read(&format!("private history\n\n{TARGET}")).unwrap();
+    assert_eq!(panel.kind, Kind::Request);
+    assert!(!panel.original.contains("history"));
+    assert!(
+        panel.control
+            == Control::Choices {
+                labels: vec!["Desktop".into(), "Phone".into()],
+                selected: 1
+            }
+    );
+    assert!(read(&TARGET.replace("enter to", "f9 to")).unwrap().control == Control::Preview);
+    assert!(
+        read(&TARGET.replace("2. Phone", "4. Phone"))
+            .unwrap()
+            .control
+            == Control::Preview
+    );
+    assert!(read(&format!("{TARGET}\n› Continue")).is_none());
+    assert!(read(&TARGET.replace("1/1", "0/1")).is_none());
+    assert!(read(&TARGET.replace("Phone", "Ph\u{202e}one")).is_none());
+}
+
+#[test]
+fn real_claude_ask_has_labels_and_descriptions_but_exit_plan_has_no_keys() {
+    let mut screen = VtScreen::new(40, 120, 0);
+    screen.feed(include_bytes!(
+        "fixtures/claude-ask-user-question-120x40.raw"
+    ));
+    let p = read_question(
+        ProviderKind::ClaudeCode,
+        &vapor_vt::client_rows(ProviderKind::ClaudeCode, &screen),
+    )
+    .unwrap();
+    assert!(p.original.contains("You prefer tea."));
+    assert!(!p.original.contains("AskUserQuestion"));
+    assert!(
+        matches!(p.control,Control::Choices{labels,..} if labels.starts_with(&["Tea".into(),"Coffee".into()]))
+    );
+    let mut screen = VtScreen::new(40, 120, 0);
+    screen.feed(include_bytes!(
+        "fixtures/claude-exit-plan-question-120x40.raw"
+    ));
+    assert!(read_question(ProviderKind::ClaudeCode, &screen.visible_lines()).is_none());
+}
+
+#[test]
+fn collapsed_queue_preserves_count_but_has_no_answers() {
+    let text = "• Working (4s · esc to interrupt)\n• Queued follow-up inputs\n  ? 12 questions\n    ⇧← to answer\n\n› Ask Codex to do anything\n\n  GPT-6.3-Astra persistent · ~";
+    let panel = read(text).unwrap();
+    assert!(panel.original.contains("12 questions"));
+    assert!(panel.control == Control::Reveal);
+    assert!(read(&text.replace("12 questions", "2 question")).is_none());
+}
+
+proptest::proptest! {
+    #[test]
+    fn a_free_text_draft_cannot_supply_choices(n in 1..=99u8, value in "[a-zA-Z 0-9]{1,80}") {
+        let editor = format!("Question 1/1 (1 unanswered)\nWhich one?\n› {n}. {value}\nenter to submit answer | esc to interrupt");
+        proptest::prop_assert!(read(&editor).is_none());
+    }
+
+    #[test]
+    fn input_split_does_not_change_a_question(lead in proptest::collection::vec(proptest::prelude::any::<u8>(),0..200),chunk in 1usize..80){
+        let mut bytes=lead;
+        bytes.extend_from_slice(TARGET.replace('\n',"\r\n").as_bytes());
+        let render=|size|{
+            let mut screen=VtScreen::new(40,80,0);
+            for piece in bytes.chunks(size){screen.feed(piece)}
+            read_question(ProviderKind::Codex,&screen.visible_lines())
+        };
+        proptest::prop_assert!(render(chunk)==render(bytes.len()));
+    }
+}
+
+#[test]
+fn previews_do_not_join_a_draft_with_earlier_terminal_output() {
+    let layout = "1. private history\n› ignored editor\n\nChoose a version.\n\n› 1. Alpha\n  2. Other\nenter submit  ⌃] skip  ⇧→ main prompt";
+    let p = read(layout).unwrap();
+    assert!(!p.original.contains("private history"));
+    assert!(matches!(p.control, Control::Choices { .. }));
+    let draft = read(
+        &layout
+            .replace("  2. Other", "› 2. personal answer")
+            .replace("› 1.", "  1."),
+    )
+    .unwrap();
+    assert!(draft.control == Control::Preview);
+    assert!(!draft.original.contains("personal answer"));
+    let text=read("2 of 2\nChoose a version.\n› 1. Alpha\n  2. Other\nenter submit ⌃] skip option 1/4 ⇧→ main prompt").unwrap();
+    assert!(text.control == Control::Preview);
+}
+
+#[test]
+fn a_timer_tick_keeps_the_question_but_a_new_control_invalidates_it() {
+    let text = TARGET.replace("(1 unanswered)", "(1 unanswered) · auto-resolves in 1m 20s");
+    let first = read(&text).unwrap();
+    assert!(read(&text.replace("20s", "19s")).unwrap() == first);
+    assert!(read(&text.replace("20s", "19s allow")).is_none());
+    assert!(read(&text.replace("enter to", "f9 to")).unwrap() != first);
+    let wrapped = TARGET.replace("(1 unanswered)", "(1 unans\nwered)");
+    assert!(read(&wrapped).is_some());
+}
+
+#[test]
+fn only_the_visible_cursors_own_binding_can_be_offered() {
+    let list = "Question 1/1 (1 unanswered)\nChoose a color.\n  2. Red\n› 3. Blue\noption 3/4 | tab to add notes | enter to submit answer | esc to interrupt";
+    let async_list =
+        "Second\n\n› 2. Blue\n     and green\nenter submit ⌃] skip\noption 2/3 ⇧→ main prompt";
+    let notes = TARGET.replace(
+        "tab to add notes | enter to submit answer | esc to interrupt",
+        "› Add notes\ntab or esc to clear notes | enter to submit answer",
+    );
+    let mapped = "Question 1/1 (1 unanswered)\nWhich color?\n› Type your answer (optional)\n⌃j to submit answer | esc to interrupt";
+    for panel in [list, async_list, &notes, mapped] {
+        let q = read(panel).unwrap();
+        assert!(q.control != Control::Preview, "{}", q.original);
+    }
+    assert!(read(async_list).unwrap().original.contains("Blue"));
+    assert!(read(&list.replace("3/4", "1/4")).unwrap().control == Control::Preview);
+    assert!(read(&list.replace("2. Red", "1. Red")).unwrap().control == Control::Preview);
+    assert!(read(&mapped.replace("⌃j", "⌃c")).unwrap().control == Control::Preview);
+    assert!(read(&notes.replace("Add notes", "private note")).is_none());
+}
+
+#[test]
+fn numbered_drafts_are_never_options_or_part_of_the_preview() {
+    let editor = "Question 1/1 (1 unanswered)\nWhich target?\n› 1. private draft\nenter to submit answer | esc to interrupt";
+    let notes = "Question 1/1 (1 unanswered)\nWhich target?\n  1. Desktop\n  2. Phone\n› 3. private draft\ntab or esc to clear notes | enter to submit answer";
+    let inline = "Question 1/1 (1 unanswered)\nWhich target?\n› 1. Desktop\n  2. Phone\n  3. private draft\ntab or esc to clear notes | enter to submit answer";
+    for example in [
+        editor,
+        notes,
+        inline,
+        &editor.replace(
+            "1. private draft",
+            "Type your answer (optional)\nprivate draft",
+        ),
+        &inline.replace("3. private draft", "› Add notes\nprivate draft"),
+    ] {
+        assert!(read(example).is_none(), "a draft became a question");
+    }
+}
+
+#[test]
+fn an_async_preview_keeps_history_and_numbered_continuations_private() {
+    let panel=read("1 of 2\nprivate previous conversation\n\nSecond\n\n› 1. Yes\n  2. Other\nenter submit ⌃] skip ⇧→ main prompt").unwrap();
+    assert!(!panel.original.contains("private"));
+    assert!(panel.original.starts_with("Second"));
+    for tail in [
+        "    3. even more",
+        "    3. Other",
+        "    3. Other (write an answer)",
+    ] {
+        let panel=read(&format!("2 of 2\nSecond\n\n  1. Yes\n› 2. private draft\n{tail}\nenter submit ⌃] skip ⇧→ prev question")).unwrap();
+        assert!(panel.control == Control::Preview);
+        assert!(!panel.original.contains("private"));
+        assert!(!panel.body.contains("private"));
+        assert!(panel.original.contains("Second"));
+    }
+}
+
+#[test]
+fn narrow_hints_retain_their_choice_or_editor_context() {
+    let options = TARGET.replace(" | ", "\n");
+    assert!(matches!(
+        read(&options).map(|q| q.control),
+        Some(Control::Choices { .. })
+    ));
+    let notes = options.replace(
+        "tab to add notes\nenter to submit answer\nesc to interrupt",
+        "› Add notes\ntab or esc to clear notes\nenter to submit answer",
+    );
+    assert!(matches!(
+        read(&notes).map(|q| q.control),
+        Some(Control::Notes { .. })
+    ));
+    assert!(read(&notes.replace("› Add notes", "› 1. private draft")).is_none());
+}
+
+#[test]
+fn an_async_placeholder_with_a_continuation_is_private() {
+    for marker in [
+        "  1. Yes\n› 2. Other",
+        "  1. Yes\n› 2. Other (write an answer)",
+        "Type your answer",
+    ] {
+        let text = format!(
+            "2 of 2\nSecond\n\n{marker}\n     private continuation\nenter submit ⌃] skip ⇧→ prev question"
+        );
+        let Some(q) = read(&text) else { continue };
+        assert!(!q.original.contains("private"));
+        assert!(!q.body.contains("private"));
+        assert!(q.control == Control::Preview);
+    }
+}

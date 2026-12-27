@@ -9,6 +9,8 @@ vapor mission create "Check the tutorial examples and report failures." --json
 
 Use the returned `id` with `vapor mission show` to check progress. If the reply is lost, repeat the command from the same session. Vapor returns the same mission for the same brief, folder, and key. To start a separate copy, add `--key second`. Use `--folder PATH` to choose another folder or `-` to read a brief from standard input.
 
+You can [track a review in a single session](work.md) with Vapor 0.8.14. Start a mission when you need a manager to choose the next step after you leave. Creating the mission leaves the request with its session until you [transfer it](work.md#change-who-follows-up).
+
 The log records which session started the mission. You and its own chat can change it. The session that started it cannot change its settings, and mission workers and chats cannot start another mission. The chat and manager read the full brief, so keep credentials out of it. Vapor rejects an agent's brief if it detects a possible secret.
 
 Ask your agent to “Start a mission in this project to check the tutorial examples and report failures. Give me the mission ID.”
@@ -98,6 +100,14 @@ Pausing stops new starts. Check the log for work already in progress. Archive a 
 The heading of the list counts the archived missions. Select that number to see them. After you archive the last mission, the heading stays on the screen for seven days. Press Enter on an archived mission to read its chat while the mission stays paused, or press → and choose **Resume** to start work again.
 
 ## Require a passing test before a mission finishes
+
+If the tests pass and the mission stays open, look for unfinished requests. From your terminal, replace `ID` with the mission ID from `vapor mission list`.
+
+```sh
+vapor work --mission ID
+```
+
+A mission can’t finish while it has an open request. Inspect each blocker with `vapor work show` followed by the request number. [Resolve or transfer the request](work.md) before moving the mission to another folder. A check required for one request travels with it. A requirement set on the mission stays with the mission.
 
 A worker says the fix is ready, but the branch changed after the tests ran. Add `--require-checks` to keep the mission open until [Vapor Field](field.md) has a passing result for the current commit. Add `--until-done` if you also want Vapor to stop the mission and notify you when the manager finds the brief met and workers finish.
 

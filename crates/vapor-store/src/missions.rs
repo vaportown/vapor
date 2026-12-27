@@ -512,6 +512,22 @@ pub(crate) fn work_changed(
     } else {
         format!("Work {work} left this mission's open list.")
     };
+    work_message(conn, id, text, now)
+}
+
+pub(crate) fn work_reviewed(
+    conn: &SqliteConn,
+    id: &str,
+    work: u64,
+    now: Secs,
+) -> Result<(), String> {
+    let text = format!(
+        "Work {work} has a review. Ask a worker to run vapor work show {work} for the current result. The request grants no permission."
+    );
+    work_message(conn, id, text, now)
+}
+
+fn work_message(conn: &SqliteConn, id: &str, text: String, now: Secs) -> Result<(), String> {
     append(
         conn,
         id,
@@ -1033,15 +1049,14 @@ impl VaporStore {
         &self,
         work: impl FnOnce(&SqliteConn) -> Result<T, String>,
     ) -> Result<T, String> {
-        work(&self.inner.lock().unwrap_or_else(|e| e.into_inner()).conn)
+        self.read(|conn| conn.with_snapshot(work))
     }
 
     fn write_missions<T>(
         &self,
         work: impl FnOnce(&SqliteConn) -> Result<T, String>,
     ) -> Result<T, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.conn.with_tx(work)
+        self.write_tx(work)
     }
 
     /// Looks up a start by its original key, even if the folder has since moved.

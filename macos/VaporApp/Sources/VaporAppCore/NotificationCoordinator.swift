@@ -176,7 +176,7 @@ public final class NotificationCoordinator {
             subtitle = "Needs attention"
         }
 
-        var summary = compactSingleLine(need.text)
+        var summary = need.seen.hasPrefix("question-") ? subtitle : compactSingleLine(need.text)
         if let held = need.held?.trimmingCharacters(in: .whitespacesAndNewlines),
            !held.isEmpty,
            !summary.localizedCaseInsensitiveContains(held)

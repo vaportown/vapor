@@ -23,9 +23,10 @@ Share decisions and reserve files with other agents on this computer.
   vapor-field --as NAME work TOPIC TEXT --file PATH
   vapor-field --as NAME done NUMBER
   vapor-field checks [ID] [--file PATH] [--history | --review]
-  vapor-field --as NAME replay ID [--json] -- COMMAND
+  vapor-field --as NAME replay ID [--diagnostic] [--json] -- COMMAND
 
 Review the tests before running the command. Standalone results are advisory.
+Use --diagnostic to run the tests without replacing the shared result.
 
   vapor-field --as ada decide retries \"When should uploads retry? Wait for the lock.\"
   vapor-field ask \"When should uploads retry?\"
@@ -37,11 +38,11 @@ With find or no subcommand, use --file, --topic, --source, --session local:NAME,
 --kind decision|note|work, --since, --until, --history, and --page N.
 Add --json to any command.
 Use UTC dates or RFC 3339 times. --until shows the board before that time.
-Use --history for replaced decisions and past work. Use an HTTPS source without a query.
+Use --history for replaced decisions and past reservations. Use an HTTPS source without a query.
 A replacement needs the number of the current decision on its topic.
 
 Worktrees share one board. Use paths from the project root. Each folder outside
-Git has its own board. Work reserves one file for an hour or until done.
+Git has its own board. The work command reserves one file for an hour or until done.
 Run vapor field in Vapor to search and cite chapters from sessions.";
 
 fn run(args: &[String]) -> Result<(String, bool), String> {
@@ -72,10 +73,7 @@ fn run(args: &[String]) -> Result<(String, bool), String> {
     if let Some(opts) =
         verification::options(args).map_err(|e| e.replace("vapor field", "vapor-field"))?
     {
-        let read = matches!(
-            opts.action,
-            vapor_proto::verification::Action::Inspect { .. }
-        );
+        let read = !opts.is_replay();
         let author = match (read, name) {
             (true, None) => None,
             (false, Some(n))
@@ -92,15 +90,20 @@ fn run(args: &[String]) -> Result<(String, bool), String> {
             .ok_or("Open the project folder.")?;
         let db = VaporStore::field_open(&default_vapor_db_path(&home))?;
         let send = |action| verification::answer(&db, &folder, author.as_deref(), action);
-        let mut report = send(opts.action.clone())?;
-        if let Some(finish) = verification::replay(&folder, &opts.action, &report)? {
-            report = send(finish)?;
-        }
         let cli = format!("vapor-field --as {}", name.unwrap_or("NAME"));
-        return Ok((
-            verification::display(&report, &opts, &cli)?,
-            verification::exit_ok(&opts.action, &report),
-        ));
+        let preview = send(opts.inspect())?;
+        return match opts.plan(&folder, &preview, &cli)? {
+            verification::Plan::Show(text, ok) => Ok((text, ok)),
+            verification::Plan::Record(begin) => {
+                let started = send(begin.clone())?;
+                let finish = verification::replay(&folder, &begin, &started)?;
+                let report = send(finish)?;
+                Ok((
+                    verification::display(&report, &opts, &cli)?,
+                    verification::exit_ok(&begin, &report),
+                ))
+            }
+        };
     }
     let (action, json) = parse(args).map_err(|e| e.replace("vapor field", "vapor-field"))?;
     let (page, suggest) = match &action {

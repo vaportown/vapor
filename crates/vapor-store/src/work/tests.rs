@@ -565,6 +565,209 @@ fn a_returning_commit_remembers_its_authors_beyond_the_history_page() {
     propose(next.revision, "person", "a", "peer").unwrap();
 }
 
+// [work.request] Same keys are useful across projects. A reviewer can only
+// discover assigned work through review access, never by probing owner topics.
+#[test]
+fn project_search_finds_closed_work_and_counts_delays_once() {
+    let db = VaporStore::open_in_memory("here").unwrap();
+    let other = Subject::Session("other".into());
+    let first = start(&db);
+    finish(&db, &first, None).unwrap();
+    let next = db
+        .work_start(&other, PROJECT, "a", TITLE, "Plan", 14, "/app")
+        .unwrap();
+    db.work_start(
+        &other,
+        "git:/another",
+        "b",
+        TITLE,
+        "Inspect",
+        10,
+        "/another",
+    )
+    .unwrap();
+    let reviewed = target(&db, &next, None);
+    let lookup = |owner, before| db.work_find(PROJECT, owner, "a", before, None).unwrap();
+    assert_eq!(lookup(None, None).len(), 2);
+    assert_eq!(
+        lookup(None, Some(next.id))[0].result.as_deref(),
+        Some("Shipped")
+    );
+    assert_eq!(lookup(Some(&other), None), vec![reviewed]);
+    assert!(lookup(Some(&Subject::Session("peer".into())), None).is_empty());
+    assert!(
+        db.work_find("git:/another", None, "a", None, None)
+            .unwrap()
+            .is_empty()
+    );
+    let flow = db.work_flow(PROJECT, None, 30, 7).unwrap();
+    assert_eq!(
+        (
+            flow.finished,
+            flow.open,
+            flow.waiting_review,
+            flow.oldest_seconds
+        ),
+        (1, 1, 1, 16)
+    );
+    assert_eq!(flow.mean_finish_seconds, Some(10));
+    let later = db.work_flow(PROJECT, None, 100000, 1).unwrap();
+    assert_eq!(
+        (later.finished, later.mean_finish_seconds, later.open),
+        (0, None, 1)
+    );
+    assert!(db.work_flow(PROJECT, None, 30, 0).is_err());
+}
+
+// [work.request] An older client cannot remove a goal or treat a passing
+// check as a confirmed merge. Both commits survive after the landing moves on.
+#[test]
+fn a_confirmed_merge_has_two_commit_identities() {
+    use crate::landings::{LandingSave, NewLanding};
+    let db = VaporStore::open_in_memory("here").unwrap();
+    let start =
+        |goal| db.work_start_until(&session(), PROJECT, "a", TITLE, "Inspect", 10, "/app", goal);
+    let work = start(Some(Goal::Merged)).unwrap();
+    assert!(start(None).is_err());
+    assert!(
+        db.lock()
+            .conn
+            .execute_cached(
+                "UPDATE work_records SET state=json_remove(state,'$.until')",
+                &[]
+            )
+            .is_err()
+    );
+    let url = "https://example.test/org/app/pull/1";
+    let work = target(&db, &work, Some(url));
+    let head = "a".repeat(40);
+    let merged = "b".repeat(40);
+    db.landing_register(
+        &NewLanding {
+            id: "tracked",
+            host: "here",
+            repo: "org/app",
+            pr: 1,
+            url,
+            merge: false,
+            merge_method: "squash",
+            upgrade_merge: false,
+            preserve_merge: true,
+            phase: "checking",
+            state_json: "{}",
+            session: None,
+        },
+        10,
+    )
+    .unwrap();
+    let save = |phase, observed: Option<&str>, result: Option<&str>| {
+        let state = serde_json::json!({"url":url,"repo":"org/app","pr":1,"phase":phase,"head_sha":head,"required_ready":true,"merged_head":observed,"merge_commit":result});
+        assert!(
+            db.landing_save(
+                &LandingSave {
+                    id: "tracked",
+                    phase,
+                    head_sha: Some(&head),
+                    merge_sha: None,
+                    state_json: &state.to_string(),
+                    next_poll: Some(55)
+                },
+                15
+            )
+            .unwrap()
+        );
+    };
+    let assert_overview = |blocked| {
+        let overview = db.work_overview().unwrap();
+        let [(record, conditions)] = overview.as_slice() else {
+            panic!("expected one open request")
+        };
+        assert_eq!(conditions, &db.work_conditions(record));
+        assert_eq!(conditions.landing_error.is_some(), blocked);
+    };
+    for phase in ["checking", "merging"] {
+        save(phase, None, None);
+        assert_overview(true);
+        db.work_landing_goal(url, &head, false).unwrap();
+        assert!(finish(&db, &work, None).is_err());
+    }
+    save("merged", Some(&head), None);
+    assert_overview(true);
+    assert!(finish(&db, &work, None).is_err());
+    save("merged", Some(&merged), Some(&merged));
+    assert_overview(true);
+    assert!(finish(&db, &work, None).is_err());
+    save("merged", Some(&head), Some(&merged));
+    assert_overview(false);
+    let completed = finish(&db, &work, None).unwrap();
+    for reference in [url, &head, &merged] {
+        assert_eq!(
+            db.work_find(PROJECT, None, reference, None, None).unwrap(),
+            std::slice::from_ref(&completed)
+        );
+        assert!(
+            db.work_find(PROJECT, None, reference, None, Some("peer"))
+                .unwrap()
+                .is_empty()
+        );
+    }
+    assert_eq!(completed.merge_commit, Some(merged));
+    assert_eq!(completed.target.unwrap().head, head);
+}
+
+// [work.request] A private reviewer match can't consume a place on a page.
+#[test]
+fn project_search_filters_review_assignments_before_paging() {
+    let db = VaporStore::open_in_memory("here").unwrap();
+    let owner = Subject::Session("author".into());
+    for i in 1..=33 {
+        let row = db
+            .work_start(
+                &owner,
+                PROJECT,
+                &format!("case-{i}"),
+                TITLE,
+                "Inspect",
+                10,
+                "/app",
+            )
+            .unwrap();
+        let pin = vapor_proto::verification::Requirement {
+            id: "replay".into(),
+            digest: "c".repeat(64),
+        };
+        let row = db
+            .work_change(
+                row.id,
+                row.revision,
+                "person",
+                &Edit::Require {
+                    checks: vec![pin.id.clone()],
+                },
+                11,
+                None,
+                None,
+                |r| {
+                    r.checks.push(pin);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        if i == 33 {
+            target(&db, &row, None);
+        }
+    }
+    let page = db
+        .work_find(PROJECT, Some(&owner), "replay", None, Some("peer"))
+        .unwrap();
+    assert_eq!(page.len(), 32);
+    assert_eq!((page[0].id, page[31].id), (32, 1));
+    let person = db
+        .work_find(PROJECT, Some(&owner), "replay", None, None)
+        .unwrap();
+    assert_eq!((person[0].id, person[31].id), (33, 2));
+}
+
 fn seed_overview(db: &VaporStore, count: usize) {
     let mut work = start(db);
     let conn = &db.lock().conn;
@@ -613,7 +816,30 @@ fn seed_overview(db: &VaporStore, count: usize) {
     }
 }
 
-// [work.request]
+fn seed_replays(db: &VaporStore) {
+    let conn = &db.lock().conn;
+    let digest = "d".repeat(64);
+    let pins = serde_json::json!([{"id":"topic1","digest":digest},{"id":"other","digest":digest}]);
+    conn.execute(
+        "UPDATE work_records SET state=json_set(state,'$.checks',json(?1))",
+        &[pins.to_string().into()],
+    )
+    .unwrap();
+    // Include a check with no decision and a newer attempt in a different project.
+    for (project, topic, decision, clean) in [
+        (PROJECT, "topic1", 1_i64, true),
+        (PROJECT, "other", 0, true),
+        ("elsewhere", "other", 0, false),
+    ] {
+        conn.execute(
+            "INSERT INTO field_attempts(project,topic,decision,revision,digest,clean,started,finished,outcome,worktree)
+             VALUES(?1,?2,nullif(?3,0),?4,?5,?6,1,2,'passed','/app')",
+            &[project.into(), topic.into(), decision.into(), "a".repeat(40).into(), digest.as_str().into(), clean.into()],
+        ).unwrap();
+    }
+}
+
+// [work.request] [field.project]
 #[test]
 fn work_overview_reads_a_bounded_number_of_statements() {
     use crate::sqlite_ffi::QUERY_COUNT;
@@ -630,7 +856,43 @@ fn work_overview_reads_a_bounded_number_of_statements() {
                 .all(|(_, c)| *c == WorkConditions::default())
         );
         assert!(reads <= 3, "{n} records used {reads} reads");
+        seed_replays(&db);
+        QUERY_COUNT.set(0);
+        let overview = db.work_overview().unwrap();
+        let reads = QUERY_COUNT.get();
+        assert_eq!(overview.len(), n);
+        assert!(overview.iter().all(|(_, c)| c.evidence == Some(Ok(()))));
+        assert!(
+            reads <= 4,
+            "{n} records with replay checks used {reads} reads"
+        );
     }
+}
+
+// [work.request] [field.project]
+#[test]
+fn overview_uses_the_latest_start_and_first_failing_pin_for_each_head() {
+    let db = VaporStore::open_in_memory("here").unwrap();
+    seed_overview(&db, 2);
+    seed_replays(&db);
+    let reason = |id: usize| {
+        let overview = db.work_overview().unwrap();
+        let (work, checks) = &overview[id];
+        assert_eq!(checks.evidence, Some(db.work_evidence_hint(work)));
+        checks.evidence.clone().unwrap().unwrap_err()
+    };
+    db.lock().conn.exec_batch(
+        "UPDATE work_records SET state=json_set(state,'$.target.head','different') WHERE id=1;
+         INSERT INTO field_attempts(project,topic,decision,revision,digest,clean,started,worktree)
+           SELECT project,topic,decision,revision,digest,clean,3,worktree FROM field_attempts WHERE number=2;"
+    ).unwrap();
+    assert!(reason(0).contains("topic1 ran on another commit"));
+    assert!(reason(1).contains("other is incomplete"));
+    db.lock()
+        .conn
+        .exec_batch("DELETE FROM field_attempts WHERE topic='topic1'")
+        .unwrap();
+    assert!(reason(1).contains("topic1 is missing"));
 }
 
 // [work.request]
@@ -667,6 +929,22 @@ fn overview_matches_individual_checks_for_changed_decisions_and_watches() {
     }
 }
 
+// [work.request] The file-backed reader sees only committed work, even
+// while the writer is editing the landing on the same store handle.
+#[test]
+fn overview_uses_the_wal_reader_and_verbatim_landing_host() {
+    let dir = crate::TestDir::new("work-reader");
+    let db = VaporStore::open(&dir.join("store"), "here").unwrap();
+    seed_overview(&db, 1);
+    db.lock()
+        .conn
+        .exec_batch("BEGIN IMMEDIATE; UPDATE landings SET cancel_requested=1;")
+        .unwrap();
+    let overview = db.work_overview();
+    db.lock().conn.exec_batch("ROLLBACK").unwrap();
+    assert_eq!(overview.unwrap()[0].1, WorkConditions::default());
+}
+
 // [work.request]
 #[test]
 fn overview_keeps_the_decisions_and_watch_from_the_record_snapshot() {
@@ -675,9 +953,10 @@ fn overview_keeps_the_decisions_and_watch_from_the_record_snapshot() {
     let db = VaporStore::open(&path, "here").unwrap();
     let writer = VaporStore::open(&path, "here").unwrap();
     seed_overview(&db, 1);
+    seed_replays(&db);
     let before = db
         .work_snapshot(|conn| {
-            let rows = open_work(conn, None)?;
+            let rows = open_work(conn)?;
             writer.lock().conn.exec_batch(
                 "BEGIN IMMEDIATE;
              UPDATE field_entries SET ended=2 WHERE id=1;
@@ -691,8 +970,24 @@ fn overview_keeps_the_decisions_and_watch_from_the_record_snapshot() {
         .unwrap()
         .into_overview();
     assert_eq!(before.len(), 1);
-    assert_eq!(before[0].1, WorkConditions::default());
+    assert_eq!(
+        before[0].1,
+        WorkConditions {
+            evidence: Some(Ok(())),
+            ..Default::default()
+        }
+    );
     let after = db.work_overview().unwrap();
+    assert!(
+        after[0]
+            .1
+            .evidence
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap_err()
+            .contains("predates the current decision")
+    );
     assert_eq!(after[0].1.changed, before[0].0.dependencies[..1]);
     assert!(after[0].1.landing_error.is_some());
 }

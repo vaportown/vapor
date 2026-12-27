@@ -50,7 +50,7 @@ pub fn check_draft(draft: &Draft) -> Result<(), String> {
 }
 
 pub const HELP: &str = "\
-Read this project's decisions and work in Vapor Field. You can also use vapor board.
+Read this project's decisions and reservations in Vapor Field. You can also use vapor board.
 
   vapor field [--file PATH] [--topic TOPIC] [--history]
   vapor field ask QUESTION [--file PATH]
@@ -60,10 +60,12 @@ Read this project's decisions and work in Vapor Field. You can also use vapor bo
   vapor field work TOPIC TEXT --file PATH
   vapor field done NUMBER
   vapor field checks [ID] [--file PATH] [--history | --review]
-  vapor field replay ID [--json] -- COMMAND
+  vapor field replay ID [--diagnostic] [--json] -- COMMAND
 
 Checks read .vapor/checks.json. Review the tests before running a command.
-Only a replay from a terminal outside a session can count for a mission.
+A replay replaces the shared result when it starts. Use --diagnostic to run
+the tests without saving a result. Only a recorded replay from a terminal
+outside a session can satisfy a required check.
 
   vapor field find --file src/parser.rs
   vapor field decide retries \"When should uploads retry? Wait for the lock.\"
@@ -73,13 +75,14 @@ Worktrees share a board on this computer. Outside Git, each folder has its own.
 A Vapor session uses its starting project. Paths are relative to the project root.
 Use short lowercase topics such as parser.retries. Write one line per record.
 A replacement needs the current number. Only you can replace a terminal decision.
-Work reserves one path for an hour or until done. It never prevents a file edit.
+Use vapor field work to reserve a path for an hour or until done. The file
+stays writable. Use vapor work for requests, reviews, and handoffs.
 
 Use ask to suggest up to three current decisions by matching words.
 With find or no subcommand, use --file, --topic, --source, --session,
 --kind decision|note|work, --since, --until, --history, and --page N.
 Dates are UTC days or RFC 3339 times.
---until shows the board before that time. --history includes past decisions and work.
+--until shows the board before that time. --history includes past decisions and reservations.
 Use find to search chapter summaries too. A topic narrows chapters to citations.
 For a file, find includes citations and labels other mentions of the path.
 Use a chapter's ch- ID or an HTTPS link without a query string as --source.
@@ -200,7 +203,10 @@ pub fn render(board: &Board, page: u32, suggest: bool, command: &str) -> String 
         out.push_str(
             "\nSuggested decisions. Check each against the current project before using it.",
         );
-    } else if board.entries.is_empty() && board.chapters.is_empty() {
+    } else if board.entries.is_empty()
+        && board.chapters.is_empty()
+        && board.request_impact.is_empty()
+    {
         let _ = write!(
             out,
             "\nNo matches. Run {command} --help for ways to search or add a note."
@@ -208,12 +214,14 @@ pub fn render(board: &Board, page: u32, suggest: bool, command: &str) -> String 
     }
     for entry in &board.entries {
         let d = &entry.draft;
+        if d.kind == Kind::Work {
+            let _ = write!(out, "\n\nReservation #{}  {}", entry.id, d.topic);
+        } else {
+            let _ = write!(out, "\n\n#{}  {}  {}", entry.id, d.kind.name(), d.topic);
+        }
         let _ = write!(
             out,
-            "\n\n#{}  {}  {}\n  {}\n  {}  {}",
-            entry.id,
-            d.kind.name(),
-            d.topic,
+            "\n  {}\n  {}  {}",
             d.text,
             rfc3339(entry.at),
             entry.session.as_deref().unwrap_or("local terminal")
@@ -228,6 +236,36 @@ pub fn render(board: &Board, page: u32, suggest: bool, command: &str) -> String 
         }
         for link in [d.file.as_ref(), d.source.as_ref()].into_iter().flatten() {
             let _ = write!(out, "\n  {link}");
+        }
+    }
+    for impact in &board.request_impact {
+        let topic = &impact.topic;
+        if !vapor_proto::field::valid_topic(topic) || impact.requests == 0 {
+            continue;
+        }
+        let plural = if impact.requests == 1 { "" } else { "s" };
+        let _ = write!(
+            out,
+            "\n\n{topic} · {} open request{plural}",
+            impact.requests
+        );
+        if impact.stale > 0 {
+            let verb = if impact.stale == 1 { "cites" } else { "cite" };
+            let _ = write!(out, "\n  {} {verb} a replaced decision.", impact.stale);
+        }
+        if impact.checks > 0 {
+            let verb = if impact.checks == 1 {
+                "requires"
+            } else {
+                "require"
+            };
+            let _ = write!(out, "\n  {} {verb} the check.", impact.checks);
+        }
+        if command == "vapor field" {
+            let _ = write!(
+                out,
+                "\n  Find requests you can read with vapor work find {topic}"
+            );
         }
     }
     for citation in &board.chapters {
@@ -257,6 +295,32 @@ pub fn render(board: &Board, page: u32, suggest: bool, command: &str) -> String 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // [field.project] [work.request]
+    #[test]
+    fn only_a_valid_topic_can_suggest_a_request_lookup() {
+        use vapor_proto::field::RequestImpact;
+        let mut board = Board::default();
+        board.request_impact.push(RequestImpact {
+            topic: "upload.retry".into(),
+            requests: 2,
+            stale: 1,
+            checks: 2,
+        });
+        let text = render(&board, 0, false, "vapor field");
+        assert!(
+            text.contains("2 open requests")
+                && text.contains("1 cites")
+                && text.contains("2 require")
+        );
+        assert!(text.contains("vapor work find upload.retry") && !text.contains("No matches"));
+        assert!(!render(&board, 0, false, "vapor-field").contains("vapor work find"));
+        board.request_impact[0].topic = "x;echo bad".into();
+        assert!(!render(&board, 0, false, "vapor field").contains("echo bad"));
+        let previous: Board =
+            serde_json::from_str(r#"{"entries":[],"chapters":[],"more":false}"#).unwrap();
+        assert!(previous.request_impact.is_empty());
+    }
 
     fn cli(words: &[&str]) -> Result<(Action, bool), String> {
         parse(&words.iter().map(|s| s.to_string()).collect::<Vec<_>>())

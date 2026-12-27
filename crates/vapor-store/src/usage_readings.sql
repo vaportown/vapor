@@ -12,3 +12,4 @@ CREATE TABLE IF NOT EXISTS usage_readings (
     five_resets_secs INTEGER,
     PRIMARY KEY (account_id, from_secs)
 );
+CREATE INDEX IF NOT EXISTS usage_readings_to ON usage_readings(to_secs);

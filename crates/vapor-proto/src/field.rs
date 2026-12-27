@@ -101,6 +101,19 @@ pub struct Board {
     pub entries: Vec<Entry>,
     pub chapters: Vec<Citation>,
     pub more: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub request_impact: Vec<RequestImpact>,
+}
+
+/// Counts only. A board reader may have no access to the requests.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestImpact {
+    pub topic: String,
+    /// Distinct open requests citing this topic or requiring its check.
+    pub requests: u64,
+    /// Subsets can overlap when a request both cites and checks the topic.
+    pub stale: u64,
+    pub checks: u64,
 }
 
 fn line(value: &str, max: usize) -> bool {

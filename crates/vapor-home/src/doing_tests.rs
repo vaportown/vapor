@@ -107,9 +107,12 @@ fn a_change_of_the_session_itself_stands_alone_in_every_state() {
         SessionState::Done,
     ];
     for (change, words) in [
+        (Changing::Switching, vapor_proto::SWITCHING_LOGIN),
         (Changing::Compacting, "Compacting its conversation"),
         (Changing::Login("claude-b".into()), "Moving to Claude clb"),
+        (Changing::Login("codex-a".into()), "Moving to Codex coa"),
         (Changing::Login("gone".into()), "Moving to another login"),
+        (Changing::Reopening, "Reopening"),
     ] {
         home.live = vec![Now {
             id: session.id.clone(),
@@ -121,11 +124,14 @@ fn a_change_of_the_session_itself_stands_alone_in_every_state() {
         }];
         for state in states {
             session.state = state;
-            assert_eq!(
-                line(&session, home.live(&session.id), &home, &cx(60), 60).text(),
-                words
-            );
-            assert_eq!(above(&session, &home, 60).unwrap().text(), words);
+            for width in [38, 40, 58, 60, 78, 80] {
+                let row = line(&session, home.live(&session.id), &home, &cx(width), width);
+                assert_eq!(row.text(), words, "{state:?} at {width}");
+                assert!(row.text().width() <= usize::from(width));
+                let tile_row = above(&session, &home, width).unwrap();
+                assert_eq!(tile_row.text(), words, "{state:?} at {width}");
+                assert!(tile_row.text().width() <= usize::from(width));
+            }
         }
     }
 }

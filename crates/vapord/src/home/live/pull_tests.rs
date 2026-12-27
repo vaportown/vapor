@@ -125,6 +125,7 @@ async fn a_line_follows_the_pull_request_from_its_first_check_to_its_end() {
     let pull = PrView {
         state: PrState::Open,
         draft: false,
+        merge_commit: None,
         head_sha: "aaa1".into(),
         labels: Vec::new(),
         auto_merge: false,

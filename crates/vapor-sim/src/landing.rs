@@ -252,6 +252,7 @@ impl Forge {
         PrView {
             state: self.state,
             draft: self.draft,
+            merge_commit: None,
             head_sha: self.sha(),
             labels: if self.hold {
                 vec!["hold".into()]
@@ -749,6 +750,7 @@ fn pushing_b_then_restoring_a_cannot_merge_a_on_bs_checks() {
     let mut head = PrView {
         state: PrState::Open,
         draft: false,
+        merge_commit: None,
         head_sha: "a".repeat(40),
         labels: vec![],
         auto_merge: false,
@@ -790,6 +792,7 @@ fn a_persons_replacement_auto_merge_survives_cancellation() {
     let mut pr = PrView {
         state: PrState::Open,
         draft: false,
+        merge_commit: None,
         head_sha: "a".repeat(40),
         labels: vec![],
         auto_merge: false,

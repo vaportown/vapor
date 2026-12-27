@@ -43,7 +43,7 @@ pub(crate) const MAX_SESSION_ID: usize = 128;
 const MAX_NATIVE_ID: usize = 128;
 
 /// The event types a wrapper reports, in the order a session produces them.
-pub(crate) const REPORTED: [&str; 12] = [
+pub(crate) const REPORTED: [&str; 13] = [
     "session.started",
     "session.activity.changed",
     "session.titled",
@@ -51,6 +51,7 @@ pub(crate) const REPORTED: [&str; 12] = [
     "approval.requested",
     "approval.decided",
     "harness.limit.reached",
+    "session.switch.attempt.rejected",
     "session.switch.committed",
     "session.switch.failed",
     "session.switch.cancelled",
@@ -186,6 +187,7 @@ fn parse(body: &[u8]) -> Result<Report, Refusal> {
             | PoolEvent::HandoffCommitted(_)
             | PoolEvent::NativeSessionCopied(_)
             | PoolEvent::SwitchMissed(_)
+            | PoolEvent::SwitchAttemptRejected(_)
             | PoolEvent::ScreenRedrawn(_)
     );
     // Native session ids go into the log as they are: hold them to what an id can be.
@@ -1216,6 +1218,34 @@ mod tests {
             )
             .unwrap()
         };
+        // A rejected candidate attempt does not mean the session waited for room.
+        send(
+            "attempt-rejected",
+            PoolEvent::SwitchAttemptRejected(vapor_proto::SwitchAttemptRejected {
+                session_id: session.clone(),
+                swap_epoch: vapor_proto::SwapEpoch(0),
+                attempt: 1,
+                from_account: AccountId("claude:a".into()),
+                from_provider: ProviderKind::Claude,
+                account_id: AccountId("claude:b".into()),
+                provider: ProviderKind::Claude,
+                stage: vapor_proto::SwitchAttemptStage::Admission,
+                reason: vapor_proto::SwitchAttemptReason::Limited,
+                question: None,
+                elapsed_ms: 1_500,
+                at_secs: now - 26,
+                same_conversation: Some(true),
+                opening_history: Some(false),
+                screen: Some(vapor_proto::SwitchScreenState::LimitDialog),
+                blocker: Some(vapor_proto::SwitchAttemptBlocker::Dialog),
+                has_text: Some(true),
+                frame_complete: Some(true),
+                drawn_since_resize: Some(true),
+                exit_code: None,
+            }),
+            &progress,
+        );
+        assert_eq!(count("action = 'waited'"), 0);
         // A client that did not start is no wait. Nobody with room is one.
         for (why, waited) in [
             (SwitchMissedWhy::NotStarted, 0),

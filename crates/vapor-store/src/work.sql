@@ -47,3 +47,10 @@ WHEN NEW.folder<>OLD.folder AND EXISTS (
 BEGIN
     SELECT RAISE(ABORT, 'Resolve or transfer the open work before moving this mission.');
 END;
+
+-- Earlier daemons must not strip a stopping condition they cannot interpret.
+CREATE TRIGGER IF NOT EXISTS work_preserve_goal BEFORE UPDATE OF state ON work_records
+WHEN json_extract(OLD.state,'$.until') IS NOT json_extract(NEW.state,'$.until')
+BEGIN
+    SELECT RAISE(ABORT, 'Use the matching daemon to update this request.');
+END;

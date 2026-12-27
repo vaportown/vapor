@@ -440,6 +440,7 @@ pub fn answer(
                 return Err("A newer replay took precedence. Read the check history.".into());
             }
             return Ok(Report {
+                worktree: worktree(&snapshot.dir),
                 revision: snapshot.revision,
                 clean: snapshot.clean,
                 checks: vec![finding],
@@ -453,6 +454,7 @@ pub fn answer(
     preview(db, &snapshot, &mut checks, author);
     snapshot.confirm()?;
     Ok(Report {
+        worktree: worktree(&snapshot.dir),
         revision: snapshot.revision,
         clean: snapshot.clean,
         checks,
@@ -490,14 +492,16 @@ fn preview(db: &VaporStore, snapshot: &Snapshot, checks: &mut [Finding], author:
         let other_revision = latest.is_some_and(|a| a.revision != snapshot.revision);
         let other_worktree = latest.is_some_and(|a| a.worktree != tree);
         let (missions, requests) = counts.remove(&finding.check.id).unwrap_or_default();
-        finding.replay_impact = (other_revision || other_worktree || missions + requests > 0)
-            .then_some(ReplayImpact {
-                other_revision,
-                other_worktree,
-                missions,
-                requests,
-                in_session: author.is_some(),
-            });
+        let demotes_pass = author.is_some() && finding.state == State::Passed;
+        finding.replay_impact =
+            (other_revision || other_worktree || missions + requests > 0 || demotes_pass)
+                .then_some(ReplayImpact {
+                    other_revision,
+                    other_worktree,
+                    missions,
+                    requests,
+                    in_session: author.is_some(),
+                });
     }
 }
 
@@ -513,9 +517,73 @@ fn label(state: State) -> &'static str {
 }
 
 pub struct Options {
-    pub action: Action,
+    action: Action,
+    diagnostic: bool,
     pub json: bool,
     pub review: bool,
+}
+
+/// The CLI can only request a shared start after reading the preview.
+pub enum Plan {
+    Show(String, bool),
+    Record(Action),
+}
+
+impl Options {
+    pub fn is_replay(&self) -> bool {
+        matches!(self.action, Action::Begin { .. })
+    }
+
+    pub fn inspect(&self) -> Action {
+        match &self.action {
+            Action::Begin { id, .. } => Action::Inspect {
+                id: Some(id.clone()),
+                file: None,
+                history: false,
+            },
+            _ => self.action.clone(),
+        }
+    }
+
+    /// A diagnostic issues only the inspection RPC. Its result has neither
+    /// an attempt number nor a finish message the daemon could accept.
+    pub fn plan(&self, folder: &str, report: &Report, cli: &str) -> Result<Plan, String> {
+        let Action::Begin { id, command } = &self.action else {
+            return Ok(Plan::Show(display(report, self, cli)?, true));
+        };
+        let [finding] = report.checks.as_slice() else {
+            return Err(INVALID.into());
+        };
+        if finding.check.id != *id || command != &finding.check.command {
+            return Err("Review the check, then supply its exact command after --.".into());
+        }
+        if self.diagnostic {
+            if report.worktree.is_empty() {
+                return Err("Update the Vapor service to run a diagnostic.".into());
+            }
+            let (outcome, failed_case) = run(folder, report, finding, command, &report.worktree)?;
+            let text = if self.json {
+                serde_json::json!({
+                    "id":id, "revision":report.revision,"clean":report.clean,
+                    "digest":finding.digest, "outcome":outcome,"failed_case":failed_case,
+                    "recorded":false,
+                })
+                .to_string()
+            } else {
+                let case = failed_case.map_or_else(String::new, |s| format!(" · {s}"));
+                format!(
+                    "Diagnostic for {id} {}{case}. No result saved.",
+                    outcome_name(outcome)
+                )
+            };
+            return Ok(Plan::Show(text, outcome == CheckOutcome::Passed));
+        }
+        let warning = impact_text(finding, cli);
+        if !warning.is_empty() {
+            eprintln!("{}", warning.trim_end());
+        }
+        Ok(Plan::Record(self.action.clone()))
+    }
 }
 
 pub fn options(args: &[String]) -> Result<Option<Options>, String> {
@@ -528,10 +596,12 @@ pub fn options(args: &[String]) -> Result<Option<Options>, String> {
     let mut review = false;
     let mut rest = args.iter();
     let (mut id, mut file, mut history, mut json) = (None, None, false, false);
-    let usage = "Use vapor field checks [ID] [--file PATH] [--history | --review] or vapor field replay ID -- COMMAND. Add --json before --.";
+    let mut diagnostic = false;
+    let usage = "Use vapor field checks [ID] [--file PATH] [--history | --review] or vapor field replay ID [--diagnostic] -- COMMAND. Add --json before --.";
     while let Some(arg) = rest.next() {
         match arg.as_str() {
             "--json" if !json && !review => json = true,
+            "--diagnostic" if verb == "replay" && !diagnostic => diagnostic = true,
             "--review" if verb == "checks" && !history && !json => {
                 review = true;
                 history = true;
@@ -544,6 +614,7 @@ pub fn options(args: &[String]) -> Result<Option<Options>, String> {
                 return Ok(Some(Options {
                     review,
                     json,
+                    diagnostic,
                     action: Action::Begin {
                         id: id.ok_or(usage)?,
                         command: rest.cloned().collect(),
@@ -559,6 +630,7 @@ pub fn options(args: &[String]) -> Result<Option<Options>, String> {
     }
     Ok(Some(Options {
         action: Action::Inspect { id, file, history },
+        diagnostic,
         review,
         json,
     }))
@@ -566,22 +638,41 @@ pub fn options(args: &[String]) -> Result<Option<Options>, String> {
 
 /// Only the CLI runs a command. The executable and every argument come from
 /// the invocation after --. Never substitute text from Field or a catalog.
-pub fn replay(folder: &str, action: &Action, report: &Report) -> Result<Option<Action>, String> {
+pub fn replay(folder: &str, action: &Action, report: &Report) -> Result<Action, String> {
     let Action::Begin { id, command } = action else {
-        return Ok(None);
+        return Err(INVALID.into());
     };
     let [finding] = report.checks.as_slice() else {
         return Err(INVALID.into());
     };
     let attempt = finding.attempts.first().ok_or(INVALID)?;
+    if &finding.check.id != id {
+        return Err(INVALID.into());
+    }
+    let (outcome, failed_case) = run(folder, report, finding, command, &attempt.worktree)?;
+    Ok(Action::Finish {
+        id: id.clone(),
+        number: attempt.number,
+        outcome,
+        failed_case,
+    })
+}
+
+fn run(
+    folder: &str,
+    report: &Report,
+    finding: &Finding,
+    command: &[String],
+    tree: &str,
+) -> Result<(CheckOutcome, Option<String>), String> {
     let dir = root(folder)?;
     let check = catalog(&dir)?
         .into_iter()
-        .find(|c| c.id == *id)
+        .find(|c| c.id == finding.check.id)
         .ok_or(INVALID)?;
-    if worktree(&dir) != attempt.worktree
+    if worktree(&dir) != tree
         || check != finding.check
-        || command != &check.command
+        || command != check.command
         || digest(&dir, &check)? != finding.digest
         || git(&dir, &["rev-parse", "--verify", "HEAD"])?.trim() != report.revision
     {
@@ -604,12 +695,7 @@ pub fn replay(folder: &str, action: &Action, report: &Report) -> Result<Option<A
         ),
         _ => (CheckOutcome::Incomplete, None),
     };
-    Ok(Some(Action::Finish {
-        id: id.clone(),
-        number: attempt.number,
-        outcome,
-        failed_case,
-    }))
+    Ok((outcome, failed_case))
 }
 
 fn outcome_name(outcome: CheckOutcome) -> &'static str {
@@ -717,6 +803,46 @@ fn review(report: &Report) -> String {
     out.trim_end().to_owned()
 }
 
+// Only counts and a checked commit prefix go to stderr before the start.
+fn impact_text(f: &Finding, cli: &str) -> String {
+    use std::fmt::Write;
+    let Some(impact) = &f.replay_impact else {
+        return String::new();
+    };
+    let mut out = String::new();
+    if let Some(latest) = f.attempts.first() {
+        let elsewhere = if impact.other_worktree {
+            " in another worktree"
+        } else {
+            ""
+        };
+        let _ = write!(out, "Starting a replay supersedes #{}", latest.number);
+        if latest.revision.bytes().all(|b| b.is_ascii_hexdigit()) && latest.revision.len() >= 12 {
+            let _ = write!(out, " at {}", &latest.revision[..12]);
+        }
+        let _ = writeln!(out, "{elsewhere}.");
+    }
+    let mut needs = Vec::new();
+    for (n, noun) in [(impact.missions, "mission"), (impact.requests, "request")] {
+        if n > 0 {
+            needs.push(format!("{n} {noun}{}", if n == 1 { "" } else { "s" }));
+        }
+    }
+    if !needs.is_empty() {
+        let _ = write!(out, "Required by {}.", needs.join(" and "));
+        if impact.in_session || cli.starts_with("vapor-field") {
+            out.push_str(" Only a replay with vapor field outside a session can satisfy it.");
+        }
+        out.push('\n');
+    } else if impact.in_session && f.state == State::Passed {
+        out.push_str(
+            "Even a passing replay here replaces the current pass with an advisory result.\n",
+        );
+    }
+    out.push_str("Use --diagnostic before -- to test without replacing the shared result.\n");
+    out
+}
+
 pub fn display(report: &Report, opts: &Options, cli: &str) -> Result<String, String> {
     use std::fmt::Write;
     use vapor_os::time::rfc3339;
@@ -748,7 +874,9 @@ pub fn display(report: &Report, opts: &Options, cli: &str) -> Result<String, Str
             label(f.state),
             short(&f.digest)
         );
-        if let Some(id) = f.decision {
+        if let Some(id) = f.decision
+            && valid_topic(&c.id)
+        {
             let read = cli.split(" --as ").next().unwrap_or(cli);
             let _ = writeln!(out, "Decision #{id}  {read} find --topic {}", c.id);
         }
@@ -764,37 +892,10 @@ pub fn display(report: &Report, opts: &Options, cli: &str) -> Result<String, Str
         for name in &c.cases {
             let _ = writeln!(out, "  • {name}");
         }
-        if let Some(impact) = &f.replay_impact {
-            if let Some(latest) = f.attempts.first() {
-                let elsewhere = if impact.other_worktree {
-                    " in another worktree"
-                } else {
-                    ""
-                };
-                let _ = writeln!(
-                    out,
-                    "Starting a replay supersedes #{} at {}{elsewhere}.",
-                    latest.number,
-                    short(&latest.revision)
-                );
-            }
-            let mut needs = Vec::new();
-            for (n, noun) in [(impact.missions, "mission"), (impact.requests, "request")] {
-                if n > 0 {
-                    needs.push(format!("{n} {noun}{}", if n == 1 { "" } else { "s" }));
-                }
-            }
-            if !needs.is_empty() {
-                let _ = write!(out, "Required by {}.", needs.join(" and "));
-                if impact.in_session || cli.starts_with("vapor-field") {
-                    out.push_str(
-                        " Only a replay with vapor field outside a session can satisfy it.",
-                    );
-                }
-                out.push('\n');
-            }
+        out.push_str(&impact_text(f, cli));
+        if valid(c) {
+            let _ = writeln!(out, "{cli} replay {} -- {}", c.id, c.command.join(" "));
         }
-        let _ = writeln!(out, "{cli} replay {} -- {}", c.id, c.command.join(" "));
         for a in &f.attempts {
             let outcome = outcome_name(a.outcome);
             let _ = write!(
@@ -825,7 +926,7 @@ pub fn display(report: &Report, opts: &Options, cli: &str) -> Result<String, Str
         }
         if f.state == State::Advisory {
             out.push_str(
-                "For a mission, replay with vapor field in a terminal outside a session.\n",
+                "For a required check, replay with vapor field in a terminal outside a session.\n",
             )
         }
     }
@@ -950,6 +1051,7 @@ mod tests {
             ..current.clone()
         };
         let mut report = Report {
+            worktree: "test".into(),
             revision: current.revision.clone(),
             clean: true,
             checks: vec![Finding {
@@ -1028,6 +1130,15 @@ mod tests {
         );
         preview(&standalone, &snapshot, &mut checks, None);
         assert!(checks[0].replay_impact.is_none());
+        let mut passed = [checks[0].clone()];
+        passed[0].attempts[0].outcome = CheckOutcome::Passed;
+        passed[0].attempts[0].finished = Some(10);
+        passed[0].state = State::Passed;
+        preview(&standalone, &snapshot, &mut passed, Some("peer"));
+        let warning = impact_text(&passed[0], "vapor field");
+        assert!(warning.contains("advisory") && warning.contains("--diagnostic"));
+        preview(&standalone, &snapshot, &mut passed, None);
+        assert!(passed[0].replay_impact.is_none());
         checks[0].attempts[0].worktree = "peer".into();
         preview(&standalone, &snapshot, &mut checks, None);
         let impact = checks[0].replay_impact.as_ref().unwrap();
@@ -1068,6 +1179,7 @@ mod tests {
         preview(&db, &snapshot, &mut checks, Some("caller"));
         assert!(checks[1].replay_impact.is_none());
         let report = Report {
+            worktree: worktree(dir),
             revision: snapshot.revision,
             clean: true,
             checks,
@@ -1096,6 +1208,13 @@ mod tests {
         let parse = |s: &str| options(&s.split_whitespace().map(str::to_owned).collect::<Vec<_>>());
         assert!(parse("replay retry").is_err());
         assert!(parse("replay retry --").is_err());
+        assert!(parse("checks retry --diagnostic").is_err());
+        assert!(parse("replay retry --diagnostic --diagnostic -- cmd").is_err());
+        let diagnostic = parse("replay retry --diagnostic --json -- node --test")
+            .unwrap()
+            .unwrap();
+        assert!(diagnostic.json && diagnostic.diagnostic);
+        assert!(matches!(diagnostic.inspect(),Action::Inspect {id:Some(id),..} if id=="retry"));
         assert!(
             parse("replay retry --json -- node --test")
                 .unwrap()

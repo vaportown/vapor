@@ -176,9 +176,8 @@ fn body_text(message: &str) -> Option<String> {
     (!text.trim().is_empty()).then_some(text)
 }
 
-/// The record a session's reported need opens: a fixed title, the session's own
-/// words as the body, and only `open`, because Vapor has no safe way to answer a
-/// prompt it saw on a terminal.
+/// The durable record holds a status message. The authenticated wrapper supplies
+/// any live choices to the person's screen separately.
 fn detected(task: &TaskRecord, need: Need, message: &str) -> Content {
     Content {
         need,
@@ -484,17 +483,21 @@ pub(crate) fn reconcile_at_start(state: &DaemonState) -> Result<(), String> {
     Ok(())
 }
 
+/// Maximum rows cleared per transaction while pruning expired notification text.
+const PRUNE_TEXT_BATCH: usize = 200;
+
 /// Clears the text of records resolved more than thirty days ago, in batches, until
 /// none is left or shutdown asks it to stop.
 pub(crate) fn prune_text(db: &VaporStore, at: u64, stop: &dyn Fn() -> bool) -> Result<u64, String> {
     let before = at.saturating_sub(vapor_store::notifications::TEXT_RETENTION_MS);
     let mut total = 0;
     while !stop() {
-        let changed = db.prune_notification_text(before, 500)?;
+        let changed = db.prune_notification_text(before, PRUNE_TEXT_BATCH)?;
         total += changed as u64;
-        if changed == 0 {
+        if changed < PRUNE_TEXT_BATCH || stop() {
             break;
         }
+        std::thread::sleep(Duration::from_millis(1));
     }
     Ok(total)
 }
@@ -556,6 +559,9 @@ pub(crate) fn routes() -> Router<DaemonState> {
         .merge(
             Router::new()
                 .route("/permission-menu/timed", post(needs::report))
+                .route("/question/timed", post(needs::report_question))
+                .route("/question/ask", post(needs::ask_client))
+                .route("/question/opencode", post(needs::opencode_question))
                 .layer(axum::extract::DefaultBodyLimit::max(needs::MENU_BODY)),
         )
 }

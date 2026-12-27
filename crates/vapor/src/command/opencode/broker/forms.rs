@@ -1,0 +1,516 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! Own the same private stdio lease as OpenCode's standalone launcher.
+//! The TUI and this reader connect to that one server. No server discovery,
+//! listening address override, shared password, plugin, or saved permission.
+
+use super::{START, login, peer};
+use crate::VaporClient;
+use base64::{
+    Engine as _,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+};
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::{Request, body::Bytes, header};
+use hyper_util::rt::TokioIo;
+use serde_json::{Value, json};
+use std::{
+    net::{Ipv4Addr, SocketAddr},
+    process::{Command, Stdio},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, BufReader},
+    net::TcpStream,
+    process::Child,
+    sync::watch,
+    time::{sleep, timeout},
+};
+use vapor_notify::question::{DECLINE_TOOL, Field, OpenCode, PERMIT_TOOL};
+
+pub(super) struct Server {
+    process: Child,
+    _lease: tokio::process::ChildStdin,
+    endpoint: Endpoint,
+    drain: tokio::task::JoinHandle<()>,
+}
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.drain.abort();
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct Endpoint {
+    address: SocketAddr,
+    password: String,
+    conversation: String,
+    pid: u32,
+    birth: String,
+}
+
+fn id(s: &str, prefix: &str) -> bool {
+    s.strip_prefix(prefix)
+        .is_some_and(|v| v.len() == 26 && v.bytes().all(|c| c.is_ascii_alphanumeric()))
+}
+
+fn address(line: &[u8]) -> Option<SocketAddr> {
+    let data: Value = serde_json::from_slice(line).ok()?;
+    let url = data["url"].as_str()?.trim_end_matches('/');
+    let port = url.strip_prefix("http://127.0.0.1:")?.parse::<u16>().ok()?;
+    (port > 0).then(|| (Ipv4Addr::LOCALHOST, port).into())
+}
+
+impl Server {
+    pub(super) async fn start(command: Command, conversation: &str) -> Result<Self, &'static str> {
+        if !id(conversation, "ses_") {
+            return Err(START);
+        }
+        let password = URL_SAFE_NO_PAD.encode(login::random::<32>()?);
+        let mut process = tokio::process::Command::from(command)
+            .args(["serve", "--stdio", "--port", "0"])
+            .env("OPENCODE_PASSWORD", &password)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|_| START)?;
+        let pid = process.id().ok_or(START)?;
+        let birth = peer::process_birth(pid).ok_or(START)?;
+        let mut out = BufReader::new(process.stdout.take().ok_or(START)?);
+        let mut line = Vec::new();
+        timeout(
+            Duration::from_secs(30),
+            (&mut out).take(1024).read_until(b'\n', &mut line),
+        )
+        .await
+        .map_err(|_| START)?
+        .map_err(|_| START)?;
+        let address = address(&line)
+            .filter(|_| line.ends_with(b"\n"))
+            .ok_or(START)?;
+        let drain = tokio::spawn(async move {
+            let _ = tokio::io::copy(&mut out, &mut tokio::io::sink()).await;
+        });
+        let _lease = process.stdin.take().ok_or(START)?;
+        Ok(Self {
+            process,
+            _lease,
+            drain,
+            endpoint: Endpoint {
+                pid,
+                birth,
+                address,
+                password,
+                conversation: conversation.into(),
+            },
+        })
+    }
+    pub(super) fn pid(&self) -> u32 {
+        self.endpoint.pid
+    }
+    pub(super) fn connect(&self, tui: &mut Command) {
+        tui.arg("--server")
+            .arg(format!("http://{}", self.endpoint.address))
+            .env("OPENCODE_PASSWORD", &self.endpoint.password);
+    }
+    pub(super) fn endpoint(&self) -> Endpoint {
+        self.endpoint.clone()
+    }
+    pub(super) async fn ended(&mut self) {
+        // Child::wait closes stdin, which would end the lease at startup.
+        let _ = self.process.wait().await;
+    }
+}
+
+impl Endpoint {
+    async fn request(&self, path: &str, body: Option<Value>) -> Option<Value> {
+        timeout(Duration::from_secs(2), self.exchange(path, body))
+            .await
+            .ok()?
+    }
+    async fn exchange(&self, path: &str, body: Option<Value>) -> Option<Value> {
+        let socket = TcpStream::connect(self.address).await.ok()?;
+        let local = socket.local_addr().ok()?;
+        let pid = self.pid;
+        let address = self.address;
+        // connect can return before the server has accepted the socket.
+        // Only retry ownership of this connection, never the request.
+        let mut pause = 1;
+        loop {
+            let birth = self.birth.clone();
+            if tokio::task::spawn_blocking(move || {
+                peer::process_birth(pid) == Some(birth)
+                    && peer::owns_loopback_connection(pid, address, local)
+            })
+            .await
+            .ok()?
+            {
+                break;
+            }
+            if pause > 128 {
+                return None;
+            }
+            sleep(Duration::from_millis(pause)).await;
+            pause *= 2;
+        }
+        let auth = STANDARD.encode(format!("opencode:{}", self.password));
+        let write = body.is_some();
+        let bytes = match body {
+            Some(data) => serde_json::to_vec(&data).ok()?,
+            None => vec![],
+        };
+        let req = Request::builder()
+            .method(if write { "POST" } else { "GET" })
+            .uri(format!("/api/session/{}/{path}", self.conversation))
+            .header(header::HOST, address.to_string())
+            .header(header::AUTHORIZATION, format!("Basic {auth}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::CONNECTION, "close")
+            .body(Full::new(Bytes::from(bytes)))
+            .ok()?;
+        let (mut send, conn) = hyper::client::conn::http1::handshake(TokioIo::new(socket))
+            .await
+            .ok()?;
+        let response = async move {
+            let res = send.send_request(req).await.ok()?;
+            if write {
+                return (res.status() == 204).then_some(Value::Null);
+            }
+            if res.status() != 200 {
+                return None;
+            }
+            let bytes = Limited::new(res.into_body(), 128 * 1024)
+                .collect()
+                .await
+                .ok()?
+                .to_bytes();
+            let mut value = serde_json::from_slice::<Value>(&bytes).ok()?;
+            Some(value.get_mut("data")?.take())
+        };
+        tokio::pin!(response);
+        tokio::select! {reply=&mut response=>reply,end=conn=>{end.ok()?;response.await}}
+    }
+}
+
+// Only the built-in question tool has this shape. A hidden field, validator,
+// arbitrary value mapping, saved action, or external form is outside this route.
+fn fields(item: &Value) -> Option<Vec<Field>> {
+    if item["metadata"]["kind"] != "question" || !item["metadata"]["tool"]["id"].is_string() {
+        return None;
+    }
+    let rows = item["fields"].as_array()?;
+    if !(1..=8).contains(&rows.len()) {
+        return None;
+    }
+    let mut fields = Vec::new();
+    for (i, row) in rows.iter().enumerate() {
+        if row["key"] != format!("q{i}")
+            || row["custom"] != true
+            || row.as_object()?.keys().any(|k| {
+                !matches!(
+                    k.as_str(),
+                    "key" | "title" | "description" | "type" | "options" | "custom"
+                )
+            })
+        {
+            return None;
+        }
+        let many = match row["type"].as_str()? {
+            "string" => false,
+            "multiselect" => true,
+            _ => return None,
+        };
+        let title = row["title"].as_str()?;
+        let question = row["description"].as_str()?;
+        if question.trim().is_empty() {
+            return None;
+        }
+        let mut prompt = if rows.len() == 1 {
+            format!("{title}\n{question}")
+        } else {
+            format!("{title} · {} of {}\n{question}", i + 1, rows.len())
+        };
+        let mut labels = Vec::new();
+        for opt in row["options"].as_array()? {
+            if opt["value"] != opt["label"] {
+                return None;
+            }
+            let label = opt["label"].as_str()?;
+            labels.push(label.into());
+            if let Some(desc) = opt.get("description") {
+                prompt.push_str(&format!("\n\n{label}\n{}", desc.as_str()?));
+            }
+        }
+        let field = Field {
+            prompt,
+            labels,
+            many,
+        };
+        if !field.valid() {
+            return None;
+        }
+        fields.push(field);
+    }
+    Some(fields)
+}
+
+fn pending(conversation: &str, kind: &str, item: &Value) -> Option<String> {
+    if item["sessionID"] != conversation {
+        return None;
+    }
+    let key = item["id"].as_str()?;
+    match kind {
+        "permission"
+            if id(key, "per_")
+                && item["action"] == "question"
+                && item["resources"] == json!(["*"])
+                && item["source"]["type"] == "tool"
+                && item["source"]["id"].is_string()
+                && item.get("message").is_none() => {}
+        "form" if id(key, "frm_") && fields(item).is_some() => {}
+        _ => return None,
+    }
+    Some(format!("{kind}/{key}"))
+}
+
+async fn collect(
+    client: &VaporClient,
+    session: &str,
+    item: &Value,
+) -> Option<(String, Option<Value>)> {
+    if item["id"].as_str()?.starts_with("per_") {
+        let answer = client
+            .ask_opencode(session, OpenCode::PermitQuestion)
+            .await?;
+        return if answer.values == [PERMIT_TOOL] {
+            Some((answer.id, Some(json!({"decision":"once"}))))
+        } else if answer.values == [DECLINE_TOOL] {
+            Some((answer.id, Some(json!({"decision":"reject"}))))
+        } else {
+            None
+        };
+    }
+    let fields = fields(item)?;
+    let mut result = json!({});
+    let mut receipt = None;
+    let mut review = "Send these answers together?".to_owned();
+    for (i, f) in fields.iter().enumerate() {
+        let choice = client
+            .ask_opencode(
+                session,
+                OpenCode::Field {
+                    field: f.clone(),
+                    staged: fields.len() > 1,
+                },
+            )
+            .await?;
+        receipt = Some(choice.id);
+        let selected = choice.values;
+        if selected.is_empty()
+            || (!f.many && selected.len() != 1)
+            || f.many && selected.iter().any(|s| !f.labels.contains(s))
+        {
+            return None;
+        }
+        review.push_str(&format!(
+            "\n\n{}\n{}",
+            item["fields"][i]["description"].as_str()?,
+            selected.join(", ")
+        ));
+        result[format!("q{i}")] = if f.many {
+            json!(selected)
+        } else {
+            json!(selected[0])
+        };
+    }
+    if fields.len() > 1 {
+        let confirm = Field {
+            prompt: review,
+            labels: vec!["Send answers".into(), "Return to OpenCode".into()],
+            many: false,
+        };
+        let choice = client
+            .ask_opencode(
+                session,
+                OpenCode::Field {
+                    field: confirm,
+                    staged: false,
+                },
+            )
+            .await?;
+        if choice.values != ["Send answers"] {
+            return Some((choice.id, None));
+        }
+        receipt = Some(choice.id);
+    }
+    Some((receipt?, Some(json!({"answer":result}))))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Delivery {
+    Unsent,
+    Posted,
+    Returned,
+}
+
+fn poll_delay(active: bool, empty: usize) -> Option<Duration> {
+    match (active, empty) {
+        (_, 0..=3) => Some(Duration::from_millis(650)),
+        (true, _) => Some(Duration::from_secs(5)),
+        (false, _) => None,
+    }
+}
+
+impl Endpoint {
+    async fn current(&self, path: &str, item: &Value) -> bool {
+        let Some(mut detail) = self.request(path, None).await else {
+            return false;
+        };
+        if path.starts_with("form/")
+            && detail.as_object_mut().and_then(|m| m.remove("state"))
+                != Some(json!({"status":"pending"}))
+        {
+            return false;
+        }
+        detail == *item
+    }
+
+    async fn relay(
+        &self,
+        client: &VaporClient,
+        session: &str,
+        path: &str,
+        item: &Value,
+    ) -> Delivery {
+        let answer = collect(client, session, item);
+        tokio::pin!(answer);
+        let (id, data) = loop {
+            tokio::select! {
+                result=&mut answer=> match result {
+                    Some(value)=>break value,
+                    None=>return Delivery::Unsent,
+                },
+                _=sleep(Duration::from_secs(2))=>{
+                    if !self.current(path,item).await {return Delivery::Unsent;}
+                }
+            }
+        };
+        // The user may deliberately hand back a multi-page form. Only a
+        // successful response from the private form API acknowledges a POST.
+        let (delivery, accepted) = match data {
+            None => (Delivery::Returned, true),
+            Some(_) if !self.current(path, item).await => (Delivery::Unsent, false),
+            Some(body) => {
+                let ok = self
+                    .request(&format!("{path}/reply"), Some(body))
+                    .await
+                    .is_some();
+                (Delivery::Posted, ok)
+            }
+        };
+        let _ = client
+            .ask_opencode(session, OpenCode::Receipt { id, accepted })
+            .await;
+        delivery
+    }
+
+    // A second true can be the start of a tool call. Short polling covers
+    // the common case. A slow tool can keep a question pending for longer.
+    pub(super) async fn watch(
+        &self,
+        client: VaporClient,
+        session: String,
+        mut works: watch::Receiver<bool>,
+    ) {
+        let mut seen = std::collections::HashSet::new();
+        let mut empty = 4;
+        loop {
+            let active = *works.borrow_and_update();
+            let Some(delay) = poll_delay(active, empty) else {
+                if works.changed().await.is_err() {
+                    return;
+                }
+                empty = 0;
+                continue;
+            };
+            tokio::select! {
+                _=sleep(delay)=>{},
+                changed=works.changed()=>{
+                    if changed.is_err(){return;}
+                    empty=0;
+                    continue;
+                }
+            }
+            empty = (empty + 1).min(4);
+            if client.session_token_for(&session).is_none() {
+                continue;
+            }
+            for kind in ["permission", "form"] {
+                let Some(Value::Array(items)) = self.request(kind, None).await else {
+                    continue;
+                };
+                // Prune completed identities only after the client reports
+                // their absence. Never evict a pending, unconfirmed POST.
+                seen.retain(|path: &String| {
+                    !path.starts_with(kind)
+                        || items.iter().any(|item| {
+                            item["id"].as_str() == path.split_once('/').map(|(_, id)| id)
+                        })
+                });
+                for item in items.iter().take(8) {
+                    let Some(path) = pending(&self.conversation, kind, item) else {
+                        continue;
+                    };
+                    if seen.contains(&path) || !self.current(&path, item).await {
+                        continue;
+                    }
+                    let delivery = self.relay(&client, &session, &path, item).await;
+                    if delivery != Delivery::Unsent {
+                        seen.insert(path);
+                        empty = 0;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn late_questions_and_unsent_forms_are_polled_while_the_tool_is_running() {
+        assert_eq!(poll_delay(false, 4), None);
+        assert_eq!(poll_delay(true, 4), Some(Duration::from_secs(5)));
+        assert_eq!(poll_delay(true, 0), Some(Duration::from_millis(650)));
+    }
+
+    #[test]
+    fn only_the_same_conversations_question_can_be_answered() {
+        let session = "ses_aaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let mut item = json!({"id":"frm_2b565b3020025RQg7rqOhnmVuF","sessionID":session,
+            "metadata":{"kind":"question","tool":{"id":"call_1"}},
+            "fields":[{"key":"q0","title":"Targets","description":"Which targets?","type":"multiselect",
+                "options":[{"label":"Phone","value":"Phone","description":"The phone"}],"custom":true}]});
+        assert!(pending(session, "form", &item).is_some());
+        assert!(fields(&item).unwrap()[0].many);
+        assert!(pending("another", "form", &item).is_none());
+        item["fields"][0]["hidden"] = json!(true);
+        assert!(pending(session, "form", &item).is_none());
+        let mut permit = json!({"id":"per_2b565b09e001x047haF2kFZ4yq","sessionID":session,"action":"question","resources":["*"],"source":{"type":"tool","id":"call_test"}});
+        assert!(pending(session, "permission", &permit).is_some());
+        permit["action"] = json!("shell");
+        assert!(pending(session, "permission", &permit).is_none());
+        for bad in [
+            "file:///tmp/socket",
+            "http://127.0.0.1:80/a",
+            "http://127.0.0.1:0",
+            "https://example.com",
+        ] {
+            assert!(address(json!({"url":bad}).to_string().as_bytes()).is_none());
+        }
+    }
+}

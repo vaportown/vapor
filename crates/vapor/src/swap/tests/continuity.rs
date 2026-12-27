@@ -2963,6 +2963,7 @@ fn a_hidden_client_whose_login_is_looked_up_never_waits_for_good_either() {
         rx: Some(rx),
         file: None,
         client: None,
+        active: Arc::new(AtomicUsize::new(0)),
     });
     pty.copier.await_login();
     let mut looks = 0;

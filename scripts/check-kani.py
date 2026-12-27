@@ -20,6 +20,7 @@ EXPECTED = {
     "approval::kani_proofs::proof_contains_single_active_subcommand_bytes_no_panic": (
         "accepted active subcommand", "rejected nonempty subcommand",
     ),
+    "question::question_position_is_nonzero_and_bounded": ("accepted the last two-digit number",),
     "screen::kani_proofs::proof_arbitrary_byte_feed_invariants": (
         "byte input advances epoch",
     ),
@@ -109,6 +110,11 @@ def check(report, status, selected=tuple(EXPECTED)):
             required = {("screen::kani_proofs::assert_invariants", f"assertion failed: {expr}")
                         for expr in SCREEN_ASSERTIONS}
             required.add((name, "assertion failed: screen.screen_epoch >= prev_epoch"))
+        elif name == "question::question_position_is_nonzero_and_bounded":
+            required = {(name, f"assertion failed: {expr}") for expr in (
+                "(1..=99).contains(&n)", "len == if n < 10 { 1 } else { 2 }",
+                "n % 10 == usize::from(bytes[len - 1] - b'0')",
+            )}
         elif name == REPORT_HARNESS:
             required = {(name, f"assertion failed: {expr}") for expr in (
                 "rest.len() < len", "read[0] == 0x1b",

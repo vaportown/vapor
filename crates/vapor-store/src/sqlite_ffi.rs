@@ -214,8 +214,53 @@ impl SqliteConn {
     /// SQLite's synchronous setting belongs to each connection independently.
     pub fn open_durable(path: &Path) -> Result<Self, String> {
         let conn = Self::open_file(path)?;
-        conn.exec_batch("PRAGMA synchronous=FULL;")?;
+        conn.exec_batch("PRAGMA synchronous=FULL; PRAGMA journal_size_limit=8388608;")?;
         Ok(conn)
+    }
+
+    /// Opens an existing WAL database for concurrent reads without touching
+    /// the writer connection's lock.
+    pub fn open_read_only(path: &Path) -> Result<Self, String> {
+        sqlite_init();
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(text)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(text)?;
+        conn.execute_batch("PRAGMA query_only=ON;").map_err(text)?;
+        Ok(Self(conn))
+    }
+
+    /// Opens a dedicated connection for off-mutex WAL checkpoints without
+    /// acquiring the writer mutex.
+    pub(crate) fn open_checkpointer(path: &Path) -> Result<Self, String> {
+        sqlite_init();
+        let conn = Self::existing_file(path)?;
+        conn.busy_timeout(std::time::Duration::from_millis(50))
+            .map_err(text)?;
+        conn.execute_batch("PRAGMA synchronous=FULL; PRAGMA journal_size_limit=8388608;")
+            .map_err(text)?;
+        Ok(Self(conn))
+    }
+
+    /// Runs `PRAGMA wal_checkpoint(PASSIVE)` and returns `(busy, log, checkpointed)`.
+    pub fn checkpoint_passive(&self) -> Result<(i64, i64, i64), String> {
+        self.checkpoint("PASSIVE")
+    }
+
+    /// Runs `PRAGMA wal_checkpoint(TRUNCATE)` and returns `(busy, log, checkpointed)`.
+    pub fn checkpoint_truncate(&self) -> Result<(i64, i64, i64), String> {
+        self.checkpoint("TRUNCATE")
+    }
+
+    fn checkpoint(&self, mode: &str) -> Result<(i64, i64, i64), String> {
+        let rows = self.query(&format!("PRAGMA wal_checkpoint({mode})"), &[])?;
+        let row = rows
+            .first()
+            .ok_or_else(|| format!("SQLite returned no row for wal_checkpoint({mode})"))?;
+        Ok((row.get_i64(0), row.get_i64(1), row.get_i64(2)))
     }
 
     /// Derived stores can use WAL without syncing each regenerable change.
@@ -371,6 +416,11 @@ impl SqliteConn {
             .and_then(|mut stmt| stmt.execute(params_from_iter(params)))
             .map_err(text)
     }
+    /// Returns the rowid assigned by the most recent successful `INSERT` on
+    /// this connection.
+    pub fn last_insert_rowid(&self) -> i64 {
+        self.0.last_insert_rowid()
+    }
     pub fn query(&self, sql: &str, params: &[SqlVal]) -> Result<Vec<SqlRow>, String> {
         self.query_with(sql, params, false)
     }
@@ -425,6 +475,18 @@ impl SqliteConn {
 
     pub fn with_tx<T>(&self, apply: impl FnOnce(&Self) -> Result<T, String>) -> Result<T, String> {
         let tx = self.immediate()?;
+        let result = apply(self)?;
+        tx.commit().map_err(text)?;
+        Ok(result)
+    }
+
+    /// Runs `apply` in an `IMMEDIATE` transaction without waiting behind
+    /// another connection's writer. Fails immediately on lock contention.
+    pub fn try_with_tx<T>(
+        &self,
+        apply: impl FnOnce(&Self) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let tx = self.try_immediate()?;
         let result = apply(self)?;
         tx.commit().map_err(text)?;
         Ok(result)

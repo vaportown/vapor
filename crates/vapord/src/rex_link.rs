@@ -12,6 +12,7 @@ use crate::home::No;
 use crate::state::DaemonState;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Write};
@@ -567,6 +568,29 @@ pub(crate) struct Shown {
     tab: Option<(String, String)>,
 }
 
+/// Rex can keep showing a previous title across a restart or a lost reply. Recognize
+/// it without keeping a second copy of words the person can ask Vapor to forget.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct LabelId {
+    sha256: String,
+}
+
+impl LabelId {
+    pub(crate) fn of(label: &str) -> Self {
+        Self {
+            sha256: format!("{:x}", Sha256::digest(label.as_bytes())),
+        }
+    }
+
+    pub(crate) fn read(value: &Value) -> Option<Self> {
+        // Older versions stored the label itself.
+        value
+            .as_str()
+            .map(Self::of)
+            .or_else(|| Self::deserialize(value).ok())
+    }
+}
+
 /// What to write so that a pane shows a title.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Relabel {
@@ -574,7 +598,7 @@ pub(crate) struct Relabel {
     /// The tab that Vapor opened for the pane. It shows the title too.
     tab: Option<String>,
     /// Vapor's own labels that Rex shows before or after the change.
-    pub(crate) known: Vec<String>,
+    pub(crate) known: Vec<LabelId>,
 }
 
 impl Shown {
@@ -584,26 +608,27 @@ impl Shown {
     }
 
     /// The label that a person chose. Vapor gave those in `given`.
-    fn named(&self, given: &[String]) -> Option<&String> {
+    fn named(&self, given: &[LabelId]) -> Option<&String> {
         let mut labels = self.labels();
-        labels.find(|label| !is_default(label) && !given.contains(label))
+        labels.find(|label| !is_default(label) && !given.contains(&LabelId::of(label)))
     }
 
     /// Nothing when the pane shows `label` already, or when the person named it or its tab.
-    pub(crate) fn relabel(&self, label: String, given: &[String]) -> Option<Relabel> {
+    pub(crate) fn relabel(&self, label: String, given: &[LabelId]) -> Option<Relabel> {
         if self.named(given).is_some() {
             return None;
         }
         // A tab that the person opened keeps the label that Rex gave it.
-        let old = |(_, shown): &&(String, String)| given.contains(shown) && *shown != label;
+        let old =
+            |(_, shown): &&(String, String)| *shown != label && given.contains(&LabelId::of(shown));
         let tab = self.tab.as_ref().filter(old).map(|(id, _)| id.clone());
         if self.label == label && tab.is_none() {
             return None;
         }
-        let mut known = vec![label.clone()];
-        for shown in self.labels() {
-            if given.contains(shown) && !known.contains(shown) {
-                known.push(shown.clone());
+        let mut known = vec![LabelId::of(&label)];
+        for shown in self.labels().map(|s| LabelId::of(s)) {
+            if given.contains(&shown) && !known.contains(&shown) {
+                known.push(shown);
             }
         }
         Some(Relabel { label, tab, known })

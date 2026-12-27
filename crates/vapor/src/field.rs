@@ -20,15 +20,21 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
         .ok_or("Vapor could not read the current folder.")?;
     let client = VaporClient::from_env()?;
     if let Some(opts) = verification::options(args)? {
-        let mut report = send_checks(&client, &folder, opts.action.clone()).await?;
-        if let Some(finish) = verification::replay(&folder, &opts.action, &report)? {
-            report = send_checks(&client, &folder, finish).await?;
-        }
-        println!(
-            "{}",
-            shared::terminal_safe(&verification::display(&report, &opts, "vapor field")?)
-        );
-        return Ok(i32::from(!verification::exit_ok(&opts.action, &report)));
+        let preview = send_checks(&client, &folder, opts.inspect()).await?;
+        let (text, ok) = match opts.plan(&folder, &preview, "vapor field")? {
+            verification::Plan::Show(text, ok) => (text, ok),
+            verification::Plan::Record(begin) => {
+                let started = send_checks(&client, &folder, begin.clone()).await?;
+                let finish = verification::replay(&folder, &begin, &started)?;
+                let report = send_checks(&client, &folder, finish).await?;
+                (
+                    verification::display(&report, &opts, "vapor field")?,
+                    verification::exit_ok(&begin, &report),
+                )
+            }
+        };
+        println!("{}", shared::terminal_safe(&text));
+        return Ok(i32::from(!ok));
     }
     let (action, json) = parse(args)?;
     let (page, suggest) = match &action {

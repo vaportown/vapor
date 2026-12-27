@@ -322,37 +322,38 @@ impl VaporStore {
         host: &str,
         now: u64,
     ) -> Result<(Policy, Option<String>), String> {
-        let inner = self.lock();
-        let db = &inner.conn;
-        let p = policy(db, host, now)?;
-        let Some(cutoff) = now.checked_sub(3600) else {
-            return Ok((p, None));
-        };
-        if !p.enabled
-            || p.since.max(p.last_generated_at_secs) > cutoff
-            || db
-                .query_cached(
-                    "SELECT 1 FROM automatic_summary_queue WHERE host=?1 AND queued<=?2 LIMIT 1",
-                    &[host.into(), cutoff.into()],
-                )?
-                .is_empty()
-        {
-            return Ok((p, None));
-        }
-        // The allowance can stop the worker before it records an attempt.
-        let issue = if p.over_turn_limit {
-            "overrun".into()
-        } else if !p.covers_turn() {
-            "budget".into()
-        } else {
-            p.last_issue.clone()
-        };
-        Ok((p, Some(issue)))
+        self.read(|conn| {
+            conn.with_snapshot(|db| {
+                let p = policy(db, host, now)?;
+                let Some(cutoff) = now.checked_sub(3600) else {
+                    return Ok((p, None));
+                };
+                if !p.enabled
+                    || p.since.max(p.last_generated_at_secs) > cutoff
+                    || db
+                        .query_cached(
+                            "SELECT 1 FROM automatic_summary_queue WHERE host=?1 AND queued<=?2 LIMIT 1",
+                            &[host.into(), cutoff.into()],
+                        )?
+                        .is_empty()
+                {
+                    return Ok((p, None));
+                }
+                // The allowance can stop the worker before it records an attempt.
+                let issue = if p.over_turn_limit {
+                    "overrun".into()
+                } else if !p.covers_turn() {
+                    "budget".into()
+                } else {
+                    p.last_issue.clone()
+                };
+                Ok((p, Some(issue)))
+            })
+        })
     }
 
     pub fn auto_summary_status(&self, host: &str, now: u64) -> Result<Policy, String> {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        policy(&inner.conn, host, now)
+        self.read(|conn| conn.with_snapshot(|db| policy(db, host, now)))
     }
     pub fn set_auto_summary(
         &self,
@@ -414,8 +415,7 @@ impl VaporStore {
         {
             return Err("Invalid automatic summary settings".into());
         }
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.conn.with_tx(|db| {
+        self.write_tx(|db| {
             db.exec_batch(include_str!("../digest_calls.sql"))?;
             db.exec_batch(include_str!("../automatic_summaries.sql"))?;
             // Retrying a save after a lost response must preserve the original
@@ -483,7 +483,6 @@ impl VaporStore {
     /// One diagnostic for the current policy. Store no conversation identifiers
     /// or content. A completion after withdrawal cannot describe the new policy.
     pub fn note_summary(&self, w: &Work, result: SummaryResult, now: u64) -> Result<(), String> {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let issue = match result {
             SummaryResult::Published => "",
             SummaryResult::Model => "model",
@@ -495,7 +494,7 @@ impl VaporStore {
             SummaryResult::EstimateLimit => "turn-limit",
             SummaryResult::Unavailable => "unavailable",
         };
-        inner.conn.with_tx(|db| {
+        self.write_tx(|db| {
             if !has_options(db)? {
                 db.exec_batch(include_str!("../automatic_summaries.sql"))?;
             }
@@ -531,11 +530,11 @@ impl VaporStore {
         now: u64,
         active: &str,
     ) -> Result<Option<Work>, String> {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let inner = self.lock();
         if !installed(&inner.conn)? {
             return Ok(None);
         }
-        inner.conn.with_tx(|db| {
+        let work = inner.conn.with_tx(|db| {
             let p = policy(db, host, now)?;
             if !p.enabled {
                 return Ok(None);
@@ -600,7 +599,9 @@ impl VaporStore {
                 }));
             }
             Ok(None)
-        })
+        })?;
+        self.record_commit();
+        Ok(work)
     }
     pub fn finish_summary(&self, w: &Work, progress: Progress, now: u64) -> Result<(), String> {
         let retry = match progress {
@@ -614,7 +615,7 @@ impl VaporStore {
             }
             Progress::Pending | Progress::Done => None,
         };
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let inner = self.lock();
         let key = [
             w.host.as_str().into(),
             w.record.as_str().into(),
@@ -649,13 +650,15 @@ impl VaporStore {
                 &key,
             )?;
         }
+        self.record_commit();
         Ok(())
     }
     pub fn summary_capacity(&self, host: &str, observed_at: u64) -> Result<CapacityQuote, String> {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(CapacityQuote {
-            observed_at,
-            charged_since: digest::charged_since(&inner.conn, host, observed_at)?,
+        self.read(|conn| {
+            Ok(CapacityQuote {
+                observed_at,
+                charged_since: digest::charged_since(conn, host, observed_at)?,
+            })
         })
     }
     pub fn with_summary_approval<T>(
@@ -664,12 +667,7 @@ impl VaporStore {
         now: u64,
         action: impl FnOnce() -> T,
     ) -> Result<Option<T>, String> {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.conn.with_tx(|db| {
-            Ok(approval
-                .current(db, inner.clock.device_hex16(), now)?
-                .then(action))
-        })
+        self.write_tx(|db| Ok(approval.current(db, self.device_hex16(), now)?.then(action)))
     }
     /// Publish a non-content status only while an enabled grant could still
     /// reserve this specific input. Keep the reservation and publication locks
@@ -684,10 +682,9 @@ impl VaporStore {
     ) -> Result<Option<T>, String> {
         let host = &approval.job.host;
         let key = digest::identity(host, grant, lineage.0, lineage.1)?;
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.conn.with_tx(|db| {
+        self.write_tx(|db| {
             if now >= approval.job.expires_at
-                || !approval.current(db, inner.clock.device_hex16(), now)?
+                || !approval.current(db, self.device_hex16(), now)?
                 || grant.session_id != approval.session
                 || grant.max_microfuel != approval.job.policy.per_turn_microfuel
                 || grant.vendors != approval.job.policy.vendors()
@@ -714,11 +711,11 @@ impl VaporStore {
         previous: u64,
     ) -> Result<bool, String> {
         let key = digest::identity(host, grant, generation, previous)?;
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(!inner
-            .conn
-            .query_cached("SELECT 1 FROM mission_digest_calls WHERE identity=?1 AND host=?2 AND mission='automatic-summaries'", &[key.into(), host.into()])?
-            .is_empty())
+        self.read(|conn| {
+            Ok(!conn
+                .query_cached("SELECT 1 FROM mission_digest_calls WHERE identity=?1 AND host=?2 AND mission='automatic-summaries'", &[key.into(), host.into()])?
+                .is_empty())
+        })
     }
 
     pub fn reserve_summary<G>(
@@ -730,15 +727,15 @@ impl VaporStore {
         at: u64,
         hold_source: impl FnOnce(&str, &str) -> Result<Option<G>, String>,
     ) -> Result<Reserved, String> {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let inner = self.lock();
         // Use the publication lock order (store, then history). Keep the
         // history writer excluded through commit, including the rollback path.
         let mut source = None;
         let host = &*approval.job.host;
         let key = digest::identity(host, grant, lineage.0, lineage.1)?;
-        inner.conn.with_tx(|db| {
+        let res = inner.conn.with_tx(|db| {
             if at >= approval.job.expires_at
-                || !approval.current(db, inner.clock.device_hex16(), at)?
+                || !approval.current(db, self.device_hex16(), at)?
                 || !approval.job.policy.permits_model(model)
                 || approval.job.policy.choice.effort != effort
                 || grant.session_id != approval.session
@@ -781,7 +778,9 @@ impl VaporStore {
                 ],
             )?;
             Ok(Reserved::Granted)
-        })
+        })?;
+        self.record_commit();
+        Ok(res)
     }
     pub fn charge_summary(
         &self,
@@ -795,8 +794,7 @@ impl VaporStore {
             return Ok(false);
         }
         let key = digest::identity(host, grant, lineage.0, lineage.1)?;
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.conn.with_tx(|db| {
+        self.write_tx(|db| {
             let rows = db.query_cached("SELECT amount,basis FROM mission_digest_calls WHERE identity=?1 AND mission='automatic-summaries' AND host=?2", &[key.as_str().into(), host.into()])?;
             let Some(r) = rows.first() else {
                 return Ok(false);
