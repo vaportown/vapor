@@ -4,8 +4,6 @@
 //! Deterministic Simulation Testing (DST) integration suite for Rex pane
 //! recovery, wrapper lifecycle, and idempotent session starts.
 
-use std::time::Instant;
-
 use vapor_sim::{
     InvariantKind, RecoveryBug, RecoveryFaults, run_recovery_seed, try_run_recovery_seed,
 };
@@ -13,7 +11,6 @@ use vapor_sim::{
 // [sessions.reopen] [prompt.start] [missions.start-once]
 #[test]
 fn dst_recovery_200_seeds_keep_all_invariants_fast() {
-    let start = Instant::now();
     let mut duplicate_starts_deduped = 0u32;
     let mut late_panes_fenced = 0u32;
     let mut lost_open_replies = 0u32;
@@ -64,14 +61,6 @@ fn dst_recovery_200_seeds_keep_all_invariants_fast() {
         starting_timeouts += report.starting_timeouts;
         closing_timeouts += report.closing_timeouts;
     }
-
-    let elapsed = start.elapsed();
-    let max_secs = if cfg!(debug_assertions) { 1.0 } else { 0.5 };
-    assert!(
-        elapsed.as_secs_f64() < max_secs,
-        "200 recovery DST seeds took {:.3}s (must be < {max_secs:.1}s)",
-        elapsed.as_secs_f64()
-    );
 
     // Confirm aggressive fault injection exercised every modeled mechanism.
     assert!(

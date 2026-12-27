@@ -2827,9 +2827,23 @@ fn strip_wrappers(words: &[String]) -> &[String] {
                 "nice" => matches!(opt.as_str(), "-n" | "--adjustment"),
                 "sudo" => matches!(
                     opt.as_str(),
-                    "-u" | "-g" | "-C" | "-h" | "-p" | "-r" | "-t" | "-T" | "-U"
+                    "-u" | "-g"
+                        | "-C"
+                        | "-D"
+                        | "-R"
+                        | "-h"
+                        | "-p"
+                        | "-r"
+                        | "-t"
+                        | "-T"
+                        | "-U"
+                        | "--user"
+                        | "--group"
+                        | "--chdir"
+                        | "--chroot"
+                        | "--prompt"
                 ),
-                "doas" => opt == "-u",
+                "doas" => matches!(opt.as_str(), "-u" | "-C"),
                 "env" => matches!(opt.as_str(), "-u" | "-C" | "-S" | "--unset" | "--chdir"),
                 "exec" => opt == "-a",
                 "timeout" => matches!(opt.as_str(), "-k" | "-s" | "--kill-after" | "--signal"),
@@ -5166,6 +5180,10 @@ escalate when your decision depends on its value.";
             "nice -n 5 env",
             "sudo -u root env",
             "sudo -u root printenv",
+            "sudo --user root env",
+            "sudo -D /tmp env",
+            "sudo -R / env",
+            "doas -C /etc/doas.conf env",
             "timeout 10 env",
             "env -u PATH",
             "env -u PATH env",

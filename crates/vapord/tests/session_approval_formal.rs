@@ -329,17 +329,27 @@ async fn desired_policy_and_pty_ack_separation_and_wrapper_self_control_refusal(
         let status: Status = serde_json::from_str(body).unwrap();
         (code, status)
     });
-    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    let _ = state.queue_session_message_with_meta(
-        &task.id,
-        "msg/wake-ack",
-        "Wake long poll.",
-        vapor_store::shepherd::InboxMessageMeta {
-            delivery_mode: MessageDeliveryMode::BtwSideChat,
-            ..Default::default()
-        },
-    );
-    let (ack_code, ack_st) = ack_fut.await.unwrap();
+    let mut ack_fut = std::pin::pin!(ack_fut);
+    let (ack_code, ack_st) = {
+        let mut attempt = 0u32;
+        loop {
+            let key = format!("msg/wake-ack-{attempt}");
+            let _ = state.queue_session_message_with_meta(
+                &task.id,
+                &key,
+                "Wake long poll.",
+                vapor_store::shepherd::InboxMessageMeta {
+                    delivery_mode: MessageDeliveryMode::BtwSideChat,
+                    ..Default::default()
+                },
+            );
+            attempt += 1;
+            tokio::select! {
+                res = &mut ack_fut => break res.unwrap(),
+                _ = tokio::time::sleep(std::time::Duration::from_millis(10)) => {}
+            }
+        }
+    };
     assert_eq!(ack_code, 200);
     assert_eq!(
         (ack_st.revision, ack_st.enabled, ack_st.applied),

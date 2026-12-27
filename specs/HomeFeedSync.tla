@@ -188,6 +188,11 @@ OpenFeed ==
     /\ IF daemonFormat # ClientFormat /\ Flaw # "silentMismatch"
        THEN /\ clientStatus' = "format_mismatch"
             /\ clientConnSnap' = FALSE
+            /\ clientHasSnap' = FALSE
+            /\ snapConn' = 0
+            /\ clientVer' = 0
+            /\ clientHome' = 0
+            /\ clientLive' = ZeroLive
             /\ UNCHANGED <<
                 connId, connected, feedSent, feedVer, feedWake,
                 lookView, lookRev, linesLookRev, linesSent, wire,
@@ -208,10 +213,10 @@ OpenFeed ==
                                ELSE "connecting"
             /\ clientConnSnap' = FALSE
             /\ needResendLook' = (clientView # {})
+            /\ UNCHANGED <<clientHasSnap, snapConn, clientVer, clientHome, clientLive>>
     /\ UNCHANGED <<
         daemonState, daemonLive, daemonFormat, healthy,
-        clientHasSnap, snapConn, clientVer, clientHome,
-        clientView, clientLive, lookSteps, appliedBadDelta
+        clientView, lookSteps, appliedBadDelta
        >>
 
 \* Connection drops abruptly while unhealthy; client retains last good HomeFeedState
@@ -526,6 +531,7 @@ SnapshotBeforeDelta ==
 FormatMismatchSafe ==
     /\ (daemonFormat # ClientFormat) => (~connected /\ clientStatus # "connected")
     /\ (clientStatus = "connected") => (daemonFormat = ClientFormat)
+    /\ (clientStatus = "format_mismatch") => (~clientHasSnap /\ clientLive = ZeroLive)
 
 \* 3. Every Home state mutation on an open feed is accounted for by either matching
 \* `feedSent`, a pending `feedWake`, or an initial snapshot still awaiting emission.
