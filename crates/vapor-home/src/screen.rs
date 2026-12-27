@@ -23,7 +23,7 @@ use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use vapor_proto::home::{
     Home, HomeChange, HomeEvent, HomeReply, HomeRequest, Need, NeedKind, Outlook, Reply, Secs,
-    SessionState, Target,
+    SessionState, Target, Update,
 };
 
 mod detail;
@@ -254,6 +254,7 @@ pub struct Screen {
 
     said: Option<Said>,
     paste_notice: Option<PasteNotice>,
+    update_until: Option<u64>,
     away: Option<Away>,
     /// Ctrl+C was the last key, on an empty prompt.
     quitting: bool,
@@ -367,6 +368,7 @@ impl Screen {
             ms: 0,
             said: None,
             paste_notice: None,
+            update_until: None,
             away: None,
             quitting: false,
             touched: focus != Which::Prompt,
@@ -491,6 +493,7 @@ impl Screen {
         let all = [
             daemon,
             self.idle.wake_at(),
+            self.update_until,
             self.words_due,
             self.look.due,
             self.letters.wake_at(),
@@ -556,6 +559,7 @@ impl Screen {
         if let Some(home) = &mut home {
             // Only a live feed can say which requests the service holds.
             home.wake = Default::default();
+            home.update = Update::Quiet;
         }
         // A command can hold a password. The line of the session that waits may say it, too.
         for need in home.iter_mut().flat_map(|home| &mut home.needs) {
@@ -1055,6 +1059,24 @@ impl Screen {
             say(END_PASTE, Tone::Text, words);
         } else if let Some(said) = &self.said {
             say(said.key, Tone::Text, &said.words);
+        } else if self.update_until.is_some()
+            && self.connected()
+            && !self.is_busy()
+            && !self.parts[Which::Prompt as usize].has_draft()
+            && !has_board
+            && !self.first_run()
+            && let Some(prompt) = head.iter_mut().find(|line| line.key == "prompt")
+        {
+            // Replace only the hint in an empty prompt. Short panes put the
+            // folder and keys in the footer and have no spare message row.
+            let message = match &self.home.update {
+                Update::Quiet => None,
+                Update::Available { version, .. } => Some(format!("Vapor {version} available  ?")),
+                Update::Installed { version } => Some(format!("Vapor {version} installed")),
+            };
+            if let Some(message) = message.filter(|m| m.len() + 2 <= width) {
+                prompt.left = vec![Piece::new(Tone::Changed, message)];
+            }
         }
         // Before the daemon ever ran, setup says what to do about it.
         let setup = !self.known && !self.lines(Which::Setup).is_empty();
@@ -2572,6 +2594,10 @@ impl Screen {
     /// Takes in what waited, once the screen has been still for a moment.
     pub fn settle(&mut self, ms: u64) {
         self.ms = ms;
+        if self.update_until.is_some_and(|end| ms >= end) {
+            self.update_until = None;
+            self.stale = true;
+        }
         self.send_look();
         if self.letters.wake_at().is_some_and(|due| ms >= due) {
             self.letters_count();
@@ -2697,6 +2723,7 @@ impl Screen {
 
     fn change(&mut self, event: HomeEvent) {
         let was_starting = self.starting();
+        let previous = self.home.update.clone();
         let keep_previews = |messages: &mut [vapor_proto::home::Recent], selected: Option<&str>| {
             // A full read can finish after the person switches to another row.
             for recent in messages {
@@ -2738,6 +2765,10 @@ impl Screen {
                     return;
                 }
             }
+        }
+        if self.home.update != previous {
+            self.update_until =
+                (self.home.update != Update::Quiet).then_some(self.ms.saturating_add(10_000));
         }
         for which in ALL {
             let cx = self.cx(which);
@@ -2803,7 +2834,7 @@ impl Screen {
             self.stale = true;
             return;
         }
-        if let HomeRequest::Start { key, .. } = &request
+        if let HomeRequest::Start { key, .. } | HomeRequest::StartInProject { key, .. } = &request
             && self.side.start.as_ref() == Some(key)
         {
             self.side.start = match &reply {
@@ -2867,7 +2898,9 @@ impl Screen {
                 !(a.part == part && matches!(a.request, HomeRequest::FindClosed { .. }))
             });
         }
-        if let HomeRequest::Start { key, choice, .. } = &request {
+        if let HomeRequest::Start { key, choice, .. }
+        | HomeRequest::StartInProject { key, choice, .. } = &request
+        {
             // The daemon uses the prompt's key as the session ID. The feed can arrive
             // before the reply that names it.
             let session = part == Which::Prompt
@@ -2909,6 +2942,7 @@ impl Screen {
     }
 
     fn hush(&mut self) {
+        self.update_until = None;
         self.said.take_if(|said| match said.reply {
             None => true,
             Some(Since::Pending) => false,
@@ -3037,6 +3071,7 @@ fn only_words(from: &FromDaemon) -> bool {
         recently_closed: None,
         settings: None,
         wake: None,
+        update: None,
         needs: None,
         missions: None,
         views: None,

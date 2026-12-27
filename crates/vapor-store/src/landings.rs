@@ -34,13 +34,15 @@ pub const INBOX_COALESCED: &str = "coalesced";
 pub const INBOX_READER_KEEP_SECS: u64 = 90 * 24 * 60 * 60;
 
 const LANDING_COLUMNS: &str = "id, host, repo, pr, url, merge, merge_method, phase, head_sha, \
-    merge_sha, state_json, created, updated, next_poll, cancel_requested, merge_event, withdrawals, recall_started, recall_failures";
+    merge_sha, state_json, created, updated, next_poll, cancel_requested, merge_event, withdrawals, recall_started, recall_failures, reviewed_head, reviewed_base";
 
 /// Bring existing landing and inbox tables up to date without rebuilding them.
 /// Another process opening the same file may add it first, between the check and
 /// this: the column is there either way.
 pub(crate) fn migrate(conn: &SqliteConn) -> Result<(), String> {
     for column in [
+        "ALTER TABLE landings ADD COLUMN reviewed_head TEXT",
+        "ALTER TABLE landings ADD COLUMN reviewed_base TEXT",
         "ALTER TABLE landings ADD COLUMN cancel_requested INTEGER",
         "ALTER TABLE landings ADD COLUMN merge_event TEXT DEFAULT NULL",
         "ALTER TABLE landings ADD COLUMN recall_started INTEGER DEFAULT NULL",
@@ -64,11 +66,15 @@ pub(crate) fn migrate(conn: &SqliteConn) -> Result<(), String> {
             other => other?,
         }
     }
-    // 0.7.85 writes only the shared merge bit. After a rollback, an off
-    // bit revokes every request but leaves the watches intact. For an
-    // enabled merge, infer owners only if none were recorded.
+    // [land.commit] Older watches lack a reviewed target. Withdraw once and
+    // wake the supervisor to recall any queued merge using its saved receipt.
+    // After a rollback, 0.7.85 can change only the shared merge bit. Reconcile
+    // the owners after withdrawing unbound requests.
     conn.exec_batch(
-        "UPDATE landings SET person_merge = 0 WHERE NOT merge AND person_merge;
+        "UPDATE landings SET merge = 0, withdrawals = withdrawals + 1, next_poll = 0
+         WHERE merge AND next_poll IS NOT NULL
+           AND (reviewed_head IS NULL OR reviewed_base IS NULL);
+         UPDATE landings SET person_merge = 0 WHERE NOT merge AND person_merge;
          UPDATE landing_sessions SET wants_merge = 0 WHERE wants_merge AND landing_id IN (
              SELECT id FROM landings WHERE NOT merge
          );
@@ -139,6 +145,13 @@ pub struct LandingSession {
     pub muted: bool,
 }
 
+/// The exact commit and destination authorized by a merge request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LandingReview {
+    pub head: String,
+    pub base: String,
+}
+
 /// One stored landing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LandingRow {
@@ -150,6 +163,7 @@ pub struct LandingRow {
     pub url: String,
     /// Whether a caller still authorizes a merge.
     pub merge: bool,
+    pub review: Option<LandingReview>,
     /// Wire name of the merge strategy (`squash`, `merge`, or `rebase`).
     pub merge_method: String,
     /// The wire name of the phase.
@@ -354,6 +368,10 @@ fn landing_row(conn: &SqliteConn, row: &SqlRow) -> Result<LandingRow, String> {
         withdrawals: row.get_u64(16),
         recall_started: opt_u64(row, 17),
         recall_failures: row.get_u64(18),
+        review: row
+            .get_opt_string(19)
+            .zip(row.get_opt_string(20))
+            .map(|(head, base)| LandingReview { head, base }),
         sessions,
     })
 }
@@ -400,6 +418,45 @@ fn inbox_row(row: &SqlRow) -> InboxRow {
 }
 
 impl VaporStore {
+    /// A person's saved stopping point for this destination on this device.
+    pub fn landing_preference(
+        &self,
+        host: &str,
+        repository: &str,
+        base: &str,
+    ) -> Result<Option<String>, String> {
+        Ok(self.lock().conn.query(
+            "SELECT preference FROM landing_preferences WHERE host=?1 AND repository_url=?2 AND base=?3",
+            &[host.into(), repository.into(), base.into()],
+        )?.first().map(|row| row.get_string(0)))
+    }
+
+    /// Updating a preference does not start a watch or authorize a merge.
+    pub fn set_landing_preference(
+        &self,
+        host: &str,
+        repository: &str,
+        base: &str,
+        preference: Option<&str>,
+    ) -> Result<(), String> {
+        let guard = self.lock();
+        if let Some(value) = preference {
+            guard.conn.execute(
+                "INSERT INTO landing_preferences(host, repository_url, base, preference)
+                 VALUES(?1,?2,?3,?4) ON CONFLICT(host, repository_url, base)
+                 DO UPDATE SET preference=excluded.preference",
+                &[host.into(), repository.into(), base.into(), value.into()],
+            )?;
+        } else {
+            guard.conn.execute(
+                "DELETE FROM landing_preferences WHERE host=?1 AND repository_url=?2 AND base=?3",
+                &[host.into(), repository.into(), base.into()],
+            )?;
+        }
+        self.record_commit();
+        Ok(())
+    }
+
     /// Registers a session on the landing of one pull request and returns the
     /// landing with whether it was created.
     ///
@@ -448,7 +505,7 @@ impl VaporStore {
         now: u64,
     ) -> Result<LandingJoin, String> {
         let before = self.landing_for_pr(new.host, new.repo, new.pr)?;
-        self.landing_join_after_lookup(new, session_scoped, now, None, before.as_ref())
+        self.landing_join_after_lookup(new, session_scoped, now, None, before.as_ref(), None)
     }
 
     /// Capture the conversation before waiting on the forge. The pending
@@ -518,6 +575,7 @@ impl VaporStore {
         now: u64,
         recipient: Option<Arc<LandingRecipient>>,
         before: Option<&LandingRow>,
+        review: Option<&LandingReview>,
     ) -> Result<LandingJoin, String> {
         let guard = self.lock();
         let muted = recipient.is_some_and(|reader| {
@@ -645,6 +703,16 @@ impl VaporStore {
                 }
             };
             let params = [id.as_str().into()];
+            if let Some(review) = review && new.merge {
+                // A fresh approval on a different target cannot renew any other caller's.
+                let changed = conn.execute(
+                    "UPDATE landings SET reviewed_head=?2, reviewed_base=?3, person_merge=0
+                     WHERE id=?1 AND merge AND (reviewed_head IS NOT ?2 OR reviewed_base IS NOT ?3)",
+                    &[id.as_str().into(), review.head.as_str().into(), review.base.as_str().into()])?;
+                if changed != 0 {
+                    conn.execute("UPDATE landing_sessions SET wants_merge=0 WHERE landing_id=?1", &params)?;
+                }
+            }
             if !new.merge && !new.preserve_merge && !session_scoped {
                 conn.execute("UPDATE landing_sessions SET wants_merge = 0 WHERE landing_id = ?1", &params)?;
                 conn.execute("UPDATE landings SET person_merge = 0 WHERE id = ?1", &params)?;
@@ -912,13 +980,53 @@ impl VaporStore {
         })
     }
 
+    /// Drop requests tied to a superseded review, preserving watches and any
+    /// auto-merge receipt so the supervisor can attempt withdrawal after a restart.
+    pub fn landing_revoke_review(
+        &self,
+        id: &str,
+        review: &LandingReview,
+        now: u64,
+    ) -> Result<bool, String> {
+        let guard = self.lock();
+        let revoked = guard.conn.with_tx(|conn| {
+            let changed = conn.execute(
+                "UPDATE landings SET merge=0, person_merge=0, withdrawals=withdrawals+1,
+                 updated=?4, next_poll=?4
+                 WHERE id=?1 AND merge AND reviewed_head=?2 AND reviewed_base=?3
+                 AND cancel_requested IS NULL AND next_poll IS NOT NULL",
+                &[
+                    id.into(),
+                    review.head.as_str().into(),
+                    review.base.as_str().into(),
+                    now.into(),
+                ],
+            )?;
+            if changed != 0 {
+                conn.execute(
+                    "UPDATE landing_sessions SET wants_merge=0 WHERE landing_id=?1",
+                    &[id.into()],
+                )?;
+            }
+            Ok(changed != 0)
+        })?;
+        self.record_commit();
+        Ok(revoked)
+    }
+
     /// A session can withdraw its request after the last read of the forge.
-    pub fn landing_begin_merge(&self, id: &str, sha: &str) -> Result<bool, String> {
+    pub fn landing_begin_merge(
+        &self,
+        id: &str,
+        sha: &str,
+        base: Option<&str>,
+    ) -> Result<bool, String> {
         let guard = self.lock();
         let changed = guard.conn.execute(
             "UPDATE landings SET merge_sha = ?2, merge_event = NULL, recall_started = NULL, recall_failures = 0 WHERE id = ?1
-            AND merge = 1 AND next_poll IS NOT NULL AND cancel_requested IS NULL",
-            &[id.into(), sha.into()],
+            AND merge = 1 AND next_poll IS NOT NULL AND cancel_requested IS NULL
+            AND reviewed_head = ?2 AND reviewed_base = ?3",
+            &[id.into(), sha.into(), opt_text(base)],
         )?;
         self.record_commit();
         Ok(changed != 0)
@@ -1193,7 +1301,7 @@ impl VaporStore {
         now: u64,
     ) -> Result<Queued, String> {
         self.write_tx(|conn| {
-            if put.source == "mission" && !crate::missions::may_tell(conn, put.session, put.id)? {
+            if put.source == "mission" && !crate::missions::may_tell(conn, put.session, put.id, now)? {
                 return Ok(Queued::NoSession);
             }
             let mut message_id = put.id.to_owned();
@@ -1347,10 +1455,10 @@ impl VaporStore {
             let mut withheld = std::collections::BTreeSet::new();
             for row in &waiting {
                 let told = match row.source.as_str() {
-                    "mission" => crate::missions::may_tell(conn, &row.session, &row.id)?,
-                    "work" => crate::work::delivery::may_tell(conn, row)?,
+                    "mission" => crate::missions::may_tell(conn, &row.session, &row.id, now)?,
+                    "work" => crate::work::delivery::may_tell(conn, row, now)?,
                     // A check that failed or a monitor wake gives a worker something to do too.
-                    "landing" | "monitor" => !crate::missions::rests(conn, &row.session)?,
+                    "landing" | "monitor" => !crate::missions::rests(conn, &row.session, now)?,
                     _ => true,
                 };
                 if !told {
@@ -1638,6 +1746,161 @@ mod tests {
             text,
             source: "landing",
         }
+    }
+
+    // [land.commit]
+    #[test]
+    fn an_upgrade_withdraws_an_unreviewed_merge_and_keeps_its_receipt_for_recall() {
+        let dir = crate::TestDir::new("landing-legacy-review");
+        let path = dir.join("vapor.db");
+        {
+            let db = VaporStore::open(&path, HOST).unwrap();
+            let request = new("watch", 84, "a");
+            db.landing_register(&request, 10).unwrap();
+            db.landing_register(
+                &NewLanding {
+                    session: None,
+                    ..request
+                },
+                11,
+            )
+            .unwrap();
+            let mut queued = save("watch", "merging", Some(600));
+            queued.merge_sha = Some("aaa1");
+            db.landing_save(&queued, 12).unwrap();
+            db.landing_confirm_merge("watch", "aaa1", "receipt")
+                .unwrap();
+            db.lock()
+                .conn
+                .exec_batch(
+                    "ALTER TABLE landings DROP COLUMN reviewed_head;
+                     ALTER TABLE landings DROP COLUMN reviewed_base;",
+                )
+                .unwrap();
+        }
+        let db = VaporStore::open(&path, HOST).unwrap();
+        let row = db.landing("watch").unwrap().unwrap();
+        assert!(!row.merge);
+        assert_eq!(row.withdrawals, 1);
+        assert_eq!(row.sessions[0].session, "a");
+        assert_eq!(row.merge_sha.as_deref(), Some("aaa1"));
+        assert_eq!(row.merge_event.as_deref(), Some("receipt"));
+        assert_eq!(db.landing_due(HOST, 13, 1).unwrap(), [row]);
+        db.landing_retry("watch", 90).unwrap();
+        migrate(&db.lock().conn).unwrap();
+        let watch = db.landing("watch").unwrap().unwrap();
+        assert_eq!((watch.withdrawals, watch.next_poll), (1, Some(90)));
+        assert_eq!(
+            db.landing_leave("watch", "a", 14).unwrap(),
+            LandingLeave::Left
+        );
+        assert!(!db.landing("watch").unwrap().unwrap().merge);
+    }
+
+    // [land.commit]
+    #[test]
+    fn an_unbound_request_cannot_begin_a_merge_even_before_migration() {
+        let db = VaporStore::open_in_memory(HOST).unwrap();
+        db.landing_register(&new("watch", 84, "a"), 10).unwrap();
+        assert!(!db.landing_begin_merge("watch", "aaa1", None).unwrap());
+        db.lock()
+            .conn
+            .exec_batch("UPDATE landings SET reviewed_head='aaa1'")
+            .unwrap();
+        assert!(db.landing("watch").unwrap().unwrap().review.is_none());
+        assert!(!db.landing_begin_merge("watch", "aaa1", None).unwrap());
+        db.lock()
+            .conn
+            .exec_batch("UPDATE landings SET reviewed_head=NULL, reviewed_base='main'")
+            .unwrap();
+        assert!(
+            !db.landing_begin_merge("watch", "aaa1", Some("main"))
+                .unwrap()
+        );
+    }
+
+    // [land.commit]
+    #[test]
+    fn a_review_survives_restart_and_a_late_poll_cannot_replace_it() {
+        let dir = crate::TestDir::new("landing-review");
+        let path = dir.join("vapor.db");
+        let request = NewLanding {
+            upgrade_merge: true,
+            ..new("watch", 84, "a")
+        };
+        let first = LandingReview {
+            head: "a".repeat(40),
+            base: "main".into(),
+        };
+        let other = LandingReview {
+            head: first.head.clone(),
+            base: "release".into(),
+        };
+        {
+            let db = VaporStore::open(&path, HOST).unwrap();
+            db.landing_join_after_lookup(&request, true, 10, None, None, Some(&first))
+                .unwrap();
+        }
+        let db = VaporStore::open(&path, HOST).unwrap();
+        let before = db.landing("watch").unwrap().unwrap();
+        assert_eq!(before.review.as_ref(), Some(&first));
+        let replacement = NewLanding {
+            session: Some(("b", Some("wrapper-2"))),
+            ..request
+        };
+        db.landing_join_after_lookup(&replacement, true, 11, None, Some(&before), Some(&other))
+            .unwrap();
+        assert!(!db.landing_revoke_review("watch", &first, 12).unwrap());
+        assert!(
+            !db.landing_begin_merge("watch", &first.head, Some("main"))
+                .unwrap()
+        );
+        assert!(
+            !db.landing_begin_merge("watch", "b", Some("release"))
+                .unwrap()
+        );
+        assert!(!db.landing_begin_merge("watch", &first.head, None).unwrap());
+        assert!(
+            db.landing_begin_merge("watch", &other.head, Some("release"))
+                .unwrap()
+        );
+        db.landing_leave("watch", "b", 13).unwrap();
+        let watch = db.landing("watch").unwrap().unwrap();
+        assert!(!watch.merge);
+        assert_eq!(watch.merge_sha.as_ref(), Some(&other.head));
+        assert_eq!(watch.sessions.len(), 1);
+    }
+
+    #[test]
+    fn landing_preferences_match_one_host_forge_repository_and_branch() {
+        let db = VaporStore::open_in_memory(HOST).unwrap();
+        let repo = "https://github.com/o/r";
+        db.set_landing_preference(HOST, repo, "MAIN", Some("review"))
+            .unwrap();
+        for (host, target, base) in [
+            ("other", repo, "MAIN"),
+            (HOST, repo, "main"),
+            (HOST, "https://github.com/other/r", "MAIN"),
+            (HOST, "https://git.example/o/r", "MAIN"),
+        ] {
+            assert_eq!(db.landing_preference(host, target, base).unwrap(), None);
+        }
+        assert_eq!(
+            db.landing_preference(HOST, repo, "MAIN")
+                .unwrap()
+                .as_deref(),
+            Some("review")
+        );
+        db.set_landing_preference(HOST, repo, "MAIN", Some("draft"))
+            .unwrap();
+        assert_eq!(
+            db.landing_preference(HOST, repo, "MAIN")
+                .unwrap()
+                .as_deref(),
+            Some("draft")
+        );
+        db.set_landing_preference(HOST, repo, "MAIN", None).unwrap();
+        assert_eq!(db.landing_preference(HOST, repo, "MAIN").unwrap(), None);
     }
 
     #[test]
@@ -2485,22 +2748,58 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn join_reviewed(db: &VaporStore, request: &NewLanding<'_>, head: &str, now: u64) {
+        let review = LandingReview {
+            head: head.into(),
+            base: "main".into(),
+        };
+        let before = db
+            .landing_for_pr(request.host, request.repo, request.pr)
+            .unwrap();
+        let joined = db
+            .landing_join_after_lookup(
+                request,
+                request.session.is_some(),
+                now,
+                None,
+                before.as_ref(),
+                Some(&review),
+            )
+            .unwrap();
+        let LandingJoin::Joined(row, created) = joined else {
+            panic!("reviewed request failed to join")
+        };
+        assert_eq!(created, before.is_none());
+        assert!(row.merge);
+        assert_eq!(row.review.as_ref(), Some(&review));
+    }
+
     #[test]
     fn a_new_attempt_cannot_reuse_an_old_enable_event() {
         let db = VaporStore::open_in_memory(HOST).unwrap();
-        db.landing_register(&new("watch", 84, "session"), 100)
-            .unwrap();
-        assert!(db.landing_begin_merge("watch", "aaa1").unwrap());
+        let request = new("watch", 84, "session");
+        join_reviewed(&db, &request, "aaa1", 100);
+        assert!(
+            db.landing_begin_merge("watch", "aaa1", Some("main"))
+                .unwrap()
+        );
         db.landing_confirm_merge("watch", "aaa1", "event-1")
             .unwrap();
         let read = || db.landing("watch").unwrap().unwrap().merge_event;
         assert_eq!(read().as_deref(), Some("event-1"));
-        assert!(db.landing_begin_merge("watch", "bbb2").unwrap());
+        join_reviewed(&db, &request, "bbb2", 101);
+        assert!(
+            db.landing_begin_merge("watch", "bbb2", Some("main"))
+                .unwrap()
+        );
         db.landing_confirm_merge("watch", "aaa1", "late").unwrap();
         assert_eq!(read(), None);
         db.landing_confirm_merge("watch", "bbb2", "event-2")
             .unwrap();
-        assert!(db.landing_begin_merge("watch", "bbb2").unwrap());
+        assert!(
+            db.landing_begin_merge("watch", "bbb2", Some("main"))
+                .unwrap()
+        );
         assert_eq!(read(), None);
     }
 
@@ -2516,18 +2815,19 @@ mod tests {
     }
 
     #[test]
-    fn migration_keeps_each_old_merge_with_its_sessions_or_the_person() {
+    fn migration_keeps_each_reviewed_merge_with_its_sessions_or_the_person() {
         let db = VaporStore::open_in_memory(HOST).unwrap();
-        db.landing_register(&new("shared", 84, "a"), 10).unwrap();
-        db.landing_register(&new("shared", 84, "b"), 10).unwrap();
-        db.landing_register(
+        join_reviewed(&db, &new("shared", 84, "a"), "aaa1", 10);
+        join_reviewed(&db, &new("shared", 84, "b"), "aaa1", 10);
+        join_reviewed(
+            &db,
             &NewLanding {
                 session: None,
                 ..new("person", 85, "")
             },
+            "aaa1",
             10,
-        )
-        .unwrap();
+        );
         db.landing_register(
             &NewLanding {
                 merge: false,
@@ -2538,7 +2838,7 @@ mod tests {
         .unwrap();
         {
             let guard = db.lock();
-            // Reproduce the schema before ownership was recorded.
+            // A rollback can leave a reviewed merge without any recorded owners.
             guard
                 .conn
                 .exec_batch(
@@ -2554,7 +2854,7 @@ mod tests {
                 upgrade_merge: true,
                 ..new("new", pr, "later")
             };
-            db.landing_join_checked(&join, true, 11).unwrap();
+            join_reviewed(&db, &join, "aaa1", 11);
             // Another open must not turn the watch-only session into an owner.
             migrate(&db.lock().conn).unwrap();
             assert_eq!(
@@ -2574,12 +2874,12 @@ mod tests {
         {
             let db = VaporStore::open(&path, HOST).unwrap();
             let session = new("shared", 84, "a");
-            db.landing_register(&session, 10).unwrap();
+            join_reviewed(&db, &session, "head", 10);
             let person = NewLanding {
                 session: None,
                 ..session
             };
-            assert!(db.landing_register(&person, 11).unwrap().0.merge);
+            join_reviewed(&db, &person, "head", 11);
 
             // The older build records its own schema mark. Its --no-merge
             // write knows nothing about either caller's individual request.
@@ -2597,16 +2897,16 @@ mod tests {
             upgrade_merge: true,
             ..new("ignored", 84, "later")
         };
-        assert!(matches!(
-            db.landing_join_checked(&later, true, 13).unwrap(),
-            LandingJoin::Joined(row, false) if row.merge
-        ));
+        join_reviewed(&db, &later, "head", 13);
         assert_eq!(
             db.landing_leave("shared", "later", 14).unwrap(),
             LandingLeave::Left
         );
         assert!(!db.landing("shared").unwrap().unwrap().merge);
-        assert!(!db.landing_begin_merge("shared", "head").unwrap());
+        assert!(
+            !db.landing_begin_merge("shared", "head", Some("main"))
+                .unwrap()
+        );
         // Both original watchers remain, even though neither wants a merge.
         assert_eq!(
             db.landing_leave("shared", "a", 15).unwrap(),
@@ -2631,10 +2931,7 @@ mod tests {
                 upgrade_merge: true,
                 ..new("ignored", 84, caller)
             };
-            assert!(matches!(
-                db.landing_join_checked(&request, true, 102).unwrap(),
-                LandingJoin::Joined(_, false)
-            ));
+            join_reviewed(&db, &request, "head", 102);
         }
         assert_eq!(
             db.landing_leave("watch", "b", 103).unwrap(),
@@ -2651,13 +2948,16 @@ mod tests {
             ..new("late", 84, "c")
         };
         assert_eq!(
-            db.landing_join_after_lookup(&upgrade, true, 104, None, Some(&before))
+            db.landing_join_after_lookup(&upgrade, true, 104, None, Some(&before), None)
                 .unwrap(),
             LandingJoin::Cancelling
         );
         let row = db.landing("watch").unwrap().unwrap();
         assert!(!row.merge && row.cancel_requested.is_none());
-        assert!(!db.landing_begin_merge("watch", "head").unwrap());
+        assert!(
+            !db.landing_begin_merge("watch", "head", Some("main"))
+                .unwrap()
+        );
         assert_eq!(
             db.landing_leave("watch", "a", 105).unwrap(),
             LandingLeave::Last
@@ -2815,7 +3115,7 @@ mod tests {
         let (row, _) = store.landing_register(&current, 111).unwrap();
         let late = new("old", 84, "record-1");
         let LandingJoin::Joined(after, false) = store
-            .landing_join_after_lookup(&late, false, 112, Some(stale), None)
+            .landing_join_after_lookup(&late, false, 112, Some(stale), None, None)
             .unwrap()
         else {
             panic!("the watch should continue")
@@ -2826,7 +3126,7 @@ mod tests {
             ..new("other", 85, "record-2")
         };
         let LandingJoin::Joined(row, true) = store
-            .landing_join_after_lookup(&unrelated, false, 113, Some(other), None)
+            .landing_join_after_lookup(&unrelated, false, 113, Some(other), None, None)
             .unwrap()
         else {
             panic!("the second watch should start")

@@ -55,7 +55,7 @@ def view(number, pr):
     """A pull request with the names that both `pr view` and GraphQL use."""
     auto = pr.get("auto") and {"enabledAt": pr["auto"], "enabledBy": {"login": "ana"}, "mergeMethod": "SQUASH"}
     return {"id": f"PR_{number}", "number": int(number), "title": "Paint the door", "url": f"https://github.com/acme/door/pull/{number}",
-            "state": pr["state"], "isDraft": False, "headRefOid": pr["sha"], "mergeable": "MERGEABLE",
+            "state": pr["state"], "isDraft": False, "headRefOid": pr["sha"], "baseRefName": pr.get("base", "main"), "mergeable": "MERGEABLE",
             "mergeStateStatus": "CLEAN" if ready(pr) else "BLOCKED", "reviewDecision": None, "autoMergeRequest": auto, "isInMergeQueue": False,
             "author": {"login": "ana"}, "updatedAt": now()}
 

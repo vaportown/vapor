@@ -124,7 +124,7 @@ Unless the requester limits publication or merging, an implementation includes a
 1. Push a topic branch and open a draft pull request against `main`. Share its link, checks, and any gaps.
 2. Have another agent review the pushed commit. Fix blockers on the same branch and get the new commit reviewed.
 3. Keep the pull request in draft with auto-merge off until review clears. Use the `hold` label for an external prerequisite.
-4. When review clears and the hold is lifted, mark the pull request ready. From a Vapor session, run `vapor land --merge <url>` with the full HTTPS URL of the reviewed pull request.
+4. When review clears and the hold is lifted, mark the pull request ready. From a Vapor session, verify the destination and commit with `vapor land preference <url>`. Run `vapor land --merge <url> --head <reviewed-commit> --base main` with the full HTTPS pull request URL and commit ID. With an older CLI, verify both on GitHub before running `vapor land --merge <url>`.
 5. If Vapor cannot watch the request, use `gh pr checks <number> --watch`, then
    `gh pr merge <number> --auto --squash --match-head-commit <reviewed-sha>`.
 6. Confirm the merge on GitHub before reporting it landed. If blocked, give the pull request link and the blocker.

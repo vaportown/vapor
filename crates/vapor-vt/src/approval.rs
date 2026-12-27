@@ -2027,9 +2027,25 @@ fn debug_string(text: &str) -> Option<String> {
                 '"' => out.push('"'),
                 '\'' => out.push('\''),
                 'u' => {
-                    let rest: String = chars.by_ref().take_while(|c| *c != '}').collect();
-                    let hex = rest.strip_prefix('{')?;
-                    out.push(char::from_u32(u32::from_str_radix(hex, 16).ok()?)?);
+                    if chars.next() != Some('{') {
+                        return None;
+                    }
+                    let mut hex = String::new();
+                    let mut closed = false;
+                    for ch in chars.by_ref() {
+                        if ch == '}' {
+                            closed = true;
+                            break;
+                        }
+                        if !ch.is_ascii_hexdigit() || hex.len() >= 6 {
+                            return None;
+                        }
+                        hex.push(ch);
+                    }
+                    if !closed || hex.is_empty() {
+                        return None;
+                    }
+                    out.push(char::from_u32(u32::from_str_radix(&hex, 16).ok()?)?);
                 }
                 _ => return None,
             },
@@ -3161,6 +3177,166 @@ mod kani_proofs {
         let found = contains_single_active_subcommand_bytes(&full[..f_len], &sub[..s_len]);
         kani::cover!(found, "accepted active subcommand");
         kani::cover!(!found && s_len > 0, "rejected nonempty subcommand");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(7)]
+    fn proof_active_subcommand_rejects_comments_quotes_and_missing_bytes() {
+        let full: [u8; 5] = kani::any();
+        let sub: [u8; 3] = kani::any();
+        let f_len: usize = kani::any();
+        let s_len: usize = kani::any();
+        kani::assume(f_len <= full.len());
+        kani::assume(s_len <= sub.len());
+        let found = contains_single_active_subcommand_bytes(&full[..f_len], &sub[..s_len]);
+
+        assert!(!found || s_len > 0);
+        assert!(!found || s_len <= f_len);
+
+        let single_line_comment = f_len > 0
+            && full[0] == b'#'
+            && (f_len <= 1 || !matches!(full[1], b'\n' | b'\r'))
+            && (f_len <= 2 || !matches!(full[2], b'\n' | b'\r'))
+            && (f_len <= 3 || !matches!(full[3], b'\n' | b'\r'))
+            && (f_len <= 4 || !matches!(full[4], b'\n' | b'\r'));
+        assert!(!(single_line_comment && found));
+
+        let unclosed_single_quote = f_len > 0
+            && full[0] == b'\''
+            && (f_len <= 1 || full[1] != b'\'')
+            && (f_len <= 2 || full[2] != b'\'')
+            && (f_len <= 3 || full[3] != b'\'')
+            && (f_len <= 4 || full[4] != b'\'');
+        let sub_unquoted = s_len > 0 && sub[0] != b'\'';
+        assert!(!(unclosed_single_quote && sub_unquoted && found));
+
+        let eq_at = |off: usize| -> bool {
+            off + s_len <= f_len
+                && (s_len == 0 || full[off] == sub[0])
+                && (s_len <= 1 || full[off + 1] == sub[1])
+                && (s_len <= 2 || full[off + 2] == sub[2])
+        };
+        let has_slice = eq_at(0) || eq_at(1) || eq_at(2) || eq_at(3) || eq_at(4);
+        assert!(!found || has_slice);
+
+        let accepted_with_context = found && f_len > s_len;
+        let comment_hidden = single_line_comment && s_len > 0 && !found;
+        let quote_hidden = unclosed_single_quote && sub_unquoted && !found;
+        kani::cover!(accepted_with_context, "accepted subcommand with context");
+        kani::cover!(comment_hidden, "comment line hides subcommand");
+        kani::cover!(quote_hidden, "single quote hides subcommand");
+    }
+
+    #[kani::proof]
+    fn proof_hides_text_blocks_bidi_and_control_keeps_printable_ascii() {
+        let c: char = kani::any();
+        let hidden = hides_text(c);
+
+        let printable_or_tab_nl = matches!(c, ' '..='~' | '\t' | '\n');
+        let bidi = matches!(
+            c,
+            '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+        );
+        let zero_width = matches!(c, '\u{200b}'..='\u{200d}' | '\u{2060}' | '\u{feff}');
+        let bad_c0 = matches!(c, '\u{0}'..='\u{8}' | '\u{b}'..='\u{1f}' | '\u{7f}');
+
+        assert!(!printable_or_tab_nl || !hidden);
+        assert!(!bidi || hidden);
+        assert!(!zero_width || hidden);
+        assert!(!bad_c0 || hidden);
+
+        let bidi_caught = bidi && hidden;
+        let control_caught = bad_c0 && hidden;
+        let ascii_kept = printable_or_tab_nl && !hidden;
+        kani::cover!(bidi_caught, "bidi override rejected");
+        kani::cover!(control_caught, "control byte rejected");
+        kani::cover!(ascii_kept, "printable ascii accepted");
+    }
+
+    #[kani::proof]
+    fn proof_approval_navigation_and_once_choice_invariants() {
+        let selected: usize = kani::any();
+        let approve_once: usize = kani::any();
+        let choice_count: usize = kani::any();
+        let unclear_tag: u8 = kani::any();
+        let has_codex_ctx: bool = kani::any();
+        let turn_grant: bool = kani::any();
+        let has_shortcut: bool = kani::any();
+        kani::assume(unclear_tag <= 8);
+
+        let unclear = match unclear_tag {
+            0 => None,
+            1 => Some(TOO_MANY_BREAKS),
+            2 => Some(CLIPPED),
+            3 => Some(OFF_SCREEN),
+            4 => Some(UNREADABLE),
+            5 => Some(AMBIGUOUS),
+            6 => Some(HIDDEN_TEXT),
+            7 => Some(UNEVEN),
+            _ => Some(UNKNOWN),
+        };
+        let codex_context = has_codex_ctx.then_some(CodexApprovalContext {
+            thread: None,
+            environment: None,
+            input_question: None,
+            open_thread: false,
+            turn_grant,
+        });
+        let req = ApprovalRequest {
+            provider: ProviderKind::Codex,
+            codex_context,
+            kind: ApprovalKind::Command,
+            summary: String::new(),
+            reason: None,
+            selected,
+            approve_once,
+            choice_count,
+            unclear,
+            readings: Vec::new(),
+            shortcut: has_shortcut.then_some(&b"\x0b"[..]),
+            shown: None,
+            part: None,
+        };
+
+        let once = req.once_choice();
+        let step = req.next_step();
+        let reject_idx = req.reject();
+
+        assert!(req.unclear.is_none() || once.is_none());
+        assert!(!has_codex_ctx || !turn_grant || once.is_none());
+        assert!(has_shortcut || (step == FolderStep::Confirm) == (selected == approve_once));
+        assert!(choice_count == 0 || reject_idx < choice_count);
+        assert!(choice_count > 0 || reject_idx == 0);
+
+        let clear_offers = once.is_some();
+        let unclear_blocks = req.unclear.is_some() && once.is_none();
+        let turn_grant_blocks =
+            has_codex_ctx && turn_grant && req.unclear.is_none() && once.is_none();
+        let moves_down = !has_shortcut && step == FolderStep::MoveDown;
+        let moves_up = !has_shortcut && step == FolderStep::MoveUp;
+        kani::cover!(clear_offers, "clear menu offers once choice");
+        kani::cover!(unclear_blocks, "unclear menu blocks once choice");
+        kani::cover!(turn_grant_blocks, "turn grant blocks once choice");
+        kani::cover!(moves_down, "pointer moves down toward choice");
+        kani::cover!(moves_up, "pointer moves up toward choice");
+    }
+
+    #[kani::proof]
+    fn proof_leading_control_keyword_bounds() {
+        let buf: [u8; 6] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let kw = leading_control_keyword_len(&buf[..len]);
+        if let Some(kw_len) = kw {
+            assert!(kw_len > 0 && kw_len < len);
+            assert!(matches!(buf[kw_len], b' ' | b'\t'));
+        }
+        let matched_bang = kw == Some(1);
+        let matched_five = kw == Some(5);
+        let rejected_full = kw.is_none() && len == 6;
+        kani::cover!(matched_bang, "matched bang control keyword");
+        kani::cover!(matched_five, "matched five-byte control keyword");
+        kani::cover!(rejected_full, "rejected non-keyword prefix");
     }
 }
 
@@ -4409,6 +4585,10 @@ mod tests {
         assert_eq!(request.unclear, None);
         assert_eq!(debug_string("\"a\\u{1b}b\\\"\""), Some("a\u{1b}b\"".into()));
         assert_eq!(debug_string("\"a\"b\""), None);
+        assert_eq!(debug_string("\"\\u{41\""), None);
+        assert_eq!(debug_string("\"\\u{+41}\""), None);
+        assert_eq!(debug_string("\"\\u{}\""), None);
+        assert_eq!(debug_string("\"\\u{0000041}\""), None);
         let broken = codex_rows(&[
             "  Would you like to send input to terminal 3?",
             "  Input: \"echo safe",

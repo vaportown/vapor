@@ -1,6 +1,8 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
+#![allow(unexpected_cfgs)] // Kani sets cfg(kani) for the bounded proofs below.
+
 //! Rules for text Vapor types into a running client's terminal as if the person typed it.
 //!
 //! Typed text reaches the client as input, not as output to look at: a byte the client
@@ -150,6 +152,13 @@ const CANCEL_TAG: char = '\u{E007F}';
 /// use. Any other run of tag letters, even a well-formed flag, could spell hidden text,
 /// so only these three pass.
 const RECOMMENDED_FLAGS: [&str; 3] = ["gbeng", "gbsct", "gbwls"];
+/// The exact UTF-8 byte suffixes after [`BLACK_FLAG`] for [`RECOMMENDED_FLAGS`],
+/// so [`check`] can skip recommended flags in a single zero-allocation pass.
+const RECOMMENDED_FLAG_SUFFIXES: [&str; 3] = [
+    "\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}",
+    "\u{E0067}\u{E0062}\u{E0073}\u{E0063}\u{E0074}\u{E007F}",
+    "\u{E0067}\u{E0062}\u{E0077}\u{E006C}\u{E0073}\u{E007F}",
+];
 
 /// How many characters after a black flag at `chars[0]` belong to one of the
 /// [`RECOMMENDED_FLAGS`]: its tag letters and the cancel tag. Zero if none follows.
@@ -205,14 +214,23 @@ pub fn check(text: &str) -> Result<(), TypedTextRefused> {
     if text.len() > MAX_TYPED_BYTES {
         return Err(TypedTextRefused::TooLong);
     }
-    let mut refused = None;
-    map_outside_flags(text, |ch| {
-        if refused.is_none() {
-            refused = refusal(ch);
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if ch == BLACK_FLAG {
+            let rest = chars.as_str();
+            if let Some(after) = RECOMMENDED_FLAG_SUFFIXES
+                .iter()
+                .find_map(|suffix| rest.strip_prefix(suffix))
+            {
+                chars = after.chars();
+                continue;
+            }
         }
-        None
-    });
-    refused.map_or(Ok(()), Err)
+        if let Some(reason) = refusal(ch) {
+            return Err(reason);
+        }
+    }
+    Ok(())
 }
 
 /// Zero-width and other invisible characters that ordinary text may hold but that let
@@ -565,5 +583,93 @@ mod tests {
         }
         assert_eq!(quote_path("a`b\\c"), "`a\\u{0060}b\\u{005C}c`");
         assert_eq!(quote_path("a\u{200B}b"), "`a\\u{200B}b`");
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    // Any valid UTF-8 input up to four bytes that passes `check` contains zero
+    // ESC, CR, LF, DEL, C0 (other than tab), C1, layout, or hidden tag bytes.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn proof_check_blocks_control_escape_layout_and_tag_bytes() {
+        let raw: [u8; 4] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        let Ok(text) = std::str::from_utf8(&raw[..len]) else {
+            return;
+        };
+
+        match check(text) {
+            Ok(()) => {
+                let bytes = text.as_bytes();
+                let idx: usize = kani::any();
+                if idx < bytes.len() {
+                    let b = bytes[idx];
+                    assert!(b != 0x1b && b != b'\r' && b != b'\n' && b != 0x7f);
+                    assert!(b >= 0x20 || b == b'\t');
+                }
+                let pos: usize = kani::any();
+                if pos < bytes.len() && text.is_char_boundary(pos) {
+                    let ch = text[pos..].chars().next().unwrap();
+                    let cp = u32::from(ch);
+                    assert!(cp == 0x09 || cp >= 0x20);
+                    assert!(!(0x7F..=0x9F).contains(&cp));
+                    assert!(!(0x2028..=0x202E).contains(&cp));
+                    assert!(!(0x2066..=0x206F).contains(&cp));
+                    assert!(!(0xFFF9..=0xFFFB).contains(&cp));
+                    assert!(!(0xE0000..=0xE007F).contains(&cp));
+                }
+                let nonempty = !bytes.is_empty();
+                let starts_tab = len >= 1 && raw[0] == b'\t';
+                kani::cover!(nonempty, "ordinary utf8 line accepted");
+                kani::cover!(starts_tab, "tab accepted by check");
+            }
+            Err(err) => {
+                let tag = err as u8;
+                let is_ctrl = tag == TypedTextRefused::Control as u8;
+                let is_csi = is_ctrl && len >= 2 && raw[0] == 0x1b && raw[1] == b'[';
+                let is_osc = is_ctrl && len >= 2 && raw[0] == 0x1b && raw[1] == b']';
+                let is_eol = is_ctrl && len >= 1 && (raw[0] == b'\r' || raw[0] == b'\n');
+                let is_layout = tag == TypedTextRefused::Layout as u8;
+                let is_tag = tag == TypedTextRefused::HiddenTag as u8;
+                kani::cover!(is_csi, "csi escape refused");
+                kani::cover!(is_osc, "osc escape refused");
+                kani::cover!(is_eol, "cr or lf refused by check");
+                kani::cover!(is_layout, "layout control refused");
+                kani::cover!(is_tag, "hidden tag refused");
+            }
+        }
+    }
+
+    // Over all Unicode scalar values, `refusal` rejects every C0 (except tab),
+    // DEL, C1, bidirectional/layout control, line/paragraph separator, and tag
+    // code point.
+    #[kani::proof]
+    fn proof_refusal_blocks_all_unicode_control_layout_and_tag_chars() {
+        let ch: char = kani::any();
+        let cp = u32::from(ch);
+        let res = refusal(ch);
+        let is_control = cp <= 0x001F && ch != '\t' || (0x007F..=0x009F).contains(&cp);
+        let is_layout = (0x2028..=0x202E).contains(&cp)
+            || (0x2066..=0x206F).contains(&cp)
+            || (0xFFF9..=0xFFFB).contains(&cp);
+        let is_tag = (0xE0000..=0xE007F).contains(&cp);
+        assert!(is_control == (res == Some(TypedTextRefused::Control)));
+        assert!(is_layout == (res == Some(TypedTextRefused::Layout)));
+        assert!(is_tag == (res == Some(TypedTextRefused::HiddenTag)));
+        assert!((!is_control && !is_layout && !is_tag) == res.is_none());
+        let esc_refused = res == Some(TypedTextRefused::Control) && cp == 0x1b;
+        let c1_csi_refused = res == Some(TypedTextRefused::Control) && cp == 0x9b;
+        let bidi_refused = res == Some(TypedTextRefused::Layout) && cp == 0x202e;
+        let tag_refused = res == Some(TypedTextRefused::HiddenTag) && cp == 0xE0001;
+        let text_accepted = res.is_none() && ch == 'a';
+        kani::cover!(esc_refused, "esc refused");
+        kani::cover!(c1_csi_refused, "c1 csi refused");
+        kani::cover!(bidi_refused, "bidi override refused");
+        kani::cover!(tag_refused, "tag char refused");
+        kani::cover!(text_accepted, "ordinary text accepted");
     }
 }

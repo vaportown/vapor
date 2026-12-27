@@ -935,6 +935,23 @@ fn a_command_that_waits_for_the_person_is_never_kept() {
     assert_eq!(screen.home, sent, "it stays on screen");
 }
 
+// [prompt.choice] [prompt.start]
+#[test]
+fn cached_project_names_work_before_the_first_feed() {
+    let mut home = sample::quiet();
+    let project = vapor_proto::home::ProjectMatch {
+        folder: "/src/orchard.test".into(),
+        identity: "known".into(),
+    };
+    home.choices.projects.push(project.clone());
+    let saved = Saved::new(Some(home), Default::default(), None);
+    let mut screen = Screen::new(parts(), Some(saved), None);
+    screen.input(Input::Paste("Fix orchard.test".into()), 0);
+    screen.input(Input::Key(Key::plain(Code::Enter)), 1);
+    assert!(screen.effects().into_iter().any(|e| matches!(e,
+        Effect::Ask(_,HomeRequest::StartInProject{project:chosen,..}) if *chosen==project)));
+}
+
 fn start_from_prompt(screen: &mut Screen, ms: u64) -> (u64, String) {
     screen.input(Input::Paste("Check the build".into()), ms);
     screen.input(Input::Key(Key::plain(Code::Enter)), ms + 10);
@@ -1810,6 +1827,40 @@ fn wake_shortcuts_wait_for_the_service_and_match_the_pictures() {
     screen.daemon(all(home), 4_600);
     assert!(!text(&mut screen).contains("Keep awake ["));
     assert_eq!(change(&mut screen, 5_100, false), None);
+}
+
+// [screen.restart] [screen.widths] Updates never take focus or become requests.
+#[test]
+fn update_notices_yield_to_input_and_disappear_when_withdrawn() {
+    for width in [40, 60, 80, 120] {
+        let mut home = sample::quiet();
+        home.update = Update::Available {
+            version: "1.2.3".into(),
+            command: "vapor update".into(),
+        };
+        let mut screen = opened(home.clone(), true, width, 24);
+        let first = text(&mut screen);
+        assert!(first.contains("1.2.3 available"), "{width}: {first}");
+        assert!(screen.home.needs.is_empty());
+        screen.settle(10_001);
+        assert!(!text(&mut screen).contains("1.2.3"));
+        press(&mut screen, Code::Char('?'), 11_000);
+        let help = text(&mut screen);
+        assert!(help.contains("vapor update"), "{width}: {help}");
+        screen.daemon(all(sample::quiet()), 12_000);
+        assert!(!text(&mut screen).contains("1.2.3"));
+        press(&mut screen, Code::Esc, 13_000);
+        screen.daemon(all(home.clone()), 14_000);
+        press(&mut screen, Code::Char('x'), 15_000);
+        assert_eq!(draft(&screen), "x");
+        assert!(!text(&mut screen).contains("1.2.3"));
+        home.update = Update::Installed {
+            version: "1.2.3".into(),
+        };
+        screen.daemon(all(home), 16_000);
+        assert_eq!(draft(&screen), "x");
+        assert!(!text(&mut screen).contains("1.2.3"));
+    }
 }
 
 // [screen.tap] [screen.widths]

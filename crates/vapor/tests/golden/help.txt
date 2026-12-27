@@ -76,9 +76,9 @@ USAGE:
   vapor notification --help               Read and answer what needs you on this host
   vapor msg send|reply --help             Ask a question or reply to another session on this host
   vapor land [<number|url>] [--no-merge | --merge] [--wait]
-      A new watch requests a merge by default. Use --no-merge to watch checks
-      only. Add --wait to wait for the result in this terminal.
-      After approval, use `vapor land --merge <url>` with the full pull request URL.
+      Watch checks by default. Add --wait for the result in this terminal.
+      After review and permission, use --merge with the full pull request URL.
+  vapor land preference <url>            Check the base, head, and saved stopping point
   vapor prs list|track|untrack|sweep      Follow a review or request a reminder after it merges
   vapor monitor add|ls|show|done|rm       Watch a schedule or GitHub run across harness switches
   vapor mission --help                    Keep a piece of work going until it is done

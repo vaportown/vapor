@@ -29,11 +29,22 @@ def sample(unreachable=False, selected=names):
                 "(1..=99).contains(&n)", "len == if n < 10 { 1 } else { 2 }",
                 "n % 10 == usize::from(bytes[len - 1] - b'0')",
             )]
-        elif name.startswith("terminal_input::"):
+        elif name == runner["REPORT_HARNESS"]:
             checks = [(name, "assertion failed: " + expr) for expr in (
                 "rest.len() < len", "read[0] == 0x1b",
                 r"index >= read.len() || !matches!(read[index], b'\r' | b'\n' | 3)",
             )]
+        elif name == runner["PREFIX_HARNESS"]:
+            checks = [(name, "assertion failed: " + expr) for expr in sorted(runner["PREFIX_ASSERTIONS"])]
+        elif name == runner["REFUSAL_HARNESS"]:
+            checks = [(name, "assertion failed: " + expr) for expr in sorted(runner["REFUSAL_ASSERTIONS"])]
+        elif name == runner["CHECK_HARNESS"]:
+            checks = [(name, "assertion failed: " + expr) for expr in sorted(runner["CHECK_ASSERTIONS"])]
+        elif name in runner["APPROVAL_ASSERTIONS"]:
+            checks = [(name, "assertion failed: " + expr)
+                      for expr in runner["APPROVAL_ASSERTIONS"][name]]
+            if name == "approval::kani_proofs::proof_active_subcommand_rejects_comments_quotes_and_missing_bytes":
+                checks.append(("approval::contains_single_active_subcommand_bytes", "bounds"))
         else:
             checks = [("approval::contains_single_active_subcommand_bytes", "bounds")]
         # Kani reports library checks alongside the protected assertions.
@@ -56,14 +67,61 @@ class ResultTests(unittest.TestCase):
     def test_declared_proofs_match_the_reviewed_list(self):
         # Catch a new proof at preflight. The verifier must still report each
         # fully qualified name, its successful checks and its witnesses.
-        src = Path(__file__).resolve().parents[1] / "crates/vapor-vt/src"
+        root = Path(__file__).resolve().parents[1]
         declared = []
-        for path in src.rglob("*.rs"):
-            text = path.read_text()
-            proofs = re.findall(r"#\[kani::proof\]\s*(?:#\[.*\]\s*)*fn (\w+)\(", text)
-            self.assertEqual(len(proofs), text.count("#[kani::proof]"), path)
-            declared.extend(proofs)
+        for crate in runner["CRATES"]:
+            src = root / "crates" / crate / "src"
+            for path in src.rglob("*.rs"):
+                text = path.read_text()
+                proofs = re.findall(r"#\[kani::proof\]\s*(?:#\[.*\]\s*)*fn (\w+)\(", text)
+                self.assertEqual(len(proofs), text.count("#[kani::proof]"), path)
+                declared.extend(proofs)
         self.assertCountEqual(declared, [name.split("::")[-1] for name in names])
+
+    def test_prefix_and_typed_input_harnesses_and_crates(self):
+        good = sample()
+        crate_for = runner["crate_for"]
+        for name, expected_crate, required_texts in (
+            (
+                runner["PREFIX_HARNESS"],
+                "vapor-vt",
+                (
+                    "consumed > 0 && consumed <= split",
+                    "full_kind == kind",
+                    "split == 0 || prefix[0] == 0x1b",
+                    "report boundary stable under trailing bytes",
+                    "buffered prefix completes as six-byte pointer",
+                ),
+            ),
+            (
+                runner["REFUSAL_HARNESS"],
+                "vapor-core",
+                (
+                    "is_control == (res == Some(TypedTextRefused::Control))",
+                    "is_layout == (res == Some(TypedTextRefused::Layout))",
+                    "esc refused",
+                    "bidi override refused",
+                ),
+            ),
+            (
+                runner["CHECK_HARNESS"],
+                "vapor-core",
+                (
+                    r"b != 0x1b && b != b'\r' && b != b'\n' && b != 0x7f",
+                    "!(0x2028..=0x202E).contains(&cp)",
+                    "csi escape refused",
+                    "osc escape refused",
+                    "hidden tag refused",
+                ),
+            ),
+        ):
+            self.assertIn(name, names)
+            self.assertEqual(crate_for(name), expected_crate)
+            for text in required_texts:
+                with self.subTest(harness=name, text=text):
+                    self.assertIn(text, good)
+                    with self.assertRaises(ValueError):
+                        check(good.replace(text, "unrelated", 1), 0)
 
     def test_numbered_question_bounds_are_required(self):
         name = "question::question_position_is_nonzero_and_bounded"
@@ -91,6 +149,21 @@ class ResultTests(unittest.TestCase):
                 self.assertIn(text, good)
                 with self.assertRaises(ValueError):
                     check(good.replace(text, "unrelated", 1), 0)
+
+    def test_approval_assertions_and_witnesses(self):
+        good = sample()
+        for name, exprs in runner["APPROVAL_ASSERTIONS"].items():
+            self.assertIn(name, names)
+            for expr in exprs:
+                with self.subTest(name=name, expr=expr):
+                    self.assertIn(expr, good)
+                    with self.assertRaises(ValueError):
+                        check(good.replace(expr, "unrelated", 1), 0)
+            for witness in runner["EXPECTED"][name]:
+                with self.subTest(name=name, witness=witness):
+                    self.assertIn(witness, good)
+                    with self.assertRaises(ValueError):
+                        check(good.replace(witness, "unrelated", 1), 0)
 
     def test_parallel_results_belong_to_the_selected_proof(self):
         for index, name in enumerate(names):

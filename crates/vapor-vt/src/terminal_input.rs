@@ -308,3 +308,83 @@ fn short_reports_cannot_hide_submit_or_cancel() {
         assert!(index >= read.len() || !matches!(read[index], b'\r' | b'\n' | 3));
     }
 }
+
+// Prefix stability of `first`: once `first` commits to a leading token on any
+// prefix of up to six bytes, appending further bytes never changes an escape
+// sequence's boundary or kind, and never reclassifies plain keys as a report
+// or pointer. By induction over chunks, `InputJoiner` produces identical bytes
+// and classifications across arbitrary read boundaries.
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(8)]
+fn prefix_stability_across_chunk_boundaries() {
+    let input: [u8; 6] = kani::any();
+    let len: usize = kani::any();
+    let split: usize = kani::any();
+    kani::assume(len <= input.len());
+    kani::assume(split <= len);
+    let prefix = &input[..split];
+    let full = &input[..len];
+
+    let prefix_first = first(prefix);
+    let full_first = first(full);
+    let has_tail = split < len;
+
+    match prefix_first {
+        Some((kind, consumed)) => {
+            assert!(consumed > 0 && consumed <= split);
+            assert!(full_first.is_some());
+            let (full_kind, full_consumed) = full_first.unwrap();
+            let kind_tag = kind as u8;
+            if prefix[0] == 0x1b {
+                assert!(full_kind == kind);
+                assert!(full_consumed == consumed);
+                let report_stable = has_tail && kind_tag == TerminalInput::Report as u8;
+                let pointer_stable = has_tail && kind_tag == TerminalInput::Pointer as u8;
+                let escape_key_stable = has_tail && kind_tag == TerminalInput::Keys as u8;
+                kani::cover!(report_stable, "report boundary stable under trailing bytes");
+                kani::cover!(
+                    pointer_stable,
+                    "pointer boundary stable under trailing bytes"
+                );
+                kani::cover!(
+                    escape_key_stable,
+                    "escape key boundary stable under trailing bytes"
+                );
+            } else {
+                assert!(kind == TerminalInput::Keys);
+                assert!(full_kind == TerminalInput::Keys);
+                assert!(full_consumed >= consumed);
+                let plain_extends = has_tail && full_consumed > consumed;
+                kani::cover!(plain_extends, "plain key run extends across chunk boundary");
+            }
+        }
+        None => {
+            // Only an empty slice or an incomplete escape sequence is buffered
+            // by `InputJoiner::push` until the next read arrives.
+            assert!(split == 0 || prefix[0] == 0x1b);
+            let completed: u8 = match full_first {
+                Some((TerminalInput::Report, _)) => 1,
+                Some((TerminalInput::Pointer, 6)) => 2,
+                None => 3,
+                _ => 0,
+            };
+            let split_mid = split > 0 && has_tail;
+            let completes_report = split_mid && completed == 1;
+            let completes_pointer = split_mid && completed == 2;
+            let stays_incomplete = split_mid && completed == 3;
+            kani::cover!(
+                completes_report,
+                "buffered prefix completes as terminal report"
+            );
+            kani::cover!(
+                completes_pointer,
+                "buffered prefix completes as six-byte pointer"
+            );
+            kani::cover!(
+                stays_incomplete,
+                "buffered prefix stays incomplete after second chunk"
+            );
+        }
+    }
+}

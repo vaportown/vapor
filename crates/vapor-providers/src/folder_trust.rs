@@ -131,6 +131,39 @@ pub fn trusted(
     Some(trusted)
 }
 
+/// Read each record once for the local prompt. A refusal on any Codex
+/// login wins over every yes, including those from Claude Code. An unreadable
+/// Codex record could contain a refusal and rules out automatic selection.
+pub fn approved_roots(home: &Path, claude: &[PathBuf], codex: &[PathBuf]) -> Vec<String> {
+    let mut answers = claude_said(None, Some(home));
+    for login in claude.iter().filter(|login| login.is_absolute()) {
+        answers.extend(claude_said(Some(login), Some(home)));
+    }
+    let codex = codex.iter().filter(|login| !login.as_os_str().is_empty());
+    for login in std::iter::once(None).chain(codex.map(|p| Some(p.as_path()))) {
+        if login.is_some_and(|p| !p.is_absolute()) {
+            return Vec::new();
+        }
+        let Some(said) = codex_said(login, Some(home)) else {
+            return Vec::new();
+        };
+        for (path, yes) in said {
+            if !yes
+                && Path::new(&path).is_absolute()
+                && let Ok(actual) = Path::new(&path).canonicalize()
+                && let Some(actual) = actual.to_str()
+            {
+                answers.insert(actual.into(), false);
+            }
+            *answers.entry(path).or_insert(true) &= yes;
+        }
+    }
+    answers
+        .into_iter()
+        .filter_map(|(root, yes)| yes.then_some(root))
+        .collect()
+}
+
 /// What the person said on the login in `folder` when Claude Code asked whether the project of
 /// `cwd` may import files from another folder. `None` if it never asked there or if the record
 /// cannot be read cleanly.
@@ -323,6 +356,27 @@ mod tests {
             .unwrap();
         let real = dir.path().canonicalize().unwrap();
         (dir, real)
+    }
+
+    // [approvals.judge]
+    #[test]
+    fn the_catalog_requires_a_yes_and_respects_every_codex_refusal() {
+        let (_tmp, home) = place("projects");
+        let codex = home.join("codex");
+        fs::create_dir(&codex).unwrap();
+        fs::write(
+            home.join(".claude.json"),
+            r#"{"projects":{"/src/site":{"hasTrustDialogAccepted":true}}}"#,
+        )
+        .unwrap();
+        assert!(approved_roots(&home, &[], &["relative".into()]).is_empty());
+        let list = || approved_roots(&home, &[], from_ref(&codex));
+        assert_eq!(list(), ["/src/site"]);
+        let config = codex.join("config.toml");
+        fs::write(&config,"[projects.'/src/site/']\ntrust_level='untrusted'\n[projects.'/src/api']\ntrust_level='trusted'").unwrap();
+        assert_eq!(list(), ["/src/api"]);
+        fs::write(config, "[").unwrap();
+        assert!(list().is_empty());
     }
 
     /// Links `tree` to the repository whose shared folder is `shared`, as `git worktree add`

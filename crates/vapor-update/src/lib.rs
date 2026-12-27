@@ -202,6 +202,17 @@ impl Context {
         Ok(changed)
     }
 
+    /// Restores automatic updates paused by an earlier manual rollback once `self.running`
+    /// is active at a newer release than the rollback target.
+    pub fn resume_rollback(&self) {
+        rollback::resume(
+            &self.layout,
+            &self.config_dir,
+            &self.state_dir,
+            &self.running,
+        );
+    }
+
     fn confirm_auto(&self) -> Result<(), UpdateError> {
         if self.installed() != self.running {
             return Err(UpdateError::Io(
@@ -524,6 +535,8 @@ pub struct Switch {
 /// What one background check did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Background {
+    /// Offered to this install but not installed by the check.
+    pub available: Option<Version>,
     /// A line for the daemon's log, when something happened worth saying.
     pub line: Option<String>,
     /// How the check ended; `None` when no check ran.
@@ -563,6 +576,7 @@ pub fn background_check(ctx: &Context, fetch: &dyn Fetch, keys: &[&str]) -> Back
                 manifest_url,
                 ..
             } => {
+                out.available = Some(version.clone());
                 let attempt = (auto && !ctx.plain).then(|| {
                     updater
                         .manifest(&manifest_url)
@@ -574,6 +588,7 @@ pub fn background_check(ctx: &Context, fetch: &dyn Fetch, keys: &[&str]) -> Back
                 };
                 match attempt {
                     Some(Ok(v)) => {
+                        out.available = None;
                         state.available = None;
                         state.noted = None;
                         state.installed = Some(v.to_string());
@@ -1079,7 +1094,9 @@ mod tests {
         let keys = [public.as_str()];
         let mut ctx = context(&root, "0.7.0");
         ctx.settings.mode = settings::Mode::Notify;
-        assert_eq!(background_check(&ctx, &fake, &keys).line, None);
+        let notice = background_check(&ctx, &fake, &keys);
+        assert_eq!(notice.line, None);
+        assert_eq!(notice.available, Some(v("0.8.0")));
         assert_eq!(
             UpdateState::load(&ctx.state_dir).available.as_deref(),
             Some("0.8.0")
@@ -1098,6 +1115,7 @@ mod tests {
         assert!(ctx.layout.kept().is_empty());
         let done = background_check(&ctx, &fake, &keys);
         assert_eq!(done.line.as_deref(), Some("installed Vapor 0.8.0"));
+        assert_eq!(done.available, None);
         assert_eq!(done.checked, Some(CheckOutcome::Available));
         assert_eq!(
             done.switched,

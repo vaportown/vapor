@@ -1,7 +1,8 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! File and folder names for the prompt's @ picker. Only the reader touches disk.
+//! File and folder names for the prompt's @ picker and project matcher.
+//! Only background readers touch disk.
 
 use crate::run::Event;
 use std::cmp::Reverse;
@@ -18,6 +19,8 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use vapor_os::process;
 
 const LIMIT: usize = 100_000;
+// The matcher streams names without keeping a picker entry per path.
+const TRACKED: usize = 250_000;
 const BYTES: usize = 16_000_000;
 const PAGE: usize = 256;
 const TIME: Duration = Duration::from_secs(5);
@@ -382,27 +385,8 @@ impl Reader {
         if self.stopped() {
             return;
         }
-        let mut git = Command::new("git");
-        git.current_dir(folder)
-            .args([
-                "--no-pager",
-                "-c",
-                "core.fsmonitor=false",
-                "ls-files",
-                "-co",
-                "--exclude-standard",
-                "-z",
-            ])
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_OPTIONAL_LOCKS", "0")
-            .env("GIT_NO_LAZY_FETCH", "1")
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_INDEX_FILE");
-        #[cfg(test)]
-        git.env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("HOME", folder);
+        let mut git = list_files(folder);
+        git.args(["-o", "--exclude-standard"]);
         if self.git(&mut git, folder) || self.stopped() {
             return;
         }
@@ -527,9 +511,7 @@ impl Reader {
     }
 
     fn git_path(&mut self, folder: &Path, path: &str) {
-        if path.chars().any(char::is_control)
-            || path.split('/').any(|s| matches!(s, "" | "." | ".."))
-        {
+        if !safe_path(path) {
             return;
         }
         let modified = folder
@@ -541,6 +523,81 @@ impl Reader {
             self.add(&path[..=i], 0);
         }
     }
+}
+
+fn list_files(folder: &Path) -> Command {
+    let mut git = Command::new("git");
+    git.current_dir(folder)
+        .args([
+            "--no-pager",
+            "-c",
+            "core.fsmonitor=false",
+            "ls-files",
+            "-c",
+            "-z",
+        ])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_INDEX_FILE");
+    #[cfg(test)]
+    git.env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("HOME", folder);
+    git
+}
+
+fn safe_path(path: &str) -> bool {
+    !path.chars().any(char::is_control) && !path.split('/').any(|s| matches!(s, "" | "." | ".."))
+}
+
+/// [prompt.choice] Only visit names from the checkout's index. Never open
+/// the listed files, search a parent repository, or fall back to a walk.
+pub(crate) fn tracked(folder: &Path, until: Instant, visit: impl FnMut(&str)) -> bool {
+    use vapor_os::paths::checkout_identity;
+    let Some(identity) = checkout_identity(folder) else {
+        return false;
+    };
+    if Instant::now() >= until
+        || folder.join(".git/index").is_symlink()
+        || folder.join(".git/config").is_symlink()
+    {
+        return false;
+    }
+    let mut git = list_files(folder);
+    git.env("GIT_DIR", ".git")
+        .env("GIT_WORK_TREE", ".")
+        .env_remove("GIT_CONFIG_COUNT")
+        .env_remove("GIT_CONFIG_PARAMETERS");
+    let Ok(output) = vapor_os::command_output::capture(&mut git, BYTES, || Instant::now() >= until)
+    else {
+        return false;
+    };
+    output.status.success()
+        && checkout_identity(folder) == Some(identity)
+        && tracked_paths(&output.stdout, until, visit)
+}
+
+fn tracked_paths(bytes: &[u8], until: Instant, mut visit: impl FnMut(&str)) -> bool {
+    if (!bytes.is_empty() && !bytes.ends_with(&[0]))
+        || bytes.iter().filter(|b| **b == 0).take(TRACKED + 1).count() > TRACKED
+    {
+        return false;
+    }
+    for name in bytes.split(|b| *b == 0) {
+        if Instant::now() >= until {
+            return false;
+        }
+        if let Ok(path) = std::str::from_utf8(name)
+            && safe_path(path)
+        {
+            visit(path);
+        }
+    }
+    Instant::now() < until
 }
 
 fn kill(child: &mut Child) {
@@ -736,6 +793,44 @@ mod tests {
         found.sort();
         assert_eq!(found, [".gitignore", "lib/", "lib/new", "lib/old"]);
         assert_eq!(paths(&read(&dir.join("lib")), "new"), ["new"]);
+
+        // [prompt.choice] Learn from the index even when the file is missing
+        // on disk, and never learn from the picker's untracked results.
+        fs::remove_file(dir.join("lib/old")).unwrap();
+        let root = dir.canonicalize().unwrap();
+        let mut learned = Vec::new();
+        assert!(tracked(&root, Instant::now() + TIME, |path| {
+            learned.push(path.to_owned())
+        }));
+        assert_eq!(learned, ["lib/old"]);
+        assert!(!tracked(&root, Instant::now(), |_| panic!()));
+        assert!(!tracked(
+            &root.join("lib"),
+            Instant::now() + TIME,
+            |_| panic!()
+        ));
+        let alias = home.path().canonicalize().unwrap().join("alias");
+        symlink(&root, &alias).unwrap();
+        assert!(!tracked(&alias, Instant::now() + TIME, |_| panic!()));
+        let other = home.path().canonicalize().unwrap();
+        symlink(root.join(".git"), other.join(".git")).unwrap();
+        assert!(!tracked(&other, Instant::now() + TIME, |_| panic!()));
+        fs::rename(root.join(".git/index"), root.join(".git/other")).unwrap();
+        symlink("other", root.join(".git/index")).unwrap();
+        assert!(!tracked(&root, Instant::now() + TIME, |_| panic!()));
+    }
+
+    // [prompt.choice]
+    #[test]
+    fn tracked_paths_stop_at_the_cap_and_ignore_unsafe_names() {
+        let until = Instant::now() + TIME;
+        let input = b"bad\xff\0../other\0bad\nline\0src/ok.rs\0";
+        let mut names = Vec::new();
+        assert!(tracked_paths(input, until, |path| names.push(path.to_owned())));
+        assert_eq!(names, ["src/ok.rs"]);
+        let overflow = b"x\0".repeat(TRACKED + 1);
+        assert!(!tracked_paths(&overflow, until, |_| panic!()));
+        assert!(!tracked_paths(b"partial", until, |_| panic!()));
     }
 
     #[test]

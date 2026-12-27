@@ -11,7 +11,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 use vapor_core::{choice, strength};
 use vapor_proto::dispatch::Started;
-use vapor_proto::home::{Effort, Family};
+use vapor_proto::home::Effort;
 use vapor_proto::{AccountId, AccountRecord, ProviderKind};
 use vapor_providers::claude_running::{Aside, Running};
 use vapor_providers::model_cache::{self, Lists};
@@ -510,12 +510,7 @@ impl Kept {
     pub(super) fn started(&self, kind: ProviderKind) -> Option<Started> {
         let (model, end) = without_level(kind, self.model.as_deref()?);
         let client = model_cache::client(kind);
-        let family = Family::ALL.into_iter().find(|family| {
-            family.client() == client
-                && model
-                    .split(|c: char| !c.is_ascii_alphanumeric())
-                    .any(|word| word.eq_ignore_ascii_case(family.name()))
-        })?;
+        let family = choice::family_for(client, model)?;
         let mut started = Started {
             effort: self.step.as_deref().and_then(level),
             ultra: self.ultracode,
@@ -764,6 +759,7 @@ fn settings(kind: ProviderKind, args: &[String]) -> Vec<(usize, usize, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vapor_proto::home::Family;
 
     fn kept(model: &str, effort: &str) -> Kept {
         Kept {
@@ -797,13 +793,22 @@ mod tests {
 
     #[test]
     fn an_unknown_model_in_antigravity_names_its_level_once() {
-        let own = kept("claude-opus-5-5-high", "high");
-        let typed = Kept::named("claude-opus-5-5-high");
+        let own = kept("gemini-4-hydrogen-high", "high");
+        let typed = Kept::named("gemini-4-hydrogen-high");
         for own in [own, typed] {
             let wish = own.wish(ProviderKind::Antigravity).unwrap();
-            assert_eq!(wish.release.as_deref(), Some("claude-opus-5-5"));
+            assert_eq!(wish.release.as_deref(), Some("gemini-4-hydrogen"));
             assert_eq!(wish.effort, Some(Effort::High));
         }
+        let opus = Kept::typed(
+            ProviderKind::Antigravity,
+            &["--model".into(), "claude-opus-5-5-high".into()],
+        )
+        .wish(ProviderKind::Antigravity)
+        .unwrap();
+        assert_eq!(opus.family, Family::AntigravityOpus);
+        assert_eq!(opus.release.as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(opus.effort, Some(Effort::High));
     }
 
     fn words(line: &str) -> Vec<String> {

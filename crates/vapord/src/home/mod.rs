@@ -17,12 +17,16 @@ mod live;
 pub(crate) mod missions;
 pub(crate) mod models;
 pub(crate) mod needs;
+pub(crate) mod projects;
 mod recent;
 pub(crate) mod sessions;
 mod snapshot;
 pub(crate) mod usage;
 pub(crate) mod used;
 pub(crate) mod views;
+
+#[cfg(test)]
+mod sync_formal_tests;
 
 pub(crate) use live::sight;
 pub(crate) use recent::screen_pids;
@@ -44,13 +48,24 @@ use vapor_proto::home::{self as wire, Home, HomeReply, HomeRequest, Refusal, Tar
 pub(crate) struct Signal {
     wake: tokio::sync::watch::Sender<u64>,
     screen_opened: tokio::sync::Notify,
+    projects: std::sync::Mutex<Vec<wire::ProjectMatch>>,
     looks: recent::Looks,
     sights: live::Sights,
     disk: disk::Monitor,
     pub(crate) manual: crate::awake::Manual,
+    update: vapor_store::locks::Mutex<wire::Update>,
 }
 
 impl Signal {
+    pub(crate) fn show_update(&self, next: wire::Update) {
+        let mut update = self.update.lock().unwrap();
+        if *update != next {
+            *update = next;
+            drop(update);
+            self.wake.send_modify(|n| *n += 1);
+        }
+    }
+
     pub(crate) fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
         self.wake.subscribe()
     }
@@ -68,6 +83,7 @@ pub(crate) fn read(state: &DaemonState) -> Home {
     let missions = missions::read(state, &sessions, &needs);
     let now = DaemonState::now_secs();
     let (usage, models, choices) = usage::screen(state, now, state.logins_now(now));
+    let update = state.home_signal().update.lock().unwrap().clone();
     Home {
         version: 0,
         rex: crate::rex_link::status(state),
@@ -78,6 +94,7 @@ pub(crate) fn read(state: &DaemonState) -> Home {
         recently_closed,
         settings: crate::settings::for_models(state, &models),
         wake: state.home_signal().manual.read(),
+        update,
         needs,
         views: views::cards(state),
         work: crate::work::cards(state),
@@ -180,9 +197,30 @@ pub(crate) async fn carry_out(state: &DaemonState, request: HomeRequest) -> Home
             instead_of,
         } => match choice.target {
             Target::Model(family) => {
-                actions::start(state, key, prompt, (family, choice), from, instead_of).await
+                actions::start(state, key, prompt, (family, choice), from, instead_of, None).await
             }
             Target::Mission => missions::start(state, key, prompt, choice.folder).await,
+        },
+        HomeRequest::StartInProject {
+            key,
+            prompt,
+            choice,
+            project,
+            instead_of,
+        } => match choice.target {
+            Target::Model(family) if choice.folder.as_ref() == Some(&project.folder) => {
+                actions::start(
+                    state,
+                    key,
+                    prompt,
+                    (family, choice),
+                    None,
+                    instead_of,
+                    Some(*project),
+                )
+                .await
+            }
+            _ => Err(projects::changed()),
         },
         HomeRequest::Open { session, from } => match missions::chat(state, session).await {
             Ok(session) => actions::open(state, session, from).await,

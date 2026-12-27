@@ -116,6 +116,16 @@ fn login(id: &str) -> Login {
 }
 
 impl Hands for Stand {
+    fn now(&self) -> Secs {
+        *lock(&self.now)
+    }
+    fn poll_run(&self, repo: &str, run: u64) -> vapor_core::monitors::GithubRunObservation {
+        assert_eq!((repo, run), ("sample/project", 42));
+        vapor_core::monitors::GithubRunObservation::Poll {
+            status: "completed".into(),
+            conclusion: Some("success".into()),
+        }
+    }
     fn rex(&self) -> bool {
         true
     }
@@ -695,9 +705,9 @@ fn a_codex_workspace_timeout_preserves_the_unread_assignment_and_explains_the_re
         }
     }
     assert_eq!(bed.panes().len(), 3);
-    let questions = bed.db().mission_questions(&id).unwrap();
-    assert_eq!(questions.len(), 1);
-    let why = &questions[0].question;
+    assert!(bed.db().mission_questions(&id).unwrap().is_empty());
+    let problems = bed.log(&id, EntryKind::Problem);
+    let why = problems.last().expect("the manager gets the cause");
     assert!(why.contains("Codex") && why.contains("workspace"), "{why}");
     assert!(!why.contains(assignment));
 }
@@ -1509,6 +1519,74 @@ fn text_that_waits_for_a_wrapper_waits_for_the_first_count() {
 
 // [missions.limit]
 #[test]
+fn paced_worker_checks_the_live_count_between_planning_and_opening() {
+    let bed = Bed::new();
+    let id = bed.start("Uploads");
+    let start = bed.pending_start();
+    let edit = vapor_proto::missions::Edit {
+        plan: Some(vapor_proto::missions::Plan {
+            target: Some(500),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    bed.db()
+        .edit_mission(&id, &edit, Author::Person, None, bed.now())
+        .unwrap();
+    // A new plan and a fresh receipt can arrive before the next scheduler look.
+    for used in [None, Some(500)] {
+        if let Some(used) = used {
+            bed.uses(&id, used);
+        }
+        bed.desk.carry_out(&start, bed.clock());
+        assert!(bed.panes().is_empty());
+    }
+    bed.uses(&id, 499);
+    bed.desk.carry_out(&start, bed.clock());
+    assert_eq!(bed.panes(), [format!("{id}-w1")]);
+}
+
+// [missions.limit]
+#[test]
+fn paced_worker_holds_a_queued_notice_until_the_meter_recovers() {
+    let bed = Bed::new();
+    let id = bed.works("Uploads");
+    let session = bed.worker(&id).session.unwrap();
+    bed.stand.change(&session, |t| {
+        t.session_id = Some(SessionId("wrapper".into()));
+    });
+    let edit = vapor_proto::missions::Edit {
+        plan: Some(vapor_proto::missions::Plan {
+            target: Some(500),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let db = bed.db();
+    db.edit_mission(&id, &edit, Author::Person, None, bed.now())
+        .unwrap();
+    let put = vapor_store::landings::InboxPut {
+        id: "landing/l-1/merged",
+        session: &session,
+        wrapper_session: "wrapper",
+        text: "Pull request merged.",
+        source: "landing",
+    };
+    assert!(db.inbox_put(&put, bed.now()).unwrap());
+    let state = &bed.desk.state;
+    let claim = || {
+        let idle = vapor_proto::SessionDeliveryState::IdlePrompt;
+        state.claim_session_message("wrapper", idle, true).unwrap()
+    };
+    assert!(claim().is_none());
+    bed.uses(&id, 500);
+    assert!(claim().is_none());
+    bed.uses(&id, 499);
+    assert_eq!(claim().unwrap().text, put.text);
+}
+
+// [missions.limit]
+#[test]
 fn the_limit_cancels_a_start_that_is_already_planned() {
     let bed = Bed::new();
     let id = bed.start("Uploads");
@@ -1705,15 +1783,33 @@ fn only_the_current_opening_can_send_while_mission_writes_wait() {
     let db = SqliteConn::open_file(&path).unwrap();
     let writer = SqliteConn::open_file(&path).unwrap();
     let send = |key: &str| {
-        dispatch(&db, &id, key, || {
-            assert!(
-                writer.try_immediate().is_err(),
-                "a pause could slip through"
-            );
-        })
+        dispatch(
+            &db,
+            &id,
+            key,
+            || (bed.now(), None),
+            || {
+                assert!(
+                    writer.try_immediate().is_err(),
+                    "a pause could slip through"
+                );
+            },
+        )
         .unwrap()
     };
     assert_eq!(send("stale"), None);
+    assert_eq!(send(&start.key()), Some(()));
+    db.execute_cached(
+        "UPDATE missions SET manager=json_set(manager,'$.plan.report_at',?2) WHERE id=?1",
+        &[id.as_str().into(), bed.now().into()],
+    )
+    .unwrap();
+    assert_eq!(send(&start.key()), None);
+    db.execute_cached(
+        "UPDATE missions SET manager=json_remove(manager,'$.plan.report_at') WHERE id=?1",
+        &[id.as_str().into()],
+    )
+    .unwrap();
     assert_eq!(send(&start.key()), Some(()));
     bed.db()
         .set_mission(
@@ -2018,6 +2114,29 @@ fn nothing_runs_while_every_login_is_empty_and_whoever_waits_longest_goes_first(
         _ => None,
     });
     assert_eq!(thinks.collect::<Vec<_>>(), [&first, &second]);
+}
+
+// [missions.turn]
+#[test]
+fn a_manager_recovers_a_personal_refusal_from_before_the_upgrade() {
+    let bed = Bed::new();
+    let id = bed.start("Uploads");
+    let ask = |key| json!([{"do":"ask", "key":key, "question":"Publish the guide?", "choices":["Yes","No"]}]);
+    bed.clients([says("Ready.", T0 + DAY, ask("release"))]);
+    bed.wait(120);
+    bed.chooses("No");
+    let db = vapor_store::sqlite_ffi::open_raw_for_tests(bed.desk.state.database_path().unwrap())
+        .unwrap();
+    db.execute(
+        "UPDATE missions SET manager=json_remove(manager,'$.decisions','$.history_loaded') WHERE id=?1",
+        [id.as_str()],
+    ).unwrap();
+    bed.clients([says("Checking the draft.", T0 + DAY, ask("release-again"))]);
+    bed.wait(30);
+    assert!(bed.db().mission_questions(&id).unwrap().is_empty());
+    let history = bed.mission(&id).1.decisions;
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].reply.as_ref().unwrap().text, "No");
 }
 
 #[test]
@@ -3684,6 +3803,38 @@ fn restarted_mission_rejects_done_without_its_required_replay() {
     assert!(bed.asks().is_none());
 }
 
+// [missions.stop] [missions.turn] The report can precede the first screen refresh.
+#[test]
+fn a_deadline_samples_required_checks_before_the_first_sweep() {
+    use vapor_proto::missions::{Edit, Plan};
+    let mut bed = Bed::new();
+    let id = bed.start("Uploads");
+    let edit = Edit {
+        plan: Some(Plan {
+            report_at: Some(bed.now() + 60),
+            ..Plan::default()
+        }),
+        require_checks: Some(vec!["upload".into()]),
+        ..Edit::default()
+    };
+    let pins = [vapor_proto::verification::Requirement {
+        id: "upload".into(),
+        digest: "a".repeat(64),
+    }];
+    bed.db()
+        .edit_mission_checks(&bed.mission(&id).0, &edit, &pins, bed.now())
+        .unwrap();
+    bed.restart();
+    *lock(&bed.stand.now) += 60;
+    bed.desk.look(bed.clock()).unwrap();
+    let (mission, manager) = bed.mission(&id);
+    assert_eq!(mission.status, Status::Paused);
+    assert!(!mission.done);
+    assert_eq!(manager.turns, 0);
+    assert!(mission.status_line.contains("Required checks (upload)"));
+    assert!(!mission.status_line.contains("Waiting for Field results."));
+}
+
 // [missions.turn] The runner reply is synthetic. Git, the pinned definition,
 // the Field record, the mission manager, and both daemon starts are local.
 #[test]
@@ -3777,6 +3928,34 @@ fn a_mission_requires_the_latest_field_pass_across_a_restart() {
         manager.stop.outcome,
         Some(vapor_core::missions::StopOutcome::Finished)
     );
+
+    // [missions.stop] A later report must not copy a cached pass after
+    // the worktree changes, even before the next display refresh.
+    let watch = bed.start("Report uploads");
+    let report = Edit {
+        plan: Some(vapor_proto::missions::Plan {
+            report_at: Some(bed.now() + 1),
+            ..Default::default()
+        }),
+        ..edit
+    };
+    let mut saved = bed
+        .db()
+        .edit_mission_checks(&bed.mission(&watch).0, &report, &pins, bed.now())
+        .unwrap();
+    let state = &bed.desk.state;
+    let pass = state
+        .mission_memory()
+        .refresh_checks(state, &bed.db(), &mut saved, bed.now());
+    assert!(pass.is_some());
+    std::fs::write(app.join("upload.test.mjs"), "// Removed the test.").unwrap();
+    *lock(&bed.stand.now) += 1;
+    bed.desk.look(bed.clock()).unwrap();
+    let (paused, _) = bed.mission(&watch);
+    assert_eq!(paused.status, Status::Paused);
+    assert!(!paused.done);
+    assert!(paused.status_line.contains("project changes"));
+    assert!(!paused.status_line.contains("Required checks passed"));
 }
 
 // [work.request]
@@ -3875,4 +4054,53 @@ fn open_work_defers_completion_until_one_wake_when_it_closes() {
         manager.stop.outcome,
         Some(vapor_core::missions::StopOutcome::Finished)
     );
+}
+
+// [missions.start-once] [missions.turn]
+#[test]
+fn a_workflow_completion_survives_a_restart_and_reports_once_without_a_model() {
+    use vapor_proto::missions::{Launch, Plan};
+    let mut bed = Bed::new();
+    let new = NewMission {
+        key: "release".into(),
+        title: "Release".into(),
+        brief: "Report the outcome.".into(),
+        folder: bed.home.path().to_string_lossy().into(),
+        by: Author::Person,
+        auto_stop: None,
+    };
+    let launch = Launch {
+        plan: Plan {
+            github_run: Some("sample/project#42".into()),
+            notify_only: true,
+            ..Plan::default()
+        },
+        ..Launch::default()
+    };
+    let id = bed
+        .db()
+        .create_mission_with_plan(&new, bed.now(), None, &[], Some(&launch))
+        .unwrap()
+        .0
+        .id;
+    bed.restart();
+    bed.run();
+    let (mission, manager) = bed.mission(&id);
+    assert_eq!(mission.status, Status::Paused);
+    assert!(mission.status_line.contains("success"));
+    assert!(
+        bed.db()
+            .set_mission(
+                &bed.desk.state.host_id().0,
+                &id,
+                MissionAct::Resume,
+                bed.now()
+            )
+            .is_err()
+    );
+    assert_eq!(manager.turns, 0);
+    assert_eq!(manager.hired, 0);
+    bed.restart();
+    bed.wait(DAY);
+    assert_eq!(bed.log(&id, EntryKind::Result).len(), 1);
 }

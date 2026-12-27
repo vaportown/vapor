@@ -1435,22 +1435,31 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
         Command::SessionApproval(args) => crate::session_approval::run(&args).await,
         Command::SessionInput(args) => crate::session_approval::input(&args).await,
         Command::Grid(args) => {
-            const INSTALL: &str = "Install Grid separately. Choose one command.
-Apple silicon Mac with Homebrew
+            const INSTALL: &str = r#"Install Grid separately on macOS or Linux.
   brew install vaportown/tap/vapor-grid
-Linux or macOS with uv
-  uv tool install --python 3.13 https://github.com/vaportown/vapor-grid/archive/refs/heads/main.zip
+Without Homebrew
+  curl -fsSL https://github.com/vaportown/vapor-grid/releases/latest/download/install.sh | sh
+  export PATH="$PATH:$HOME/.local/bin"
 Check the install with vapor grid hosts.
-https://vapor.town/grid#install";
+https://vapor.town/grid#install"#;
             if args.is_empty() || asks_for_help(&args) || args == ["help"] {
                 println!(
                     "Queue a command across terminals with Vapor Grid.
   vapor grid run --lane web -- npm test
 
 vapor grid status | hosts | jobs
-vapor grid check [NAME]        List saved checks or run one
-vapor grid files cargo|swift   Preview a Mac source transfer
-vapor grid run [--mem GB] [--lane NAME] [--verify-only] -- COMMAND
+vapor grid run [--mem GB] [--lane NAME] -- COMMAND
+vapor grid save NAME -- COMMAND          Save a local check
+vapor grid check [NAME]                  List saved checks or run one
+
+Install Grid on a trusted server over SSH from this computer
+  vapor grid setup HOST
+On the server, approve an incoming check in the project's Git root
+  ~/.local/bin/vapor-grid allow NAME -- COMMAND
+Back on this computer, connect from the matching Git root and require the server
+  vapor grid connect HOST NAME -- COMMAND
+  vapor grid check --remote NAME
+https://vapor.town/docs/grid#host
 
 {INSTALL}"
                 );
@@ -2288,6 +2297,7 @@ async fn run_provider(
         }
         std::mem::forget(receipt);
         let task = own_record(&client, tid).await?;
+        check_project(&task)?;
         recoverable = !task.facets.contains_key("vapor.trigger");
         mission = follow_record(&mut config, &task);
         kept = crate::rex::recovery::kept_options(&task);
@@ -2856,6 +2866,32 @@ fn has_open(task: &vapor_proto::TaskRecord, host: Option<&vapor_proto::HostId>, 
         && task.pid.and_then(vapor_os::process::is_alive) == Some(true)
 }
 
+fn check_project(task: &TaskRecord) -> Result<(), String> {
+    if task
+        .facets
+        .contains_key(vapor_proto::home::PROJECT_IDENTITY)
+        && !env::current_dir()
+            .ok()
+            .and_then(|path| path.into_os_string().into_string().ok())
+            .is_some_and(|cwd| same_project(&cwd, task))
+    {
+        return Err(
+            "The project changed before the session opened. Choose a folder and try again.".into(),
+        );
+    }
+    Ok(())
+}
+
+// [prompt.start] Rex can open a pane after the original checkout was replaced.
+fn same_project(cwd: &str, task: &vapor_proto::TaskRecord) -> bool {
+    let Some(identity) = task.facets.get(vapor_proto::home::PROJECT_IDENTITY) else {
+        return true;
+    };
+    cwd == task.cwd
+        && vapor_os::paths::checkout_identity(std::path::Path::new(cwd))
+            .is_some_and(|actual| Some(actual.as_str()) == identity.as_str())
+}
+
 /// What a session's record says about how Vapor runs it.
 fn follow_record(config: &mut RunnerConfig, task: &vapor_proto::TaskRecord) -> Option<Role> {
     let says = |facet: &str, value: bool| {
@@ -3333,6 +3369,29 @@ mod tests {
             None
         );
         server.abort();
+    }
+
+    #[test]
+    fn an_automatic_project_cannot_be_replaced_while_rex_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let cwd = root.to_str().unwrap();
+        std::fs::create_dir(root.join(".git")).unwrap();
+        let Some(identity) = vapor_os::paths::checkout_identity(&root) else {
+            return;
+        };
+        let task: vapor_proto::TaskRecord = serde_json::from_value(serde_json::json!({
+            "id":"t", "title":"t", "prompt":"p", "cwd":cwd, "provider":"claude",
+            "project":"w","rex_session":"w","headline":"","state":"launching",
+            "created_at_secs":1,"updated_at_secs":1,
+            "facets":{vapor_proto::home::PROJECT_IDENTITY:identity}
+        }))
+        .unwrap();
+        assert!(same_project(cwd, &task));
+        assert!(!same_project("/", &task));
+        std::fs::rename(root.join(".git"), root.join("old")).unwrap();
+        std::fs::create_dir(root.join(".git")).unwrap();
+        assert!(!same_project(cwd, &task));
     }
 
     #[test]

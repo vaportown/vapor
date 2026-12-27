@@ -80,6 +80,7 @@ struct FakeForge(Mutex<Answers>);
 
 fn view(sha: &str) -> PrView {
     PrView {
+        base_ref: "main".into(),
         state: PrState::Open,
         draft: false,
         merge_commit: None,
@@ -407,7 +408,12 @@ impl World {
 
     /// Registers the pull request for `wrapper` over HTTP; returns the landing id.
     async fn land(&self, wrapper: &str) -> String {
-        let body = json!({"repo": REPO, "pr": PR, "url": "", "session_id": wrapper});
+        self.register(wrapper, true).await
+    }
+
+    async fn register(&self, wrapper: &str, merge: bool) -> String {
+        let body =
+            json!({"repo": REPO, "pr": PR, "url": "", "session_id": wrapper, "merge": merge});
         let (status, body) = self.call("POST", "/v1/landings", Some(body)).await;
         assert_eq!(status, 200, "{body}");
         let reply: Value = serde_json::from_str(&body).unwrap();
@@ -623,7 +629,7 @@ async fn registration_checks_the_request_the_session_and_the_forge() {
         .forge
         .set(|a| a.pr = Err("HTTP 401: Bad credentials\u{1b}[0m\nmore".into()));
     let good = json!({
-        "repo": REPO, "pr": PR, "session_id": "w1",
+        "repo": REPO, "pr": PR, "session_id": "w1", "merge": true,
         "url": "https://github.com/vaportown/vapor/pull/84",
     });
     let (status, body) = post(good.clone()).await;
@@ -749,8 +755,9 @@ async fn a_failing_check_sends_one_message_and_a_new_commit_merges_once() {
     assert_eq!(world.inbox(&record).len(), 2);
     assert!(world.inbox(&record)[1].text.contains("passed"));
 
-    // A new head commit is watched again, and nothing merges while its check runs.
+    // Reapprove the new commit. Nothing merges while its check runs.
     world.forge.head(SHA_B, Bucket::Pending);
+    assert_eq!(world.land("w1").await, id);
     world.tick().await;
     assert_eq!(
         world.phase(&record),
@@ -1006,7 +1013,7 @@ async fn a_rerun_wakes_the_original_watcher_after_a_restart() {
 async fn a_rerun_keeps_the_delivery_note_only_for_the_same_commit() {
     let mut world = World::new("unattended-rerun").await;
     let record = world.session("w1").await;
-    world.land("w1").await;
+    world.register("w1", false).await;
     world.end_session("w1");
 
     for (sha, result, detail) in [
@@ -1044,9 +1051,9 @@ async fn a_rerun_keeps_the_delivery_note_only_for_the_same_commit() {
 async fn each_live_session_gets_its_own_answer_and_none_is_started() {
     let mut world = World::new("sessions").await;
     let first = world.session("w1").await;
-    world.land("w1").await;
+    world.register("w1", false).await;
     let second = world.session("w2").await;
-    world.land("w2").await;
+    world.register("w2", false).await;
 
     world.forge.head(SHA_A, Bucket::Fail);
     world.tick().await;
@@ -1147,6 +1154,7 @@ async fn a_daemon_started_again_repeats_no_message_and_no_merge() {
     // A crash around a merge. If the request did not stick, replay must
     // still ask only for the commit whose checks passed.
     world.forge.head(SHA_B, Bucket::Pass);
+    assert_eq!(world.land("w1").await, id);
     let before = db.landing(&id).unwrap().unwrap();
     world.tick().await;
     assert_eq!(world.forge.merges(), [(REPO.into(), PR, SHA_B.into())]);
@@ -1250,6 +1258,7 @@ async fn delete_ends_a_landing_and_a_new_registration_starts_another() {
                     merge_method: vapor_proto::MergeMethod::Squash,
                     types_lines: false,
                     expected_head_sha: None,
+                    expected_base: None,
                 })
                 .unwrap(),
             ),
@@ -1480,7 +1489,8 @@ async fn a_merge_that_waits_for_an_approval_does_not_end_without_a_word() {
             .text
             .contains("vapor land --no-merge https://github.com/vaportown/vapor/pull/84")
     );
-    assert!(rows[0].text.contains("--merge"));
+    assert!(!rows[0].text.contains("--merge"));
+    assert!(rows[0].text.contains("confirm permission"));
 }
 
 #[tokio::test]
@@ -2549,7 +2559,7 @@ async fn a_repository_typed_in_another_case_joins_the_same_landing() {
     let second = world.session("w2").await;
     let land = |repo: &'static str, session: &'static str| {
         let body = json!({
-            "repo": repo, "pr": PR, "session_id": session,
+            "repo": repo, "pr": PR, "session_id": session, "merge": true,
             "url": format!("https://github.com/{repo}/pull/{PR}"),
         });
         world.call("POST", "/v1/landings", Some(body))
@@ -2749,7 +2759,7 @@ async fn landings_that_ended_a_week_ago_are_pruned_with_their_logs() {
 async fn a_failure_on_a_commit_that_was_replaced_is_never_typed() {
     let mut world = World::new("replaced").await;
     let record = world.session("w1").await;
-    let id = world.land("w1").await;
+    let id = world.register("w1", false).await;
     world.forge.head(SHA_A, Bucket::Fail);
     world.tick().await;
     assert_eq!(world.inbox(&record).len(), 1);

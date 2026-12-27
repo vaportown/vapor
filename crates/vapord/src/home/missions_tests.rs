@@ -1879,3 +1879,139 @@ async fn mission_checks_require_the_person_and_valid_definitions() {
     };
     assert!(mission.mission.checks.is_none());
 }
+
+// [missions.start-once]
+#[tokio::test]
+async fn a_plan_is_atomic_and_a_retry_cannot_extend_the_deadline() {
+    use wire::{Launch, Plan};
+    let (_home, state) = state();
+    let now = DaemonState::now_secs();
+    let launch = Launch {
+        relative_start: true,
+        plan: Plan {
+            target: Some(240),
+            judge: true,
+            report_at: Some(now + 432_000),
+            ..Plan::default()
+        },
+        schedule: Some(Schedule::Every {
+            secs: 3600,
+            next: now + 3600,
+        }),
+        limit: Some(300),
+    };
+    let create = |launch| Request::CreatePlanned {
+        brief: "Fix failing examples.".into(),
+        folder: folder(&state),
+        key: None,
+        require_checks: vec![],
+        auto_stop: None,
+        launch,
+    };
+    let mut invalid = launch.clone();
+    invalid.limit = Some(100);
+    assert!(refused(&ask(&state, "person", &create(invalid)).await));
+    assert!(
+        state
+            .vapor_store()
+            .unwrap()
+            .mission_records()
+            .unwrap()
+            .is_empty()
+    );
+    let Said::Mission { mission } = ask(&state, "person", &create(launch.clone())).await else {
+        panic!()
+    };
+    assert_eq!(mission.mission.limit, Some(300));
+    assert_eq!(mission.mission.run_at, Some(now + 3600));
+    assert_eq!(mission.plan.as_ref(), Some(&launch.plan));
+    let mut retry = launch.clone();
+    retry.plan.report_at = Some(now + 500_000);
+    let Said::Mission { mission: same } = ask(&state, "person", &create(retry)).await else {
+        panic!()
+    };
+    assert_eq!(mission.mission.id, same.mission.id);
+    assert_eq!(mission.plan, same.plan);
+}
+
+// [missions.start-once]
+#[tokio::test]
+async fn a_notification_only_start_never_opens_a_chat_or_reuses_a_different_trigger() {
+    let (_home, state) = state();
+    let create = |run: &str| Request::CreatePlanned {
+        brief: "Report the run.".into(),
+        folder: folder(&state),
+        key: None,
+        auto_stop: None,
+        require_checks: vec![],
+        launch: wire::Launch {
+            plan: wire::Plan {
+                github_run: Some(run.to_owned()),
+                notify_only: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    };
+    let Said::Mission { mission } = ask(&state, "person", &create("a/b#1")).await else {
+        panic!()
+    };
+    assert!(mission.mission.chat.is_none());
+    assert_eq!(log(&state, &mission.mission.id).len(), 1);
+    assert!(refused(&ask(&state, "person", &create("a/b#2")).await));
+    assert_eq!(
+        state
+            .vapor_store()
+            .unwrap()
+            .mission_records()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+// [missions.start-once]
+#[tokio::test]
+async fn planned_retries_cannot_silently_ignore_a_stricter_bound_or_changed_anchor() {
+    let (_home, state) = state();
+    let now = DaemonState::now_secs();
+    let create = |checks: u32, deadline: u64, delay: u64| Request::CreatePlanned {
+        brief: "Report a finding.".into(),
+        folder: folder(&state),
+        key: None,
+        auto_stop: Some(StopPolicy {
+            max_checks: Some(checks),
+            until: Some(now + deadline),
+        }),
+        require_checks: vec![],
+        launch: wire::Launch {
+            schedule: Some(Schedule::Every {
+                secs: 3600,
+                next: now + delay,
+            }),
+            ..Default::default()
+        },
+    };
+    assert!(!refused(
+        &ask(&state, "person", &create(100, 7200, 3600)).await
+    ));
+    for changed in [
+        Request::Create {
+            brief: "Report a finding.".into(),
+            folder: folder(&state),
+            key: None,
+            auto_stop: Some(StopPolicy {
+                max_checks: Some(1),
+                until: Some(now + 7200),
+            }),
+        },
+        create(1, 7200, 3600),
+        create(100, 6000, 3600),
+        create(100, 7200, 3300),
+    ] {
+        assert!(refused(&ask(&state, "person", &changed).await));
+    }
+    assert!(!refused(
+        &ask(&state, "person", &create(100, 7201, 3600)).await
+    ));
+}

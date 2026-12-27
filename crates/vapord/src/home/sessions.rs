@@ -1210,12 +1210,7 @@ fn said(task: &TaskRecord) -> &str {
 
 /// The family that a model's name mentions, such as `claude-opus-5-6`.
 pub(super) fn family(model: &str, client: Client) -> Option<Family> {
-    Family::ALL.into_iter().find(|family| {
-        family.client() == client
-            && model
-                .split(|c: char| !c.is_ascii_alphanumeric())
-                .any(|word| word.eq_ignore_ascii_case(family.name()))
-    })
+    vapor_core::choice::family_for(client, model)
 }
 
 /// Use the same resets as the screen, without reading chapters or asking Rex for a layout.

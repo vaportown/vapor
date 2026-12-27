@@ -77,6 +77,7 @@ fn schedule(conn: &SqliteConn, when: Schedule) -> Result<String, String> {
 
 fn preview(conn: &SqliteConn, m: &MissionRecord, edit: &Edit) -> Result<String, String> {
     let Edit {
+        plan: None,
         title,
         brief,
         schedule: when,

@@ -34,6 +34,7 @@ final class MacSetup: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     var busy: Bool { work != nil }
+    var inProgress: Bool { busy || panel != nil }
 
     func show() {
         if let panel {

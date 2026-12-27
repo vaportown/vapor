@@ -560,6 +560,7 @@ async fn the_screen_hears_the_new_session() {
             (Family::Fable, choice),
             None,
             None,
+            None,
         )
         .await
     };
@@ -666,7 +667,16 @@ async fn another_model_starts_for_the_default_only_as_the_person_saw_it() {
         };
         let default = Some(opus.clone());
         let prompt = "Fix the build".into();
-        let reply = start(&state, key.clone(), prompt, (family, runs), None, default).await;
+        let reply = start(
+            &state,
+            key.clone(),
+            prompt,
+            (family, runs),
+            None,
+            default,
+            None,
+        )
+        .await;
         (reply.map(|_| ()), state.get_task(&key))
     };
     let changed = |say: &str| Err(No::new(Refusal::Changed, say));
@@ -1672,6 +1682,41 @@ async fn a_start_that_nobody_registers_fails_by_itself() {
     }
 }
 
+#[tokio::test]
+async fn a_wrapper_that_exits_after_claiming_its_start_receipt_still_settles() {
+    let fake = FakeRex::new();
+    let state = daemon(&fake).await;
+    let home = state.effective_home_dir();
+    let mut task = record(
+        &state,
+        "claim-crash".into(),
+        session("claim-crash", "Fix the build"),
+    )
+    .unwrap();
+    task.rex_block = Some("b-2".into());
+    let overdue_at = task.updated_at_secs + STARTING.as_secs();
+    let opening = task.facets.get(OPENING).cloned();
+    state.hold_tasks().upsert(task);
+
+    // The wrapper claims its start receipt lock, then stalls past STARTING.
+    let receipt = mission_receipts::hold(&home, "claim-crash", "claim-crash", std::process::id())
+        .unwrap()
+        .expect("claim start receipt");
+
+    settle_timeout(&state, "claim-crash", opening.as_ref()).await;
+    assert_eq!(ended(&state.get_task("claim-crash").unwrap()), None);
+
+    // The wrapper now crashes before calling attach; the periodic start sweep settles it.
+    // Unlock explicitly because a concurrent test fork can briefly inherit the open fd.
+    receipt.unlock().unwrap();
+    drop(receipt);
+    reap_starts(&state, overdue_at).await;
+
+    let task = state.get_task("claim-crash").unwrap();
+    assert_eq!(task.state, TaskState::Failed);
+    assert_eq!(task.headline, NEVER_STARTED);
+}
+
 #[test]
 fn the_list_knows_why_a_session_ended() {
     let state = DaemonState::new(Default::default(), None, None);
@@ -2120,6 +2165,7 @@ async fn second_look_a_request_that_never_started_comes_back_with_the_usual_help
         (Family::Fable, choice),
         None,
         None,
+        None,
     )
     .await
     .unwrap_err();
@@ -2134,6 +2180,7 @@ async fn second_look_a_request_that_never_started_comes_back_with_the_usual_help
         prompt,
         (Family::Fable, choice),
         from,
+        None,
         None,
     )
     .await
@@ -2204,4 +2251,87 @@ async fn second_look_closed_never_offers_an_empty_request() {
     assert!(!sessions.iter().any(|session| session.id == task.id));
     assert_eq!(super::super::sessions::read(&state, &[]).4, 0);
     assert!(open(&state, task.id, None).await.is_err());
+}
+
+// [prompt.start] [approvals.judge]
+#[tokio::test]
+async fn an_inferred_checkout_must_still_be_the_trusted_one_at_enter() {
+    use vapor_proto::home::{Home, HomeRequest, Target};
+    let fake = FakeRex::new();
+    let state = daemon(&fake).await;
+    let rex = fake.serve(groups(), willing);
+    until(&state, Rex::Connected).await;
+    let home = state.effective_home_dir();
+    let path = home.join("src/orchard.test");
+    fs::create_dir_all(path.join(".git")).unwrap();
+    let folder = path.canonicalize().unwrap().to_str().unwrap().to_owned();
+    let root = home.join("logins/codex");
+    fs::create_dir_all(&root).unwrap();
+    let trust = |level: &str| {
+        fs::write(
+            root.join("config.toml"),
+            format!(
+                r#"[projects."{folder}"]
+trust_level="{level}"
+"#
+            ),
+        )
+        .unwrap()
+    };
+    let projects = || super::super::projects::list(&state);
+    assert!(projects().is_empty());
+    trust("trusted");
+    let original = projects().pop().unwrap();
+    let id = "0123456789abcdef0123456789abcdef";
+    let request = |project, folder| HomeRequest::StartInProject {
+        key: id.into(),
+        prompt: "Fix orchard.test".into(),
+        project: Box::new(project),
+        choice: Choice {
+            folder: Some(folder),
+            target: Target::Model(Family::Fable),
+            ..Home::empty().choices.default
+        },
+        instead_of: None,
+    };
+    let refused = async |req| {
+        assert!(matches!(
+            crate::home::carry_out(&state, req).await,
+            HomeReply::Refused { .. }
+        ));
+        assert!(state.get_task(id).is_none());
+        assert!(opens(&rex.lock().unwrap()).is_empty());
+    };
+    refused(request(original.clone(), "/".into())).await;
+    trust("untrusted");
+    refused(request(original.clone(), folder.clone())).await;
+    trust("trusted");
+    fs::rename(path.join(".git"), path.join("old")).unwrap();
+    fs::create_dir(path.join(".git")).unwrap();
+    refused(request(original, folder.clone())).await;
+    let req = request(projects().pop().unwrap(), folder.clone());
+    let started = HomeReply::Started { id: id.into() };
+    assert_eq!(crate::home::carry_out(&state, req.clone()).await, started);
+    assert_eq!(state.get_task(id).unwrap().cwd, folder);
+    trust("untrusted");
+    assert_eq!(crate::home::carry_out(&state, req).await, started);
+    let retry = HomeRequest::Start {
+        key: "1123456789abcdef0123456789abcdef".into(),
+        prompt: "Fix orchard.test".into(),
+        from: Some(id.into()),
+        choice: Choice {
+            folder: Some(folder),
+            target: Target::Model(Family::Fable),
+            ..Home::empty().choices.default
+        },
+        instead_of: None,
+    };
+    assert!(matches!(
+        crate::home::carry_out(&state, retry).await,
+        HomeReply::Refused {
+            why: Refusal::Changed,
+            ..
+        }
+    ));
+    assert_eq!(opens(&rex.lock().unwrap()).len(), 1);
 }

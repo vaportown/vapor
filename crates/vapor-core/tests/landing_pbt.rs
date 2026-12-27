@@ -11,7 +11,8 @@ use proptest::prelude::*;
 use vapor_core::landing::{
     Bucket, CHECK_NAME_MAX, Check, Effect, LandingNow, LandingState, Line, LineFate,
     MERGE_ATTEMPTS, NotifyKind, Observation, PrState, PrView, ReviewBlock, job_ref, judge_lines,
-    next_poll_secs, required_set, sanitize_check_name, step, verify_step,
+    landing_repository_url, next_poll_secs, required_set, sanitize_check_name, step,
+    valid_base_ref, verify_step,
 };
 use vapor_proto::{LandingPhase, MergeRecall};
 
@@ -61,6 +62,7 @@ fn arb_pr() -> impl Strategy<Value = PrView> {
     )
         .prop_map(
             |(state, draft, sha, label, auto_merge, in_merge_queue, conflicting, review)| PrView {
+                base_ref: "main".into(),
                 state,
                 draft,
                 merge_commit: (state == PrState::Merged).then(|| "d".repeat(40)),
@@ -478,5 +480,14 @@ proptest! {
             prop_assert_eq!((run, job), (12, 34));
         }
         let _ = Bucket::parse(&text);
+        if valid_base_ref(&text) {
+            prop_assert!(!text.chars().any(|c| c.is_control() || c.is_whitespace()));
+            let pattern = format!("{text}/*");
+            prop_assert!(!valid_base_ref(&pattern));
+        }
+        if let Some(url) = landing_repository_url(&format!("https://git.example/{text}")) {
+            prop_assert_eq!(landing_repository_url(&url), Some(url.clone()));
+            prop_assert_eq!(url.matches('/').count(), 4);
+        }
     }
 }

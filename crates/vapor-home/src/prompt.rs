@@ -15,7 +15,7 @@ use crate::fit::Token;
 use crate::history::History;
 use crate::names::{self, Command, Word};
 use crate::openrouter::{Reader, Search};
-use crate::picker::{self, Folders, Hit, Pick, around};
+use crate::picker::{self, Folders, Hit, Pick, Route, around};
 use crate::view::{
     Code, Cx, Did, Foot, Head, Key, LIST, Line, Part, Piece, Tap, Then, Tone, Which, cut, wrap,
 };
@@ -41,6 +41,9 @@ pub struct Prompt {
     field: Field,
     /// The prompts that were sent, which Up brings back.
     history: History,
+    pub(crate) projects: crate::projects::Catalog,
+    /// An override, restored draft, or retry keeps its folder until this prompt ends.
+    keep_folder: bool,
     pick: Pick,
     from: Option<String>,
     origins: Origins,
@@ -164,6 +167,9 @@ struct Start {
     key: String,
     prompt: String,
     choice: Choice,
+    /// A suggested folder, its identity, and where Esc goes back to on refusal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    route: Option<Box<Route>>,
     /// The default, while another model stood in for it.
     #[serde(default)]
     instead_of: Option<Choice>,
@@ -179,7 +185,21 @@ impl Start {
     /// then, or nothing.
     fn pick(&self) -> Pick {
         let wanted = self.instead_of.as_ref().map(Pick::of_default);
-        wanted.unwrap_or_else(|| Pick::of(&self.choice))
+        let mut pick = wanted.unwrap_or_else(|| Pick::of(&self.choice));
+        if let Some(route) = &self.route {
+            pick.use_route(route.clone());
+        }
+        pick
+    }
+
+    fn after(&self) -> Pick {
+        if let Some(route) = &self.route {
+            let mut pick = Pick::default();
+            pick.use_route(Box::new(route.after()));
+            pick
+        } else {
+            Pick::after(&self.choice)
+        }
     }
 
     /// The daemon ends a missing-folder message with the path we sent. Shorten
@@ -198,25 +218,37 @@ impl Start {
 
 #[derive(Debug, Clone)]
 enum Ask {
-    Start(Start),
+    Start(Box<Start>),
     Default(Choice),
     Open(String),
 }
 
 /// Only starts that the person already submitted can go out again after a restart.
 fn pending(saved: &Value) -> impl Iterator<Item = Ask> + '_ {
-    saved["pending"]
+    saved
+        .get("project_queue")
+        .unwrap_or(&saved["pending"])
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|value| {
             let start = Start::deserialize(value).ok()?;
             let text = start.field["text"].as_str()?;
+            if let Some(route) = &start.route {
+                let project = route.project()?;
+                if start.from.is_some()
+                    || start.choice.target == Target::Mission
+                    || start.choice.folder.as_ref() != Some(&project.folder)
+                    || project.identity.is_empty()
+                {
+                    return None;
+                }
+            }
             (start.key.len() == 32
                 && start.key.bytes().all(|b| b.is_ascii_hexdigit())
                 && !start.prompt.is_empty()
                 && text.trim_end().trim_start_matches('\n') == start.prompt)
-                .then_some(Ask::Start(start))
+                .then(|| Ask::Start(Box::new(start)))
         })
 }
 
@@ -227,13 +259,25 @@ pub(crate) fn resume(saved: &Value) -> Option<HomeRequest> {
 impl Ask {
     fn request(&self) -> HomeRequest {
         match self {
-            Self::Start(start) => HomeRequest::Start {
-                from: start.from.clone(),
-                key: start.key.clone(),
-                prompt: start.prompt.clone(),
-                choice: start.choice.clone(),
-                instead_of: start.instead_of.clone(),
-            },
+            Self::Start(start) => {
+                if let Some(project) = start.route.as_deref().and_then(Route::project) {
+                    HomeRequest::StartInProject {
+                        project: Box::new(project.clone()),
+                        key: start.key.clone(),
+                        prompt: start.prompt.clone(),
+                        choice: start.choice.clone(),
+                        instead_of: start.instead_of.clone(),
+                    }
+                } else {
+                    HomeRequest::Start {
+                        from: start.from.clone(),
+                        key: start.key.clone(),
+                        prompt: start.prompt.clone(),
+                        choice: start.choice.clone(),
+                        instead_of: start.instead_of.clone(),
+                    }
+                }
+            }
             Self::Default(choice) => HomeRequest::SetDefault {
                 choice: choice.clone(),
             },
@@ -254,6 +298,8 @@ impl Default for Prompt {
             from: None,
             origins: Origins::default(),
             history: History::default(),
+            projects: Default::default(),
+            keep_folder: false,
             under: Under::Nothing,
             asks: VecDeque::new(),
             started: None,
@@ -354,7 +400,7 @@ impl Prompt {
         {
             // The folder has to show, so nothing else may stand in its place.
             self.leave();
-            self.pick.folder = Some(shell.folder.clone());
+            self.pick.opened_in(shell.folder.clone());
         }
     }
 
@@ -441,13 +487,13 @@ impl Prompt {
 
     /// Nothing is written, chosen, or open since this start.
     fn quiet_since(&self, start: &Start) -> bool {
-        self.free() && self.pick == Pick::after(&start.choice)
+        self.free() && self.pick == start.after()
     }
 
     /// The newest start that has no answer yet.
     fn starting(&self) -> Option<&Start> {
         self.asks.iter().rev().find_map(|ask| match ask {
-            Ask::Start(start) => Some(start),
+            Ask::Start(start) => Some(start.as_ref()),
             _ => None,
         })
     }
@@ -591,6 +637,19 @@ impl Prompt {
         let Some(typed) = names::typing(&self.field) else {
             return;
         };
+        // A relative path from the list belongs to the folder that supplied it.
+        if let Some(files) = &self.files {
+            if self
+                .pick
+                .project(home)
+                .is_some_and(|p| p.folder == files.folder)
+            {
+                // The file confirms the folder, but cannot grant it trust.
+                self.keep_folder = true;
+            } else {
+                self.pick.pin(files.folder.clone());
+            }
+        }
         let quoted = path.contains(char::is_whitespace);
         let open = path.ends_with('/') && !quoted;
         let apart = self.field.text()[typed.end..].starts_with(char::is_whitespace);
@@ -627,9 +686,7 @@ impl Prompt {
             }
             Command::Clear => {
                 // The folder is where the person is, and not a choice for one prompt.
-                let folder = self.pick.folder.take();
-                self.pick = Pick::default();
-                self.pick.folder = folder;
+                self.pick.keep_folder(Pick::default());
                 self.clear();
             }
         }
@@ -690,9 +747,7 @@ impl Prompt {
         let models = match mem::take(&mut self.under) {
             Under::Models(models) => {
                 // Keep a folder picked in the list. Only Esc undoes that choice.
-                let folder = self.pick.folder.take();
-                self.pick = models.before.clone();
-                self.pick.folder = folder;
+                self.pick.keep_folder(models.before.clone());
                 Some(models)
             }
             _ => None,
@@ -955,8 +1010,14 @@ impl Prompt {
         let choice = self.pick.choice(home);
         let instead_of = self.pick.instead(home).map(|_| self.pick.wanted(home));
         let from = self.from.clone();
+        let route = self
+            .pick
+            .route
+            .as_ref()
+            .filter(|_| self.pick.project(home).is_some());
         let same = |s: &Start| {
-            (s.prompt == prompt && s.from == from)
+            s.route.as_ref() == route
+                && (s.prompt == prompt && s.from == from)
                 && (s.choice == choice && s.instead_of == instead_of)
         };
         let start = match self.again.take().filter(same) {
@@ -966,6 +1027,7 @@ impl Prompt {
                 key: new_key(),
                 prompt: prompt.into(),
                 less: picker::less(&self.pick, home),
+                route: route.cloned(),
                 choice,
                 instead_of,
                 field: self.field.save(),
@@ -974,12 +1036,13 @@ impl Prompt {
         self.field.take();
         self.history.edited();
         self.track_request(false, None);
-        self.pick = Pick::after(&start.choice);
+        self.pick = start.after();
+        self.keep_folder = false;
         self.under = Under::Nothing;
         (self.said, self.started, self.kept) = (None, None, None);
         self.files = None;
         self.bring_back(0);
-        self.ask(Ask::Start(start))
+        self.ask(Ask::Start(Box::new(start)))
     }
 
     fn open_started(&mut self, home: &Home) -> Did {
@@ -1015,6 +1078,7 @@ impl Prompt {
         self.origins.redo.clear();
         self.history.edited();
         self.pick = start.pick();
+        self.keep_folder = true;
         self.from.clone_from(&start.from);
         self.again = Some(start);
         self.started = None;
@@ -1027,6 +1091,30 @@ impl Prompt {
     fn keep_choice(&mut self, home: &Home) {
         self.pick
             .drafting(home, !self.field.is_empty() || self.voice.is_open());
+        // [prompt.choice] Once Enter is waiting for the last spoken words, the
+        // folder that was visible must survive both those words and a refresh.
+        if self.voice.sends() {
+            if self.pick.can_route(home) {
+                self.pick.remember(home);
+            }
+            return;
+        }
+        if self.field.is_empty() {
+            self.keep_folder = false;
+            self.pick.suggest(None, home);
+        } else if !self.keep_folder
+            && self.from.is_none()
+            && self.pick.can_route(home)
+            && matches!(self.under, Under::Nothing | Under::Models(_))
+        {
+            let project = if home.choices.projects.is_empty() {
+                None
+            } else {
+                self.projects.names(&home.choices.projects);
+                self.projects.resolve(self.field.text())
+            };
+            self.pick.suggest(project, home);
+        }
     }
 
     /// The model of the next session, how many wait to start, and whether it gets Ultra.
@@ -1106,6 +1194,7 @@ impl Prompt {
             Code::Tab => self.pick.raise(home),
             Code::Esc => match mem::take(&mut self.under) {
                 Under::Models(models) => self.pick = models.before,
+                Under::Nothing if self.pick.undo_project(home) => self.keep_folder = true,
                 _ if self.field.is_empty() && self.pick.login.is_some() => self.pick.login = None,
                 _ => return Did::Pass,
             },
@@ -1536,21 +1625,25 @@ impl Part for Prompt {
             return lines;
         }
         let pick = self.shown(home);
-        match news {
-            _ if self.news_in_foot(home, cx).is_some() => {}
-            Some(news) => lines.extend(news),
-            None if cx.tall => {
-                // The headings of an open list say what the keys do, and the foot does while
-                // somebody speaks.
-                let keys = matches!(self.under, Under::Nothing) && self.voice.now().is_none();
-                let keys = if keys {
-                    ends::of_prompt(cx, self.voice.hears())
-                } else {
-                    Vec::new()
-                };
-                lines.push(ends::place(&pick, home, cx, &keys, me));
-            }
-            None => {}
+        let keys = matches!(self.under, Under::Nothing) && self.voice.now().is_none();
+        // A refusal or a list can occupy the row that normally shows the
+        // project. Keep the folder visible before Enter can start a session.
+        let in_foot = self.news_in_foot(home, cx).is_some();
+        let show_project =
+            pick.project(home).is_some() && !self.field.is_empty() && (cx.tall || !keys || in_foot);
+        let show_place = (cx.tall && news.is_none()) || show_project;
+        if !in_foot && let Some(news) = news {
+            lines.extend(news);
+        }
+        if show_place {
+            // The headings of an open list say what the keys do, and the foot does while
+            // somebody speaks.
+            let keys = if keys {
+                ends::of_prompt(cx, self.voice.hears())
+            } else {
+                Vec::new()
+            };
+            lines.push(ends::place(&pick, home, cx, &keys, me));
         }
         match &self.under {
             Under::Nothing | Under::OpenRouter(..) => {}
@@ -1666,8 +1759,16 @@ impl Part for Prompt {
         }
         self.started = None;
         match &hit {
-            Hit::Pick(word) => return self.choose(word, home),
-            Hit::Login(login) => return self.start_on(login, home),
+            Hit::Pick(word) => {
+                let did = self.choose(word, home);
+                self.keep_choice(home);
+                return did;
+            }
+            Hit::Login(login) => {
+                let did = self.start_on(login, home);
+                self.keep_choice(home);
+                return did;
+            }
             // The letters of "folder" were on their way to a list, and this opens one.
             Hit::Models | Hit::Folders if self.lit(home) == Some(Word::Folders) => {
                 self.drop_typed();
@@ -1773,6 +1874,7 @@ impl Part for Prompt {
     }
 
     fn changed(&mut self, home: &Home, cx: &Cx) {
+        self.projects.refresh(&self.history, &home.choices.projects);
         if let Under::OpenRouter(search, _) = &mut self.under {
             search.completed();
         }
@@ -1796,6 +1898,16 @@ impl Part for Prompt {
             self.come_from(shell);
         }
         self.bring_back(cx.now + READ);
+        // A withdrawn checkout must not redirect Enter to the previous folder
+        // or a different checkout that took its place. Send the identity the
+        // person saw for revalidation, unless they undo or choose a folder.
+        if self
+            .pick
+            .project(home)
+            .is_some_and(|p| !home.choices.projects.contains(p))
+        {
+            self.keep_folder = true;
+        }
         self.keep_choice(home);
     }
 
@@ -1845,7 +1957,7 @@ impl Part for Prompt {
         did
     }
 
-    fn reply(&mut self, reply: HomeReply, _home: &Home, cx: &Cx) -> Did {
+    fn reply(&mut self, reply: HomeReply, home: &Home, cx: &Cx) -> Did {
         let until = cx.now + READ;
         if let HomeReply::Draft { prompt, choice } = reply {
             if !self.free() || self.starting().is_some() {
@@ -1858,6 +1970,7 @@ impl Part for Prompt {
             }
             self.history.edited();
             self.pick = Pick::of(&choice);
+            self.keep_folder = true;
             (self.again, self.started, self.kept) = (None, None, None);
             self.say(
                 Tone::Low,
@@ -1872,6 +1985,15 @@ impl Part for Prompt {
                 // bring back with it.
                 if start.from.is_none() {
                     self.history.started(&start.prompt);
+                    self.projects.names(&home.choices.projects);
+                    if start.choice.target == Target::Mission
+                        || !self
+                            .projects
+                            .named_destination(&start.prompt, start.choice.folder.as_deref())
+                    {
+                        self.history.exclude_from_projects(&start.prompt);
+                    }
+                    self.projects.refresh(&self.history, &home.choices.projects);
                 }
                 if self.starting().is_none() && self.quiet_since(&start) {
                     self.started = Some(Started {
@@ -1887,7 +2009,7 @@ impl Part for Prompt {
                     HomeReply::Refused { say, .. } => start.refusal(say, self.me.as_deref()),
                     _ => CUT_OFF.into(),
                 };
-                self.unsent.push((start, why.clone()));
+                self.unsent.push((*start, why.clone()));
                 if !self.bring_back(until) {
                     let words = format!("{why} Your prompt comes back after this one.");
                     self.say(Tone::Low, words, until);
@@ -1911,18 +2033,26 @@ impl Part for Prompt {
             .asks
             .iter()
             .filter_map(|ask| match ask {
-                Ask::Start(start) => Some(start),
+                Ask::Start(start) => Some(start.as_ref()),
                 _ => None,
             })
             .collect();
+        // [prompt.start] A rollback must never turn an inferred start into
+        // an ordinary one. Keep the whole queue together to preserve order.
+        let key = if pending.iter().any(|start| start.route.is_some()) {
+            "project_queue"
+        } else {
+            "pending"
+        };
         let field = self.voice.kept(&self.field);
         json!({
             "from": self.from,
             "field": field.as_ref().unwrap_or(&self.field).save(),
             "history": self.history,
+            "project_exclusions": self.history.exclusions(),
             "pick": self.pick,
             "unsent": self.unsent,
-            "pending": pending,
+            (key): pending,
             "again": self.again,
             "came_from": self.came_from,
         })
@@ -1937,7 +2067,10 @@ impl Part for Prompt {
         self.field.restore(saved["field"].clone());
         self.origins = Origins::default();
         self.history = read(&saved["history"]);
+        self.history
+            .restore_exclusions(&saved["project_exclusions"]);
         self.pick = read(&saved["pick"]);
+        self.keep_folder = !self.field.is_empty();
         self.from = read::<Option<String>>(&saved["from"]).filter(|_| !self.blank());
         self.asks = pending(&saved).collect();
         self.unsent = read(&saved["unsent"]);
@@ -1966,6 +2099,7 @@ mod tests {
     mod instead;
     mod limits;
     mod openrouter;
+    mod projects;
     mod spoken;
 
     const TEXT: &str = "Fix the flaky upload test ";
@@ -2158,6 +2292,12 @@ mod tests {
                     prompt,
                     choice,
                     ..
+                }
+                | HomeRequest::StartInProject {
+                    key,
+                    prompt,
+                    choice,
+                    ..
                 } => Some((key.clone(), prompt.clone(), names::words(choice))),
                 _ => None,
             };
@@ -2281,11 +2421,11 @@ mod tests {
         let want = " ♨︎ Codex · Astra 6.3 · persistent                              coa 18% ~25h
  Fix the flaky upload test
  Models                               arrows · Enter start · Ctrl+S default
- Claude       Opus 5.6    Sonnet   Fable                        cla 62% lasts
- Codex       [Astra 6.3]  Sol      Terra                        coa 18% ~25h
- Antigravity  Neon        Carbon   Helium                         back at 6pm
- OpenCode     Kimi K3 $   DeepSeek V4.1 Flash $   GLM 5.4 $
-              Mistral 5 Flash $   Search OpenRouter $   Qwen4 35B local
+ Claude       Opus 5.6   Sonnet  Fable                          cla 62% lasts
+ Codex       [Astra 6.3] Sol     Terra                          coa 18% ~25h
+ Antigravity  Neon  Carbon  Helium  Claude Opus  Claude Sonnet    back at 6pm
+ OpenCode     Kimi K3 $  DeepSeek V4.1 Flash $  GLM 5.4 $  Mistral 5 Flash $
+              Search OpenRouter $  Qwen4 35B local
  Mission      a manager picks the models
  Effort                                                     Shift+Tab cycle
  low  medium  high  xhigh  max  persistent                       U  Ultra off
@@ -2300,12 +2440,13 @@ mod tests {
         let want = " ♨︎ Codex · Astra 6.3 · persistent    coa 18% ~25h
  Fix the flaky upload test
  Models             arrows · ↵ start · ⌃S default
- Claude  Opus 5.6    Sonnet   Fable   cla 62% lasts
- Codex  [Astra 6.3]  Sol      Terra   coa 18% ~25h
- Antgrv  Neon        Carbon   Helium    back at 6pm
- OpnCde  Kimi K3 $   DeepSeek V4.1 Flash $
-         GLM 5.4 $   Mistral 5 Flash $
-         Search OpenRouter $   Qwen4 35B local
+ Claude  Opus 5.6   Sonnet  Fable     cla 62% lasts
+ Codex  [Astra 6.3] Sol     Terra     coa 18% ~25h
+ Antgrv  Neon  Carbon  Helium           back at 6pm
+         Claude Opus  Claude Sonnet
+ OpnCde  Kimi K3 $  DeepSeek V4.1 Flash $
+         GLM 5.4 $  Mistral 5 Flash $
+         Search OpenRouter $  Qwen4 35B local
  Mission  a manager picks the models
  Effort                                  ⇧⇥ cycle
  low  med  high  xhigh  max
@@ -2321,11 +2462,15 @@ mod tests {
         let want = " ♨︎ Astra · persistent     coa 18%
  Fix the flaky upload test
  Models      ↵ start · ⌃S default
- Claude  Opus    Sonnet   Fable
+ Claude  Opus   Sonnet  Fable
 
- Codex  [Astra]  Sol      Terra
+ Codex  [Astra] Sol     Terra
 
- Antgrv  Neon    Carbon   Helium
+ Antgrv  Neon  Carbon  Helium
+
+         Claude Opus
+
+         Claude Sonnet
 
  OpnCde  Kimi K3 $
 

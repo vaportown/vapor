@@ -300,13 +300,16 @@ fn display(
                     logins: Vec::new(),
                     clients: Vec::new(),
                     curve: None,
+                    rates: None,
                 },
                 Vec::new(),
             );
         }
     };
     let last = shown.insert(last);
-    (last.usage.clone(), last.facts.rows.clone())
+    let mut usage = last.usage.clone();
+    usage.rates = state.used().rates();
+    (usage, last.facts.rows.clone())
 }
 
 /// Keeps each time that the screen shows, until it has moved by enough. Once every login is
@@ -451,13 +454,22 @@ pub(crate) async fn manager_room(
     avoid: &[AccountId],
     may_use_reserve: bool,
     repairs: u32,
+    manager: Option<&vapor_core::missions::Manager>,
 ) -> ManagerRoom {
     let now = DaemonState::now_secs();
     let mut rows = state.accounts().await;
     rows.retain(|row| {
         clients.contains(&row.provider) && crate::trail::local_enrollment(row, state.host_id())
     });
-    room_for_manager(&rows, state.host_id(), avoid, may_use_reserve, repairs, now)
+    room_for_manager(
+        &rows,
+        state.host_id(),
+        avoid,
+        may_use_reserve,
+        repairs,
+        now,
+        manager,
+    )
 }
 
 fn room_for_manager(
@@ -467,7 +479,14 @@ fn room_for_manager(
     may_use_reserve: bool,
     repairs: u32,
     now: u64,
+    manager: Option<&vapor_core::missions::Manager>,
 ) -> ManagerRoom {
+    let model_for = |client| {
+        manager.map_or_else(
+            || manager_model(client, repairs),
+            |m| m.turn_model(client, repairs),
+        )
+    };
     // A mission reads what its sessions did, and none of them runs on a separate login.
     let rows = for_new_work(rows);
     let runs = |row: &&AccountRecord| {
@@ -480,8 +499,7 @@ fn room_for_manager(
     let rows = || rows.iter().copied().filter(|row| only || !per_token(row));
     let room = |row: &AccountRecord| {
         let client = model_cache::client(row.provider);
-        manager_model(client, repairs)
-            .map_or(Room::NoLogin, |model| model_cache::room(row, model, now))
+        model_for(client).map_or(Room::NoLogin, |model| model_cache::room(row, model, now))
     };
     let spare = |row: &AccountRecord| leaves_reserve(row, &[], now);
     let first = rows()
@@ -581,7 +599,7 @@ mod tests {
 
     fn room(rows: &[AccountRecord], avoid: &[&str]) -> ManagerRoom {
         let avoid: Vec<_> = avoid.iter().map(|id| AccountId((*id).into())).collect();
-        room_for_manager(rows, &HostId("here".into()), &avoid, true, 0, NOW)
+        room_for_manager(rows, &HostId("here".into()), &avoid, true, 0, NOW, None)
     }
 
     // [usage.line]
@@ -595,6 +613,7 @@ mod tests {
             };
             Usage {
                 outlook: depleted(all),
+                rates: None,
                 logins: Vec::new(),
                 clients: vec![ClientUse {
                     client: Client::Codex,
@@ -748,7 +767,7 @@ mod tests {
         // Without the reserve, the same order holds among the others.
         let host = HostId("here".into());
         let failed = ["tenth", "later", "sooner"].map(|id| AccountId(id.into()));
-        let next = |failed: &[_]| room_for_manager(&all, &host, failed, false, 0, NOW);
+        let next = |failed: &[_]| room_for_manager(&all, &host, failed, false, 0, NOW, None);
         assert_eq!(next(&failed), free("later"));
         assert_eq!(next(&[]), free("sooner"));
         assert_eq!(room(&all[..1], &[]), reserve("tenth"));
@@ -793,8 +812,9 @@ mod tests {
             });
             state.upsert_account(row).await.unwrap();
         }
-        let room =
-            async |repairs| manager_room(&state, &[ProviderKind::Claude], &[], true, repairs).await;
+        let room = async |repairs| {
+            manager_room(&state, &[ProviderKind::Claude], &[], true, repairs, None).await
+        };
         // Fable's limit doesn't affect either kind of turn on Opus.
         assert_eq!(room(2).await, room(0).await);
         let ManagerRoom::Free(refused) = room(0).await else {
@@ -837,11 +857,11 @@ mod tests {
             state.upsert_account(row).await.unwrap();
             manager_limit(&state, &id, model).await;
             assert_eq!(
-                manager_room(&state, &[provider], &[], true, 2).await,
+                manager_room(&state, &[provider], &[], true, 2, None).await,
                 ManagerRoom::Empty { until: None }
             );
             assert_eq!(
-                manager_room(&state, &[provider], &[], true, 0).await,
+                manager_room(&state, &[provider], &[], true, 0, None).await,
                 ManagerRoom::Empty { until: None }
             );
         }
@@ -927,6 +947,24 @@ mod tests {
         let paid = [silent, bare];
         let with = |other| [&paid[..], &[other]].concat();
 
+        let mut subscription = login("subscription", 5_000, 90_000);
+        subscription.provider = ProviderKind::Claude;
+        let mut manager = vapor_core::missions::Manager::default();
+        manager.plan.judge = true;
+        manager.plan.judge_model = Some(Family::Sol);
+        manager.wake.judging = true;
+        assert!(matches!(
+            room_for_manager(
+                &with(subscription),
+                &HostId("here".into()),
+                &[],
+                true,
+                0,
+                NOW,
+                Some(&manager)
+            ),
+            ManagerRoom::Empty { .. }
+        ));
         let full = login("full", 0, 500);
         let until = Some(NOW + 500);
         assert_eq!(room(&with(full), &[]), ManagerRoom::Empty { until });

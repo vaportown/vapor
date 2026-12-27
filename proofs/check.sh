@@ -155,6 +155,9 @@ for test in \
   meter::every_two_group_pattern_and_summary \
   meter::first_changed_meter_answers \
   meter::grouped_meter_and_lease_boundaries \
+  quota_history::boundary_resets_limits_and_summaries \
+  quota_history::differential_detect_resets_matches_lean_oracle \
+  quota_history::differential_limit_reached_and_summarize_match_lean_oracle \
   ledger_comparison_rejects_corrupt_fields \
   oracle_lease_handoff_and_deadline_boundaries \
   oracle_catches_planted_rust_disagreements \
@@ -173,5 +176,9 @@ if ! grep -Fxq "96 grouped readings compared against Lean" "$TMP_AUDIT/oracle.lo
 fi
 if ! grep -Fxq "4 meter pairs compared against Lean" "$TMP_AUDIT/oracle.log"; then
   echo "FAIL: missing first-difference comparisons" >&2
+  exit 1
+fi
+if ! grep -Fxq "quota_history boundary suite matched Lean" "$TMP_AUDIT/oracle.log"; then
+  echo "FAIL: missing quota_history boundary comparisons" >&2
   exit 1
 fi

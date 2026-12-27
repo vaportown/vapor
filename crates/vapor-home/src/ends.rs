@@ -6,7 +6,7 @@
 
 use crate::fit::{self, Token, table};
 use crate::forecast;
-use crate::names::Word;
+use crate::names::{Word, last};
 use crate::picker::{self, Hit, Pick};
 use crate::view::{CHOICE, CellWidth, Cx, Foot, Head, LIST, Line, Piece, Tone, Which};
 use vapor_core::choice;
@@ -16,9 +16,6 @@ use vapor_proto::home::{Choice, Client, Effort, Family, Home, Login, LoginState,
 
 /// From this width on, keys are words, such as `Shift+Tab`.
 const WORDS: u16 = 63;
-
-/// With less than this left, the percentage stands out.
-const LITTLE: u8 = 25;
 
 /// The login that the person chose for this start, or else the one that the daemon would take.
 /// Without it in the list, nobody says a name, because a wrong one is worse than none.
@@ -110,11 +107,7 @@ fn left_on(login: &Login, family: Family, cx: &Cx) -> Vec<Token> {
         return words;
     };
     let left = limit.window.left;
-    let tone = if left < LITTLE {
-        Tone::Caution
-    } else {
-        Tone::Text
-    };
+    let tone = Tone::Remaining(left);
     words.push(Token::new(tone, format!("{left}%")).gap(" "));
     if let Some(lasts) = limit.lasts.word(cx.now) {
         words.push(Token::new(Tone::Dim, lasts).or(40, "").gap(" "));
@@ -133,9 +126,14 @@ fn who(choice: &Choice, home: &Home, cx: &Cx, wait: Tone) -> Vec<Token> {
             return vec![Token::new(Tone::Low, "unavailable")];
         };
         // Another login with room doesn't help, because the person chose this one.
+        let own_pool = forecast::own_pool_room(login, family);
         let why = match login.state {
             LoginState::SignedOut => Some((Tone::Low, "signed out")),
             LoginState::OnHold { .. } => Some((wait, "on hold")),
+            LoginState::Empty if own_pool == Some(true) => None,
+            LoginState::Ready | LoginState::Unknown if own_pool == Some(false) => {
+                Some((wait, "no room"))
+            }
             LoginState::Empty | LoginState::Kept => Some((wait, "no room")),
             _ => None,
         };
@@ -292,6 +290,31 @@ fn folder(pick: &Pick, home: &Home, room: usize, me: Option<&str>) -> Option<Pie
     Some(Piece::tap(tone, shown, Hit::Folders.tap()))
 }
 
+/// [prompt.choice] Keep the project and a way back ahead of the other keys.
+/// While a list is open or the microphone is listening, it owns Esc.
+fn project(pick: &Pick, home: &Home, cx: &Cx, undo: bool) -> Option<Vec<Token>> {
+    let path = &pick.project(home)?.folder;
+    let text = format!("Auto · {}", last(path));
+    let reserve = if undo { " · Esc".width() } else { 0 };
+    let least = text
+        .width()
+        .min(usize::from(cx.width).saturating_sub(reserve));
+    let name = Token::title(Tone::Changed, text, least).tap(Hit::Folders.tap());
+    let mut words = vec![name];
+    if undo {
+        words.push(
+            Token::new(Tone::Dim, "Esc undo")
+                .or(40, "Esc")
+                .or(96, "")
+                .tap(Hit::Undo.tap()),
+        );
+    }
+    if let Some(why) = picker::less(pick, home) {
+        words.push(in_short(why.trim_end_matches('.'), pick, home, cx).or(90, ""));
+    }
+    Some(words)
+}
+
 /// The keys of the prompt. Only the width decides on their words, so another folder never
 /// moves them.
 pub(crate) fn of_prompt(cx: &Cx, voice: bool) -> Vec<(&'static str, Hit)> {
@@ -319,6 +342,12 @@ pub(crate) fn place(
     words: &[(&str, Hit)],
     me: Option<&str>,
 ) -> Line {
+    if let Some(left) = project(pick, home, cx, !words.is_empty()) {
+        return Line {
+            key: CHOICE.into(),
+            ..fit::line(left, giving_way(words), cx.width)
+        };
+    }
     let Some(why) = picker::less(pick, home) else {
         let words = keys(words);
         let room = usize::from(cx.width).saturating_sub(picker::width(&words) + 2);
@@ -372,6 +401,10 @@ pub(crate) fn low_foot(
             left: vec![why],
             right,
         };
+    }
+    if let Some(mut left) = project(pick, home, cx, true) {
+        left.extend(giving_way(words));
+        return Foot { left, right };
     }
     let end = "Enter start".len();
     if let Some(why) = picker::less(pick, home) {

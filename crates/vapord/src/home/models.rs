@@ -551,7 +551,7 @@ fn display_name(offer: &Offer) -> String {
 
 /// Without the date, because a later snapshot isn't a newer release.
 fn version(offer: &Offer) -> Option<Vec<u32>> {
-    let (_, version) = choice::release(&offer.release)?;
+    let (_, version) = choice::release_for(offer.family.client(), &offer.release)?;
     Some(version.into_iter().take(3).collect())
 }
 
@@ -580,7 +580,7 @@ pub(crate) fn logins(state: &DaemonState, now: Secs) -> Vec<AccountRecord> {
     try_logins(state, now).unwrap_or_default()
 }
 
-fn try_logins(state: &DaemonState, now: Secs) -> Option<Vec<AccountRecord>> {
+pub(super) fn try_logins(state: &DaemonState, now: Secs) -> Option<Vec<AccountRecord>> {
     for _ in 0..200 {
         if let Ok(ledger) = state.ledger().try_read() {
             let all: Vec<_> = ledger.accounts_at(now).collect();
@@ -866,6 +866,7 @@ pub(super) fn choices_for(state: &DaemonState, rows: &[ModelRow]) -> Choices {
         let home = state.effective_home_dir();
         choices.folders.push(home.to_string_lossy().into_owned());
     }
+    choices.projects = state.home_signal().projects.lock().unwrap().clone();
     choices
 }
 

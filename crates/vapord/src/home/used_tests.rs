@@ -168,7 +168,7 @@ impl Bed {
         self.tries().unwrap()
     }
 
-    fn tries(&mut self) -> Result<bool, String> {
+    fn logins(&self) -> [AccountRecord; 4] {
         let login = |id: &str, provider| AccountRecord {
             facets: Default::default(),
             id: AccountId(id.into()),
@@ -183,12 +183,16 @@ impl Bed {
             active_frontier_sessions: 0,
             supports_images: true,
         };
-        let logins = [
+        [
             login("one", ProviderKind::Claude),
             login("two", ProviderKind::Claude),
             login("codex", ProviderKind::Codex),
             login("agy", ProviderKind::Antigravity),
-        ];
+        ]
+    }
+
+    fn tries(&mut self) -> Result<bool, String> {
+        let logins = self.logins();
         let (silent, asked) = (self.silent, &mut self.asked);
         let mut ask = |provider: &str, model: &str, tokens: Tokens| {
             *asked += 1;
@@ -209,6 +213,7 @@ impl Bed {
             home: &home,
             logins: &logins,
             now: self.now,
+            read_at: &|| self.now,
             offset: &|_| 0,
         };
         self.books.look(&db, &at, &mut ask)
@@ -297,12 +302,106 @@ fn at_least(fuel: u32) -> MissionFuel {
     }
 }
 
+// [usage.line] A failed cursor write rolls back its counts. Retrying after a
+// daemon restart includes the new line once, without charging a mission.
+#[test]
+fn a_session_outside_a_mission_contributes_to_rates_after_a_restart() {
+    let mut bed = Bed::new();
+    bed.session("chat", ProviderKind::Claude, "one", &id(1));
+    let db = bed.db();
+    let mut tasks = db.mission_sessions(&bed.mission.id).unwrap();
+    tasks[0].facets.remove(FACET);
+    let at = At {
+        home: bed.dir.path(),
+        logins: &bed.logins(),
+        now: bed.now,
+        read_at: &|| bed.now,
+        offset: &|_| 0,
+    };
+    bed.write(&chat("one"), &[claude("a", NOON + HOUR, WORK)]);
+    assert!(!bed.books.count_sessions(&db, &at, &tasks).unwrap());
+    let rates = || db.token_rates(at.now).unwrap().unwrap().map(|r| r.tokens);
+    assert_eq!(rates(), [123_000; 3]);
+    bed.write(
+        &chat("one"),
+        &[
+            claude("a", NOON + HOUR, WORK),
+            claude("b", NOON + HOUR + 60, HELP),
+        ],
+    );
+    bed.sql("CREATE TRIGGER stop BEFORE INSERT ON token_files BEGIN SELECT RAISE(ABORT, 'stopped'); END");
+    assert!(bed.books.count_sessions(&db, &at, &tasks).is_err());
+    assert_eq!(rates(), [123_000; 3]);
+    bed.sql("DROP TRIGGER stop");
+    let mut restarted = Books::default();
+    assert!(!restarted.count_sessions(&db, &at, &tasks).unwrap());
+    assert_eq!(rates(), [143_500; 3]);
+    assert!(db.used_days(&bed.mission.id).unwrap().is_empty());
+}
+
+// [usage.line] Neither the start of a slow scan nor a quick change of login
+// should lose an answer before the next complete five-minute interval.
+#[test]
+fn rates_follow_a_switch_before_discovery_and_an_answer_during_the_scan() {
+    let mut bed = Bed::new();
+    bed.session("chat", ProviderKind::Claude, "one", &id(1));
+    let db = bed.db();
+    let mut tasks = db.mission_sessions(&bed.mission.id).unwrap();
+    let task = &mut tasks[0];
+    task.facets.remove(FACET);
+    note_conversation(
+        task,
+        ProviderKind::Codex,
+        &AccountId("codex".into()),
+        Some(&id(2)),
+    );
+    bed.write(&chat("one"), &[claude("a", bed.now - 60, WORK)]);
+    bed.write(
+        &rollout(2),
+        &[
+            codex_head(&id(2), None),
+            codex(&id(2), "b", bed.now + 1, "gpt-6.3-astra", OTHER),
+            codex(&id(2), "future", bed.now + DAY, "gpt-6.3-astra", OTHER),
+        ],
+    );
+    let at = At {
+        home: bed.dir.path(),
+        logins: &bed.logins(),
+        now: bed.now,
+        read_at: &|| bed.now + 2,
+        offset: &|_| 0,
+    };
+    assert!(!bed.books.count_sessions(&db, &at, &tasks).unwrap());
+    assert_eq!(db.token_rates(bed.now).unwrap().unwrap()[0].tokens, 123_000);
+    let next = At {
+        now: bed.now + 300,
+        read_at: &|| bed.now + 300,
+        ..at
+    };
+    assert!(
+        !Books::default()
+            .count_sessions(&bed.db(), &next, &tasks)
+            .unwrap()
+    );
+    assert_eq!(
+        db.token_rates(next.now).unwrap().unwrap()[0].tokens,
+        234_000
+    );
+    assert_eq!(
+        db.token_rates(bed.now + DAY + 300).unwrap().unwrap()[0].tokens,
+        0
+    );
+}
+
 // [missions.fuel]
 #[test]
 fn a_mission_used_what_its_sessions_and_their_helpers_did_on_every_client() {
     let mut bed = Bed::whole();
     assert_eq!(bed.fuel(), exactly(ALL));
     assert_eq!(bed.fuel(), exactly(ALL), "nothing counts again");
+    // [usage.line] Two Claude answers, a helper, two Codex answers and Antigravity.
+    let rates = bed.db().token_rates(bed.now).unwrap().unwrap();
+    assert_eq!(rates.map(|r| r.tokens), [0, 500_500, 500_500]);
 }
 
 // [missions.fuel]
@@ -555,6 +654,7 @@ fn a_daemon_that_starts_again_goes_on_where_it_was() {
             home: &home,
             logins: &[],
             now: bed.now,
+            read_at: &|| bed.now,
             offset: &|_| 0,
         };
         let stopped = Books::default().look(&bed.db(), &at, &mut |_, _, _| Ok(None));
@@ -606,6 +706,7 @@ fn a_limit_knows_when_each_of_the_seven_days_stops_counting() {
         home: Path::new("/"),
         logins: &[],
         now: 1_793_376_000,
+        read_at: &|| 1_793_376_000,
         offset: &offset,
     };
     let used = |ago: i64, fuel: u64| UsedDay {
