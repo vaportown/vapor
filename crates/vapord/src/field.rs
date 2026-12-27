@@ -94,6 +94,7 @@ pub(crate) async fn checks(
             vapor_field::verification::answer(&db, &folder, session.as_deref(), request.action)
                 .map_err(|message| (StatusCode::CONFLICT, message))?;
         if writing && let Some(finding) = report.checks.first() {
+            crate::home::touch(&state);
             state.mission_memory().invalidate_checks(
                 &state,
                 project(&folder).as_deref(),
@@ -112,7 +113,7 @@ pub(crate) async fn checks(
     }
 }
 
-fn caller(
+pub(crate) fn caller(
     state: &DaemonState,
     writer: &Writer,
     peer: Option<crate::http::Peer>,
@@ -203,6 +204,7 @@ fn answer(
             }
             let entry = db.field_write(project, author, &draft, now)?;
             if draft.kind == vapor_proto::field::Kind::Decision {
+                crate::home::touch(state);
                 state
                     .mission_memory()
                     .invalidate_checks(state, Some(project), &draft.topic);

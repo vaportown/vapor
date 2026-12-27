@@ -50,9 +50,8 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 
 ## Sessions
 
-- The heading counts the agent sessions in open Rex panes as working or done, and leaves out those of a mission. `[sessions.count]`
+- The heading counts agent sessions in open Rex panes as working or done and leaves out mission sessions. The list follows Rex’s groups, tabs, and panes in order as they move. `[sessions.count]`
 - Where the list has room, a second row says what each session does: its steps, its pull request, or the file it edits. At rest, that row says what the session did last. `[sessions.live]`
-- The list shows Rex's groups, tabs, and panes in Rex's order, and follows when they move. `[sessions.rex-order]`
 - `vapor claude`, `vapor codex`, and `vapor agy` run in the Rex pane where you type them. A fresh `vapor codex` with no options takes the prompt’s Codex choice when the local service is available. In another terminal, these commands open a tab in Rex unless you add `--here`, which they need over SSH. What a script or an agent starts runs in place, and so does a command without a screen, such as `vapor claude -p`. `[sessions.by-hand]`
 - Vapor creates up to three groups as needed and keeps them first in Rex, in the order `♨︎ Vapor`, `◎ Sessions`, and `❖ Missions`. Groups you create or rename keep their names and relative order. Vapor never rearranges tabs or panes. `[sessions.rex-untouched]`
 - A session’s title can start with `[project]` to set the badge. Otherwise the badge uses a single project named in the title from recent folders or `~/src`, falling back to the launch folder. Unless you turn off “Summarize sessions”, Vapor groups turns into chapters and summarizes each chapter. `[sessions.chapters]`
@@ -61,6 +60,7 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 - Tap a live session or press Enter to read the latest answer and reply by typing or dictating. Enter queues your reply while the agent works. Only Steer changes the current turn. Esc returns to the list. Ctrl+R opens the pane in Rex, with a median response time under 20 ms within a Rex group. `[sessions.open]`
 - Reopening a closed session resumes its saved conversation. If it has none, its request and choice go back to the prompt, and Enter starts it again. After Rex restarts, one item offers to reopen the sessions that ended with it and counts those cut off during work or a request. The list marks each with ↺ until you open it or it works again. `[sessions.reopen]`
 - Reopening a session keeps its model, effort, and limits on automatic help even with Rex recovery off, and the preview shows the model and effort that run. An Antigravity session keeps its own model, although `/model` there sets one for all. `[sessions.options]`
+- For work that needs follow-up, `vapor work` keeps the next step and blockers in the session or mission detail. Repeating the same start or edit applies it once. Only you can transfer the request within the project, hold completion, or change required checks. A review belongs to the assigned session and commit. Completion waits for that review, cited Field decisions, required replays, and any watched commit to agree. A handoff keeps waits and unconfirmed actions open. Recording an action never runs it. A mission with open work cannot finish. `[work.request]`
 
 ## Missions
 

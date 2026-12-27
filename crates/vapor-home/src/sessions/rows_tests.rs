@@ -28,7 +28,7 @@ fn opens(id: &str) -> Did {
     Did::And(Then::Detail(id.into()))
 }
 
-// [screen.rows] [sessions.rex-order] [sessions.live]
+// [screen.rows] [sessions.count] [sessions.live]
 #[test]
 fn the_sessions_stand_in_their_groups_with_what_goes_on_in_each() {
     let home = busy();
@@ -246,7 +246,7 @@ fn the_highlight_goes_through_the_sessions_and_on_to_the_next_part() {
     }
 }
 
-// [sessions.rex-order]
+// [sessions.count]
 #[test]
 fn a_group_folds_from_any_of_its_sessions_and_unfolds_again() {
     let home = busy();
@@ -276,7 +276,7 @@ fn a_group_folds_from_any_of_its_sessions_and_unfolds_again() {
     assert!(part.turned.is_empty());
 }
 
-// [sessions.rex-order] [screen.rows]
+// [sessions.count] [screen.rows]
 #[test]
 fn one_group_alone_has_its_name_where_nothing_else_needs_the_row() {
     let mut home = busy();
