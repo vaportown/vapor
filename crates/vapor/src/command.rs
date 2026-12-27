@@ -1441,9 +1441,19 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
         Command::SessionApproval(args) => crate::session_approval::run(&args).await,
         Command::SessionInput(args) => crate::session_approval::input(&args).await,
         Command::Grid(args) => {
+            const INSTALL: &str = "On an Apple silicon Mac, install Grid separately with Homebrew.
+  brew install vaportown/tap/vapor-grid
+  vapor grid hosts
+https://vapor.town/grid#install";
             if args.is_empty() || asks_for_help(&args) || args == ["help"] {
                 println!(
-                    "vapor grid status | hosts | jobs\nvapor grid files cargo|swift\nvapor grid run [--mem GB] [--lane NAME] [--verify-only] -- COMMAND\nQueue a build with Vapor Grid on macOS. Install it separately from https://vapor.town/grid"
+                    "Queue builds across terminals with Vapor Grid.
+
+vapor grid status | hosts | jobs
+vapor grid files cargo|swift
+vapor grid run [--mem GB] [--lane NAME] [--verify-only] -- COMMAND
+
+{INSTALL}"
                 );
                 return Ok(0);
             }
@@ -1455,9 +1465,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                         })
                         .map(|dir| dir.join("vapor-grid"))
                 })
-                .ok_or(
-                    "Install Vapor Grid from https://vapor.town/grid and put `vapor-grid` on PATH.",
-                )?;
+                .ok_or_else(|| format!("Vapor couldn't find `vapor-grid` on PATH.\n{INSTALL}"))?;
             let error = vapor_os::update::exec(std::process::Command::new(path).args(args));
             Err(format!("Vapor couldn't start `vapor-grid`: {error}"))
         }
