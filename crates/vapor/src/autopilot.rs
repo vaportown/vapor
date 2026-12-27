@@ -1051,6 +1051,15 @@ impl Status {
     }
 
     #[must_use]
+    pub const fn switching() -> Self {
+        Self {
+            activity: SessionActivity::Working,
+            detail: Some(LiveActivity::Switching),
+            attention: None,
+        }
+    }
+
+    #[must_use]
     pub const fn idle() -> Self {
         Self {
             activity: SessionActivity::Idle,
@@ -1350,6 +1359,8 @@ pub struct StatusTracker {
     /// Something only the wrapper knows that outranks `base`: no account left to switch
     /// to, a question it declined to answer, a failure it stopped retrying.
     hold: Option<Status>,
+    /// True while the wrapper is walking candidate logins at a limit.
+    switching: bool,
     /// Shown while the client has nothing to do. Unlike `hold`, it leaves the session open to
     /// messages and follow-ups.
     notice: Option<Status>,
@@ -1377,6 +1388,7 @@ impl StatusTracker {
             base: None,
             working_question: None,
             hold: None,
+            switching: false,
             notice: None,
             panel_question: false,
             hold_immediate: false,
@@ -1390,6 +1402,10 @@ impl StatusTracker {
 
     pub fn set_base(&mut self, status: Status) {
         self.base = Some(status);
+    }
+
+    pub fn set_switching(&mut self, active: bool) {
+        self.switching = active;
     }
 
     /// Add context to an idle prompt without changing input eligibility,
@@ -1531,7 +1547,8 @@ impl StatusTracker {
     /// Whether the session is, as far as is known, sitting at an empty prompt.
     #[must_use]
     pub fn is_idle(&self) -> bool {
-        self.hold.is_none()
+        !self.switching
+            && self.hold.is_none()
             && self
                 .base
                 .as_ref()
@@ -1548,11 +1565,12 @@ impl StatusTracker {
     /// The event to send now, if the status changed. `answering` is true while the
     /// wrapper is itself answering what is on screen.
     pub fn poll(&mut self, now: Instant, now_secs: u64, answering: bool) -> Option<PoolEvent> {
+        let switching = self.switching.then(Status::switching);
         let notice = self.notice.as_ref().filter(|_| self.is_idle());
         let question = self.working_question.as_ref().filter(|_| self.is_working());
-        let desired = self
-            .hold
+        let desired = switching
             .as_ref()
+            .or(self.hold.as_ref())
             .or(notice)
             .or(question)
             .or(self.base.as_ref());
@@ -1566,11 +1584,15 @@ impl StatusTracker {
             // Clear a published permission once, without inferring that
             // the client accepted an answer or has an empty prompt.
             // A clipped question has no approval record. Retire the wait
-            // we published even in that case.
-            if !matches!(
-                self.queued.as_ref()?.attention,
+            // we published even in that case. Also retire a published
+            // switching status if a walk exits on an unknown screen.
+            let queued = self.queued.as_ref()?;
+            let stale_switching = *queued == Status::switching();
+            let stale_prompt = matches!(
+                queued.attention,
                 Some((AttentionKind::Permission | AttentionKind::Question, _))
-            ) {
+            );
+            if !stale_switching && !stale_prompt {
                 return None;
             }
             self.last_approval = None;
@@ -3888,6 +3910,107 @@ mod tests {
         let (activity, attention) = status_event(tracker.poll(later, 7, false)).unwrap();
         assert_eq!(activity, SessionActivity::NeedsYou);
         assert_eq!(attention.unwrap().kind, AttentionKind::Permission);
+    }
+
+    #[test]
+    fn status_tracker_switching_overrides_idle_and_limit_hold_and_reconciles_on_exit() {
+        let start = Instant::now();
+
+        // 1. Idle -> switching -> Idle, and is_idle() is false while switching.
+        let mut tracker = StatusTracker::new(SessionId("s1".into()), start, Pace::default());
+        tracker.set_base(Status::idle());
+        assert!(tracker.is_idle());
+        assert_eq!(
+            tracker.poll(start, 1, false),
+            Some(PoolEvent::SessionStatus {
+                session_id: SessionId("s1".into()),
+                activity: SessionActivity::Idle,
+                attention: None,
+                detail: None,
+            })
+        );
+        tracker.set_switching(true);
+        assert!(!tracker.is_idle());
+        assert_eq!(
+            tracker.poll(start, 2, true),
+            Some(PoolEvent::SessionStatus {
+                session_id: SessionId("s1".into()),
+                activity: SessionActivity::Working,
+                attention: None,
+                detail: Some(vapor_proto::SWITCHING_LOGIN.into()),
+            })
+        );
+        // Deduplicated while unchanged.
+        assert_eq!(tracker.poll(start, 3, true), None);
+        tracker.set_switching(false);
+        assert!(tracker.is_idle());
+        assert_eq!(
+            tracker.poll(start, 4, false),
+            Some(PoolEvent::SessionStatus {
+                session_id: SessionId("s1".into()),
+                activity: SessionActivity::Idle,
+                attention: None,
+                detail: None,
+            })
+        );
+
+        // 2. Limit hold -> switching (zero delay) -> Limit hold.
+        let mut tracker = StatusTracker::new(SessionId("s2".into()), start, Pace::default());
+        tracker.set_base(Status::idle());
+        tracker.set_hold(Some(Status::needs_you(
+            AttentionKind::Limit,
+            "All accounts are out of usage",
+        )));
+        assert_eq!(tracker.poll(start, 5, false), None);
+        let held = start + NEEDS_YOU_HOLD;
+        let (activity, attention) = status_event(tracker.poll(held, 6, false)).unwrap();
+        assert_eq!(activity, SessionActivity::NeedsYou);
+        assert_eq!(attention.unwrap().kind, AttentionKind::Limit);
+
+        tracker.set_switching(true);
+        assert!(!tracker.is_idle());
+        assert_eq!(
+            tracker.poll(held, 7, true),
+            Some(PoolEvent::SessionStatus {
+                session_id: SessionId("s2".into()),
+                activity: SessionActivity::Working,
+                attention: None,
+                detail: Some(vapor_proto::SWITCHING_LOGIN.into()),
+            })
+        );
+        tracker.set_switching(false);
+        assert!(!tracker.is_idle());
+        assert_eq!(tracker.poll(held, 8, false), None);
+        let restored = held + NEEDS_YOU_HOLD;
+        let (activity, attention) = status_event(tracker.poll(restored, 9, false)).unwrap();
+        assert_eq!(activity, SessionActivity::NeedsYou);
+        assert_eq!(attention.unwrap().kind, AttentionKind::Limit);
+
+        // 3. Unknown base -> switching -> AWAITING_CLIENT (once).
+        let mut tracker = StatusTracker::new(SessionId("s3".into()), start, Pace::default());
+        assert!(!tracker.is_idle());
+        tracker.set_switching(true);
+        assert!(!tracker.is_idle());
+        assert_eq!(
+            tracker.poll(start, 10, false),
+            Some(PoolEvent::SessionStatus {
+                session_id: SessionId("s3".into()),
+                activity: SessionActivity::Working,
+                attention: None,
+                detail: Some(vapor_proto::SWITCHING_LOGIN.into()),
+            })
+        );
+        tracker.set_switching(false);
+        assert_eq!(
+            tracker.poll(start, 11, false),
+            Some(PoolEvent::SessionStatus {
+                session_id: SessionId("s3".into()),
+                activity: SessionActivity::Working,
+                attention: None,
+                detail: Some(vapor_proto::AWAITING_CLIENT.into()),
+            })
+        );
+        assert_eq!(tracker.poll(start, 12, false), None);
     }
 
     #[test]

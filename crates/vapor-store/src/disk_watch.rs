@@ -43,7 +43,7 @@ fn read(db: &SqliteConn) -> Result<Option<Watch>, String> {
 
 impl VaporStore {
     pub fn disk_watch(&self) -> Result<Option<Watch>, String> {
-        read(&self.lock().conn)
+        self.read(read)
     }
 
     /// Return false when a reading was superseded. A dismissed notification
@@ -55,7 +55,7 @@ impl VaporStore {
         next: Option<&Watch>,
         warning: Option<Content>,
     ) -> Result<bool, String> {
-        self.lock().conn.with_tx(|db| {
+        self.write_tx(|db| {
             if read(db)?.as_ref() != expected {
                 return Ok(false);
             }

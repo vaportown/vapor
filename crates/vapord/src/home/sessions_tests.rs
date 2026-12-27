@@ -211,6 +211,74 @@ fn a_session_says_only_what_its_mark_does_not() {
     }
 }
 
+#[test]
+fn switching_session_maps_to_working_even_when_prior_chapters_exist() {
+    use vapor_proto::home::{Changing, Live, Now};
+
+    let book = Book::new();
+    let mut row = task("a");
+    row.session_id = Some(SessionId("wrapper".into()));
+    row.account_id = Some(AccountId("claude:one".into()));
+    row.state = TaskState::Working;
+    row.headline = vapor_proto::SWITCHING_LOGIN.into();
+    row.updated_at_secs = 1_000;
+    let id = book.talk(&mut row, 1);
+
+    let live_for = |sessions: &[Session], clock| {
+        let mut lines = crate::home::live::Lines::default();
+        lines.look(&crate::home::recent::View {
+            rows: vec!["a".into()],
+            count: 1,
+            ..Default::default()
+        });
+        lines.sessions(sessions);
+        let mut changes = crate::home::live::Changes::default();
+        lines.read(
+            "a",
+            crate::home::live::Facts {
+                change: changes.read(&book.state, "a"),
+                ..Default::default()
+            },
+        );
+        lines.news(tokio::time::Instant::now(), clock)
+    };
+
+    // Before any chapters exist, `said(task)` surfaces `SWITCHING_LOGIN`, the session
+    // maps to `Working`, and the live row reports `Changing::Switching`.
+    let (_, sessions, ..) = open(&book.state, None);
+    assert_eq!(sessions[0].state, SessionState::Working);
+    assert_eq!(sessions[0].summary, vapor_proto::SWITCHING_LOGIN);
+    assert_eq!(
+        live_for(&sessions, 1_000),
+        [Now {
+            id: "a".into(),
+            live: vec![Live::Changing(Changing::Switching)],
+        }]
+    );
+
+    // Once prior chapters exist, `Story::fill` populates `summary` from the latest turn,
+    // while `SessionState::Working` and `Live::Changing(Changing::Switching)` stay visible.
+    book.write(&id, 1, "Find the race", None);
+    for headline in [
+        vapor_proto::SWITCHING_LOGIN,
+        "Switching harness: Claude usage limit reached",
+    ] {
+        row.headline = headline.into();
+        put(&book.state, &row);
+        let (_, sessions, ..) = open(&book.state, None);
+        assert_eq!(sessions[0].state, SessionState::Working, "{headline}");
+        assert_eq!(sessions[0].summary, "Turn 1 ended.", "{headline}");
+        assert_eq!(
+            live_for(&sessions, 1_000),
+            [Now {
+                id: "a".into(),
+                live: vec![Live::Changing(Changing::Switching)],
+            }],
+            "{headline}"
+        );
+    }
+}
+
 /// A wrapper can be newer than its daemon.
 #[test]
 fn a_status_that_the_daemon_does_not_know_is_work() {
@@ -785,16 +853,24 @@ async fn a_session_keeps_its_chapters_when_it_moves_to_another_client() {
     let mut all = of_claude.to_vec();
     all.push(chapter(3, "Release it"));
     assert_eq!(shown(), (all.clone(), "Turn 4 ended.".into()));
-    // The first chapter of the next client doesn't rename the session.
-    assert_eq!(better_title(state, None, "a"), None);
+    // An older conversation must not win because its summary arrived last.
+    book.write_at(&first, 3, 3, "A delayed fix", None);
+    assert_eq!(
+        better_title(state, None, "a"),
+        Some(("a".into(), "Release it".into()))
+    );
 
     // Back at the first client, it goes on with the first conversation.
     book.switch(2, "codex:one", claude);
     let back = book.register(&mut task, claude, 1).await;
     assert_eq!(back, first);
-    book.write_at(&first, 3, 20, "Test it", Some("Fix it"));
+    book.write_at(&first, 4, 20, "Test it", Some("Fix it"));
+    assert_eq!(
+        better_title(state, None, "a"),
+        Some(("a".into(), "Test it".into()))
+    );
     all.push(chapter(4, "Test it"));
-    assert_eq!(shown(), (all, "Turn 3 ended.".into()));
+    assert_eq!(shown(), (all, "Turn 4 ended.".into()));
 
     // The search finds what the other client did, also after the session was closed.
     let found = |words: &str, open_too: bool| -> Vec<_> {
@@ -1145,7 +1221,29 @@ fn a_search_returns_the_best_fifty() {
 
 // [sessions.chapters]
 #[tokio::test]
-async fn the_first_chapter_names_a_session() {
+async fn a_retry_after_publication_recovers_the_title_without_another_summary() {
+    let book = Book::new();
+    let id = book.talk(&mut task("a"), 1);
+    let state = &book.state;
+    book.write(&id, 1, "Upload race", None);
+    summarized(state, "a").await;
+    // The daemon stopped after saving the new chapter and before naming the session.
+    book.write(&id, 2, "Mobile rollout", Some("Fixed the upload race"));
+    *lock(&state.home_kept().shelf) = Shelf::default();
+    for _ in 0..10 {
+        assert_eq!(summarized_turns(state, "a", &id).await, Some(2));
+        assert_eq!(state.get_task("a").unwrap().title, "Mobile rollout");
+    }
+    assert_eq!(lock(&state.home_kept().shelf).reads, 1);
+    book.write(&id, 3, "Rollout progress", None);
+    assert_eq!(summarized_turns(state, "a", &id).await, Some(3));
+    assert_eq!(state.get_task("a").unwrap().title, "Mobile rollout");
+    assert_eq!(lock(&state.home_kept().shelf).reads, 2);
+}
+
+// [sessions.chapters]
+#[tokio::test]
+async fn a_session_takes_one_title_per_chapter() {
     let book = Book::new();
     let id = book.talk(&mut task("a"), 1);
     let title = async || {
@@ -1157,11 +1255,97 @@ async fn the_first_chapter_names_a_session() {
     assert_eq!(title().await, "a");
     book.write(&id, 2, "Find the race", None);
     assert_eq!(title().await, "Find the race");
-    // It follows the first chapter until a second one starts.
+    // Follow-ups revise the chapter in search, without renaming the session.
     book.write(&id, 3, "Fix the race", None);
-    assert_eq!(title().await, "Fix the race");
+    assert_eq!(title().await, "Find the race");
+    assert_eq!(book.chapters()[0].2, "Fix the race");
     book.write(&id, 4, "Release it", Some("Fixed the upload race"));
-    assert_eq!(title().await, "Fix the race");
+    assert_eq!(title().await, "Release it");
+    assert_eq!(open(&book.state, None).1[0].title, "Release it");
+    assert_eq!(search(&book.state, "upload race").0[0].title, "Release it");
+    book.write(&id, 5, "Draft release notes", None);
+    assert_eq!(title().await, "Release it");
+    book.write(&id, 6, "Test the installer", Some("Released"));
+    assert_eq!(title().await, "Test the installer");
+    assert_eq!(title().await, "Test the installer");
+    assert_eq!(lock(&book.state.home_kept().shelf).reads, 6);
+    withdraw(&book.state, id, None).await.unwrap();
+    assert_eq!(title().await, "a");
+}
+
+// [sessions.chapters]
+#[tokio::test]
+async fn a_chapter_that_matches_the_prompt_also_keeps_its_title() {
+    let book = Book::new();
+    let mut row = task("a");
+    row.title = base_title(&row);
+    let id = book.talk(&mut row, 1);
+    book.write(&id, 1, &row.title, None);
+    summarized(&book.state, "a").await;
+    for from in [TitleFrom::Request(&id), TitleFrom::Client(None)] {
+        assert!(
+            !book
+                .state
+                .retitle_from("a", &row.title, "Late echo".into(), Some(from))
+                .await
+        );
+    }
+    book.write(&id, 2, "The tests pass", None);
+    summarized(&book.state, "a").await;
+    assert_eq!(book.state.get_task("a").unwrap().title, row.title);
+    withdraw(&book.state, id.clone(), None).await.unwrap();
+    let from = TitleFrom::Client(Some(&id));
+    assert!(
+        !book
+            .state
+            .retitle_from("a", &row.title, "Late echo".into(), Some(from))
+            .await
+    );
+}
+
+// [sessions.chapters]
+#[test]
+fn the_opening_request_names_the_work_before_the_first_reply() {
+    let mut row = task("a");
+    row.origin = TaskOrigin::Dispatch;
+    row.prompt = "i wanna look into the best way to speed up image uploads on mobile".into();
+    assert_eq!(base_title(&row), "Speed up image uploads on mobile");
+    row.prompt = "Could you please compare the upload queues? Then run the tests.".into();
+    assert_eq!(base_title(&row), "Compare the upload queues");
+    row.prompt = "Please check the retry with DB_PASS=hunter2".into();
+    let name = base_title(&row);
+    assert!(name.starts_with("Check the retry"), "{name}");
+    assert!(!name.contains("hunter2"));
+    row.prompt =
+        "/tmp/rex-clipboard-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.png I need to fix image scaling"
+            .into();
+    assert_eq!(base_title(&row), "Fix image scaling");
+}
+
+// [sessions.chapters]
+#[tokio::test]
+async fn forgetting_a_chapter_also_forgets_its_rex_label() {
+    use crate::state::rex_panes::{LABEL, given_labels};
+    let book = Book::new();
+    let id = book.talk(&mut in_block("a", "b1"), 1);
+    book.write(&id, 1, "Private review", None);
+    summarized(&book.state, "a").await;
+    let mut record = book.state.get_task("a").unwrap();
+    assert_eq!(record.title, "Private review");
+    assert!(
+        !json!(given_labels(&record))
+            .to_string()
+            .contains("Private review")
+    );
+    // Also remove the spelling kept by an older daemon.
+    record
+        .facets
+        .insert(LABEL.into(), json!(["Private review"]));
+    put(&book.state, &record);
+    withdraw(&book.state, id, None).await.unwrap();
+    let restored = book.state.get_task("a").unwrap();
+    assert_eq!(restored.title, "a");
+    assert!(!json!(restored).to_string().contains("Private review"));
 }
 
 #[test]
@@ -1192,6 +1376,38 @@ fn a_name_from_a_person_or_a_mission_stays() {
     task.facets.insert(missions::FACET.into(), mission);
     put(&book.state, &task);
     assert_eq!(better(&layout), None);
+}
+
+// [sessions.chapters]
+#[tokio::test]
+async fn a_rex_label_seen_before_the_pane_connected_is_not_a_persons_choice() {
+    use crate::state::rex_panes::{LABEL, given_labels};
+    let book = Book::new();
+    let mut task = in_block("a", "b1");
+    task.title = "Upload photos".into();
+    task.facets.insert(LABEL.into(), json!(given_labels(&task)));
+    let id = book.talk(&mut task, 1);
+    // Rex reported the opening before the session had its block ID. That snapshot
+    // could not attribute the label to Vapor yet. No later layout change is due.
+    let mut early = layout();
+    early.panes[0].named = Some(task.title.clone());
+    book.write(&id, 1, "Image queue", None);
+    let title = chapter_title(&book.state, Some(&early), "a").expect("Vapor gave that label");
+    let from = TitleFrom::Chapter {
+        source: &title.source,
+        first: title.first,
+    };
+    assert!(
+        book.state
+            .retitle_from("a", &title.old, title.new, Some(from))
+            .await
+    );
+    let current = book.state.get_task("a").unwrap();
+    assert_eq!(Panes::of(Some(&early)).title(&current), "Image queue");
+    book.state.note_panes(Some(&early), &Layout::default());
+    let closed = book.state.get_task("a").unwrap();
+    assert_eq!(closed.title, "Image queue");
+    assert!(!closed.facets.contains_key(NAMED));
 }
 
 #[tokio::test]

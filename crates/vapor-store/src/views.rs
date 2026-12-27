@@ -20,14 +20,16 @@ fn read(db: &SqliteConn, subject: &Subject) -> Result<View, String> {
 
 impl VaporStore {
     pub fn view(&self, subject: &Subject) -> Result<View, String> {
-        read(&self.lock().conn, subject)
+        self.read(|conn| read(conn, subject))
     }
 
     pub fn view_cards(&self) -> Result<Vec<Card>, String> {
-        let rows = self.lock().conn.query(
-            "SELECT preview FROM home_views WHERE preview IS NOT NULL ORDER BY subject",
-            &[],
-        )?;
+        let rows = self.read(|conn| {
+            conn.query(
+                "SELECT preview FROM home_views WHERE preview IS NOT NULL ORDER BY subject",
+                &[],
+            )
+        })?;
         Ok(rows
             .into_iter()
             .filter_map(|r| serde_json::from_str(&r.get_string(0)).ok())
@@ -39,7 +41,7 @@ impl VaporStore {
         subject: &Subject,
         change: impl FnOnce(&mut View) -> Result<(), String>,
     ) -> Result<View, String> {
-        self.lock().conn.with_tx(|db| {
+        self.write_tx(|db| {
             let mut current = read(db, subject)?;
             let empty = current.active.is_none() && current.offered.is_none();
             let before = current.revision;

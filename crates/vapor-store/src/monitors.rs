@@ -137,9 +137,8 @@ impl VaporStore {
     ) -> Result<MonitorInsert, String> {
         let target_json = serde_json::to_string(&rec.target)
             .map_err(|err| format!("serialize monitor target: {err}"))?;
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let host = guard.clock.device_hex16().to_owned();
-        guard.conn.with_tx(|conn| {
+        let host = self.device_hex16();
+        self.write_tx(|conn| {
             if let Some(key) = rec.key.as_deref() {
                 let sql = format!(
                     "SELECT {COLS} FROM session_monitors \
@@ -147,11 +146,7 @@ impl VaporStore {
                 );
                 let existing = conn.query(
                     &sql,
-                    &[
-                        host.as_str().into(),
-                        rec.session_id.as_str().into(),
-                        key.into(),
-                    ],
+                    &[host.into(), rec.session_id.as_str().into(), key.into()],
                 )?;
                 if let Some(row) = existing.first() {
                     let active = parse_row(row)?;
@@ -165,7 +160,7 @@ impl VaporStore {
             let count_rows = conn.query(
                 "SELECT COUNT(*) FROM session_monitors \
                  WHERE host = ?1 AND session_id = ?2 AND phase = 'active'",
-                &[host.as_str().into(), rec.session_id.as_str().into()],
+                &[host.into(), rec.session_id.as_str().into()],
             )?;
             let active = count_rows
                 .first()
@@ -188,7 +183,7 @@ impl VaporStore {
                  )",
                 &[
                     rec.id.as_str().into(),
-                    host.as_str().into(),
+                    host.into(),
                     rec.session_id.as_str().into(),
                     rec.kind().as_str().into(),
                     target_json.into(),
@@ -218,9 +213,8 @@ impl VaporStore {
 
     /// Reads one monitor by ID on this host.
     pub fn monitor_get(&self, id: &str) -> Result<Option<MonitorRecord>, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let host = guard.clock.device_hex16().to_owned();
-        read_by_id(&guard.conn, &host, id)
+        let host = self.device_hex16();
+        self.read(|conn| read_by_id(conn, host, id))
     }
 
     /// Lists monitors for this host, optionally filtered to one `session_id`.
@@ -230,40 +224,38 @@ impl VaporStore {
         include_terminal: bool,
         limit: usize,
     ) -> Result<Vec<MonitorRecord>, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let host = guard.clock.device_hex16().to_owned();
+        let host = self.device_hex16();
         let limit = i64::try_from(limit.max(1)).unwrap_or(200);
         let phase_clause = if include_terminal {
             ""
         } else {
             " AND phase = 'active'"
         };
-        let rows = if let Some(session_id) = session_id {
-            let sql = format!(
-                "SELECT {COLS} FROM session_monitors \
-                 WHERE host = ?1 AND session_id = ?2{phase_clause} \
-                 ORDER BY CASE WHEN phase = 'active' THEN 0 ELSE 1 END, created_at_secs DESC \
-                 LIMIT ?3"
-            );
-            guard
-                .conn
-                .query(&sql, &[host.into(), session_id.into(), limit.into()])?
-        } else {
-            let sql = format!(
-                "SELECT {COLS} FROM session_monitors \
-                 WHERE host = ?1{phase_clause} \
-                 ORDER BY CASE WHEN phase = 'active' THEN 0 ELSE 1 END, created_at_secs DESC \
-                 LIMIT ?2"
-            );
-            guard.conn.query(&sql, &[host.into(), limit.into()])?
-        };
-        rows.iter().map(parse_row).collect()
+        self.read(|conn| {
+            let rows = if let Some(session_id) = session_id {
+                let sql = format!(
+                    "SELECT {COLS} FROM session_monitors \
+                     WHERE host = ?1 AND session_id = ?2{phase_clause} \
+                     ORDER BY CASE WHEN phase = 'active' THEN 0 ELSE 1 END, created_at_secs DESC \
+                     LIMIT ?3"
+                );
+                conn.query(&sql, &[host.into(), session_id.into(), limit.into()])?
+            } else {
+                let sql = format!(
+                    "SELECT {COLS} FROM session_monitors \
+                     WHERE host = ?1{phase_clause} \
+                     ORDER BY CASE WHEN phase = 'active' THEN 0 ELSE 1 END, created_at_secs DESC \
+                     LIMIT ?2"
+                );
+                conn.query(&sql, &[host.into(), limit.into()])?
+            };
+            rows.iter().map(parse_row).collect()
+        })
     }
 
     /// Returns active monitors whose `next_check_at_secs <= now`, oldest due first.
     pub fn monitor_due(&self, now: u64, limit: usize) -> Result<Vec<MonitorRecord>, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let host = guard.clock.device_hex16().to_owned();
+        let host = self.device_hex16();
         let limit = i64::try_from(limit.max(1)).unwrap_or(32);
         let sql = format!(
             "SELECT {COLS} FROM session_monitors \
@@ -271,25 +263,26 @@ impl VaporStore {
              AND next_check_at_secs <= ?2 \
              ORDER BY next_check_at_secs ASC LIMIT ?3"
         );
-        let rows = guard
-            .conn
-            .query(&sql, &[host.into(), now.into(), limit.into()])?;
-        rows.iter().map(parse_row).collect()
+        self.read(|conn| {
+            let rows = conn.query(&sql, &[host.into(), now.into(), limit.into()])?;
+            rows.iter().map(parse_row).collect()
+        })
     }
 
     /// Returns the earliest `next_check_at_secs` among active monitors on this host.
     pub fn monitor_next_due(&self) -> Result<Option<u64>, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let host = guard.clock.device_hex16().to_owned();
-        let rows = guard.conn.query(
-            "SELECT MIN(next_check_at_secs) FROM session_monitors \
-             WHERE host = ?1 AND phase = 'active' AND next_check_at_secs IS NOT NULL",
-            &[host.into()],
-        )?;
-        Ok(rows
-            .first()
-            .and_then(|r| r.get_opt_i64(0))
-            .and_then(|v| u64::try_from(v).ok()))
+        let host = self.device_hex16();
+        self.read(|conn| {
+            let rows = conn.query(
+                "SELECT MIN(next_check_at_secs) FROM session_monitors \
+                 WHERE host = ?1 AND phase = 'active' AND next_check_at_secs IS NOT NULL",
+                &[host.into()],
+            )?;
+            Ok(rows
+                .first()
+                .and_then(|r| r.get_opt_i64(0))
+                .and_then(|v| u64::try_from(v).ok()))
+        })
     }
 
     /// Atomically persists a monitor step (only while still `active`) together with any
@@ -301,10 +294,9 @@ impl VaporStore {
         wakes: &[MonitorWakePut],
         now: u64,
     ) -> Result<MonitorCommit, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let host = guard.clock.device_hex16().to_owned();
-        guard.conn.with_tx(|conn| {
-            let changed = update_active(conn, &host, rec)?;
+        let host = self.device_hex16();
+        self.write_tx(|conn| {
+            let changed = update_active(conn, host, rec)?;
             if changed == 0 {
                 return Ok(MonitorCommit::Stale);
             }
@@ -353,10 +345,9 @@ impl VaporStore {
         now: u64,
     ) -> Result<Option<MonitorRecord>, String> {
         debug_assert!(phase.is_terminal());
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let host = guard.clock.device_hex16().to_owned();
-        guard.conn.with_tx(|conn| {
-            let existing = read_by_id(conn, &host, id)?;
+        let host = self.device_hex16();
+        self.write_tx(|conn| {
+            let existing = read_by_id(conn, host, id)?;
             let Some(current) = existing else {
                 return Ok(None);
             };
@@ -371,7 +362,7 @@ impl VaporStore {
                     detail = COALESCE(?5, detail)
                  WHERE host = ?1 AND id = ?2 AND phase = 'active'",
                 &[
-                    host.as_str().into(),
+                    host.into(),
                     id.into(),
                     phase.as_str().into(),
                     now.into(),
@@ -385,7 +376,7 @@ impl VaporStore {
                     &[msg_id.into(), INBOX_STALE.into(), now.into()],
                 )?;
             }
-            read_by_id(conn, &host, id)
+            read_by_id(conn, host, id)
         })
     }
 
@@ -397,9 +388,8 @@ impl VaporStore {
         detail: &str,
         now: u64,
     ) -> Result<usize, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let host = guard.clock.device_hex16().to_owned();
-        guard.conn.with_tx(|conn| {
+        let host = self.device_hex16();
+        self.write_tx(|conn| {
             conn.execute(
                 "UPDATE session_inbox SET state = 'failed', outcome = ?3, settled_at = ?4 \
                  WHERE state = 'queued' AND id IN ( \
@@ -408,7 +398,7 @@ impl VaporStore {
                        AND pending_message_id IS NOT NULL \
                  )",
                 &[
-                    host.as_str().into(),
+                    host.into(),
                     session_id.into(),
                     INBOX_STALE.into(),
                     now.into(),
@@ -421,34 +411,32 @@ impl VaporStore {
                     next_check_at_secs = NULL, \
                     detail = COALESCE(?4, detail) \
                  WHERE host = ?1 AND session_id = ?2 AND phase = 'active'",
-                &[
-                    host.as_str().into(),
-                    session_id.into(),
-                    now.into(),
-                    detail.into(),
-                ],
+                &[host.into(), session_id.into(), now.into(), detail.into()],
             )
         })
     }
 
     /// Returns whether `message_id` is still waiting (`queued` or `claimed`) in `session_inbox`.
     pub fn monitor_inbox_waiting(&self, message_id: &str) -> Result<bool, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let rows = guard.conn.query(
-            "SELECT 1 FROM session_inbox WHERE id = ?1 AND state IN ('queued', 'claimed') LIMIT 1",
-            &[message_id.into()],
-        )?;
-        Ok(!rows.is_empty())
+        self.read(|conn| {
+            let rows = conn.query(
+                "SELECT 1 FROM session_inbox WHERE id = ?1 AND state IN ('queued', 'claimed') LIMIT 1",
+                &[message_id.into()],
+            )?;
+            Ok(!rows.is_empty())
+        })
     }
 
     /// Removes terminal monitors whose `updated_at_secs < before`.
     pub fn monitor_prune(&self, before: u64) -> Result<usize, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let host = guard.clock.device_hex16().to_owned();
-        guard.conn.execute(
+        let host = self.device_hex16();
+        let guard = self.lock();
+        let changed = guard.conn.execute(
             "DELETE FROM session_monitors WHERE host = ?1 AND phase != 'active' AND updated_at_secs < ?2",
             &[host.into(), before.into()],
-        )
+        )?;
+        self.record_commit();
+        Ok(changed)
     }
 }
 
