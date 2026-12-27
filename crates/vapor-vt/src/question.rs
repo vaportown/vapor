@@ -29,6 +29,18 @@ pub struct Question {
 }
 
 impl Question {
+    /// [queue.unsure] Keep the editor boundary through a resize, even
+    /// if the available space will only fit a prompt and a hint.
+    #[must_use]
+    pub fn freeform_editor(&self) -> bool {
+        self.kind == Kind::Async
+            && (matches!(
+                self.control,
+                Control::Text | Control::Recover(Recovery::ClearLine)
+            ) || (self.control == Control::Recover(Recovery::Expand)
+                && self.body.lines().next() == Some("Type your answer")))
+    }
+
     /// An arrow to a private write-in would select a draft the person
     /// cannot see in Needs you.
     #[must_use]
@@ -843,8 +855,12 @@ pub fn read_live_question(
         if !screen.dim_from(row, 0) {
             // Do not disturb an active edit. With an unstyled frame
             // outside the editor, a resize can request a fresh draw.
-            return (screen.cursor().0 >= footer && panel.control == Control::Text)
-                .then(|| request_space(vec![panel.original, panel.body]));
+            return (screen.cursor().0 >= footer && panel.control == Control::Text).then(|| {
+                Question {
+                    body: "Type your answer".into(),
+                    ..request_space(vec![panel.original, panel.body])
+                }
+            });
         }
     }
     Some(panel)

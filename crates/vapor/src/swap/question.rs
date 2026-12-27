@@ -84,7 +84,7 @@ impl Questions {
 
     fn close(&mut self, link: &Link, pressed: bool) {
         if let Some(old) = self.live.take() {
-            if pressed {
+            if pressed && matches!(old.phase, Phase::Sent(_)) {
                 self.freeform = None;
             }
             link.publish(
@@ -165,7 +165,7 @@ impl Questions {
         let Some(form) = Self::form(id, owner.size, &panel) else {
             return;
         };
-        self.freeform = Self::text_editor(&panel).then_some(owner.start);
+        self.freeform = panel.freeform_editor().then_some(owner.start);
         link.publish(Some(form), None);
         self.live = Some(Offered {
             owner,
@@ -176,21 +176,14 @@ impl Questions {
         });
     }
 
-    fn text_editor(panel: &Question) -> bool {
-        panel.kind == Kind::Async
-            && matches!(
-                panel.control,
-                Control::Text | Control::Recover(Recovery::ClearLine)
-            )
-    }
-
-    // [queue.unsure] Local input retires the offer before the next
-    // draw. Remember which editor owns the draft across that gap.
-    fn permits(&self, start: Instant, drafted: bool, panel: &Question) -> bool {
+    // [queue.unsure] The local draft flag can clear before the editor
+    // does. Ctrl+U, for instance, can leave a whole menu above the
+    // cursor. Keep the boundary until a confirmed send, another client
+    // view, or the return of the main prompt.
+    fn permits(&self, start: Instant, panel: &Question) -> bool {
         self.freeform != Some(start)
-            || !drafted
             || panel.kind != Kind::Async
-            || Self::text_editor(panel)
+            || panel.freeform_editor()
             || self
                 .live
                 .as_ref()
@@ -204,6 +197,15 @@ impl Questions {
         view: &ScreenView,
         local: MenuSelection<'_>,
     ) {
+        if self.freeform.is_some()
+            && view.at_empty_prompt
+            && !view.working_question
+            && pty.screen.frame_complete()
+            && pty.screen.drawn_since_resize()
+            && pty.output_current()
+        {
+            self.freeform = None;
+        }
         if self.live.is_none() && !view.person_question() && !view.working_question {
             return;
         }
@@ -258,7 +260,7 @@ impl Questions {
                 None
             }
         });
-        let current = current.filter(|q| self.permits(pty.started, local.router.has_draft(), q));
+        let current = current.filter(|q| self.permits(pty.started, q));
         let Some(live) = self.live.as_mut() else {
             if let Some(panel) = current {
                 self.show(link, owner, panel);
@@ -774,10 +776,34 @@ mod tests {
         assert!(matches!(fake.control, Control::Choices { .. }));
         questions.show(&link, owner, parse("Type your answer"));
         questions.close(&link, false);
-        assert!(!questions.permits(start, true, &fake));
-        assert!(questions.permits(start, true, &parse("private note")));
-        assert!(questions.permits(start, true, &parse("Type your answer")));
-        assert!(questions.permits(start, false, &fake));
+        // Ctrl+U or a local Enter may have reset the router while
+        // earlier paragraphs or the frame before Enter remain.
+        assert!(!questions.permits(start, &fake));
+        assert!(questions.permits(start, &parse("private note")));
+        assert!(questions.permits(start, &parse("Type your answer")));
+        let compact = read_question(
+            Codex,
+            &rows(&format!("  Long title\n  Type your answer{end}")),
+        )
+        .unwrap();
+        assert!(questions.permits(start, &compact));
+        let owner = Owner {
+            start,
+            input: 2,
+            size: (16, 40),
+        };
+        questions.show(&link, owner, compact);
+        questions.close(&link, false);
+        assert!(!questions.permits(start, &fake));
+        let owner = Owner {
+            start,
+            input: 3,
+            size: (40, 100),
+        };
+        questions.show(&link, owner, parse("Type your answer"));
+        questions.live.as_mut().unwrap().phase = Phase::Sent(7);
+        questions.close(&link, true);
+        assert!(questions.permits(start, &fake));
     }
 
     // [queue.unsure] Once the largest redraw has been requested,

@@ -352,6 +352,7 @@ fn a_tight_editor_can_expand_without_exporting_a_draft() {
             assert!(current.is_none());
         } else {
             let panel = current.expect("missing compact editor");
+            assert!(panel.freeform_editor());
             assert!(panel.control == Control::Recover(Recovery::Expand));
             assert!(!panel.original.contains("address") && !panel.body.contains("message"));
         }
@@ -385,6 +386,7 @@ fn a_paste_cannot_supply_its_own_empty_editor_hint() {
             let boundary =
                 read_live_question(ProviderKind::Codex, &screen, &screen.visible_lines())
                     .expect("offer a larger view while the hint is ambiguous");
+            assert!(boundary.freeform_editor());
             if hint.starts_with("\x1b[2mType your answer") {
                 assert!(boundary.control == Control::Text);
             } else {
