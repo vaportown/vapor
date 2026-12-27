@@ -152,6 +152,13 @@ pub struct LandingFact {
     pub cancel_requested: bool,
 }
 
+/// [work.request] The sweep needs neither the test plan nor the runner identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpgradeFact {
+    Authorized { work: u64, expires: u64 },
+    Claimed { work: u64, claimed: u64 },
+}
+
 /// Complete pure input to [`evaluate_session_sweep`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SweepInput {
@@ -166,6 +173,7 @@ pub struct SweepInput {
     pub prs: Vec<PrFact>,
     pub revivals: Vec<RevivalFact>,
     pub landings: Vec<LandingFact>,
+    pub upgrades: Vec<UpgradeFact>,
     pub unknowns: Vec<SweepUnknown>,
     pub worktrees_unreadable: usize,
     pub truncated: bool,
@@ -1147,6 +1155,50 @@ pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
         });
     }
 
+    // The start window applies only before a claim. After the runner claims
+    // the job, report the age of the unresolved operation, even after handoff.
+    for upgrade in &input.upgrades {
+        let (work, since, kind, next) = match *upgrade {
+            UpgradeFact::Authorized { work, expires } if input.now_secs >= expires => (
+                work,
+                expires,
+                SweepKind::ExpiredUpgrade,
+                "Review the expired approval.",
+            ),
+            UpgradeFact::Claimed { work, claimed }
+                if input
+                    .now_secs
+                    .checked_sub(claimed)
+                    .is_some_and(|age| age >= input.stale_after_secs) =>
+            {
+                (
+                    work,
+                    claimed,
+                    SweepKind::StalledUpgrade,
+                    "Check the original job before any retry.",
+                )
+            }
+            _ => continue,
+        };
+        let age_secs = input.now_secs - since;
+        findings.push(SweepFinding {
+            id: format!("{}:{work}:{since}", kind.as_str()),
+            severity: SweepSeverity::Medium,
+            kind,
+            session_id: None,
+            provider: None,
+            title: None,
+            mission_id: None,
+            folder: None,
+            rex_block: None,
+            age_secs,
+            resumable: false,
+            reasons: vec![SweepReason::Upgrade { work, age_secs }],
+            git: None,
+            next_step: format!("Use `vapor work show {work}` from your terminal. {next}"),
+        });
+    }
+
     // Deterministic sort: highest severity first, newest first, then stable ID.
     findings.sort_unstable_by(|a, b| {
         b.severity
@@ -1200,6 +1252,7 @@ pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
             worktrees_unreadable: input.worktrees_unreadable,
             prs_scanned: input.prs.len(),
             landings_scanned: input.landings.len(),
+            upgrades_scanned: input.upgrades.len(),
             truncated: input.truncated,
         },
         findings,
@@ -1265,10 +1318,47 @@ mod tests {
             prs: Vec::new(),
             revivals: Vec::new(),
             landings: Vec::new(),
+            upgrades: Vec::new(),
             unknowns: Vec::new(),
             worktrees_unreadable: 0,
             truncated: false,
             worker_reports_known: true,
+        }
+    }
+
+    // [work.request]
+    #[test]
+    fn upgrades_use_their_own_deadline_and_keep_the_same_incident_across_sweeps() {
+        let mut input = base_input();
+        input.stale_after_secs = 60;
+        input.upgrades = vec![
+            UpgradeFact::Authorized {
+                work: 1,
+                expires: input.now_secs + 1,
+            },
+            UpgradeFact::Claimed {
+                work: 2,
+                claimed: input.now_secs - 59,
+            },
+        ];
+        assert!(evaluate_session_sweep(&input).findings.is_empty());
+        input.now_secs += 1;
+        let first = evaluate_session_sweep(&input);
+        assert_eq!(first.summary.upgrades_scanned, 2);
+        assert_eq!(first.summary.findings_total, 2);
+        assert_eq!(first.summary.medium, 2);
+        let findings = &first.findings;
+        assert_eq!(findings[0].kind, SweepKind::ExpiredUpgrade);
+        assert_eq!(findings[0].age_secs, 0);
+        assert_eq!(findings[1].kind, SweepKind::StalledUpgrade);
+        assert_eq!(findings[1].age_secs, 60);
+        assert!(findings[1].next_step.contains("vapor work show 2"));
+        input.now_secs += 70;
+        input.upgrades.reverse();
+        let next = evaluate_session_sweep(&input);
+        for (a, b) in findings.iter().zip(&next.findings) {
+            assert_eq!(a.id, b.id);
+            assert_eq!(a.age_secs + 70, b.age_secs);
         }
     }
 

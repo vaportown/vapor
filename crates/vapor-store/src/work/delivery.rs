@@ -6,6 +6,7 @@
 
 use super::{Edit, Record, SqliteConn, Subject, VaporStore};
 use crate::landings::InboxRow;
+use vapor_proto::work::{UpgradeEdit, UpgradePhase};
 
 pub struct Recipient {
     pub session: String,
@@ -58,6 +59,17 @@ impl Notice {
         )
     }
 
+    fn current_line(self, work: &Record) -> String {
+        if self == Self::Result && work.upgrade.is_some() {
+            let id = work.id;
+            format!(
+                "Work request #{id} has an update. Read vapor work show {id} for the current result. This notice grants no permission."
+            )
+        } else {
+            self.line(work.id)
+        }
+    }
+
     fn addressed_to(self, record: &Record, session: &str) -> bool {
         let owner = matches!(&record.owner, Subject::Session(id) if id == session);
         match self {
@@ -66,7 +78,16 @@ impl Notice {
                 .as_ref()
                 .is_some_and(|t| t.reviewer == session && t.review.is_none()),
             Self::Transfer => owner,
-            Self::Result => owner && record.target.as_ref().is_some_and(|t| t.review.is_some()),
+            Self::Result => {
+                owner
+                    && (record.target.as_ref().is_some_and(|t| t.review.is_some())
+                        || record.upgrade.as_ref().is_some_and(|u| {
+                            matches!(
+                                u.phase,
+                                UpgradePhase::Inconclusive | UpgradePhase::Settled(_)
+                            )
+                        }))
+            }
         }
     }
 }
@@ -80,6 +101,9 @@ pub(super) fn record(
 ) -> Result<(), String> {
     let kind = match edit {
         Edit::Target { .. } | Edit::Review { .. } => "review",
+        Edit::Upgrade {
+            change: UpgradeEdit::Receipt { .. } | UpgradeEdit::Inconclusive { .. },
+        } => "result",
         Edit::Transfer { .. } => "transfer",
         Edit::Finish { .. } | Edit::Cancel => "both",
         _ => return Ok(()),
@@ -96,11 +120,20 @@ pub(super) fn record(
         "DELETE FROM work_delivery WHERE work=?1 AND (kind IN (?2,'result') OR ?2='both')",
         &[work.id.into(), kind.into()],
     )?;
-    if matches!(edit, Edit::Review { .. }) {
+    if kind == "result" || matches!(edit, Edit::Review { .. }) {
         // An unavailable inbox or mission must not veto the review. Roll back
         // the notice and its receipt together, keeping the verdict above.
         conn.exec_batch("SAVEPOINT review_notice")?;
         let result = match (&work.owner, recipient) {
+            (Subject::Mission(id), _) if kind == "result" => crate::missions::work_message(
+                conn,
+                id,
+                format!(
+                    "Work {} has an upgrade result. Ask a worker to read vapor work show {}. This notice grants no permission.",
+                    work.id, work.id
+                ),
+                at,
+            ),
             (Subject::Mission(id), _) => crate::missions::work_reviewed(conn, id, work.id, at),
             (Subject::Session(_), Some(to)) => queue(conn, work, Notice::Result, to, at),
             _ => Ok(()),
@@ -172,7 +205,7 @@ fn queue(
             message.as_str().into(),
             session.into(),
             recipient.wrapper.as_str().into(),
-            notice.line(work.id).into(),
+            notice.current_line(work).into(),
             at.into(),
         ],
     )?;
@@ -200,7 +233,12 @@ pub(crate) fn may_tell(conn: &SqliteConn, row: &InboxRow, now: u64) -> Result<bo
     if !notice.addressed_to(&record, &row.session)
         || !record.open()
         || record.hold.is_some()
-        || row.text != notice.line(record.id)
+        // An upgrade proposal can arrive after a review has already
+        // queued the original, more specific review message.
+        || (row.text != notice.current_line(&record)
+            && !(notice == Notice::Result
+                && record.target.as_ref().is_some_and(|t|t.review.is_some())
+                && row.text == notice.line(record.id)))
     {
         return Ok(false);
     }
@@ -212,9 +250,19 @@ pub(crate) fn may_tell(conn: &SqliteConn, row: &InboxRow, now: u64) -> Result<bo
         .into_iter()
         .flatten()
     {
-        if conn
-            .query_cached(
-                "SELECT 1 FROM missions WHERE id=?1 AND status='active' AND done=0
+        if !mission_ready(conn, id, now)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// [missions.stop] A delayed scheduler must not extend a mission's
+/// operating window for deliveries or upgrade starts.
+pub(super) fn mission_ready(conn: &SqliteConn, id: &str, now: u64) -> Result<bool, String> {
+    Ok(!conn
+        .query_cached(
+            "SELECT 1 FROM missions WHERE id=?1 AND status='active' AND done=0
              AND CASE WHEN json_valid(manager) THEN
                  json_type(manager,'$.limit.full') IS NOT 'object'
                  AND json_type(manager,'$.pace.waiting') IS NOT 'true'
@@ -223,14 +271,9 @@ pub(crate) fn may_tell(conn: &SqliteConn, row: &InboxRow, now: u64) -> Result<bo
                  AND (json_extract(manager,'$.plan.github_run') IS NULL OR json_extract(manager,'$.wake.observed_at') IS NOT NULL)
                ELSE 0 END
              AND NOT EXISTS (SELECT 1 FROM mission_read_failures WHERE mission_id=?1)",
-                &[id.into(), now.into()],
-            )?
-            .is_empty()
-        {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+            &[id.into(), now.into()],
+        )?
+        .is_empty())
 }
 
 impl VaporStore {

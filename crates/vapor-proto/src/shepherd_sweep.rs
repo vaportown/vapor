@@ -140,6 +140,8 @@ pub enum SweepKind {
     OrphanedWorktree,
     OrphanedPr,
     StalledLanding,
+    StalledUpgrade,
+    ExpiredUpgrade,
     MissionWorkerOrphan,
 }
 
@@ -158,6 +160,8 @@ impl SweepKind {
             Self::OrphanedWorktree => "orphaned_worktree",
             Self::OrphanedPr => "orphaned_pr",
             Self::StalledLanding => "stalled_landing",
+            Self::StalledUpgrade => "stalled_upgrade",
+            Self::ExpiredUpgrade => "expired_upgrade",
             Self::MissionWorkerOrphan => "mission_worker_orphan",
         }
     }
@@ -235,6 +239,10 @@ pub enum SweepReason {
     WorkingWithoutUpdate {
         age_secs: u64,
     },
+    Upgrade {
+        work: u64,
+        age_secs: u64,
+    },
     MissionWorkerNoReport,
     MissionNotActive {
         status: String,
@@ -268,12 +276,13 @@ enum SweepReasonCode {
     MissingNeedsNotification,
     WaitingTooLong,
     WorkingWithoutUpdate,
+    Upgrade,
     MissionWorkerNoReport,
     MissionNotActive,
 }
 
 /// Flat wire projection for [`SweepReason`]: keeps the exact `{"code": "..."}` JSON format
-/// without instantiating 26 internally-tagged serde `ContentDeserializer` visitors.
+/// without instantiating separate internally-tagged serde `ContentDeserializer` visitors.
 #[derive(Default, Serialize, Deserialize)]
 struct WireReason {
     code: Option<SweepReasonCode>,
@@ -283,6 +292,8 @@ struct WireReason {
     block: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     age_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    work: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     exit_code: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -415,6 +426,11 @@ impl Serialize for SweepReason {
                 w.code = Some(SweepReasonCode::WorkingWithoutUpdate);
                 w.age_secs = Some(*age_secs);
             }
+            Self::Upgrade { work, age_secs } => {
+                w.code = Some(SweepReasonCode::Upgrade);
+                w.work = Some(*work);
+                w.age_secs = Some(*age_secs);
+            }
             Self::MissionWorkerNoReport => w.code = Some(SweepReasonCode::MissionWorkerNoReport),
             Self::MissionNotActive { status } => {
                 w.code = Some(SweepReasonCode::MissionNotActive);
@@ -501,6 +517,10 @@ impl<'de> Deserialize<'de> for SweepReason {
             SweepReasonCode::WorkingWithoutUpdate => Self::WorkingWithoutUpdate {
                 age_secs: w.age_secs.ok_or_else(|| req("age_secs"))?,
             },
+            SweepReasonCode::Upgrade => Self::Upgrade {
+                work: w.work.ok_or_else(|| req("work"))?,
+                age_secs: w.age_secs.ok_or_else(|| req("age_secs"))?,
+            },
             SweepReasonCode::MissionWorkerNoReport => Self::MissionWorkerNoReport,
             SweepReasonCode::MissionNotActive => Self::MissionNotActive {
                 status: w.status.ok_or_else(|| req("status"))?,
@@ -582,6 +602,8 @@ pub struct SweepSummary {
     pub worktrees_unreadable: usize,
     pub prs_scanned: usize,
     pub landings_scanned: usize,
+    #[serde(default)]
+    pub upgrades_scanned: usize,
     pub truncated: bool,
 }
 
@@ -725,6 +747,10 @@ mod tests {
             SweepReason::MissingNeedsNotification,
             SweepReason::WaitingTooLong { age_secs: 1800 },
             SweepReason::WorkingWithoutUpdate { age_secs: 7200 },
+            SweepReason::Upgrade {
+                work: 10,
+                age_secs: 1800,
+            },
             SweepReason::MissionWorkerNoReport,
             SweepReason::MissionNotActive {
                 status: "paused".into(),

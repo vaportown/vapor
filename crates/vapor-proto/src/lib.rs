@@ -7,6 +7,7 @@
 pub mod chapters;
 pub mod dispatch;
 pub mod field;
+pub mod guidance;
 pub mod home;
 mod login;
 pub mod verification;

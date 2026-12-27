@@ -25,6 +25,7 @@ mod embedded_text;
 pub mod event_cli;
 mod field;
 mod followup;
+mod guidance;
 mod history_cli;
 mod home_link;
 mod host_facts;

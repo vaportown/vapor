@@ -4,6 +4,11 @@
 //! Rules common to a request in a session and one in a mission.
 //! The caller establishes identity and checks external facts at commit.
 
+mod upgrade;
+
+pub use crate::contracts::statement;
+pub use upgrade::validate_clone;
+
 use crate::{forge::parse_change_request_url, landing::valid_sha, secrets::redact_secrets};
 use vapor_proto::{
     field::{valid_id, valid_topic},
@@ -87,6 +92,7 @@ pub fn start(key_name: &str, title: &str, next: &str) -> Result<(), String> {
 
 pub fn validate(edit: &Edit) -> Result<(), String> {
     match edit {
+        Edit::Upgrade { change } => upgrade::validate(change),
         Edit::Progress { next } => text(next, 512),
         Edit::Wait { reason, next } => {
             text(reason, 512)?;
@@ -133,15 +139,28 @@ pub fn validate(edit: &Edit) -> Result<(), String> {
 /// Local conditions first. The store checks decisions, landing state, and
 /// pinned replays in the transaction that writes the result.
 pub fn blockers(record: &Record) -> Vec<String> {
+    blockers_at(record, record.updated)
+}
+
+pub fn blockers_at(record: &Record, now: u64) -> Vec<String> {
     let mut reasons = Vec::new();
     if !record.open() {
         return reasons;
     }
-    if let Some((key, effect)) = &record.pending {
+    if let Some((key, effect)) = &record.pending
+        && !upgrade::active(record)
+    {
         reasons.push(format!("Confirm {key} before repeating it · {effect}"));
     }
     if let Some(why) = &record.hold {
         reasons.push(format!("On hold · {why}"));
+    }
+    if let Some((status, _)) = upgrade::blocker(record, now) {
+        if record.pending.is_some() && upgrade::active(record) {
+            reasons.insert(0, status.into());
+        } else {
+            reasons.push(status.into());
+        }
     }
     if let Some(target) = &record.target {
         match &target.review {
@@ -167,6 +186,10 @@ pub fn blockers(record: &Record) -> Vec<String> {
 }
 
 pub fn card(record: &Record, reasons: &[String]) -> Card {
+    card_at(record, reasons, record.updated)
+}
+
+pub fn card_at(record: &Record, reasons: &[String], now: u64) -> Card {
     let mut status = if record.cancelled {
         "Cancelled".into()
     } else if let Some(result) = &record.result {
@@ -175,7 +198,7 @@ pub fn card(record: &Record, reasons: &[String]) -> Card {
         reasons
             .first()
             .cloned()
-            .unwrap_or_else(|| "In progress".into())
+            .unwrap_or_else(|| upgrade::status(record, now).into())
     };
     if record.open()
         && let Some(goal) = &record.until
@@ -190,10 +213,12 @@ pub fn card(record: &Record, reasons: &[String]) -> Card {
         status,
         next: if !record.open() {
             String::new()
-        } else if record.pending.is_some() {
+        } else if record.pending.is_some() && !upgrade::active(record) {
             "Look for a receipt before retrying.".into()
-        } else if record.hold.is_some() && record.wait.is_none() {
+        } else if record.pending.is_none() && record.hold.is_some() && record.wait.is_none() {
             "Check the hold before continuing.".into()
+        } else if let Some((_, next)) = upgrade::blocker(record, now) {
+            next.into()
         } else {
             record.next.clone()
         },
@@ -208,6 +233,25 @@ pub fn update(
     edit: &Edit,
     pins: &[Requirement],
 ) -> Result<(), String> {
+    check(
+        !matches!(edit, Edit::Upgrade { .. }),
+        "Use the upgrade request with the current time.",
+    )?;
+    let now = record.updated;
+    update_at(record, actor, edit, pins, now, "")
+}
+
+/// [work.request] The caller verifies runner signatures and supplies a fresh
+/// job ID when the person authorizes a proposal. The store checks the mission
+/// and display in the write transaction.
+pub fn update_at(
+    record: &mut Record,
+    actor: Actor<'_>,
+    edit: &Edit,
+    pins: &[Requirement],
+    now: u64,
+    job: &str,
+) -> Result<(), String> {
     check(record.open(), "This request has ended.")?;
     let person = matches!(actor, Actor::Person);
     if matches!(
@@ -217,6 +261,7 @@ pub fn update(
         check(person, "Only the person can change this control.")?;
     }
     match edit {
+        Edit::Upgrade { change } => return upgrade::apply(record, actor, change, now, job),
         Edit::Progress { next } => {
             record.next.clone_from(next);
             record.wait = None;
@@ -258,6 +303,7 @@ pub fn update(
                 author != Actor::Session(reviewer).name(),
                 "The author cannot review the same commit.",
             )?;
+            upgrade::retarget(record, now)?;
             record.target = Some(Target {
                 head: head.clone(),
                 reviewer: reviewer.clone(),
@@ -311,7 +357,10 @@ pub fn update(
             )?;
             record.checks = pins.to_vec();
         }
-        Edit::Hold { reason } => record.hold = Some(reason.clone()),
+        Edit::Hold { reason } => {
+            upgrade::withdraw(record, now);
+            record.hold = Some(reason.clone());
+        }
         Edit::Release => {
             check(record.hold.is_some(), "This request has no hold.")?;
             record.hold = None;
@@ -325,9 +374,14 @@ pub fn update(
                     .is_none_or(|t| *to != Subject::Session(t.reviewer.clone())),
                 "The reviewer cannot take over this request.",
             )?;
+            upgrade::withdraw(record, now);
             record.owner.clone_from(to);
         }
         Edit::Pending { key, effect } => {
+            check(
+                !upgrade::active(record),
+                "Finish or withdraw the upgrade first.",
+            )?;
             check(
                 record.hold.is_none(),
                 "Resolve the hold before starting an outside action.",
@@ -340,25 +394,34 @@ pub fn update(
         }
         Edit::Resolve { key, .. } => {
             check(
+                !upgrade::active(record),
+                "Use the runner’s signed result for this upgrade.",
+            )?;
+            check(
                 record.pending.as_ref().is_some_and(|(k, _)| k == key),
                 "Use the key of the outstanding action.",
             )?;
             record.pending = None;
         }
         Edit::Finish { result } => {
-            if let Some(reason) = blockers(record).into_iter().next() {
+            if let Some(reason) = blockers_at(record, now).into_iter().next() {
                 return Err(reason);
             }
             record.result = Some(result.clone());
         }
         Edit::Cancel => {
             check(
+                !upgrade::active(record),
+                "Finish or withdraw the upgrade first.",
+            )?;
+            check(
                 record.pending.is_none(),
                 "Confirm the outstanding action before cancelling.",
             )?;
             check(
                 person
-                    || (record.until.is_none()
+                    || (record.upgrade.is_none()
+                        && record.until.is_none()
                         && record.hold.is_none()
                         && record.checks.is_empty()
                         && record.target.is_none()

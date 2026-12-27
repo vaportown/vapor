@@ -277,6 +277,8 @@ fn reconcile(
     if row.text(2) == "archived" {
         return Ok(());
     }
+    // Reconciliation either archives the mission or leaves it paused.
+    notice::withdraw(conn, host, id, now)?;
     if old["status"] == "ended" {
         withdraw_all(conn, host, id, now)?;
         notifications::clear_in(conn, &by_vapor(host, now), &key)?;

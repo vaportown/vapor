@@ -5,6 +5,7 @@
 //! project. Reading a review assignment gives no rights over the owner.
 
 pub(crate) mod delivery;
+mod upgrade;
 
 use crate::{DaemonState, http::PrivateJson, prompt_history::Origin, tokens::Writer};
 use axum::{
@@ -197,12 +198,14 @@ impl<'a> Scope<'a> {
         }
         work::validate(edit)?;
         let mut pins = Vec::new();
+        let mut job = String::new();
         let mut fence = None;
         let mut destination = None;
         // An identical retry must be readable even after its inputs changed.
         // A future revision may never become valid while this call is preparing.
         if record.revision == revision {
             match edit {
+                Edit::Upgrade { change } => job = self.upgrade(&record, change)?,
                 Edit::Transfer { to } if matches!(self.actor, Actor::Person) => {
                     destination = Some(self.same_project(to, &record.project, true)?);
                 }
@@ -248,7 +251,14 @@ impl<'a> Scope<'a> {
                 if current.revision != record.revision || current.owner != record.owner {
                     return Err("The request changed. Read it again.".into());
                 }
-                work::update(current, self.actor, edit, &pins)
+                work::update_at(
+                    current,
+                    self.actor,
+                    edit,
+                    &pins,
+                    DaemonState::now_secs(),
+                    &job,
+                )
             },
         )
     }
@@ -421,6 +431,7 @@ impl<'a> Scope<'a> {
                 };
                 record.merge_commit = None;
                 record.pending = None;
+                record.upgrade = None;
                 record.hold = None;
                 record.wait = None;
                 record.dependencies.clear();
@@ -448,8 +459,13 @@ impl<'a> Scope<'a> {
                     }
                 }
             }
-            record.project.clear();
-            let card = work::card(&record, &blockers);
+            if record.upgrade.is_some() {
+                use sha2::{Digest, Sha256};
+                record.project = format!("{:x}", Sha256::digest(record.project.as_bytes()));
+            } else {
+                record.project.clear();
+            }
+            let card = work::card_at(&record, &blockers, DaemonState::now_secs());
             items.push(Report {
                 delivery,
                 record,
@@ -463,7 +479,7 @@ impl<'a> Scope<'a> {
 }
 
 fn conditions(record: &Record, checks: WorkConditions) -> Vec<String> {
-    let mut reasons = work::blockers(record);
+    let mut reasons = work::blockers_at(record, DaemonState::now_secs());
     for dep in checks.changed {
         reasons.push(format!(
             "Read the current Field decision for {} before relying on #{}.",
@@ -490,7 +506,7 @@ pub(crate) fn cards(state: &DaemonState) -> Vec<Card> {
     db.work_overview()
         .unwrap_or_default()
         .into_iter()
-        .map(|(r, checks)| work::card(&r, &conditions(&r, checks)))
+        .map(|(r, checks)| work::card_at(&r, &conditions(&r, checks), DaemonState::now_secs()))
         .collect()
 }
 

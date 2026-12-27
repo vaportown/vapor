@@ -445,6 +445,7 @@ fn format_reason(reason: &SweepReason) -> String {
         SweepReason::MissingNeedsNotification => "waiting without Needs you item".into(),
         SweepReason::WaitingTooLong { age_secs } => format!("waiting for {age_secs}s"),
         SweepReason::WorkingWithoutUpdate { age_secs } => format!("no update for {age_secs}s"),
+        SweepReason::Upgrade { work, age_secs } => format!("work {work} · {age_secs}s"),
         SweepReason::MissionWorkerNoReport => "worker ended without mission log entry".into(),
         SweepReason::MissionNotActive { status } => format!("mission is {status}"),
     }
@@ -480,7 +481,7 @@ fn describe_sweep(report: &SessionSweepReport) -> String {
     };
     let s = &report.summary;
     let mut out = vec![format!(
-        "Session sweep: {} ({} high, {} medium, {} low) across {}, {}, {}, and {}. {}.",
+        "Session sweep: {} ({} high, {} medium, {} low) across {}, {}, {}, {}, and {}. {}.",
         plural(s.findings_total, "finding", "findings"),
         s.high,
         s.medium,
@@ -489,6 +490,7 @@ fn describe_sweep(report: &SessionSweepReport) -> String {
         plural(s.worktrees_scanned, "worktree", "worktrees"),
         plural(s.prs_scanned, "PR", "PRs"),
         plural(s.landings_scanned, "landing", "landings"),
+        plural(s.upgrades_scanned, "upgrade", "upgrades"),
         rex
     )];
     if s.truncated {

@@ -2,6 +2,10 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 use super::*;
+#[path = "notice_tests.rs"]
+mod notice_tests;
+#[path = "upgrade_tests.rs"]
+mod upgrade_tests;
 use crate::home::sessions::tests::task;
 use axum::{
     body::{Body, to_bytes},
