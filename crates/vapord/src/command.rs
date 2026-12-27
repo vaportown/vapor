@@ -366,6 +366,7 @@ async fn run(mut cfg: CliConfig) -> Result<bool, String> {
     let summaries =
         crate::spawn_background(crate::prompt_history::automatic::worker(state.clone()));
     let retention = crate::events_v2::spawn_retention(state.clone());
+    let wal_checkpoint = crate::events_v2::spawn_wal_checkpoint(state.clone());
     let notification_clock = state.start_notifications();
     let disk_watch = crate::spawn_background(crate::home::disk::run(state.clone()));
     // Sessions that ended with a machine restart left tasks whose process ids now belong
@@ -486,6 +487,18 @@ async fn run(mut cfg: CliConfig) -> Result<bool, String> {
     }
     if let Err(err) = state.persist().await {
         eprintln!("vapord: failed to persist state on shutdown: {err}");
+    }
+    state.event_log().close();
+    if tokio::time::timeout(THREADS_END, wal_checkpoint)
+        .await
+        .is_err()
+    {
+        eprintln!("vapord: WAL checkpoint did not finish before shutdown");
+    }
+    if let Some(db) = state.vapor_store_if_open()
+        && let Ok(Err(err)) = crate::blocking::run(move || db.checkpoint_passive()).await
+    {
+        eprintln!("vapord: final WAL checkpoint failed: {err}");
     }
 
     #[cfg(unix)]
