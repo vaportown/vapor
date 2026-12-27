@@ -239,6 +239,7 @@ proptest! {
                     answered += 1;
                 } else {
                     prop_assert_eq!(&state, &before);
+                    prop_assert_eq!(effects.as_slice(), &[Effect::RecallMerge]);
                 }
             }
             prop_assert!(answered <= 1 && (answered == 0 || recalls > 0));
@@ -247,7 +248,10 @@ proptest! {
                 if state.phase == LandingPhase::Failed {
                     prop_assert_eq!(&state.failed_check, &before.failed_check);
                     prop_assert!(!state.required_ready);
-                    if matches!(state.detail.as_str(), vapor_core::landing::RERUN_PASSED | vapor_core::landing::RERUN_CONFLICT)
+                    // An ignored poll during recall cannot supply evidence for
+                    // the previous poll's result. Its state is compared above.
+                    if !before.recalling()
+                        && matches!(state.detail.as_str(), vapor_core::landing::RERUN_PASSED | vapor_core::landing::RERUN_CONFLICT)
                         && let Observation::Poll { pr, checks, .. } = &seen
                         && !pr.head_sha.is_empty()
                     {
