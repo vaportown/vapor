@@ -223,7 +223,7 @@ public final class VaporAppDelegate: NSObject, NSApplicationDelegate, SPUUpdater
     }
 
     public func updater(_ updater: SPUUpdater, willInstallUpdate item: SUAppcastItem) {
-        telemetry.record(.updateInstalling)
+        telemetry.installing(build: item.versionString)
     }
 
     // [update.signed] Only Sparkle can supply the installer for the signed app.
@@ -248,8 +248,11 @@ public final class VaporAppDelegate: NSObject, NSApplicationDelegate, SPUUpdater
 
     public func updater(_ updater: SPUUpdater, didAbortWithError error: Error) {
         stopUpdateTimer()
+        pendingUpdate.abortRelaunch()
         if DesktopTelemetry.isUpdateFailure(error as NSError) {
             telemetry.record(.updateFailed)
+        } else {
+            telemetry.abortUpdate()
         }
     }
 
@@ -295,7 +298,7 @@ public final class VaporAppDelegate: NSObject, NSApplicationDelegate, SPUUpdater
         )
         if case .connected = connection, feedState.hasSnapshot {
             if !feedIsLive {
-                telemetry.record(.serviceReady)
+                telemetry.connected(build: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String)
                 coordinator.requestAuthorization()
             }
             feedIsLive = true

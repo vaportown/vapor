@@ -4,17 +4,14 @@
 //! A successful switch of the installer link and a ready daemon are separate
 //! observations. Only the former creates a receipt. No attempt ID goes on the wire.
 
-use std::io::Read;
-
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use vapor_os::private_file;
 
 use crate::event::version_or_unknown;
 use crate::{App, Event, Inner, Paths, Recorder, UpdateMethod, fsutil, time};
 
 const RECEIPT: &str = "update-pending.json";
-const WINDOW: u64 = 7 * 86_400;
+pub(crate) const WINDOW: u64 = 7 * 86_400;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -108,16 +105,7 @@ enum Decision {
 
 impl Pending {
     fn load(paths: &Paths) -> Option<Self> {
-        let file = private_file::open_regular(&paths.state_dir.join(RECEIPT)).ok()?;
-        if !private_file::owned_private_regular(&file).ok()? {
-            return None;
-        }
-        let mut bytes = Vec::new();
-        file.take(513).read_to_end(&mut bytes).ok()?;
-        if bytes.len() > 512 {
-            return None;
-        }
-        let pending: Self = serde_json::from_slice(&bytes).ok()?;
+        let pending: Self = fsutil::load_receipt(&paths.state_dir.join(RECEIPT))?;
         let c = &pending.change;
         (fsutil::is_uuid(&pending.install_id)
             && pending.release.len() == 64
@@ -250,7 +238,7 @@ impl<'a> Attempt<'a> {
                 &Event::UpdateApplied {
                     from_version: change.from_version.clone(),
                     to_version: change.to_version.clone(),
-                    method: change.method,
+                    method: crate::event::AppliedBy::Updater(change.method),
                 },
             );
             if recorder.debug || change.to_version == "unknown" {
