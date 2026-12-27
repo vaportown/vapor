@@ -170,6 +170,8 @@ fn a_changed_profile_identity_or_missing_protection_never_receives_a_prompt() {
     assert!(run(&a, &r, 1, "changed", &INPUT, || true).is_err());
     for mode in [
         "warning",
+        "new-login",
+        "new-reason",
         "no-isolation",
         "wrong-model",
         "tools",

@@ -28,8 +28,16 @@ receive() {
     case "$packet" in *'"method":"'"$1"'"'*) ;; *) exit 83 ;; esac
 }
 send() { printf '%s\n' "$1"; }
+# Codex sends this once, as soon as it knows the server of the login's workspace. The tests
+# that expect an answer get it at three different moments.
+workspace_known() {
+    case "$mode" in empty-balance) moment=thread ;; keyring) moment=turn ;; *) moment=start ;; esac
+    test "$1" != "$moment" || send '{"method":"account/updated","params":{"authMode":"chatgpt","planType":"pro","reason":"workspaceRoutingReady"}}'
+}
 receive initialize
 send '{"id":1,"result":{}}'
+send '{"method":"configWarning","params":{"summary":"Codex could not find bubblewrap on PATH.","details":null}}'
+send '{"method":"remoteControl/status/changed","params":{"status":"disabled"}}'
 receive initialized
 receive config/read
 store=file
@@ -37,6 +45,7 @@ if test "$mode" = keyring; then store=keyring; fi
 redirect=null
 if test "$mode" = redirect; then redirect='"https://example.invalid"'; fi
 send '{"id":2,"result":{"config":{"model_provider":"openai","forced_login_method":"chatgpt","chatgpt_base_url":"https://chatgpt.com/backend-api/","cli_auth_credentials_store":"'"$store"'","model_providers":{},"openai_base_url":'"$redirect"',"history":{"persistence":"none"},"web_search":"disabled","notify":[],"mcp_servers":{},"analytics":{"enabled":false},"feedback":{"enabled":false},"otel":{"log_user_prompt":false,"exporter":"none","trace_exporter":"none","metrics_exporter":"none"},"features":{"sleep_tool":false,"apps":false,"browser_use":false,"computer_use":false,"goals":false,"hooks":false,"image_generation":false,"memories":false,"multi_agent":false,"plugins":false,"shell_tool":false,"unbounded_connection_retries":false,"unified_exec":false,"view_image":false}}}}'
+workspace_known start
 receive thread/start
 case "$packet" in
     *'"allowProviderModelFallback":false'*'"dynamicTools":[]'*'"environments":[]'*'"isolatedDynamicTools":true'*'"model":"gpt-6.1-terra"'*'"runtimeWorkspaceRoots":[]'*) ;;
@@ -49,6 +58,8 @@ kind=chatgpt
 window='{"usedPercent":5,"windowDurationMins":10080,"resetsAt":@RESET@}'
 case "$mode" in
     warning) send '{"method":"warning","params":{}}' ;;
+    new-login) send '{"method":"account/updated","params":{"authMode":"chatgpt","planType":"pro","reason":null}}' ;;
+    new-reason) send '{"method":"account/updated","params":{"authMode":"chatgpt","planType":"pro","reason":"other"}}' ;;
     no-isolation) isolation=false ;;
     wrong-model) model=gpt-6.1-astra ;;
     tools) send '{"id":71,"method":"item/tool/call","params":{}}' ;;
@@ -60,6 +71,7 @@ case "$mode" in
 esac
 thread='{"id":"thread","ephemeral":true,"modelProvider":"openai","path":null}'
 send '{"id":3,"result":{"cwd":"'"$(pwd -P)"'","thread":'"$thread"',"isolatedDynamicTools":'"$isolation"',"model":"'"$model"'","modelProvider":"openai","reasoningEffort":"low","serviceTier":null,"approvalPolicy":"never","instructionSources":[],"runtimeWorkspaceRoots":[],"sandbox":{"type":"readOnly","networkAccess":false}}}'
+workspace_known thread
 send '{"method":"thread/started","params":{"thread":'"$thread"'}}'
 receive account/read
 identity='{"type":"'"$kind"'","accountId":"expected","planType":"'"$plan"'"}'
@@ -81,6 +93,7 @@ printf '%s\n' "$packet" >> "$CODEX_HOME/dispatched"
 start='{"id":"turn","status":"inProgress","error":null,"items":[]}'
 send '{"id":7,"result":{"turn":'"$start"'}}'
 send '{"method":"turn/started","params":{"threadId":"thread","turn":'"$start"'}}'
+workspace_known turn
 event() { send '{"method":"'"$1"'","params":{"threadId":"thread","turnId":"turn",'"$2"'}}'; }
 event item/started '"item":{"type":"userMessage","id":"question"}'
 event item/completed '"item":{"type":"userMessage","id":"question"}'
