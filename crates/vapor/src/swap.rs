@@ -4346,8 +4346,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             }
             if clear_orphans_due {
                 orphans_cleared = Instant::now();
-                let clients = std::iter::once(&active).chain(&pending_pty);
-                let clients: Vec<_> = clients.filter_map(|pty| pty.child.process_id()).collect();
+                let mut clients: Vec<_> = std::iter::once(&active)
+                    .chain(&pending_pty)
+                    .filter_map(|pty| pty.child.process_id())
+                    .collect();
+                clients.extend_from_slice(legacy_orphans.pids());
                 vapor_os::process::clear_orphans(&clients);
             }
 
