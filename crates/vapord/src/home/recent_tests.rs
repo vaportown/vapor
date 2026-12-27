@@ -1156,6 +1156,44 @@ async fn title(bed: &Bed, session: &str) -> String {
 
 const THIRD: &str = "01a29d31-8d00-7000-8000-000000000003";
 
+// [sessions.chapters]
+#[tokio::test(start_paused = true)]
+async fn opencode_can_send_a_shortened_request_as_its_only_draft() {
+    let bed = Bed::new().await;
+    let mut row = started("hand", "claude", OTHER);
+    row.account_id = Some(AccountId(crate::home::models::OPENCODE.into()));
+    bed.put(row);
+    let request = "Please compare retry policies across mobile uploads and desktop uploads";
+    let draft = vapor_core::naming::title_from_intent(request).unwrap();
+    assert!(draft.ends_with('…'));
+    bed.state.emit_event(PoolEvent::SessionTitle {
+        session_id: SessionId("hand".into()),
+        title: draft.clone(),
+    });
+    assert_eq!(title(&bed, "hand").await, draft);
+}
+
+// [sessions.chapters]
+#[tokio::test]
+async fn a_late_first_request_cannot_name_the_next_conversation() {
+    let bed = Bed::new().await;
+    let source = crate::trail::trail_session_id("claude", OTHER).unwrap();
+    bed.put(started("hand", "claude", OTHER));
+    bed.asks_codex(TALK, "A different conversation");
+    bed.put(started("hand", "codex", TALK));
+    let reader = bed.state.clone();
+    let prior = source.clone();
+    let read = crate::blocking::run(move || first_request(&reader, "hand", &prior));
+    assert_eq!(read.await.unwrap(), None);
+    let old = TitleFrom::Request(&source);
+    assert!(
+        !bed.state
+            .retitle_from("hand", "api", "Old request".into(), Some(old))
+            .await
+    );
+    assert_eq!(bed.state.get_task("hand").unwrap().title, "api");
+}
+
 #[tokio::test(start_paused = true)]
 async fn the_first_request_names_a_session_that_a_person_started() {
     let bed = Bed::new().await;

@@ -10,7 +10,7 @@ use super::actions::{self, Started};
 use super::{No, Reply};
 use crate::approvals::checked_out_branch;
 use crate::rex_link::{self, Layout, Pane};
-use crate::state::rex_panes::NAMED;
+use crate::state::rex_panes::{NAMED, chosen_label};
 use crate::state::{DaemonState, TitleFrom, base_title, named_by_chapter};
 use crate::trail::trail_session_id;
 use std::cmp::Reverse;
@@ -304,7 +304,7 @@ pub(crate) async fn summarized_turns(state: &DaemonState, id: &str, source: &str
             !named_by_chapter(task, source, chapter.first)
                 && !task.facets.contains_key(NAMED)
                 && mission_of(task).is_none()
-                && conversation(task).as_deref() == Some(source)
+                && current_source(task, source)
         }) == Some(true)
     {
         refresh_title(state, id).await;
@@ -420,7 +420,7 @@ fn first_request(state: &DaemonState, id: &str) -> Option<(String, String, Strin
             return None;
         }
     }
-    let words = super::recent::first_request(state, id)?;
+    let words = super::recent::first_request(state, id, &source)?;
     let words = history::scrub(&words);
     // `@` names a file here, and not a project.
     let title = title_from_intent(words.trim_start().trim_start_matches('@'))?;
@@ -923,8 +923,7 @@ impl<'a> Panes<'a> {
 
     /// The name that a person gave the session in Rex.
     fn named(&self, task: &TaskRecord) -> Option<&'a str> {
-        let name = self.pane(task)?.named.as_deref()?.trim();
-        (!name.is_empty()).then_some(name)
+        chosen_label(task, self.pane(task)?)
     }
 
     fn title(&self, task: &TaskRecord) -> String {
@@ -1029,6 +1028,14 @@ pub(crate) fn state_of(task: &TaskRecord) -> SessionState {
 fn conversation(task: &TaskRecord) -> Option<String> {
     let native = task.facets.get(NATIVE_SESSION_FACET)?;
     trail_session_id(native["provider"].as_str()?, native["id"].as_str()?)
+}
+
+/// A switch can change the client before the next conversation is registered.
+pub(crate) fn current_source(task: &TaskRecord, source: &str) -> bool {
+    task.facets
+        .get(NATIVE_SESSION_FACET)
+        .is_some_and(|native| native["provider"] == task.provider.as_str())
+        && conversation(task).as_deref() == Some(source)
 }
 
 /// The client that a session runs.

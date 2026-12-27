@@ -397,10 +397,21 @@ fn first_name(task: &TaskRecord, terminal_title: Option<&str>) -> Option<String>
     if named && named_by_request(task).is_none() {
         return None;
     }
+    // A hand-started OpenCode session sends the shortened request through the
+    // title event. It has no transcript fallback if that request ends in an ellipsis.
+    let (terminal_title, prompt) = match terminal_title {
+        Some(draft)
+            if task.origin == TaskOrigin::Terminal
+                && crate::home::sessions::client(task) == vapor_proto::home::Client::OpenCode =>
+        {
+            (None, draft)
+        }
+        _ => (terminal_title, task.prompt.as_str()),
+    };
     builtin_session_name(&NameSignals {
         terminal_title: terminal_title.map(str::to_owned),
         // Rex shows the title, and a prompt may begin with a key or a password.
-        prompt: vapor_search::history::scrub(&task.prompt),
+        prompt: vapor_search::history::scrub(prompt),
         cwd: task.cwd.clone(),
         ..NameSignals::default()
     })
@@ -1426,8 +1437,14 @@ impl DaemonState {
                 let saved = task.facets.get(Self::CHAPTER_TITLE);
                 let allowed = match from {
                     TitleFrom::Chapter { source, first } => !named_by_chapter(&task, source, first),
-                    TitleFrom::Client(Some(source)) => named_by_request(&task) == Some(source),
-                    TitleFrom::Request(_) | TitleFrom::Client(None) => saved.is_none(),
+                    TitleFrom::Client(Some(source)) => {
+                        named_by_request(&task) == Some(source)
+                            && crate::home::sessions::current_source(&task, source)
+                    }
+                    TitleFrom::Request(source) => {
+                        saved.is_none() && crate::home::sessions::current_source(&task, source)
+                    }
+                    TitleFrom::Client(None) => saved.is_none(),
                 };
                 if !allowed || saved.is_some_and(|s| s["generated"] != old) {
                     return false;

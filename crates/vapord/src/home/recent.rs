@@ -497,8 +497,13 @@ impl Place {
 }
 
 /// What the person asked first in the conversation that this session has.
-pub(super) fn first_request(state: &DaemonState, session: &str) -> Option<String> {
-    Place::at(state, session)?.find(state)?.first_request()
+pub(super) fn first_request(state: &DaemonState, session: &str, source: &str) -> Option<String> {
+    let place = Place::at(state, session)?;
+    // Read only the record whose history exclusions the caller inspected.
+    if crate::trail::trail_session_id(place.client.as_str(), &place.id)? != source {
+        return None;
+    }
+    place.find(state)?.first_request()
 }
 
 /// Whether nobody asked for anything in the conversation that this session has. Claude Code

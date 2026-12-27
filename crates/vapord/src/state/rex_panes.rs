@@ -46,12 +46,26 @@ pub(crate) fn pane_label(task: &TaskRecord) -> String {
     rex_link::label(&tidy_title(&words).unwrap_or(words))
 }
 
+fn saved_labels(task: &TaskRecord) -> impl Iterator<Item = LabelId> {
+    let known = task.facets.get(LABEL).and_then(|known| known.as_array());
+    known.into_iter().flatten().filter_map(LabelId::read)
+}
+
+/// Rex can report a new pane before its session has the block ID. In that
+/// snapshot even Vapor's opening label looks like a name the person gave it.
+pub(crate) fn chosen_label<'a>(task: &TaskRecord, pane: &'a rex_link::Pane) -> Option<&'a str> {
+    let name = pane.named.as_deref()?.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let id = LabelId::of(name);
+    (!saved_labels(task).any(|saved| saved == id)).then_some(name)
+}
+
 /// The labels that Vapor gave a session's pane and tab, the newest first.
 pub(crate) fn given_labels(task: &TaskRecord) -> Vec<LabelId> {
-    let known = task.facets.get(LABEL).and_then(|known| known.as_array());
-    let known = known.into_iter().flatten().filter_map(LabelId::read);
     let mut labels = vec![LabelId::of(&pane_label(task))];
-    for label in known {
+    for label in saved_labels(task) {
         if !labels.contains(&label) {
             labels.push(label);
         }
@@ -233,11 +247,11 @@ impl DaemonState {
             }
             let gone = before.into_iter().flat_map(|before| &before.panes);
             for pane in gone.filter(|pane| now.pane(&pane.block).is_none()) {
-                let name = pane.named.as_deref().unwrap_or_default().trim();
                 let here = |task: &&TaskRecord| task.rex_block.as_ref() == Some(&pane.block);
                 let last = tasks.records().filter(here);
                 let last = last.max_by_key(|task| task.created_at_secs);
-                let Some(last) = last.filter(|_| !name.is_empty()) else {
+                let Some(last) = last else { continue };
+                let Some(name) = chosen_label(last, pane) else {
                     continue;
                 };
                 let at = changed.iter().position(|task| task.id == last.id);

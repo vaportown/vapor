@@ -1310,6 +1310,38 @@ fn a_name_from_a_person_or_a_mission_stays() {
     assert_eq!(better(&layout), None);
 }
 
+// [sessions.chapters]
+#[tokio::test]
+async fn a_rex_label_seen_before_the_pane_connected_is_not_a_persons_choice() {
+    use crate::state::rex_panes::{LABEL, given_labels};
+    let book = Book::new();
+    let mut task = in_block("a", "b1");
+    task.title = "Upload photos".into();
+    task.facets.insert(LABEL.into(), json!(given_labels(&task)));
+    let id = book.talk(&mut task, 1);
+    // Rex reported the opening before the session had its block ID. That snapshot
+    // could not attribute the label to Vapor yet. No later layout change is due.
+    let mut early = layout();
+    early.panes[0].named = Some(task.title.clone());
+    book.write(&id, 1, "Image queue", None);
+    let title = chapter_title(&book.state, Some(&early), "a").expect("Vapor gave that label");
+    let from = TitleFrom::Chapter {
+        source: &title.source,
+        first: title.first,
+    };
+    assert!(
+        book.state
+            .retitle_from("a", &title.old, title.new, Some(from))
+            .await
+    );
+    let current = book.state.get_task("a").unwrap();
+    assert_eq!(Panes::of(Some(&early)).title(&current), "Image queue");
+    book.state.note_panes(Some(&early), &Layout::default());
+    let closed = book.state.get_task("a").unwrap();
+    assert_eq!(closed.title, "Image queue");
+    assert!(!closed.facets.contains_key(NAMED));
+}
+
 #[tokio::test]
 async fn a_title_that_changed_meanwhile_stays() {
     let state = daemon();

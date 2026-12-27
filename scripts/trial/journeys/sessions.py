@@ -154,15 +154,26 @@ def titles(home):
         until(lambda: (title, title) in labels(), lambda: f"Expected {title} in Rex, saw {labels()}", 40)
         me.picture(picture)
 
+    database = home.root / ".local/share/vapor/vapor.db"
+
+    def missing(turn):
+        with sqlite3.connect(database) as store:
+            issue = store.execute("SELECT last_issue FROM automatic_summary_options").fetchone()
+            queued = store.execute("SELECT attempts, due FROM automatic_summary_queue").fetchall()
+        return f"Missing summary for turn {turn}. Last issue {issue}, pending checks {queued}"
+
     titled("Speed up image uploads on mobile", "draft")
+    until(lambda: home.client(first)["state"] == "work", "The first turn did not start")
+    me.sees("1 working")
     home.check(not home.calls("summary"), "A writer received an unfinished turn")
     home.tell(first, "steps", steps=[["say", "The upload queue retries failed images."]])
     me.sees("1 done")
+    until(lambda: home.calls("summary"), lambda: missing(1), 95)
     titled("Mobile upload retries", "first")
     for turn, request, title in [(2, follow, "Mobile upload retries"), (3, change, "Release notes")]:
         home.tell(first, "type", text=request)
         home.tell(first, "key", key="enter")
-        until(lambda: len(home.calls("summary")) >= turn, f"Missing summary for turn {turn}", 95)
+        until(lambda: len(home.calls("summary")) >= turn, lambda: missing(turn), 95)
         # Search must have the new summary before we check that a follow-up kept the title.
         until(lambda: f"Finished {request}" in home.vapor("search", title), f"Turn {turn} absent from search", 35)
         titled(title, f"turn-{turn}")
@@ -170,7 +181,7 @@ def titles(home):
         me.size(cols, 28)
         me.sees("Release notes")
         me.picture("chapter")
-    with sqlite3.connect(home.root / ".local/share/vapor/vapor.db") as store:
+    with sqlite3.connect(database) as store:
         charges, = store.execute("SELECT count(*) FROM mission_digest_calls WHERE mission='automatic-summaries'").fetchone()
     home.check(len(home.calls("summary")) == charges == 3, f"Expected one call and charge per turn, saw {charges} charges")
 
