@@ -329,31 +329,31 @@ fn the_list_follows_rex() {
         draw(&part, &home, 75),
         "❯Find in titles and chapters
  Vapor  7 sessions
->● Fix the flaky upload test  Cld·clb Opus high          2m
+>● Fix the flaky upload test  Cld·clb Opus high     2m
    flaky-upload 4/8 · Editing upload_test.rs  3 in the background
- ! Rotate the signing keys  Cdx·coa Sol high           4m
+ ! Rotate the signing keys  Cdx·coa Sol high      4m
    Run ./scripts/rotate-keys.sh --env staging --dry-run
- ? Add rate limits to the public API  Cld·clb Opus high          3m
+ ? Add rate limits to the public API  Cld·clb Opus high     3m
    Which store should hold the counters?
- ? Name the new settings page  Cld·clb Sonnet high        2m
+ ? Name the new settings page  Cld·clb Sonnet high   2m
    What should the page be called?
- ◇ Compare the two map libraries  Agy·ant Neon high          1m
+ ◇ Compare the two map libraries  Agy·ant Neon high     1m
    Signed out. Sign in to continue.
- ○ Draft the 2.4 release notes  Cld·clb Sonnet high       14m
+ ○ Draft the 2.4 release notes  Cld·clb Sonnet high  14m
    PR #402 merged · Lists the new upload lock and nine fixes.
- ○ Trim the install script  Cdx·coa Terra low          1h
+ ○ Trim the install script  Cdx·coa Terra low     1h
    Removed two checks that the package does itself.
  api  4 sessions
- ● Split billing into its own service  Cld·clb Fable max  Ultra   1m
+ ● Split billing into its own service  Cld·clb Fable ultra   1m
    split-billing 11/40 · review 1/3 · main  4 in the background
- ● Write the billing migration  Cld·clb Opus xhigh         3m
+ ● Write the billing migration  Cld·clb Opus xhigh    3m
    Compacting its conversation
- ● Port the search filters  Cdx·coa Astra high         5m
+ ● Port the search filters  Cdx·coa Astra high    5m
    main
- ● Cut the cold start time  Cdx·coa Sol xhigh          6m
+ ● Cut the cold start time  Cdx·coa Sol xhigh     6m
    PR #421 checks passed · Measuring a cold start · main
  site  1 session
- ○ Fix the pricing table on phones  Cld·clb Sonnet high        2h
+ ○ Fix the pricing table on phones  Cld·clb Sonnet high   2h
    The columns wrap below 400 pixels.
  Outside Rex  1 session folded
  ↺ 12 closed in the last 7 days"
@@ -504,7 +504,7 @@ fn the_last_row_has_the_title_that_its_own_row_cuts() {
     let wide = "working · Cld·clb · Fable max with Ultra · main  Enter details";
     assert_eq!(foot("s7", None, 75), wide);
     // The preview has it, too.
-    let beside = "working · Cld·clb · Fable max·u  Enter details";
+    let beside = "working · Cld·clb · Fable ultra  Enter details";
     assert_eq!(foot("s7", Some((44, 37)), 50), beside);
 }
 
@@ -557,12 +557,12 @@ fn ultra_stays_longer_than_the_model_and_the_last_row_writes_it_out() {
         let row = rows.iter().find(|line| line.key == id).unwrap().text();
         assert!(row.ends_with(end), "{width}: {row}");
     };
-    ends("s7", 68, "Cld·clb Fable max  Ultra   1m");
-    ends("s10", 68, "Cdx·coa Sol max  Ultra     6m");
-    ends("s7", 55, "Cld·clb Fable max·u   1m");
-    ends("s7", 47, "Cld·clb max·u    1m");
+    ends("s7", 68, "Cld·clb Fable ultra   1m");
+    ends("s10", 68, "Cdx·coa Sol ultra     6m");
+    ends("s7", 55, "Cld·clb Fable ultra   1m");
+    ends("s7", 47, "Cld·clb ultra    1m");
     ends("s0", 47, "Cld·clb Opus     2m");
-    ends("s7", 42, "  clb max·u   1m");
+    ends("s7", 42, "  clb ultra   1m");
     ends("s7", 41, "  clb   1m");
     // The preview beside the list has the model, so a tight row names only Ultra. No other
     // title is shorter because of that.
@@ -570,7 +570,7 @@ fn ultra_stays_longer_than_the_model_and_the_last_row_writes_it_out() {
     ends(
         "s7",
         50,
-        "● Split billing into its own  max·u  Cld·clb   1m",
+        "● Split billing into its own  ultra  Cld·clb   1m",
     );
     ends(
         "s2",
@@ -578,7 +578,7 @@ fn ultra_stays_longer_than_the_model_and_the_last_row_writes_it_out() {
         "? Add rate limits to the public API  Cld·clb   3m",
     );
     // In a pane of 156 columns there is room for both.
-    ends("s7", 65, "service  Cld·clb Fable max·u   1m");
+    ends("s7", 65, "service  Cld·clb Fable ultra   1m");
     ends("s0", 65, "Cld·clb Opus high     2m");
     let Foot { left, right } = part.foot(&home, &cx(90));
     let foot = fit::line(left, right, 90).text();
@@ -599,11 +599,11 @@ fn the_mark_of_a_client_takes_the_place_of_its_letters() {
         let row = rows.iter().find(|line| line.key == "s7").unwrap().text();
         assert!(row.ends_with(end), "{width}: {row}");
     };
-    ends(true, 68, "  (Claude) clb Fable max  Ultra   1m");
+    ends(true, 68, "  (Claude) clb Fable ultra   1m");
     // The mark takes two cells, so it stays in a row that has no room for the letters.
-    ends(true, 46, "  (Claude) clb max·u    1m");
-    ends(false, 46, "  clb max·u    1m");
-    ends(true, 42, "  clb max·u   1m");
+    ends(true, 46, "  (Claude) clb ultra    1m");
+    ends(false, 46, "  clb ultra    1m");
+    ends(true, 42, "  clb ultra   1m");
 }
 
 // [sessions.reopen]

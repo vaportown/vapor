@@ -174,7 +174,7 @@ fn models_match(home: &Home, mut words: HashMap<&str, &str>) -> bool {
         };
         let short = session.family.map_or(session.client.name(), |f| f.name());
         if crate::ends::apart(session.effort, session.ultra).1
-            || (word != short && word != crate::tiles::model(session))
+            || (word != short && word != crate::tiles::model(session, home))
         {
             return false;
         }

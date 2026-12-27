@@ -608,7 +608,7 @@ fn sessions(login: &Login, home: &Home, width: u16, cx: &Cx) -> Vec<Line> {
         if cx.pictures {
             right.push(tiles::client_mark(session.client).or(5, ""));
         }
-        right.extend([tiles::model_word(session), age.cells(4).ends()]);
+        right.extend([tiles::model_word(session, home), age.cells(4).ends()]);
         (vec![sign, title], right)
     };
     let rows: Vec<_> = sessions.iter().map(row).collect();

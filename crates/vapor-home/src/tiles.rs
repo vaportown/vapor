@@ -11,19 +11,20 @@
 //! without colors. A lower tile first loses what the session did, then what it said, and then
 //! its summary.
 
-use crate::ends::{self, tight_ultra, with_ultra};
+use crate::ends;
 use crate::find::{self, Marked};
 use crate::fit::{self, Token};
-use crate::picker::short;
+use crate::picker::{self, short};
 use crate::view::{self, CellWidth, Cx, Ground, Head, Line, Piece, Tap, Tone, age, cut, wrap};
 use crate::{doing, queue};
 use std::borrow::Cow;
 use std::path::Path;
+use vapor_core::choice;
 use vapor_core::find::Text;
 use vapor_core::usage_outlook::{day, when};
 use vapor_proto::home::{
-    Chapter, Client, Family, Home, LineKind, Live, Login, Moment, MomentKind, Need, NeedKind,
-    Recent, Secs, Session, SessionState, TurnEnd,
+    Chapter, Client, Effort, Family, Home, LineKind, Live, Login, Moment, MomentKind, Need,
+    NeedKind, Recent, Secs, Session, SessionState, TurnEnd,
 };
 
 pub(crate) mod activity;
@@ -1025,8 +1026,12 @@ pub(crate) fn client_mark(client: Client) -> Token {
     Token::of(Piece::Mark(view::Mark::Client(client)))
 }
 
-/// [sessions.options] Use the release that ran, even if the preferred model changed.
+/// [sessions.options] The footer can expand the release that the card shortens.
 pub(crate) fn identity(session: &Session, home: &Home, cx: &Cx) -> Vec<Token> {
+    identity_words(session, home, cx, false)
+}
+
+fn identity_words(session: &Session, home: &Home, cx: &Cx, footer: bool) -> Vec<Token> {
     let [mark, login] = login(session, home, cx);
     if session.family.is_none()
         && session
@@ -1036,26 +1041,17 @@ pub(crate) fn identity(session: &Session, home: &Home, cx: &Cx) -> Vec<Token> {
     {
         return vec![mark, login];
     }
-    let tone = if session.launch.as_ref().is_some_and(|l| l.changed) {
-        Tone::Changed
-    } else {
-        Tone::Dim
+    let compact = model(session, home);
+    let label = match footer.then(|| model_label(session, home, true)) {
+        Some(full) if full != compact => Token::new(Tone::Dim, full).or(1, compact),
+        _ => Token::new(Tone::Dim, compact),
     };
-    let full = release(session, home);
-    let short = match (session.family, ultra(session)) {
-        (Some(family), Some(level)) => format!("{} {level}", family.name()),
-        _ => model(session),
+    let short = ultra(session).or_else(|| session.family.map(Family::name));
+    let label = match short {
+        Some(short) => label.or(4, short),
+        None => label,
     };
-    let mut name = Token::new(tone, &full);
-    if full != short && session.family.is_some() {
-        name = name.or(1, &short);
-    }
-    if let Some(ultra) = ultra(session) {
-        name = name.or(4, ultra);
-    } else if let Some(family) = session.family {
-        name = name.or(4, family.name());
-    }
-    vec![mark, login, name.or(7, "")]
+    vec![mark, login, label.or(7, "")]
 }
 
 pub(crate) fn branch(session: &Session) -> Vec<Token> {
@@ -1069,68 +1065,91 @@ pub(crate) fn branch(session: &Session) -> Vec<Token> {
     vec![word.or(2, "")]
 }
 
-/// `Opus max`, or `Opus max with Ultra`.
-pub(crate) fn model(session: &Session) -> String {
-    match session.family {
-        Some(family) => at_level(family.name(), session),
-        None => session.client.name().into(),
-    }
-}
-
-fn at_level(model: &str, session: &Session) -> String {
-    let level = ends::level_in_words(session.effort, session.ultra);
-    [model, &level].concat()
-}
-
-/// The same with the release that runs, such as `Opus 5.6 max`, where somebody has said it.
-fn release(session: &Session, home: &Home) -> String {
-    let ran = session.launch.as_ref().map(|ran| &*ran.model);
-    let Some(ran) = ran.filter(|id| !id.is_empty()) else {
-        return model(session);
+/// Compare the running release to the newest one, even when its logins are full.
+/// The fourth component dates a snapshot of the same release.
+fn older(home: &Home, family: Family, version: &[u32]) -> bool {
+    let Some(model) = picker::find(home, family) else {
+        return false;
     };
-    let mut models = home.models.iter().flat_map(|row| &row.models);
-    let known = models.find(|model| model.release.as_deref() == Some(ran));
-    if let Some(name) = known.and_then(|m| m.name.as_deref()) {
-        return at_level(name, session);
-    }
-    if let Some(family) = session.family
-        && let Some(version) = crate::picker::number(ran)
+    let latest = model.newest.as_deref().or(model.release.as_deref());
+    let Some((other, newest)) = latest.and_then(|id| choice::release_for(family.client(), id))
+    else {
+        return false;
+    };
+    other == family && !version.is_empty() && newest.iter().take(3).gt(version.iter().take(3))
+}
+
+/// Antigravity includes effort in the native ID, such as `gemini-4-neon-xhigh`.
+fn native_release(client: Client, id: &str) -> Option<(Family, Vec<u32>, Option<Effort>)> {
+    let mut base = id;
+    let mut effort = None;
+    if client == Client::Antigravity
+        && let Some((model, suffix)) = id.rsplit_once('-')
+        && let Some(level) = Effort::ALL.into_iter().find(|e| e.name() == suffix)
     {
-        return at_level(&format!("{} {version}", family.name()), session);
+        base = model;
+        effort = Some(level);
     }
-    at_level(ran, session)
+    let (family, version) = choice::release_for(client, base)?;
+    Some((family, version, effort))
 }
 
-/// The model and its level, in the forms that a row has room for. A level is never one letter,
-/// because `m` could be medium and max. Ultra stays longer, as nothing else costs as much. It
-/// goes before the logins, which would have to leave every row for the one that has it.
-pub(crate) fn model_word(session: &Session) -> Token {
-    let family = session.family.map(Family::name);
-    let family = family.unwrap_or(session.client.name());
-    match ends::apart(session.effort, session.ultra) {
-        (Some(level), true) => {
-            let whole = format!("{family} {}", level.name());
-            Token::new(Tone::Dim, with_ultra(&whole))
-                .or(1, tight_ultra(&whole))
-                .or(2, tight_ultra(level.name()))
-                .or(5, "")
-        }
-        (None, true) => Token::new(Tone::Dim, with_ultra(family))
-            .or(1, tight_ultra(family))
-            .or(5, ""),
-        (_, false) => Token::new(Tone::Dim, model(session))
-            .or(2, family)
-            .or(4, ""),
+fn model_label(session: &Session, home: &Home, footer: bool) -> String {
+    let mut effort = session.effort;
+    let id = session.launch.as_ref().map(|run| run.model.as_str());
+    let mut name = match id.filter(|id| !id.is_empty()) {
+        None => session
+            .family
+            .map_or(session.client.name(), Family::name)
+            .to_owned(),
+        Some(id) => match native_release(session.client, id) {
+            Some((family, version, encoded)) => {
+                effort = effort.or(encoded);
+                let mut name = family.name().to_owned();
+                if (footer || older(home, family, &version))
+                    && let Some(number) = picker::version_number(version)
+                {
+                    name.push(' ');
+                    name.push_str(&number);
+                }
+                name
+            }
+            // Preserve custom names and unrecognized variants, including their suffixes.
+            None => picker::models(home)
+                .find(|m| m.release.as_deref() == Some(id))
+                .and_then(|m| m.name.clone())
+                .unwrap_or_else(|| id.to_owned()),
+        },
+    };
+    if footer && session.client == Client::Claude && session.ultra {
+        // Claude reports the underlying effort and the switch separately.
+        name.push_str(&ends::level_in_words(effort, true));
+    } else if let Some(level) = ultra(session).or_else(|| effort.map(Effort::name)) {
+        name.push(' ');
+        name.push_str(level);
+    }
+    name
+}
+
+pub(crate) fn model(session: &Session, home: &Home) -> String {
+    model_label(session, home, false)
+}
+
+/// Keep Ultra visible longer than the family because it changes the cost.
+pub(crate) fn model_word(session: &Session, home: &Home) -> Token {
+    let word = Token::new(Tone::Dim, model(session, home));
+    if let Some(level) = ultra(session) {
+        word.or(2, level).or(5, "")
+    } else {
+        let family = session.family.map_or(session.client.name(), Family::name);
+        word.or(2, family).or(4, "")
     }
 }
 
-/// Only Ultra, for rows that have no room for the model.
-pub(crate) fn ultra(session: &Session) -> Option<String> {
-    match ends::apart(session.effort, session.ultra) {
-        (Some(level), true) => Some(tight_ultra(level.name())),
-        (None, true) => Some("Ultra".into()),
-        (_, false) => None,
-    }
+pub(crate) fn ultra(session: &Session) -> Option<&'static str> {
+    ends::apart(session.effort, session.ultra)
+        .1
+        .then_some(Effort::Ultra.name())
 }
 
 /// A client in three letters, for rows that have room for no more.
@@ -1210,7 +1229,7 @@ pub(crate) fn in_full(session: &Session, home: &Home, cx: &Cx) -> Vec<Token> {
     // Keep live session changes ahead of login, model, and long Enter wording in narrow views.
     let state = Token::new(Tone::Dim, state).or(if is_changing { 10 } else { 2 }, "");
     let mut words = vec![state];
-    words.extend(identity(session, home, cx));
+    words.extend(identity_words(session, home, cx, true));
     if let Some(branch) = &session.branch {
         words.push(Token::new(Tone::Dim, branch).or(1, ""));
     }
