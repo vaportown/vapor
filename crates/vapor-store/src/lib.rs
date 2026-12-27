@@ -126,6 +126,24 @@ impl StoreGate {
         }
     }
 
+    fn acquire_urgent(&self) -> GateGuard<'_> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if Self::try_take_urgent(&mut state) {
+            return GateGuard(self);
+        }
+        state.urgent_waiting += 1;
+        #[cfg(test)]
+        self.waiter_cv.notify_all();
+        while !Self::try_take_urgent(&mut state) {
+            state = self
+                .urgent_cv
+                .wait(state)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        state.urgent_waiting -= 1;
+        GateGuard(self)
+    }
+
     fn acquire_urgent_until(&self, deadline: &events::Deadline) -> Result<GateGuard<'_>, String> {
         if deadline.clock.is_system() {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -202,10 +220,7 @@ impl StoreGate {
     fn release(&self) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.held = false;
-        if state.normal_waiting > 0
-            && state.urgent_waiting > 0
-            && state.urgent_streak >= MAX_URGENT_STREAK
-        {
+        if state.normal_waiting > 0 && state.urgent_streak >= MAX_URGENT_STREAK {
             state.normal_turn = true;
         } else if state.normal_waiting == 0 {
             state.normal_turn = false;
@@ -234,6 +249,23 @@ impl StoreGate {
                 .wait(state)
                 .unwrap_or_else(|e| e.into_inner());
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_for_total_waiters(&self, total: usize) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while state.normal_waiting + state.urgent_waiting < total {
+            state = self
+                .waiter_cv
+                .wait(state)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn waiter_counts(&self) -> (usize, usize) {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        (state.normal_waiting, state.urgent_waiting)
     }
 }
 
@@ -288,14 +320,17 @@ struct StoreInner {
 /// file-backed stores, a dedicated read-only WAL connection.
 #[derive(Clone)]
 pub struct VaporStore {
+    // Field drop order is declaration order: drop `reader` and `checkpointer`
+    // BEFORE `inner` so the read-write connection closes last and finalizes
+    // and checkpoints the WAL on drop.
+    reader: Option<Arc<Mutex<SqliteConn>>>,
+    checkpointer: Arc<std::sync::Mutex<Option<SqliteConn>>>,
     inner: Arc<Mutex<StoreInner>>,
     gate: Arc<StoreGate>,
-    reader: Option<Arc<Mutex<SqliteConn>>>,
     device: Arc<str>,
     path: Option<Arc<PathBuf>>,
     commits: Arc<AtomicU64>,
     append_queue: Arc<events::AppendQueue>,
-    checkpointer: Arc<std::sync::Mutex<Option<SqliteConn>>>,
 }
 
 impl std::fmt::Debug for VaporStore {
@@ -360,17 +395,17 @@ impl VaporStore {
     ) -> Self {
         let device: Arc<str> = Arc::from(normalize_device_hex16(device_id));
         Self {
+            reader: reader.map(|r| Arc::new(Mutex::new(r))),
+            checkpointer: Arc::new(std::sync::Mutex::new(None)),
             inner: Arc::new(Mutex::new(StoreInner {
                 conn,
                 landing_lookups: Vec::new(),
             })),
             gate: Arc::new(StoreGate::new()),
-            reader: reader.map(|r| Arc::new(Mutex::new(r))),
             device,
             path: path.map(Arc::new),
             commits: Arc::new(AtomicU64::new(0)),
             append_queue: Arc::new(events::AppendQueue::new()),
-            checkpointer: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -390,6 +425,12 @@ impl VaporStore {
 
     pub(crate) fn lock(&self) -> StoreGuard<'_> {
         let gate = self.gate.acquire_normal();
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        StoreGuard { inner, _gate: gate }
+    }
+
+    pub(crate) fn lock_urgent(&self) -> StoreGuard<'_> {
+        let gate = self.gate.acquire_urgent();
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         StoreGuard { inner, _gate: gate }
     }

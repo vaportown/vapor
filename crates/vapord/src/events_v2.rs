@@ -219,7 +219,7 @@ impl EventLogNotes {
         }
     }
 
-    /// Wakes readers after a write outside [`append_drafts`] recorded `seq`.
+    /// Advances the head position monotonically and wakes readers when `seq` is newer.
     pub(crate) fn note_head(&self, seq: u64) {
         self.head.send_if_modified(|head| {
             let newer = seq > *head;
@@ -327,7 +327,7 @@ pub(crate) fn append_drafts(
         Ok(events) => {
             let last = events.into_iter().flatten().map(|event| event.seq).max();
             if let Some(seq) = last {
-                state.event_log().head.send_replace(seq);
+                state.event_log().note_head(seq);
             }
             last
         }
@@ -1707,5 +1707,40 @@ pub(crate) mod tests {
         let (busy, log, checkpointed) = state.vapor_store().unwrap().checkpoint_passive().unwrap();
         assert_eq!(busy, 0);
         assert_eq!(checkpointed, log);
+    }
+
+    #[test]
+    fn append_drafts_never_moves_event_log_head_backwards() {
+        let (_dir, state, _) = with_session("monotonic-head");
+        state.event_log().note_head(100);
+        let rx = state.event_log().follow();
+        assert_eq!(*rx.borrow(), 100);
+        assert!(!rx.has_changed().unwrap());
+
+        let (subject, refs) = harness_target("claude:work").unwrap();
+        let seq = append_drafts(
+            &state,
+            vec![Draft {
+                event_type: "harness.updated",
+                subject,
+                refs,
+                time: None,
+                data: serde_json::json!({}),
+            }],
+            Origin::INTERNAL,
+            None,
+            None,
+        )
+        .expect("event recorded");
+        assert!(seq < 100, "test expects recorded seq {seq} < 100");
+        assert_eq!(
+            *rx.borrow(),
+            100,
+            "an earlier-seq append completing later must never regress head"
+        );
+        assert!(
+            !rx.has_changed().unwrap(),
+            "non-advancing seq must not trigger redundant wakeups"
+        );
     }
 }

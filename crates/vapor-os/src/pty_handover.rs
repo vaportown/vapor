@@ -108,6 +108,19 @@ impl LegacyOrphans {
         self.pids.len()
     }
 
+    /// Tracked pre-exec orphan PIDs not yet reaped.
+    #[must_use]
+    pub fn pids(&self) -> &[u32] {
+        #[cfg(unix)]
+        {
+            &self.pids
+        }
+        #[cfg(not(unix))]
+        {
+            &[]
+        }
+    }
+
     /// Poll each tracked pre-exec PID with `WNOHANG` and reap any that have exited.
     /// Returns the number of orphan children reaped in this call.
     pub fn reap_ready(&mut self) -> usize {
@@ -240,7 +253,7 @@ mod imp {
             // after exec, before the new image spawns any children of its own.
             let rc = unsafe { libc::waitpid(-1, &mut raw, libc::WNOHANG) };
             if rc > 0 {
-                if rc == handed_pid {
+                if rc == handed_pid && status.is_none() {
                     *status = Some(exit_status(raw));
                 }
                 continue;
@@ -702,6 +715,29 @@ mod tests {
                 captured.expect("handed child status preserved").exit_code(),
                 9
             );
+
+            // (d) Direct drain never overwrites an already-captured exit status if a
+            // reused PID matches `handed_pid`.
+            let reused = Command::new("/bin/sh")
+                .args(["-c", "exit 9"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let reused_pid = reused.id();
+            std::mem::forget(reused);
+            wait_for_zombie(reused_pid);
+
+            let mut existing = Some(portable_pty::ExitStatus::with_exit_code(42));
+            imp::drain_pre_exec_zombies(reused_pid as libc::pid_t, &mut existing);
+            assert_eq!(crate::process::is_alive(reused_pid), Some(false));
+            assert_eq!(
+                existing
+                    .expect("already-captured status preserved")
+                    .exit_code(),
+                42
+            );
         });
     }
 
@@ -743,6 +779,7 @@ mod tests {
                 adopt_with_orphans(master, pty_pid).unwrap();
             assert!(!orphans.is_empty());
             assert_eq!(orphans.len(), 1);
+            assert_eq!(orphans.pids(), &[orphan_pid]);
             assert_eq!(orphans.reap_ready(), 0);
             assert_eq!(orphans.len(), 1);
             assert!(child.try_wait().unwrap().is_none());
@@ -754,6 +791,7 @@ mod tests {
             assert_eq!(orphans.reap_ready(), 1);
             assert!(orphans.is_empty());
             assert_eq!(orphans.len(), 0);
+            assert!(orphans.pids().is_empty());
             assert_eq!(crate::process::is_alive(orphan_pid), Some(false));
 
             // The adopted terminal child remains untouched until we stop it.

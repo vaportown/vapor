@@ -89,16 +89,19 @@ impl DaemonState {
 
     /// Writes the record of a new session before anything can run.
     pub(crate) async fn add_session(&self, record: TaskRecord) -> std::io::Result<()> {
-        let state = self.clone();
-        let row = record.clone();
-        crate::blocking::run(move || {
-            let db = state.vapor_store()?;
-            db.add_task(&row).map_err(std::io::Error::other)
-        })
-        .await
-        .map_err(std::io::Error::other)??;
-        if let Ok(mut tasks) = self.inner.tasks.write() {
-            tasks.refresh_synced(&record.id, Some(record.clone()));
+        {
+            let _persist = self.inner.tasks_persist_lock.lock().await;
+            let state = self.clone();
+            let row = record.clone();
+            crate::blocking::run(move || {
+                let db = state.vapor_store()?;
+                db.add_task(&row).map_err(std::io::Error::other)
+            })
+            .await
+            .map_err(std::io::Error::other)??;
+            if let Ok(mut tasks) = self.inner.tasks.write() {
+                tasks.refresh_synced(&record.id, Some(record.clone()));
+            }
         }
         self.publish_if_present(record);
         crate::home::touch(self);
@@ -114,22 +117,25 @@ impl DaemonState {
         use std::io;
 
         let state = self.clone();
-        let saved = crate::blocking::run(move || {
-            let db = state.vapor_store()?;
-            let mut tasks = state
-                .inner
-                .tasks
-                .write()
-                .map_err(|_| io::Error::other("task store lock poisoned"))?;
-            if tasks.get(&next.id).as_ref() != Some(&before) {
-                return Err(io::Error::other("session changed while reopening"));
-            }
-            db.upsert_task(&next).map_err(io::Error::other)?;
-            tasks.refresh_synced(&next.id, Some(next.clone()));
-            Ok(next)
-        })
-        .await
-        .map_err(io::Error::other)??;
+        let saved = {
+            let _persist = self.inner.tasks_persist_lock.lock().await;
+            crate::blocking::run(move || {
+                let db = state.vapor_store()?;
+                let mut tasks = state
+                    .inner
+                    .tasks
+                    .write()
+                    .map_err(|_| io::Error::other("task store lock poisoned"))?;
+                if tasks.get(&next.id).as_ref() != Some(&before) {
+                    return Err(io::Error::other("session changed while reopening"));
+                }
+                db.upsert_task(&next).map_err(io::Error::other)?;
+                tasks.refresh_synced(&next.id, Some(next.clone()));
+                Ok(next)
+            })
+            .await
+            .map_err(io::Error::other)??
+        };
         self.publish_if_present(saved.clone());
         crate::home::touch(self);
         Ok(saved)
