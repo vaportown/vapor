@@ -27,7 +27,7 @@ enum VaporLaunch {
 /// Application delegate wiring the menu bar popover, Rex launcher, daemon feed watcher,
 /// native macOS notifications, Launch at Login, and memory-pressure teardown.
 @MainActor
-public final class VaporAppDelegate: NSObject, NSApplicationDelegate {
+public final class VaporAppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
     private let daemonClient = DaemonClient()
     private let actionQueue = DispatchQueue(label: "town.vapor.app.actions", qos: .userInitiated)
     private var statusBarController: StatusBarController?
@@ -39,6 +39,8 @@ public final class VaporAppDelegate: NSObject, NSApplicationDelegate {
     private var memoryPressureSource: DispatchSourceMemoryPressure?
     private var launch: VaporLaunch
     private var updates: SPUStandardUpdaterController?
+    private let pendingUpdate = IdleUpdate()
+    private var updateTimer: Timer?
     private lazy var setup = MacSetup { [weak self] in self?.statusBarController?.showWindow() }
     private let bundled = FileManager.default.isExecutableFile(atPath: Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/vapord").path)
 
@@ -111,9 +113,11 @@ public final class VaporAppDelegate: NSObject, NSApplicationDelegate {
         }
         if Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") != nil,
            Self.allowsUpdates(Bundle.main.bundleURL) {
-            let controller = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: nil, userDriverDelegate: nil)
+            let controller = SPUStandardUpdaterController(startingUpdater: false, updaterDelegate: self, userDriverDelegate: nil)
             updates = controller
             statusBar.popoverController.updates = controller
+            statusBar.popoverController.pendingUpdate = pendingUpdate
+            controller.startUpdater()
         }
 
         let watcher = HomeFeedWatcher(client: daemonClient) { [weak self] feedState, connection in
@@ -132,10 +136,11 @@ public final class VaporAppDelegate: NSObject, NSApplicationDelegate {
 
         installMemoryPressureMonitor()
 
+        let background = pendingUpdate.consumeRelaunch(build: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String)
         switch launch {
         case .window:
             showScreen(.window)
-        case .rex where !launchedAsLoginItem():
+        case .rex where !background && !launchedAsLoginItem():
             showScreen(.rex)
         default:
             break
@@ -172,6 +177,7 @@ public final class VaporAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     public func applicationWillTerminate(_ notification: Notification) {
+        stopUpdateTimer()
         setup.stop()
         memoryPressureSource?.cancel()
         memoryPressureSource = nil
@@ -182,6 +188,36 @@ public final class VaporAppDelegate: NSObject, NSApplicationDelegate {
         feedWatcher?.stop()
         feedWatcher = nil
         statusBarController?.shutdown()
+    }
+
+    // [update.signed] Only Sparkle can supply the installer for the signed app.
+    public func updater(_ updater: SPUUpdater, willInstallUpdateOnQuit item: SUAppcastItem,
+                        immediateInstallationBlock install: @escaping () -> Void) -> Bool {
+        guard updater.automaticallyChecksForUpdates, updater.automaticallyDownloadsUpdates else { return false }
+        stopUpdateTimer()
+        pendingUpdate.schedule(version: item.displayVersionString, build: item.versionString, install: install)
+        updateTimer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.checkIdleUpdate() }
+        }
+        checkIdleUpdate()
+        return true
+    }
+
+    private func checkIdleUpdate() {
+        guard let screen = statusBarController?.popoverController else { return }
+        let idle = screen.readyForUpdate && !setup.inProgress && NSApp.modalWindow == nil
+        pendingUpdate.check(at: ProcessInfo.processInfo.systemUptime, idle: idle)
+        if pendingUpdate.version == nil { stopUpdateTimer() }
+    }
+
+    public func updater(_ updater: SPUUpdater, didAbortWithError error: Error) {
+        stopUpdateTimer()
+    }
+
+    private func stopUpdateTimer() {
+        updateTimer?.invalidate()
+        updateTimer = nil
+        pendingUpdate.cancel()
     }
 
     // MARK: - Feed & Actions

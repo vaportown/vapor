@@ -185,9 +185,19 @@ pub(crate) fn collect_and_evaluate(
                     }
                     rows.into_iter()
                         .map(|row| {
+                            let detail = if matches!(row.phase.as_str(), "failed" | "checking") {
+                                serde_json::from_str::<vapor_core::landing::LandingState>(
+                                    &row.state_json,
+                                )
+                                .map(|state| crate::landing::base_detail(&state.detail).to_owned())
+                                .unwrap_or_default()
+                            } else {
+                                String::new()
+                            };
                             let sessions = row
                                 .sessions
                                 .into_iter()
+                                .filter(|s| !s.muted)
                                 .flat_map(|s| std::iter::once(s.session).chain(s.wrapper_session))
                                 .collect();
                             LandingFact {
@@ -195,11 +205,12 @@ pub(crate) fn collect_and_evaluate(
                                 repo: row.repo,
                                 pr: row.pr,
                                 phase: row.phase,
+                                detail,
                                 merge_requested: row.merge,
                                 head_sha: row.head_sha,
                                 sessions,
                                 updated_at_secs: row.updated,
-                                has_next_poll: row.next_poll.is_some(),
+                                next_poll_secs: row.next_poll,
                                 cancel_requested: row.cancel_requested.is_some(),
                             }
                         })
@@ -995,6 +1006,66 @@ mod tests {
             origin: TaskOrigin::Dispatch,
             facets: Default::default(),
         }
+    }
+
+    // [shepherd.disk]
+    #[test]
+    fn sweep_reports_the_retry_to_its_idle_conversation_only() {
+        use vapor_core::landing::{LandingState, RERUN_PASSED};
+        use vapor_store::landings::NewLanding;
+
+        let dir = crate::TempDir::new("sweep-retry");
+        let state = test_daemon(&dir);
+        let mut watcher = task(&state, "watcher", &dir, TaskState::Idle);
+        watcher.pid = None;
+        watcher.updated_at_secs = DaemonState::now_secs() - 3600;
+        state.hold_tasks().upsert(watcher);
+        let db = state.vapor_store().unwrap();
+        let now = DaemonState::now_secs();
+        let mut landing = LandingState::new(
+            "example/repo",
+            7,
+            "https://github.com/example/repo/pull/7",
+            true,
+            now,
+        );
+        landing.phase = vapor_proto::LandingPhase::Failed;
+        landing.detail = format!("{RERUN_PASSED}; no live session to message");
+        let (before, _) = db
+            .landing_register(
+                &NewLanding {
+                    id: "retry",
+                    host: &state.host_id().0,
+                    repo: &landing.repo,
+                    pr: landing.pr,
+                    url: &landing.url,
+                    merge: true,
+                    merge_method: "squash",
+                    upgrade_merge: false,
+                    preserve_merge: false,
+                    phase: landing.phase.as_str(),
+                    state_json: &serde_json::to_string(&landing).unwrap(),
+                    session: Some(("watcher", Some("vapor-watcher"))),
+                },
+                now,
+            )
+            .unwrap();
+        let sweep = || collect_and_evaluate(&state, &SessionSweepRequest::default());
+        let report = sweep();
+        let [finding] = report.findings.as_slice() else {
+            panic!("{report:?}")
+        };
+        assert_eq!(finding.kind, SweepKind::StalledLanding);
+        assert_eq!(finding.session_id.as_deref(), Some("watcher"));
+        assert!(finding.next_step.contains("passed"));
+        assert_eq!(db.landing("retry").unwrap().unwrap(), before);
+
+        db.inbox_reset("vapor-watcher", Some("watcher"), now)
+            .unwrap();
+        let report = sweep();
+        assert_eq!(report.findings.len(), 1);
+        assert_eq!(report.findings[0].kind, SweepKind::StalledLanding);
+        assert!(report.findings[0].session_id.is_none());
     }
 
     // [shepherd.disk]

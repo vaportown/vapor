@@ -386,6 +386,7 @@ async fn run(mut cfg: CliConfig) -> Result<bool, String> {
     let browser = state.start_browser_needs();
     crate::awake::start(&state);
     crate::standstill::watch(&state);
+    crate::spawn_background(crate::home::projects::keep(state.clone()));
     let probe_interval_secs = cfg
         .probe_interval_secs
         .unwrap_or(DEFAULT_PROBE_INTERVAL_SECS);

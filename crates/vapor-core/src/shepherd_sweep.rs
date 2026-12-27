@@ -16,6 +16,7 @@ use vapor_proto::shepherd_sweep::{
 };
 use vapor_proto::{ProviderKind, TaskState, TrackedPrAction};
 
+use crate::landing::{CONFLICTING, RERUN_CONFLICT, RERUN_INCOMPLETE, RERUN_PASSED, RERUN_PENDING};
 use crate::secrets::redact_secrets;
 
 /// Grace window before a newly launched session counts as stuck in Launching.
@@ -141,11 +142,13 @@ pub struct LandingFact {
     pub repo: String,
     pub pr: u64,
     pub phase: String,
+    /// Local evidence only. Never copy forge text into a suggested action.
+    pub detail: String,
     pub merge_requested: bool,
     pub head_sha: Option<String>,
     pub sessions: Vec<String>,
     pub updated_at_secs: u64,
-    pub has_next_poll: bool,
+    pub next_poll_secs: Option<u64>,
     pub cancel_requested: bool,
 }
 
@@ -217,27 +220,49 @@ fn is_failed_or_blocked_landing(phase: &str, cancel_requested: bool) -> bool {
 }
 
 #[inline(never)]
-fn landing_is_actionable(landing: &LandingFact, live_healthy_refs: &BTreeSet<&str>) -> bool {
+fn landing_is_actionable(landing: &LandingFact, live: bool, input: &SweepInput) -> bool {
     if is_merged_phase(&landing.phase) || is_closed_phase(&landing.phase) {
         return false;
     }
-    let failed = is_failed_or_blocked_landing(&landing.phase, landing.cancel_requested);
-    if failed {
-        return true;
+    if !live {
+        return is_failed_or_blocked_landing(&landing.phase, landing.cancel_requested)
+            || (!landing.sessions.is_empty() && landing.next_poll_secs.is_some());
     }
-    // Non-failed rows without a scheduled poll are no longer active.
-    if !landing.has_next_poll {
-        return false;
+    // A healthy wrapper can wait forever on a blocked watch. An ordinary
+    // long build has a future poll, even when its listener has been idle.
+    let overdue = input.stale_after_secs > 0
+        && landing
+            .next_poll_secs
+            .is_none_or(|due| input.now_secs.saturating_sub(due) >= input.stale_after_secs);
+    overdue
+        || landing.cancel_requested
+        || landing.detail == CONFLICTING
+        || (is_failed_or_blocked_landing(&landing.phase, false) && landing.detail != RERUN_PENDING)
+}
+
+fn landing_next_step(landing: &LandingFact, live: bool) -> &'static str {
+    match landing.detail.as_str() {
+        _ if landing.cancel_requested => {
+            "Check `vapor land --list` and confirm the cancellation on GitHub."
+        }
+        RERUN_PASSED => {
+            "Checks passed on retry. Check `vapor land --list` and verify the merge on GitHub. The failed watch waits for a new commit."
+        }
+        RERUN_CONFLICT => {
+            "Checks passed on retry, but the branch has merge conflicts. Check `vapor land --list` and verify the conflicts on GitHub."
+        }
+        CONFLICTING => "Check `vapor land --list` and verify the merge conflicts on GitHub.",
+        RERUN_INCOMPLETE => {
+            "Retry results are incomplete. Compare `vapor land --list` with the jobs on GitHub."
+        }
+        _ if landing.phase == "failed" && landing.detail != RERUN_PENDING => {
+            "Check `vapor land --list` and inspect the failed checks on GitHub. The failed watch waits for a new commit."
+        }
+        _ if live => {
+            "The watch missed its next poll. Compare `vapor land --list` with GitHub and check `vapor doctor`."
+        }
+        _ => "Check `vapor land --list` and review the pull request.",
     }
-    // Person-owned landings outside any session poll until finished without a session listener.
-    if landing.sessions.is_empty() {
-        return false;
-    }
-    // Session-owned active landings only need attention once every registered listener ended.
-    !landing
-        .sessions
-        .iter()
-        .any(|s| live_healthy_refs.contains(s.as_str()))
 }
 
 #[inline(never)]
@@ -439,6 +464,11 @@ pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
             let s = &sessions[idx];
             if idx != winner_idx && !live_healthy_refs.contains(s.id.as_str()) {
                 superseded[idx] = true;
+                // Attribute a stalled watch to the conversation that continued it.
+                ref_to_idx.insert(&s.id, winner_idx);
+                if let Some(wrapper) = s.wrapper_session_id.as_deref() {
+                    ref_to_idx.insert(wrapper, winner_idx);
+                }
             }
         }
     }
@@ -563,10 +593,20 @@ pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
     let mut covered_worktrees: Vec<bool> = vec![false; worktrees.len()];
     let mut covered_prs: Vec<bool> = vec![false; input.prs.len()];
     let mut covered_revivals: Vec<bool> = vec![false; input.revivals.len()];
+    let live_landings: Vec<bool> = input
+        .landings
+        .iter()
+        .map(|l| {
+            l.sessions
+                .iter()
+                .any(|id| live_healthy_refs.contains(id.as_str()))
+        })
+        .collect();
     let mut covered_landings: Vec<bool> = input
         .landings
         .iter()
-        .map(|landing| !landing_is_actionable(landing, &live_healthy_refs))
+        .zip(&live_landings)
+        .map(|(landing, &live)| !landing_is_actionable(landing, live, input))
         .collect();
 
     let mut sessions_scanned = 0usize;
@@ -616,7 +656,11 @@ pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
             .iter()
             .enumerate()
             .filter(|(index, l)| {
-                !covered_landings[*index] && l.sessions.iter().any(|ls| matches_session_ref(s, ls))
+                !covered_landings[*index]
+                    && (!live_landings[*index] || health == Some(LiveHealth::Healthy))
+                    && l.sessions
+                        .iter()
+                        .any(|id| ref_to_idx.get(id.as_str()) == Some(&idx))
             })
             .collect();
 
@@ -725,7 +769,11 @@ pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
                     && s.mission_role != Some(MissionSessionRole::Chat)
                     && has_linked_artifacts
                 {
-                    kind = Some(SweepKind::IdleWithUnmergedWork);
+                    kind = Some(if linked_landings.is_empty() {
+                        SweepKind::IdleWithUnmergedWork
+                    } else {
+                        SweepKind::StalledLanding
+                    });
                     severity = SweepSeverity::Medium;
                 }
 
@@ -887,7 +935,14 @@ pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
             });
         }
 
-        let next_step = session_next_step(s, kind).into();
+        let next_step = match (kind, linked_landings.as_slice()) {
+            (SweepKind::StalledLanding, [(_, landing)]) => landing_next_step(landing, true),
+            (SweepKind::StalledLanding, _) => {
+                "Check `vapor land --list` and review the blocked pull requests."
+            }
+            _ => session_next_step(s, kind),
+        }
+        .into();
         findings.push(SweepFinding {
             id: format!("session:{}", sanitize(&s.id, 120)),
             severity,
@@ -1059,7 +1114,7 @@ pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
 
     // Standalone stalled landings whose listeners are all dead/closed or whose phase stopped.
     for (l_idx, landing) in input.landings.iter().enumerate() {
-        if covered_landings[l_idx] {
+        if covered_landings[l_idx] || live_landings[l_idx] {
             continue;
         }
         let failed = is_failed_or_blocked_landing(&landing.phase, landing.cancel_requested);
@@ -1088,7 +1143,7 @@ pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
                 phase,
             }],
             git: None,
-            next_step: "Check `vapor land --list` and review the pull request.".into(),
+            next_step: landing_next_step(landing, false).into(),
         });
     }
 
@@ -1544,10 +1599,18 @@ mod tests {
             head_sha: None,
             sessions: vec!["old".into()],
             updated_at_secs: 96_000,
-            has_next_poll: true,
+            detail: String::new(),
+            next_poll_secs: Some(100_020),
             cancel_requested: false,
         });
         assert!(evaluate_session_sweep(&input).findings.is_empty());
+        input.landings[0].phase = "failed".into();
+        input.sessions[1].state = TaskState::Idle;
+        input.sessions[1].state_since_secs = 90_000;
+        let report = evaluate_session_sweep(&input);
+        assert_eq!(report.findings.len(), 1);
+        assert_eq!(report.findings[0].kind, SweepKind::StalledLanding);
+        assert_eq!(report.findings[0].session_id.as_deref(), Some("new"));
         input.sessions.pop();
         let report = evaluate_session_sweep(&input);
         assert_eq!(report.findings.len(), 1);
@@ -1569,6 +1632,54 @@ mod tests {
             assert!(!item.next_step.contains("quoted-name"));
             assert!(!item.next_step.contains("sessions resume"));
         }
+    }
+
+    // [shepherd.disk]
+    #[test]
+    fn an_idle_watcher_gets_a_landing_action_even_when_the_last_poll_is_fresh() {
+        let mut input = base_input();
+        let mut idle = session("watcher", TaskState::Idle);
+        idle.state_since_secs = input.now_secs - input.stale_after_secs;
+        input.sessions.push(idle);
+        input.landings.push(LandingFact {
+            id: "watch".into(),
+            repo: "example/repo".into(),
+            pr: 7,
+            phase: "failed".into(),
+            merge_requested: true,
+            head_sha: Some("a".repeat(40)),
+            sessions: vec!["vapor-watcher".into()],
+            updated_at_secs: input.now_secs,
+            detail: String::new(),
+            next_poll_secs: Some(100_020),
+            cancel_requested: false,
+        });
+        let report = evaluate_session_sweep(&input);
+        assert_eq!(report.findings.len(), 1);
+        let finding = &report.findings[0];
+        assert_eq!(finding.kind, SweepKind::StalledLanding);
+        assert_eq!(finding.severity, SweepSeverity::High);
+        assert_eq!(finding.session_id.as_deref(), Some("watcher"));
+        assert!(finding.next_step.contains("vapor land --list"));
+        input.landings[0].detail = RERUN_PENDING.into();
+        assert!(evaluate_session_sweep(&input).findings.is_empty());
+        input.landings[0].detail = RERUN_PASSED.into();
+        let report = evaluate_session_sweep(&input);
+        assert!(report.findings[0].next_step.contains("passed"));
+        input.landings[0].detail = RERUN_CONFLICT.into();
+        let report = evaluate_session_sweep(&input);
+        assert!(report.findings[0].next_step.contains("conflict"));
+        input.sessions[0].state = TaskState::Working;
+        assert!(evaluate_session_sweep(&input).findings.is_empty());
+        input.sessions[0].state = TaskState::Idle;
+        input.landings[0].detail.clear();
+        input.landings[0].phase = "checking".into();
+        assert!(evaluate_session_sweep(&input).findings.is_empty());
+        input.landings[0].next_poll_secs = Some(input.now_secs - input.stale_after_secs);
+        let report = evaluate_session_sweep(&input);
+        assert_eq!(report.findings[0].kind, SweepKind::StalledLanding);
+        input.exclude_session = Some("watcher".into());
+        assert!(evaluate_session_sweep(&input).findings.is_empty());
     }
 
     #[test]
@@ -1659,7 +1770,8 @@ mod tests {
             head_sha: Some("ccc333".into()),
             sessions: vec!["dead-session".into()],
             updated_at_secs: 96_000,
-            has_next_poll: false,
+            detail: String::new(),
+            next_poll_secs: None,
             cancel_requested: false,
         });
 
@@ -1797,7 +1909,8 @@ mod tests {
             head_sha: Some("sha101".into()),
             sessions: vec!["old-sess".into()],
             updated_at_secs: 10_000,
-            has_next_poll: false,
+            detail: String::new(),
+            next_poll_secs: None,
             cancel_requested: false,
         });
 
@@ -1827,7 +1940,8 @@ mod tests {
             head_sha: Some("sha102".into()),
             sessions: vec!["adv-sess".into()],
             updated_at_secs: 99_800,
-            has_next_poll: true,
+            detail: String::new(),
+            next_poll_secs: Some(100_020),
             cancel_requested: false,
         });
 
@@ -1849,7 +1963,8 @@ mod tests {
                 head_sha: Some(format!("sha{pr}")),
                 sessions: Vec::new(),
                 updated_at_secs: 99_900,
-                has_next_poll: true,
+                detail: String::new(),
+                next_poll_secs: Some(100_020),
                 cancel_requested: false,
             });
         }
@@ -1864,7 +1979,8 @@ mod tests {
             head_sha: Some("sha105".into()),
             sessions: Vec::new(),
             updated_at_secs: 99_700,
-            has_next_poll: true,
+            detail: String::new(),
+            next_poll_secs: Some(100_020),
             cancel_requested: false,
         });
 

@@ -11,21 +11,44 @@ Pass the pull request number or full GitHub URL to select a different request. U
 
 When you use `--wait` in a Vapor session, the command confirms receipt of the result. If the daemon restarts before confirmation, it sends any pending notification to that session’s inbox. Starting a new conversation clears pending notifications from the previous one. You can still cancel the watch from that session with `vapor land --cancel <url>`.
 
-Vapor stops watching an unmerged pull request after 24 hours, even while it waits for approval. It tells the watching sessions how to restart. Run `vapor land --no-merge <url>` to watch again. If you still have approval to merge the current commit, use `vapor land --merge <url>`.
+Vapor stops watching an unmerged pull request after 24 hours, even while it waits for approval. It tells the watching sessions how to restart. Run `vapor land --no-merge <url>` to watch again. After review and approval, use `vapor land --merge <url> --head <reviewed-commit> --base <branch>`.
 
 For GitHub Enterprise, use the full URL to start, upgrade, or cancel a watch. For example, `vapor land --no-merge https://git.example/team/api/pull/7` watches the Enterprise pull request. A number with `--repo team/api` selects GitHub.com. If the same repository and number are already active on another host, Vapor leaves that watch alone. Check `vapor land --list` for the Enterprise host. When the same repository and number appear on multiple hosts, use the full URL to cancel the right watch.
 
 If a saved watch points to an unsupported host, Vapor ends the watch at startup. Check that host for a queued merge and cancel it there if needed.
 
+## Choose where a session stops
+
+From your own shell outside a Vapor session, save a stopping point for one destination. For example, ask sessions to get an independent review and leave a draft open.
+
+```sh
+vapor land preference https://github.com/example/api main review
+```
+
+Choose `local` for local work, `draft` for a draft, `review` for a reviewed draft, `checks` for an open pull request with passing checks, or `merge` to request a merge after review and approval. Use `clear` to remove the preference. Vapor stores it on this device for the exact GitHub host, repository, and case-sensitive base branch.
+
+A session can check the destination before publishing and verify the live base and head after pushing, from any folder.
+
+```sh
+vapor land preference https://github.com/example/api main
+vapor land preference https://github.com/example/api/pull/7
+```
+
+When the saved preference stops before merge, Vapor refuses new merge requests from sessions and your own shell. Change or clear the preference before requesting a merge. Publishing and review depend on the agent following your instructions. Changing the preference leaves active watches and queued merges alone.
+
 ## Merge after review
 
 A session or mission can [record an independent review](work.md#ask-for-an-independent-review) of one commit. That verdict stays in Vapor. It grants no permission to merge and does not submit a GitHub review. Check the head on GitHub before acting, especially after a push or a handoff.
 
-On a new watch, `vapor land` requests a squash merge by default. Keep `--no-merge` until you have permission to merge and have reviewed the current commit. To upgrade that watch, run `vapor land --merge <url>` with the full HTTPS URL of the pull request.
+A new watch follows checks by default. To request a squash merge after approval, run `vapor land --merge <url> --head <reviewed-commit> --base <branch>` with the full HTTPS URL and commit ID. Vapor verifies both values against GitHub. If you omit `--head` or `--base`, Vapor uses the value GitHub reports at registration.
+
+If you update Vapor with a watch that lacks a reviewed commit or base, Vapor keeps watching the checks. It withdraws the old request and attempts to cancel any auto-merge it queued. Check GitHub before requesting a merge again.
+
+When Vapor sees a new head or base, it keeps watching checks and drops the merge request. It tries to withdraw any auto-merge it queued. GitHub can accept a change between a check and a request or withdrawal. Check the queue on GitHub before requesting another merge.
 
 A draft or a `hold` label prevents a merge. If checks fail, fix the problem on the same branch and review the new commit. Verify the merged commit on GitHub before reporting success.
 
-Vapor waits for approval only when GitHub requires it. If a reviewer requests changes, Vapor won’t request a merge, even when reviews are optional. `vapor land --merge <url> --wait` explains why and exits with status 1. Vapor keeps watching and can request the merge once the reviewer approves or the request is dismissed. `--no-merge --wait` still reports the checks alone.
+Vapor waits for approval only when GitHub requires it. If a reviewer requests changes, Vapor won’t request a merge, even when reviews are optional. `vapor land --merge <url> --head <reviewed-commit> --base <branch> --wait` explains why and exits with status 1. Vapor keeps watching and can request the merge once the reviewer approves or the request is dismissed. `--no-merge --wait` still reports the checks alone.
 
 Vapor asks GitHub for checks by commit ID. If GitHub returns an incomplete list or checks for another commit, Vapor retries before it can request a merge. This requires a GitHub CLI that supports `gh api graphql --paginate --slurp`.
 

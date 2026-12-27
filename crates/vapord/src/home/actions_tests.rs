@@ -560,6 +560,7 @@ async fn the_screen_hears_the_new_session() {
             (Family::Fable, choice),
             None,
             None,
+            None,
         )
         .await
     };
@@ -666,7 +667,16 @@ async fn another_model_starts_for_the_default_only_as_the_person_saw_it() {
         };
         let default = Some(opus.clone());
         let prompt = "Fix the build".into();
-        let reply = start(&state, key.clone(), prompt, (family, runs), None, default).await;
+        let reply = start(
+            &state,
+            key.clone(),
+            prompt,
+            (family, runs),
+            None,
+            default,
+            None,
+        )
+        .await;
         (reply.map(|_| ()), state.get_task(&key))
     };
     let changed = |say: &str| Err(No::new(Refusal::Changed, say));
@@ -2155,6 +2165,7 @@ async fn second_look_a_request_that_never_started_comes_back_with_the_usual_help
         (Family::Fable, choice),
         None,
         None,
+        None,
     )
     .await
     .unwrap_err();
@@ -2169,6 +2180,7 @@ async fn second_look_a_request_that_never_started_comes_back_with_the_usual_help
         prompt,
         (Family::Fable, choice),
         from,
+        None,
         None,
     )
     .await
@@ -2239,4 +2251,87 @@ async fn second_look_closed_never_offers_an_empty_request() {
     assert!(!sessions.iter().any(|session| session.id == task.id));
     assert_eq!(super::super::sessions::read(&state, &[]).4, 0);
     assert!(open(&state, task.id, None).await.is_err());
+}
+
+// [prompt.start] [approvals.judge]
+#[tokio::test]
+async fn an_inferred_checkout_must_still_be_the_trusted_one_at_enter() {
+    use vapor_proto::home::{Home, HomeRequest, Target};
+    let fake = FakeRex::new();
+    let state = daemon(&fake).await;
+    let rex = fake.serve(groups(), willing);
+    until(&state, Rex::Connected).await;
+    let home = state.effective_home_dir();
+    let path = home.join("src/orchard.test");
+    fs::create_dir_all(path.join(".git")).unwrap();
+    let folder = path.canonicalize().unwrap().to_str().unwrap().to_owned();
+    let root = home.join("logins/codex");
+    fs::create_dir_all(&root).unwrap();
+    let trust = |level: &str| {
+        fs::write(
+            root.join("config.toml"),
+            format!(
+                r#"[projects."{folder}"]
+trust_level="{level}"
+"#
+            ),
+        )
+        .unwrap()
+    };
+    let projects = || super::super::projects::list(&state);
+    assert!(projects().is_empty());
+    trust("trusted");
+    let original = projects().pop().unwrap();
+    let id = "0123456789abcdef0123456789abcdef";
+    let request = |project, folder| HomeRequest::StartInProject {
+        key: id.into(),
+        prompt: "Fix orchard.test".into(),
+        project: Box::new(project),
+        choice: Choice {
+            folder: Some(folder),
+            target: Target::Model(Family::Fable),
+            ..Home::empty().choices.default
+        },
+        instead_of: None,
+    };
+    let refused = async |req| {
+        assert!(matches!(
+            crate::home::carry_out(&state, req).await,
+            HomeReply::Refused { .. }
+        ));
+        assert!(state.get_task(id).is_none());
+        assert!(opens(&rex.lock().unwrap()).is_empty());
+    };
+    refused(request(original.clone(), "/".into())).await;
+    trust("untrusted");
+    refused(request(original.clone(), folder.clone())).await;
+    trust("trusted");
+    fs::rename(path.join(".git"), path.join("old")).unwrap();
+    fs::create_dir(path.join(".git")).unwrap();
+    refused(request(original, folder.clone())).await;
+    let req = request(projects().pop().unwrap(), folder.clone());
+    let started = HomeReply::Started { id: id.into() };
+    assert_eq!(crate::home::carry_out(&state, req.clone()).await, started);
+    assert_eq!(state.get_task(id).unwrap().cwd, folder);
+    trust("untrusted");
+    assert_eq!(crate::home::carry_out(&state, req).await, started);
+    let retry = HomeRequest::Start {
+        key: "1123456789abcdef0123456789abcdef".into(),
+        prompt: "Fix orchard.test".into(),
+        from: Some(id.into()),
+        choice: Choice {
+            folder: Some(folder),
+            target: Target::Model(Family::Fable),
+            ..Home::empty().choices.default
+        },
+        instead_of: None,
+    };
+    assert!(matches!(
+        crate::home::carry_out(&state, retry).await,
+        HomeReply::Refused {
+            why: Refusal::Changed,
+            ..
+        }
+    ));
+    assert_eq!(opens(&rex.lock().unwrap()).len(), 1);
 }

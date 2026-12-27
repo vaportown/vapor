@@ -11,7 +11,8 @@ use proptest::prelude::*;
 use vapor_core::landing::{
     Bucket, CHECK_NAME_MAX, Check, Effect, LandingNow, LandingState, Line, LineFate,
     MERGE_ATTEMPTS, NotifyKind, Observation, PrState, PrView, ReviewBlock, job_ref, judge_lines,
-    next_poll_secs, required_set, sanitize_check_name, step, verify_step,
+    landing_repository_url, next_poll_secs, required_set, sanitize_check_name, step,
+    valid_base_ref, verify_step,
 };
 use vapor_proto::{LandingPhase, MergeRecall};
 
@@ -61,6 +62,7 @@ fn arb_pr() -> impl Strategy<Value = PrView> {
     )
         .prop_map(
             |(state, draft, sha, label, auto_merge, in_merge_queue, conflicting, review)| PrView {
+                base_ref: "main".into(),
                 state,
                 draft,
                 merge_commit: (state == PrState::Merged).then(|| "d".repeat(40)),
@@ -122,6 +124,17 @@ fn arb_run() -> impl Strategy<Value = Vec<(Observation, i64, bool, bool)>> {
 
 fn failing(seen: &Observation) -> bool {
     matches!(seen, Observation::Poll { checks, .. } if checks.iter().any(|c| c.bucket.failed()))
+}
+
+fn can_wait(state: &LandingState, key: &str) -> bool {
+    !state.phase.is_final()
+        && (!state.notified(key)
+            || (state.phase == LandingPhase::Failed
+                && matches!(
+                    state.detail.as_str(),
+                    vapor_core::landing::RERUN_INCOMPLETE | vapor_core::landing::RERUN_PENDING
+                )
+                && matches!(Line::parse(key), Some(Line::Rerun { sha }) if sha == state.head_sha)))
 }
 
 proptest! {
@@ -234,10 +247,9 @@ proptest! {
                 if state.phase == LandingPhase::Failed {
                     prop_assert_eq!(&state.failed_check, &before.failed_check);
                     prop_assert!(!state.required_ready);
-                    if state.detail == "checks passed after a failure"
+                    if matches!(state.detail.as_str(), vapor_core::landing::RERUN_PASSED | vapor_core::landing::RERUN_CONFLICT)
                         && let Observation::Poll { pr, checks, .. } = &seen
                         && !pr.head_sha.is_empty()
-                        && effects.is_empty()
                     {
                         let original = state.failed_check.as_ref().unwrap();
                         let passed = checks.iter().any(|c| c.bucket == Bucket::Pass
@@ -360,7 +372,7 @@ proptest! {
             let mut done = Vec::new();
             for (key, fate) in waiting.iter().zip(&fates) {
                 match fate {
-                    LineFate::Wait => prop_assert!(!state.notified(key) && !state.phase.is_final()),
+                    LineFate::Wait => prop_assert!(can_wait(state, key)),
                     LineFate::Type => {
                         match Line::parse(key) {
                             Some(Line::Failed { sha }) => {
@@ -373,6 +385,11 @@ proptest! {
                                         || state.timed_out()
                                 );
                                 prop_assert_eq!(&state.head_sha, sha);
+                            }
+                            Some(Line::Rerun { sha }) => {
+                                prop_assert_eq!(state.phase, LandingPhase::Failed);
+                                prop_assert_eq!(&state.head_sha, sha);
+                                prop_assert!(!state.required_ready);
                             }
                             Some(Line::MergeFailed { sha } | Line::Conflicting { sha }) => {
                                 prop_assert!(state.phase == LandingPhase::Checking || state.timed_out());
@@ -426,7 +443,7 @@ proptest! {
         }
         // The wrapper keeps asking once the landing is quiet.
         ask(&state, &mut queued, &mut typed, &mut dropped)?;
-        let waits = queued.iter().all(|key| !state.notified(key) && !state.phase.is_final());
+        let waits = queued.iter().all(|key| can_wait(&state, key));
         prop_assert!(waits, "left queued: {:?} in {:?}", queued, state.phase);
         if matches!(state.phase, LandingPhase::Merged | LandingPhase::Advisory) {
             prop_assert!(
@@ -434,7 +451,7 @@ proptest! {
                 "merged, and the session never heard: {:?}", typed
             );
         }
-        // A failure that stays true on the final head is typed in the end. A head
+        // A failure or its superseding rerun on the final head reaches the session. A head
         // that was left and taken again had its failure judged on the way.
         let head_failure = format!("failed/{}", state.head_sha);
         let true_at_end = state.phase == LandingPhase::Failed
@@ -443,7 +460,9 @@ proptest! {
             || state.timed_out();
         let returned = heads.iter().filter(|h| **h == state.head_sha).count() > 1;
         if state.notified(&head_failure) && true_at_end && !returned {
-            prop_assert!(typed.contains(&head_failure), "{} never typed: {:?}", head_failure, typed);
+            prop_assert!(typed.contains(&head_failure) || typed.iter().any(|key|
+                matches!(Line::parse(key), Some(Line::Rerun {sha}) if sha == state.head_sha)),
+                "{} never typed: {:?}", head_failure, typed);
         }
         if let Some(last) = typed.last() {
             prop_assert_eq!(typed.iter().filter(|t| *t == last).count(), 1);
@@ -461,5 +480,14 @@ proptest! {
             prop_assert_eq!((run, job), (12, 34));
         }
         let _ = Bucket::parse(&text);
+        if valid_base_ref(&text) {
+            prop_assert!(!text.chars().any(|c| c.is_control() || c.is_whitespace()));
+            let pattern = format!("{text}/*");
+            prop_assert!(!valid_base_ref(&pattern));
+        }
+        if let Some(url) = landing_repository_url(&format!("https://git.example/{text}")) {
+            prop_assert_eq!(landing_repository_url(&url), Some(url.clone()));
+            prop_assert_eq!(url.matches('/').count(), 4);
+        }
     }
 }

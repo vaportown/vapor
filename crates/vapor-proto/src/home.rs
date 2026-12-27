@@ -3,7 +3,7 @@
 
 //! What Vapor's one screen shows, and what a person can ask it to do.
 //!
-//! `GET /v1/home/feed?format=8` answers with one JSON object per line: [`HomeEvent::All`]
+//! `GET /v1/home/feed?format=9` answers with one JSON object per line: [`HomeEvent::All`]
 //! first, then a [`HomeEvent::Change`] whenever something changes. A quiet feed sends
 //! nothing. `POST /v1/home/act` takes one [`HomeRequest`] and answers with a [`HomeReply`].
 //! Only the person's own token may use either route. A session never can.
@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 
 /// Raise this for an incompatible feed and in each release that changes the screen.
 /// Older screens rely on a 426 response to start the installed program.
-pub const FORMAT: u32 = 8;
+pub const FORMAT: u32 = 9;
 
 /// [queue.first] Minimum age of a request and of the last local input.
 pub const IDLE_MS: u64 = 6_000;
@@ -384,6 +384,16 @@ pub struct ModelRow {
     pub models: Vec<Model>,
 }
 
+/// The checkout the wrapper must verify before handing over a fresh prompt.
+pub const PROJECT_IDENTITY: &str = "vapor.project_identity";
+
+/// A trusted main checkout on this computer. The daemon checks both fields again at Enter.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectMatch {
+    pub folder: String,
+    pub identity: String,
+}
+
 /// What the board opens with. The person changes these with "Make default".
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Choices {
@@ -403,6 +413,9 @@ pub struct Choices {
     pub recent: Vec<Choice>,
     /// Folders to offer, most recently used first.
     pub folders: Vec<String>,
+    /// Only on the local screen. An older daemon offers no automatic matches.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub projects: Vec<ProjectMatch>,
     /// Where the person typed `vapor` last.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub typed: Option<TypedIn>,
@@ -1289,6 +1302,27 @@ pub enum Rex {
     TooOld,
 }
 
+/// [screen.restart] An update is information, never an item to answer.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Update {
+    #[default]
+    Quiet,
+    Available {
+        version: String,
+        command: String,
+    },
+    Installed {
+        version: String,
+    },
+}
+
+impl Update {
+    fn quiet(&self) -> bool {
+        matches!(self, Self::Quiet)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Home {
     /// Rises by one with each change.
@@ -1311,6 +1345,8 @@ pub struct Home {
     pub settings: Settings,
     #[serde(default)]
     pub wake: Wake,
+    #[serde(default, skip_serializing_if = "Update::quiet")]
+    pub update: Update,
     /// The queue, in the order to answer it.
     pub needs: Vec<Need>,
     /// Only a short preview travels with the screen.
@@ -1361,6 +1397,8 @@ pub struct HomeChange {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wake: Option<Wake>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub update: Option<Update>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub needs: Option<Vec<Need>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub missions: Option<Vec<Mission>>,
@@ -1407,6 +1445,7 @@ impl Home {
             recently_closed: 0,
             settings: Settings::default(),
             wake: Wake::default(),
+            update: Update::Quiet,
             needs: Vec::new(),
             missions: Vec::new(),
             views: Vec::new(),
@@ -1420,6 +1459,7 @@ impl Home {
             },
             models: Vec::new(),
             choices: Choices {
+                projects: Vec::new(),
                 default: Choice {
                     openrouter_model: None,
                     target: Target::Model(Family::Opus),
@@ -1490,6 +1530,7 @@ impl Home {
         put(&mut self.recently_closed, change.recently_closed);
         put(&mut self.settings, change.settings);
         put(&mut self.wake, change.wake);
+        put(&mut self.update, change.update);
         put(&mut self.needs, change.needs);
         put(&mut self.missions, change.missions);
         put(&mut self.views, change.views);
@@ -1541,6 +1582,7 @@ impl Home {
             recently_closed: new(&self.recently_closed, &next.recently_closed),
             settings: new(&self.settings, &next.settings),
             wake: new(&self.wake, &next.wake),
+            update: new(&self.update, &next.update),
             needs: new(&self.needs, &next.needs),
             missions: new(&self.missions, &next.missions),
             views: new(&self.views, &next.views),
@@ -1686,6 +1728,15 @@ pub enum HomeRequest {
         from: Option<String>,
         /// The default, while `choice` stands in for it as [`Choices::instead`] said. The session
         /// goes back to it later. When something else would start by then, nothing does.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        instead_of: Option<Choice>,
+    },
+    /// A separate request so an older daemon cannot skip the checkout check on retry.
+    StartInProject {
+        key: String,
+        prompt: String,
+        choice: Choice,
+        project: Box<ProjectMatch>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         instead_of: Option<Choice>,
     },
@@ -1976,6 +2027,29 @@ mod tests {
             summary: "What happened.".into(),
             at: 3,
         }
+    }
+
+    #[test]
+    fn update_notices_travel_in_both_directions_without_a_feed_upgrade() {
+        // [screen.restart] An older service sends neither field.
+        let mut home = Home::empty();
+        let old = serde_json::to_value(&home).unwrap();
+        assert!(old.get("update").is_none());
+        for status in [
+            serde_json::json!({"available":{"version":"1.2.3","command":"vapor update"}}),
+            serde_json::json!({"installed":{"version":"1.2.3"}}),
+            serde_json::json!("quiet"),
+        ] {
+            let mut with = old.clone();
+            with["update"] = status.clone();
+            let next: Home = serde_json::from_value(with).unwrap();
+            let change = home.change_to(&next).expect("the update alone changed");
+            let json = serde_json::to_value(change).unwrap();
+            assert_eq!(json["update"], status);
+            home.apply(serde_json::from_value(json).unwrap()).unwrap();
+            assert!(home.change_to(&next).is_none());
+        }
+        assert!(serde_json::to_value(home).unwrap().get("update").is_none());
     }
 
     #[test]

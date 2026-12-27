@@ -49,6 +49,7 @@ pub mod history;
 pub mod names;
 pub mod openrouter;
 pub mod picker;
+mod projects;
 pub mod prompt;
 pub mod voice;
 

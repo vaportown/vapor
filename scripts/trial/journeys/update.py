@@ -689,8 +689,8 @@ def pull_requests(home):
         with gh.pulls(home.x) as all:
             return all[number]["state"]
 
-    def land(session, number, *flags):
-        pull(number, "a", "pending")
+    def land(session, number, *flags, commit="a"):
+        pull(number, commit, "pending")
         before = len(ended(home, session))
         home.tell(session.id, "steps", steps=[["shell", " ".join(["vapor", "land", number, "--repo", "acme/door", *flags])], ["say", f"Handed over {number}."], ["wait"]])
         code, words = until(lambda: ended(home, session)[before:], f"`vapor land {number}` doesn't end")[0]
@@ -712,13 +712,17 @@ def pull_requests(home):
 
     home.plan(**{"Say hello": [["say", "Hello."], ["wait"]]})
     painter, buyer, hanger = (me.session(name, "Say hello", client) for name, client in (("painter", "claude"), ("buyer", "codex"), ("hanger", "agy")))
+    # 0.7.85 requested a merge without a flag. The update preserves that watch.
     land(painter, "12")
     land(buyer, "13", "--no-merge")
     screen = me.update()
     fails(painter, "12", "a", then="b")
+    # The old request had no reviewed destination or commit. The watch
+    # survived the update, and the new commit needs an explicit request.
+    land(painter, "12", "--merge", "--head", "b" * 40, "--base", "main", commit="b")
     merges(painter, "12", "b")
     pull("13", "a", "pass")
-    land(hanger, "14")
+    land(hanger, "14", "--merge")
     screen.end()
     me.go_back()
     merges(hanger, "14", "a")

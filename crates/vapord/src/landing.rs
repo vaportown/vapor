@@ -37,10 +37,11 @@ use axum::{
 use futures_util::{StreamExt, stream};
 use serde_json::Value;
 use vapor_core::landing::{
-    Bucket, CHECK_NAME_MAX, Check, CommitChecks, Effect, LandingNow, LandingState, Line, LineFate,
-    MERGE_QUEUE_WARNING, MESSAGE_SOURCE, NotifyKind, Observation, PrState, PrView, RECALL_LIMIT,
-    RERUN_INCOMPLETE, RERUN_PASSED, RERUN_PENDING, RETRY_SECS, ReviewBlock, facet, job_ref,
-    judge_lines, message_key, next_poll_secs, sanitize_check_name, split_message_key, step,
+    Bucket, CHECK_NAME_MAX, Check, CommitChecks, Effect, FAILED_WATCH, LANDING_PREFERENCES,
+    LandingNow, LandingState, Line, LineFate, MERGE_QUEUE_WARNING, MESSAGE_SOURCE, NotifyKind,
+    Observation, PrState, PrView, RECALL_LIMIT, RERUN_CONFLICT, RERUN_INCOMPLETE, RERUN_PASSED,
+    RERUN_PENDING, RETRY_SECS, ReviewBlock, facet, job_ref, judge_lines, landing_repository_url,
+    message_key, next_poll_secs, sanitize_check_name, split_message_key, step, valid_base_ref,
     valid_repo, valid_sha,
 };
 use vapor_proto::{
@@ -50,7 +51,8 @@ use vapor_proto::{
 use vapor_store::VaporStore;
 use vapor_store::landings::{
     INBOX_STALE, INBOX_SUPERSEDED, InboxClaim, InboxPlan, InboxRow, LandingJoin, LandingLeave,
-    LandingNotice, LandingRecipient, LandingRow, LandingSave, LandingWaitMessage, NewLanding,
+    LandingNotice, LandingRecipient, LandingReview, LandingRow, LandingSave, LandingWaitMessage,
+    NewLanding,
 };
 use vapor_store::locks::Mutex as StdMutex;
 
@@ -158,6 +160,7 @@ pub trait Forge: Send + Sync {
         pr: u64,
         sha: &'a str,
         _method: MergeMethod,
+        _base: Option<&'a str>,
     ) -> MergeFuture<'a> {
         self.queue_merge(repo, pr, sha)
     }
@@ -363,6 +366,7 @@ fn parse_view(value: &Value, pr: u64) -> Result<PrView, String> {
         Some("DIRTY")
     );
     Ok(PrView {
+        base_ref: value["baseRefName"].as_str().unwrap_or_default().into(),
         state,
         draft,
         merge_commit: if state == PrState::Merged {
@@ -580,14 +584,14 @@ pub fn parse_run_head(out: &str) -> Result<String, String> {
 // gh pr view does not expose queue membership. Ask for it even when a
 // failing check means this poll needs no second read for reviews.
 const PR_FIELDS: &str = r#"
-  id number state isDraft headRefOid mergeCommit { oid } mergeable mergeStateStatus isInMergeQueue
+  id number state isDraft headRefOid baseRefName mergeCommit { oid } mergeable mergeStateStatus isInMergeQueue
   labels(first:100) { totalCount nodes { name } }
   autoMergeRequest { enabledAt }"#;
 
 const REVIEWED_PR: &str = r#"query($owner:String!, $name:String!, $number:Int!, $endCursor:String) {
   repository(owner:$owner, name:$name) {
     pullRequest(number:$number) {
-      number state isDraft headRefOid mergeCommit { oid } mergeable mergeStateStatus reviewDecision isInMergeQueue
+      number state isDraft headRefOid baseRefName mergeCommit { oid } mergeable mergeStateStatus reviewDecision isInMergeQueue
       autoMergeRequest { enabledAt }
       labels(first:100) { totalCount nodes { name } }
       latestReviews(first:100, after:$endCursor) {
@@ -697,7 +701,7 @@ fn merge_method_flag(method: MergeMethod) -> &'static str {
 // Prefer the event in the mutation reply. If the timeline lags, keep the
 // enabling account and timestamp to check the one follow-up read.
 const AUTO_MERGE_FIELDS: &str = r#"
-  number state isDraft headRefOid isInMergeQueue
+  number state isDraft headRefOid baseRefName isInMergeQueue
   labels(first:100) { totalCount nodes { name } }
   autoMergeRequest { enabledAt enabledBy { login } }
   timelineItems(last:1, itemTypes:[
@@ -868,7 +872,7 @@ impl GhForge {
     ) -> Result<Value, String> {
         let (owner, name) = repo.split_once('/').ok_or("missing repository owner")?;
         let query = r#"query($owner:String!, $name:String!, $number:Int!) {
-              repository(owner:$owner, name:$name) { pullRequest(number:$number) { FIELDS } }
+              repository(owner:$owner, name:$name) { pullRequest(number:$number) { url FIELDS } }
             }"#
         .replace("FIELDS", fields);
         let args = [
@@ -888,26 +892,39 @@ impl GhForge {
         if !reply["errors"].is_null() {
             return Err("GitHub could not verify the pull request.".into());
         }
-        Ok(reply["data"]["repository"]["pullRequest"].clone())
+        let value = &reply["data"]["repository"]["pullRequest"];
+        // A repository transfer can leave a working redirect at the old URL.
+        // Require the destination GitHub actually returned, even when gh followed it.
+        let expected = vapor_core::forge::canonical_change_request_url(
+            vapor_proto::ForgeKind::GitHub,
+            host.unwrap_or(""),
+            repo,
+            pr,
+        );
+        if !value["url"]
+            .as_str()
+            .is_some_and(|url| url.eq_ignore_ascii_case(&expected))
+        {
+            return Err(
+                "GitHub returned a different pull request URL. Check its destination.".into(),
+            );
+        }
+        Ok(value.clone())
     }
 
-    async fn queue_merge_on_host(
+    async fn merge_view(
         host: Option<&str>,
         repo: &str,
         pr: u64,
         sha: &str,
-        method: MergeMethod,
-    ) -> Result<Option<String>, MergeFailure> {
-        if !valid_repo(repo) || !valid_sha(sha) || pr == 0 {
-            let reason = "the merge names no pull request and commit gh can take";
-            return Err(MergeFailure::Refused(reason.into()));
-        }
-        let number = pr.to_string();
+        base: Option<&str>,
+    ) -> Result<Value, MergeFailure> {
         let value = Self::view_on_host(host, repo, pr, PR_FIELDS)
             .await
             .map_err(MergeFailure::Refused)?;
         let view = parse_view(&value, pr).map_err(MergeFailure::Refused)?;
         if view.head_sha != sha
+            || base.is_some_and(|branch| branch != view.base_ref)
             || view.state != PrState::Open
             || view.auto_merge
             || view.in_merge_queue
@@ -922,6 +939,23 @@ impl GhForge {
                 "The pull request changed before the merge.".into(),
             ));
         }
+        Ok(value)
+    }
+
+    async fn queue_merge_on_host(
+        host: Option<&str>,
+        repo: &str,
+        pr: u64,
+        sha: &str,
+        method: MergeMethod,
+        base: Option<&str>,
+    ) -> Result<Option<String>, MergeFailure> {
+        if !valid_repo(repo) || !valid_sha(sha) || pr == 0 {
+            let reason = "the merge names no pull request and commit gh can take";
+            return Err(MergeFailure::Refused(reason.into()));
+        }
+        let number = pr.to_string();
+        let value = Self::merge_view(host, repo, pr, sha, base).await?;
         if !immediately_mergeable(&value) {
             let id = text(&value, "id", "a pull request").map_err(MergeFailure::Refused)?;
             let args = merge_args(id, sha, method);
@@ -942,6 +976,23 @@ impl GhForge {
             if !should_fallback_direct_merge(&out.stderr) {
                 return Err(MergeFailure::Refused(gh_failure(&out)));
             }
+            // A direct merge after a refused auto-merge is another attempt.
+            // Check current reviews, then revalidate the URL, base, head, and blockers.
+            let reviewed = async {
+                let out = graphql_on_host(host, &review_args(repo, pr)?).await?;
+                parse_reviewed_pr(&out, pr)
+            }
+            .await
+            .map_err(MergeFailure::Refused)?;
+            if reviewed.review.is_some()
+                || reviewed.head_sha != sha
+                || base.is_some_and(|branch| branch != reviewed.base_ref)
+            {
+                return Err(MergeFailure::Refused(
+                    "Review the current pull request before merging.".into(),
+                ));
+            }
+            Self::merge_view(host, repo, pr, sha, base).await?;
         }
         let direct = gh_json_on_host(host, &merge_args_direct(&number, repo, sha, method))
             .await
@@ -981,7 +1032,7 @@ impl Forge for GhForge {
 
     fn queue_merge<'a>(&'a self, repo: &'a str, pr: u64, sha: &'a str) -> MergeFuture<'a> {
         Box::pin(async move {
-            Self::queue_merge_on_host(None, repo, pr, sha, MergeMethod::Squash).await
+            Self::queue_merge_on_host(None, repo, pr, sha, MergeMethod::Squash, None).await
         })
     }
 
@@ -1054,10 +1105,11 @@ impl Forge for GhForge {
         pr: u64,
         sha: &'a str,
         method: MergeMethod,
+        base: Option<&'a str>,
     ) -> MergeFuture<'a> {
         Box::pin(async move {
             let host = ghe_host_for_url(url).map_err(MergeFailure::Refused)?;
-            Self::queue_merge_on_host(host.as_deref(), repo, pr, sha, method).await
+            Self::queue_merge_on_host(host.as_deref(), repo, pr, sha, method, base).await
         })
     }
 
@@ -1102,9 +1154,10 @@ const WAIT_POLL_MAX_MS: u64 = 15_000;
 struct WaiterLease {
     owner: crate::tokens::Writer,
     recipient: Option<Arc<LandingRecipient>>,
-    want_merge: bool,
+    review: Option<LandingReview>,
     expires_at: u64,
     stale_sha: Option<String>,
+    stale_poll: Option<u64>,
 }
 
 struct PendingNotify {
@@ -1317,7 +1370,7 @@ impl LandingNotes {
         now: u64,
         expires_at: u64,
         req_stale_sha: Option<String>,
-    ) -> Result<(Option<String>, bool), LandError> {
+    ) -> Result<WaiterLease, LandError> {
         let mut map = self.waiters();
         let entry = map.get_mut(landing_id).ok_or(LandError::UnknownWaiter)?;
         let lease = entry
@@ -1333,9 +1386,8 @@ impl LandingNotes {
             ));
         }
         lease.expires_at = expires_at;
-        let effective_stale = lease.stale_sha.clone().or(req_stale_sha);
-        lease.stale_sha = effective_stale.clone();
-        Ok((effective_stale, lease.want_merge))
+        lease.stale_sha = lease.stale_sha.take().or(req_stale_sha);
+        Ok(lease.clone())
     }
 
     fn ack_waiter(
@@ -1367,7 +1419,7 @@ impl LandingNotes {
                 landing_id,
                 recipient,
                 ack_seq.min(entry.committed_seq),
-                existing.want_merge,
+                existing.review.is_some(),
             )
             .map_err(store_error)?;
         }
@@ -1629,7 +1681,7 @@ pub(crate) fn merged_head(
 
 /// Strips any trailing [`UNDELIVERED`] suffix appended when no live session was
 /// registered to receive an earlier message.
-fn base_detail(detail: &str) -> &str {
+pub(crate) fn base_detail(detail: &str) -> &str {
     detail
         .strip_suffix(UNDELIVERED)
         .map_or(detail, |prefix| prefix.strip_suffix("; ").unwrap_or(prefix))
@@ -1838,14 +1890,7 @@ fn timeout_message(row: &LandingRow, waiting: bool) -> String {
         row.url
     );
     if row.merge {
-        let option = match MergeMethod::parse(&row.merge_method) {
-            Some(MergeMethod::Rebase) => "--merge --method rebase",
-            Some(MergeMethod::Merge) => "--merge --method merge",
-            _ => "--merge",
-        };
-        line.push_str(&format!(
-            " If you requested a merge and still have approval, replace `--no-merge` with `{option}`."
-        ));
+        line.push_str(" Check the destination, review the current commit, and confirm permission before requesting a merge.");
     }
     if line.len() > LINE_MAX || ghe_host_for_url(&row.url).is_err() {
         let label = &pr_labels(&row.repo, row.pr)[0];
@@ -1977,6 +2022,16 @@ pub fn message(kind: NotifyKind, state: &LandingState, log: Option<&Path>) -> St
     let phrases = Log::of(log).phrases(&state.repo, pr);
     fit(&labels, &phrases, |label, log| match kind {
         NotifyKind::Failed => failure_line(FailedOn::Watched, label, &check, sha, log),
+        NotifyKind::Rerun => {
+            let result = match base_detail(&state.detail) {
+                RERUN_CONFLICT => {
+                    "Checks passed on retry, but the branch has merge conflicts. Resolve the conflicts and push."
+                }
+                RERUN_PASSED => "Checks passed on retry. Verify the pull request on GitHub.",
+                _ => "Checks failed again. Inspect the latest jobs on GitHub.",
+            };
+            format!("Pull request {label} at commit {sha}. {result} {FAILED_WATCH}")
+        }
         NotifyKind::AdvisoryFailed => format!(
             "Pull request {label} merged, and the check {check} failed after the merge at commit {sha}. {log}"
         ),
@@ -2009,11 +2064,17 @@ fn conflicting_again(state: &LandingState) -> String {
     )
 }
 
+fn review_withdrawn(label: &str) -> String {
+    format!(
+        "Pull request {label} changed its head or base. Vapor withdrew the merge request and kept watching. Check GitHub for a queued merge. Review the current destination and commit before requesting another merge."
+    )
+}
+
 fn merge_failed_line(label: &str, sha: &str, stopped: bool) -> String {
     let then = if stopped {
         "Vapor stopped watching after 24 hours. Run `vapor land --no-merge` to watch again."
     } else {
-        "Vapor keeps watching. Merge it yourself, or tell the person."
+        "Vapor keeps watching. Check the destination, review the current commit, and confirm permission before requesting a merge."
     };
     format!(
         "The checks passed on pull request {label} at commit {sha}, and the merge could not be queued. {then}"
@@ -2161,6 +2222,10 @@ pub(crate) fn plan_inbox(
                         kept = (on == FailedOn::Merged).then_some(at);
                     }
                 }
+                (Some(Line::Rerun { .. }), _, Some(state)) => {
+                    // A conflict can appear or clear while the session is busy.
+                    texts.insert(at, message(NotifyKind::Rerun, state, None));
+                }
                 (Some(Line::MergeFailed { .. }), _, Some(state)) if state.timed_out() => {
                     texts.insert(at, merge_failed_again(state));
                 }
@@ -2266,8 +2331,8 @@ async fn observe(forge: &dyn Forge, url: &str, repo: &str, pr: u64) -> Observati
         let (mut view, reply) = forge.head_and_checks(url, repo, pr).await?;
         if !reply.checks.iter().any(|c| c.bucket.failed()) {
             let again = forge.reviewed_pr_for_url(url, repo, pr).await?;
-            if again.head_sha != view.head_sha {
-                return Err("the head commit moved while its checks were read".to_owned());
+            if again.head_sha != view.head_sha || again.base_ref != view.base_ref {
+                return Err("the head or base changed while checks were read".to_owned());
             }
             view = again;
         }
@@ -2415,6 +2480,7 @@ impl DaemonState {
         for (id, outcome) in db.landing_failed_lines(&row.id).map_err(store_error)? {
             let label = match notice_key(&id).and_then(|(_, key)| Line::parse(key)) {
                 Some(Line::Failed { .. }) => "Check failure message",
+                Some(Line::Rerun { .. }) => "Check rerun message",
                 Some(Line::MergeFailed { .. }) => "Merge failure message",
                 Some(Line::Conflicting { .. }) => "Merge-conflict message",
                 Some(Line::Merged) => "Merge message",
@@ -2505,6 +2571,39 @@ impl DaemonState {
                     )));
                 }
             };
+        // [land.commit] Every new request, including one from an older
+        // client, names this exact destination and commit.
+        let review = if req.merge {
+            if !valid_base_ref(&initial_view.base_ref)
+                || !valid_sha(&initial_view.head_sha)
+                || req
+                    .expected_base
+                    .as_ref()
+                    .is_some_and(|base| *base != initial_view.base_ref)
+                || req
+                    .expected_head_sha
+                    .as_ref()
+                    .is_some_and(|head| *head != initial_view.head_sha)
+            {
+                return Err(LandError::Invalid(
+                    "The pull request does not match the reviewed head and base. Verify both on GitHub.".into()));
+            }
+            let repository = repository_of(&url)?;
+            if db
+                .landing_preference(&host, &repository, &initial_view.base_ref)
+                .map_err(store_error)?
+                .is_some_and(|value| value != "merge")
+            {
+                return Err(LandError::Forbidden(
+                    "The saved preference stops before merge. Change or clear it from your own shell before requesting a merge.".into()));
+            }
+            Some(LandingReview {
+                head: initial_view.head_sha.clone(),
+                base: initial_view.base_ref.clone(),
+            })
+        } else {
+            None
+        };
         // The task may have changed while the forge answered.
         if session_scoped && self.registration_for(writer, req)?.as_ref() != bound {
             return Err(LandError::Forbidden(
@@ -2537,6 +2636,7 @@ impl DaemonState {
             now,
             recipient.clone(),
             before.as_ref(),
+            review.as_ref(),
         ))?;
         if session_scoped
             && req.merge
@@ -2706,6 +2806,11 @@ impl DaemonState {
         let target_sha = explicit_expected.unwrap_or(initial_view.head_sha.as_str());
         let pre_head = pre_head.as_deref();
         let parsed_current = serde_json::from_str::<LandingState>(&row.state_json).ok();
+        // A retarget can leave a passing result for this very same commit.
+        let stale_poll = parsed_current
+            .as_ref()
+            .filter(|state| state.base_ref != initial_view.base_ref)
+            .map(|state| state.observations);
         let mut effective_watched_sha = target_sha.to_owned();
         let stale_sha = if created {
             explicit_expected
@@ -2802,9 +2907,13 @@ impl DaemonState {
             WaiterLease {
                 owner: writer.clone(),
                 recipient,
-                want_merge: req.merge,
+                review: req.merge.then_some(LandingReview {
+                    head: initial_view.head_sha,
+                    base: initial_view.base_ref,
+                }),
                 expires_at,
                 stale_sha: stale_sha.clone(),
+                stale_poll,
             },
         );
         notes.wake.notify_one();
@@ -2837,7 +2946,8 @@ impl DaemonState {
         db: &VaporStore,
         id: &str,
         stale_sha: Option<&str>,
-        want_merge: bool,
+        stale_poll: Option<u64>,
+        review: Option<&LandingReview>,
     ) -> Result<(Option<(i32, String)>, LandingRecord), LandError> {
         let row = db
             .landing(id)
@@ -2907,16 +3017,29 @@ impl DaemonState {
             return Ok((Some((1, summary)), record));
         }
 
+        // Revocation or a different approval ends this particular request,
+        // even when the pull request moved back to its original branch.
+        let want_merge = review.is_some();
+        if want_merge && (!row.merge || row.review.as_ref() != review) {
+            return Ok((
+                Some((
+                    1,
+                    format!(
+                        "The merge approval for {repo}#{pr} changed. Review the current destination and head before requesting another merge."
+                    ),
+                )),
+                record,
+            ));
+        }
         // Wait until the daemon has polled at least once on a non-stale commit.
-        if state.head_sha.is_empty() || stale_sha.is_some_and(|old| state.head_sha == old) {
+        if state.head_sha.is_empty()
+            || stale_sha.is_some_and(|old| state.head_sha == old)
+            || stale_poll == Some(state.observations)
+        {
             return Ok((None, record));
         }
 
-        let rerun = if want_merge {
-            "vapor land --wait"
-        } else {
-            "vapor land --no-merge --wait"
-        };
+        let rerun = format!("vapor land --no-merge --wait {}", row.url);
 
         if state.phase == LandingPhase::Failed {
             let check_name = state
@@ -2965,7 +3088,7 @@ impl DaemonState {
                 RERUN_PENDING => summary.push_str(
                     "\nChecks are running again. Vapor waits for a new commit.",
                 ),
-                RERUN_PASSED => summary.push_str(&format!(
+                RERUN_PASSED | RERUN_CONFLICT => summary.push_str(&format!(
                     "\nThe {core_detail}. Vapor keeps the landing marked as failed until you push a new commit."
                 )),
                 RERUN_INCOMPLETE => summary.push_str(
@@ -3011,24 +3134,12 @@ impl DaemonState {
 
         if state.phase == LandingPhase::Checking && state.required_ready {
             match core_detail {
-                "checks passed" if !row.merge => {
-                    return Ok((
-                        Some((
-                            1,
-                            format!(
-                                "Required checks passed on {repo}#{pr} ({sha}), and this landing is watch only so Vapor queued no merge. Run `vapor land --merge {} --wait` to merge it.",
-                                row.url
-                            ),
-                        )),
-                        record,
-                    ));
-                }
                 "draft" => {
                     return Ok((
                         Some((
                             1,
                             format!(
-                                "Required checks passed on {repo}#{pr} ({sha}), and Vapor skips merging while the pull request is a draft. Mark it ready and run `vapor land --wait`, or use `vapor land --no-merge --wait`."
+                                "Required checks passed on {repo}#{pr} ({sha}), and Vapor skips merging while the pull request is a draft. Run `{rerun}` to wait for checks alone."
                             ),
                         )),
                         record,
@@ -3068,8 +3179,7 @@ impl DaemonState {
         &self,
         db: &VaporStore,
         id: &str,
-        stale_sha: Option<&str>,
-        want_merge: bool,
+        lease: &WaiterLease,
     ) -> Result<(Option<(i32, String)>, u64, LandingRecord), LandError> {
         let notes = self.landing_notes();
         for _ in 0..8 {
@@ -3078,7 +3188,13 @@ impl DaemonState {
                 tokio::task::yield_now().await;
                 continue;
             }
-            let (outcome, record) = self.evaluate_wait(db, id, stale_sha, want_merge)?;
+            let (outcome, record) = self.evaluate_wait(
+                db,
+                id,
+                lease.stale_sha.as_deref(),
+                lease.stale_poll,
+                lease.review.as_ref(),
+            )?;
             let (seq2, committing2) = notes.read_seq(id);
             if !committing2 && seq1 == seq2 {
                 return Ok((outcome, seq1, record));
@@ -3086,7 +3202,13 @@ impl DaemonState {
             tokio::task::yield_now().await;
         }
         let (seq, _) = notes.read_seq(id);
-        let (outcome, record) = self.evaluate_wait(db, id, stale_sha, want_merge)?;
+        let (outcome, record) = self.evaluate_wait(
+            db,
+            id,
+            lease.stale_sha.as_deref(),
+            lease.stale_poll,
+            lease.review.as_ref(),
+        )?;
         Ok((outcome, seq, record))
     }
 
@@ -3130,12 +3252,11 @@ impl DaemonState {
         let mut rx = notes.subscribe_changed();
         let _ = *rx.borrow_and_update();
         let expires_at = now.saturating_add(WAITER_LEASE_SECS);
-        let (mut stale_sha, want_merge) =
+        let mut lease =
             notes.renew_waiter(id, &req.waiter_id, writer, now, expires_at, req.stale_sha)?;
 
-        let (outcome, observed_seq, record) = self
-            .evaluate_wait_linearizable(&db, id, stale_sha.as_deref(), want_merge)
-            .await?;
+        let (outcome, observed_seq, record) =
+            self.evaluate_wait_linearizable(&db, id, &lease).await?;
         if let Some((exit_code, summary)) = outcome {
             return Ok(LandingWaitResponse {
                 done: true,
@@ -3172,18 +3293,9 @@ impl DaemonState {
             }
             let now = notes.now_secs();
             let expires_at = now.saturating_add(WAITER_LEASE_SECS);
-            let (renewed_stale, want_merge) = notes.renew_waiter(
-                id,
-                &req.waiter_id,
-                writer,
-                now,
-                expires_at,
-                stale_sha.clone(),
-            )?;
-            stale_sha = renewed_stale;
-            let (outcome, observed_seq, record) = self
-                .evaluate_wait_linearizable(&db, id, stale_sha.as_deref(), want_merge)
-                .await?;
+            lease = notes.renew_waiter(id, &req.waiter_id, writer, now, expires_at, None)?;
+            let (outcome, observed_seq, record) =
+                self.evaluate_wait_linearizable(&db, id, &lease).await?;
             latest = record;
             latest_seq = observed_seq;
             if let Some((exit_code, summary)) = outcome {
@@ -3460,11 +3572,19 @@ impl DaemonState {
             match effect {
                 Effect::QueueMerge { sha } => {
                     let db = self.vapor_store().map_err(|e| e.to_string())?;
-                    if !db.landing_begin_merge(&row.id, &sha)? {
+                    let base = row.review.as_ref().map(|r| r.base.as_str());
+                    if !db.landing_begin_merge(&row.id, &sha, base)? {
                         return Err("The merge request was withdrawn during the check.".into());
                     }
                     match forge
-                        .queue_merge_for_url(&row.url, &row.repo, row.pr, &sha, state.merge_method)
+                        .queue_merge_for_url(
+                            &row.url,
+                            &row.repo,
+                            row.pr,
+                            &sha,
+                            state.merge_method,
+                            base,
+                        )
                         .await
                     {
                         Ok(event) => {
@@ -3643,6 +3763,36 @@ impl DaemonState {
         let Some(mut row) = db.landing(id)? else {
             return Ok(());
         };
+        if due.review != row.review && row.cancel_requested.is_none() {
+            // A registration during this read scheduled another poll. Never
+            // use a stale observation to revoke or exercise its new approval.
+            return Ok(());
+        }
+        // [land.commit] A new head or destination needs a fresh request.
+        // Persist the withdrawal before notifying or attempting a recall.
+        if let Observation::Poll { pr, .. } = &seen
+            && pr.state == PrState::Open
+            && row.merge
+            && row.cancel_requested.is_none()
+            && let Some(review) = &row.review
+            && (review.head != pr.head_sha || review.base != pr.base_ref)
+        {
+            if !db.landing_revoke_review(id, review, now)? {
+                return Ok(());
+            }
+            row.merge = false;
+            let (row, readers) = self
+                .landing_with_readers(db, id)?
+                .ok_or("The watch ended.")?;
+            let key = format!("landing-recall/{id}/review-{}", row.withdrawals);
+            let message = review_withdrawn(&pr_labels(&row.repo, row.pr)[0]);
+            self.message_landing(&row, &key, &message, &readers)?;
+            notes.bump_changed();
+            if row.merge_sha.is_some() {
+                // A due watch with merging disabled goes through recall first.
+                return Ok(());
+            }
+        }
         // Invalidate ownership before any subsequent effect or publication.
         // An unavailable poll gives no evidence either way.
         if let Observation::Poll { pr, .. } = &seen
@@ -3912,8 +4062,99 @@ pub(crate) fn routes() -> axum::Router<DaemonState> {
     axum::Router::new()
         .route("/v1/landings", get(list).post(register))
         .route("/v1/landings/wait", post(register_wait))
+        .route("/v1/landings/preference", post(preference))
+        // A distinct path keeps older daemons from ignoring the reviewed head and base.
+        .route("/v1/landings/reviewed", post(register))
+        .route("/v1/landings/reviewed-wait", post(register_wait))
         .route("/v1/landings/{id}", delete(cancel))
         .route("/v1/landings/{id}/wait", post(wait_poll))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PreferenceRequest {
+    url: String,
+    base: Option<String>,
+    preference: Option<String>,
+}
+
+/// Caller supplies a canonical PR URL from the forge parser.
+fn repository_of(url: &str) -> Result<String, LandError> {
+    url.rsplit_once("/pull/")
+        .and_then(|(repo, _)| landing_repository_url(repo))
+        .ok_or_else(|| LandError::Invalid("Use the full GitHub URL.".into()))
+}
+
+/// The person names the repository and base explicitly to write. A session
+/// can look up that pair or ask the forge for the live destination of a PR.
+async fn preference(
+    State(state): State<DaemonState>,
+    axum::Extension(writer): axum::Extension<Writer>,
+    headers: axum::http::HeaderMap,
+    peer: crate::prompt_history::Origin,
+    Json(req): Json<PreferenceRequest>,
+) -> Result<Json<Value>, Refused> {
+    let bad = || {
+        refused(LandError::Invalid(
+            "Name one pull request URL or a repository URL and exact base branch.".into(),
+        ))
+    };
+    if req.preference.is_some() {
+        let peer = peer.map(|p| p.0.0.named_by(&headers));
+        if writer != Writer::Person || crate::connections::not_from_a_session(&state, peer).is_err()
+        {
+            return Err(refused(LandError::Forbidden(
+                "Set landing preferences from your own shell outside a session.".into(),
+            )));
+        }
+    }
+    state.landing_writer(&writer).map_err(refused)?;
+    let (url, base, head) = match req.base {
+        Some(base) if valid_base_ref(&base) => (
+            landing_repository_url(&req.url).ok_or_else(bad)?,
+            base,
+            None,
+        ),
+        None if req.preference.is_none() => {
+            let target =
+                vapor_core::forge::parse_change_request_url(&req.url, None).map_err(|_| bad())?;
+            let url = repository_of(&target.url).map_err(refused)?;
+            let forge = state.landing_notes().forge();
+            let view = tokio::time::timeout(
+                Duration::from_secs(REGISTER_SECS),
+                forge.pr_for_url(&target.url, &target.repo, target.number),
+            )
+            .await
+            .map_err(|_| refused(LandError::Forge("GitHub took too long to answer.".into())))?
+            .map_err(|reason| refused(LandError::Forge(brief(&reason))))?;
+            if !valid_base_ref(&view.base_ref) || !valid_sha(&view.head_sha) {
+                return Err(refused(LandError::Forge(
+                    "GitHub did not identify the head and base.".into(),
+                )));
+            }
+            (url, view.base_ref, Some(view.head_sha))
+        }
+        _ => return Err(bad()),
+    };
+    let db = state.landing_store().map_err(refused)?;
+    let host = &state.host_id().0;
+    if let Some(setting) = req.preference.as_deref() {
+        if setting != "clear" && !LANDING_PREFERENCES.contains(&setting) {
+            return Err(refused(LandError::Invalid(
+                "Unknown landing preference.".into(),
+            )));
+        }
+        db.set_landing_preference(host, &url, &base, (setting != "clear").then_some(setting))
+            .map_err(store_error)
+            .map_err(refused)?;
+    }
+    let preference = db
+        .landing_preference(host, &url, &base)
+        .map_err(store_error)
+        .map_err(refused)?;
+    Ok(Json(
+        serde_json::json!({"url":url,"base":base,"head":head,"preference":preference}),
+    ))
 }
 
 /// `POST /v1/landings/wait`: register or join a landing for a synchronous
@@ -4925,6 +5166,7 @@ mod tests {
             match kind {
                 NotifyKind::Merged => news(line),
                 NotifyKind::Failed
+                | NotifyKind::Rerun
                 | NotifyKind::AdvisoryFailed
                 | NotifyKind::NoChecks
                 | NotifyKind::MergeFailed
@@ -5031,14 +5273,16 @@ mod tests {
                 "landing-queue" => vec![work(format!(
                     "Pull request owner/name#84 may still merge. {MERGE_QUEUE_WARNING}"
                 ))],
-                "landing-recall" => vec![work(
-                    "Pull request owner/name#84 may still merge. Vapor could not confirm cancellation after 120 attempts.".into(),
-                )],
+                "landing-recall" => vec![
+                    work(review_withdrawn("owner/name#84")),
+                    work("Pull request owner/name#84 may still merge. Vapor could not confirm cancellation after 120 attempts.".into()),
+                ],
                 MESSAGE_SOURCE => {
                     let failed = message(NotifyKind::Failed, &state, None);
                     let again = |on| work(failure_again(&failed, &state, on).unwrap());
                     vec![
                         landing(NotifyKind::Failed),
+                        landing(NotifyKind::Rerun),
                         landing(NotifyKind::Merged),
                         landing(NotifyKind::AdvisoryFailed),
                         landing(NotifyKind::NoChecks),
@@ -5101,6 +5345,7 @@ mod tests {
         for (id, repo, pr, at) in [("l-a", "o/a", 1, 100), ("l-b", "o/b", 2, 101)] {
             let mut state = LandingState::new(repo, pr, "", true, 0);
             let merged = PrView {
+                base_ref: "main".into(),
                 state: PrState::Merged,
                 draft: false,
                 merge_commit: None,
@@ -5280,6 +5525,8 @@ mod tests {
             "The checks passed on pull request vaportown/vapor#84 at commit 358e171, and the merge could not be queued. Vapor stopped watching after 24 hours. Run `vapor land --no-merge` to watch again."
         );
 
+        let line = merge_failed_line("org/repo#1", "aaaaaaa", false);
+        assert!(line.contains("review") && !line.contains("Merge it yourself"));
         // The longest of everything still fits, and gives up the path, then the
         // repository, as a stored line does.
         state.failed_check.as_mut().unwrap().name = "c".repeat(200);
@@ -5317,6 +5564,7 @@ mod tests {
         let mut sent = Vec::new();
         for (at, merged) in [(10, false), (20, false), (30, true)] {
             let pr = PrView {
+                base_ref: "main".into(),
                 state: if merged {
                     PrState::Merged
                 } else {
@@ -5456,6 +5704,7 @@ mod tests {
                 review: None,
                 checks_sha: None,
                 pr: PrView {
+                    base_ref: "main".into(),
                     state: PrState::Open,
                     draft: false,
                     merge_commit: None,
@@ -5662,6 +5911,252 @@ mod tests {
         }
     }
 
+    // [land.commit]
+    #[tokio::test]
+    async fn saved_preferences_require_a_person_and_never_start_a_merge() {
+        let h = WaitHarness::new().await;
+        let (_, token) = h.adopt_session("original").await;
+        let path = "/v1/landings/preference";
+        let target = serde_json::json!({"url":"https://github.com/O/R", "base":"main"});
+        let mut set = target.clone();
+        set["preference"] = "merge".into();
+        assert_eq!(
+            h.http("POST", path, Some(&token), Some(set.clone()))
+                .await
+                .0,
+            403
+        );
+        assert_eq!(
+            h.http("POST", path, Some(WAIT_TOKEN), Some(set.clone()))
+                .await
+                .0,
+            200
+        );
+        let (status, result) = h
+            .http("POST", path, Some(&token), Some(target.clone()))
+            .await;
+        assert_eq!(status, 200, "{result}");
+        assert_eq!(result["preference"], "merge");
+        let read = serde_json::json!({"url":"https://github.com/o/r/pull/7"});
+        let (status, result) = h.http("POST", path, Some(&token), Some(read.clone())).await;
+        assert_eq!(status, 200, "{result}");
+        assert_eq!(result["base"], "main");
+        assert_eq!(result["head"], HEAD);
+        assert_eq!(result["preference"], "merge");
+        let mut spoofed = read;
+        spoofed["preference"] = "draft".into();
+        assert_eq!(
+            h.http("POST", path, Some(WAIT_TOKEN), Some(spoofed))
+                .await
+                .0,
+            400
+        );
+        let watch = serde_json::json!({"repo":"o/r","pr":7,"url":""});
+        let (_, watched) = h
+            .http("POST", "/v1/landings", Some(&token), Some(watch))
+            .await;
+        assert_eq!(watched["landing"]["merge"], false, "{watched}");
+        set["preference"] = "draft".into();
+        assert_eq!(
+            h.http("POST", path, Some(WAIT_TOKEN), Some(set.clone()))
+                .await
+                .0,
+            200
+        );
+        let upgrade =
+            serde_json::json!({"repo":"o/r","pr":7,"url":"","merge":true,"upgrade_merge":true});
+        let (status, reply) = h
+            .http(
+                "POST",
+                "/v1/landings/reviewed-wait",
+                Some(&token),
+                Some(upgrade),
+            )
+            .await;
+        assert_eq!(status, 403, "{reply}");
+        let unbound = serde_json::json!({"repo":"o/r","pr":8,"url":"","merge":true});
+        let (status, reply) = h
+            .http("POST", "/v1/landings/wait", Some(WAIT_TOKEN), Some(unbound))
+            .await;
+        assert_eq!(status, 403, "{reply}");
+        set["preference"] = "clear".into();
+        assert_eq!(
+            h.http("POST", path, Some(&token), Some(set.clone()))
+                .await
+                .0,
+            403
+        );
+        assert_eq!(
+            h.http("POST", path, Some(WAIT_TOKEN), Some(set)).await.0,
+            200
+        );
+        assert_eq!(
+            h.http("POST", path, Some(&token), Some(target)).await.1["preference"],
+            Value::Null
+        );
+    }
+
+    // [land.commit]
+    #[tokio::test]
+    async fn a_retargeted_waiter_ignores_a_stale_pass_on_the_same_head() {
+        let h = WaitHarness::new().await;
+        let request = serde_json::json!({"repo":"o/r","pr":7,"url":"","merge":false});
+        let path = "/v1/landings/wait";
+        let (_, first) = h
+            .http("POST", path, Some(WAIT_TOKEN), Some(request.clone()))
+            .await;
+        let id = first["landing"]["id"].as_str().unwrap();
+        let now = h
+            .state
+            .landing_store()
+            .unwrap()
+            .landing(id)
+            .unwrap()
+            .unwrap()
+            .created;
+        h.forge.update(|f| f.checks[0].bucket = Bucket::Pass);
+        h.state.landing_tick(now + 1).await.unwrap();
+        h.forge.update(|f| f.pr.base_ref = "release".into());
+        let (_, next) = h.http("POST", path, Some(WAIT_TOKEN), Some(request)).await;
+        let poll = serde_json::json!({"waiter_id":next["waiter_id"], "timeout_ms":0});
+        let path = format!("/v1/landings/{id}/wait");
+        let (_, stale) = h
+            .http("POST", &path, Some(WAIT_TOKEN), Some(poll.clone()))
+            .await;
+        assert_eq!(stale["done"], false, "{stale}");
+        h.state.landing_tick(now + 2).await.unwrap();
+        let (_, current) = h.http("POST", &path, Some(WAIT_TOKEN), Some(poll)).await;
+        assert_eq!(current["done"], true, "{current}");
+        assert_eq!(current["exit_code"], 0);
+    }
+
+    // [land.commit]
+    #[tokio::test]
+    async fn a_merge_without_an_upgrade_flag_drops_permission_on_retargeting() {
+        let h = WaitHarness::new().await;
+        let (_, token) = h.adopt_session("original").await;
+        let mut merge = serde_json::json!({"repo":"o/r","pr":7,"url":"","merge":true});
+        let (status, result) = h
+            .http("POST", "/v1/landings", Some(&token), Some(merge.clone()))
+            .await;
+        assert_eq!(status, 200, "{result}");
+        let db = h.state.landing_store().unwrap();
+        let id = result["landing"]["id"].as_str().unwrap();
+        let now = db.landing(id).unwrap().unwrap().created;
+        h.forge.update(|f| f.checks[0].bucket = Bucket::Fail);
+        h.state.landing_tick(now + 1).await.unwrap();
+        assert_eq!(db.landing(id).unwrap().unwrap().phase, "failed");
+        h.forge.update(|f| {
+            f.pr.base_ref = "release".into();
+            f.checks[0].name = "publish".into();
+            f.required = vec!["publish".into()];
+            f.checks[0].bucket = Bucket::Pass;
+        });
+        h.state.landing_tick(now + 61).await.unwrap();
+        let row = db.landing(id).unwrap().unwrap();
+        assert!(!row.merge);
+        assert_eq!(row.phase, "checking");
+        assert!(h.forge.0.lock().unwrap().merges.is_empty());
+        merge["upgrade_merge"] = true.into();
+        let (status, result) = h
+            .http("POST", "/v1/landings", Some(&token), Some(merge))
+            .await;
+        assert_eq!(status, 200, "{result}");
+        h.state.landing_tick(now + 62).await.unwrap();
+        assert_eq!(h.forge.0.lock().unwrap().merges.len(), 1);
+    }
+
+    // [land.commit] A -> B -> A on one commit can revoke a merge or
+    // produce a fresh passing result on the same branch as the stale one.
+    #[tokio::test]
+    async fn a_waiter_accepts_a_fresh_poll_when_the_base_moves_back() {
+        for merge in [false, true] {
+            let h = WaitHarness::new().await;
+            let (_, token) = h.adopt_session("original").await;
+            let t0 = DaemonState::now_secs();
+            let watch = serde_json::json!({"repo":"o/r","pr":7,"url":"","merge":false});
+            h.forge.update(|f| f.checks[0].bucket = Bucket::Pass);
+            let (status, registered) = h
+                .http("POST", "/v1/landings", Some(&token), Some(watch.clone()))
+                .await;
+            assert_eq!(status, 200, "{registered}");
+            let id = registered["landing"]["id"].as_str().unwrap();
+            h.state.landing_tick(t0 + 1).await.unwrap();
+            h.forge.update(|f| f.pr.base_ref = "release".into());
+            let mut request = watch;
+            request["merge"] = merge.into();
+            request["upgrade_merge"] = merge.into();
+            let (status, joined) = h
+                .http("POST", "/v1/landings/wait", Some(&token), Some(request))
+                .await;
+            assert_eq!(status, 200, "{joined}");
+            let path = format!("/v1/landings/{id}/wait");
+            let wait = || {
+                h.http(
+                    "POST",
+                    &path,
+                    Some(&token),
+                    Some(serde_json::json!({
+                        "waiter_id": joined["waiter_id"], "timeout_ms": 0
+                    })),
+                )
+            };
+            let (_, pending) = wait().await;
+            assert_eq!(pending["done"], false, "{pending}");
+            h.forge.update(|f| f.pr.base_ref = "main".into());
+            h.state.landing_tick(t0 + 2).await.unwrap();
+            let (_, done) = wait().await;
+            assert_eq!(done["done"], true, "{done}");
+            assert_eq!(done["exit_code"], i32::from(merge), "{done}");
+            assert!(h.forge.0.lock().unwrap().merges.is_empty());
+        }
+    }
+
+    // [land.commit]
+    #[tokio::test]
+    async fn an_explicit_merge_never_follows_a_push_or_changed_destination() {
+        for retargeted in [false, true] {
+            let h = WaitHarness::new().await;
+            let (_, token) = h.adopt_session("original").await;
+            let path = "/v1/landings/reviewed";
+            let mut merge = serde_json::json!({"repo":"o/r","pr":7,"url":"",
+                "merge":true,"upgrade_merge":true,"expected_head_sha":HEAD,"expected_base":"main"});
+            let (status, result) = h
+                .http("POST", path, Some(&token), Some(merge.clone()))
+                .await;
+            assert_eq!(status, 200, "{result}");
+            let db = h.state.landing_store().unwrap();
+            let id = result["landing"]["id"].as_str().unwrap();
+            let now = db.landing(id).unwrap().unwrap().created;
+            h.forge.update(|f| {
+                if retargeted {
+                    f.pr.base_ref = "release".into();
+                } else {
+                    f.pr.head_sha = SHA_NEXT.into();
+                }
+                f.checks[0].bucket = Bucket::Pass;
+            });
+            h.state.landing_tick(now + 1).await.unwrap();
+            assert!(h.forge.0.lock().unwrap().merges.is_empty());
+            assert!(!db.landing(id).unwrap().unwrap().merge);
+            assert_eq!(
+                h.http("POST", path, Some(&token), Some(merge.clone()))
+                    .await
+                    .0,
+                400
+            );
+            if retargeted {
+                merge["expected_base"] = "release".into();
+            } else {
+                merge["expected_head_sha"] = SHA_NEXT.into();
+            }
+            let (status, result) = h.http("POST", path, Some(&token), Some(merge)).await;
+            assert_eq!(status, 200, "{result}");
+            h.state.landing_tick(now + 2).await.unwrap();
+            assert_eq!(h.forge.0.lock().unwrap().merges.len(), 1);
+        }
+    }
+
     #[tokio::test]
     async fn a_reset_during_registration_keeps_the_watch_without_reviving_its_recipient() {
         let h = WaitHarness::new().await;
@@ -5789,7 +6284,7 @@ mod tests {
         let db = h.state.landing_store().unwrap();
         let (checks_only, _) = h
             .state
-            .evaluate_wait(&db, &started.landing.id, None, false)
+            .evaluate_wait(&db, &started.landing.id, None, None, None)
             .unwrap();
         assert!(matches!(checks_only, Some((0, _))));
 
@@ -6465,7 +6960,7 @@ mod tests {
         );
         assert!(summary.contains("Saved log tail: "), "{summary}");
         assert!(
-            summary.contains("run `vapor land --no-merge --wait` again."),
+            summary.contains("run `vapor land --no-merge --wait https://github.com/vaportown/vapor/pull/84` again."),
             "{summary}"
         );
         let log_file = h
@@ -7574,7 +8069,7 @@ mod tests {
         h.state.landing_tick(step_at + 21).await.unwrap();
         let (outcome, _) = h
             .state
-            .evaluate_wait(&db, &landing_id, None, false)
+            .evaluate_wait(&db, &landing_id, None, None, None)
             .unwrap();
         let (code, summary) = outcome.unwrap();
         assert_eq!(code, 1);
@@ -7598,7 +8093,7 @@ mod tests {
         h.state.landing_tick(step_at + 42).await.unwrap();
         let (outcome, _) = h
             .state
-            .evaluate_wait(&db, &landing_id, None, false)
+            .evaluate_wait(&db, &landing_id, None, None, None)
             .unwrap();
         let (code, summary) = outcome.unwrap();
         assert_eq!(code, 1);

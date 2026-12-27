@@ -42,6 +42,16 @@ public enum PopoverSizePreset: String, CaseIterable, Sendable {
 public final class VaporPopoverController: NSViewController {
     var onRequestSetup: (() -> Void)?
     weak var updates: SPUStandardUpdaterController?
+    weak var pendingUpdate: IdleUpdate?
+
+    private var automaticUpdates: Bool {
+        guard let updater = updates?.updater else { return false }
+        return updater.automaticallyChecksForUpdates && updater.automaticallyDownloadsUpdates
+    }
+
+    var readyForUpdate: Bool {
+        automaticUpdates && !isOpen && !isTerminalRunning && !changingWake
+    }
     public var onRequestOpenInRex: (() -> Void)?
     public var onRequestShow: (() -> Void)?
     public var onRequestClose: (() -> Void)?
@@ -428,7 +438,7 @@ public final class VaporPopoverController: NSViewController {
 
     @objc private func toggleUpdates() {
         guard let updater = updates?.updater else { return }
-        let enable = !updater.automaticallyChecksForUpdates
+        let enable = !automaticUpdates
         updater.automaticallyChecksForUpdates = enable
         updater.automaticallyDownloadsUpdates = enable
     }
@@ -509,13 +519,18 @@ public final class VaporPopoverController: NSViewController {
         menu.addItem(notifSettings)
         if let updates {
             menu.addItem(.separator())
-            let check = NSMenuItem(title: "Check for updates…",
-                                   action: #selector(SPUStandardUpdaterController.checkForUpdates(_:)), keyEquivalent: "")
-            check.target = updates
-            menu.addItem(check)
+            if let version = pendingUpdate?.version {
+                let when = automaticUpdates ? "when idle" : "on quit"
+                menu.addItem(NSMenuItem(title: "Vapor \(version) will install \(when)", action: nil, keyEquivalent: ""))
+            } else {
+                let check = NSMenuItem(title: "Check for updates…",
+                                       action: #selector(SPUStandardUpdaterController.checkForUpdates(_:)), keyEquivalent: "")
+                check.target = updates
+                menu.addItem(check)
+            }
             let automatic = NSMenuItem(title: "Automatic updates", action: #selector(toggleUpdates), keyEquivalent: "")
             automatic.target = self
-            automatic.state = updates.updater.automaticallyChecksForUpdates ? .on : .off
+            automatic.state = automaticUpdates ? .on : .off
             menu.addItem(automatic)
         }
 

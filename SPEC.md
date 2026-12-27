@@ -27,8 +27,8 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 
 ## Prompt
 
-- Enter uses the client, model, effort, and login shown above the prompt and the folder shown below it. A draft keeps its model when usage or sign-in changes. If the login you picked disappears, Enter keeps the draft. Vapor never chooses a model from the words in the prompt. Running `vapor` in a project sets the folder only for an empty prompt. `[prompt.choice]`
-- One Enter starts one session in the background, even if the reply is lost. The next prompt keeps the folder and restores the default model and effort, and Up on an empty prompt brings earlier ones back. `[prompt.start]`
+- Enter uses the client, model, effort, and login shown above the prompt and the folder shown below it. A draft keeps its model when usage or sign-in changes. If the login you picked disappears, Enter keeps the draft. Vapor never chooses a model from the words in the prompt. In a fresh prompt, Vapor can match a trusted checkout by name or by earlier prompts and tracked file names. Esc restores the previous folder. A folder you choose wins. `[prompt.choice]`
+- One Enter starts one session in the background, even if the reply is lost. Vapor checks an automatic choice again before launch. The next prompt keeps the folder and restores the default model and effort, and Up on an empty prompt brings earlier ones back. `[prompt.start]`
 - Tab opens a list of every client, model, and effort level, with what the login for each client has left. Shift+Tab cycles through the available levels, persistent, and Ultra. Ultra goes with xhigh and max. Picking persistent turns Ultra off. Search OpenRouter opens a separate search field. Searching for `effort:high` or `persistent` filters models by capability. Choosing a result returns to the unsent prompt with that model selected. Enter on a model that is used up starts nothing and says when it returns. `[prompt.models]`
 - A known name after `@` selects a client, model, effort, or folder, and a file stays in the prompt as its path. With `@mission`, your text becomes the brief of a new mission. A command after `/` at the start does what its key does. Any other word is sent as you typed it. `[prompt.names]`
 - On a Mac with macOS 26 or later, F2 writes what you say into the prompt or into an answer. A recognizer on the Mac does the work, and Vapor neither stores nor sends the sound. Enter starts nothing from words that the recognizer never confirmed, and the microphone closes when you leave the pane. `[prompt.voice]`
@@ -94,7 +94,7 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 - When no eligible login has room, the session waits until one does, and names the login that is back first and the time. It also waits if its own login has room again within ten minutes. With switching off, it waits for its own login. Claude Code can go on with paid credits at a full login. Vapor stops that turn once no tool runs, and after that, only what you send or choose yourself uses credits. `[limit.wait]`
 - Vapor stops the old client only after the new one is ready and the limit is confirmed again. If you type a draft in the meantime, Vapor cancels the switch and keeps the draft in the original session. `[limit.safe]`
 - Output from an agent can't crash the terminal reader or make it read outside its memory. `[terminal.safe]`
-- `vapor land` merges a pull request only at the commit whose checks passed. `[land.commit]`
+- `vapor land` watches checks by default. An explicit merge request follows the destination repository, base branch, and head commit you approved. A change of head or base requires a new request. A saved stopping point can block a session’s merge request. `[land.commit]`
 - The installer checks the release checksum over HTTPS, `vapor update` verifies the signed manifest, and both refuse known withdrawals. `[update.signed]`
 
 ## Before a job

@@ -250,6 +250,7 @@ impl Forge {
 
     fn view(&self) -> PrView {
         PrView {
+            base_ref: "main".into(),
             state: self.state,
             draft: self.draft,
             merge_commit: None,
@@ -538,6 +539,10 @@ pub fn run_landing_seed(seed: u64, faults: LandingFaults) -> LandingReport {
                         NotifyKind::Failed | NotifyKind::AdvisoryFailed => {
                             assert!(truth_fails, "seed {seed}")
                         }
+                        NotifyKind::Rerun => {
+                            assert_eq!(state.phase, LandingPhase::Failed, "seed {seed}");
+                            assert!(!state.required_ready, "seed {seed}");
+                        }
                         NotifyKind::NoChecks => assert!(truth.is_empty(), "seed {seed}"),
                         NotifyKind::MergeFailed | NotifyKind::Conflicting => {}
                     }
@@ -668,7 +673,8 @@ pub fn run_landing_seed(seed: u64, faults: LandingFaults) -> LandingReport {
         || state.timed_out();
     if state.notified(&head_failure) && true_at_end {
         assert!(
-            report.typed.contains(&head_failure),
+            report.typed.contains(&head_failure) || report.typed.iter().any(|key|
+                matches!(Line::parse(key), Some(Line::Rerun {sha}) if sha == state.head_sha)),
             "seed {seed}: {head_failure} never typed: {:?}",
             report.typed
         );
@@ -723,6 +729,10 @@ fn ask_for_line(
                         stored.phase,
                         stored.head_sha
                     ),
+                    Some(Line::Rerun { sha }) => {
+                        assert_eq!(stored.phase, LandingPhase::Failed, "seed {seed}");
+                        assert_eq!(stored.head_sha, sha, "seed {seed}");
+                    }
                     Some(Line::Merged | Line::AdvisoryFailed) => {
                         assert_eq!(forge, PrState::Merged, "seed {seed}: {key} typed unmerged");
                     }
@@ -748,6 +758,7 @@ fn ask_for_line(
 fn pushing_b_then_restoring_a_cannot_merge_a_on_bs_checks() {
     let mut state = LandingState::new("o/r", 84, "https://github.com/o/r/pull/84", true, 0);
     let mut head = PrView {
+        base_ref: "main".into(),
         state: PrState::Open,
         draft: false,
         merge_commit: None,
@@ -790,6 +801,7 @@ fn pushing_b_then_restoring_a_cannot_merge_a_on_bs_checks() {
 fn a_persons_replacement_auto_merge_survives_cancellation() {
     let mut state = LandingState::new("o/r", 84, "https://github.com/o/r/pull/84", true, 0);
     let mut pr = PrView {
+        base_ref: "main".into(),
         state: PrState::Open,
         draft: false,
         merge_commit: None,
