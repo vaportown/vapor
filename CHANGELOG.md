@@ -2,6 +2,10 @@
 
 The [release page](https://github.com/vaportown/vapor/releases) describes the versions before 0.8.0.
 
+## 0.8.13 (prerelease)
+
+- **Watch a schedule or GitHub Actions run across harness switches.** Run `vapor monitor add --every 10m --max-checks 24 --until 12h --label "Beta review" "Check build status."` or `vapor monitor add --github-run <url> "Proceed after the build."` inside a session. `vapord` stores the monitor, wakes the same session after login switches, cross-client harness switches, wrapper upgrades, or daemon restarts, and stops when you run `vapor monitor done <id>`.
+
 ## 0.8.12 (prerelease)
 
 - **Check a fix against the case that failed.** Run `vapor field checks` in a project with a catalog. Inspect the example, its control, and the command. Replay the named cases and use `--review` to compare revisions before writing a pull request.
