@@ -329,9 +329,9 @@ pub(crate) fn new_key() -> String {
     format!("{:016x}{:016x}", random(), random())
 }
 
-/// Some login is set up. Until then the part below says how to add one.
+/// A connection can be the only way to start on this machine.
 fn ready(home: &Home) -> bool {
-    !home.models.is_empty()
+    !home.models.is_empty() || picker::has_connections(home)
 }
 
 pub(crate) fn is_enter(tap: &Tap) -> bool {
@@ -341,7 +341,7 @@ pub(crate) fn is_enter(tap: &Tap) -> bool {
 /// `Codex Sol max`, or `Mission`.
 fn named(choice: &Choice) -> String {
     match choice.target {
-        Target::Mission => names::words(choice),
+        Target::Mission | Target::Connection(_) => names::words(choice),
         Target::Model(family) => format!("{} {}", family.client().name(), names::words(choice)),
     }
 }
@@ -676,6 +676,12 @@ impl Prompt {
             Command::Mission => self.pick.take(&Word::Target(Target::Mission), home),
             Command::Voice => self.voice.speak(&self.field),
             Command::Editor => return Did::And(Then::Edit(self.field.text().into())),
+            Command::Default
+                if matches!(self.pick.choice(home).target, Target::Connection(_))
+                    || picker::connections_only(&self.pick.choice(home), home) =>
+            {
+                self.say(Tone::Dim, "Choose a connection for each session.", 0);
+            }
             Command::Default if !self.pick.differs(home) => {
                 let words = format!("{} is the default.", named(&self.pick.wanted(home)));
                 self.say(Tone::Done, words, 0);
@@ -992,7 +998,17 @@ impl Prompt {
     }
 
     fn start(&mut self, home: &Home, cx: &Cx) -> Did {
-        if self.pick.choice(home).searches_openrouter() {
+        let choice = self.pick.choice(home);
+        if !(self.blank() && self.started.is_some())
+            && picker::needs_connection(&choice, home)
+            && !home.choices.connections_invalid
+        {
+            if !matches!(self.under, Under::Models(_)) {
+                self.open_models(home);
+            }
+            return Did::Done;
+        }
+        if choice.searches_openrouter() {
             return self.search_openrouter();
         }
         let prompt = self.field.text().trim_end().trim_start_matches('\n');
@@ -1007,7 +1023,6 @@ impl Prompt {
             self.say(Tone::Low, why, 0);
             return Did::Done;
         }
-        let choice = self.pick.choice(home);
         let instead_of = self.pick.instead(home).map(|_| self.pick.wanted(home));
         let from = self.from.clone();
         let route = self
@@ -1195,6 +1210,11 @@ impl Prompt {
             Code::Esc => match mem::take(&mut self.under) {
                 Under::Models(models) => self.pick = models.before,
                 Under::Nothing if self.pick.undo_project(home) => self.keep_folder = true,
+                _ if self.field.is_empty()
+                    && matches!(self.pick.choice(home).target, Target::Connection(_)) =>
+                {
+                    self.pick.keep_folder(Pick::default())
+                }
                 _ if self.field.is_empty() && self.pick.login.is_some() => self.pick.login = None,
                 _ => return Did::Pass,
             },
@@ -1584,8 +1604,13 @@ impl Part for Prompt {
         let pick = self.shown(home);
         let mut foot = match &self.under {
             Under::Models(models) if models.on_ultra() => ends::about_ultra(cx, enter),
-            Under::Nothing if !cx.tall && !matches!(enter, Enter::Search) => {
-                let keys = ends::of_prompt(cx, self.voice.hears());
+            Under::Nothing
+                if !cx.tall
+                    && !matches!(enter, Enter::Search)
+                    && !picker::connections_only(&pick.choice(home), home)
+                    && !matches!(pick.choice(home).target, Target::Connection(_)) =>
+            {
+                let keys = ends::of_pick(&pick, home, cx, self.voice.hears());
                 ends::low_foot(&pick, home, cx, &keys, self.me.as_deref())
             }
             _ => ends::foot(&pick, home, cx, enter, open),
@@ -1631,7 +1656,9 @@ impl Part for Prompt {
         let in_foot = self.news_in_foot(home, cx).is_some();
         let show_project =
             pick.project(home).is_some() && !self.field.is_empty() && (cx.tall || !keys || in_foot);
-        let show_place = (cx.tall && news.is_none()) || show_project;
+        let show_place = (cx.tall && news.is_none())
+            || show_project
+            || picker::selected(&pick.choice(home), home).is_some();
         if !in_foot && let Some(news) = news {
             lines.extend(news);
         }
@@ -1639,7 +1666,7 @@ impl Part for Prompt {
             // The headings of an open list say what the keys do, and the foot does while
             // somebody speaks.
             let keys = if keys {
-                ends::of_prompt(cx, self.voice.hears())
+                ends::of_pick(&pick, home, cx, self.voice.hears())
             } else {
                 Vec::new()
             };
@@ -1760,6 +1787,20 @@ impl Part for Prompt {
         self.started = None;
         match &hit {
             Hit::Pick(word) => {
+                // A delayed tap names the revision it saw, even after rows move.
+                if let Word::Again(choice) = word
+                    && matches!(choice.target, Target::Connection(_))
+                    && picker::selected(
+                        &Choice {
+                            folder: self.pick.choice(home).folder,
+                            ..choice.clone()
+                        },
+                        home,
+                    )
+                    .is_none()
+                {
+                    return Did::Done;
+                }
                 let did = self.choose(word, home);
                 self.keep_choice(home);
                 return did;
@@ -1983,7 +2024,7 @@ impl Part for Prompt {
             (Some(Ask::Start(start)), HomeReply::Started { id }) => {
                 // The request of a closed session has that session's limits, which Up wouldn't
                 // bring back with it.
-                if start.from.is_none() {
+                if start.from.is_none() && !matches!(start.choice.target, Target::Connection(_)) {
                     self.history.started(&start.prompt);
                     self.projects.names(&home.choices.projects);
                     if start.choice.target == Target::Mission
@@ -2095,6 +2136,7 @@ mod tests {
     use std::collections::{BTreeMap, HashSet};
     use vapor_proto::home::{Client, Effort, Family, LoginState, Refusal, Room};
 
+    mod connections;
     mod flash;
     mod instead;
     mod limits;

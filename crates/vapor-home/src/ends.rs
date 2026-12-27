@@ -172,7 +172,7 @@ pub(crate) fn column(choices: &[Choice], room: usize, home: &Home, cx: &Cx) -> V
         Target::Model(family) => {
             family.client() == Client::OpenCode && picker::away(c.target, home, cx).is_none()
         }
-        Target::Mission => false,
+        Target::Mission | Target::Connection(_) => false,
     };
     let all: Vec<_> = choices
         .iter()
@@ -197,6 +197,12 @@ pub(crate) fn column(choices: &[Choice], room: usize, home: &Home, cx: &Cx) -> V
 
 fn who_starts(pick: &Pick, home: &Home, cx: &Cx) -> Vec<Token> {
     if let Some(choice) = pick.shown(home) {
+        if let Some(c) = picker::selected(&choice, home) {
+            return vec![Token::title(Tone::Changed, &c.id, 8)];
+        }
+        if picker::connections_only(&choice, home) {
+            return Vec::new();
+        }
         return who(&choice, home, cx, Tone::Caution);
     }
     picker::away(pick.choice(home).target, home, cx)
@@ -207,6 +213,34 @@ fn who_starts(pick: &Pick, home: &Home, cx: &Cx) -> Vec<Token> {
 
 /// The heading of the prompt.
 pub(crate) fn head(pick: &Pick, home: &Home, cx: &Cx) -> Head {
+    let choice = pick.choice(home);
+    if let Some(c) = picker::selected(&choice, home) {
+        return Head::of(Which::Prompt)
+            .left(vec![
+                Token::new(Tone::Title, Client::for_connection(c).name()).or(10, ""),
+                Token::title(Tone::Changed, &c.id, c.id.width().min(12)),
+                Token::title(Tone::Title, &c.model, c.model.width().min(9)),
+            ])
+            .right(vec![Token::new(Tone::Changed, "Pinned")])
+            .tap(Hit::Models.tap());
+    }
+    if picker::connections_only(&choice, home) || matches!(choice.target, Target::Connection(_)) {
+        let action = if home.choices.connections_invalid {
+            "Check connections"
+        } else if choice.connection_id().is_some() {
+            "Connection changed"
+        } else {
+            "Choose a connection"
+        };
+        let mut left = vec![Token::new(Tone::Changed, action)];
+        if let Some(id) = picker::binding(&choice, home) {
+            left.push(Token::title(Tone::Title, id, 3).or(40, ""));
+        }
+        return Head::of(Which::Prompt)
+            .left(left)
+            .right(vec![Token::new(Tone::Dim, "Tab").or(90, "")])
+            .tap(Hit::Models.tap());
+    }
     Head::of(Which::Prompt)
         .left(what(pick, home, cx))
         .right(who_starts(pick, home, cx))
@@ -261,6 +295,19 @@ pub(crate) fn keys(words: &[(&str, Hit)]) -> Vec<Piece> {
 /// Why Enter would start nothing.
 fn refusal(pick: &Pick, home: &Home, cx: &Cx) -> Option<Token> {
     let why = picker::refusal(pick, home, cx)?;
+    let choice = pick.choice(home);
+    if picker::connections_only(&choice, home) || matches!(choice.target, Target::Connection(_)) {
+        let short = if home.choices.connections_invalid {
+            "vapor connections list"
+        } else {
+            "Tab connections"
+        };
+        return Some(
+            Token::new(Tone::Caution, why)
+                .or(20, short)
+                .tap(Hit::Models.tap()),
+        );
+    }
     Some(in_short(&why, pick, home, cx))
 }
 
@@ -330,6 +377,18 @@ pub(crate) fn of_prompt(cx: &Cx, voice: bool) -> Vec<(&'static str, Hit)> {
     };
     if voice {
         keys.push((speak, Hit::Speak));
+    }
+    keys
+}
+
+pub(crate) fn of_pick(pick: &Pick, home: &Home, cx: &Cx, voice: bool) -> Vec<(&'static str, Hit)> {
+    let choice = pick.choice(home);
+    let mut keys = of_prompt(cx, voice);
+    if picker::connections_only(&choice, home) || matches!(choice.target, Target::Connection(_)) {
+        keys.retain(|(_, hit)| *hit != Hit::Raise);
+        keys[0].0 = key(cx, "Tab connections", "⇥ connections");
+    } else if !home.choices.connections.is_empty() {
+        keys[0].0 = key(cx, "Tab models and connections", "⇥ choices");
     }
     keys
 }
@@ -471,6 +530,7 @@ pub(crate) fn foot_of_voice(keys: Vec<Token>, pick: &Pick, home: &Home, cx: &Cx)
     let choice = pick.choice(home);
     let words = match choice.target {
         Target::Mission => Token::new(Tone::Dim, "a mission").or(40, ""),
+        Target::Connection(_) => Token::title(Tone::Dim, said(&choice, home), 5),
         Target::Model(family) => {
             let level = level_in_words(choice.effort, choice.ultra);
             let (long, short) = (release(&choice, family, home), picker::full(family, home));
@@ -504,6 +564,29 @@ pub(crate) fn about_ultra(cx: &Cx, enter: Enter) -> Foot {
 
 /// The exact release and the login code from Usage.
 pub(crate) fn foot(pick: &Pick, home: &Home, cx: &Cx, enter: Enter, open: bool) -> Foot {
+    if matches!(enter, Enter::Start | Enter::Choose)
+        && picker::needs_connection(&pick.choice(home), home)
+    {
+        if home.choices.connections_invalid {
+            return Foot {
+                left: vec![Token::new(Tone::Caution, "vapor connections list")],
+                right: Vec::new(),
+            };
+        }
+        if open {
+            return Foot {
+                left: vec![Token::new(Tone::Dim, "↑↓ pick a connection")],
+                right: vec![Token::new(Tone::Dim, "Esc undo").tap(Hit::Undo.tap())],
+            };
+        }
+        return Foot {
+            left: vec![
+                Token::new(Tone::Dim, key(cx, "Tab connections", "⇥ connections"))
+                    .tap(Hit::Models.tap()),
+            ],
+            right: keys_of(cx, Enter::Choose, false),
+        };
+    }
     // In a tall pane it stands beside the folder.
     let less = picker::less(pick, home).filter(|_| !cx.tall);
     let less = less.map(|why| in_short(&why, pick, home, cx));
@@ -520,6 +603,24 @@ pub(crate) fn foot(pick: &Pick, home: &Home, cx: &Cx, enter: Enter, open: bool) 
 }
 
 fn written_out(choice: &Choice, home: &Home, cx: &Cx) -> Vec<Token> {
+    if matches!(choice.target, Target::Connection(_)) {
+        let Some(c) = picker::selected(choice, home) else {
+            return vec![Token::new(Tone::Caution, "Connection changed")];
+        };
+        return vec![
+            Token::new(Tone::Dim, picker::source(c)).or(30, ""),
+            Token::new(Tone::Dim, "Configured payer")
+                .or(20, "Payer")
+                .or(40, ""),
+            Token::title(
+                Tone::Title,
+                &c.payer,
+                c.payer
+                    .width()
+                    .min(usize::from(cx.width.saturating_sub(13))),
+            ),
+        ];
+    }
     let Target::Model(family) = choice.target else {
         return vec![Token::new(Tone::Dim, "a manager picks the models")];
     };
@@ -627,6 +728,12 @@ pub(crate) fn foot_of_started(
 
 /// `Opus max with Ultra` in a sentence.
 pub(crate) fn said(choice: &Choice, home: &Home) -> String {
+    if matches!(choice.target, Target::Connection(_)) {
+        return picker::selected(choice, home).map_or_else(
+            || crate::names::words(choice),
+            |c| format!("{} on {}", c.model, c.id),
+        );
+    }
     if let Some(id) = &choice.openrouter_model {
         return id.as_str().into();
     }

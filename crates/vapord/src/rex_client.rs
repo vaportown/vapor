@@ -472,8 +472,9 @@ fn wrapper(
     client: &str,
     daemon_url: Option<&str>,
 ) -> Vec<String> {
-    // OpenCode spends the person's money, so it refuses to start inside a session.
-    let task = (client != "opencode").then(|| format!("VAPOR_TASK_ID={id}"));
+    // These wrappers check for a personal launch and claim their opening themselves.
+    let task = (!matches!(client, "opencode" | "connection-wrapper"))
+        .then(|| format!("VAPOR_TASK_ID={id}"));
     let opening = format!("{}={opening}", vapor_providers::mission_receipts::OPENING);
     let environment = task.into_iter().chain([opening]);
     vapor(program, environment, daemon_url, &[client, "--task", id])
@@ -536,6 +537,23 @@ pub(crate) fn is_executable_file(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // [sessions.by-hand]
+    #[test]
+    fn a_connection_pane_carries_only_its_opening_and_record() {
+        let command = wrapper("vapor".into(), "record", "key", "connection-wrapper", None);
+        assert_eq!(
+            command,
+            [
+                "/usr/bin/env",
+                "VAPOR_OPENING=key",
+                "vapor",
+                "connection-wrapper",
+                "--task",
+                "record"
+            ]
+        );
+    }
 
     #[test]
     fn a_session_requires_the_daemons_own_version_beside_it() {

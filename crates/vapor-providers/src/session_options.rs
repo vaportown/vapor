@@ -26,6 +26,8 @@ pub struct WithOptions<T> {
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Choices {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection: Option<Box<vapor_proto::connection::Pinned>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub options: Option<Box<Options>>,
     /// The saved options that this release of the wrapper can't use, by name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

@@ -10,6 +10,7 @@ use vapor_store::VaporStore;
 
 use crate::home::needs::lost::{BEGAN, RETRY};
 use crate::home::sessions::state_of;
+use vapor_proto::connection::{CONNECTION_FACET, FOLDER_FACET, SPACE_FACET, Selection};
 use vapor_proto::home::SessionState;
 use vapor_proto::{
     AccountId, AdoptSessionRequest, AttachTaskRequest, AttentionKind, HostId, LOST_FACET,
@@ -66,10 +67,35 @@ pub(crate) fn exit_code(task: &TaskRecord) -> Option<i32> {
     }
 }
 
-/// A session that a person started has no request to put back in the prompt. Without its
-/// conversation there is nothing to reopen, so its row goes when it ends.
+fn matches_pin(task: &TaskRecord, selection: &Selection, space: &str, folder: &str) -> bool {
+    task.provider == selection.source.provider()
+        && task
+            .account_id
+            .as_ref()
+            .is_some_and(|a| a.0 == selection.token())
+        && vapor_proto::is_conversation_id(space)
+        && folder.len() == 64
+        && folder.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// A terminal session has no saved prompt. A complete connection pin can
+/// locate its conversation even if only the exit receipt reached the daemon.
 pub(crate) fn leaves_nothing(task: &TaskRecord) -> bool {
-    task.origin == TaskOrigin::Terminal && !task.facets.contains_key(NATIVE_SESSION_FACET)
+    if task.origin != TaskOrigin::Terminal || task.facets.contains_key(NATIVE_SESSION_FACET) {
+        return false;
+    }
+    let field = |key| task.facets.get(key).and_then(serde_json::Value::as_str);
+    let (Some(saved), Some(space), Some(folder)) = (
+        task.facets.get(CONNECTION_FACET),
+        field(SPACE_FACET),
+        field(FOLDER_FACET),
+    ) else {
+        return true;
+    };
+    task.session_id.is_none()
+        || task.facets.contains_key(vapor_proto::RESUME_FACET)
+        || !serde_json::from_value(saved.clone())
+            .is_ok_and(|selection| matches_pin(task, &selection, space, folder))
 }
 
 pub(crate) fn cut_off(task: &TaskRecord) -> bool {
@@ -111,6 +137,20 @@ fn registration(task: &TaskRecord) -> impl PartialEq + use<> {
         task.provider,
         task.facets.get(NATIVE_SESSION_FACET).cloned(),
     )
+}
+
+/// The first registration can arrive after discovery or even after the exit.
+/// A connection has one conversation and never hands off to another login.
+fn refresh_connection(task: &mut TaskRecord, account: &AccountId, native: Option<&str>) {
+    if task.account_id.as_ref() == Some(account)
+        && !task.facets.contains_key(NATIVE_SESSION_FACET)
+        && let Some(id) = native.filter(|id| vapor_proto::is_conversation_id(id))
+    {
+        task.facets.insert(
+            NATIVE_SESSION_FACET.into(),
+            serde_json::json!({"provider": task.provider, "id": id, "account_id": account}),
+        );
+    }
 }
 
 /// Either the registration or the handoff can arrive first. Clear the
@@ -419,9 +459,14 @@ impl TaskStore {
         }
 
         // Repeating a registration for the current login preserves newer activity.
+        let registering_again = task.session_id.as_ref() == Some(&req.session_id);
+        if registering_again && task.uses_connection() {
+            refresh_connection(task, &req.account_id, req.native_session_id.as_deref());
+            self.dirty.insert(task.id.clone());
+            return Some(task.clone());
+        }
         let before = state_of(task);
         let previous = registration(task);
-        let registering_again = task.session_id.as_ref() == Some(&req.session_id);
         let same_login = registering_again && task.account_id.as_ref() == Some(&req.account_id);
         if registering_again {
             continued_on(task, &req.account_id);
@@ -481,6 +526,28 @@ impl TaskStore {
     ) -> TaskRecord {
         use vapor_proto::dispatch::Started;
         use vapor_providers::session_options::{FACET, LEFT_OUT};
+        if let Some(binding) = choices.connection {
+            let vapor_proto::connection::Pinned {
+                selection,
+                space,
+                folder_key,
+            } = *binding;
+            if matches_pin(&task, &selection, &space, &folder_key) {
+                task.facets
+                    .entry(CONNECTION_FACET.to_owned())
+                    .or_insert_with(|| serde_json::json!(selection));
+                task.facets
+                    .entry(SPACE_FACET.to_owned())
+                    .or_insert_with(|| space.into());
+                task.facets
+                    .entry(FOLDER_FACET.to_owned())
+                    .or_insert_with(|| folder_key.into());
+                if task.state == TaskState::Working && task.headline.starts_with("Running on ") {
+                    task.model = Some(selection.model.clone());
+                    task.headline = format!("{} · {}", selection.id, selection.model);
+                }
+            }
+        }
         let left_out = Some(choices.left_out).filter(|names| !names.is_empty());
         let said = [
             (LEFT_OUT, left_out.map(Into::into)),
@@ -541,6 +608,13 @@ impl TaskStore {
             .values_mut()
             .find(|t| t.session_id.as_ref() == Some(&req.session_id))
         {
+            if task.uses_connection() {
+                if task.provider == req.provider && task.cwd == req.cwd {
+                    refresh_connection(task, &req.account_id, req.native_session_id.as_deref());
+                }
+                self.dirty.insert(task.id.clone());
+                return task.clone();
+            }
             let before = state_of(task);
             let previous = registration(task);
             task.title = title;
@@ -1171,6 +1245,115 @@ mod tests {
             cwd: "/work/acme-api/".into(),
             rex_session: Some("  ".into()),
             rex_block: Some("blk-7".into()),
+        }
+    }
+
+    fn connection() -> Selection {
+        Selection {
+            id: "work".into(),
+            source: vapor_proto::connection::Source::ClaudeApi,
+            model: "example".into(),
+            payer: "Work".into(),
+            revision: "ab".repeat(32),
+        }
+    }
+
+    fn choices(space: &str) -> vapor_providers::session_options::Choices {
+        vapor_providers::session_options::Choices {
+            connection: Some(Box::new(vapor_proto::connection::Pinned {
+                selection: connection(),
+                space: space.into(),
+                folder_key: "cd".repeat(32),
+            })),
+            ..Default::default()
+        }
+    }
+
+    // [sessions.reopen]
+    #[test]
+    fn terminal_adoption_preserves_the_exact_connection_and_private_session_directory() {
+        let mut store = TaskStore::new();
+        let selection = connection();
+        let space = "00000000-0000-4000-8000-000000000001";
+        let mut req = adopt_request("one", &selection.token());
+        let before = store.adopt(&req, Some(this_host()), None, 100);
+        let first = store.keep_options(before, choices(space));
+        assert_eq!(first.facets[CONNECTION_FACET], serde_json::json!(selection));
+        assert_eq!(first.facets[SPACE_FACET], space);
+        // After a restart the daemon may have an exit receipt but no report
+        // of the native ID. Closed needs the same pin as after a lost wrapper.
+        let mut restarted = TaskStore::new();
+        restarted.upsert(first.clone());
+        let ended = restarted.session_ended(&first.id, 0, 101).unwrap();
+        assert!(!ended.facets.contains_key(LOST_FACET));
+        assert!(!leaves_nothing(&ended));
+        for key in [CONNECTION_FACET, FOLDER_FACET, SPACE_FACET] {
+            let mut partial = ended.clone();
+            partial.facets.remove(key);
+            assert!(leaves_nothing(&partial));
+        }
+        let mut wrong = ended.clone();
+        wrong.account_id = Some(AccountId("claude:a".into()));
+        assert!(leaves_nothing(&wrong));
+        restarted.upsert(first);
+        let lost = restarted.session_lost(&req.session_id, 101).unwrap();
+        assert_eq!(restarted.get(&lost.id), Some(lost));
+        req.native_session_id = Some(space.to_owned());
+        let refreshed = store.adopt(&req, Some(this_host()), None, 101);
+        let kept = store.keep_options(refreshed, choices("00000000-0000-4000-8000-000000000002"));
+        assert_eq!(kept.facets[SPACE_FACET], space);
+        assert_eq!(kept.facets[NATIVE_SESSION_FACET]["id"], space);
+        assert_eq!(
+            kept.facets[NATIVE_SESSION_FACET]["account_id"],
+            selection.token()
+        );
+    }
+
+    // [sessions.reopen]
+    #[test]
+    fn late_connection_reports_can_only_supply_the_first_native_id() {
+        let space = "00000000-0000-4000-8000-000000000001";
+        let native = "11111111-2222-4333-8444-555555555555";
+        for attach in [false, true] {
+            let mut store = TaskStore::new();
+            if attach {
+                store.upsert(sample_task("task-1", 100, TaskState::Launching));
+            }
+            let register = |store: &mut TaskStore, id: Option<&str>, at| {
+                let mut req = adopt_request("one", &connection().token());
+                req.native_session_id = id.map(str::to_owned);
+                let task = if attach {
+                    let request = AttachTaskRequest {
+                        pid: req.pid,
+                        host_id: req.host_id,
+                        session_id: req.session_id,
+                        account_id: req.account_id,
+                        rex_block: req.rex_block,
+                        native_session_id: req.native_session_id,
+                    };
+                    store
+                        .attach("task-1", &request, Some(&this_host()), None, at)
+                        .unwrap()
+                } else {
+                    store.adopt(&req, Some(this_host()), None, at)
+                };
+                store.keep_options(task, choices(space))
+            };
+            let first = register(&mut store, None, 101);
+            let reported = register(&mut store, Some(native), 102);
+            assert_eq!(reported.facets[NATIVE_SESSION_FACET]["id"], native);
+            assert_eq!(register(&mut store, None, 103), reported);
+            assert_eq!(register(&mut store, Some(space), 104), reported);
+
+            // The exit reached the daemon before the native ID.
+            store.upsert(first.clone());
+            let mut ended = store.session_ended(&first.id, 0, 105).unwrap();
+            ended.facets.insert(
+                NATIVE_SESSION_FACET.into(),
+                reported.facets[NATIVE_SESSION_FACET].clone(),
+            );
+            assert_eq!(register(&mut store, Some(native), 106), ended);
+            assert_eq!(register(&mut store, None, 107), ended);
         }
     }
 

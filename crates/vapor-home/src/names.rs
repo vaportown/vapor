@@ -9,7 +9,7 @@
 
 use crate::cursor::Field;
 use crate::files::Found;
-use crate::picker::{models, recent};
+use crate::picker::{has_connections, models, recent};
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
 use vapor_proto::home::{Choice, Client, Effort, Family, Home, Target};
@@ -141,6 +141,12 @@ pub(crate) fn last(path: &str) -> &str {
 
 /// A choice in as few words as it takes, such as `Sol xhigh`.
 pub(crate) fn words(choice: &Choice) -> String {
+    if let Target::Connection(client) = choice.target {
+        return choice.connection_id().map_or_else(
+            || "Connection".into(),
+            |id| format!("{} · {id}", client.name()),
+        );
+    }
     if let Some(id) = &choice.openrouter_model {
         return id.as_str().into();
     }
@@ -165,6 +171,7 @@ impl Word {
             Self::Again(choice) => words(choice),
             Self::Client(client) => client.name().into(),
             Self::Target(Target::Mission) => "Mission".into(),
+            Self::Target(Target::Connection(client)) => client.name().into(),
             Self::Target(Target::Model(family)) => family.name().into(),
             Self::Effort(Effort::Ultra) => "Ultra".into(),
             Self::Effort(effort) => effort.name().into(),
@@ -243,8 +250,10 @@ fn known(home: &Home) -> impl Iterator<Item = Word> {
         .chain(clients)
         .chain(folders)
         .chain([Word::Folders])
-        // Until a login is set up, there is nothing to choose.
-        .filter(move |_| !home.models.is_empty())
+        .filter(move |word| {
+            !home.models.is_empty()
+                || (has_connections(home) && matches!(word, Word::Folder(_) | Word::Folders))
+        })
 }
 
 /// The letters of a typed name, after its sign or its command.
@@ -267,7 +276,14 @@ pub(crate) fn matches(word: &str, home: &Home) -> Vec<Word> {
         let level = |w: &Word| matches!(w, Word::Effort(_));
         known(home).filter(level).collect()
     } else if word.starts_with('/') {
-        let ready = |_: &Command| !home.models.is_empty();
+        let ready = |command: &Command| {
+            !home.models.is_empty()
+                || (has_connections(home)
+                    && !matches!(
+                        command,
+                        Command::Mission | Command::Effort | Command::Default
+                    ))
+        };
         let commands = COMMANDS.into_iter().filter(ready);
         commands.map(Word::Command).collect()
     } else {

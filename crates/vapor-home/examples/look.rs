@@ -50,7 +50,7 @@ const HELP: &str = "look [--width N] [--height N] [--dark | --light] [--plain] [
      [--frame N] [--state busy|view|proposal|widgets|activity|projects|team|nine|evening|answered|one|many|crowd|stopped|old-daemon|rough|morning|quiet|awake|unlocked|low]
      [--state careful|queue|needs|twenty|long-request|spoken|download|offline|prompt]
      [--state started|uncounted|voice|voice-paused|voice-asks|voice-denied|used-up|instead]
-     [--state first-run|sign-in|no-rex|defaults|key|remote-control]
+     [--state first-run|connections|sign-in|no-rex|defaults|key|remote-control]
      [--type TEXT] [--tap WORDS] [--keys \"tab right ctrl+f\"] [--point WORDS] [--svg FILE] [--overlay FILE]
 look --all FOLDER";
 
@@ -157,6 +157,7 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         ("queue-open", "busy", "NEEDS YOU", "", ""),
         ("offline", "offline", "", "", ""),
         ("board", "busy", "", "tab", ""),
+        ("connections", "connections", "", "tab down", ""),
         ("used-up", "busy", "", "tab down down enter", ""),
         ("names", "busy", "", "space @ s", ""),
         ("folders", "busy", "", "space @ f o l d e r enter", ""),
@@ -182,6 +183,7 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         ("keys", "busy", "", "down ?", ""),
         ("first-run", "first-run", "", "", ""),
         ("board", "busy", "", "tab", ""),
+        ("connections", "connections", "", "tab down", ""),
         ("search", "busy", "", "ctrl+f l o c k", ""),
         ("tile", "busy", "", "ctrl+u right right down", ""),
         ("session", "busy", "", "", "Found the race"),
@@ -515,14 +517,14 @@ impl Shot {
     fn here(&self) -> Here {
         let (rex, found) = match self.state.as_str() {
             "no-rex" => (Rex::NotInstalled, Found::Asking),
-            "sign-in" => (Rex::Connected, Found::SignedOut),
+            "sign-in" | "connections" => (Rex::Connected, Found::SignedOut),
             _ => (Rex::Connected, Found::SignedIn),
         };
         Here {
             rex,
             startup: if matches!(
                 self.state.as_str(),
-                "defaults" | "update" | "key" | "remote-control"
+                "defaults" | "update" | "key" | "remote-control" | "connections"
             ) {
                 Startup::Automatic
             } else {
@@ -568,6 +570,7 @@ impl Shot {
             "careful" => (sample::careful(), ""),
             "quiet" | "awake" | "unlocked" | "key" | "remote-control" => (sample::quiet(), ""),
             "first-run" | "sign-in" | "no-rex" => (sample::first_run(), ""),
+            "connections" => (sample::connections(), "Check the build"),
             "defaults" => (sample::defaults(), ""),
             "update" => {
                 let mut home = sample::busy();

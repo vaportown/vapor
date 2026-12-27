@@ -53,6 +53,62 @@ pub fn session_conversation(
     candidate.filter(|_| !ambiguous)
 }
 
+/// The only primary conversation in a directory created for one connection session.
+/// Do not guess from timestamps or take a worker thread when the root is missing.
+pub fn pinned_conversation(
+    provider: ProviderKind,
+    config_dir: &Path,
+    cwd: &str,
+    space: &str,
+) -> Option<String> {
+    let regular = |path: &Path| fs::symlink_metadata(path).is_ok_and(|m| m.is_file());
+    if !vapor_proto::is_conversation_id(space) {
+        return None;
+    }
+    match provider {
+        ProviderKind::Claude => {
+            let path = crate::claude::conversation_path(config_dir, cwd, space);
+            regular(&path).then(|| space.to_owned())
+        }
+        ProviderKind::Codex => {
+            let mut files = Vec::new();
+            visit_changed(
+                &config_dir.join("sessions"),
+                MAX_WALK_DEPTH,
+                SystemTime::UNIX_EPOCH,
+                &mut |path| {
+                    if is_root_codex_rollout_for_cwd(&path, cwd) {
+                        files.push(path);
+                    }
+                },
+            );
+            let record = read_first_json_record(files.first()?)?;
+            let id = primary_meta(&record)?.get("id")?.as_str()?;
+            if !vapor_proto::is_conversation_id(id)
+                || files.len() > 1 && !crate::codex::same_history(config_dir, id, &files)
+            {
+                return None;
+            }
+            Some(id.to_owned())
+        }
+        ProviderKind::Antigravity => {
+            let mut found = None;
+            for entry in fs::read_dir(config_dir.join("brain")).ok()? {
+                let entry = entry.ok()?;
+                let name = entry.file_name().into_string().ok()?;
+                if entry.file_type().ok()?.is_dir()
+                    && vapor_proto::is_conversation_id(&name)
+                    && regular(&entry.path().join(".system_generated/logs/transcript.jsonl"))
+                    && found.replace(name).is_some()
+                {
+                    return None;
+                }
+            }
+            found
+        }
+    }
+}
+
 /// Regular, non-hidden `.jsonl` files under `dir` modified at or after `since`.
 fn visit_changed(dir: &Path, remaining: usize, since: SystemTime, visit: &mut impl FnMut(PathBuf)) {
     let Ok(entries) = fs::read_dir(dir) else {
@@ -191,6 +247,79 @@ mod tests {
         fs::write(path, body).unwrap();
         let file = fs::File::options().write(true).open(path).unwrap();
         file.set_modified(modified).unwrap();
+    }
+
+    // [sessions.reopen]
+    #[test]
+    fn pinned_sessions_never_guess_a_conversation_from_another_folder_or_worker() {
+        let scratch = tempfile::tempdir().unwrap();
+        let profile = scratch.path();
+        let space = "00000000-0000-4000-8000-000000000001";
+        let id = "00000000-0000-4000-8000-000000000002";
+        let find = |provider| pinned_conversation(provider, profile, "/work", space);
+        let create = |path: PathBuf, contents: &str| {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, contents).unwrap();
+        };
+        use ProviderKind::{Antigravity, Claude, Codex};
+        create(crate::claude::conversation_path(profile, "/work", id), "");
+        assert_eq!(find(Claude), None);
+        create(
+            crate::claude::conversation_path(profile, "/work", space),
+            "",
+        );
+        assert_eq!(find(Claude).as_deref(), Some(space));
+
+        let transcript = |id: &str| {
+            profile
+                .join("brain")
+                .join(id)
+                .join(".system_generated/logs/transcript.jsonl")
+        };
+        create(transcript(id), "");
+        assert_eq!(find(Antigravity).as_deref(), Some(id));
+        create(transcript(space), "");
+        assert_eq!(find(Antigravity), None);
+        let rollout = |file: &str, cwd: &str, source: &str| {
+            let first = serde_json::json!({"type":"session_meta","payload":{"id":id, "cwd":cwd, "source":source}});
+            create(profile.join("sessions/d").join(file), &first.to_string());
+        };
+        rollout("worker.jsonl", "/work", "subagent");
+        rollout("other.jsonl", "/other", "cli");
+        assert_eq!(find(Codex), None);
+        rollout("one.jsonl", "/work", "cli");
+        assert_eq!(find(Codex).as_deref(), Some(id));
+        rollout("two.jsonl", "/work", "cli");
+        assert_eq!(find(Codex), None);
+    }
+
+    // [sessions.reopen]
+    #[test]
+    fn a_pinned_codex_rewind_needs_one_linked_history() {
+        let tmp = tempfile::tempdir().unwrap();
+        let id = "00000000-0000-4000-8000-000000000001";
+        let part = "00000000-0000-4000-8000-000000000002";
+        let find = || pinned_conversation(ProviderKind::Codex, tmp.path(), "/work", part);
+        let sessions = tmp.path().join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        let file = |tail: &str| sessions.join(format!("rollout-2026-12-22T11-00-00-{tail}.jsonl"));
+        let mut meta = serde_json::json!({"type":"session_meta","payload":{"id":id,"cwd":"/work","source":"cli"}});
+        fs::write(file(id), meta.to_string()).unwrap();
+        let next = file(&format!("{id}_{part}"));
+        fs::write(&next, meta.to_string()).unwrap();
+        assert_eq!(find(), None, "a second unlinked file is ambiguous");
+        meta["payload"]["history_base"] =
+            serde_json::json!({"thread_id":id,"end_byte_offset":meta.to_string().len()});
+        fs::write(&next, meta.to_string()).unwrap();
+        assert_eq!(find().as_deref(), Some(id));
+        fs::create_dir(sessions.join("copy")).unwrap();
+        let duplicate = sessions.join("copy").join(next.file_name().unwrap());
+        fs::write(&duplicate, meta.to_string()).unwrap();
+        assert_eq!(find(), None, "two copies of the continuation");
+        fs::remove_file(duplicate).unwrap();
+        meta["payload"]["id"] = part.into();
+        fs::write(file(part), meta.to_string()).unwrap();
+        assert_eq!(find(), None, "two different conversations");
     }
 
     #[test]

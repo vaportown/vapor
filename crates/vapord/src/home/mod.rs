@@ -11,6 +11,7 @@
 //! record, so each feed looks for itself, and only at the sessions in view.
 
 pub(crate) mod actions;
+mod connections;
 pub(crate) mod disk;
 mod feed;
 mod live;
@@ -196,8 +197,11 @@ pub(crate) async fn carry_out(state: &DaemonState, request: HomeRequest) -> Home
             from,
             instead_of,
         } => match choice.target {
-            Target::Model(family) => {
-                actions::start(state, key, prompt, (family, choice), from, instead_of, None).await
+            Target::Model(_) | Target::Connection(_) => {
+                actions::start(state, key, prompt, choice, from, instead_of, None).await
+            }
+            Target::Mission if choice.login.is_some() || instead_of.is_some() => {
+                Err(connections::changed())
             }
             Target::Mission => missions::start(state, key, prompt, choice.folder).await,
         },
@@ -208,17 +212,10 @@ pub(crate) async fn carry_out(state: &DaemonState, request: HomeRequest) -> Home
             project,
             instead_of,
         } => match choice.target {
-            Target::Model(family) if choice.folder.as_ref() == Some(&project.folder) => {
-                actions::start(
-                    state,
-                    key,
-                    prompt,
-                    (family, choice),
-                    None,
-                    instead_of,
-                    Some(*project),
-                )
-                .await
+            Target::Model(_) | Target::Connection(_)
+                if choice.folder.as_ref() == Some(&project.folder) =>
+            {
+                actions::start(state, key, prompt, choice, None, instead_of, Some(*project)).await
             }
             _ => Err(projects::changed()),
         },
@@ -258,6 +255,10 @@ pub(crate) async fn carry_out(state: &DaemonState, request: HomeRequest) -> Home
             folder,
         } => crate::rex_link::run(state, client, args, folder).await,
     };
+    // The configuration may have changed on disk while the person was choosing.
+    if matches!(&result, Err(No(Refusal::Changed, _))) {
+        touch(state);
+    }
     result.unwrap_or_else(|no| HomeReply::Refused {
         why: no.0,
         say: no.1,

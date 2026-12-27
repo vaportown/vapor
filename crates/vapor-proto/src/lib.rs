@@ -5,6 +5,7 @@
 //! `vapor-providers`, `vapord`, `vapor`, and `vapor-sim`).
 
 pub mod chapters;
+pub mod connection;
 pub mod dispatch;
 pub mod field;
 pub mod guidance;

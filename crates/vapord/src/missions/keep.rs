@@ -318,7 +318,12 @@ pub(crate) fn act(
     by: &Author,
     act: &Act,
 ) -> Result<Option<String>, String> {
-    change(state, mission, |view| view.act(by, act))
+    change(state, mission, |view| {
+        if matches!(act, Act::Start { .. } | Act::Tell { .. }) {
+            super::unbound(state, &view.mission.folder)?;
+        }
+        view.act(by, act)
+    })
 }
 
 /// Asks the person whether a mission gets the higher limit that its chat wants. It blocks.

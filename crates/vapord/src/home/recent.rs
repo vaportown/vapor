@@ -482,6 +482,9 @@ impl Place {
     fn at(state: &DaemonState, id: &str) -> Option<Self> {
         state.with_tasks(|tasks| {
             let task = tasks.by_id(id)?;
+            if task.uses_connection() {
+                return None;
+            }
             let native = task.facets.get(NATIVE_SESSION_FACET)?;
             // A handoff receipt can precede registration of the new conversation.
             if native["provider"] != task.provider.as_str() {

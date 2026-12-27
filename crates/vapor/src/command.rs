@@ -27,6 +27,8 @@ use vapor_proto::{
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 mod agent;
+mod connection_session;
+mod connections;
 mod harness_login;
 mod opencode;
 pub use opencode::SummaryRoute;
@@ -61,6 +63,8 @@ enum Command {
     Agent(ProviderKind),
     AgentSetup,
     OpenCode(opencode::Action),
+    Connections(Vec<String>),
+    ConnectionWrapper(String),
     Grid(Vec<String>),
     Trail(Vec<String>),
     History(Vec<String>),
@@ -209,7 +213,9 @@ impl Command {
             Self::Agent(_) => "agent",
             Self::AgentSetup => "agent setup",
             Self::OpenCode(_) => "opencode",
-            Self::Guidance(_)
+            Self::Connections(_)
+            | Self::ConnectionWrapper(_)
+            | Self::Guidance(_)
             | Self::Grid(_)
             | Self::Desktop(_)
             | Self::Layout(_)
@@ -328,6 +334,15 @@ where
             }
             _ => Err("usage: vapor agent setup | vapor agent <claude|codex|agy> --stdio".into()),
         },
+        "connections" => Ok(Command::Connections(iter.collect())),
+        "connection-wrapper" => {
+            let mut args = iter.collect();
+            let id = extract_task_flag(&mut args)?;
+            match id {
+                Some(id) if args.is_empty() => Ok(Command::ConnectionWrapper(id)),
+                _ => Err("Choose the connection from the Vapor screen.".into()),
+            }
+        }
         "opencode" => opencode::parse(iter.collect()).map(Command::OpenCode),
         "history" => Ok(Command::History(iter.collect())),
         "grid" => Ok(Command::Grid(iter.collect())),
@@ -433,7 +448,10 @@ where
 }
 
 fn client(provider: ProviderKind, extra_args: Vec<String>) -> Command {
-    if crate::rex::typed::asks_the_client(&extra_args) {
+    let named = connection_session::named(&extra_args);
+    if named && asks_for_help(&extra_args) {
+        Command::Connections(vec!["--help".to_owned()])
+    } else if !named && crate::rex::typed::asks_the_client(&extra_args) {
         Command::AskClient {
             provider,
             extra_args,
@@ -1215,10 +1233,11 @@ pub async fn run_from_env() -> ExitCode {
     }
     // A standalone OpenCode tool has no scoped Vapor identity. Only
     // display bundled information, before opening any personal state.
-    if env::var_os(opencode::CHILD).is_some() {
+    if env::var_os(opencode::CHILD).is_some() || env::var_os(connection_session::CHILD).is_some() {
         let result = match parse_args(args) {
             Ok(cmd @ (Command::Guide | Command::Bug { .. } | Command::Help | Command::Version
                 | Command::OpenCode(opencode::Action::Help))) => run_command(cmd).await,
+            _ if env::var_os(connection_session::CHILD).is_some() => Err("Connection tools have no Vapor session access. Run this command from a personal terminal.".into()),
             _ => Err("OpenCode tools have no Vapor session access. Run this command from a personal terminal.".into()),
         };
         return exit_code(result);
@@ -1249,6 +1268,17 @@ pub async fn run_from_env() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    // Resolve in the invoking terminal. A new Rex tab has a different environment,
+    // and forwarding even the variable name must never change the chosen payer.
+    if handed.is_none()
+        && let Command::RunProvider {
+            provider,
+            extra_args,
+        } = &cmd
+        && let Some(result) = connection_session::by_hand(*provider, extra_args).await
+    {
+        return finish(telemetry, result);
+    }
     if handed.is_none()
         && let Some(client) = cmd.session()
         && let Some(opened) = crate::rex::typed::start(client, &args[1..]).await
@@ -1263,6 +1293,7 @@ pub async fn run_from_env() -> ExitCode {
             Command::Agent(_)
                 | Command::AgentSetup
                 | Command::OpenCode(_)
+                | Command::Connections(_)
                 | Command::Update(_)
                 | Command::Telemetry(_)
                 | Command::Version
@@ -1520,6 +1551,8 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
         Command::AgentSetup => crate::home_link::setup_for_app().await.map(|()| 0),
         Command::Agent(provider) => agent::run(provider).await,
         Command::OpenCode(action) => opencode::run(action).await,
+        Command::Connections(args) => connections::run(args),
+        Command::ConnectionWrapper(id) => connection_session::from_screen(&id).await,
         Command::History(args) => crate::history_cli::run(&args).await,
         Command::SessionApproval(args) => crate::session_approval::run(&args).await,
         Command::SessionInput(args) => crate::session_approval::input(&args).await,
@@ -1625,6 +1658,9 @@ https://vapor.town/docs/grid#host
             Ok(0)
         }
         Command::RexRestore(id) => {
+            let home =
+                vapor_os::paths::local_client_home().ok_or("Cannot find the local home folder.")?;
+            connection_session::check_unbound(&home, None, &[])?;
             let restore = crate::rex::recovery::prepare(&id).await?;
             run_session_command(
                 restore.provider,
@@ -2388,6 +2424,10 @@ async fn run_provider(
         std::mem::forget(receipt);
         let task = own_record(&client, tid).await?;
         check_project(&task)?;
+        if task.uses_connection() {
+            return Err("Open this connection from the Vapor screen.".into());
+        }
+        connection_session::check_unbound(&home, Some(provider), &extra_args)?;
         recoverable = !task.facets.contains_key("vapor.trigger");
         mission = follow_record(&mut config, &task);
         kept = crate::rex::recovery::kept_options(&task);
@@ -2738,6 +2778,7 @@ async fn run_provider(
                 options: Some(Box::new(options)),
                 left_out: left_out.clone(),
                 choice: runs.choice,
+                connection: None,
             };
             let registration = if let Some(tid) = &register_id {
                 Registration::Attach(
@@ -3309,6 +3350,29 @@ fn format_claim_reset_status(status: ClaimResetStatus) -> &'static str {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    // [sessions.by-hand]
+    #[test]
+    fn help_for_a_named_connection_never_enters_the_subscription_launcher() {
+        for client in ["codex", "claude", "agy"] {
+            for flag in ["--help", "-h"] {
+                for args in [
+                    vec_s(&[client, "--connection", "work", flag]),
+                    vec_s(&[client, flag, "--connection=work"]),
+                ] {
+                    let parsed = parse_args(args.clone());
+                    assert!(only_a_text(&args, &parsed));
+                    assert_eq!(parsed.unwrap(), Command::Connections(vec_s(&["--help"])));
+                }
+                assert!(matches!(
+                    parse_args(vec_s(&[client, flag])),
+                    Ok(Command::AskClient { .. })
+                ));
+            }
+            let args = vec_s(&[client, "--connection=work", "--", "--help"]);
+            assert!(!only_a_text(&args, &parse_args(args.clone())));
+        }
+    }
 
     #[test]
     fn unavailable_commands_point_to_the_command_list() {

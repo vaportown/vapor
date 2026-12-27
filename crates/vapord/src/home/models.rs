@@ -59,6 +59,7 @@ pub(super) fn board(
     let rows = shelf.rows();
     let mut choices = choices_for(state, &rows);
     choices.instead = shelf.instead(state, &choices.default);
+    super::connections::offer(state, &mut choices);
     (rows, choices)
 }
 
@@ -725,7 +726,8 @@ fn saved(state: &DaemonState) -> Saved {
 }
 
 fn paid(target: Target) -> bool {
-    matches!(target, Target::Model(family) if Cost::for_family(family) == Cost::PerRequest)
+    matches!(target, Target::Connection(_))
+        || matches!(target, Target::Model(family) if Cost::for_family(family) == Cost::PerRequest)
 }
 
 fn change(state: &DaemonState, change: impl FnOnce(&mut Saved)) -> io::Result<()> {
@@ -897,6 +899,12 @@ pub(crate) fn last_folder(state: &DaemonState) -> String {
 }
 
 pub(crate) async fn set_default(state: &DaemonState, choice: Choice) -> Reply {
+    if matches!(choice.target, Target::Connection(_)) {
+        return Err(No::new(
+            Refusal::Failed,
+            "Choose a connection for each session.",
+        ));
+    }
     if paid(choice.target) {
         return Err(No::new(
             Refusal::Failed,

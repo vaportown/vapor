@@ -32,7 +32,7 @@ pub const ADD_FOLDER: &str = "--add-dir=";
 const WORKSPACE: &str = r#"sandbox_mode="workspace-write""#;
 const READ_ONLY: &str = r#"sandbox_mode="read-only""#;
 const AUTO_REVIEW: &str = r#"approvals_reviewer="auto_review""#;
-const PERSON: &str = r#"approvals_reviewer="user""#;
+pub(crate) const PERSON: &str = r#"approvals_reviewer="user""#;
 
 const fn codex(
     sandbox: &'static str,

@@ -21,6 +21,7 @@ use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, BasisPoints, FIRST_LOGIN, LOST_FACET,
     NATIVE_SESSION_FACET, ProviderKind, QuotaWindow, SessionId, UsageSnapshot,
 };
+use vapor_providers::connections::{Edit as ConnectionEdit, edit as edit_connections};
 use vapor_providers::rex_recovery::{Checkpoint, Options, eligible};
 use vapor_store::missions::NewMission;
 use vapor_telemetry::time::rfc3339;
@@ -884,6 +885,130 @@ fn shepherd_mission_starts_once_at_low_effort_and_keeps_time_over_a_restart() {
     assert_eq!(bed.mission(&id).1.hired, 2, "skip while busy");
 }
 
+fn bind_project(bed: &Bed, folder: &Path) {
+    let home = bed.home.path();
+    let connection = serde_json::from_value(json!({
+        "id":"team", "source":"codex-api", "payer":"Team",
+        "model":"sample", "credential_env":"TEAM_KEY"
+    }))
+    .unwrap();
+    edit_connections(home, ConnectionEdit::Add(connection)).unwrap();
+    edit_connections(
+        home,
+        ConnectionEdit::Bind {
+            id: "team".into(),
+            path: folder.into(),
+        },
+    )
+    .unwrap();
+}
+
+// [missions.wait] [prompt.choice]
+#[test]
+fn a_binding_after_setup_stops_scheduled_workers_and_queued_manager_turns() {
+    let bed = Bed::new();
+    let id = bed.start("Uploads");
+    let folder = bed.home.path().join("work");
+    *lock(&bed.stand.now) += 120;
+    let pending = bed
+        .desk
+        .look(bed.clock())
+        .unwrap()
+        .into_iter()
+        .find(|task| matches!(task, Task::Think { .. }))
+        .unwrap();
+    let new = NewMission {
+        key: "shepherd/one".into(),
+        title: "Shepherd".into(),
+        brief: "Check this project.".into(),
+        folder: folder.to_string_lossy().into(),
+        by: Author::Person,
+        auto_stop: None,
+    };
+    let scheduled = bed
+        .db()
+        .create_mission_with_schedule(&new, bed.now(), Some(Default::default()))
+        .unwrap()
+        .0
+        .id;
+    bed.stand.world().models = vec![ready(Family::Sol, Effort::Low)];
+    bind_project(&bed, &folder);
+    let news = bed.desk.carry_out(&pending, bed.clock());
+    bed.desk.hear(news, bed.clock());
+    let tasks = bed.desk.look(bed.clock()).unwrap();
+    assert!(!tasks.iter().any(|task| matches!(
+        task,
+        Task::Think { .. }
+            | Task::Do {
+                what: Do::Open { .. } | Do::OpenChat { .. } | Do::Type { .. },
+                ..
+            }
+    )));
+    assert!(bed.mission(&id).1.began.is_empty());
+    assert!(bed.turns().is_empty() && bed.panes().is_empty());
+    edit_connections(bed.home.path(), ConnectionEdit::Unbind(folder)).unwrap();
+    bed.wait(5);
+    assert_eq!(bed.turns(), ["claude:a"]);
+    assert_eq!(bed.panes(), [format!("{scheduled}-w1")]);
+}
+
+// [missions.reads-only]
+#[test]
+fn connection_sessions_stay_out_of_the_manager_prompt_and_files() {
+    let bed = Bed::new();
+    let id = bed.start("Uploads");
+    let state = &bed.desk.state;
+    for name in ["ordinary", "private", "partial"] {
+        let mut row = task(name);
+        row.cwd = bed.mission(&id).0.folder;
+        row.title = format!("{name} cedar plan");
+        row.headline = format!("{name} sparrow result");
+        if name == "private" {
+            row.facets.insert(vapor_proto::connection::CONNECTION_FACET.into(), json!({
+                "id":"team","source":"codex-api","model":"sample","payer":"Team","revision":"one"
+            }));
+        } else if name == "partial" {
+            row.facets
+                .insert(vapor_proto::connection::SPACE_FACET.into(), json!("sample"));
+        }
+        bed.stand.tokio.block_on(state.add_session(row)).unwrap();
+    }
+    let shown = crate::home::read(state);
+    assert!(
+        shown
+            .sessions
+            .iter()
+            .any(|s| s.title == "private cedar plan" && s.summary == "private sparrow result")
+    );
+    *lock(&bed.stand.now) += 120;
+    bed.desk.look(bed.clock()).unwrap();
+    let managed = bed.db().managed_mission(&id).unwrap().unwrap();
+    let mut known = bed.desk.know(managed, bed.clock()).unwrap();
+    let turn = known.manager.turn.clone().unwrap();
+    let dir = bed.home.path().join("turn");
+    let call = bed
+        .desk
+        .ready(
+            &mut known,
+            &turn,
+            &dir,
+            bed.clock(),
+            &AtomicBool::new(false),
+        )
+        .unwrap()
+        .unwrap();
+    for text in [
+        call.input,
+        std::fs::read_to_string(dir.join("others.md")).unwrap(),
+    ] {
+        assert!(text.contains("ordinary cedar plan") && text.contains("ordinary sparrow result"));
+        for name in ["private", "partial"] {
+            assert!(!text.contains(&format!("{name} cedar plan")));
+            assert!(!text.contains(&format!("{name} sparrow result")));
+        }
+    }
+}
+
 #[test]
 fn a_manager_uses_the_level_of_the_mission_chat_before_the_default() {
     let bed = Bed::new();
@@ -1582,6 +1707,17 @@ fn paced_worker_holds_a_queued_notice_until_the_meter_recovers() {
     bed.uses(&id, 500);
     assert!(claim().is_none());
     bed.uses(&id, 499);
+    let folder = bed.home.path().join("work");
+    bind_project(&bed, &folder);
+    let tell = Act::Tell {
+        session: "w1".into(),
+        text: "Check the second page.".into(),
+    };
+    let error = crate::missions::act(state, &id, &Author::Chat, &tell).unwrap_err();
+    assert!(error.contains("connection"), "{error}");
+    assert!(claim().is_none());
+    assert!(bed.stand.world().running.contains(&session));
+    edit_connections(bed.home.path(), ConnectionEdit::Unbind(folder)).unwrap();
     assert_eq!(claim().unwrap().text, put.text);
 }
 
@@ -1784,6 +1920,7 @@ fn only_the_current_opening_can_send_while_mission_writes_wait() {
     let writer = SqliteConn::open_file(&path).unwrap();
     let send = |key: &str| {
         dispatch(
+            &bed.desk.state,
             &db,
             &id,
             key,
@@ -1798,6 +1935,13 @@ fn only_the_current_opening_can_send_while_mission_writes_wait() {
         .unwrap()
     };
     assert_eq!(send("stale"), None);
+    assert_eq!(send(&start.key()), Some(()));
+    let folder = bed.home.path().join("work");
+    bind_project(&bed, &folder);
+    assert_eq!(send(&start.key()), None);
+    bed.desk.carry_out(&start, bed.clock());
+    assert!(bed.panes().is_empty());
+    edit_connections(bed.home.path(), ConnectionEdit::Unbind(folder)).unwrap();
     assert_eq!(send(&start.key()), Some(()));
     db.execute_cached(
         "UPDATE missions SET manager=json_set(manager,'$.plan.report_at',?2) WHERE id=?1",

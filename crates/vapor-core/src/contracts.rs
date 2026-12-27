@@ -12,6 +12,14 @@ use vapor_proto::{
 
 pub use vapor_proto::verification::CheckOutcome;
 
+/// A pinned launch must resolve to the same local configuration before any client starts.
+pub fn connection_matches(
+    saved: &vapor_proto::connection::Selection,
+    current: &vapor_proto::connection::Bound,
+) -> bool {
+    *saved == current.selection()
+}
+
 /// Deterministic clock abstraction (real wall clock in production, `SimClock` in DST).
 pub trait Clock: Send + Sync {
     fn now_secs(&self) -> u64;
