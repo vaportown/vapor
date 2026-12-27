@@ -7,12 +7,16 @@
 
 pub mod delivery;
 mod history;
+pub(crate) mod notice;
+mod upgrade;
+use upgrade::upgrade_fence;
 
 use crate::{
     VaporStore, missions,
     sqlite_ffi::{SqlRow, SqliteConn},
     verification::{Fence, WorkEvidence, decision},
 };
+use vapor_proto::work::UpgradeEdit;
 use vapor_proto::{
     LandingPhase,
     work::{Dependency, Edit, Event, Goal, Record, Subject},
@@ -293,6 +297,7 @@ impl VaporStore {
                 .checked_add(1)
                 .ok_or("No work numbers left.")?;
             let current = Record {
+                upgrade: None,
                 until,
                 merge_commit: None,
                 id: id as u64,
@@ -381,6 +386,18 @@ impl VaporStore {
                 .and_then(|n| n.checked_add(1))
                 .ok_or(STALE)?;
             if revision != current.revision {
+                // [work.request] A lost claim reply can mean the runner started.
+                // Replaying this edit must never issue a second start signal.
+                if matches!(
+                    edit,
+                    Edit::Upgrade {
+                        change: UpgradeEdit::Claim { .. }
+                    }
+                ) {
+                    return Err(
+                        "Read the job status before continuing. A claim cannot be repeated.".into(),
+                    );
+                }
                 let rows = conn.query_cached(
                     "SELECT revision,at,actor,edit FROM work_events WHERE work=?1 AND revision=?2",
                     &[id.into(), new.into()],
@@ -417,25 +434,38 @@ impl VaporStore {
                     return Err("Choose a reviewer who did not propose this commit.".into());
                 }
             }
-            let effect_key = if let Edit::Pending { key, .. } = edit {
-                if !conn
+            let owner = current.owner.clone();
+            let at = now.max(current.updated);
+            change(&mut current)?;
+            upgrade_fence(conn, &current, edit)?;
+            // [work.request] A signed claim spends its job ID in the same
+            // namespace as other external actions, even after settlement.
+            let effect_key = match edit {
+                Edit::Pending { key, .. } => Some(key.clone()),
+                Edit::Upgrade {
+                    change: UpgradeEdit::Claim { .. },
+                } => Some(
+                    current
+                        .upgrade
+                        .as_deref()
+                        .ok_or("Read the current proposal.")?
+                        .job
+                        .clone(),
+                ),
+                _ => None,
+            };
+            if let Some(key) = &effect_key
+                && !conn
                     .query_cached(
                         "SELECT 1 FROM work_events WHERE work=?1 AND effect_key=?2",
                         &[id.into(), key.as_str().into()],
                     )?
                     .is_empty()
-                {
-                    return Err(
-                        "This effect key has been used. Read its outcome before continuing.".into(),
-                    );
-                }
-                Some(key.clone())
-            } else {
-                None
-            };
-            let owner = current.owner.clone();
-            let at = now.max(current.updated);
-            change(&mut current)?;
+            {
+                return Err(
+                    "This effect key has been used. Read its outcome before continuing.".into(),
+                );
+            }
             current.revision = new as u64;
             current.updated = at;
             let state = serde_json::to_string(&current).map_err(|e| e.to_string())?;
@@ -462,6 +492,7 @@ impl VaporStore {
                 ],
             )?;
             delivery::record(conn, &current, edit, recipient, at)?;
+            notice::changed(conn, &self.device.host, &current, edit, at)?;
             if !current.open() || current.owner != owner {
                 if let Subject::Mission(from) = &owner {
                     missions::work_changed(conn, from, id, None, at)?;

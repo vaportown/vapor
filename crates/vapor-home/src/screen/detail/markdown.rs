@@ -3,7 +3,9 @@
 
 //! Styles for the words of a session. A link keeps its destination in the text.
 //! Nothing in a message can create a button or send terminal instructions.
+//! Match is the bold face in ordinary rows, including on monochrome terminals.
 
+use super::document::Rows;
 use super::*;
 use crate::view::{CellWidth, Ground};
 
@@ -29,9 +31,8 @@ impl Paragraph {
             let head = &rest[..pos];
             let tail = &rest[pos..];
             start = pos + 1;
-            if tail.starts_with('[') {
+            if let Some(after) = tail.strip_prefix('[') {
                 // Stop at the next bracket even on a line of incomplete links.
-                let after = &tail[1..];
                 if !head.ends_with(char::is_alphanumeric)
                     && let Some(end) = after.find(['[', ']'])
                     && let Some(address) = after[end..].strip_prefix("](")
@@ -39,7 +40,7 @@ impl Paragraph {
                     && address.as_bytes()[stop] == b')'
                 {
                     self.push(head, base);
-                    self.push(&after[..end], Tone::Title);
+                    self.push(&after[..end], Tone::Match);
                     self.push(" ", base);
                     self.push(&address[..stop], Tone::Changed);
                     rest = &address[stop + 1..];
@@ -56,9 +57,9 @@ impl Paragraph {
                 }
                 if tail.starts_with("**") {
                     start += 1;
-                    ("**", Tone::Title)
+                    ("**", Tone::Match)
                 } else {
-                    ("*", Tone::Title)
+                    ("*", Tone::Match)
                 }
             };
             let after = &tail[mark.len()..];
@@ -78,14 +79,13 @@ impl Paragraph {
         self.push(rest, base);
     }
 
-    fn rows(self, out: &mut Vec<Line>, width: usize, marker: &str, code: bool) {
+    fn rows(self, out: &mut Rows, width: usize, marker: &str, code: bool) {
         let indent = marker.width().min(width.saturating_sub(2));
         let mut spans = self.ends.into_iter().peekable();
         let mut cursor = 0;
         for (i, text) in wrap(&self.text, width - indent, 0).into_iter().enumerate() {
-            let mut left = Vec::new();
             if i == 0 && indent > 0 {
-                left.push(Piece::new(Tone::Dim, marker));
+                out.span(Tone::Dim, marker);
             }
             // wrap drops the space at a word break.
             cursor += self.text[cursor..].find(&text).unwrap_or_default();
@@ -99,21 +99,20 @@ impl Paragraph {
                     continue;
                 }
                 let next = limit.min(end);
-                left.push(Piece::new(tone, &self.text[cursor..next]));
+                out.span(tone, &self.text[cursor..next]);
                 cursor = next;
             }
-            out.push(Line {
-                indent: if i == 0 { 0 } else { indent as u16 },
-                ground: if code { Ground::Soft } else { Ground::None },
-                ..Line::new("content", left)
-            });
+            out.finish(
+                if i == 0 { 0 } else { indent as u16 },
+                if code { Ground::Soft } else { Ground::None },
+            );
         }
     }
 }
 
 /// Block markers only count at the start of a line. Indentation and Markdown
 /// punctuation inside a code block belong to the code.
-pub(super) fn render(out: &mut Vec<Line>, text: &str, width: usize) {
+pub(super) fn render(out: &mut Rows, text: &str, width: usize) {
     let mut fence = None;
     for line in text.lines() {
         let expanded = line.replace('\t', "    ");
@@ -149,7 +148,7 @@ pub(super) fn render(out: &mut Vec<Line>, text: &str, width: usize) {
         let mut marker = String::new();
         let mut tone = Tone::Text;
         let value = if (1..=6).contains(&(body.len() - heading.len())) && heading.starts_with(' ') {
-            tone = Tone::Title;
+            tone = Tone::Match;
             heading.trim_start()
         } else if space.len() + 4 <= width
             && (body.starts_with("- ") || body.starts_with("* ") || body.starts_with("+ "))
@@ -181,12 +180,13 @@ mod tests {
     // [sessions.open]
     #[test]
     fn prose_wraps_with_styles_and_code_keeps_its_punctuation() {
-        let mut rows = Vec::new();
+        let mut rows = Rows::default();
         render(
             &mut rows,
             "## Changes\n- **Two workers** held `lock`.\n> [test](a.rs)\n```rust\n  **v = 2;\n```\n**unfinished\nsrc/**/*.rs",
             14,
         );
+        let rows: Vec<_> = (0..rows.len()).map(|i| rows.line(i)).collect();
         assert_eq!(
             rows.iter().map(Line::text).collect::<Vec<_>>(),
             [
@@ -200,8 +200,12 @@ mod tests {
                 "src/**/*.rs"
             ]
         );
-        assert_eq!(rows[0].left, [Piece::new(Tone::Title, "Changes")]);
-        assert_eq!(rows[1].left[1], Piece::new(Tone::Title, "Two workers"));
+        for piece in [&rows[0].left[0], &rows[1].left[1]] {
+            let Piece::Text { tone, .. } = piece else {
+                panic!()
+            };
+            assert!(crate::theme::Theme::default().look(*tone).bold, "{piece:?}");
+        }
         assert_eq!(rows[2].indent, 2);
         assert_eq!(rows[2].left[1], Piece::new(Tone::Changed, "lock"));
         assert_eq!(rows[5].ground, Ground::Soft);
@@ -211,9 +215,9 @@ mod tests {
         // [sessions.open] [screen.widths]
         #[test]
         fn arbitrary_markup_fits(text in "[界🦀a **#`~+_>0.()\\[\\]\\t\\n\\u{301}]{0,200}", width in 8usize..80) {
-            let mut rows = Vec::new();
+            let mut rows = Rows::default();
             render(&mut rows, &text, width);
-            for row in rows {
+            for row in (0..rows.len()).map(|i| rows.line(i)) {
                 proptest::prop_assert!(usize::from(row.indent) + row.left.iter().map(Piece::width).sum::<usize>() <= width);
                 proptest::prop_assert!(row.tap.is_none());
             }

@@ -21,7 +21,7 @@ use axum::routing::post;
 use axum::{Extension, Json, Router};
 use vapor_core::shepherd_sweep::{
     LandingFact, MissionSessionRole, PrFact, RevivalFact, SessionEndKind, SessionFact, SweepInput,
-    WorktreeFact, evaluate_session_sweep,
+    UpgradeFact, WorktreeFact, evaluate_session_sweep,
 };
 use vapor_os::command_output::capture;
 use vapor_os::paths::dot_git;
@@ -81,6 +81,75 @@ async fn handle_sweep(
         )
             .into_response(),
     }
+}
+
+// [work.request] An upgrade can outlive its session. Project identity spans
+// linked worktrees, so filter on the request even if the session disappeared.
+// Strip the plan, runner, and original and current owners before classification.
+fn upgrade_facts(
+    records: &[vapor_proto::work::Record],
+    tasks: &[TaskRecord],
+    request: &SessionSweepRequest,
+) -> Result<Vec<UpgradeFact>, String> {
+    use vapor_proto::work::{Subject, UpgradePhase};
+
+    if !records.iter().any(|r| r.upgrade.is_some()) {
+        return Ok(Vec::new());
+    }
+    let project = request
+        .folder
+        .as_deref()
+        .map(|folder| vapor_field::project(folder).ok_or("Choose a project folder."))
+        .transpose()?;
+    let caller = request.exclude_session.as_deref();
+    let mut excluded = BTreeSet::new();
+    if let Some(id) = caller {
+        excluded.insert(id);
+    }
+    let mut own_mission = None;
+    for t in tasks {
+        let alias = t.session_id.as_ref().map(|s| s.0.as_str());
+        let mission = mission_of(t);
+        let own = caller.is_some_and(|c| c == t.id || Some(c) == alias);
+        if own {
+            own_mission = mission.map(|(id, _)| id);
+        }
+        if own || (!request.include_missions && mission.is_some()) {
+            excluded.insert(t.id.as_str());
+            excluded.extend(alias);
+        }
+    }
+    let skip = |subject: &Subject| match subject {
+        Subject::Session(id) => excluded.contains(id.as_str()),
+        Subject::Mission(id) => !request.include_missions || Some(id.as_str()) == own_mission,
+    };
+    Ok(records
+        .iter()
+        .filter_map(|r| {
+            let u = r.upgrade.as_deref()?;
+            if !r.open()
+                || project.as_ref().is_some_and(|p| p != &r.project)
+                || skip(&r.owner)
+                || skip(&u.owner)
+                || u.proposer
+                    .strip_prefix("session/")
+                    .is_some_and(|id| excluded.contains(id))
+            {
+                return None;
+            }
+            match u.phase {
+                UpgradePhase::Authorized => Some(UpgradeFact::Authorized {
+                    work: r.id,
+                    expires: u.expires,
+                }),
+                UpgradePhase::Claimed => Some(UpgradeFact::Claimed {
+                    work: r.id,
+                    claimed: u.changed,
+                }),
+                _ => None,
+            }
+        })
+        .collect())
 }
 
 pub(crate) fn collect_and_evaluate(
@@ -156,6 +225,7 @@ pub(crate) fn collect_and_evaluate(
             .then_with(|| a.id.cmp(&b.id))
     });
 
+    let mut upgrades = Vec::new();
     // Snapshot SQLite facts (open notifications, landings, PRs, revivals, missions).
     let (
         open_notifs,
@@ -168,6 +238,16 @@ pub(crate) fn collect_and_evaluate(
         worker_reports_known,
     ) = match state.vapor_store() {
         Ok(db) => {
+            match db
+                .work_list(None)
+                .and_then(|rows| upgrade_facts(&rows, &records, request))
+            {
+                Ok(rows) => upgrades = rows,
+                Err(_) => unknowns.push(SweepUnknown {
+                    scope: "upgrades".into(),
+                    reason: "Vapor could not check open upgrade requests for this project.".into(),
+                }),
+            }
             let notifs = match db.sessions_with_open_notifications() {
                 Ok(list) => Some(list.into_iter().collect::<BTreeSet<_>>()),
                 Err(e) => {
@@ -597,6 +677,7 @@ pub(crate) fn collect_and_evaluate(
         prs,
         revivals,
         landings,
+        upgrades,
         unknowns,
         worktrees_unreadable: git.unreadable,
         truncated: truncated || git.truncated,
@@ -1006,6 +1087,121 @@ mod tests {
             origin: TaskOrigin::Dispatch,
             facets: Default::default(),
         }
+    }
+
+    // [work.request] Survey the store without the runner, even after
+    // the owner exits. An ordinary progress edit cannot reset a claim's age.
+    #[test]
+    fn upgrade_findings_are_scoped_read_only_and_omit_runner_details() {
+        use vapor_core::work::{Actor, update_at};
+        use vapor_proto::work::{Edit, Subject, UpgradeEdit as Change, UpgradePlan};
+        let dir = crate::TempDir::new("sweep-upgrade");
+        let state = test_daemon(&dir);
+        let db = state.vapor_store().unwrap();
+        let folder = dir.to_str().unwrap();
+        let project = vapor_field::project(folder).unwrap();
+        let mut row = db
+            .work_start(
+                &Subject::Session("writer".into()),
+                &project,
+                "build",
+                "private title",
+                "private next",
+                1,
+                folder,
+            )
+            .unwrap();
+        let plan = UpgradePlan {
+            runner: "private-runner".into(),
+            from: "a".repeat(64),
+            to: "b".repeat(64),
+            image: "c".repeat(64),
+            plan: "d".repeat(64),
+        };
+        let owner = Actor::Session("writer");
+        let job = "1234567890abcdef1234567890abcdef";
+        let upgrade = |change| Edit::Upgrade { change };
+        let apply = |row: &vapor_proto::work::Record, who: Actor, edit: Edit| {
+            let now = row.updated + 1;
+            db.work_change(
+                row.id,
+                row.revision,
+                &who.name(),
+                &edit,
+                now,
+                None,
+                None,
+                |r| update_at(r, who, &edit, &[], now, job),
+            )
+            .unwrap()
+        };
+        row = apply(&row, owner, upgrade(Change::Propose { plan }));
+        row = apply(
+            &row,
+            Actor::Person,
+            upgrade(Change::Authorize {
+                public_key: "e".repeat(64),
+            }),
+        );
+        let mut request = SessionSweepRequest {
+            folder: Some(folder.into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            collect_and_evaluate(&state, &request).findings[0].kind,
+            SweepKind::ExpiredUpgrade
+        );
+        row = apply(
+            &row,
+            owner,
+            upgrade(Change::Claim {
+                signature: "f".repeat(128),
+            }),
+        );
+        let claimed_at = row.updated;
+        row = apply(
+            &row,
+            owner,
+            Edit::Progress {
+                next: "private status".into(),
+            },
+        );
+        let report = collect_and_evaluate(&state, &request);
+        assert_eq!(report.findings.len(), 1);
+        let item = &report.findings[0];
+        assert_eq!(item.kind, SweepKind::StalledUpgrade);
+        assert_eq!(item.age_secs, report.checked_at_secs - claimed_at);
+        let json = serde_json::to_string(item).unwrap();
+        for hidden in ["writer", "private", job, &"e".repeat(64), &"b".repeat(64)] {
+            assert!(!json.contains(hidden));
+        }
+        assert_eq!(db.work_get(row.id).unwrap(), row);
+        let mut linked = row.clone();
+        linked.owner = Subject::Mission("release".into());
+        let caller = task(&state, "writer", &dir, TaskState::Idle);
+        request.exclude_session = Some("vapor-writer".into());
+        assert!(
+            upgrade_facts(std::slice::from_ref(&row), &[caller], &request)
+                .unwrap()
+                .is_empty()
+        );
+        request.exclude_session = None;
+        request.include_missions = false;
+        assert!(upgrade_facts(&[linked], &[], &request).unwrap().is_empty());
+        request.folder = Some(dir.join(".config").to_str().unwrap().into());
+        assert!(collect_and_evaluate(&state, &request).findings.is_empty());
+        apply(
+            &row,
+            Actor::Person,
+            upgrade(Change::Inconclusive {
+                reason: "Missing report".into(),
+            }),
+        );
+        assert!(
+            collect_and_evaluate(&state, &SessionSweepRequest::default())
+                .findings
+                .is_empty()
+        );
     }
 
     // [shepherd.disk]

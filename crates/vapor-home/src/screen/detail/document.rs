@@ -5,8 +5,77 @@
 //! Only the session being read keeps wrapped text in memory.
 
 use super::*;
+use crate::view::Ground;
 use vapor_proto::home::{Chapter, Moment, MomentKind, Recent};
 use vapor_proto::work::{Card, Subject};
+
+/// Store the text once. Run boundaries replace a String per word, and row
+/// boundaries replace a Line and its allocations for every offscreen row.
+#[derive(Default)]
+pub(super) struct Rows {
+    text: String,
+    runs: Vec<(usize, Tone)>,
+    ends: Vec<(usize, u16, Ground)>,
+}
+
+impl Rows {
+    pub fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.ends.is_empty()
+    }
+
+    pub fn span(&mut self, tone: Tone, text: &str) {
+        self.text.push_str(text);
+        self.runs.push((self.text.len(), tone));
+    }
+
+    pub fn finish(&mut self, indent: u16, ground: Ground) {
+        self.ends.push((self.runs.len(), indent, ground));
+    }
+
+    fn push(&mut self, tone: Tone, text: &str) {
+        self.span(tone, text);
+        self.finish(0, Ground::None);
+    }
+
+    pub fn line(&self, index: usize) -> Line {
+        let (end, indent, ground) = self.ends[index];
+        let first = if index == 0 {
+            0
+        } else {
+            self.ends[index - 1].0
+        };
+        let mut start = if first == 0 {
+            0
+        } else {
+            self.runs[first - 1].0
+        };
+        let left = self.runs[first..end]
+            .iter()
+            .map(|&(to, tone)| {
+                let piece = Piece::new(tone, &self.text[start..to]);
+                start = to;
+                piece
+            })
+            .collect();
+        Line {
+            indent,
+            ground,
+            ..Line::new("content", left)
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Anchor {
+    Start,
+    End,
+    Chapter(u32),
+    Message(MomentKind, Secs),
+}
 
 #[derive(Default)]
 pub(super) struct Document {
@@ -14,8 +83,9 @@ pub(super) struct Document {
     pub page: Page,
     pub offset: usize,
     pub height: usize,
-    pub rows: Vec<Line>,
-    manual: bool,
+    pub rows: Rows,
+    sections: Vec<(Anchor, usize)>,
+    position: Option<(Anchor, usize)>,
     turn: usize,
     latest: usize,
     stamp: Option<(u64, u64, Page, u16)>,
@@ -26,7 +96,7 @@ pub(super) struct Document {
 impl Document {
     pub fn select(&mut self, page: Page) {
         self.page = page;
-        self.manual = false;
+        self.position = None;
     }
 
     pub fn chapters_above(&self) -> bool {
@@ -34,44 +104,63 @@ impl Document {
     }
 
     pub fn scroll(&mut self, by: isize) {
-        self.manual = true;
-        self.offset = self
-            .offset
-            .saturating_add_signed(by)
-            .min(self.rows.len().saturating_sub(self.height));
+        let end = self.rows.len().saturating_sub(self.height);
+        let next = self.offset.saturating_add_signed(by).min(end);
+        if next == self.offset {
+            return;
+        }
+        self.offset = next;
+        // A full question or a new chapter can arrive above the words on
+        // screen. Keep the distance into the section the person scrolled to.
+        self.position = Some(if next == end {
+            (Anchor::End, 0)
+        } else if let Some(&(anchor, start)) =
+            self.sections.iter().rev().find(|(_, row)| *row <= next)
+        {
+            (anchor, next - start)
+        } else {
+            (Anchor::Start, next)
+        });
     }
 
     pub fn fit(&mut self, height: usize) {
-        let end = self.rows.len().saturating_sub(self.height);
-        if self.manual && self.offset > 0 && self.offset == end {
-            self.offset = self.rows.len().saturating_sub(height);
-        }
         self.height = height;
-        if !self.manual {
-            // Leave a short question above the answer. A long question is one
-            // scroll away and never pushes a new answer below the fold.
-            self.offset = if self.latest - self.turn <= height / 3 {
-                self.turn
-            } else {
-                self.latest
-            };
+        let end = self.rows.len().saturating_sub(height);
+        let selected = self.position.and_then(|(anchor, delta)| match anchor {
+            Anchor::End => Some(end),
+            Anchor::Start => Some(delta),
+            // Several tool calls can share a second. Keep the nearest match.
+            _ => self
+                .sections
+                .iter()
+                .filter(|(key, _)| *key == anchor)
+                .map(|(_, start)| start + delta)
+                .min_by_key(|row| self.offset.abs_diff(*row)),
+        });
+        // Leave a short question above the answer. A long question is one
+        // scroll away and never pushes a new answer below the fold.
+        let latest = if self.latest - self.turn <= height / 3 {
+            self.turn
+        } else {
+            self.latest
+        };
+        if selected.is_none() {
+            self.position = None;
         }
-        self.offset = self.offset.min(self.rows.len().saturating_sub(height));
+        self.offset = selected.unwrap_or(latest).min(end);
     }
 
     fn section(&mut self, title: &str) {
         if !self.rows.is_empty() {
-            self.rows.push(Line::new("content", Vec::new()));
+            self.rows.finish(0, Ground::None);
         }
-        self.rows.push(words(Tone::Name, title));
+        self.rows.push(Tone::Name, title);
     }
 
     fn literal(&mut self, text: &str, width: usize) {
-        self.rows.extend(
-            wrap(text, width, 0)
-                .into_iter()
-                .map(|s| words(Tone::Text, s)),
-        );
+        for line in wrap(text, width, 0) {
+            self.rows.push(Tone::Text, &line);
+        }
     }
 
     fn message(&mut self, label: &str, m: &Moment, cx: &Cx) {
@@ -80,6 +169,8 @@ impl Document {
         let clipped = m.text.ends_with('…') && m.text.chars().count() == Recent::PREVIEW + 1;
         let prefix = if clipped { "Excerpt · " } else { "" };
         self.section(&format!("{prefix}{label} · {when}"));
+        self.sections
+            .push((Anchor::Message(m.kind, m.at), self.rows.len() - 1));
         if matches!(
             m.kind,
             MomentKind::Asked | MomentKind::Said | MomentKind::Update
@@ -133,7 +224,8 @@ impl Document {
         self.work.extend(work.cloned());
         self.chapters.clear();
         self.chapters.extend(chapters.cloned());
-        self.rows.clear();
+        self.rows = Rows::default();
+        self.sections.clear();
         self.turn = 0;
         self.latest = 0;
         let width = usize::from(cx.width);
@@ -143,18 +235,18 @@ impl Document {
                 chapters.sort_by_key(|c| c.number);
                 for c in chapters {
                     if !self.rows.is_empty() {
-                        self.rows.push(Line::new("content", Vec::new()));
+                        self.rows.finish(0, Ground::None);
                     }
                     self.turn = self.rows.len();
                     self.latest = self.turn;
                     let when = tiles::time(c.at, cx.now, cx.utc_offset);
                     let label = format!("Chapter {} · {when}", c.number);
-                    self.rows.push(words(Tone::Dim, label));
-                    self.rows.extend(
-                        wrap(&c.title, width, 0)
-                            .into_iter()
-                            .map(|s| words(Tone::Title, s)),
-                    );
+                    self.sections
+                        .push((Anchor::Chapter(c.number), self.rows.len()));
+                    self.rows.push(Tone::Dim, &label);
+                    for line in wrap(&c.title, width, 0) {
+                        self.rows.push(Tone::Match, &line);
+                    }
                     markdown::render(&mut self.rows, &c.summary, width);
                 }
                 // The current exchange follows the summaries in reading order.
@@ -202,7 +294,7 @@ impl Document {
                         _ => "No answer to show yet.",
                     };
                     self.latest = self.rows.len();
-                    self.rows.push(words(Tone::Dim, message));
+                    self.rows.push(Tone::Dim, message);
                 }
                 if waiting {
                     self.latest = self.rows.len() + usize::from(!self.rows.is_empty());
@@ -217,11 +309,9 @@ impl Document {
                     }
                 }
                 let tab = if cx.width < 35 { "Log" } else { "Activity" };
-                self.rows.extend(
-                    crate::work::summary(&self.work, width, tab)
-                        .into_iter()
-                        .map(|(tone, text)| words(tone, text)),
-                );
+                for (tone, line) in crate::work::summary(&self.work, width, tab) {
+                    self.rows.push(tone, &line);
+                }
             }
             Page::History => {
                 self.section("Session");
@@ -235,8 +325,7 @@ impl Document {
                     markdown::render(&mut self.rows, &session.summary, width);
                 }
                 if recent.is_some_and(|r| r.more) {
-                    self.rows
-                        .push(words(Tone::Dim, "Reading earlier messages…"));
+                    self.rows.push(Tone::Dim, "Reading earlier messages…");
                 }
                 for m in moments {
                     match m.kind {
@@ -247,11 +336,9 @@ impl Document {
                 }
             }
             Page::Activity => {
-                self.rows.extend(
-                    crate::work::details(&self.work, width)
-                        .into_iter()
-                        .map(|(tone, text)| words(tone, text)),
-                );
+                for (tone, line) in crate::work::details(&self.work, width) {
+                    self.rows.push(tone, &line);
+                }
                 for m in moments {
                     let label = match m.kind {
                         MomentKind::Said | MomentKind::Asked => continue,
@@ -271,14 +358,9 @@ impl Document {
                     }
                 }
                 if self.rows.is_empty() {
-                    self.rows
-                        .push(words(Tone::Dim, "No recorded activity yet."));
+                    self.rows.push(Tone::Dim, "No recorded activity yet.");
                 }
             }
         }
     }
-}
-
-fn words(tone: Tone, text: impl Into<String>) -> Line {
-    Line::new("content", vec![Piece::new(tone, text)])
 }

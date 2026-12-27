@@ -774,6 +774,50 @@ fn a_full_answer_arrives_on_hover_and_keeps_its_place_on_pin() {
     assert!(shown.contains("One worker retried twice."), "{shown}");
 }
 
+// [sessions.open] [screen.fast]
+#[test]
+fn expanding_a_request_above_the_answer_keeps_the_line_being_read() {
+    for (answer, by, visible) in [
+        ("All retries passed".to_owned(), 3, "All retries passed"),
+        (
+            (1..=80).map(|n| format!("Step {n}\n")).collect(),
+            12,
+            "Step 12",
+        ),
+    ] {
+        let mut home = sample::busy();
+        home.needs.clear();
+        let mut recent = home.recent("s0").unwrap().clone();
+        recent
+            .moments
+            .retain(|m| matches!(m.kind, MomentKind::Asked | MomentKind::Said));
+        recent.moments.truncate(2);
+        recent.moments[0].text = "An earlier request\n".repeat(500);
+        recent.moments[1].text = answer;
+        home.recent = vec![recent.clone()];
+        let mut screen = opened(home, true, 120, 32);
+        screen.frame();
+        point_at_session(&mut screen, "s0", 500);
+        screen.settle(700);
+        let col = Columns::of(120).conversation().left;
+        screen.input(Input::Wheel { by, col }, 1000);
+        let before = text(&mut screen);
+        assert!(before.contains(visible), "{before}");
+        recent.seq += 1;
+        screen.daemon(
+            FromDaemon::Event(HomeEvent::Change(Box::new(HomeChange {
+                version: screen.home.version + 1,
+                recent: vec![recent],
+                ..Default::default()
+            }))),
+            1800,
+        );
+        screen.settle(2000);
+        let after = text(&mut screen);
+        assert!(after.contains(visible), "{after}");
+    }
+}
+
 // [sessions.open] [screen.fast] An explicit open skips the pause for hovering
 // and the pause for moving rows. Simulate a feed that answers in one millisecond.
 #[test]

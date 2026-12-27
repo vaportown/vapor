@@ -13,6 +13,7 @@ use crate::VaporStore;
 use crate::notifications::{self, NotificationRow, Write};
 use crate::sqlite_ffi::{SqlRow, SqlVal, SqliteConn};
 use crate::verification::Fence;
+use crate::work::notice;
 use std::collections::BTreeMap;
 use vapor_events::{Timestamp, Trust};
 use vapor_notify::{
@@ -528,7 +529,12 @@ pub(crate) fn work_reviewed(
     work_message(conn, id, text, now)
 }
 
-fn work_message(conn: &SqliteConn, id: &str, text: String, now: Secs) -> Result<(), String> {
+pub(crate) fn work_message(
+    conn: &SqliteConn,
+    id: &str,
+    text: String,
+    now: Secs,
+) -> Result<(), String> {
     append(
         conn,
         id,
@@ -965,6 +971,7 @@ pub(crate) fn settled(
                  WHERE id=?1",
                 &[id.as_str().into(), now_secs.into()],
             )?;
+            notice::withdraw(conn, host, id, now_secs)?;
             note(conn, id, "Archived.", now_secs)?;
         }
         return Ok(());
@@ -1342,7 +1349,9 @@ impl VaporStore {
         now: Secs,
     ) -> Result<MissionRecord, String> {
         Self::validate_edit(edit, now)?;
-        self.write_missions(|conn| Self::edit_in(conn, id, edit, by, session, now, None))
+        self.write_missions(|conn| {
+            Self::edit_in(conn, id, edit, by, session, (&self.device.host, now), None)
+        })
     }
 
     /// A person pinned definitions outside the write transaction. A concurrent
@@ -1359,7 +1368,15 @@ impl VaporStore {
             if get(conn, &base.id)?.revision != base.revision {
                 return Err("The mission changed. Read it again before setting its checks.".into());
             }
-            Self::edit_in(conn, &base.id, edit, Author::Person, None, now, Some(pins))
+            Self::edit_in(
+                conn,
+                &base.id,
+                edit,
+                Author::Person,
+                None,
+                (&self.device.host, now),
+                Some(pins),
+            )
         })
     }
 
@@ -1397,7 +1414,7 @@ impl VaporStore {
         edit: &Edit,
         by: Author,
         session: Option<&str>,
-        now: Secs,
+        (host, now): (&str, Secs),
         pins: Option<&[Requirement]>,
     ) -> Result<MissionRecord, String> {
         let old = get(conn, id)?;
@@ -1590,6 +1607,9 @@ impl VaporStore {
                     checks_changed.into(),
                 ],
             )?;
+        if reconsider {
+            notice::withdraw(conn, host, id, now)?;
+        }
         if let Some(pins) = changed_pins {
             set_checks(conn, id, pins)?;
         }
@@ -1675,6 +1695,7 @@ impl VaporStore {
                 now.into(),
             ],
         )?;
+        notice::withdraw(conn, host, id, now)?;
         note(conn, id, words, now)?;
         get(conn, id)
     }
@@ -2104,6 +2125,9 @@ impl VaporStore {
                     now.into(),
                 ],
             )?;
+            if old.status != step.status {
+                notice::withdraw(conn, host, &step.id, now)?;
+            }
             for line in &step.lines {
                 append(conn, &step.id, line, now)?;
             }

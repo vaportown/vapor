@@ -127,6 +127,8 @@ jobs:
       - name: Replay a failure, a repair, and a stale mission after a restart
         run: |
           cargo build --locked --bin vapor --bin vapord --bin vapor-field
+          python3 -IB scripts/test-work-upgrade.py target/debug
+          python3 -IB scripts/test-run-work-upgrade.py target/debug
           python3 -B scripts/field-lab/test_lab.py
           python3 -B scripts/field-lab/check_replay.py
           export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"

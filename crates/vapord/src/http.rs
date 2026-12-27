@@ -260,6 +260,11 @@ fn scoped_router(
                             .layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
                     )
                     .route(
+                        vapor_proto::guidance::ROUTE,
+                        post(crate::guidance::handle)
+                            .layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
+                    )
+                    .route(
                         vapor_proto::field::ROUTE,
                         post(crate::field::handle)
                             .layer(axum::extract::DefaultBodyLimit::max(32 * 1024)),

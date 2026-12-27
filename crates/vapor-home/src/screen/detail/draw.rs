@@ -255,7 +255,7 @@ impl Screen {
                     "rex",
                 ));
             }
-            let mut title = vec![Piece::new(Tone::Title, &s.title)];
+            let mut title = vec![Piece::new(Tone::Match, &s.title)];
             // Below 30 cells, put Back before the title so View and Rex both fit.
             if attachment.is_some() && cx.width < 30 {
                 title.insert(0, action);
@@ -367,8 +367,8 @@ impl Screen {
         for (y, line) in (0..top).zip(head) {
             add(y, line);
         }
-        for (y, line) in (top..bottom).zip(doc.rows.iter().skip(doc.offset)) {
-            add(y, line.clone());
+        for (y, index) in (top..bottom).zip(doc.offset..doc.rows.len()) {
+            add(y, doc.rows.line(index));
         }
         // The reply field stays mounted. Only use rows left after the conversation.
         if let Some(card) = attachment {

@@ -67,6 +67,9 @@ pub enum Action {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Edit {
+    Upgrade {
+        change: UpgradeEdit,
+    },
     Progress {
         next: String,
     },
@@ -154,6 +157,8 @@ impl Goal {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Record {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upgrade: Option<Box<Upgrade>>,
     /// The result of a merge, distinct from the head that underwent review.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_commit: Option<String>,
@@ -222,4 +227,76 @@ pub struct Reply {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flow: Option<Flow>,
     pub items: Vec<Report>,
+}
+
+// A person selects a trusted runner independently of the proposal. No
+// executable, script, path, credential, or server address crosses this API.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpgradePlan {
+    pub runner: String,
+    pub from: String,
+    pub to: String,
+    pub image: String,
+    pub plan: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    Passed,
+    Failed,
+    NeverStarted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum UpgradeEdit {
+    Propose {
+        plan: UpgradePlan,
+    },
+    Authorize {
+        public_key: String,
+    },
+    Revoke,
+    Claim {
+        signature: String,
+    },
+    Receipt {
+        outcome: Outcome,
+        clone_id: String,
+        signature: String,
+    },
+    Inconclusive {
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpgradePhase {
+    Proposed,
+    Authorized,
+    Claimed,
+    Revoked,
+    Settled(Outcome),
+    Inconclusive,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Upgrade {
+    pub plan: UpgradePlan,
+    pub proposer: String,
+    pub owner: Subject,
+    pub phase: UpgradePhase,
+    /// [work.request] Once the person authorizes a run, further proposals
+    /// retain the requirement for a passing receipt.
+    #[serde(default)]
+    pub required: bool,
+    pub job: String,
+    pub public_key: String,
+    pub expires: u64,
+    pub changed: u64,
+    pub clone_id: String,
 }

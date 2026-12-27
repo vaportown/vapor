@@ -1,12 +1,15 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
+mod upgrades;
+
 use super::*;
 use proptest::prelude::*;
 
 fn request() -> Record {
     let owner = Subject::Session("writer".into());
     Record {
+        upgrade: None,
         until: None,
         merge_commit: None,
         id: 1,
