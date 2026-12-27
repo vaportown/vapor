@@ -1697,6 +1697,8 @@ async fn a_wrapper_that_exits_after_claiming_its_start_receipt_still_settles() {
     assert_eq!(ended(&state.get_task("claim-crash").unwrap()), None);
 
     // The wrapper now crashes before calling attach; the periodic start sweep settles it.
+    // Unlock explicitly because a concurrent test fork can briefly inherit the open fd.
+    receipt.unlock().unwrap();
     drop(receipt);
     reap_starts(&state, overdue_at).await;
 
