@@ -880,8 +880,10 @@ public final class HomeFeedWatcher: @unchecked Sendable {
         var state = HomeFeedState()
         let decoder = JSONDecoder()
 
+        // Keep the last diagnosis and its action visible until the retry has a result.
+        guard isRunning() else { return }
+        onStateChange(state, .connecting)
         while isRunning() {
-            onStateChange(state, .connecting)
             let result = streamOnce(state: &state, decoder: decoder)
             if !isRunning() {
                 break
@@ -892,11 +894,10 @@ public final class HomeFeedWatcher: @unchecked Sendable {
                 onStateChange(state, .offline("Reconnecting to Vapor."))
             case .offline(let reason):
                 onStateChange(state, .offline(reason))
-            case .formatMismatch:
-                // Never leave retained snapshot data or badge counts active when the daemon
-                // rejects our wire format with HTTP 426 / 404.
+            case .rejected(let reason):
+                // Neither a missing route nor an incompatible feed can supply a current badge.
                 state = HomeFeedState()
-                onStateChange(state, .formatMismatch)
+                onStateChange(state, reason)
                 backoff = min(max(backoff, 5.0), 15.0)
             case .authRefused:
                 onStateChange(state, .authRefused)
@@ -910,7 +911,7 @@ public final class HomeFeedWatcher: @unchecked Sendable {
     private enum StreamOutcome {
         case receivedData
         case offline(String)
-        case formatMismatch
+        case rejected(DaemonConnectionState)
         case authRefused
     }
 
@@ -947,8 +948,10 @@ public final class HomeFeedWatcher: @unchecked Sendable {
         switch head.status {
         case 200:
             break
-        case 404, 426:
-            return .formatMismatch
+        case 404:
+            return .rejected(.offline("Notifications unavailable. Retrying."))
+        case 426:
+            return .rejected(.formatMismatch)
         case 401, 403:
             return .authRefused
         default:
