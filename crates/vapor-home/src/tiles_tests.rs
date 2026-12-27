@@ -185,6 +185,7 @@ fn session_column_numbers_only_known_older_releases() {
     for (release, newest, expected) in [
         (None, None, "Astra high"),
         (Some("gpt-6.3-astra"), None, "Astra high"),
+        (Some("gpt-6.3-astra-2026-12-15"), None, "Astra high"),
         (Some("gpt-6.10-astra"), None, "Astra 6.3 high"),
         (
             Some("gpt-6.3-astra"),
