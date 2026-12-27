@@ -501,3 +501,66 @@ fn a_landing_change_between_read_and_finish_invalidates_the_result() {
     }
     finish(&db, &work, None).unwrap();
 }
+// [work.request] Switching heads cannot make a previous author independent.
+#[test]
+fn a_returning_commit_remembers_its_authors_beyond_the_history_page() {
+    let db = VaporStore::open_in_memory("here").unwrap();
+    let first = start(&db);
+    let propose = |rev, actor: &str, head: &str, reviewer: &str| {
+        let head = head.repeat(40);
+        let edit = Edit::Target {
+            head: head.clone(),
+            reviewer: reviewer.into(),
+            url: None,
+        };
+        db.work_change(first.id, rev, actor, &edit, 12, None, None, |r| {
+            r.target = Some(Target {
+                head,
+                reviewer: reviewer.into(),
+                author: actor.into(),
+                url: None,
+                review: None,
+            });
+            Ok(())
+        })
+    };
+    let original = propose(1, "session/author", "a", "peer").unwrap();
+    let to = Subject::Session("other".into());
+    let changed = db
+        .work_change(
+            first.id,
+            original.revision,
+            "person",
+            &Edit::Transfer { to: to.clone() },
+            13,
+            None,
+            None,
+            |r| {
+                r.owner = to;
+                Ok(())
+            },
+        )
+        .unwrap();
+    let mut next = propose(changed.revision, "person", "b", "author").unwrap();
+    for i in 0..32 {
+        let line = format!("Case {i}");
+        next = db
+            .work_change(
+                first.id,
+                next.revision,
+                "session/other",
+                &Edit::Progress { next: line.clone() },
+                14,
+                None,
+                None,
+                |r| {
+                    r.next = line;
+                    Ok(())
+                },
+            )
+            .unwrap();
+    }
+    assert!(propose(next.revision, "session/other", "a", "author").is_err());
+    assert_eq!(db.work_get(first.id).unwrap(), next);
+    propose(next.revision, "person", "a", "peer").unwrap();
+}

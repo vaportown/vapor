@@ -299,6 +299,19 @@ impl VaporStore {
             {
                 return Err("Read the current Field decision and use its number.".into());
             }
+            // [work.request] A commit can return after a handoff and
+            // intervening heads. The latest target alone loses its authors.
+            if let Edit::Target { head, reviewer, .. } = edit {
+                let actor = Subject::Session(reviewer.clone()).key();
+                let authored = conn.query_cached(
+                    "SELECT 1 FROM work_events WHERE work=?1 AND actor=?2
+                     AND json_extract(edit,'$.target.head')=?3 LIMIT 1",
+                    &[id.into(), actor.into(), head.as_str().into()],
+                )?;
+                if !authored.is_empty() {
+                    return Err("Choose a reviewer who did not propose this commit.".into());
+                }
+            }
             let effect_key = if let Edit::Pending { key, .. } = edit {
                 if !conn
                     .query_cached(

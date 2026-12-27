@@ -44,7 +44,18 @@ pub(crate) async fn handle(
     })
     .await;
     match answer {
-        Ok(Ok(reply)) => ([(header::CACHE_CONTROL, "no-store")], Json(reply)).into_response(),
+        // Share the record serializer with the store and Home feed.
+        Ok(Ok(reply)) => match serde_json::to_vec(&reply) {
+            Ok(body) => (
+                [
+                    (header::CACHE_CONTROL, "no-store"),
+                    (header::CONTENT_TYPE, "application/json"),
+                ],
+                body,
+            )
+                .into_response(),
+            Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        },
         Ok(Err(message)) => {
             let status = if message == DENIED || message.starts_with("Use work from") {
                 StatusCode::FORBIDDEN

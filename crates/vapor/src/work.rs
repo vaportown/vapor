@@ -9,34 +9,6 @@ use vapor_core::work;
 use vapor_os::time::rfc3339;
 use vapor_proto::work::{Action, Edit, ROUTE, Reply, Report, Request, Subject};
 
-const HELP: &str = r#"Follow a request in a session or mission.
-
-  vapor work [list]                       See the first blocker and next step
-  vapor work show ID [BEFORE_REV]         Read current details and 32 earlier edits
-  vapor work start KEY "TITLE" "NEXT"     Reuse the same key for a retry
-
-Use the ID and revision (REV) you read. Quote each value that contains spaces.
-  vapor work progress ID REV NEXT
-  vapor work wait ID REV REASON NEXT
-  vapor work target ID REV HEAD REVIEWER [URL]
-  vapor work review ID REV HEAD pass|changes FINDING
-  vapor work rely ID REV TOPIC NUMBER
-  vapor work pending ID REV KEY EFFECT
-  vapor work resolve ID REV KEY RECEIPT
-  vapor work finish ID REV RESULT
-  vapor work cancel ID REV
-
-From your own terminal, add --session ID or --mission ID to start a request
-or narrow the list. Only you can change these controls.
-  vapor work hold ID REV REASON
-  vapor work release ID REV
-  vapor work require ID REV CHECK[,CHECK]  (or --none to remove them)
-  vapor work transfer ID REV session|mission DESTINATION_ID
-
-Use lowercase keys, a full commit ID for HEAD, and a task ID for REVIEWER.
-Only you can cancel work with a hold, review, or Field requirement.
-Add --json for the full reply. Keep secrets out. See vapor guide for examples."#;
-
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Plan {
     Help,
@@ -172,7 +144,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Plan, String> {
 
 pub(crate) async fn run(plan: Plan) -> Result<i32, String> {
     let Plan::Send { request, json } = plan else {
-        println!("{HELP}");
+        print!("{}", crate::embedded_text::work_help()?);
         return Ok(0);
     };
     // A wrapper without its session credential cannot fall back to the person's token.
@@ -187,8 +159,8 @@ pub(crate) async fn run(plan: Plan) -> Result<i32, String> {
         return Err("The running daemon does not support vapor work.".into());
     }
     let text = shared::answer(status, &bytes)?;
-    let reply: Reply =
-        serde_json::from_str(&text).map_err(|_| "Vapor could not read the work reply.")?;
+    let reply: Reply = serde_json::from_slice(text.as_bytes())
+        .map_err(|_| "Vapor could not read the work reply.")?;
     if json {
         println!("{text}");
     } else if reply.items.is_empty() {
@@ -296,7 +268,8 @@ fn render(report: &Report, details: bool) -> String {
         if !report.history.is_empty() {
             line("  History".into());
             for event in &report.history {
-                let edit = serde_json::json!(&event.edit);
+                let edit =
+                    serde_json::to_string(&event.edit).unwrap_or_else(|_| "Unreadable edit".into());
                 line(format!(
                     "    rev {}  {}  {}  {edit}",
                     event.revision,

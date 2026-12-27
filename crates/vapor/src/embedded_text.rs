@@ -30,6 +30,10 @@ pub(crate) fn mission_help() -> Result<String, String> {
     generated_text!("mission_help")
 }
 
+pub(crate) fn work_help() -> Result<String, String> {
+    generated_text!("work_help")
+}
+
 pub(crate) fn shepherd_help() -> Result<String, String> {
     generated_text!("shepherd_help")
 }
@@ -74,6 +78,7 @@ mod tests {
     #[test]
     fn embedded_text_matches_its_source_byte_for_byte() {
         assert_eq!(guide().unwrap(), include_str!("guide.md"));
+        assert_eq!(work_help().unwrap(), include_str!("work_help.txt"));
         assert_eq!(mission_help().unwrap(), include_str!("mission_help.txt"));
         assert_eq!(shepherd_help().unwrap(), include_str!("shepherd_help.txt"));
     }
