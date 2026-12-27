@@ -31,6 +31,19 @@ fn read(panel: &str) -> Option<vapor_vt::question::Question> {
 const TARGET: &str = "Question 1/1 (1 unanswered)\nWhich target?\n› 1. Desktop\n  2. Phone\ntab to add notes | enter to submit answer | esc to interrupt";
 
 #[test]
+fn only_a_known_queue_length_can_confirm_an_answer() {
+    let last = "What date?\n\nType your answer\n\nenter submit   ⌃] skip   ⇧→ main prompt";
+    let clipped = format!("{last}   ⇧← next question");
+    assert_eq!(read(last).unwrap().pending, Some(1));
+    assert_eq!(read(&clipped).unwrap().pending, None);
+    assert_eq!(
+        read(&format!("1 of 3\n{clipped}")).unwrap().pending,
+        Some(3)
+    );
+    assert_eq!(read(TARGET).unwrap().pending, None);
+}
+
+#[test]
 fn original_is_scoped_and_bindings_are_separate() {
     let panel = read(&format!("private history\n\n{TARGET}")).unwrap();
     assert_eq!(panel.kind, Kind::Request);

@@ -382,6 +382,15 @@ impl Offered {
         ) {
             return true;
         }
+        // Codex removes the answered question. The next one can have
+        // the same position, and the last has no position at all.
+        if old.kind == Kind::Async {
+            return current.control != Control::Preview
+                && matches!(current.kind, Kind::Async | Kind::Queue)
+                && old
+                    .pending
+                    .is_some_and(|n| n > 1 && current.pending == Some(n - 1));
+        }
         if old.kind != current.kind || current.control == Control::Preview {
             return false;
         }
@@ -432,7 +441,7 @@ impl Offered {
             })
         };
         // An updated shortcut, draft, or option is not proof of progress.
-        matches!(old.kind, Kind::Async | Kind::Request)
+        old.kind == Kind::Request
             && counter(old).is_some_and(|n| counter(current).is_some_and(|next| next != n))
     }
     fn step(
@@ -582,6 +591,26 @@ mod tests {
     }
     const Q: &str = "Question 1/1 (1 unanswered)\nWhich target?\n› 1. Desktop\n  2. Phone\ntab to add notes | enter to submit answer | esc to interrupt";
     const OTHER: &str = "2 of 2\nWhich target?\n› 1. Other\n  2. Other (write an answer)\nenter submit   ⌃] skip   ⇧→ prev question";
+
+    #[test]
+    fn submitting_a_queued_answer_leaves_one_fewer_question() {
+        let first = "1 of 2\nWhich target?\n\n› 1. Desktop\n  2. Phone\n  3. Other\n\nenter submit   ⌃] skip   ⇧→ main prompt   ⇧← next question";
+        let last = "• Queued follow-up inputs\n\nWhat date?\n\nType your answer\n\nenter submit   ⌃] skip   ⇧→ main prompt";
+        let live = offer(first, Value::Choice(2));
+        let three = offer(&first.replace("1 of 2", "1 of 3"), Value::Choice(2));
+        let current = read_question(Codex, &rows(last)).unwrap();
+        assert!(live.advanced(&current));
+        assert!(three.advanced(&live.panel));
+        assert!(!three.advanced(&current));
+        assert!(!live.advanced(&live.panel));
+        assert!(!live.advanced(&three.panel));
+        // Navigation in the same queue and a title beginning with a
+        // number are not receipts.
+        assert!(!live.advanced(&offer(OTHER, Value::Choice(1)).panel));
+        let numbered = last.replace("What date?", "2027 or later?");
+        let numbered = read_question(Codex, &rows(&numbered)).unwrap();
+        assert!(!offer(last, Value::Text("Today".into())).advanced(&numbered));
+    }
 
     #[test]
     fn a_scroll_has_no_submit_and_waits_for_its_own_cursor() {

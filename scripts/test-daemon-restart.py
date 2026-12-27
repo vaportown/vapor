@@ -37,6 +37,16 @@ say started
 while IFS= read -r line; do
   case "$line" in
     quit) exit 3 ;;
+    queued)
+      stty raw -echo
+      cat "$HOME/pair"
+      dd bs=1 count=1 of="$HOME/pick" 2>/dev/null
+      cat "$HOME/last"
+      dd bs=1 count=17 of="$HOME/final_paste" 2>/dev/null
+      cat "$HOME/last_echo"
+      dd bs=1 count=1 of="$HOME/final_enter" 2>/dev/null
+      stty -raw -echo
+      screen=idle ;;
     writein)
       stty raw -echo
       cat "$HOME/text"
@@ -93,6 +103,13 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
                 "  tab to add notes | enter to submit answer | esc to interrupt")
     text = ("\x1b[?2004h\x1b[2J\x1b[H  Question 1/1 (1 unanswered)\r\n  Which name?\r\n"
             "  › Type your answer (optional)\r\n  enter to submit answer | esc to interrupt")
+    queued = "\x1b[?2004h\x1b[2J\x1b[H• Queued follow-up inputs\r\n\r\n"
+    submit = "  enter submit   ⌃] skip   ⇧→ main prompt"
+    (home / "pair").write_text(queued + "  1 of 2\r\n  Which target?\r\n\r\n  › 1. Desktop\r\n"
+                               "    2. Phone\r\n    3. Other\r\n\r\n" + submit + "   ⇧← next question")
+    last = queued + "  Which name?\r\n\r\n  Type your answer\r\n\r\n" + submit
+    (home / "last").write_text(last)
+    (home / "last_echo").write_text(last.replace("Type your answer", "Alpha"))
     (home / "text").write_text(text)
     (home / "echo").write_text(text.replace("Type your answer (optional)", "Alpha"))
     (home / "replacement").write_text(question.replace("Which target?", "Which format?").replace(
@@ -249,6 +266,22 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
             assert (home / "paste").read_bytes() == b"\x1b[200~Alpha\x1b[201~"
             assert (home / "confirm").read_bytes() == b"\r"
             until("an idle editor", lambda: not question_item())
+
+            # The first submission leaves a single question with no position.
+            os.write(terminal, b"queued\r")
+            pair = until("two pending questions", question_item)
+            assert "1 of 2" in pair["text"]
+            pick = dict(do="answer", need=pair["id"], seen=pair["seen"], given=dict(one="pick-1"))
+            assert ask("POST", "/v1/home/act", pick)["result"] == "done"
+            last_item = until("last pending question", lambda: (n := question_item()) and "Which name?" in n["text"] and n)
+            assert last_item["seen"] != pair["seen"]
+            assert ask("POST", "/v1/home/act", pick)["result"] == "refused"
+            reply = dict(do="answer", need=last_item["id"], seen=last_item["seen"], given=dict(text="Alpha"))
+            assert ask("POST", "/v1/home/act", reply)["result"] == "done"
+            assert (home / "pick").read_bytes() == b"\r"
+            assert (home / "final_paste").read_bytes() == b"\x1b[200~Alpha\x1b[201~"
+            assert (home / "final_enter").read_bytes() == b"\r"
+            until("no queued questions", lambda: not question_item())
 
             os.write(terminal, b"question\r")
             item = until("an answerable question", question_item)

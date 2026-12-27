@@ -18,6 +18,8 @@ pub struct Question {
     pub original: String,
     pub control: Control,
     pub kind: Kind,
+    /// Known number of pending Codex questions, independent of the cursor.
+    pub pending: Option<u32>,
     pub submit: Submit,
     /// Identity excludes the pointer but includes the whole visible list.
     pub body: String,
@@ -144,11 +146,10 @@ fn remaining(time: &str) -> Option<u32> {
     Some(minutes.parse::<u32>().ok()? * 60 + sec)
 }
 
-fn async_number(line: &str) -> bool {
-    let Some((i, n)) = line.split_once(" of ") else {
-        return false;
-    };
-    matches!((i.parse::<u32>(),n.parse::<u32>()),(Ok(i),Ok(n)) if i>0 && i<=n)
+fn async_total(line: &str) -> Option<u32> {
+    let (i, n) = line.split_once(" of ")?;
+    let (i, n) = (i.parse::<u32>().ok()?, n.parse::<u32>().ok()?);
+    (i > 0 && i <= n).then_some(n)
 }
 
 // Match the final control cluster. A later editor, search, or status line ends it.
@@ -321,22 +322,27 @@ pub(super) fn panel(provider: ProviderKind, lines: &[String]) -> Option<Question
         _ => Submit::Enter,
     };
     let stop = visible.len() - tail.len() + index;
+    let navigation = binding.contains("next question") || binding.contains("prev question");
     let start = visible[..stop].iter().rposition(|line| {
         let row = strip_box_frame(line);
         match kind {
             Kind::Request => row.starts_with("Question ") && row.contains('/'),
             // A single question has no counter. A status in an earlier
             // message must never widen the boundary into scrollback.
-            Kind::Async => {
-                async_number(row)
-                    && (binding.contains("next question") || binding.contains("prev question"))
-            }
+            Kind::Async => navigation && async_total(row).is_some(),
             Kind::Confirm => row == "Submit with unanswered questions?",
             Kind::Claude => split_once_hint_sep(row)
                 .is_some_and(|(k, t)| k.trim() == "Ask" && !t.trim().is_empty()),
             Kind::Queue => false,
         }
     });
+    // A single remaining question loses its counter. If navigation is
+    // visible but the counter is clipped, the total is unknown.
+    let pending = match (kind, start) {
+        (Kind::Async, Some(i)) => async_total(strip_box_frame(&visible[i])),
+        (Kind::Async, None) if !navigation && binding.ends_with("main prompt") => Some(1),
+        _ => None,
+    };
     let start = match (start, kind) {
         (Some(start), _) => start,
         (None, Kind::Async) => {
@@ -479,7 +485,9 @@ pub(super) fn panel(provider: ProviderKind, lines: &[String]) -> Option<Question
             return None;
         } else if !literal.is_empty()
             && labels.is_empty()
-            && (index > 0 || kind == Kind::Async && !async_number(header) || kind == Kind::Confirm)
+            && (index > 0
+                || kind == Kind::Async && async_total(header).is_none()
+                || kind == Kind::Confirm)
         {
             has_prompt = true;
         }
@@ -544,6 +552,7 @@ pub(super) fn panel(provider: ProviderKind, lines: &[String]) -> Option<Question
         submit,
         body,
         control,
+        pending,
     })
 }
 
@@ -572,6 +581,7 @@ pub fn read_question(provider: ProviderKind, lines: &[String]) -> Option<Questio
                 body: label,
                 control: Control::Reveal,
                 kind: Kind::Queue,
+                pending: Some(count),
                 submit: Submit::Enter,
             });
         }
