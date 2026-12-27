@@ -20,7 +20,7 @@ use crate::sqlite_ffi::{SqlRow, SqlVal, SqliteConn};
 
 /// A claim the wrapper has not settled after this long returns to the queue.
 pub const INBOX_CLAIM_SECS: u64 = InboxMessage::LIVE_SECS;
-/// Messages older than this are deleted, whatever became of them.
+/// Retention for inbox messages other than pending, unread work notices.
 pub const INBOX_KEEP_SECS: u64 = 7 * 24 * 60 * 60;
 /// The outcome of a message settled untyped because a newer message of the same
 /// sender says more.
@@ -373,12 +373,20 @@ fn landing_rows(
 }
 
 fn inbox_row(row: &SqlRow) -> InboxRow {
+    let id = row.get_string(0);
+    // [work.request] Older daemons route the stored source to the mission
+    // guard, which withholds every key outside the mission/ namespace.
+    // Restore the work sender for both authorization and display.
+    let source = match row.text(4) {
+        "mission" if id.starts_with("work/") => "work",
+        source => source,
+    };
     InboxRow {
-        id: row.get_string(0),
+        id,
         session: row.get_string(1),
         wrapper_session: row.get_string(2),
         text: row.get_string(3),
-        source: row.get_string(4),
+        source: source.to_owned(),
         state: row.get_string(5),
         created: row.get_u64(6),
         claimed_at: opt_u64(row, 7),
@@ -1144,7 +1152,7 @@ impl VaporStore {
 
     /// Queues a message. Returns `false`, storing nothing, when a message was
     /// already stored under `put.id`, whatever became of it. Also deletes messages
-    /// older than [`INBOX_KEEP_SECS`].
+    /// older than [`INBOX_KEEP_SECS`], except pending notices for unread work.
     pub fn inbox_put(&self, put: &InboxPut<'_>, now: u64) -> Result<bool, String> {
         self.inbox_put_with_meta(put, None, now)
     }
@@ -1203,7 +1211,18 @@ impl VaporStore {
                 message_id = Self::landing_message_id(conn, put.id, put.session)?;
             }
             let cutoff = [now.saturating_sub(INBOX_KEEP_SECS).into()];
-            conn.execute("DELETE FROM session_inbox WHERE created < ?1", &cutoff)?;
+            // A hold or pause can outlast inbox retention. Preserve the
+            // original claim ID until this delivery settles or is superseded.
+            conn.execute(
+                "DELETE FROM session_inbox WHERE created < ?1 AND NOT (
+                    source = 'mission' AND state IN ('queued', 'claimed') AND EXISTS (
+                        SELECT 1 FROM work_delivery d JOIN work_records w ON w.id = d.work
+                        WHERE d.message = session_inbox.id AND d.session = session_inbox.session
+                          AND d.opened IS NULL AND w.open = 1
+                    )
+                 )",
+                &cutoff,
+            )?;
             conn.execute("DELETE FROM session_inbox_meta WHERE created < ?1", &cutoff)?;
             let added = conn.execute(
                 "INSERT OR IGNORE INTO session_inbox (id, session, wrapper_session, text, source, \
@@ -1329,6 +1348,7 @@ impl VaporStore {
             for row in &waiting {
                 let told = match row.source.as_str() {
                     "mission" => crate::missions::may_tell(conn, &row.session, &row.id)?,
+                    "work" => crate::work::delivery::may_tell(conn, row)?,
                     // A check that failed or a monitor wake gives a worker something to do too.
                     "landing" | "monitor" => !crate::missions::rests(conn, &row.session)?,
                     _ => true,

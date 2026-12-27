@@ -803,7 +803,7 @@ fn session_work_follows_its_owner_without_replacing_a_reply() {
     }];
     screen.input(Input::Paste("Draft".into()), 1000);
     let before = text(&mut screen);
-    assert!(before.contains("Answer here") && !before.contains("Work #"));
+    assert!(before.contains("Answer here") && !before.contains("Request #"));
     let mut card = Card {
         id: 7,
         owner: Subject::Session("s0".into()),
@@ -854,7 +854,7 @@ fn session_work_follows_its_owner_without_replacing_a_reply() {
         "{shown}"
     );
     press(&mut screen, Code::Tab, 5000);
-    assert!(!text(&mut screen).contains("Work #"));
+    assert!(!text(&mut screen).contains("Request #"));
     press(&mut screen, Code::Tab, 6000);
     let shown = text(&mut screen);
     assert!(
@@ -863,14 +863,14 @@ fn session_work_follows_its_owner_without_replacing_a_reply() {
     );
     card.owner = Subject::Mission("s0".into());
     let shown = update_work(&mut screen, vec![card.clone()], 7000);
-    assert!(!shown.contains("Work #"), "{shown}");
+    assert!(!shown.contains("Request #"), "{shown}");
     press(&mut screen, Code::Tab, 8000);
-    assert!(!text(&mut screen).contains("Work #"));
+    assert!(!text(&mut screen).contains("Request #"));
     card.owner = Subject::Session("s0".into());
-    assert!(update_work(&mut screen, vec![card.clone()], 9000).contains("Work #"));
+    assert!(update_work(&mut screen, vec![card.clone()], 9000).contains("Request #"));
     let shown = update_work(&mut screen, vec![], 10000);
     assert!(
-        !shown.contains("Work #") && shown.contains("Draft"),
+        !shown.contains("Request #") && shown.contains("Draft"),
         "{shown}"
     );
     update_work(&mut screen, vec![card], 11000);

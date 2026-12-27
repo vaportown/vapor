@@ -109,15 +109,29 @@ def verify(bins):
             require(mission(*create), "advisory")
             assert cli("field", *run, "extra").returncode
             state("advisory")
-            field(*run)
+            inspect = cli("field", *run)
+            assert inspect.returncode == 0 and "Required by 1 mission" in inspect.stderr, inspect.stderr
             first = state("passed")
             require(mission("show", mid))
+            diagnostic = ["replay", TOPIC, "--diagnostic", "--json", "--", *COMMAND]
+            assert cli("field", *diagnostic, "extra").returncode
+            tested = cli("field", *diagnostic)
+            assert not tested.returncode, tested.stderr
+            result = json.loads(tested.stdout)
+            assert result["recorded"] is False and result["outcome"] == "passed"
+            assert state("passed")["attempts"] == first["attempts"]
             peer = home / "peer"
             git(folder, env, "worktree", "add", "-q", "--detach", str(peer))
             state("passed", peer)
             (peer / "upload.mjs").write_text("invalid")
             state("stale", peer)
-            state("passed")
+            tested = cli("field", *diagnostic, cwd=peer)
+            assert tested.returncode and json.loads(tested.stdout)["outcome"] != "passed"
+            local = subprocess.run([sample.binary, "--as", "ada", *diagnostic], cwd=peer,
+                                   env=env, text=True, capture_output=True, timeout=90)
+            assert local.returncode and json.loads(local.stdout)["recorded"] is False
+            assert state("passed")["attempts"] == first["attempts"]
+            require(mission("show", mid))
             changed = cli("board", "decide", TOPIC, "Wait and check the destination.",
                           "--replaces", str(first["decision"]), "--json")
             assert changed.returncode == 0, changed.stderr

@@ -7,7 +7,7 @@ use crate::{VaporClient, client, shared};
 use std::time::Duration;
 use vapor_core::work;
 use vapor_os::time::rfc3339;
-use vapor_proto::work::{Action, Edit, ROUTE, Reply, Report, Request, Subject};
+use vapor_proto::work::{Action, Edit, Goal, ROUTE, Reply, Report, Request, Subject};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Plan {
@@ -97,10 +97,19 @@ pub(crate) fn parse(args: &[String]) -> Result<Plan, String> {
     let mut words = Vec::new();
     let mut json = false;
     let mut owner = None;
+    let mut until = None;
     let mut args = args.iter().map(String::as_str);
     while let Some(arg) = args.next() {
         match arg {
             "--json" if !json => json = true,
+            "--until" if until.is_none() => {
+                until = Some(match args.next() {
+                    Some("reviewed") => Goal::Reviewed,
+                    Some("checks") => Goal::Checks,
+                    Some("merged") => Goal::Merged,
+                    _ => return Err("Choose reviewed, checks, or merged.".into()),
+                })
+            }
             "--session" | "--mission" if owner.is_none() => {
                 let id = args.next().ok_or("Give a session or mission ID.")?;
                 work::subject_id(id)?;
@@ -115,7 +124,35 @@ pub(crate) fn parse(args: &[String]) -> Result<Plan, String> {
             _ => words.push(arg),
         }
     }
+    if until.is_some() && words.first() != Some(&"start") {
+        return Err(USAGE.into());
+    }
+    let folder = || {
+        std::env::current_dir()
+            .ok()
+            .and_then(|p| p.into_os_string().into_string().ok())
+            .ok_or("Open the project folder first.")
+    };
     let action = match words.as_slice() {
+        ["find", key, tail @ ..] if tail.len() <= 1 => {
+            work::lookup(key)?;
+            Action::Find {
+                key: (*key).into(),
+                folder: folder()?,
+                before: tail.first().map(|v| number(v)).transpose()?,
+            }
+        }
+        ["stats", tail @ ..] if tail.len() <= 1 => {
+            let days = tail.first().map(|v| number(v)).transpose()?.unwrap_or(7);
+            if days > 365 {
+                return Err("Choose between 1 and 365 days.".into());
+            }
+            Action::Stats {
+                folder: folder()?,
+                days: days as u16,
+            }
+        }
+        ["share", id] if owner.is_none() => Action::Share { id: number(id)? },
         [] | ["list"] => Action::List,
         ["show", id, rest @ ..] if rest.len() <= 1 => Action::Show {
             id: number(id)?,
@@ -124,6 +161,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Plan, String> {
         ["start", key, title, next] => {
             work::start(key, title, next)?;
             Action::Start {
+                until,
                 key: key.to_string(),
                 title: title.to_string(),
                 next: next.to_string(),
@@ -161,8 +199,44 @@ pub(crate) async fn run(plan: Plan) -> Result<i32, String> {
     let text = shared::answer(status, &bytes)?;
     let reply: Reply = serde_json::from_slice(text.as_bytes())
         .map_err(|_| "Vapor could not read the work reply.")?;
-    if json {
+    if let Action::Share { id } = request.action {
+        let [item] = reply.items.as_slice() else {
+            return Err("Choose one request to share.".into());
+        };
+        if item.record.id != id {
+            return Err("The request changed.".into());
+        }
+        println!("{}", snapshot(item)?);
+    } else if json {
         println!("{text}");
+    } else if let Some(f) = reply.flow {
+        println!(
+            "{} open · {} awaiting review · {} unconfirmed actions · oldest {}s",
+            f.open, f.waiting_review, f.pending, f.oldest_seconds
+        );
+        println!(
+            "Last {} days · {} finished · {} cancelled · {} reviews requested changes",
+            f.days, f.finished, f.cancelled, f.changes_requested
+        );
+        if let Some(mean) = f.mean_finish_seconds {
+            println!("Mean time to recorded finish · {mean}s");
+        }
+        println!("Recorded finishes do not measure acceptance.");
+    } else if matches!(request.action, Action::Find { .. }) {
+        if reply.items.is_empty() {
+            println!("No matching requests in this project.");
+        }
+        for item in &reply.items {
+            println!("{}", render(item, false));
+        }
+        if reply.items.len() == 32
+            && let Some(item) = reply.items.last()
+        {
+            println!(
+                "For older requests, repeat the lookup with {} after the key.",
+                item.record.id
+            );
+        }
     } else if reply.items.is_empty() {
         println!("No requests to show.");
     } else {
@@ -188,13 +262,49 @@ pub(crate) async fn run(plan: Plan) -> Result<i32, String> {
     Ok(0)
 }
 
+// Rebuild the export from a fixed set of fields. Never serialize a Report,
+// including when the caller supplied --json or the reply gains new fields.
+fn snapshot(item: &Report) -> Result<String, String> {
+    let r = &item.record;
+    work::start(&r.key, &r.title, &r.next)?;
+    let topic = if r.key.len() <= 72 {
+        format!("handoff.{}", r.key)
+    } else {
+        "handoff".into()
+    };
+    let status = if r.cancelled {
+        "Cancelled"
+    } else if r.result.is_some() {
+        "Finished"
+    } else if r.pending.is_some() {
+        "Check the outcome before retrying"
+    } else if r.hold.is_some() {
+        "On hold"
+    } else if r.target.as_ref().is_some_and(|t| t.review.is_none()) {
+        "Awaiting review"
+    } else if !item.blockers.is_empty() {
+        "Check locally"
+    } else {
+        "In progress"
+    };
+    let mut text = format!("[Snapshot] {} · {status}", r.title);
+    if let Some(goal) = &r.until {
+        text.push_str(&format!(" · Goal · {}", goal.label()));
+    }
+    if r.open() && r.pending.is_none() && r.hold.is_none() {
+        text.push_str(&format!(" · Next · {}", r.next));
+    }
+    let note = serde_json::json!({"kind":"note","topic":topic,"file":null,"source":null,"text":text,"at":r.updated});
+    Ok(serde_json::json!({"entries":[note],"more":false}).to_string())
+}
+
 fn render(report: &Report, details: bool) -> String {
     let card = &report.card;
     let record = &report.record;
     let mut lines = Vec::new();
     let mut line = |s: String| lines.push(shared::label(&s));
     line(format!(
-        "{}  rev {}  {}  ({})",
+        "Request #{}  rev {}  {}  ({})",
         card.id,
         record.revision,
         card.title,
@@ -204,11 +314,21 @@ fn render(report: &Report, details: bool) -> String {
     if !card.next.is_empty() {
         line(format!("  Next  {}", card.next));
     }
+    if !record.open()
+        && let Some(goal) = &record.until
+    {
+        line(format!("  Stop at  {}", goal.label()));
+    }
     if details {
-        for reason in &report.blockers {
-            if reason != &card.status {
-                line(format!("  Blocked  {reason}"));
-            }
+        if let Some(commit) = &record.merge_commit {
+            line(format!("  Merged as  {commit}"));
+        }
+        for message in &report.delivery {
+            line(format!("  Delivery  {message}"));
+        }
+        // The first blocker heads the shared card, before any stopping point.
+        for reason in report.blockers.iter().skip(usize::from(record.open())) {
+            line(format!("  Blocked  {reason}"));
         }
         if !record.key.is_empty() {
             line(format!(
@@ -245,7 +365,10 @@ fn render(report: &Report, details: bool) -> String {
                     "Changes requested"
                 };
                 line(format!("  {verdict}  {}", review.finding));
-            } else if record.open() && vapor_core::landing::valid_sha(&target.head) {
+            } else if record.key.is_empty()
+                && record.open()
+                && vapor_core::landing::valid_sha(&target.head)
+            {
                 line(format!(
                     "  After review, run vapor work review {} {} {} VERDICT FINDING",
                     record.id, record.revision, target.head
@@ -295,6 +418,48 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    // [work.request] Export is opt-in and never a serialization of a request.
+    #[test]
+    fn preview_projects_only_the_selected_summary_without_a_receipt_or_identity() {
+        let mut item:Report=serde_json::from_value(json!({
+            "record":{"id":1,"key":"upload.retry","revision":2,"created":10,"updated":12,
+            "origin":{"session":"secret-author"},"owner":{"mission":"private-mission"},"project":"/private/path",
+            "title":"Retry once","next":"Ask the owner","dependencies":[],"checks":[],"cancelled":false,
+            "pending":["effect-key","secret-check"],"until":"merged"},
+            "card":{"id":1,"owner":{"session":"writer"},"title":"Retry once","status":"secret status","next":"secret"},
+            "blockers":["sensitive"],"history":[],"delivery":["private"]
+        })).unwrap();
+        let copy: serde_json::Value = serde_json::from_str(&snapshot(&item).unwrap()).unwrap();
+        assert_eq!(
+            copy,
+            json!({"entries":[{"kind":"note","topic":"handoff.upload.retry","text":"[Snapshot] Retry once · Check the outcome before retrying · Goal · Confirmed merge","file":null,"source":null,"at":12}],"more":false})
+        );
+        item.record.key = "k".repeat(79);
+        let copy: serde_json::Value = serde_json::from_str(&snapshot(&item).unwrap()).unwrap();
+        assert_eq!(copy["entries"][0]["topic"], "handoff");
+    }
+
+    #[test]
+    fn goals_are_explicit_and_never_parsed_as_merge_commands() {
+        let good = request(&["start", "test", "Title", "Next", "--until", "merged"]);
+        assert!(matches!(
+            good.action,
+            Action::Start {
+                until: Some(Goal::Merged),
+                ..
+            }
+        ));
+        for malformed in [
+            &["stats", "366"][..],
+            &["--until", "reviewed", "list"],
+            &["find", "-bad"],
+            &["share", "1", "--session", "peer"],
+            &["start", "test", "Title", "Next", "--until", "auto"],
+        ] {
+            assert!(parse(&args(malformed)).is_err());
+        }
+    }
+
     fn args(words: &[&str]) -> Vec<String> {
         words.iter().map(|s| s.to_string()).collect()
     }
@@ -330,6 +495,7 @@ mod tests {
         assert_eq!(
             automatic.action,
             Action::Start {
+                until: None,
                 key: "retry".into(),
                 title: "Retry once".into(),
                 next: "Test a lost reply".into(),

@@ -6,7 +6,7 @@
   const el = id => document.getElementById(id);
   const offline = Object.hasOwn(window, "FIELD_SNAPSHOT");
   const narrow = matchMedia("(max-width: 760px)");
-  const kinds = { decision: "Decision", work: "Work", note: "Note" };
+  const kinds = { decision: "Decision", work: "Reservation", note: "Note" };
   const input = el("search");
   const list = el("list");
   const detail = el("detail");
@@ -42,7 +42,7 @@
   function kind(entry, full = false) {
     let name = kinds[entry.kind];
     if (full && entry.kind === "decision") name = "Current decision";
-    if (full && entry.kind === "work") name = "Work in progress";
+    if (full && entry.kind === "work") name = "Active reservation";
     return node("span", name, "kind " + entry.kind);
   }
   function row(entry, action) {
@@ -255,7 +255,7 @@
       }
     }, 140);
   }
-  for (const [value, label] of [["", "All"], ["decision", "Decisions"], ["work", "Work"], ["note", "Notes"]]) {
+  for (const [value, label] of [["", "All"], ["decision", "Decisions"], ["work", "Reservations"], ["note", "Notes"]]) {
     const b = button(label, () => { filter = value; search(); });
     b.value = value;
     el("filters").append(b);

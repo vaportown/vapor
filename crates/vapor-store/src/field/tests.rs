@@ -16,6 +16,77 @@ fn draft(kind: Kind, text: &str) -> Draft {
     }
 }
 
+// [field.project] [work.request]
+#[test]
+fn an_open_request_counts_once_per_topic_and_only_in_its_own_project() {
+    let db = VaporStore::open_in_memory("host").unwrap();
+    let first = db
+        .field_write(
+            "app",
+            Author::Person,
+            &draft(Decision, "Retry slowly."),
+            || 10,
+        )
+        .unwrap();
+    assert_eq!(first.id, 1);
+    db.lock().conn.exec_batch(r#"
+        INSERT INTO work_records(origin,start_key,initial_next,owner,open,state) VALUES
+          ('s','a','','s',1,'{"project":"app","title":"Private title","dependencies":[{"topic":"parser.retries","number":1}],"checks":[{"id":"parser.retries"}]}'),
+          ('s','b','','s',1,'{"project":"app","dependencies":[{"topic":"parser.retries","number":1}]}'),
+          ('s','c','','s',1,'{"project":"other","checks":[{"id":"parser.retries"}]}'),
+          ('s','parser.retries','','s',1,'{"project":"app","key":"parser.retries","checks":[{"id":"another"}]}'),
+          ('s','d','','s',0,'{"project":"app","checks":[{"id":"parser.retries"}]}');
+    "#).unwrap();
+    let topic = Query {
+        topic: Some(first.draft.topic.clone()),
+        ..Query::default()
+    };
+    let file = Query::find(String::new(), first.draft.file.clone());
+    let ask = Query::ask("Retry slowly?".into(), None).unwrap();
+    let impact = |q: &Query| db.field_read("app", q, 40).unwrap().request_impact;
+    let mut expected = RequestImpact {
+        topic: first.draft.topic,
+        requests: 2,
+        stale: 0,
+        checks: 1,
+    };
+    for q in [&topic, &file, &ask] {
+        assert_eq!(impact(q), from_ref(&expected));
+    }
+    let mut replacement = draft(Decision, "Wait for the lock.");
+    replacement.replaces = Some(first.id);
+    let reply = db
+        .field_write_board("app", Author::Person, &replacement, || 30)
+        .unwrap();
+    expected.stale = 2;
+    assert_eq!(reply.request_impact, from_ref(&expected));
+    assert!(
+        !serde_json::to_string(&reply)
+            .unwrap()
+            .contains("Private title")
+    );
+    assert_eq!(impact(&file), from_ref(&expected));
+    assert!(
+        impact(&Query {
+            until: Some(25),
+            ..topic
+        })
+        .is_empty()
+    );
+    assert!(impact(&Query::find(String::new(), Some("src/other.rs".into()))).is_empty());
+    let another = impact(&Query {
+        topic: Some("another".into()),
+        ..Query::default()
+    });
+    assert_eq!(another[0].requests, 1);
+    assert_eq!(another[0].checks, 1);
+    db.lock()
+        .conn
+        .exec_batch("UPDATE work_records SET open=0")
+        .unwrap();
+    assert!(impact(&file).is_empty());
+}
+
 // [field.project]
 #[test]
 fn a_correction_names_the_current_decision_and_preserves_the_previous_answer() {

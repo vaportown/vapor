@@ -9,7 +9,7 @@ use vapor_proto::work::Card;
 
 fn fields(card: &Card) -> [(Tone, String); 3] {
     let line = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let title = format!("Work #{} · {}", card.id, line(&card.title));
+    let title = format!("Request #{} · {}", card.id, line(&card.title));
     let status = line(&card.status);
     let mut next = line(&card.next);
     if !next.is_empty() {
