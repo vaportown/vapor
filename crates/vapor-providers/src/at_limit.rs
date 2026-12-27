@@ -380,11 +380,7 @@ mod tests {
 
     #[test]
     fn antigravity_third_party_describe_ignores_gemini_meter_limit_and_uses_3p_windows() {
-        let mut agy = login(
-            "antigravity:a",
-            limit(100, Some(HOUR)),
-            limit(50, Some(DAY)),
-        );
+        let mut agy = login("antigravity:a", limit(0, Some(HOUR)), limit(50, Some(DAY)));
         agy.readiness = AccountReadiness::Limited {
             resets_at_secs: Some(NOW + HOUR),
             reason: METER_LIMIT.into(),
@@ -393,14 +389,14 @@ mod tests {
             QuotaGroup {
                 name: "gemini".into(),
                 models: vec!["Gemini Neon".into()],
-                five_hour: limit(100, Some(HOUR)),
+                five_hour: limit(0, Some(HOUR)),
                 weekly: limit(50, Some(DAY)),
             },
             QuotaGroup {
                 name: "3p".into(),
                 models: vec!["Claude Opus 5.5".into()],
-                five_hour: limit(0, Some(5 * HOUR)),
-                weekly: limit(1, Some(6 * DAY)),
+                five_hour: limit(100, Some(5 * HOUR)),
+                weekly: limit(99, Some(6 * DAY)),
             },
         ];
         // Gemini model is refused; 3p Claude model is open with 3p windows.
