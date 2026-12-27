@@ -19,7 +19,7 @@ use vapor_proto::{
     missions::mission_of,
     work::{Action, Card, Edit, Record, Reply, Report, Request, Subject},
 };
-use vapor_store::VaporStore;
+use vapor_store::{VaporStore, work::WorkConditions};
 
 const DENIED: &str = "Choose work owned by this session or assigned for its review.";
 const FOLDER: &str = "Choose a local session or mission in the same project.";
@@ -333,7 +333,7 @@ impl<'a> Scope<'a> {
                 }
                 blockers = work::blockers(&record);
             } else {
-                blockers = conditions(self.db, &record);
+                blockers = conditions(&record, self.db.work_conditions(&record));
                 if !list {
                     history = self
                         .db
@@ -364,23 +364,16 @@ impl<'a> Scope<'a> {
     }
 }
 
-fn conditions(db: &VaporStore, record: &Record) -> Vec<String> {
+fn conditions(record: &Record, checks: WorkConditions) -> Vec<String> {
     let mut reasons = work::blockers(record);
-    if record.open() {
-        for dep in &record.dependencies {
-            if db.work_decision(&record.project, &dep.topic) != Ok(Some(dep.number)) {
-                reasons.push(format!(
-                    "Read the current Field decision for {} before relying on #{}.",
-                    dep.topic, dep.number
-                ));
-            }
-        }
-        if let Some(target) = &record.target
-            && let Some(url) = &target.url
-            && let Err(message) = db.work_landing(url, &target.head)
-        {
-            reasons.push(message);
-        }
+    for dep in checks.changed {
+        reasons.push(format!(
+            "Read the current Field decision for {} before relying on #{}.",
+            dep.topic, dep.number
+        ));
+    }
+    if let Some(message) = checks.landing_error {
+        reasons.push(message);
     }
     reasons
 }
@@ -390,10 +383,10 @@ pub(crate) fn cards(state: &DaemonState) -> Vec<Card> {
     let Ok(db) = state.vapor_store() else {
         return Vec::new();
     };
-    db.work_list(None)
+    db.work_overview()
         .unwrap_or_default()
         .into_iter()
-        .map(|r| work::card(&r, &conditions(&db, &r)))
+        .map(|(r, checks)| work::card(&r, &conditions(&r, checks)))
         .collect()
 }
 

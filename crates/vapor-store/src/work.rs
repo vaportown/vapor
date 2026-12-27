@@ -10,9 +10,10 @@ use crate::{
     sqlite_ffi::{SqlRow, SqliteConn},
     verification::{Fence, decision},
 };
+use std::collections::HashMap;
 use vapor_proto::{
     LandingPhase,
-    work::{Edit, Event, Record, Subject},
+    work::{Dependency, Edit, Event, Record, Subject},
 };
 
 const STALE: &str = "The work changed. Read it again before editing.";
@@ -65,7 +66,18 @@ fn landing(conn: &SqliteConn, host: &str, url: &str, head: &str) -> Result<(), S
          WHERE host=?1 AND url=?2 AND cancel_requested IS NULL LIMIT 2",
         &[host.into(), url.into()],
     )?;
-    let [row] = rows.as_slice() else {
+    check_landing(
+        match rows.as_slice() {
+            [row] => Some(row),
+            _ => None,
+        },
+        url,
+        head,
+    )
+}
+
+fn check_landing(row: Option<&SqlRow>, url: &str, head: &str) -> Result<(), String> {
+    let Some(row) = row else {
         return Err("Vapor needs a tracked pull request for this URL.".into());
     };
     let state: Landing = row
@@ -121,6 +133,22 @@ fn verify(
     Ok(())
 }
 
+fn open_work(conn: &SqliteConn, owner: Option<&Subject>) -> Result<Vec<Record>, String> {
+    let reviewer = match owner {
+        Some(Subject::Session(id)) => Some(id.clone()),
+        _ => None,
+    };
+    conn.query_cached(
+        "SELECT state FROM work_records
+             WHERE open=1 AND (?1 IS NULL OR owner=?1 OR json_extract(state,'$.target.reviewer')=?2)
+             ORDER BY id",
+        &[owner.map(Subject::key).into(), reviewer.into()],
+    )?
+    .iter()
+    .map(record)
+    .collect()
+}
+
 impl VaporStore {
     pub fn work_fence(&self, work: &Record, fence: &Fence) -> Result<(), String> {
         self.lock()
@@ -144,21 +172,7 @@ impl VaporStore {
     /// Creation order also holds after a clock correction. A session sees its
     /// own work and reviews assigned to that exact session.
     pub fn work_list(&self, owner: Option<&Subject>) -> Result<Vec<Record>, String> {
-        let reviewer = match owner {
-            Some(Subject::Session(id)) => Some(id.clone()),
-            _ => None,
-        };
-        self.lock()
-            .conn
-            .query_cached(
-                "SELECT state FROM work_records
-             WHERE open=1 AND (?1 IS NULL OR owner=?1 OR json_extract(state,'$.target.reviewer')=?2)
-             ORDER BY id",
-                &[owner.map(Subject::key).into(), reviewer.into()],
-            )?
-            .iter()
-            .map(record)
-            .collect()
+        open_work(&self.lock().conn, owner)
     }
 
     pub fn work_get(&self, id: u64) -> Result<Record, String> {
@@ -370,6 +384,136 @@ impl VaporStore {
             }
             Ok(current)
         })
+    }
+}
+
+/// Current external blockers for a work record. The daemon controls which
+/// details a reviewer may see. Finishing work rechecks them in the write.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct WorkConditions {
+    pub changed: Vec<Dependency>,
+    pub landing_error: Option<String>,
+}
+
+impl WorkConditions {
+    fn check(
+        record: &Record,
+        current: impl Fn(&Dependency) -> bool,
+        check_pr: impl FnOnce(&str, &str) -> Result<(), String>,
+    ) -> Self {
+        if !record.open() {
+            return Self::default();
+        }
+        let changed = record
+            .dependencies
+            .iter()
+            .filter(|dep| !current(dep))
+            .cloned()
+            .collect();
+        let landing_error = record
+            .target
+            .as_ref()
+            .and_then(|target| check_pr(target.url.as_deref()?, &target.head).err());
+        Self {
+            changed,
+            landing_error,
+        }
+    }
+}
+
+struct WorkSnapshot {
+    records: Vec<Record>,
+    decisions: Vec<SqlRow>,
+    watches: Vec<SqlRow>,
+}
+
+impl WorkSnapshot {
+    fn load(conn: &SqliteConn, host: &str, records: Vec<Record>) -> Result<Self, String> {
+        // Bind each set as one array to keep the SQL fixed and avoid SQLite's
+        // parameter limit when many work items refer to the same decision.
+        let numbers: Vec<_> = records
+            .iter()
+            .flat_map(|r| r.dependencies.iter().map(|dep| dep.number))
+            .collect();
+        let urls: Vec<_> = records
+            .iter()
+            .filter_map(|r| r.target.as_ref()?.url.as_deref())
+            .collect();
+        let decisions = if numbers.is_empty() {
+            Vec::new()
+        } else {
+            conn.query_cached(
+                "SELECT id,project,topic FROM field_entries
+                 WHERE kind='decision' AND ended IS NULL AND id IN (SELECT value FROM json_each(?1))",
+                &[serde_json::to_string(&numbers).map_err(|e| e.to_string())?.into()],
+            )?
+        };
+        // As in landing(), a missing or ambiguous URL cannot supply a receipt.
+        let watches = if urls.is_empty() {
+            Vec::new()
+        } else {
+            let urls = serde_json::to_string(&urls).map_err(|e| e.to_string())?;
+            conn.query_cached(
+                "SELECT repo,pr,phase,head_sha,state_json,url FROM landings
+                 WHERE host=?1 AND url IN (SELECT value FROM json_each(?2)) AND cancel_requested IS NULL
+                 GROUP BY url HAVING count(*)=1",
+                &[host.into(), urls.into()],
+            )?
+        };
+        Ok(Self {
+            records,
+            decisions,
+            watches,
+        })
+    }
+
+    fn into_overview(self) -> Vec<(Record, WorkConditions)> {
+        let active: HashMap<_, _> = self
+            .decisions
+            .iter()
+            .map(|row| (row.get_u64(0), (row.text(1), row.text(2))))
+            .collect();
+        let by_url: HashMap<_, _> = self.watches.iter().map(|row| (row.text(5), row)).collect();
+        self.records
+            .into_iter()
+            .map(|record| {
+                let checks = WorkConditions::check(
+                    &record,
+                    |dep| {
+                        active.get(&dep.number)
+                            == Some(&(record.project.as_str(), dep.topic.as_str()))
+                    },
+                    |url, head| check_landing(by_url.get(url).copied(), url, head),
+                );
+                (record, checks)
+            })
+            .collect()
+    }
+}
+
+impl VaporStore {
+    pub fn work_conditions(&self, record: &Record) -> WorkConditions {
+        WorkConditions::check(
+            record,
+            |dep| self.work_decision(&record.project, &dep.topic) == Ok(Some(dep.number)),
+            |url, head| self.work_landing(url, head),
+        )
+    }
+
+    /// Read open work and its decisions and landings from one SQLite snapshot.
+    /// Decode the landing states after releasing the store lock.
+    pub fn work_overview(&self) -> Result<Vec<(Record, WorkConditions)>, String> {
+        let snapshot = self.work_snapshot(|conn| open_work(conn, None))?;
+        Ok(snapshot.into_overview())
+    }
+
+    fn work_snapshot(
+        &self,
+        select: impl FnOnce(&SqliteConn) -> Result<Vec<Record>, String>,
+    ) -> Result<WorkSnapshot, String> {
+        let db = self.lock();
+        db.conn
+            .with_snapshot(|conn| WorkSnapshot::load(conn, &db.host, select(conn)?))
     }
 }
 

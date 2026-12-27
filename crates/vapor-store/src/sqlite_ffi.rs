@@ -136,6 +136,11 @@ impl ToSql for SqlVal {
 }
 pub struct SqliteConn(Connection);
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static QUERY_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Configures SQLite once per process, before its first connection, in a fixed order.
 /// Every connection goes through this first: [`SqliteConn`]'s opens call it, and tests
 /// that need a raw second connection use [`open_raw_for_tests`]
@@ -379,6 +384,8 @@ impl SqliteConn {
         params: &[SqlVal],
         cached: bool,
     ) -> Result<Vec<SqlRow>, String> {
+        #[cfg(test)]
+        QUERY_COUNT.with(|count| count.set(count.get() + 1));
         if cached {
             let mut stmt = self.0.prepare_cached(sql).map_err(text)?;
             return rows_of(&mut stmt, params);
