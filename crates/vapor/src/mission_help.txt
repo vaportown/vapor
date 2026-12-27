@@ -54,7 +54,9 @@ Use --follow for new log entries and Field results. Press Ctrl+C to leave the st
 MISSION is an ID or a title. Without it, a command acts on the mission of the session that
 runs it. You and a mission's own chat can change it. Its workers write to its log.
 From a session outside a mission, edit asks you in Needs you before changing a title,
-brief, schedule, or worker count. Each approval applies once.
+brief, schedule, worker count, or auto-stop. Each approval applies once.
+Use edit with --keep-going to remove auto-stop and its bounds. A separate --for deadline
+stays in effect. A paused mission waits for you to resume it.
 A limit is the most fuel that a mission may use in seven days. One fuel is one US cent at the
 price of the API. A mission's chat can lower the limit, and Vapor asks you before it goes up.
 Write - in place of TEXT or BRIEF to read it from standard input.

@@ -121,7 +121,19 @@ Press ↓ until a row has the highlight. The line at the bottom shows the missio
 
 ## Change the brief or stop work
 
-Open the mission’s chat to change the brief or direct its workers. You can also use `vapor mission edit` from your own terminal. Workers can report results and problems, but only you and the chat can edit the brief.
+Open the mission’s chat to change the brief or direct its workers. You can also use `vapor mission edit` from your own terminal. Workers can report results and problems in the log.
+
+To keep a mission active after it meets the brief, ask an agent outside the mission to run this command.
+
+```sh
+vapor mission edit "Tutorial" --keep-going --json
+```
+
+In **Needs you**, review the stop conditions and any other changes in the request. **Allow once** applies them together. **Reject** leaves the mission as it was. Running the command in your own terminal applies it directly.
+
+`--keep-going` removes auto-stop, including `--until` and `--max-checks`. A separate `--for` deadline and any fuel limit stay in effect. A paused mission waits for you to resume it.
+
+To inspect the mission before continuing, pause it and read its status.
 
 ```sh
 vapor mission pause "Tutorial"
