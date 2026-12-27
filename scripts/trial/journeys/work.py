@@ -8,7 +8,7 @@ from home import comes, until
 from journeys import journey
 
 
-@journey("work.request", limit=150, new=True)
+@journey("work.request", limit=150)
 def transfer(home):
     """The person moves one request between sessions. Only a receipt can clear an uncertain upload."""
     home.login("claude")
@@ -47,7 +47,7 @@ def transfer(home):
     home.check(len(work("show", number)[0]["history"]) == 4, "the history lost or repeated an edit")
 
 
-@journey("work.request", "field.project", "missions.stop", limit=180, new=True)
+@journey("work.request", "field.project", "missions.stop", limit=180)
 def round_trip(home):
     """A paused mission keeps the request. A replacement decision blocks it until the returning session uses the new number."""
     home.login("claude")

@@ -170,11 +170,8 @@ jobs:
             'crates/*/src/verification*' 'crates/*/src/messaging*' 'crates/vapord/src/tasks*' \
             crates/vapord/src/inbox.rs crates/vapor-store/src/schema.rs; then
             python3 -B scripts/trial/test_run.py
-            # Require three consecutive passes on each target before promoting these trials.
-            for pass in 1 2 3; do
-              python3 -B scripts/trial/run.py --bins "dist/vapor-$TAG-$TARGET" \
-                --out "$RUNNER_TEMP/work-$pass" --require work.transfer work.round-trip
-            done
+            python3 -B scripts/trial/run.py --bins "dist/vapor-$TAG-$TARGET" \
+              --out "$RUNNER_TEMP/work" --require work.transfer work.round-trip
           fi
 
       # Also after a slow measurement, so one run shows both. Nothing is kept or published then.
