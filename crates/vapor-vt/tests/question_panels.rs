@@ -20,7 +20,7 @@ fn multiple_and_async_questions_are_not_permissions() {
     }
 }
 
-use vapor_vt::question::{Control, Kind, read_question};
+use vapor_vt::question::{Control, Kind, Recovery, read_question};
 
 fn read(panel: &str) -> Option<vapor_vt::question::Question> {
     read_question(
@@ -131,7 +131,7 @@ fn previews_do_not_join_a_draft_with_earlier_terminal_output() {
             .replace("› 1.", "  1."),
     )
     .unwrap();
-    assert!(draft.control == Control::Preview);
+    assert!(draft.control == Control::Recover(Recovery::BackToChoices { target: 1 }));
     assert!(!draft.original.contains("personal answer"));
     let text=read("2 of 2\nChoose a version.\n› 1. Alpha\n  2. Other\nenter submit ⌃] skip option 1/4 ⇧→ main prompt").unwrap();
     assert!(text.control == Control::Preview);
@@ -238,5 +238,121 @@ fn an_async_placeholder_with_a_continuation_is_private() {
         assert!(!q.original.contains("private"));
         assert!(!q.body.contains("private"));
         assert!(q.control == Control::Preview);
+    }
+}
+
+// [queue.unsure] The enclosing queue is on the client screen, outside
+// the widget. A fragment alone might be any text in a conversation.
+#[test]
+fn clipped_questions_can_request_a_fresh_view_without_exporting_a_draft() {
+    let head = "• Queued follow-up inputs\n\n";
+    for fragment in [
+        "  Which image goes on the sign? The first",
+        "  Which image goes on the sign?\n  private answer",
+        "  Which image goes on the sign?\n  › 2. Other",
+        "     in a frame\n› 3. Other",
+        "  Image\n  › 2. Blue\n  Scroll to read the entire option",
+        "  1 of\n  Image\n  › x\n  ente…\n  ⌃]…",
+    ] {
+        let text = format!("earlier message\n{head}{fragment}");
+        let q = read(&text).unwrap_or_else(|| panic!("missing {text:?}"));
+        assert!(q.control == Control::Recover(Recovery::Expand));
+        assert!(!q.original.contains("private"));
+        assert!(!q.original.contains("earlier"));
+        assert!(!q.original.contains("›"));
+        assert_eq!(
+            client_dialog_lines(
+                ProviderKind::Codex,
+                &text.lines().map(String::from).collect::<Vec<_>>()
+            ),
+            Some(ClientDialog::Question)
+        );
+    }
+    for other in [
+        "  Which image goes on the sign? The first",
+        "  Which image goes on the sign?\n  private answer",
+        "• Queued follow-up inputs\n\n  ↳ /btw pending message\n    ⇧← edit last queued message",
+        "• Queued follow-up inputs\n\n  ? 2 questions\n    ⇧← to answer\n\n› draft\n\n  GPT-6.3-Astra persistent · ~",
+        "• Queued follow-up inputs\n\n› Draft\n  ? for shortcuts",
+    ] {
+        assert!(read(other).is_none(), "{other}");
+    }
+}
+
+// [queue.person-answers] The person's text can never become a label.
+#[test]
+fn a_write_in_draft_and_history_search_have_a_way_back() {
+    for text in [
+        "Size\n\n    1. Large\n  › 2. private\n       second line\n\n  enter submit   ⌃] skip   ⇧→ main prompt",
+        "Size\n\n    1. Large\n  › 2. private\n       second line\n\n  enter submit   ⌃] skip\n  ⇧→ main prompt",
+        "2 of 2\nSize\n\n    11. Regular\n    12. Large\n  › 13. private\n        reverse-i-search: p  enter accept · esc\n\n  enter submit   ⌃] skip   option 13/13\n  ⇧→ prev question",
+    ] {
+        let panel = read(text).unwrap();
+        assert!(!panel.original.contains("private") && !panel.original.contains("second line"));
+        assert!(!panel.body.contains("private") && !panel.body.contains("reverse-i-search"));
+        assert!(panel.control != Control::Preview);
+        assert!(
+            read(&text.replace("enter submit", "f8 submit"))
+                .unwrap()
+                .control
+                == Control::Preview
+        );
+    }
+}
+
+#[test]
+fn expanded_forms_hide_history_and_free_text_at_wide_sizes() {
+    let base = "• Queued follow-up inputs\n\n  Which folder?\n\n  unsent\n\n  enter submit   ⌃] skip   ⇧→ main prompt";
+    let q = read(base).expect("lost the write-in question");
+    assert!(q.control == Control::Recover(Recovery::ClearLine));
+    assert!(!q.original.contains("unsent"));
+    assert!(read(&base.replace("unsent", "unsent\n  another row")).is_none());
+    let search=base.replace("  unsent", "    1. Project\n  › 2. My directory\n       reverse-i-search: f  enter accept · esc cancel");
+    let q = read(&search).unwrap();
+    assert!(q.control == Control::Recover(Recovery::LeaveSearch));
+    assert!(!q.original.contains("directory"));
+    let short = search.replace("enter accept · esc cancel", "enter acc");
+    let q = read(&short).unwrap();
+    assert!(q.control == Control::Recover(Recovery::Expand));
+    assert!(!q.original.contains("directory"));
+    assert!(!q.original.contains("reverse-i-search"));
+}
+
+// [queue.unsure] The first row alone can be identical for two labels.
+#[test]
+fn wrapped_actions_can_be_told_apart() {
+    let text = "Image?\n\n  › 1. Keep the\n       first image\n    2. Keep the\n       last image\n    3. Other\n\n  enter submit   ⌃] skip   ⇧→ main prompt";
+    let q = read(text).unwrap();
+    assert!(
+        matches!(q.control,Control::Choices { labels, .. } if labels == ["Keep the first image", "Keep the last image", "Other"])
+    );
+    for hint in [
+        "enter submit ⌃] skip xyz main prompt",
+        "enter submit ⌃] skip ⇧→ main prompt extra ⇧→ main prompt",
+    ] {
+        let draft = format!("Image?\n\n    1. Keep it\n  › 2. private\n\n  {hint}");
+        let q = read(&draft).unwrap();
+        assert!(q.control == Control::Preview);
+        assert!(!q.original.contains("private"));
+    }
+}
+
+proptest::proptest! {
+    #[test]
+    fn changing_a_hidden_draft_changes_the_revision_without_publishing_it(
+        value in "[a-z]{1,72}", extra in "[a-z]{1,50}", rows in 0usize..7
+    ) {
+        let private = format!("private-{value}");
+        let more="\n       never printed".repeat(rows);
+        let raw=format!("Which target?\n\n    1. Desktop\n  › 2. {private}{more}\n\n  enter submit   ⌃] skip   ⇧→ main prompt");
+        let panel=read(&raw).unwrap();
+        let next=read(&raw.replace(&private,&format!("{private}{extra}"))).unwrap();
+        proptest::prop_assert!(panel!=next);
+        proptest::prop_assert!(panel.original==next.original);
+        proptest::prop_assert!(panel.body==next.body);
+        proptest::prop_assert!(!panel.original.contains("private") && !panel.original.contains("never printed"));
+        proptest::prop_assert!(!panel.body.contains("private") && !panel.body.contains("never printed"));
+        let back = Control::Recover(Recovery::BackToChoices{target:1});
+        proptest::prop_assert!(panel.control==back);
     }
 }

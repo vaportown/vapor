@@ -30,6 +30,19 @@ const ASKS: &[&str] = &[
     "Please pick an account.",
     "One or two?",
     "Left or right?",
+    "Morning or evening?",
+    "On or off?",
+    "Phone or tablet?",
+    "Save locally or sync?",
+    "Use the network or local files?",
+    "What should we call the first one?",
+    "Private or public?",
+    "Here or somewhere else?",
+    "Add a copy or replace it?",
+    "Small, medium, or large?",
+    "Is it okay if I rename this folder?",
+    "Are you happy with the new design?",
+    "Which day works for you?",
     "Keep it or discard it?",
     "Pick one.",
     "Choose the next step.",
@@ -42,11 +55,26 @@ const ASKS: &[&str] = &[
     "¿Quieres que continúe?",
     "Que préférez-vous ?",
     "どちらにしますか？",
+    "どの案を選択しますか？",
+    "保存してもいいですか？",
     "请选择一个选项",
+    "选择哪个文件夹？",
+    "你想要哪一种？",
+    "使用哪个项目？",
+    "¿Debo abrirlo?",
     "您希望如何继续？",
 ];
 const OTHER: &[&str] = &[
     "What changed?",
+    "Could this test fail?",
+    "Could an error cause a timeout?",
+    "Would you believe it happened again?",
+    "How could that happen?",
+    "Which step failed?",
+    "Where did it stop?",
+    "Qu’est-ce que c’est ?",
+    "Which attempt was completed first?",
+    "なぜ失敗したのですか？",
     "Why does this work?",
     "How does it work?",
     "What went wrong?",
@@ -194,6 +222,20 @@ pub fn possible(text: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn brief_options_and_status_questions_are_different() {
+        for line in ["Today or tomorrow?", "选择哪种颜色？", "Local or cloud?"] {
+            assert_eq!(possible(line), Some(line), "{line}");
+        }
+        for line in [
+            "Could a build fail?",
+            "Would you believe that?",
+            "Which option failed?",
+        ] {
+            assert_eq!(possible(line), None, "{line}");
+        }
+    }
+
     #[test]
     fn identifies_the_source_span_without_rewriting_it() {
         for row in [

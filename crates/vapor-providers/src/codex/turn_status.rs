@@ -22,6 +22,16 @@ struct Question {
     open_at_completion: bool,
 }
 
+impl Question {
+    fn matches_reply(&self, title: &str) -> bool {
+        // Codex 0.180, context-fragments/src/answered_question.rs.
+        // The reply quotes at most 512 original bytes and folds each
+        // line break to a space. The call and item IDs must already match.
+        self.title == title
+            || self.title[..self.title.floor_char_boundary(512)].replace(['\r', '\n'], " ") == title
+    }
+}
+
 impl AsyncForm {
     fn read(args: &Value) -> Option<Self> {
         let questions = args["questions"].as_array()?;
@@ -164,7 +174,7 @@ impl Forms {
             let Some(item) = form.questions.get_mut(index) else {
                 continue;
             };
-            if name != ASK || item.title != reply.question {
+            if name != ASK || !item.matches_reply(&reply.question) {
                 continue;
             }
             matched = true;
@@ -960,4 +970,40 @@ pub(crate) fn turn_context(tail: &str) -> (TurnStatus, Vec<PublicTurn>, usize, b
         },
         replayed,
     )
+}
+
+#[cfg(test)]
+mod answer_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn waiting(title: &str, question: &str, call: &str, index: usize) -> bool {
+        let start = json!({"type":"response_item","payload":{"type":"function_call","name":ASK,"call_id":"q","arguments":{"questions":[{"title":title}]}}});
+        let entries = json!([{"questionItemId":json!([ASK,call,index]).to_string(),"question":question,"answer":"Phone"}]);
+        let end = json!({"type":"event_msg","payload":{"type":"user_message","message":format!("<send_user_message_question_reply>{entries}</send_user_message_question_reply>")}});
+        turn_status(&format!("{start}\n{end}")).has_pending_question
+    }
+
+    // [queue.answer-once] Codex 0.180 caps the title in the answer on
+    // a UTF-8 boundary. One byte less, another ID, or another index
+    // must not resolve the original question.
+    #[test]
+    fn codex_reply_uses_the_client_title_and_the_original_item() {
+        let head = "Q".repeat(511);
+        for (title, expected) in [
+            (format!("{head}界?"), head.clone()),
+            (format!("{head}xy"), format!("{head}x")),
+            (
+                "First\r\nSecond\nThird?".to_string(),
+                "First  Second Third?".to_string(),
+            ),
+        ] {
+            assert!(!waiting(&title, &expected, "q", 0));
+            assert!(!waiting(&title, &title, "q", 0));
+            assert!(waiting(&title, &expected, "other", 0));
+            assert!(waiting(&title, &expected, "q", 1));
+            assert!(waiting(&title, &expected[..expected.len() - 1], "q", 0));
+            assert!(waiting(&title, &format!("{expected}x"), "q", 0));
+        }
+    }
 }

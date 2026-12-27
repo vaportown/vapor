@@ -5904,12 +5904,17 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     }
                 }
             }
+            let before_question = active.screen.screen_epoch();
             questions.observe(
                 &self.approval_control.questions,
-                &active,
+                &mut active,
                 &view,
                 router.selection(),
             );
+            if before_question != active.screen.screen_epoch() {
+                approver.withdraw_offer();
+                view = ScreenView::read(&active);
+            }
             let mut selection = router.selection();
             if let Some(first) = approver.menu_input_start() {
                 selection.generation = first;
@@ -6692,7 +6697,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             }
             active.sync_permission(
                 &mut tracker,
-                active.pending_question(&view, answering),
+                active
+                    .pending_question(&view, answering)
+                    .or_else(|| questions.clipped(&active).then_some(ScreenQuestion::Answer)),
                 approver.notice(),
                 &mut host_out,
                 &mut last_osc_status,

@@ -561,3 +561,38 @@ fn every_long_request_gets_a_look_of_its_own() {
         session.draws(recorded.small);
     }
 }
+
+// [queue.changed] Expanding is separate from answering. The next key
+// from the person or a missing redraw ends the temporary view.
+#[test]
+fn a_larger_question_does_not_leak_to_the_pane_or_send_a_key() {
+    let mut s = Session::new(&RECORDED[1], ApprovalMode::Off);
+    s.draws("\x1b[2J\x1b[H• Queued follow-up inputs\r\n\r\n  Pick a color".as_bytes());
+    s.host.clear();
+    // The search was typed less than a second before this request.
+    // Only a later key should bring the original size back.
+    s.typing = true;
+    assert!(s.pty.expand_question(s.router.selection()));
+    assert!(!s.pty.expand_question(s.router.selection()));
+    assert!(s.pty.looks.question());
+    assert!(!s.pty.screen.redrawn());
+    s.draws("\x1b[2J\x1b[HColor?\r\n\r\n  › 1. Purple\r\n    2. Other\r\n\r\n  enter submit ⌃] skip ⇧→ main prompt".as_bytes());
+    s.waits(300);
+    assert!(s.pty.looks.question());
+    assert!(!String::from_utf8_lossy(&s.host).contains("Purple"));
+    assert!(s.keys().is_empty());
+    s.router.forward(b"k");
+    s.waits(20);
+    assert!(!s.pty.looks.question());
+    assert_eq!(s.size(), SMALL);
+    s.draws(b"\x1b[2J\x1b[Hrestored");
+    s.waits(60);
+    assert!(String::from_utf8_lossy(&s.host).contains("restored"));
+    assert!(!s.pty.looks.on());
+    s.typing = false;
+    assert!(s.pty.expand_question(s.router.selection()));
+    s.waits(2100);
+    assert!(!s.pty.looks.question());
+    assert_eq!(s.size(), SMALL);
+    assert_eq!(s.keys(), "k");
+}

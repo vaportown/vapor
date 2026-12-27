@@ -37,6 +37,23 @@ say started
 while IFS= read -r line; do
   case "$line" in
     quit) exit 3 ;;
+    clipped)
+      stty raw -echo
+      small=$(stty size)
+      cat "$HOME/collapsed"
+      dd bs=1 count=6 of="$HOME/reveal" 2>/dev/null
+      cat "$HOME/fragment"
+      while [ "$(stty size)" = "$small" ]; do sleep 0.02; done
+      cat "$HOME/search"
+      dd bs=1 count=1 of="$HOME/cancel" 2>/dev/null
+      cat "$HOME/draft"
+      dd bs=1 count=3 of="$HOME/up" 2>/dev/null
+      cat "$HOME/pointed"
+      dd bs=1 count=1 of="$HOME/answered" 2>/dev/null
+      cat "$HOME/idle"
+      while [ "$(stty size)" != "$small" ]; do sleep 0.02; done
+      stty -raw -echo
+      screen=idle ;;
     queued)
       stty raw -echo
       cat "$HOME/pair"
@@ -105,6 +122,16 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
             "  › Type your answer (optional)\r\n  enter to submit answer | esc to interrupt")
     queued = "\x1b[?2004h\x1b[2J\x1b[H• Queued follow-up inputs\r\n\r\n"
     submit = "  enter submit   ⌃] skip   ⇧→ main prompt"
+    (home / "collapsed").write_text(
+        "\x1b[2J\x1b[H• Working (4s · esc to interrupt)\r\n• Queued follow-up inputs\r\n"
+        "  ? 1 question\r\n    ⇧← to answer\r\n\r\n› Ask Codex to do anything\r\n\r\n"
+        "  GPT-6.3-Astra persistent · ~")
+    (home / "fragment").write_text("\x1b[2J\x1b[H  Which device should show the first")
+    prompt = queued + "  Which device should show the first frame?\r\n\r\n"
+    draft = prompt + "    1. Phone\r\n  › 2. private"
+    (home / "search").write_text(draft + "\r\n       reverse-i-search: p  enter accept · esc cancel\r\n\r\n" + submit)
+    (home / "draft").write_text(draft + "\r\n\r\n" + submit)
+    (home / "pointed").write_text(prompt + "  › 1. Phone\r\n    2. private\r\n\r\n" + submit)
     (home / "pair").write_text(queued + "  1 of 2\r\n  Which target?\r\n\r\n  › 1. Desktop\r\n"
                                "    2. Phone\r\n    3. Other\r\n\r\n" + submit + "   ⇧← next question")
     last = queued + "  Which name?\r\n\r\n  Type your answer\r\n\r\n" + submit
@@ -266,6 +293,26 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
             assert (home / "paste").read_bytes() == b"\x1b[200~Alpha\x1b[201~"
             assert (home / "confirm").read_bytes() == b"\r"
             until("an idle editor", lambda: not question_item())
+
+            # [queue.unsure] [queue.changed] A heading can scroll off
+            # during reveal. The resize sends no key, and the new form
+            # needs a new choice even when the item ID stays the same.
+            os.write(terminal, b"clipped\r")
+            old_pick = None
+            for action in ["Show question", "Expand question", "Close history search",
+                           "Back to choices", "Choose option 1"]:
+                item = until(action, lambda: (q := question_item()) and
+                             any(a["label"] == action for a in q["reply"].get("answers", [])) and q)
+                assert "private" not in str(item) and "reverse-i-search" not in str(item)
+                if old_pick:
+                    assert ask("POST", "/v1/home/act", old_pick)["result"] == "refused"
+                choice = next(a["id"] for a in item["reply"]["answers"] if a["label"] == action)
+                old_pick = dict(do="answer", need=item["id"], seen=item["seen"], given=dict(one=choice))
+                assert ask("POST", "/v1/home/act", old_pick)["result"] == "done", action
+            for step, expected in [("reveal", b"\x1b[1;2D"), ("cancel", b"\x1b"),
+                                   ("up", b"\x1b[A"), ("answered", b"\r")]:
+                assert (home / step).read_bytes() == expected, step
+            until("the original pane", lambda: not question_item() and session()["state"] == "idle")
 
             # The first submission leaves a single question with no position.
             os.write(terminal, b"queued\r")

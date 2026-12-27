@@ -15,7 +15,7 @@ When the person asks you to keep working on a project overnight or after the ses
 
 Prefer `vapor ask` for decisions in a wrapped session. Give every choice its own `--choice`. Use the client’s permission prompt for permissions.
 
-Vapor can show client questions in **Needs you**. Claude Code and Antigravity can send questions through a launch hook. In OpenCode, allow the question tool once, then pick an answer or write your own. Codex can show a count while it works. Choose **Show question** to read it. If Vapor cannot verify a control, it shows the available text and waits. A possible question in a completed reply is a reading aid. It sends nothing.
+Vapor can show client questions in **Needs you**. Claude Code and Antigravity can send questions through a launch hook. In OpenCode, allow the question tool once, then pick an answer or write your own. Codex can show a count while it works. Choose **Show question** to read it. **Expand question** asks Codex to redraw a clipped question in a larger view. **Close history search** and **Back to choices** return to the options. **Clear draft to cursor** removes text up to the cursor on the current line. Each step waits for a separate answer. If Vapor cannot verify a control, it shows the available text and waits. A possible question in a completed reply is a reading aid. It sends nothing.
 
 Vapor checks possible questions on this machine. To let a running Muse Glimmer 1.5 model rank uncertain lines, set `VAPOR_QUESTION_MODEL=muse-glimmer-1.5` on the daemon. Vapor sends eligible lines from a question preview to the local Ollama service. It skips the request when another model is loaded, the model is absent, or a check is in progress. A model can highlight text. Only the person can answer.
 

@@ -2,6 +2,12 @@
 
 The [release page](https://github.com/vaportown/vapor/releases) describes the versions before 0.8.0.
 
+## 0.8.17 (prerelease)
+
+- **Read a clipped Codex question in Needs you.** Choose **Expand question** to request a larger view. Close a history search or return to the choices without sending the draft. Pick an answer in a separate step.
+- **Tell wrapped choices apart.** Codex follow-up buttons include the rest of a label when another option follows it. Vapor matches replies even when Codex shortens the title or replaces line breaks with spaces.
+- **Spot short choices in replies.** Vapor’s local reader recognizes more brief and multilingual questions. Highlighting a line sends nothing.
+
 ## 0.8.16 (prerelease)
 
 - **Follow a request to a reviewed draft, passing checks, or a confirmed merge.** Choose a stopping point with `vapor work start --until`. [Find earlier requests, check the queue, or preview a handoff](docs/work.md#choose-a-stopping-point) from a project folder. A review assignment or transfer to an eligible session queues a notice.
