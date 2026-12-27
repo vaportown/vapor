@@ -190,9 +190,30 @@ async fn detect_pending(versions_dir: &Path) -> Option<String> {
     (app_runtime(&program) || version.to_string() != VERSION).then(|| version.to_string())
 }
 
-/// Records a background check and any switch it made in usage telemetry.
+/// Only the active release can confirm its switch. The copy inside the Mac
+/// app, a source build, or an older daemon may have the same version.
+fn running_release(data: &Path, program: &Path) -> Option<String> {
+    let program = vapor_os::update::release_program(&data.join("versions"), program)?;
+    let current = data.join("current").canonicalize().ok()?;
+    if program.parent()? != current {
+        return None;
+    }
+    current.file_name()?.to_str().map(str::to_owned)
+}
+
+pub(crate) fn daemon_ready() {
+    if let Some(recorder) = vapor_telemetry::global()
+        && let Some(folders) = vapor_os::paths::Folders::current()
+        && let Ok(program) = vapor_os::update::running_program()
+        && let Some(release) = running_release(&folders.data, &program)
+    {
+        recorder.update_ready(&release);
+    }
+}
+
+/// Switches are recorded under the installation lock by the updater.
 fn record(done: &vapor_update::Background) {
-    use vapor_telemetry::{UpdateCheckResult, UpdateMethod};
+    use vapor_telemetry::UpdateCheckResult;
     use vapor_update::CheckOutcome;
     if let Some(outcome) = done.checked {
         vapor_telemetry::update_checked(match outcome {
@@ -201,14 +222,6 @@ fn record(done: &vapor_update::Background) {
             CheckOutcome::Blocked => UpdateCheckResult::Blocked,
             CheckOutcome::Error => UpdateCheckResult::Error,
         });
-    }
-    if let Some(switch) = &done.switched {
-        let method = if switch.rollback {
-            UpdateMethod::Rollback
-        } else {
-            UpdateMethod::Auto
-        };
-        vapor_telemetry::update_applied(&switch.from.to_string(), &switch.to.to_string(), method);
     }
 }
 
@@ -585,6 +598,35 @@ mod tests {
                 prev_quiet = quiet;
             }
         }
+    }
+
+    // A daemon in a different install or an older build of the same version
+    // cannot confirm that the release behind the current link started.
+    #[test]
+    fn only_the_running_release_can_confirm_an_update() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let first = root.join("versions/1.2.3");
+        let rebuilt = root.join("versions/1.2.3+u1");
+        for folder in [&first, &rebuilt] {
+            std::fs::create_dir_all(folder).unwrap();
+            std::fs::write(folder.join("vapord"), b"fixture").unwrap();
+        }
+        let program = first.join("vapord");
+        assert_eq!(running_release(root, &program), None);
+        vapor_os::update::replace_with_symlink(&first, &root.join("current")).unwrap();
+        assert_eq!(running_release(root, &program).as_deref(), Some("1.2.3"));
+        vapor_os::update::replace_with_symlink(&rebuilt, &root.join("current")).unwrap();
+        assert_eq!(running_release(root, &program), None);
+        assert_eq!(
+            running_release(root, &rebuilt.join("vapord")).as_deref(),
+            Some("1.2.3+u1")
+        );
+        let outside = root.join("bundle");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("vapord"), b"fixture").unwrap();
+        vapor_os::update::replace_with_symlink(&outside, &root.join("current")).unwrap();
+        assert_eq!(running_release(root, &outside.join("vapord")), None);
     }
 
     #[test]

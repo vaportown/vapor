@@ -930,7 +930,16 @@ async fn connected(
 
 pub(super) async fn finish(running: Option<Running>) -> Result<i32, String> {
     match running {
-        Some(client) => broker::run(client).await,
+        Some(client) => {
+            if let Some(r) = vapor_telemetry::global() {
+                r.record(vapor_telemetry::Event::FeatureUsed(
+                    vapor_telemetry::Feature::OpencodeLaunch,
+                    vapor_telemetry::ResultCode::Started,
+                    None,
+                ));
+            }
+            broker::run(client).await
+        }
         None => Ok(0),
     }
 }

@@ -164,6 +164,15 @@ pub fn update(
     mode: Mode,
     change: impl FnOnce(&mut Consent) -> bool,
 ) -> io::Result<Option<Consent>> {
+    update_and_then(path, mode, change, || {})
+}
+
+pub(crate) fn update_and_then(
+    path: &Path,
+    mode: Mode,
+    change: impl FnOnce(&mut Consent) -> bool,
+    after: impl FnOnce(),
+) -> io::Result<Option<Consent>> {
     let _lock = lock(path)?;
     let mut consent = match load(path) {
         Loaded::Found(c) if c.schema <= SCHEMA || mode == Mode::Force => c,
@@ -177,6 +186,7 @@ pub fn update(
     }
     if change(&mut consent) {
         save(path, &mut consent)?;
+        after();
     }
     Ok(Some(consent))
 }

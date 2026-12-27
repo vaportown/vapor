@@ -10,8 +10,15 @@ final class MacSetupTests: XCTestCase {
     // [update.signed] A downloaded update must have a way to finish without a manual quit.
     func testMenuBarReceivesSparklesInstallHandler() async {
         let delegate = VaporAppDelegate(openRexOnLaunch: false)
-        XCTAssertTrue(delegate.responds(to: NSSelectorFromString(
-            "updater:willInstallUpdateOnQuit:immediateInstallationBlock:")))
+        for callback in [
+            "updater:willInstallUpdateOnQuit:immediateInstallationBlock:",
+            "updater:didFindValidUpdate:",
+            "updater:didDownloadUpdate:",
+            "updater:willInstallUpdate:",
+            "updater:didAbortWithError:",
+        ] {
+            XCTAssertTrue(delegate.responds(to: NSSelectorFromString(callback)), callback)
+        }
     }
 
     // [update.signed] Never interrupt the terminal, setup, or a change of preference.
@@ -51,15 +58,16 @@ final class MacSetupTests: XCTestCase {
     // [settings.first-run]
     func testOnlyAnExplicitInstallCanDownloadAndCancellationCanRetry() async {
         let app = URL(fileURLWithPath: "/Applications/Rex.app")
+        var events = [DesktopFeature]()
         var counts = [0, 0, 0]
         let setup = MacSetup(locate: { nil }, install: { report in
             counts[0] += 1
-            report(.checking)
+            report(.installing)
             return app
         }, open: { url in
             XCTAssertEqual(url, app)
             counts[1] += 1
-        }, proceed: { counts[2] += 1 })
+        }, record: { events.append($0) }, proceed: { counts[2] += 1 })
         XCTAssertEqual(counts, [0, 0, 0])
         setup.start()
         XCTAssertTrue(setup.inProgress)
@@ -68,6 +76,7 @@ final class MacSetupTests: XCTestCase {
         XCTAssertFalse(setup.inProgress)
         await first?.value
         XCTAssertEqual(setup.phase, .idle)
+        XCTAssertEqual(events, [])
         XCTAssertEqual(counts[1...], [0, 0])
         counts = [0, 0, 0]
         setup.start()
@@ -75,14 +84,17 @@ final class MacSetupTests: XCTestCase {
         await setup.work?.value
         XCTAssertEqual(counts, [1, 1, 1])
         XCTAssertFalse(setup.inProgress)
+        XCTAssertEqual(events, [.rexInstallStarted, .rexInstalled, .rexReady])
     }
 
     func testARejectedImageStopsBeforeLaunchAndRetryRechecksApplications() async {
+        var events = [DesktopFeature]()
         var present: URL?
         var screens = 0
         var failures = 0
         let setup = MacSetup(locate: { present }, install: { _ in throw RexInstallError.badSignature },
-                             open: { url in XCTAssertEqual(url, present) }, proceed: { screens += 1 })
+                             open: { url in XCTAssertEqual(url, present) }, record: { events.append($0) },
+                             proceed: { screens += 1 })
         setup.onFailure = { failures += 1 }
         setup.start()
         await setup.work?.value
@@ -93,6 +105,7 @@ final class MacSetupTests: XCTestCase {
         setup.show()
         await setup.work?.value
         XCTAssertEqual(screens, 1)
+        XCTAssertEqual(events, [.rexInstallStarted, .rexFailed, .rexReady])
         XCTAssertEqual(failures, 1)
     }
 

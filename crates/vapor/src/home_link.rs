@@ -19,6 +19,7 @@ use vapor_home::run::{FeedLimit, FeedReader, Options};
 use vapor_home::saved::Saved;
 use vapor_proto::HealthResponse;
 use vapor_proto::home::{self as wire, Client, HomeEvent, HomeReply, HomeRequest, Refusal};
+use vapor_telemetry::{Event, Feature, ResultCode};
 use vapor_update::layout::Layout;
 use vapor_update::version::Version;
 
@@ -585,9 +586,59 @@ impl Link for Daemon {
                     why: Refusal::Failed,
                     say,
                 });
+            let action = home_observation(&request, &reply);
             let _ = into.send(FromDaemon::Reply(number, reply));
+            if let Some(event) = action
+                && let Some(r) = vapor_telemetry::global()
+            {
+                r.record(event);
+            }
         });
     }
+}
+
+// spec[impl telemetry.event.never-content]
+// Only deliberate actions. Ignore automatic refresh, look, and search-as-you-type.
+// An accepted request does not imply a session started or a message arrived.
+fn home_observation(request: &HomeRequest, reply: &HomeReply) -> Option<Event> {
+    let feature = match request {
+        HomeRequest::Start { choice, .. } if matches!(choice.target, wire::Target::Mission) => {
+            Feature::HomeMission
+        }
+        HomeRequest::Start { .. }
+        | HomeRequest::StartInProject { .. }
+        | HomeRequest::Run { .. } => Feature::HomeLaunch,
+        HomeRequest::Answer { .. } => Feature::HomeAnswer,
+        HomeRequest::Mission { .. } => Feature::HomeMission,
+        HomeRequest::AddLogin { .. } => Feature::HomeLogin,
+        HomeRequest::Login {
+            act: wire::LoginAct::MakeActive,
+            ..
+        } => Feature::HomeSwitch,
+        HomeRequest::Login { .. } => Feature::HomeLogin,
+        HomeRequest::SetWake { .. } | HomeRequest::SetDefault { .. } | HomeRequest::Set { .. } => {
+            Feature::HomeSettings
+        }
+        HomeRequest::View { edit: Some(_), .. } => Feature::HomeView,
+        HomeRequest::Open { .. } => Feature::HomeOpen,
+        HomeRequest::Input { .. }
+        | HomeRequest::View { .. }
+        | HomeRequest::FindClosed { .. }
+        | HomeRequest::Look { .. }
+        | HomeRequest::ShowNeed { .. }
+        | HomeRequest::Show { .. }
+        | HomeRequest::Later { .. }
+        | HomeRequest::DiskWatch { .. } => return None,
+    };
+    let code = match reply {
+        HomeReply::Refused {
+            why: Refusal::Failed,
+            ..
+        } => ResultCode::Error,
+        HomeReply::Refused { .. } | HomeReply::Draft { .. } => ResultCode::Blocked,
+        _ => ResultCode::Ok,
+    };
+    Some(Event::FeatureUsed(feature, code, None))
 }
 
 fn runtime() -> Result<tokio::runtime::Runtime, String> {

@@ -4,6 +4,10 @@ The person runs `vapor` in a Rex pane to open the Vapor screen in its own group.
 
 Vapor started this session. A harness is one AI subscription set up on this machine. At a usage limit, Vapor can switch harnesses in the same pane. With switching off, the session waits for its own harness.
 
+## Check what Vapor reports
+
+Run `vapor telemetry status` to see the consent file and overrides. The person can run `vapor telemetry disable` to stop reports from apps sharing that file and discard the local queue. Keep the person's choice. Never acknowledge the Mac notice on their behalf. For release tests, set `DO_NOT_TRACK=1` in every test process, including the service. The update check runs independently.
+
 ## Keep working after this turn
 
 When the person asks you to keep working on a project overnight or after the session ends, prefer a Vapor mission. A client's scheduler can run elsewhere without access to local files or logins. If the person requests another scheduler, use it and verify that its worker can open the project.

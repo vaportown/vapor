@@ -67,11 +67,37 @@ pub fn install_method(exe: Option<&Path>, official: bool) -> &'static str {
         "npm"
     } else if path.contains("/site-packages/") || path.contains("/dist-packages/") {
         "pip"
-    } else if official {
+    } else if official && script_receipt(exe) {
         "script"
+    } else if official {
+        "unknown"
     } else {
         "source"
     }
+}
+
+// Only a receipt for this binary is evidence of a script install. Keep the
+// folder, timestamp, target, and receipt contents on this machine.
+fn script_receipt(exe: &Path) -> bool {
+    use std::io::Read;
+    let Some(config) = vapor_os::paths::config_dir() else {
+        return false;
+    };
+    let Ok(file) = vapor_os::private_file::open_regular(&config.join("install.json")) else {
+        return false;
+    };
+    #[derive(serde::Deserialize)]
+    struct Receipt {
+        install_method: String,
+        install_dir: std::path::PathBuf,
+    }
+    let Ok(receipt) = serde_json::from_reader::<_, Receipt>(file.take(8192)) else {
+        return false;
+    };
+    receipt.install_method == "script"
+        && (exe.parent() == Some(receipt.install_dir.as_path())
+            || vapor_os::paths::data_dir()
+                .is_some_and(|data| exe.starts_with(data.join("versions"))))
 }
 
 #[cfg(test)]
@@ -107,7 +133,7 @@ mod tests {
             m("/x/lib/python3.12/site-packages/vapor/bin/vapor", true),
             "pip"
         );
-        assert_eq!(m("/home/me/.local/bin/vapor", true), "script");
+        assert_eq!(m("/home/me/.local/bin/vapor", true), "unknown");
         assert_eq!(m("/home/me/src/vapor/target/debug/vapor", false), "source");
         assert_eq!(install_method(None, true), "unknown");
     }

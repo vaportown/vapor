@@ -18,6 +18,10 @@ enum VaporLaunch {
         }
     }
 
+    func isInteractive(login: Bool, afterUpdate: Bool) -> Bool {
+        self != .menuBar && !login && !afterUpdate
+    }
+
     // Accept a single presentation request. Never forward URL data to the terminal.
     static func opensWindow(_ urls: [URL]) -> Bool {
         urls.count == 1 && urls[0].absoluteString == "vapor://window"
@@ -41,7 +45,10 @@ public final class VaporAppDelegate: NSObject, NSApplicationDelegate, SPUUpdater
     private var updates: SPUStandardUpdaterController?
     private let pendingUpdate = IdleUpdate()
     private var updateTimer: Timer?
-    private lazy var setup = MacSetup { [weak self] in self?.statusBarController?.showWindow() }
+    private let telemetry = DesktopTelemetry()
+    private lazy var setup = MacSetup(record: telemetry.record) { [weak self] in
+        self?.statusBarController?.showWindow()
+    }
     private let bundled = FileManager.default.isExecutableFile(atPath: Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/vapord").path)
 
     public convenience init(openRexOnLaunch: Bool = true) {
@@ -77,6 +84,23 @@ public final class VaporAppDelegate: NSObject, NSApplicationDelegate, SPUUpdater
             NSApp.terminate(nil)
             return
         }
+        // Read the Apple event while handling launch, before the asynchronous consent check.
+        let login = launchedAsLoginItem()
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
+        let afterUpdate = pendingUpdate.consumeRelaunch(build: build)
+        let interactive = launch.isInteractive(login: login, afterUpdate: afterUpdate)
+        guard bundled else {
+            finishLaunch(interactive: interactive)
+            return
+        }
+        Task {
+            await telemetry.start(interactive: interactive)
+            telemetry.record(.launch)
+            finishLaunch(interactive: interactive)
+        }
+    }
+
+    private func finishLaunch(interactive: Bool) {
         let deliverer: NotificationDelivering
         if let macDeliverer = MacUserNotificationDeliverer(onActivateTarget: { [weak self] target in
             self?.openTargetInRex(target, fallbackToPopoverOnFailure: true)
@@ -109,6 +133,7 @@ public final class VaporAppDelegate: NSObject, NSApplicationDelegate, SPUUpdater
         }
         self.statusBarController = statusBar
         if bundled {
+            statusBar.popoverController.telemetry = telemetry
             statusBar.popoverController.onRequestSetup = { [weak self] in self?.setup.show() }
         }
         if Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") != nil,
@@ -136,11 +161,10 @@ public final class VaporAppDelegate: NSObject, NSApplicationDelegate, SPUUpdater
 
         installMemoryPressureMonitor()
 
-        let background = pendingUpdate.consumeRelaunch(build: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String)
         switch launch {
         case .window:
             showScreen(.window)
-        case .rex where !background && !launchedAsLoginItem():
+        case .rex where interactive:
             showScreen(.rex)
         default:
             break
@@ -190,6 +214,18 @@ public final class VaporAppDelegate: NSObject, NSApplicationDelegate, SPUUpdater
         statusBarController?.shutdown()
     }
 
+    public func updater(_ updater: SPUUpdater, didFindValidUpdate item: SUAppcastItem) {
+        telemetry.record(.updateAvailable)
+    }
+
+    public func updater(_ updater: SPUUpdater, didDownloadUpdate item: SUAppcastItem) {
+        telemetry.record(.updateDownloaded)
+    }
+
+    public func updater(_ updater: SPUUpdater, willInstallUpdate item: SUAppcastItem) {
+        telemetry.record(.updateInstalling)
+    }
+
     // [update.signed] Only Sparkle can supply the installer for the signed app.
     public func updater(_ updater: SPUUpdater, willInstallUpdateOnQuit item: SUAppcastItem,
                         immediateInstallationBlock install: @escaping () -> Void) -> Bool {
@@ -212,6 +248,9 @@ public final class VaporAppDelegate: NSObject, NSApplicationDelegate, SPUUpdater
 
     public func updater(_ updater: SPUUpdater, didAbortWithError error: Error) {
         stopUpdateTimer()
+        if DesktopTelemetry.isUpdateFailure(error as NSError) {
+            telemetry.record(.updateFailed)
+        }
     }
 
     private func stopUpdateTimer() {
@@ -255,7 +294,10 @@ public final class VaporAppDelegate: NSObject, NSApplicationDelegate, SPUUpdater
             isRexFrontmost: isRexFront
         )
         if case .connected = connection, feedState.hasSnapshot {
-            if !feedIsLive { coordinator.requestAuthorization() }
+            if !feedIsLive {
+                telemetry.record(.serviceReady)
+                coordinator.requestAuthorization()
+            }
             feedIsLive = true
             deferredFeed = coordinator.hasDeferredQuestions ? (feedState, connection) : nil
             bannerSubmissions?.resume()
@@ -271,9 +313,12 @@ public final class VaporAppDelegate: NSObject, NSApplicationDelegate, SPUUpdater
         actionQueue.async { [weak self] in
             guard let self else { return }
             let result = self.daemonClient.openInRex(target: target)
-            if case .failure = result, fallbackToPopoverOnFailure {
-                DispatchQueue.main.async {
-                    self.statusBarController?.showPopover()
+            DispatchQueue.main.async {
+                switch result {
+                case .success: self.telemetry.record(.rexOpened)
+                case .failure:
+                    self.telemetry.record(.rexOpenFailed)
+                    if fallbackToPopoverOnFailure { self.statusBarController?.showPopover() }
                 }
             }
         }

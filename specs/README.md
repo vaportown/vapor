@@ -74,3 +74,11 @@ The faulty configurations revive an in-flight verdict across an off-then-on revi
 When the link recovers and the wire format matches, fair reads and viewport updates must bring the client's `Home` state and visible live lines into equivalence with the daemon, including after two viewport looks coalesce back to the same row. The five faulty configurations accept a delta on reconnect without a fresh snapshot, accept a version gap, ignore look revisions when coalescing viewport updates, skip the format version check, or drop a coalesced daemon wake while a frame waits on the wire.
 
 The checks cover the states reachable under the bounds in the configuration files. Use the Rust tests for parsing, storage, process failures, and interaction with Rex. The macOS tests compare banner retries with a reference rule across all orderings of two failures, their deadlines, replacement, withdrawal, one disconnect, and one change to and from a quiet view. They stop at submission to macOS.
+
+## Retrying reports and confirming updates
+
+[Telemetry](Telemetry.tla) checks four distinct events, arbitrary batch prefixes, a lost reply, and changes to the local preference during a request. A report chosen for delivery must belong to the current install. A delayed reply cannot remove a later report. Three faulty senders remove a batch before acknowledgment, reuse an identity after reset, or remove a prefix by length alone.
+
+[UpdateTelemetry](UpdateTelemetry.tla) checks which installation can confirm a switch. The faulty cases accept a stale process, confirm twice, or carry an observation across a reset.
+
+These finite models assume serialized local changes. They exclude disk faults, queue capacity, expiry, and availability of a server. A request in progress can finish after the person turns reporting off. Reusing the event UUID lets the destination recognize a retry. The models do not prove delivery or a count of unique people.

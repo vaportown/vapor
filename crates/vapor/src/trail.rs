@@ -78,6 +78,14 @@ pub async fn run(args: Vec<String>) -> Result<i32, String> {
     }
     let path = vapor_providers::trail::executable_path().map_err(|e| e.to_string())?;
     let mut cmd = std::process::Command::new(path);
+    // Unix replaces this process. Count the launch request, never infer completion.
+    if let Some(r) = vapor_telemetry::global() {
+        r.record(vapor_telemetry::Event::FeatureUsed(
+            vapor_telemetry::Feature::TrailLaunch,
+            vapor_telemetry::ResultCode::Started,
+            None,
+        ));
+    }
     cmd.args(args);
     #[cfg(unix)]
     {

@@ -124,3 +124,13 @@ fails SessionApproval SessionApprovalMutantRecycledPid NoIdentityOrBirthMismatch
   '<HookBegin.*<ProcessRecycle.*<JudgeApproveCommit'
 fails SessionApproval SessionApprovalMutantEvictStale NoRestrictedOrStaleExecution \
   '<WrapperOfferSync.*<WrapperGoStale.*<HookBegin.*<HookWaitExpire.*<JudgeApproveCommit'
+
+passes Telemetry Telemetry
+fails Telemetry TelemetryLost NoLoss '<Record.*<Begin.*<LoseReply'
+fails Telemetry TelemetryReused OnlyCurrent '<Record.*<Revoke.*<Begin'
+fails Telemetry TelemetryLate NoLoss '<Begin.*<Revoke.*<Record.*<Ack'
+
+passes UpdateTelemetry UpdateTelemetry
+fails UpdateTelemetry UpdateTelemetryStale MatchingRelease '<Switch.*<Serve'
+fails UpdateTelemetry UpdateTelemetryDuplicate AtMostOnce '<Switch.*<Serve.*<(Serve|Switch)'
+fails UpdateTelemetry UpdateTelemetryReset SameInstall '<Switch.*<Reset.*<Serve'

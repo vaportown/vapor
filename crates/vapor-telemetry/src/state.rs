@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::fsutil;
 
-/// How long a `/t/config` answer is trusted.
+/// The interval between successful policy checks.
 pub const REMOTE_CONFIG_TTL_SECS: u64 = 24 * 60 * 60;
 
 /// vapor.town's `/t/config` answer (C3).
@@ -56,10 +56,22 @@ impl LocalState {
 
     /// The remote answer alone, whatever install it was stored under.
     pub fn load_remote(dir: &Path) -> Option<RemoteConfig> {
-        std::fs::read(path(dir))
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Self>(&b).ok())
-            .and_then(|s| s.remote)
+        match std::fs::read(path(dir)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+            Ok(bytes) => {
+                if let Ok(state) = serde_json::from_slice::<Self>(&bytes) {
+                    return state.remote;
+                }
+            }
+            Err(_) => (),
+        }
+        // A corrupt or inaccessible cache may contain a stop. Pause until
+        // an identifier-free refresh succeeds, including after a restart.
+        Some(RemoteConfig {
+            checked_at: 0,
+            enabled: false,
+            sample_rate: 0.0,
+        })
     }
 
     pub fn save(&self, dir: &Path) -> std::io::Result<()> {
@@ -68,24 +80,19 @@ impl LocalState {
     }
 }
 
-/// Whether the remote answer says telemetry may run. No answer, or one older than a
-/// day, changes nothing.
-pub fn remote_enabled(remote: Option<&RemoteConfig>, now: u64) -> bool {
-    match remote {
-        Some(r) if now.saturating_sub(r.checked_at) < REMOTE_CONFIG_TTL_SECS => r.enabled,
-        _ => true,
-    }
+/// Expiry schedules a new poll. A failed poll cannot turn telemetry back on.
+pub fn remote_enabled(remote: Option<&RemoteConfig>, _now: u64) -> bool {
+    remote.is_none_or(|r| r.enabled)
 }
 
 /// Parses a `/t/config` body: `{ "enabled": bool, "sampleRate": number }`.
 pub fn parse_remote(body: &[u8], now: u64) -> Option<RemoteConfig> {
     let value: serde_json::Value = serde_json::from_slice(body).ok()?;
     let enabled = value.get("enabled")?.as_bool()?;
-    let sample_rate = value
-        .get("sampleRate")
-        .and_then(serde_json::Value::as_f64)
-        .filter(|r| (0.0..=1.0).contains(r))
-        .unwrap_or(1.0);
+    let sample_rate = match value.get("sampleRate") {
+        Some(v) if enabled => v.as_f64().filter(|r| (0.0..=1.0).contains(r))?,
+        _ => 1.0,
+    };
     Some(RemoteConfig {
         checked_at: now,
         enabled,
@@ -98,14 +105,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn remote_answers_expire_after_a_day_and_failures_change_nothing() {
+    fn a_day_without_a_reply_cannot_revoke_a_remote_stop() {
         let off = parse_remote(
             br#"{"enabled":false,"sampleRate":1.0,"minVersion":{}}"#,
             100,
         )
         .unwrap();
         assert!(!remote_enabled(Some(&off), 100 + 60));
-        assert!(remote_enabled(Some(&off), 100 + REMOTE_CONFIG_TTL_SECS));
+        assert!(!remote_enabled(Some(&off), 100 + REMOTE_CONFIG_TTL_SECS));
         assert!(remote_enabled(None, 0));
         assert!(parse_remote(b"<html>", 0).is_none());
         let sampled = parse_remote(br#"{"enabled":true,"sampleRate":0.25}"#, 0).unwrap();

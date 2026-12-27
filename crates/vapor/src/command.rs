@@ -200,6 +200,88 @@ enum Command {
     Update(Vec<String>),
 }
 
+// Every new parsed command must choose a fixed label or deliberately opt out.
+// spec[impl telemetry.event.never-content] spec[impl telemetry.event.enumerated]
+impl Command {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Agent(_) => "agent",
+            Self::AgentSetup => "agent setup",
+            Self::OpenCode(_) => "opencode",
+            Self::Grid(_)
+            | Self::Desktop(_)
+            | Self::Layout(_)
+            | Self::Bug { .. }
+            | Self::AskClient { .. }
+            | Self::ApproveHook(_)
+            | Self::RexTyped(_) => "passive",
+            Self::Trail(a) if crate::trail::is_wait_report(a) => "trail session-waits",
+            Self::Trail(_) => "trail",
+            Self::History(_) => "history",
+            Self::SessionApproval(_) => "sessions approve",
+            Self::SessionInput(_) => "sessions input",
+            Self::Event(_) => "event",
+            Self::Notification(_) => "notification",
+            Self::Shepherd(_) => "shepherd",
+            Self::Presence(_) => "presence",
+            Self::Attention(_) => "attention",
+            Self::Ask(_) => "ask",
+            Self::Land(_) => "land",
+            Self::Monitor(_) => "monitor",
+            Self::Msg(_) => "msg",
+            Self::Prs(_) => "prs",
+            Self::Guide => "guide",
+            Self::View(_) => "view",
+            Self::Settings(_) => "settings",
+            Self::Mission(_) => "mission",
+            Self::Field(args) if args.first().is_some_and(|a| a == "find") => "field find",
+            Self::Field(_) => "field",
+            Self::Work(_) => "work",
+            Self::Search { .. } => "search",
+            Self::Help => "help",
+            Self::Version => "version",
+            Self::Home { .. } => "tui",
+            Self::NativeResumeWrapper { .. } | Self::SessionResume { .. } => "sessions resume",
+            Self::RunProvider { provider, .. } => match provider {
+                ProviderKind::Claude => "claude",
+                ProviderKind::Codex => "codex",
+                ProviderKind::Antigravity => "agy",
+            },
+            Self::PoolLs => "harness ls",
+            Self::PoolAdd { .. } => "harness add",
+            Self::PoolImport => "harness import",
+            Self::PoolStatus => "harness status",
+            Self::PoolHealth { .. } => "harness health",
+            Self::PoolResets { .. } => "harness resets",
+            Self::PoolSwitch { .. } => "harness switch",
+            Self::PoolHold { .. } => "harness hold",
+            Self::PoolUnhold { .. } => "harness unhold",
+            Self::PoolRm { .. } => "harness rm",
+            Self::PoolClaimReset { .. } => "harness claim-reset",
+            Self::HarnessLogin(_) => "harness login",
+            Self::PoolRenew { .. } => "harness renew",
+            Self::DaemonInstall(_) => "daemon install",
+            Self::DaemonStart => "daemon start",
+            Self::DaemonRestart { .. } => "daemon restart",
+            Self::DaemonStop => "daemon stop",
+            Self::DaemonUninstall => "daemon uninstall",
+            Self::DaemonStatus => "daemon status",
+            Self::RexStatus
+            | Self::RexOpen
+            | Self::RexKey
+            | Self::RexRecovery(_)
+            | Self::RexRestore(_) => "rex",
+            Self::Dispatch { .. } | Self::RoutedDispatch { .. } => "dispatch",
+            Self::Tasks => "sessions",
+            Self::Doctor { .. } => "doctor",
+            Self::CodexDoctor { .. } => "doctor codex",
+            Self::Telemetry(_) => "telemetry",
+            Self::Completions(_) => "completions",
+            Self::Update(_) => "update",
+        }
+    }
+}
+
 /// Running sessions and old prompts, also in other projects, still call these names. The sentence
 /// is what an agent acts on, so it says what to do instead. They go after one release.
 const FILES_GONE: &str = "Save the report in a Markdown file in the project.";
@@ -1104,7 +1186,7 @@ pub async fn run_from_env() -> ExitCode {
         // The client runs already, so it goes on whatever this release can't read. Its
         // session draws only what the client draws.
         Some(Ok(handed)) => {
-            let telemetry = crate::telemetry::begin(&args);
+            let telemetry = crate::telemetry::begin(crate::telemetry::command_name(&args));
             let (provider, extra_args) = match parse_args(args) {
                 Ok(Command::RunProvider {
                     provider,
@@ -1149,7 +1231,10 @@ pub async fn run_from_env() -> ExitCode {
         }
         parsed => parsed,
     };
-    let telemetry = crate::telemetry::begin(&args);
+    let label = parsed
+        .as_ref()
+        .map_or_else(|_| crate::telemetry::command_name(&args), Command::label);
+    let telemetry = crate::telemetry::begin(label);
     let cmd = match parsed {
         Ok(c) => c,
         Err(err) => {
@@ -1176,6 +1261,7 @@ pub async fn run_from_env() -> ExitCode {
                 | Command::AgentSetup
                 | Command::OpenCode(_)
                 | Command::Update(_)
+                | Command::Telemetry(_)
                 | Command::Version
                 | Command::Help
                 | Command::Completions(_)
@@ -3644,6 +3730,24 @@ mod tests {
             &["rex", "recovery", "off", "--continue"],
         ] {
             assert!(parse_args(vec_s(args)).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn command_labels_use_only_the_parsed_action() {
+        for (words, label) in [
+            (&["field", "find", "private query"][..], "field find"),
+            (&["field", "private"], "field"),
+            (&["opencode", "status"], "opencode"),
+            (&["sessions", "input", "private"], "sessions input"),
+            (&["grid", "run", "--", "private"], "passive"),
+            (&["history", "private"], "history"),
+            (&["guide"], "guide"),
+            (&["agent", "setup"], "agent setup"),
+            (&["harness", "health"], "harness health"),
+            (&["trail", "session-waits"], "trail session-waits"),
+        ] {
+            assert_eq!(parse_args(vec_s(words)).unwrap().label(), label);
         }
     }
 
