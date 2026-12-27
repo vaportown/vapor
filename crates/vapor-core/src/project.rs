@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::sync::LazyLock;
 
 // Never decide from a prefix. The rest could name a second project.
 const PROMPT_BYTES: usize = 8192;
@@ -513,7 +514,17 @@ fn competing_destination(before: &[&str]) -> bool {
 }
 
 fn ordinary(word: &str) -> bool {
-    has(STOP, word) || has(ACTION, word) || has(COMMON, word)
+    // Every term of every tracked path passes through here.
+    static WORDS: LazyLock<HashSet<String>> = LazyLock::new(|| {
+        let mut words = HashSet::new();
+        for list in [STOP, ACTION, COMMON] {
+            for term in list.split(' ') {
+                words.insert(term.to_owned());
+            }
+        }
+        words
+    });
+    WORDS.contains(word)
 }
 
 fn comparison(pair: &[&str]) -> bool {
