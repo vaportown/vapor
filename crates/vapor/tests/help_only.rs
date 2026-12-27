@@ -14,7 +14,7 @@ use tokio::net::TcpListener;
 use tokio::process::Command;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
-use vapor::completions::COMMANDS;
+use vapor::completions::{COMMANDS, Shell, generate};
 use vapor_test_support::write_executable;
 
 const CLIENTS: [&str; 3] = ["claude", "codex", "agy"];
@@ -595,14 +595,23 @@ async fn grid_forwards_the_command_without_opening_vapor() {
     );
     assert!(missing.complained().contains(install));
     assert!(missing.complained().contains("Linux"));
-    assert!(missing.complained().contains("uv tool install --python"));
+    assert!(
+        missing
+            .complained()
+            .contains("vapor-grid/releases/latest/download/install.sh")
+    );
+    assert!(!missing.complained().contains("python"));
     let grid = COMMANDS.iter().find(|cmd| cmd.name == "grid").unwrap();
-    assert!(grid.subcommands.contains(&"check"));
+    for subcommand in ["save", "check", "setup", "allow", "connect"] {
+        assert!(grid.subcommands.contains(&subcommand));
+    }
+    assert!(generate(Shell::Fish).contains("__fish_seen_subcommand_from grid' -l remote"));
     assert!(missing.touched_nothing());
     let help = run(dir.path(), "grid --help".into()).await;
     assert_eq!(help.exit(), Some(0));
     assert!(help.said().contains(install));
     assert!(help.said().contains("vapor grid check [NAME]"));
+    assert!(help.said().contains("vapor grid setup HOST"));
     assert!(help.said().contains("npm test"));
     assert!(help.touched_nothing());
     write_executable(
@@ -614,6 +623,10 @@ async fn grid_forwards_the_command_without_opening_vapor() {
     assert_eq!(check.said(), "<check><web>");
     assert_eq!(check.exit(), Some(75));
     assert!(check.touched_nothing());
+    let remote = run(dir.path(), "grid check --remote web".into()).await;
+    assert_eq!(remote.said(), "<check><--remote><web>");
+    assert_eq!(remote.exit(), Some(75));
+    assert!(remote.touched_nothing());
     let ran = run(dir.path(), "grid run -- echo * --help".into()).await;
     assert_eq!(ran.said(), "<run><--><echo><*><--help>");
     assert_eq!(ran.exit(), Some(75));

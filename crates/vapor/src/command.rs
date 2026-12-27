@@ -1435,22 +1435,27 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
         Command::SessionApproval(args) => crate::session_approval::run(&args).await,
         Command::SessionInput(args) => crate::session_approval::input(&args).await,
         Command::Grid(args) => {
-            const INSTALL: &str = "Install Grid separately. Choose one command.
-Apple silicon Mac with Homebrew
+            const INSTALL: &str = r#"Install Grid separately on macOS or Linux.
   brew install vaportown/tap/vapor-grid
-Linux or macOS with uv
-  uv tool install --python 3.13 https://github.com/vaportown/vapor-grid/archive/refs/heads/main.zip
+Without Homebrew
+  curl -fsSL https://github.com/vaportown/vapor-grid/releases/latest/download/install.sh | sh
+  export PATH="$PATH:$HOME/.local/bin"
 Check the install with vapor grid hosts.
-https://vapor.town/grid#install";
+https://vapor.town/grid#install"#;
             if args.is_empty() || asks_for_help(&args) || args == ["help"] {
                 println!(
                     "Queue a command across terminals with Vapor Grid.
   vapor grid run --lane web -- npm test
 
 vapor grid status | hosts | jobs
-vapor grid check [NAME]        List saved checks or run one
-vapor grid files cargo|swift   Preview a Mac source transfer
-vapor grid run [--mem GB] [--lane NAME] [--verify-only] -- COMMAND
+vapor grid run [--mem GB] [--lane NAME] -- COMMAND
+vapor grid save NAME -- COMMAND          Save a local check
+vapor grid check [NAME]                  List saved checks or run one
+vapor grid setup HOST                    Install Grid on a trusted server over SSH
+vapor grid allow NAME -- COMMAND         Approve a check on that server
+vapor grid connect HOST NAME -- COMMAND  Test both checkouts and save the host
+vapor grid check --remote NAME           Run on that host without local fallback
+https://vapor.town/docs/grid#host
 
 {INSTALL}"
                 );
