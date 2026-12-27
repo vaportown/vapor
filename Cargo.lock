@@ -1679,6 +1679,7 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
+ "vapor-os",
 ]
 
 [[package]]

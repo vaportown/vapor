@@ -44,7 +44,17 @@ pub fn write_executable(path: impl AsRef<Path>, body: impl AsRef<[u8]>, mode: u3
 /// launch of a new executable can take longer than the probe's entire deadline.
 /// Exit before the body so setup can't consume a reply or record a client call.
 pub fn write_ready_script(path: impl AsRef<Path>, script: &str, mode: u32) {
-    let path = path.as_ref();
+    use vapor_os::paths::Platform;
+
+    // Other platforms can run the file directly. An extra interpreter
+    // process per fixture adds up across the timed Linux workspace run.
+    if Platform::current() != Platform::MacOs {
+        return write_executable(path, script, mode);
+    }
+    prepare_script(path.as_ref(), script, mode);
+}
+
+fn prepare_script(path: &Path, script: &str, mode: u32) {
     let (interpreter, body) = script.split_once('\n').expect("missing interpreter");
     let prepare = match interpreter {
         "#!/bin/sh" => "if [ \"$VAPOR_TEST_PREPARE\" = 1 ]; then exit 0; fi",
@@ -446,7 +456,8 @@ sys.exit(3)
         ] {
             let script = dir.join(name);
             let calls = script.with_extension("calls");
-            write_ready_script(&script, body, 0o700);
+            // Exercise the Mac preparation branch on Linux CI too.
+            prepare_script(&script, body, 0o700);
             assert!(!calls.exists());
             let status = Command::new(&script)
                 .args(["auth", "status"])
