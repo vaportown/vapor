@@ -23427,8 +23427,7 @@ esac
         // Idle wrapped session title footer at 24x80 with a prior usage limit in history.
         rep.screen = VtScreen::new(24, 80, 0);
         let wrapped_rows = [
-            "■ You've hit your usage limit. Upgrade to Pro, visit https://chatgpt.com",
-            "  to purchase more credits or try again at 3:00 PM.",
+            "■ You've hit your usage limit. Try again at 3:00 PM.",
             "",
             "› Ask Codex to do anything",
             "────────────────────────────────────────────────────────────────────────────────",
