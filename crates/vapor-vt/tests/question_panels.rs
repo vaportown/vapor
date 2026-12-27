@@ -336,6 +336,32 @@ fn a_placeholder_at_the_end_of_a_freeform_draft_is_private() {
     }
 }
 
+// [queue.changed] A bold pointer above the current panel cannot
+// change how the editor verifies its echo, or endorse a menu paste.
+#[test]
+fn selection_ink_belongs_only_to_the_parsed_row() {
+    let start =
+        "  \x1b[1m› 1. Older\x1b[22m\r\n\r\n• Queued follow-up inputs\r\n\r\n  Name?\r\n\r\n";
+    let end = "\r\n\r\n  \x1b[1menter\x1b[22m submit ⌃] skip ⇧→ main prompt";
+    for field in [
+        "  \x1b[2mType your answer\x1b[22m",
+        "  › 1. Draft\r\n    2. Other",
+        "  \x1b[1m› 1. A\x1b[m\r\n    2. Other",
+    ] {
+        let mut screen = VtScreen::new(96, 80, 0);
+        screen.feed(format!("\x1b[82;1H{start}{field}{end}").as_bytes());
+        let lines = screen.visible_lines();
+        let live = vapor_vt::question::read_live_question(ProviderKind::Codex, &screen, &lines);
+        if field.contains("Type your answer") {
+            assert!(live.is_some() && live == read_question(ProviderKind::Codex, &lines));
+        } else if field.contains("Draft") {
+            assert!(live.is_none());
+        } else {
+            assert!(live.unwrap().drawn_choice);
+        }
+    }
+}
+
 // [queue.changed] A paste may contain a whole earlier queue
 // including its heading and a smaller, otherwise valid count.
 #[test]

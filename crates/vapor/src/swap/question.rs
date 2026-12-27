@@ -754,6 +754,19 @@ mod tests {
     const Q: &str = "Question 1/1 (1 unanswered)\nWhich target?\n› 1. Desktop\n  2. Phone\ntab to add notes | enter to submit answer | esc to interrupt";
     const OTHER: &str = "2 of 2\nWhich target?\n› 1. Other\n  2. Other (write an answer)\nenter submit   ⌃] skip   ⇧→ prev question";
 
+    // [queue.changed] Compare a typed echo with just its own editor.
+    #[test]
+    fn an_older_highlight_does_not_block_an_exact_echo() {
+        let mut screen = vapor_vt::VtScreen::new(20, 100, 0);
+        screen.feed("  \x1b[1m› 1. Older\x1b[m\r\n\r\n• Queued follow-up inputs\r\n\r\n  Name?\r\n\r\n  \x1b[2mType your answer\x1b[m\r\n\r\n  enter submit ⌃] skip ⇧→ main prompt".as_bytes());
+        let lines = screen.visible_lines();
+        let mut live = offer(&lines.join("\n"), Value::Text("Alpha".into()));
+        live.panel = read_live_question(Codex, &screen, &lines).unwrap();
+        live.phase = Phase::Typing;
+        let after = lines.join("\n").replace("Type your answer", "Alpha");
+        assert!(matches!(live.step(None, Codex, &rows(&after)), Step::Enter));
+    }
+
     // [queue.unsure] A paste can draw an entire menu inside the editor.
     #[test]
     fn a_local_edit_cannot_turn_a_text_box_into_choices() {

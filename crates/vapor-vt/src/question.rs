@@ -314,7 +314,15 @@ fn window(kind: Kind, footer: &str) -> Option<(usize, usize)> {
 const QUEUE: &str = "• Queued follow-up inputs";
 
 pub(super) fn panel(provider: ProviderKind, lines: &[String]) -> Option<Question> {
-    complete(provider, lines)
+    read_panel(provider, lines, None)
+}
+
+fn read_panel(
+    provider: ProviderKind,
+    lines: &[String],
+    screen: Option<&crate::VtScreen>,
+) -> Option<Question> {
+    complete(provider, lines, screen)
         .or_else(|| (provider == ProviderKind::Codex).then(|| clipped(lines))?)
 }
 
@@ -399,7 +407,11 @@ fn request_space(private: Vec<String>) -> Question {
     }
 }
 
-fn complete(provider: ProviderKind, lines: &[String]) -> Option<Question> {
+fn complete(
+    provider: ProviderKind,
+    lines: &[String],
+    screen: Option<&crate::VtScreen>,
+) -> Option<Question> {
     let lines = match provider {
         ProviderKind::ClaudeCode => above_title_rule(lines),
         ProviderKind::Codex => lines,
@@ -821,6 +833,18 @@ fn complete(provider: ProviderKind, lines: &[String]) -> Option<Question> {
     } else {
         Control::Preview
     };
+    // [queue.unsure] Only the parsed pointer can certify a menu.
+    // A bold submit key with an ordinary pointer can be a paste
+    // before we ever saw the empty editor.
+    let mut drawn_choice = false;
+    if let (Some(screen), Some(row)) = (screen, selected_row) {
+        let top = bottom - visible.len();
+        drawn_choice = screen.bold_pointer(top + start + row);
+        let submit_row = visible[stop..].iter().position(|s| !s.trim().is_empty())?;
+        if !drawn_choice && screen.bold_lead(top + stop + submit_row) {
+            return None;
+        }
+    }
     // Changing a key binding must also invalidate an in-flight step.
     body.extend_from_slice(&end[index..]);
     let body = body.join("\n");
@@ -833,7 +857,7 @@ fn complete(provider: ProviderKind, lines: &[String]) -> Option<Question> {
         body,
         control,
         pending,
-        drawn_choice: false,
+        drawn_choice,
     })
 }
 
@@ -846,20 +870,7 @@ pub fn read_live_question(
     screen: &crate::VtScreen,
     lines: &[String],
 ) -> Option<Question> {
-    let mut panel = read_question(provider, lines)?;
-    if panel.kind == Kind::Async {
-        // [queue.unsure] A pasted heading and counter can exactly
-        // imitate another question. Check the active selection itself.
-        panel.drawn_choice = lines
-            .iter()
-            .rposition(|s| {
-                strip_box_frame(s)
-                    .strip_prefix("› ")
-                    .and_then(option)
-                    .is_some()
-            })
-            .is_some_and(|row| screen.bold_pointer(row));
-    }
+    let panel = read_inner(provider, lines, Some(screen))?;
     if panel.kind == Kind::Async && panel.body.lines().any(|row| row == "Type your answer") {
         let row = lines
             .iter()
@@ -888,6 +899,14 @@ pub fn read_live_question(
 /// identify the keyboard owner.
 #[must_use]
 pub fn read_question(provider: ProviderKind, lines: &[String]) -> Option<Question> {
+    read_inner(provider, lines, None)
+}
+
+fn read_inner(
+    provider: ProviderKind,
+    lines: &[String],
+    screen: Option<&crate::VtScreen>,
+) -> Option<Question> {
     if provider == ProviderKind::Codex {
         if let Some((left, right, _)) = codex_screen::split_side_panes(lines) {
             let ((Some(mut q), None) | (None, Some(mut q))) =
@@ -916,5 +935,5 @@ pub fn read_question(provider: ProviderKind, lines: &[String]) -> Option<Questio
             });
         }
     }
-    panel(provider, lines)
+    read_panel(provider, lines, screen)
 }

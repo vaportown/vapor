@@ -162,9 +162,9 @@ struct RowState {
     /// elsewhere can be dim, too: only the last such part of a row is known. With two bytes for
     /// each, this whole state has 32. The verifier takes minutes for a size like 48.
     dim: (u16, u16),
-    /// Codex draws its selection at column three in bold. A paste
-    /// in the freeform editor can reproduce the glyph, but not its ink.
-    bold_pointer: bool,
+    /// Codex draws its selection and the first submit key in
+    /// column three. A pasted arrow lacks the client's styling.
+    bold_lead: bool,
 }
 
 impl RowState {
@@ -434,9 +434,12 @@ impl VtScreen {
         last.map_or(0, |last| last + 1)
     }
 
+    pub(crate) fn bold_lead(&self, row: usize) -> bool {
+        self.cols > 2 && self.states.get(row).is_some_and(|state| state.bold_lead)
+    }
+
     pub(crate) fn bold_pointer(&self, row: usize) -> bool {
-        self.states.get(row).is_some_and(|state| state.bold_pointer)
-            && self.grid[row].get(2) == Some(&'›')
+        self.bold_lead(row) && self.grid[row][2] == '›'
     }
 
     /// Whether every letter of a row from `col` on is in dim ink. A row without one has none.
@@ -553,6 +556,7 @@ impl VtScreen {
             && self.drift == 0
             && !self.lost
             && !self.dim
+            && (self.cursor_col > 2 || !(self.bold || self.states[self.cursor_row].bold_lead))
             && self.states[self.cursor_row].dim == (0, 0)
             && (0x20..=0x7e).contains(&first)
         {
@@ -1205,7 +1209,7 @@ impl VtScreen {
         // What stood at the cursor and after it can be somewhere else now.
         let Range { start, end } = self.states[row].dim();
         self.states[row].set_dim(start..end.min(col));
-        self.states[row].bold_pointer &= col > 2;
+        self.states[row].bold_lead &= col > 2;
         let n = n.min(self.cols - col);
         if final_byte == b'@' {
             self.states[row].uneven |= self.split(row, col);
@@ -1243,7 +1247,7 @@ impl VtScreen {
         // Terminals differ in what they leave of a wide character when half of it goes.
         let cut = self.split(row, cells.start) | self.split(row, cells.end);
         self.states[row].uneven |= cut;
-        self.states[row].bold_pointer &= !cells.contains(&2);
+        self.states[row].bold_lead &= !cells.contains(&2);
         let mut changed = cut | self.drop_marks(row, &cells);
         for cell in &mut self.grid[row][cells] {
             changed |= *cell != ' ';
@@ -1393,9 +1397,9 @@ impl VtScreen {
         state.mixed |= text.len() > 1;
         for (at, &ch) in (cells.start..).zip(text) {
             if at == 2 {
-                let pointer = ch == '›' && self.bold;
-                changes += u64::from(state.bold_pointer != pointer);
-                state.bold_pointer = pointer;
+                let bold = self.bold && matches!(ch, '›' | 'e' | 'f');
+                changes += u64::from(state.bold_lead != bold);
+                state.bold_lead = bold;
             }
             let was_dim = state.ink(line, at, self.dim);
             let old = std::mem::replace(&mut line[at], ch);
