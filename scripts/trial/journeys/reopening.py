@@ -11,7 +11,7 @@ from journeys import journey
 CLOSED = "closed · all"  # The heading, while the list shows only the closed sessions.
 
 
-@journey("sessions.reopen", "sessions.filter", limit=200)
+@journey("sessions.reopen", "sessions.search", limit=200)
 def closed(home):
     """The person ends a session of each client, and opens it again from the list."""
     models = {"claude": ("opus", "xhigh"), "codex": ("sol", "high"), "agy": ("neon", "high")}

@@ -785,16 +785,24 @@ async fn a_session_keeps_its_chapters_when_it_moves_to_another_client() {
     let mut all = of_claude.to_vec();
     all.push(chapter(3, "Release it"));
     assert_eq!(shown(), (all.clone(), "Turn 4 ended.".into()));
-    // The first chapter of the next client doesn't rename the session.
-    assert_eq!(better_title(state, None, "a"), None);
+    // An older conversation must not win because its summary arrived last.
+    book.write_at(&first, 3, 3, "A delayed fix", None);
+    assert_eq!(
+        better_title(state, None, "a"),
+        Some(("a".into(), "Release it".into()))
+    );
 
     // Back at the first client, it goes on with the first conversation.
     book.switch(2, "codex:one", claude);
     let back = book.register(&mut task, claude, 1).await;
     assert_eq!(back, first);
-    book.write_at(&first, 3, 20, "Test it", Some("Fix it"));
+    book.write_at(&first, 4, 20, "Test it", Some("Fix it"));
+    assert_eq!(
+        better_title(state, None, "a"),
+        Some(("a".into(), "Test it".into()))
+    );
     all.push(chapter(4, "Test it"));
-    assert_eq!(shown(), (all, "Turn 3 ended.".into()));
+    assert_eq!(shown(), (all, "Turn 4 ended.".into()));
 
     // The search finds what the other client did, also after the session was closed.
     let found = |words: &str, open_too: bool| -> Vec<_> {
@@ -1145,7 +1153,29 @@ fn a_search_returns_the_best_fifty() {
 
 // [sessions.chapters]
 #[tokio::test]
-async fn the_first_chapter_names_a_session() {
+async fn a_retry_after_publication_recovers_the_title_without_another_summary() {
+    let book = Book::new();
+    let id = book.talk(&mut task("a"), 1);
+    let state = &book.state;
+    book.write(&id, 1, "Upload race", None);
+    summarized(state, "a").await;
+    // The daemon stopped after saving the new chapter and before naming the session.
+    book.write(&id, 2, "Mobile rollout", Some("Fixed the upload race"));
+    *lock(&state.home_kept().shelf) = Shelf::default();
+    for _ in 0..10 {
+        assert_eq!(summarized_turns(state, "a", &id).await, Some(2));
+        assert_eq!(state.get_task("a").unwrap().title, "Mobile rollout");
+    }
+    assert_eq!(lock(&state.home_kept().shelf).reads, 1);
+    book.write(&id, 3, "Rollout progress", None);
+    assert_eq!(summarized_turns(state, "a", &id).await, Some(3));
+    assert_eq!(state.get_task("a").unwrap().title, "Mobile rollout");
+    assert_eq!(lock(&state.home_kept().shelf).reads, 2);
+}
+
+// [sessions.chapters]
+#[tokio::test]
+async fn a_session_takes_one_title_per_chapter() {
     let book = Book::new();
     let id = book.talk(&mut task("a"), 1);
     let title = async || {
@@ -1157,11 +1187,97 @@ async fn the_first_chapter_names_a_session() {
     assert_eq!(title().await, "a");
     book.write(&id, 2, "Find the race", None);
     assert_eq!(title().await, "Find the race");
-    // It follows the first chapter until a second one starts.
+    // Follow-ups revise the chapter in search, without renaming the session.
     book.write(&id, 3, "Fix the race", None);
-    assert_eq!(title().await, "Fix the race");
+    assert_eq!(title().await, "Find the race");
+    assert_eq!(book.chapters()[0].2, "Fix the race");
     book.write(&id, 4, "Release it", Some("Fixed the upload race"));
-    assert_eq!(title().await, "Fix the race");
+    assert_eq!(title().await, "Release it");
+    assert_eq!(open(&book.state, None).1[0].title, "Release it");
+    assert_eq!(search(&book.state, "upload race").0[0].title, "Release it");
+    book.write(&id, 5, "Draft release notes", None);
+    assert_eq!(title().await, "Release it");
+    book.write(&id, 6, "Test the installer", Some("Released"));
+    assert_eq!(title().await, "Test the installer");
+    assert_eq!(title().await, "Test the installer");
+    assert_eq!(lock(&book.state.home_kept().shelf).reads, 6);
+    withdraw(&book.state, id, None).await.unwrap();
+    assert_eq!(title().await, "a");
+}
+
+// [sessions.chapters]
+#[tokio::test]
+async fn a_chapter_that_matches_the_prompt_also_keeps_its_title() {
+    let book = Book::new();
+    let mut row = task("a");
+    row.title = base_title(&row);
+    let id = book.talk(&mut row, 1);
+    book.write(&id, 1, &row.title, None);
+    summarized(&book.state, "a").await;
+    for from in [TitleFrom::Request(&id), TitleFrom::Client(None)] {
+        assert!(
+            !book
+                .state
+                .retitle_from("a", &row.title, "Late echo".into(), Some(from))
+                .await
+        );
+    }
+    book.write(&id, 2, "The tests pass", None);
+    summarized(&book.state, "a").await;
+    assert_eq!(book.state.get_task("a").unwrap().title, row.title);
+    withdraw(&book.state, id.clone(), None).await.unwrap();
+    let from = TitleFrom::Client(Some(&id));
+    assert!(
+        !book
+            .state
+            .retitle_from("a", &row.title, "Late echo".into(), Some(from))
+            .await
+    );
+}
+
+// [sessions.chapters]
+#[test]
+fn the_opening_request_names_the_work_before_the_first_reply() {
+    let mut row = task("a");
+    row.origin = TaskOrigin::Dispatch;
+    row.prompt = "i wanna look into the best way to speed up image uploads on mobile".into();
+    assert_eq!(base_title(&row), "Speed up image uploads on mobile");
+    row.prompt = "Could you please compare the upload queues? Then run the tests.".into();
+    assert_eq!(base_title(&row), "Compare the upload queues");
+    row.prompt = "Please check the retry with DB_PASS=hunter2".into();
+    let name = base_title(&row);
+    assert!(name.starts_with("Check the retry"), "{name}");
+    assert!(!name.contains("hunter2"));
+    row.prompt =
+        "/tmp/rex-clipboard-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.png I need to fix image scaling"
+            .into();
+    assert_eq!(base_title(&row), "Fix image scaling");
+}
+
+// [sessions.chapters]
+#[tokio::test]
+async fn forgetting_a_chapter_also_forgets_its_rex_label() {
+    use crate::state::rex_panes::{LABEL, given_labels};
+    let book = Book::new();
+    let id = book.talk(&mut in_block("a", "b1"), 1);
+    book.write(&id, 1, "Private review", None);
+    summarized(&book.state, "a").await;
+    let mut record = book.state.get_task("a").unwrap();
+    assert_eq!(record.title, "Private review");
+    assert!(
+        !json!(given_labels(&record))
+            .to_string()
+            .contains("Private review")
+    );
+    // Also remove the spelling kept by an older daemon.
+    record
+        .facets
+        .insert(LABEL.into(), json!(["Private review"]));
+    put(&book.state, &record);
+    withdraw(&book.state, id, None).await.unwrap();
+    let restored = book.state.get_task("a").unwrap();
+    assert_eq!(restored.title, "a");
+    assert!(!json!(restored).to_string().contains("Private review"));
 }
 
 #[test]

@@ -4,11 +4,11 @@
 """The list of sessions: its counts, filters, and search, what it leaves alone in Rex, and the chapters."""
 import json, sqlite3, time
 
-from home import Miss, choice, comes
+from home import Miss, choice, comes, until
 from journeys import journey
 
 
-@journey("sessions.count", "sessions.filter", "sessions.search", "sessions.rex-untouched", "sessions.open", limit=200)
+@journey("sessions.count", "sessions.search", "sessions.rex-untouched", "sessions.open", limit=200)
 def in_the_list(home):
     """Two sessions are done and one works, beside a group of the person's own."""
     home.login("claude")
@@ -125,6 +125,56 @@ def chapters(home):
     home.say(f"{model} wrote the chapter. Vapor counted {amount} microfuel at the price of {release}.")
 
 
+@journey("sessions.chapters", "sessions.search", limit=360, new=True)
+def titles(home):
+    """The list, pane, and tab take a draft, the first chapter, and the next chapter."""
+    home.env.update(VAPOR_TRAIL_OFFLINE="1", VAPOR_TRAIL_NO_CACHE="1")
+    home.login("claude", chapters={
+        "1": dict(chapter_title="Mobile upload retries"),
+        "2": dict(chapter_title="Upload verification"),
+        "3": dict(chapter_title="Release notes", starts_chapter=True,
+                  finalized_chapter=dict(title="Upload reliability", summary="Uploads retry and tests pass.")),
+    })
+    begin_chapters(home, (156, 60))
+    home.act(do="set", to={"summarize-sessions": True}, confirm=True)
+    time.sleep(2)  # Start after the second in which summaries were allowed.
+    first = "i wanna look into the best way to speed up image uploads on mobile"
+    follow, change = "Test the upload again", "Draft release notes"
+    home.plan(**{first: [["work", 900]], follow: [["work", 2], ["say", "The retry tests pass."]],
+                 change: [["work", 2], ["say", "The notes mention the upload fix."]]})
+    me = home.screen()
+    me.size(*home.window)
+    home.start_session(first, "opus")
+
+    def labels():
+        return [(tab, label) for _, _, tabs in home.app.tree() for _, tab, panes in tabs for _, label in panes]
+
+    def titled(title, picture):
+        me.sees(title, within=40)
+        until(lambda: (title, title) in labels(), lambda: f"Expected {title} in Rex, saw {labels()}", 40)
+        me.picture(picture)
+
+    titled("Speed up image uploads on mobile", "draft")
+    home.check(not home.calls("summary"), "A writer received an unfinished turn")
+    home.tell(first, "steps", steps=[["say", "The upload queue retries failed images."]])
+    me.sees("1 done")
+    titled("Mobile upload retries", "first")
+    for turn, request, title in [(2, follow, "Mobile upload retries"), (3, change, "Release notes")]:
+        home.tell(first, "type", text=request)
+        home.tell(first, "key", key="enter")
+        until(lambda: len(home.calls("summary")) >= turn, f"Missing summary for turn {turn}", 95)
+        # Search must have the new summary before we check that a follow-up kept the title.
+        until(lambda: f"Finished {request}" in home.vapor("search", title), f"Turn {turn} absent from search", 35)
+        titled(title, f"turn-{turn}")
+    for cols in (40, 60, 80, 240):
+        me.size(cols, 28)
+        me.sees("Release notes")
+        me.picture("chapter")
+    with sqlite3.connect(home.root / ".local/share/vapor/vapor.db") as store:
+        charges, = store.execute("SELECT count(*) FROM mission_digest_calls WHERE mission='automatic-summaries'").fetchone()
+    home.check(len(home.calls("summary")) == charges == 3, f"Expected one call and charge per turn, saw {charges} charges")
+
+
 @journey("sessions.chapters", limit=200)
 def codex_chapter(home):
     """Without a Claude login, the free Codex login writes the chapter with Terra."""
@@ -137,7 +187,8 @@ def codex_chapter(home):
     me = home.screen()
     me.size(*home.window)
     me.sees("Codex ana", " ben ")
-    me.tap("Settings")
+    # Rex's Remote Control hint can also mention Settings above the usage panel.
+    me.tap("Settings", row=-1)
     me.sees("[ ] Summarize sessions", "Claude, Codex, or", "Antigravity, at most 20 cents a day.")
     me.picture("readers")
     me.tap("Summarize sessions")

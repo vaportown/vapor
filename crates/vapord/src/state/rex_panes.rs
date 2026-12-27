@@ -7,7 +7,7 @@
 use super::{DaemonState, PaneControl, TaskState};
 use crate::home::actions::{ended, opened_here};
 use crate::home::needs::lost;
-use crate::rex_link::{self, Layout, Shown};
+use crate::rex_link::{self, LabelId, Layout, Shown};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -31,7 +31,6 @@ pub(super) struct Presentation {
 }
 
 fn session_label(task: &TaskRecord) -> String {
-    // Chapter titles and reply excerpts stay inside the local reader.
     if !task.title.trim().is_empty() {
         task.title.clone()
     } else if !task.project.trim().is_empty() {
@@ -48,13 +47,13 @@ pub(crate) fn pane_label(task: &TaskRecord) -> String {
 }
 
 /// The labels that Vapor gave a session's pane and tab, the newest first.
-pub(crate) fn given_labels(task: &TaskRecord) -> Vec<String> {
+pub(crate) fn given_labels(task: &TaskRecord) -> Vec<LabelId> {
     let known = task.facets.get(LABEL).and_then(|known| known.as_array());
-    let known = known.into_iter().flatten().filter_map(|one| one.as_str());
-    let mut labels = vec![pane_label(task)];
+    let known = known.into_iter().flatten().filter_map(LabelId::read);
+    let mut labels = vec![LabelId::of(&pane_label(task))];
     for label in known {
-        if !labels.iter().any(|known| known == label) {
-            labels.push(label.to_owned());
+        if !labels.contains(&label) {
+            labels.push(label);
         }
     }
     labels
@@ -163,8 +162,8 @@ impl DaemonState {
     pub(crate) fn pane_labels(
         &self,
         shown: &HashMap<String, Shown>,
-    ) -> HashMap<String, Vec<String>> {
-        let mut given: HashMap<String, Vec<String>> = HashMap::new();
+    ) -> HashMap<String, Vec<LabelId>> {
+        let mut given: HashMap<String, Vec<LabelId>> = HashMap::new();
         self.with_tasks(|tasks| {
             for task in tasks.records() {
                 if let Some(block) = &task.rex_block
@@ -561,10 +560,16 @@ mod tests {
 
         // It finds its own label again, also after a restart.
         let known = |id: &str| state.get_task(id).unwrap().facets[LABEL].clone();
-        assert_eq!(known("opened"), json!(["New title", "Old title"]));
-        assert_eq!(known("later"), json!(["New title", "Earlier work"]));
+        assert_eq!(
+            known("opened"),
+            json!(["New title", "Old title"].map(LabelId::of))
+        );
+        assert_eq!(
+            known("later"),
+            json!(["New title", "Earlier work"].map(LabelId::of))
+        );
 
-        let given = ["New title", "Old title", "Earlier work"].map(str::to_owned);
+        let given = ["New title", "Old title", "Earlier work"].map(LabelId::of);
         let done = |block: &str| {
             let shown = rex_link::shown(&state);
             shown[block].relabel("New title".into(), &given).is_none()
