@@ -110,7 +110,7 @@ fn open_at(state: &DaemonState, layout: Option<&Layout>, now: Secs) -> Open {
     let mut chapters = Vec::new();
     for (session, story) in sessions.iter_mut().zip(&stories) {
         session.updated = kept.since(&session.id, session.state, session.updated);
-        session.branch = branch(state, &session.folder);
+        checkout(state, session);
         story.fill(session, &mut chapters);
     }
     say_until(state, sessions.iter_mut());
@@ -489,9 +489,9 @@ pub(crate) fn moved(state: &DaemonState, id: &str) {
     super::touch(state);
 }
 
-/// The branch in this folder, as far as it is known. A folder can be on a drive that doesn't
-/// answer, so nothing waits until it is read.
-fn branch(state: &DaemonState, folder: &str) -> Option<String> {
+/// [sessions.chapters] Reuse the branch lookup for the badge. Neither waits for a drive.
+fn checkout(state: &DaemonState, session: &mut Session) {
+    let folder = &session.folder;
     let mut checkouts = lock(&state.home_kept().checkouts);
     let known = checkouts.entry(folder.to_owned()).or_default();
     let holds = known.read.is_some_and(|at| at.elapsed() < BRANCH_HOLDS);
@@ -500,20 +500,35 @@ fn branch(state: &DaemonState, folder: &str) -> Option<String> {
         known.reading = true;
         let (state, folder) = (state.clone(), folder.to_owned());
         drop(crate::blocking::run(move || {
-            let branch = checked_out_branch(Path::new(&folder));
+            let path = Path::new(&folder);
+            let branch = checked_out_branch(path);
+            let repository = vapor_providers::folder_trust::repository_roots(path)
+                .last()
+                .and_then(|root| root.file_name()?.to_str())
+                .map(str::trim)
+                .filter(|name| !name.is_empty() && !name.contains(char::is_control))
+                .map(str::to_owned);
             let mut checkouts = lock(&state.home_kept().checkouts);
             let known = checkouts.entry(folder).or_default();
             known.reading = false;
             // Without `read`, a session reported something meanwhile.
-            let more = known.branch != branch || known.read.is_none();
+            let more =
+                known.branch != branch || known.repository != repository || known.read.is_none();
             known.branch = branch;
+            known.repository = repository;
             drop(checkouts);
             if more {
                 super::touch(&state);
             }
         }));
     }
-    known.branch.clone()
+    if session.repository.is_none() {
+        session.repository.clone_from(&known.repository);
+    }
+    // A pull request can name a different repository from the launch folder.
+    if session.repository == known.repository {
+        session.branch.clone_from(&known.branch);
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -542,6 +557,7 @@ pub(crate) struct Kept {
 /// What is known about the branch of a folder.
 #[derive(Default)]
 struct Checkout {
+    repository: Option<String>,
     branch: Option<String>,
     /// When it was read, unless a session there has reported something since.
     read: Option<Instant>,
@@ -1056,6 +1072,13 @@ fn session(task: &TaskRecord, panes: &Panes) -> Session {
         mission: mission.map(str::to_owned),
         role,
         login: task.account_id.as_ref().map(|login| login.0.clone()),
+        repository: task
+            .facets
+            .get(vapor_proto::LANDING_FACET)
+            .and_then(|landing| landing["repo"].as_str())
+            .filter(|repo| vapor_core::landing::valid_repo(repo))
+            .and_then(|repo| repo.split_once('/'))
+            .map(|(_, name)| name.to_owned()),
         branch: None,
     }
 }

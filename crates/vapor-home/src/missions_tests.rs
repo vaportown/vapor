@@ -53,6 +53,7 @@ fn session(id: &str, title: &str, order: u32, role: Role) -> Session {
         turn_end: None,
         uses_current_settings: false,
         ultra: false,
+        repository: None,
         branch: None,
     }
 }

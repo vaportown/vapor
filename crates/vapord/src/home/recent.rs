@@ -40,6 +40,23 @@ pub(super) struct View {
 }
 
 impl View {
+    /// [sessions.open] Only the selected session gets the full text.
+    fn selected(&self) -> Option<&String> {
+        self.tiles.first().filter(|_| self.detail)
+    }
+
+    fn keep_tile(&self, id: &String, recent: &mut Option<Recent>) -> bool {
+        if !self.tiles.contains(id) {
+            return false;
+        }
+        if self.selected() != Some(id)
+            && let Some(recent) = recent
+        {
+            recent.keep_preview();
+        }
+        true
+    }
+
     /// Everything in view, each once.
     pub(super) fn all(&self) -> impl Iterator<Item = &String> {
         let rows = self.rows.iter().filter(|id| !self.tiles.contains(id));
@@ -214,7 +231,7 @@ impl Eyes {
             let now = Instant::now();
             let look = self.look.borrow_and_update();
             self.lines.look(&look);
-            self.visible.retain(|id, _| look.tiles.contains(id));
+            self.visible.retain(|id, recent| look.keep_tile(id, recent));
             self.seen.retain(|id, seen| seen.stays(id, &look));
             let last = |id: &String| {
                 let seen = self.seen.get(id)?;
@@ -224,7 +241,8 @@ impl Eyes {
             let rests = |id: &&String| last(id).is_some_and(|last| now < last + PACE);
             self.turn = look.all().filter(|id| !rests(id)).cloned().collect();
             // One without words goes first, and then the one that waited longest.
-            self.turn.sort_by_key(|id| Reverse(last(id)));
+            self.turn
+                .sort_by_key(|id| (look.selected() == Some(id), Reverse(last(id))));
         }
     }
 
@@ -233,9 +251,8 @@ impl Eyes {
         let look = self.look.clone();
         let mut seen = std::mem::take(&mut self.seen);
         let mut turn = std::mem::take(&mut self.turn);
-        let tiles = look.borrow().tiles.clone();
-        let detail = look.borrow().detail;
-        for id in turn.iter().filter(|id| tiles.contains(id)) {
+        let view = look.borrow().clone();
+        for id in turn.iter().filter(|id| view.tiles.contains(id)) {
             self.visible.entry(id.clone()).or_default();
         }
         Box::pin(crate::blocking::run(move || {
@@ -245,10 +262,19 @@ impl Eyes {
                 && let Some(id) = turn.pop()
             {
                 let session = seen.entry(id.clone()).or_insert_with(Seen::new);
-                session.detail = detail && tiles.contains(&id);
-                let recent = session.read(&state, &id, tiles.contains(&id));
+                session.detail = view.selected() == Some(&id);
+                let opening = session.detail && !session.tile;
+                let recent = session.read(&state, &id, view.tiles.contains(&id));
+                // Send the first window before reading other tiles or older messages.
+                // Only a new selection earns an extra turn, even if the file keeps changing.
+                if opening && session.record.as_ref().is_some_and(Record::more) {
+                    turn.push(id.clone());
+                }
                 let facts = session.facts(&state, &id);
                 found.push((id, recent, facts));
+                if opening {
+                    break;
+                }
             }
             (seen, turn, found)
         }))
@@ -369,7 +395,7 @@ impl Eyes {
             Ok(false) => {}
             Ok(true) => {
                 let look = self.look.borrow();
-                self.visible.retain(|id, _| look.tiles.contains(id));
+                self.visible.retain(|id, recent| look.keep_tile(id, recent));
                 self.seen.retain(|id, seen| seen.stays(id, &look));
                 self.lines.keep(&look);
             }
@@ -409,13 +435,20 @@ pub(super) fn conversation(
 ) -> Option<Vec<vapor_proto::home::Moment>> {
     let place = Place::at(state, id)?;
     let mut record = place.find(state)?.for_detail();
+    read_detail(&mut record).ok()?;
+    place.current(state, id).then(|| record.moments())
+}
+
+/// At most the three bounded windows, even when the record is replaced mid-read.
+fn read_detail(record: &mut Record) -> std::io::Result<bool> {
+    let mut changed = false;
     for _ in 0..3 {
-        record.read(true).ok()?;
+        changed |= record.read(true)?;
         if !record.more() {
             break;
         }
     }
-    place.current(state, id).then(|| record.moments())
+    Ok(changed)
 }
 
 /// The time in whole seconds, as the records have it.
@@ -546,7 +579,7 @@ impl Seen {
 
     /// Whether it is still in view. One that lost its tile gets its words again with the next.
     fn stays(&mut self, id: &String, look: &View) -> bool {
-        if self.detail != (look.detail && look.tiles.contains(id)) {
+        if self.detail != (look.selected() == Some(id)) {
             return false;
         }
         self.tile &= look.tiles.contains(id);
@@ -605,7 +638,12 @@ impl Seen {
             let next = self.place.as_ref()?.find(state)?;
             Some(if self.detail { next.for_detail() } else { next })
         });
-        let moments = match record.read(tile && !opened) {
+        let read = if self.detail && !opened {
+            read_detail(record)
+        } else {
+            record.read(tile && !opened)
+        };
+        let moments = match read {
             Ok(new) if tile && (new || opened) => record.moments(),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 self.record = None;

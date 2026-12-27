@@ -1497,3 +1497,57 @@ async fn phone_snapshot_needs_a_local_person_and_only_reads_the_chosen_session()
         }
     }
 }
+
+// [sessions.open] [screen.fast]
+#[tokio::test(start_paused = true)]
+async fn session_column_reads_past_a_large_tool_result_without_a_poll_interval() {
+    let bed = Bed::new().await;
+    bed.asks(TALK, &"x".repeat(200 << 10));
+    bed.asks(TALK, "Two");
+    let mut screen = Screen::open(&bed, None).await;
+    let mut detail = view(&["a"], &[]);
+    detail.detail = true;
+    let start = Instant::now();
+    bed.state.home_signal().looks.update(None, detail, None);
+    while !screen.words("a").contains(&"One") {
+        assert!(screen.next().await);
+    }
+    assert!(start.elapsed() < PACE, "{:?}", start.elapsed());
+}
+
+// [sessions.open] [sessions.live]
+#[tokio::test(start_paused = true)]
+async fn session_column_reads_the_selection_first_and_keeps_neighbours_small() {
+    let bed = Bed::new().await;
+    bed.put(talks("b", "claude", OTHER));
+    let text = "long message ".repeat(800) + "end";
+    bed.asks(TALK, &text);
+    bed.asks(OTHER, &text);
+    let mut eyes = Eyes::new(&bed.state, None);
+    let select = |ids: &[&str]| {
+        let mut detail = view(ids, &[]);
+        detail.detail = true;
+        bed.state.home_signal().looks.update(None, detail, None);
+    };
+    select(&["a", "b"]);
+    let first = eyes.news().await.recent;
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].session, "a");
+    assert_eq!(first[0].moments.last().unwrap().text, text);
+    let other = eyes.news().await.recent;
+    assert_eq!(other[0].session, "b");
+    assert!(other[0].moments.last().unwrap().text.ends_with('…'));
+    bed.asks(TALK, "Late");
+    let release = eyes.hold_read().await;
+    select(&["b", "a"]);
+    assert!(
+        eyes.all()
+            .iter()
+            .all(|r| r.moments.last().unwrap().text.ends_with('…'))
+    );
+    release.send(()).unwrap();
+    assert!(eyes.news().await.recent.is_empty());
+    let next = eyes.news().await.recent;
+    assert_eq!(next[0].session, "b");
+    assert_eq!(next[0].moments.last().unwrap().text, text);
+}

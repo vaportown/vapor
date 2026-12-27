@@ -161,9 +161,13 @@ pub(super) fn clients(usage: &Usage, cx: &Cx) -> Vec<Token> {
     let mut tokens = Vec::new();
     for (n, client) in (0_u8..).zip(clients) {
         let name = |cells| rows::client(client.client, cells);
-        let name = Token::new(Tone::Dim, name(11))
-            .or(SIX, name(6))
-            .or(THREE, name(3));
+        let name = if cx.pictures {
+            tiles::client_mark(client.client)
+        } else {
+            Token::new(Tone::Dim, name(11))
+                .or(SIX, name(6))
+                .or(THREE, name(3))
+        };
         let says = Says::of(client, usage, cx).token().gap(" ");
         let gone = |token: Token| match n {
             0 => token,
@@ -231,7 +235,11 @@ pub(super) fn foot(logins: &[Login], cx: &Cx) -> Vec<Token> {
 /// One person has the same letters in every client, so these stand before them.
 pub(super) fn hidden(logins: Vec<&Login>, cx: &Cx) -> Vec<Token> {
     several(logins.into_iter(), |login| {
-        let who = format!("{}·{}", tiles::brief(login.client), rows::code(login));
+        let who = format!(
+            "{}·{}",
+            tiles::brief(login.client),
+            crate::ends::code(login)
+        );
         [Token::new(Tone::Text, who), rows::brief(login, cx.now)]
     })
 }
@@ -259,7 +267,7 @@ pub(super) fn address(login: &Login, tone: Tone) -> Token {
     let short = whole.split('@').next().unwrap_or_default().to_owned();
     Token::new(tone, whole)
         .or(60, short)
-        .or(70, rows::code(login))
+        .or(70, crate::ends::code(login))
 }
 
 /// Why nothing can use the login, in a few words.

@@ -56,7 +56,7 @@ fn the_sessions_stand_in_their_groups_with_what_goes_on_in_each() {
  ● Write the billing migration  Cld·clb Opus xhigh         3m
    Compacting its conversation
  ● Port the search filters  Cdx·coa Astra high         5m
-   /src/api · main
+   main
  ● Cut the cold start time  Cdx·coa Sol xhigh          6m
    PR #421 checks passed · Measuring a cold start · main
  site  1 session

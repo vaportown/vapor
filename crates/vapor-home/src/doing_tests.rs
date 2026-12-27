@@ -146,8 +146,8 @@ fn a_tile_has_what_goes_on_above_the_summary_and_not_in_it() {
     };
     let works = "flaky-upload 4/8 · Editing upload_test.rs  3 bg";
     assert_eq!(above("s0").as_deref(), Some(works));
-    // Nobody knows yet what it does.
-    assert_eq!(above("s9").as_deref(), Some("/src/api · main"));
+    // The badge and the last row carry the project and branch.
+    assert_eq!(above("s9"), None);
     // The pull request of a finished session went on without it.
     assert_eq!(above("s5").as_deref(), Some("PR #402 merged"));
     assert_eq!(above("s6"), None);
