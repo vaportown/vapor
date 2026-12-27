@@ -484,6 +484,18 @@ impl Desk {
         if !saved {
             return Ok(false);
         }
+        // Only the writer that committed the transition can count it. Never
+        // record the title, outcome text, work checks, or mission ID.
+        if step.done
+            && !mission.done
+            && let Some(r) = vapor_telemetry::global()
+        {
+            r.record(vapor_telemetry::Event::FeatureUsed(
+                vapor_telemetry::Feature::MissionCompleted,
+                vapor_telemetry::ResultCode::Ok,
+                None,
+            ));
+        }
         if archives {
             let workers = known.manager.workers.iter();
             let sessions = workers.filter_map(|worker| worker.session.clone());

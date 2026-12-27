@@ -10,6 +10,7 @@ publish = false
 
 [dependencies]
 vapor-os = { workspace = true }
+vapor-telemetry = { workspace = true }
 fips204 = { workspace = true }
 ring = { workspace = true }
 sha2 = { workspace = true }

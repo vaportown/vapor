@@ -1001,3 +1001,83 @@ fn the_wait_doubles_up_to_two_seconds() {
         .collect();
     assert_eq!(waits, [50, 100, 200, 400, 800, 1600, 2000, 2000]);
 }
+
+#[test]
+fn home_observations_count_project_launches_without_checkout_details() {
+    let request = HomeRequest::StartInProject {
+        key: "private-key".into(),
+        prompt: "private prompt".into(),
+        choice: wire::Choice {
+            folder: Some("/private/project".into()),
+            ..Home::empty().choices.default
+        },
+        project: Box::new(wire::ProjectMatch {
+            folder: "/private/project".into(),
+            identity: "private identity".into(),
+        }),
+        instead_of: None,
+    };
+    let started = HomeReply::Started {
+        id: "private".into(),
+    };
+    let refused = HomeReply::Refused {
+        why: Refusal::Changed,
+        say: "private details".into(),
+    };
+    for (reply, result) in [(started, ResultCode::Ok), (refused, ResultCode::Blocked)] {
+        assert_eq!(
+            home_observation(&request, &reply),
+            Some(Event::FeatureUsed(Feature::HomeLaunch, result, None))
+        );
+    }
+}
+
+#[test]
+fn home_observations_hide_request_and_reply_content_and_skip_live_queries() {
+    let request = HomeRequest::Open {
+        session: "private".into(),
+        from: Some("private".into()),
+    };
+    for (why, expected) in [
+        (Refusal::Failed, ResultCode::Error),
+        (Refusal::Gone, ResultCode::Blocked),
+    ] {
+        assert_eq!(
+            home_observation(
+                &request,
+                &HomeReply::Refused {
+                    why,
+                    say: "private".into()
+                }
+            ),
+            Some(Event::FeatureUsed(Feature::HomeOpen, expected, None))
+        );
+    }
+    let reply = HomeReply::Started {
+        id: "private".into(),
+    };
+    assert_eq!(
+        home_observation(&request, &reply),
+        Some(Event::FeatureUsed(Feature::HomeOpen, ResultCode::Ok, None))
+    );
+    assert!(
+        home_observation(
+            &HomeRequest::FindClosed {
+                words: "private".into()
+            },
+            &reply
+        )
+        .is_none()
+    );
+    assert!(
+        home_observation(
+            &HomeRequest::Look {
+                detail: true,
+                sessions: vec!["private".into()],
+                rows: vec![]
+            },
+            &reply
+        )
+        .is_none()
+    );
+}

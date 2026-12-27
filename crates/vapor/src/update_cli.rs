@@ -7,7 +7,7 @@
 
 use std::io::{IsTerminal, Write};
 use std::time::Duration;
-use vapor_telemetry::{UpdateCheckResult, UpdateMethod};
+use vapor_telemetry::{UpdateCheckResult, UpdateMethod, update::Attempt};
 
 use vapor_update::check::{self, Decision};
 use vapor_update::fetch::Curl;
@@ -98,9 +98,7 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
     let channel = opts.channel.unwrap_or(ctx.settings.channel);
     if opts.rollback {
         let blocked = blocked_releases(&ctx, channel).await;
-        let (from, to, paused) =
-            blocking(ctx.clone(), move |u| u.manual_rollback(&blocked)).await?;
-        record_switch(&from, &to, UpdateMethod::Manual);
+        let (_, to, paused) = blocking(ctx.clone(), move |u| u.manual_rollback(&blocked)).await?;
         if paused {
             println!("Vapor stays at {to} until you run `vapor update`.");
         } else {
@@ -133,14 +131,14 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
             }
             return Ok(0);
         }
-        confirm(&version, &installed, opts.yes)?;
+        // The target came from a command argument. Only a verified switch
+        // can supply its version to telemetry.
+        let attempt = confirm(&version, &installed, opts.yes, None)?;
         let url = check::github_manifest_url(&version);
         let done = blocking(ctx.clone(), move |u| {
-            let manifest = u.manifest(&url)?;
-            u.install(&manifest, &blocked)
+            u.install_manual(&url, &blocked, attempt)
         })
         .await?;
-        record_switch(&installed, &done, UpdateMethod::Manual);
         return finish(&ctx, &done).await;
     }
 
@@ -182,7 +180,6 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
             }
             let blocked = checked.blocked.clone();
             let (from, to) = blocking(ctx.clone(), move |u| u.rollback(&blocked)).await?;
-            record_switch(&from, &to, UpdateMethod::Rollback);
             println!("Rolled back from Vapor {from} to {to}.");
             report_daemon(&to).await;
             Ok(0)
@@ -202,14 +199,12 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
                 }
                 return Ok(0);
             }
-            confirm(&version, &installed, opts.yes)?;
+            let attempt = confirm(&version, &installed, opts.yes, Some(&version.to_string()))?;
             let blocked = checked.blocked.clone();
             let done = blocking(ctx.clone(), move |u| {
-                let manifest = u.manifest(&manifest_url)?;
-                u.install(&manifest, &blocked)
+                u.install_manual(&manifest_url, &blocked, attempt)
             })
             .await?;
-            record_switch(&installed, &done, UpdateMethod::Manual);
             finish(&ctx, &done).await
         }
     }
@@ -246,10 +241,6 @@ pub(crate) fn telemetry_check(outcome: vapor_update::CheckOutcome) -> UpdateChec
     }
 }
 
-fn record_switch(from: &Version, to: &Version, method: UpdateMethod) {
-    vapor_telemetry::update_applied(&from.to_string(), &to.to_string(), method);
-}
-
 /// Runs `f` with an updater on a blocking thread: downloads and unpacking wait on curl
 /// and tar.
 async fn blocking<T: Send + 'static>(
@@ -269,11 +260,23 @@ async fn blocking<T: Send + 'static>(
     .map_err(|e| e.to_string())?
 }
 
-fn confirm(version: &Version, installed: &Version, yes: bool) -> Result<(), String> {
+fn confirm(
+    version: &Version,
+    installed: &Version,
+    yes: bool,
+    offer: Option<&str>,
+) -> Result<Attempt<'static>, String> {
+    let attempt = Attempt::start(
+        vapor_telemetry::global(),
+        UpdateMethod::Manual,
+        &installed.to_string(),
+        offer,
+    );
     if yes {
-        return Ok(());
+        return Ok(attempt);
     }
     if !std::io::stdin().is_terminal() {
+        attempt.canceled();
         return Err("pass --yes to install without a prompt".into());
     }
     print!("Install Vapor {version} (installed: {installed})? [y/N] ");
@@ -283,8 +286,9 @@ fn confirm(version: &Version, installed: &Version, yes: bool) -> Result<(), Stri
         .read_line(&mut answer)
         .map_err(|e| e.to_string())?;
     if matches!(answer.trim(), "y" | "Y" | "yes") {
-        Ok(())
+        Ok(attempt)
     } else {
+        attempt.canceled();
         Err("nothing installed".into())
     }
 }

@@ -4,10 +4,10 @@
 //! vapord's side of usage telemetry: the daemon records `session_started`,
 //! `rotation_performed`, its daily activity, and its panics, and it is the one process
 //! that sends. Every [`FLUSH_INTERVAL`] it rereads the consent file, asks vapor.town's
-//! `/t/config` once a day, and posts the spool to `/t/batch`; a failed post drops what
-//! it took. Nothing is sent while telemetry is off or the first-run notice is unshown.
+//! `/t/config` once a day, and posts the spool to `/t/batch`; a failed post retains the same UUIDs
+//! for the next attempt. Nothing is sent while telemetry is off or the first-run notice is unshown.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,7 +21,9 @@ use tokio::net::TcpStream;
 use tokio::sync::watch;
 use vapor_proto::{PoolEvent, ProviderKind};
 use vapor_store::locks::Mutex;
-use vapor_telemetry::{self as telemetry, App, Event, Harness, Off, Recorder, State};
+use vapor_telemetry::{
+    self as telemetry, App, Event, Feature, Harness, Off, Recorder, ResultCode, State,
+};
 
 /// How long after start the first send waits.
 const FIRST_FLUSH: Duration = Duration::from_secs(60);
@@ -47,17 +49,34 @@ fn harness(provider: ProviderKind) -> Harness {
     }
 }
 
-static SEEN: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+#[derive(Default)]
+struct Recent {
+    keys: HashSet<String>,
+    order: VecDeque<String>,
+}
 
-/// Whether `key` is new. Wrappers repeat their reports, so each session start and each
-/// rotation is counted once.
-fn first_time(key: String) -> bool {
-    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    let seen = seen.get_or_insert_with(HashSet::new);
-    if seen.len() >= SEEN_LIMIT {
-        seen.clear();
+impl Recent {
+    fn insert(&mut self, key: String) -> bool {
+        if !self.keys.insert(key.clone()) {
+            return false;
+        }
+        self.order.push_back(key);
+        if self.order.len() > SEEN_LIMIT
+            && let Some(old) = self.order.pop_front()
+        {
+            self.keys.remove(&old);
+        }
+        true
     }
-    seen.insert(key)
+}
+
+static SEEN: Mutex<Option<Recent>> = Mutex::new(None);
+
+fn first_time(key: String) -> bool {
+    SEEN.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(Recent::default)
+        .insert(key)
 }
 
 /// The telemetry event a pool event stands for, with the key that makes it count once.
@@ -71,6 +90,31 @@ fn event_for(event: &PoolEvent) -> Option<(String, Event)> {
         } => Some((
             format!("start:{}", session_id.0),
             Event::SessionStarted(harness(*provider)),
+        )),
+        PoolEvent::SessionEnded {
+            session_id,
+            provider,
+            exit_code,
+            ..
+        } => Some((
+            format!("end:{}", session_id.0),
+            Event::FeatureUsed(
+                Feature::SessionEnd,
+                if *exit_code == 0 {
+                    ResultCode::Ok
+                } else {
+                    ResultCode::Error
+                },
+                Some(harness(*provider)),
+            ),
+        )),
+        PoolEvent::SwitchAttemptRejected(a) => Some((
+            format!("reject:{}:{}:{}", a.session_id.0, a.swap_epoch.0, a.attempt),
+            Event::FeatureUsed(
+                Feature::Rotation,
+                ResultCode::Blocked,
+                Some(harness(a.provider)),
+            ),
         )),
         PoolEvent::HandoffCommitted(receipt) => Some((
             format!("swap:{}:{}", receipt.session_id.0, receipt.swap_epoch.0),
@@ -125,11 +169,16 @@ pub(crate) async fn flush_once(recorder: &Recorder, base: &str) {
     {
         recorder.store_remote_config(&body);
     }
-    for body in recorder.take_batches() {
-        if !matches!(
-            request(base, "POST", "/t/batch", body).await,
-            Ok((200..=299, _))
-        ) {
+    // Limit work under a steady stream of producers. Each page rechecks consent.
+    for _ in 0..16 {
+        let Some(mut batch) = recorder.next_batch() else {
+            break;
+        };
+        let body = std::mem::take(&mut batch.body);
+        let accepted = matches!(request(base, "POST", "/t/batch", body).await,
+            Ok((200, reply)) if serde_json::from_slice::<serde_json::Value>(&reply)
+                .is_ok_and(|v| v["status"] == 1));
+        if !accepted || !recorder.acknowledge(batch) {
             break;
         }
     }
@@ -218,7 +267,13 @@ async fn send(
         .header("host", authority)
         .header("content-type", "application/json")
         .header("user-agent", concat!("vapord/", env!("CARGO_PKG_VERSION")))
-        .header("connection", "close")
+        .header("connection", "close");
+    let request = if method == "POST" {
+        request.header("x-vapor-confirm", "1")
+    } else {
+        request
+    };
+    let request = request
         .body(Full::new(Bytes::from(body)))
         .map_err(|e| e.to_string())?;
     let response = sender
@@ -298,6 +353,39 @@ mod tests {
         );
     }
 
+    #[test]
+    fn recent_receipts_do_not_repeat_when_the_window_fills() {
+        let mut recent = Recent::default();
+        for i in 0..SEEN_LIMIT {
+            assert!(recent.insert(i.to_string()));
+        }
+        assert!(!recent.insert("1".into()));
+        assert!(recent.insert("new".into()));
+        assert!(!recent.insert("1".into()));
+        assert!(recent.insert("0".into()));
+        assert_eq!(recent.keys.len(), SEEN_LIMIT);
+    }
+
+    #[tokio::test]
+    async fn a_proxy_failure_and_a_false_ack_replay_the_same_uuid_after_restart() {
+        let dir = temp("retry");
+        let r = recorder(&dir);
+        r.mark_notice_shown().unwrap();
+        r.store_remote_config(br#"{"enabled":true,"sampleRate":1.0}"#);
+        let (failed, requests) = serve("fail").await;
+        flush_once(&r, &failed).await;
+        let original = requests.lock().unwrap()[0].1.clone();
+        let r = recorder(&dir);
+        let (invalid, requests) = serve("bad").await;
+        flush_once(&r, &invalid).await;
+        assert_eq!(requests.lock().unwrap()[0].1, original);
+        let (ok, requests) = serve("ok").await;
+        flush_once(&r, &ok).await;
+        assert_eq!(requests.lock().unwrap()[0].1, original);
+        assert!(r.next_batch().is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     type Seen = Arc<Mutex<Vec<(String, String)>>>;
 
     /// Answers one request: `/t/config` answers `config`, and every body is recorded.
@@ -333,9 +421,24 @@ mod tests {
         } else {
             r#"{"status":1}"#
         };
+        let status = if line.starts_with("POST") {
+            assert!(text.to_ascii_lowercase().contains("x-vapor-confirm: 1"));
+            if config == "fail" {
+                "503 Unavailable"
+            } else {
+                "200 OK"
+            }
+        } else {
+            "200 OK"
+        };
+        let reply = if config == "bad" {
+            r#"{"status":0}"#
+        } else {
+            reply
+        };
         log.lock().unwrap().push((line, body));
         let resp = format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
             reply.len()
         );
         let _ = sock.write_all(resp.as_bytes()).await;
@@ -449,7 +552,7 @@ mod tests {
             names,
             ["install_first_run", "session_started", "app_daily_active"]
         );
-        assert!(r.take_batches().is_empty());
+        assert!(r.next_batch().is_none());
 
         let dir2 = temp("kill");
         let r2 = recorder(&dir2);

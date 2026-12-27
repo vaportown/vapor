@@ -16,6 +16,7 @@ final class MacSetup: NSObject, ObservableObject, NSWindowDelegate {
     private let locate: () -> URL?
     private let install: Install
     private let open: (URL) async throws -> Void
+    private let record: (DesktopFeature) -> Void
     private let proceed: () -> Void
     var onFailure: (() -> Void)?
 
@@ -26,7 +27,9 @@ final class MacSetup: NSObject, ObservableObject, NSWindowDelegate {
              let config = NSWorkspace.OpenConfiguration()
              config.activates = false
              _ = try await NSWorkspace.shared.openApplication(at: url, configuration: config)
-         }, proceed: @escaping () -> Void) {
+         }, record: @escaping (DesktopFeature) -> Void = { _ in },
+         proceed: @escaping () -> Void) {
+        self.record = record
         self.locate = locate
         self.install = install
         self.open = open
@@ -59,6 +62,7 @@ final class MacSetup: NSObject, ObservableObject, NSWindowDelegate {
             window.delegate = self
             window.center()
             panel = window
+            record(.setupShown)
         }
         panel?.makeKeyAndOrderFront(nil)
         NSApp.activate()
@@ -80,6 +84,7 @@ final class MacSetup: NSObject, ObservableObject, NSWindowDelegate {
                 if let installed {
                     app = installed
                 } else {
+                    self?.record(.rexInstallStarted)
                     app = try await install { [weak self] update in
                         guard let self, self.attempt == id, self.busy else { return }
                         if case .downloading = update, self.phase == .verifying || self.phase == .installing { return }
@@ -87,15 +92,19 @@ final class MacSetup: NSObject, ObservableObject, NSWindowDelegate {
                     }
                 }
                 try Task.checkCancellation()
+                // The installer can find a copy installed concurrently and skip the download.
+                if let self, self.attempt == id, self.phase == .installing { self.record(.rexInstalled) }
                 try await open(app)
                 guard let self, self.attempt == id else { return }
                 self.work = nil
+                self.record(.rexReady)
                 self.phase = .idle
                 self.panel?.close()
                 self.proceed()
             } catch {
                 guard let self, self.attempt == id else { return }
                 self.work = nil
+                self.record(.rexFailed)
                 self.phase = .failed(error.localizedDescription)
                 if let onFailure = self.onFailure { onFailure() } else { self.present() }
             }
@@ -115,6 +124,7 @@ final class MacSetup: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     func later() {
+        record(.setupSkipped)
         stop()
         panel?.close()
         proceed()

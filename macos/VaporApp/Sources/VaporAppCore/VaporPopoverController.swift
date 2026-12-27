@@ -41,6 +41,7 @@ public enum PopoverSizePreset: String, CaseIterable, Sendable {
 /// One header, terminal, and child process move between the menu bar and the window.
 public final class VaporPopoverController: NSViewController {
     var onRequestSetup: (() -> Void)?
+    weak var telemetry: DesktopTelemetry?
     weak var updates: SPUStandardUpdaterController?
     weak var pendingUpdate: IdleUpdate?
 
@@ -292,6 +293,7 @@ public final class VaporPopoverController: NSViewController {
     private func startTerminal() {
         hideBanner()
         guard let vaporPath = daemonClient.vaporBinaryPath() else {
+            telemetry?.record(.terminalFailed)
             showBanner("Could not find the `vapor` command. Install Vapor or add it to PATH, then click Restart view.")
             return
         }
@@ -310,6 +312,7 @@ public final class VaporPopoverController: NSViewController {
                 isDark: isDark
             )
         } catch {
+            telemetry?.record(.terminalFailed)
             showBanner("Could not start the embedded terminal renderer.")
             return
         }
@@ -347,6 +350,7 @@ public final class VaporPopoverController: NSViewController {
             )
         } catch {
             newEngine.close()
+            telemetry?.record(.terminalFailed)
             showBanner("Could not launch `vapor --here`.")
             return
         }
@@ -360,6 +364,7 @@ public final class VaporPopoverController: NSViewController {
         terminalView.attach(engine: newEngine)
         layoutButton.isEnabled = true
         newPTY.start()
+        telemetry?.record(.terminalStarted)
     }
 
     private func handleProcessExit(code: Int32, generation: UInt64) {
@@ -432,6 +437,10 @@ public final class VaporPopoverController: NSViewController {
 
     @objc private func restartTerminalClicked() {
         restartTerminal()
+    }
+
+    @objc private func stopSharing() {
+        Task { await telemetry?.disable() }
     }
 
     @objc private func setupClicked() { onRequestSetup?() }
@@ -517,6 +526,11 @@ public final class VaporPopoverController: NSViewController {
         let notifSettings = NSMenuItem(title: "Notification settings…", action: #selector(openNotificationSettings), keyEquivalent: "")
         notifSettings.target = self
         menu.addItem(notifSettings)
+        if telemetry != nil {
+            let sharing = NSMenuItem(title: "Turn off usage and crash reports", action: #selector(stopSharing), keyEquivalent: "")
+            sharing.target = self
+            menu.addItem(sharing)
+        }
         if let updates {
             menu.addItem(.separator())
             if let version = pendingUpdate?.version {

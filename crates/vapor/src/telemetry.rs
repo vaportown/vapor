@@ -13,7 +13,8 @@ use std::io::IsTerminal;
 use std::time::Instant;
 
 use vapor_telemetry::{
-    self as telemetry, App, Event, ExitClass, Loaded, Paths, State, consent, spool,
+    self as telemetry, App, DesktopFeature, Event, ExitClass, Feature, Loaded, Origin, Paths,
+    ResultCode, State, consent,
 };
 
 /// How a command ended, for `command_run`.
@@ -30,6 +31,7 @@ pub(crate) enum Outcome {
 pub(crate) struct Run {
     started: Instant,
     command: &'static str,
+    origin: Origin,
 }
 
 // These commands run without opening the telemetry state.
@@ -39,16 +41,23 @@ const CODEX_DOCTOR: &str = "doctor codex";
 fn passive(command: &str) -> bool {
     matches!(
         command,
-        "telemetry" | "shepherd" | "version" | TRAIL_WAIT_REPORT | CODEX_DOCTOR
+        "passive" | "telemetry" | "shepherd" | "version" | TRAIL_WAIT_REPORT | CODEX_DOCTOR
     )
 }
 
-/// Starts telemetry for a run of `vapor` with `args`: sets up the recorder and the
+/// Starts telemetry for a run of `vapor` with a fixed command label: sets up the recorder and the
 /// panic hook, which restores the terminal before it records anything.
-pub(crate) fn begin(args: &[String]) -> Run {
-    let command = command_name(args);
+pub(crate) fn begin(command: &'static str) -> Run {
+    let origin = if crate::client::in_a_session() {
+        Origin::Agent
+    } else if interactive() {
+        Origin::Interactive
+    } else {
+        Origin::Automation
+    };
     let run = Run {
         command,
+        origin,
         started: Instant::now(),
     };
     if passive(command) {
@@ -58,7 +67,7 @@ pub(crate) fn begin(args: &[String]) -> Run {
         return run;
     };
     telemetry::install_panic_hook(crate::host_tty::restore_terminal);
-    recorder.set_command(command);
+    recorder.set_command(command, origin);
     run
 }
 
@@ -83,7 +92,7 @@ impl Run {
         };
         // Another process may have changed the consent file during a long session.
         recorder.refresh();
-        if recorder.notice_pending() && interactive() {
+        if recorder.notice_pending() && self.origin == Origin::Interactive {
             eprintln!("\n{}", telemetry::notice_text());
             let _ = recorder.mark_notice_shown();
         }
@@ -97,6 +106,7 @@ impl Run {
         if !AGENT_COMMANDS.contains(&self.command) && !recorder.command_panicked() {
             recorder.record(Event::CommandRun {
                 command: self.command,
+                origin: self.origin,
                 exit_class,
                 duration: self.started.elapsed(),
             });
@@ -105,16 +115,8 @@ impl Run {
     }
 }
 
-/// Subcommands that agent sessions run on their own; `command_run` leaves them out.
-const AGENT_COMMANDS: &[&str] = &[
-    "event",
-    "notification",
-    "presence",
-    "attention",
-    "ask",
-    "land",
-    "monitor",
-];
+/// Suppress high-volume background state polling.
+const AGENT_COMMANDS: &[&str] = &["event", "notification", "presence", "attention"];
 
 const HARNESS: &[(&str, &str)] = &[
     ("ls", "harness ls"),
@@ -127,6 +129,11 @@ const HARNESS: &[(&str, &str)] = &[
     ("rm", "harness rm"),
     ("remove", "harness rm"),
     ("claim-reset", "harness claim-reset"),
+    ("switch", "harness switch"),
+    ("login", "harness login"),
+    ("health", "harness health"),
+    ("resets", "harness resets"),
+    ("renew", "harness renew"),
 ];
 const DAEMON: &[(&str, &str)] = &[
     ("install", "daemon install"),
@@ -136,7 +143,11 @@ const DAEMON: &[(&str, &str)] = &[
     ("uninstall", "daemon uninstall"),
     ("status", "daemon status"),
 ];
-const SESSIONS: &[(&str, &str)] = &[("resume", "sessions resume")];
+const SESSIONS: &[(&str, &str)] = &[
+    ("resume", "sessions resume"),
+    ("approve", "sessions approve"),
+    ("input", "sessions input"),
+];
 
 fn sub(second: Option<&str>, table: &[(&str, &'static str)], group: &'static str) -> &'static str {
     second
@@ -153,7 +164,19 @@ pub(crate) fn command_name(args: &[String]) -> &'static str {
     match crate::compat::aliases::command(first) {
         "-h" | "--help" | "help" => "help",
         "-V" | "--version" | "version" => "version",
-        "tui" => "tui",
+        "tui" | "--here" => "tui",
+        "agent" => "agent",
+        "opencode" => "opencode",
+        "history" => "history",
+        "field" | "board" => "field",
+        "work" => "work",
+        "view" => "view",
+        "msg" | "message" => "msg",
+        "pr" | "prs" => "prs",
+        "guide" => "guide",
+        "settings" => "settings",
+        "completions" => "completions",
+        "approve-hook" | "grid" | "desktop" | "layout" | "bug" => "passive",
         "trail" if crate::trail::is_wait_report(&args[1..]) => TRAIL_WAIT_REPORT,
         "trail" => "trail",
         "event" | "events" => "event",
@@ -176,10 +199,54 @@ pub(crate) fn command_name(args: &[String]) -> &'static str {
         "search" => "search",
         "doctor" if second == Some("codex") => CODEX_DOCTOR,
         "doctor" => "doctor",
-        "update" => "update",
+        "update" | "self-update" => "update",
         "telemetry" => "telemetry",
         _ => "unknown",
     }
+}
+
+// Only the bundled app uses this bridge. The app never supplies an install
+// ID, version, string property, destination, or consent file location.
+fn mac(args: &[String]) -> Result<i32, String> {
+    let invalid = || "Invalid Mac telemetry request.".to_string();
+    if crate::client::in_a_session()
+        || !std::env::current_exe().is_ok_and(|p| vapor_os::paths::app_helpers(&p).is_some())
+    {
+        return Err(invalid());
+    }
+    let Some(r) = telemetry::init(App::Desktop) else {
+        return Ok(1);
+    };
+    match args {
+        [op] if op == "notice-mac" => match r.state() {
+            State::AwaitingNotice => println!("VAPOR_MAC_NOTICE_1\n{}", telemetry::notice_text()),
+            State::On => (),
+            State::Off(_) => return Ok(1),
+        },
+        [op] if op == "acknowledge-mac" => {
+            r.mark_notice_shown().map_err(|_| invalid())?;
+            if r.state() != State::On {
+                return Ok(1);
+            }
+        }
+        [op, label] if op == "record-mac" => {
+            let feature: DesktopFeature =
+                serde_json::from_value(serde_json::Value::String(label.clone()))
+                    .map_err(|_| invalid())?;
+            let result = match feature {
+                DesktopFeature::MacRexFailed
+                | DesktopFeature::MacRexOpenFailed
+                | DesktopFeature::MacTerminalFailed
+                | DesktopFeature::MacUpdateFailed => ResultCode::Error,
+                DesktopFeature::MacServiceReady | DesktopFeature::MacRexReady => ResultCode::Ready,
+                _ => ResultCode::Ok,
+            };
+            r.record(Event::FeatureUsed(Feature::Desktop(feature), result, None));
+            r.daily_active();
+        }
+        _ => return Err(invalid()),
+    }
+    Ok(0)
 }
 
 const USAGE: &str = "usage: vapor telemetry [status|enable|disable|reset [--force]]";
@@ -195,6 +262,9 @@ A running `vapord` applies the change when it next reads the same file."
 pub(crate) fn run(args: &[String]) -> Result<i32, String> {
     let paths = Paths::current().ok_or("HOME must name an absolute folder")?;
     let sub = args.first().map(String::as_str).unwrap_or("status");
+    if matches!(sub, "notice-mac" | "acknowledge-mac" | "record-mac") {
+        return mac(args);
+    }
     let force = match args.get(1).map(String::as_str) {
         None => false,
         Some("--force") if sub == "reset" && args.len() == 2 => true,
@@ -213,7 +283,9 @@ pub(crate) fn run(args: &[String]) -> Result<i32, String> {
             Ok(0)
         }
         "enable" => {
-            let consent = consent::enable(&paths.consent).map_err(failed)?;
+            let consent = paths
+                .change_consent(telemetry::Change::Enable)
+                .map_err(failed)?;
             if consent.notice_shown_at.is_none() {
                 eprintln!("{}", telemetry::notice_text());
                 // Marked only when a person could read it.
@@ -226,13 +298,16 @@ pub(crate) fn run(args: &[String]) -> Result<i32, String> {
             Ok(0)
         }
         "disable" => {
-            consent::disable(&paths.consent).map_err(failed)?;
-            spool::clear(&paths.state_dir);
+            paths
+                .change_consent(telemetry::Change::Disable)
+                .map_err(failed)?;
             println!("{}", disabled_text(&paths.consent));
             Ok(0)
         }
         "reset" => {
-            let consent = consent::reset(&paths.consent, force).map_err(failed)?;
+            let consent = paths
+                .change_consent(telemetry::Change::Reset { force })
+                .map_err(failed)?;
             println!("New install id: {}", consent.install_id);
             Ok(0)
         }
@@ -316,6 +391,9 @@ mod tests {
     fn command_names_are_enumerated_and_never_carry_argument_values() {
         assert!(passive(name(&["doctor", "codex", "--invalid"])));
         assert!(passive(name(&["shepherd", "check", "--invalid"])));
+        assert_eq!(name(&["field", "find", "sensitive"]), "field");
+        assert_eq!(name(&["opencode", "private"]), "opencode");
+        assert_eq!(name(&["harness", "login", "private"]), "harness login");
         assert_eq!(name(&["doctor", "--json"]), "doctor");
         assert_eq!(name(&[]), "tui");
         assert_eq!(name(&["harness", "ls"]), "harness ls");

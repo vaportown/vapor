@@ -442,6 +442,17 @@ async fn run(mut cfg: CliConfig) -> Result<bool, String> {
         None
     };
 
+    // Listeners are bound and their serving tasks have been started.
+    if !server_handles.is_empty() {
+        crate::update::daemon_ready();
+        if let Some(recorder) = vapor_telemetry::global() {
+            recorder.record(vapor_telemetry::Event::FeatureUsed(
+                vapor_telemetry::Feature::ServiceReady,
+                vapor_telemetry::ResultCode::Ready,
+                None,
+            ));
+        }
+    }
     let restart = Arc::new(tokio::sync::Notify::new());
     let updates = crate::update::spawn(state.clone(), restart.clone(), shutdown_rx.clone());
     let restarting = tokio::select! {

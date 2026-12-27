@@ -22,6 +22,7 @@ pub mod policy;
 pub mod scrub;
 pub mod spool;
 pub mod state;
+pub mod update;
 pub use vapor_os::time;
 
 use std::path::PathBuf;
@@ -30,7 +31,10 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
 pub use consent::{Consent, Loaded};
-pub use event::{App, Context, Event, ExitClass, Harness, UpdateCheckResult, UpdateMethod};
+pub use event::{
+    App, Context, DesktopFeature, Event, ExitClass, Feature, Harness, Origin, ResultCode,
+    UpdateCheckResult, UpdateMethod,
+};
 pub use policy::{Off, Override, State};
 
 /// Where the privacy notice lives.
@@ -46,8 +50,8 @@ pub const DEBUG_ENV: &str = "VAPOR_TELEMETRY_DEBUG";
 pub fn notice_text() -> String {
     format!(
         "Run `vapor telemetry disable` to turn off usage data for the CLI. \
-This also applies to `vapord` if it reads the same consent file.\n\
-Vapor records command names and outcomes, the app version, and your OS to help diagnose bugs. \
+This also applies to vapord, the Mac app, and Vapor Browser when they read the same consent file.\n\
+Vapor records command names, how commands started, feature and update outcomes, app version, and OS to help diagnose bugs. \
 Usage events omit your prompts, terminal output, file names, and project names.\n\
 Crash reports can include a relative source path or file name and line number in Vapor or a dependency. \
 Vapor filters absolute paths, email addresses, and credential patterns in crash messages.\n\
@@ -75,7 +79,43 @@ pub struct Paths {
     pub state_dir: PathBuf,
 }
 
+pub enum Change {
+    Enable,
+    Disable,
+    Reset { force: bool },
+}
+
 impl Paths {
+    /// Purge queued reports and restart markers under the same lock as the
+    /// preference change, before a concurrent process can append a fresh row.
+    pub fn change_consent(&self, change: Change) -> std::io::Result<Consent> {
+        let mode = if matches!(change, Change::Reset { force: true }) {
+            consent::Mode::Force
+        } else {
+            consent::Mode::CreateMissing
+        };
+        consent::update_and_then(
+            &self.consent,
+            mode,
+            |c| {
+                match change {
+                    Change::Disable => c.enabled = false,
+                    Change::Enable => {
+                        c.enabled = true;
+                        c.rotate();
+                    }
+                    Change::Reset { .. } => c.rotate(),
+                }
+                true
+            },
+            || {
+                spool::clear(&self.state_dir);
+                update::clear(self);
+            },
+        )?
+        .ok_or_else(|| std::io::ErrorKind::NotFound.into())
+    }
+
     /// This process's paths, from `HOME` (and `XDG_CONFIG_HOME` on Linux).
     pub fn current() -> Option<Self> {
         let home = std::env::var_os("HOME")
@@ -100,7 +140,7 @@ pub fn process_overrides(all: bool) -> Vec<Override> {
 }
 
 struct Inner {
-    command: Option<(&'static str, Instant)>,
+    command: Option<(&'static str, Origin, Instant)>,
     consent: Loaded,
     state: State,
 }
@@ -204,6 +244,28 @@ impl Recorder {
         }
     }
 
+    fn reload(&self, inner: &mut Inner) {
+        inner.consent = consent::load(&self.paths.consent);
+        inner.state = self.decide(&inner.consent);
+    }
+
+    // Serialize local decisions with preference changes, never with network I/O.
+    fn with_enabled<T>(&self, f: impl FnOnce(&Inner, &str) -> T) -> Option<T> {
+        let mut inner = self.lock();
+        if self.debug {
+            return Some(f(&inner, Self::install_id(&inner).unwrap_or("unknown")));
+        }
+        if !self.overrides.is_empty() {
+            return None;
+        }
+        let _lock = self.state_lock()?;
+        self.reload(&mut inner);
+        if inner.state != State::On {
+            return None;
+        }
+        Some(f(&inner, Self::install_id(&inner)?))
+    }
+
     fn emit(&self, inner: &Inner, event: &Event) {
         if !self.debug && inner.state != State::On {
             return;
@@ -224,7 +286,7 @@ impl Recorder {
 
     /// Records `event` under the install id.
     pub fn record(&self, event: Event) {
-        self.emit(&self.lock(), &event);
+        self.with_enabled(|inner, _| self.emit(inner, &event));
     }
 
     /// Shows nothing itself: marks the notice shown in the consent file and records
@@ -240,45 +302,66 @@ impl Recorder {
         inner.consent = after.map_or(Loaded::Missing, Loaded::Found);
         inner.state = self.decide(&inner.consent);
         if marked && inner.state == State::On {
-            self.emit(&inner, &Event::InstallFirstRun);
+            let id = Self::install_id(&inner).map(str::to_owned);
+            drop(inner);
+            self.with_enabled(|inner, current| {
+                if id.as_deref() == Some(current) {
+                    self.emit(inner, &Event::InstallFirstRun);
+                }
+            });
         }
         Ok(())
     }
 
     /// Records `app_daily_active` when this app has not yet today (UTC).
     pub fn daily_active(&self) {
-        let inner = self.lock();
-        if inner.state != State::On {
-            return;
-        }
-        let Some(install) = Self::install_id(&inner) else {
-            return;
-        };
-        let Some(_lock) = self.state_lock() else {
-            return;
-        };
-        let mut local = state::LocalState::load(&self.paths.state_dir, install);
-        let today = time::utc_day(time::now_secs());
-        let app = self.context.app.as_str();
-        if local.daily.get(app) == Some(&today) {
-            return;
-        }
-        local.daily.insert(app.to_owned(), today);
-        if local.save(&self.paths.state_dir).is_ok() {
-            self.emit(&inner, &Event::AppDailyActive);
-        }
+        self.with_enabled(|inner, install| {
+            if self.debug {
+                self.emit(inner, &Event::AppDailyActive);
+                return;
+            }
+            let mut local = state::LocalState::load(&self.paths.state_dir, install);
+            let today = time::utc_day(time::now_secs());
+            let app = self.context.app.as_str();
+            if local.daily.get(app) == Some(&today) {
+                return;
+            }
+            local.daily.insert(app.to_owned(), today);
+            if local.save(&self.paths.state_dir).is_ok() {
+                self.emit(inner, &Event::AppDailyActive);
+            }
+        });
     }
 
     /// Notes the CLI command this process runs, so a panic can record it.
-    pub fn set_command(&self, command: &'static str) {
-        self.lock().command = Some((command, Instant::now()));
+    pub fn set_command(&self, command: &'static str, origin: Origin) {
+        self.lock().command = Some((command, origin, Instant::now()));
     }
 
     /// Records a panic as `$exception` (and the command it ended as a `panic`). Never
     /// blocks: when the recorder is busy the panic goes unrecorded.
     pub fn record_panic(&self, info: &std::panic::PanicHookInfo<'_>) {
-        let Ok(inner) = self.inner.try_lock() else {
+        let Ok(mut inner) = self.inner.try_lock() else {
             return;
+        };
+        // The panic hook must not wait on a lock another stack frame can hold.
+        let _consent = if self.debug {
+            None
+        } else {
+            if !self.overrides.is_empty() {
+                return;
+            }
+            let Ok(file) = vapor_os::private_file::open(
+                &consent::lock_path(&self.paths.consent),
+                vapor_os::private_file::Create::OpenOrCreate,
+            ) else {
+                return;
+            };
+            if file.try_lock().is_err() {
+                return;
+            }
+            self.reload(&mut inner);
+            Some(file)
         };
         if !self.debug && inner.state != State::On {
             return;
@@ -292,11 +375,12 @@ impl Recorder {
         let backtrace = std::backtrace::Backtrace::force_capture().to_string();
         let props = panic::exception(message, location, &backtrace, false);
         self.emit(&inner, &Event::Exception(props));
-        if let Some((command, started)) = inner.command.filter(|_| ends_run) {
+        if let Some((command, origin, started)) = inner.command.filter(|_| ends_run) {
             self.emit(
                 &inner,
                 &Event::CommandRun {
                     command,
+                    origin,
                     exit_class: ExitClass::Panic,
                     duration: started.elapsed(),
                 },
@@ -307,7 +391,11 @@ impl Recorder {
     /// Whether vapord should ask `/t/config` again: telemetry is on and the stored
     /// answer is missing or a day old.
     pub fn remote_config_due(&self) -> bool {
-        if self.state() != State::On {
+        let inner = self.lock();
+        if self.debug
+            || !matches!(&inner.consent, Loaded::Found(c) if c.enabled && c.notice_shown_at.is_some())
+            || !matches!(inner.state, State::On | State::Off(Off::KillSwitch))
+        {
             return false;
         }
         state::LocalState::load_remote(&self.paths.state_dir).is_none_or(|r| {
@@ -315,51 +403,69 @@ impl Recorder {
         })
     }
 
-    /// Stores a `/t/config` answer (`None` when the body did not parse: nothing
-    /// changes) and applies it.
+    /// Keep the last answer on a network or parse failure, even after its next poll is due.
     pub fn store_remote_config(&self, body: &[u8]) {
         let Some(remote) = state::parse_remote(body, time::now_secs()) else {
             return;
         };
-        let install = {
-            let inner = self.lock();
-            Self::install_id(&inner).map(str::to_owned)
-        };
-        if let Some(install) = install {
-            let _lock = self.state_lock();
-            let mut local = state::LocalState::load(&self.paths.state_dir, &install);
-            local.remote = Some(remote);
-            let _ = local.save(&self.paths.state_dir);
+        if self.debug || !self.overrides.is_empty() {
+            return;
         }
-        self.refresh();
+        let mut inner = self.lock();
+        let Some(_lock) = self.state_lock() else {
+            return;
+        };
+        self.reload(&mut inner);
+        let Loaded::Found(c) = &inner.consent else {
+            return;
+        };
+        if !c.enabled || c.notice_shown_at.is_none() {
+            return;
+        }
+        let mut local = state::LocalState::load(&self.paths.state_dir, &c.install_id);
+        local.remote = Some(remote);
+        let _ = local.save(&self.paths.state_dir);
+        self.reload(&mut inner);
     }
 
-    /// Takes the spool as `/t/batch` bodies. When telemetry is off, or this install
-    /// falls outside the remote sample, the spool is emptied and nothing is returned.
-    pub fn take_batches(&self) -> Vec<Vec<u8>> {
-        let (state, salt) = {
-            let inner = self.lock();
-            let salt = match &inner.consent {
-                Loaded::Found(c) => c.salt.clone(),
-                _ => String::new(),
-            };
-            (inner.state, salt)
-        };
-        if state != State::On {
-            spool::clear(&self.paths.state_dir);
-            return Vec::new();
+    /// spec[impl telemetry.consent.remote-off] spec[impl telemetry.consent.notice-first]
+    /// Reserve one prefix without removing it. Recheck on every retry and page.
+    pub fn next_batch(&self) -> Option<spool::Batch> {
+        if self.debug || !self.overrides.is_empty() {
+            return None;
         }
-        let rate =
-            state::LocalState::load_remote(&self.paths.state_dir).map_or(1.0, |r| r.sample_rate);
+        let mut inner = self.lock();
+        let _lock = self.state_lock()?;
+        self.reload(&mut inner);
+        let dir = &self.paths.state_dir;
+        if inner.state != State::On {
+            spool::clear(dir);
+            update::clear(&self.paths);
+            return None;
+        }
+        let Loaded::Found(c) = &inner.consent else {
+            return None;
+        };
+        let rate = state::LocalState::load_remote(dir).map_or(1.0, |r| r.sample_rate);
         if rate < 1.0 {
-            let digest = fsutil::salted_sha256(&salt, "sample");
+            let digest = fsutil::salted_sha256(&c.salt, "sample");
             let bucket = u16::from_str_radix(&digest[..4], 16).unwrap_or(0);
             if f64::from(bucket) / 65_536.0 >= rate {
-                spool::clear(&self.paths.state_dir);
-                return Vec::new();
+                spool::clear(dir);
+                update::clear(&self.paths);
+                return None;
             }
         }
-        spool::batches(spool::take(&self.paths.state_dir))
+        spool::next(dir, &c.install_id, time::now_secs())
+            .ok()
+            .flatten()
+    }
+
+    pub fn acknowledge(&self, batch: spool::Batch) -> bool {
+        let Some(_lock) = self.state_lock() else {
+            return false;
+        };
+        batch.acknowledge(&self.paths.state_dir).unwrap_or(false)
     }
 }
 
@@ -511,9 +617,10 @@ mod tests {
         assert!(queued(&dir).is_empty());
         r.mark_notice_shown().unwrap();
         assert_eq!(r.state(), State::On);
-        r.set_command("doctor");
+        r.set_command("doctor", Origin::Interactive);
         r.record(Event::CommandRun {
             command: "doctor",
+            origin: Origin::Interactive,
             exit_class: ExitClass::Ok,
             duration: Duration::from_millis(5),
         });
@@ -574,6 +681,40 @@ mod tests {
     }
 
     #[test]
+    fn a_stale_writer_cannot_queue_after_disable() {
+        let dir = temp("revoke");
+        let p = paths(&dir);
+        let r = Recorder::new(context(), p.clone(), vec![], false);
+        r.mark_notice_shown().unwrap();
+        let _ = queued(&dir);
+        consent::disable(&p.consent).unwrap();
+        r.record(Event::SessionStarted(Harness::Claude));
+        r.daily_active();
+        assert!(queued(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reset_revokes_an_in_flight_batch_without_losing_subsequent_reports() {
+        let dir = temp("reset");
+        let p = paths(&dir);
+        let r = Recorder::new(context(), p.clone(), vec![], false);
+        r.mark_notice_shown().unwrap();
+        let old = r.next_batch().unwrap();
+        let fresh = p.change_consent(Change::Reset { force: false }).unwrap();
+        r.record(Event::SessionStarted(Harness::Codex));
+        assert!(!r.acknowledge(old));
+        let next = r.next_batch().unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&next.body).unwrap();
+        assert_eq!(body["batch"].as_array().unwrap().len(), 1);
+        assert_eq!(body["batch"][0]["distinct_id"], fresh.install_id);
+        p.change_consent(Change::Disable).unwrap();
+        assert!(r.next_batch().is_none());
+        assert!(!r.acknowledge(next));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn daily_active_is_recorded_once_a_day() {
         let dir = temp("daily");
         let r = Recorder::new(context(), paths(&dir), vec![], false);
@@ -598,11 +739,11 @@ mod tests {
         let r = Recorder::new(context(), p.clone(), vec![], false);
         r.mark_notice_shown().unwrap();
         r.record(Event::AppDailyActive);
-        assert_eq!(r.take_batches().len(), 1);
+        assert!(r.next_batch().is_some());
         r.record(Event::AppDailyActive);
         consent::disable(&p.consent).unwrap();
         r.refresh();
-        assert!(r.take_batches().is_empty());
+        assert!(r.next_batch().is_none());
         assert!(queued(&dir).is_empty());
 
         consent::update(&p.consent, consent::Mode::Existing, |c| {
@@ -616,7 +757,7 @@ mod tests {
         assert_eq!(r.state(), State::Off(Off::KillSwitch));
         assert!(!r.remote_config_due());
         r.record(Event::AppDailyActive);
-        assert!(r.take_batches().is_empty());
+        assert!(r.next_batch().is_none());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

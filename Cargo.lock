@@ -1705,6 +1705,7 @@ dependencies = [
  "sha2",
  "toml_edit",
  "vapor-os",
+ "vapor-telemetry",
  "vapor-test-support",
 ]
 

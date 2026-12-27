@@ -24,6 +24,7 @@ pub mod version;
 
 use std::fmt;
 use std::path::{Path, PathBuf};
+use vapor_telemetry::{UpdateMethod, update::Attempt};
 
 use check::{CheckResponse, Decision, Query};
 use fetch::Fetch;
@@ -360,7 +361,28 @@ impl Updater<'_> {
         manifest: &Manifest,
         blocked: &[Version],
     ) -> Result<Version, UpdateError> {
-        self.install_release(manifest, blocked, false)
+        let attempt = self.attempt(UpdateMethod::Manual, Some(&manifest.version));
+        self.install_release(manifest, blocked, false, attempt)
+    }
+
+    fn attempt(&self, method: UpdateMethod, offer: Option<&str>) -> Attempt<'static> {
+        Attempt::start(
+            vapor_telemetry::global(),
+            method,
+            &self.ctx.installed().to_string(),
+            offer,
+        )
+    }
+
+    /// The CLI opens the attempt before asking for confirmation. Keep it
+    /// alive across manifest verification, even if the download fails.
+    pub fn install_manual(
+        &self,
+        manifest_url: &str,
+        blocked: &[Version],
+        attempt: Attempt<'_>,
+    ) -> Result<Version, UpdateError> {
+        self.install_release(&self.manifest(manifest_url)?, blocked, false, attempt)
     }
 
     fn install_release(
@@ -368,6 +390,7 @@ impl Updater<'_> {
         manifest: &Manifest,
         blocked: &[Version],
         background: bool,
+        attempt: Attempt<'_>,
     ) -> Result<Version, UpdateError> {
         let version = manifest.parsed_version()?;
         if blocked.contains(&version) {
@@ -388,10 +411,11 @@ impl Updater<'_> {
         }
         let layout = &self.ctx.layout;
         let _lock = Lock::take(&layout.data_dir)?;
-        self.newer_than_installed(&version)?;
+        let from = self.newer_than_installed(&version)?;
         // A rollback can finish while a daemon with cached auto mode waits for the lock.
-        if background {
-            self.ctx.confirm_auto()?;
+        if background && let Err(error) = self.ctx.confirm_auto() {
+            attempt.canceled();
+            return Err(error);
         }
         let download = layout
             .data_dir
@@ -404,9 +428,11 @@ impl Updater<'_> {
             if background && let Err(error) = self.ctx.confirm_auto() {
                 // Only this attempt's new folder, while holding the install lock.
                 let _ = std::fs::remove_dir_all(layout.release_dir(&release));
+                attempt.canceled();
                 return Err(error);
             }
             layout.activate(&release)?;
+            attempt.applied(&from.to_string(), &version.to_string(), &release.name);
             Ok(())
         })();
         let _ = std::fs::remove_file(&download);
@@ -415,7 +441,7 @@ impl Updater<'_> {
         Ok(version)
     }
 
-    fn newer_than_installed(&self, version: &Version) -> Result<(), UpdateError> {
+    fn newer_than_installed(&self, version: &Version) -> Result<Version, UpdateError> {
         let installed = self.ctx.installed();
         if version <= &installed {
             return Err(UpdateError::Downgrade {
@@ -423,7 +449,7 @@ impl Updater<'_> {
                 offered: version.to_string(),
             });
         }
-        Ok(())
+        Ok(installed)
     }
 
     /// A withdrawal leaves automatic updates on so the next fix can install.
@@ -445,6 +471,7 @@ impl Updater<'_> {
         blocked: &[Version],
         cause: Rollback,
     ) -> Result<(Version, Version, bool), UpdateError> {
+        let attempt = self.attempt(UpdateMethod::Rollback, None);
         if self.ctx.plain {
             return Err(UpdateError::PlainLayout(self.ctx.layout.bin_dir.clone()));
         }
@@ -463,8 +490,11 @@ impl Updater<'_> {
                 "no release older than {from} that is not blocked is kept to roll back to"
             ))
         })?;
-        if cause == Rollback::Automatic {
-            self.ctx.confirm_auto()?;
+        if cause == Rollback::Automatic
+            && let Err(error) = self.ctx.confirm_auto()
+        {
+            attempt.canceled();
+            return Err(error);
         }
         let pause = if manual {
             self.ctx.pause_updates(&from, &to.version).ok()
@@ -480,6 +510,7 @@ impl Updater<'_> {
             }
             return Err(error);
         }
+        attempt.applied(&from.to_string(), &to.version.to_string(), &to.name);
         self.after_switch(&to.version);
         Ok((from, to.version, pause.is_some()))
     }
@@ -578,9 +609,10 @@ pub fn background_check(ctx: &Context, fetch: &dyn Fetch, keys: &[&str]) -> Back
             } => {
                 out.available = Some(version.clone());
                 let attempt = (auto && !ctx.plain).then(|| {
+                    let progress = updater.attempt(UpdateMethod::Auto, Some(&version.to_string()));
                     updater
                         .manifest(&manifest_url)
-                        .and_then(|m| updater.install_release(&m, &checked.blocked, true))
+                        .and_then(|m| updater.install_release(&m, &checked.blocked, true, progress))
                 });
                 let attempt = match attempt {
                     None if auto => Some(Err(UpdateError::PlainLayout(ctx.layout.bin_dir.clone()))),
@@ -718,6 +750,7 @@ mod tests {
     use crate::layout::tests::{fake_archive, layout, v};
     use crate::manifest::tests::{key, sign};
     use sha2::Digest;
+    use vapor_telemetry::{App, Paths, Recorder};
 
     #[must_use]
     pub(crate) struct TempDir(PathBuf);
@@ -769,6 +802,29 @@ mod tests {
 
     const MANIFEST_URL: &str =
         "https://github.com/vaportown/vapor/releases/download/v0.8.0/vapor-release.json";
+
+    fn recorder(ctx: &Context, app: App, version: &'static str) -> Recorder {
+        let r = Recorder::new(
+            vapor_telemetry::Context {
+                app,
+                app_version: version,
+                install_method: "script",
+                os: "linux",
+                os_version: "6.8".into(),
+                arch: "aarch64",
+                build: "local",
+                channel: "stable",
+            },
+            Paths {
+                consent: ctx.config_dir.join("telemetry.json"),
+                state_dir: ctx.state_dir.join("telemetry"),
+            },
+            vec![],
+            false,
+        );
+        r.mark_notice_shown().unwrap();
+        r
+    }
 
     /// A signed 0.8.0 release with one archive for target `test`.
     fn release(
@@ -851,7 +907,12 @@ mod tests {
         };
         assert_eq!(version, v("0.8.0"));
         let manifest = updater.manifest(&manifest_url).unwrap();
-        assert_eq!(updater.install(&manifest, &[]).unwrap(), v("0.8.0"));
+        let cli = recorder(&ctx, App::Cli, "0.7.9");
+        let attempt = Attempt::start(Some(&cli), UpdateMethod::Manual, "0.7.9", None);
+        assert_eq!(
+            updater.install_manual(&manifest_url, &[], attempt).unwrap(),
+            v("0.8.0")
+        );
         assert_eq!(ctx.installed(), v("0.8.0"));
         assert_eq!(
             layout::reported_version(&ctx.layout.bin_dir.join("vapord")),
@@ -862,6 +923,17 @@ mod tests {
             (receipt.version.as_str(), receipt.install_method.as_str()),
             ("0.8.0", "script")
         );
+        let daemon = recorder(&ctx, App::Daemon, "0.8.0");
+        daemon.update_ready(&ctx.layout.current().unwrap().name);
+        let batch = cli.next_batch().unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&batch.body).unwrap();
+        let events = body["batch"].as_array().unwrap();
+        assert_eq!(events.len(), 4);
+        assert_eq!(events[0]["event"], "install_first_run");
+        assert_eq!(events[1]["properties"]["result"], "started");
+        assert_eq!(events[2]["event"], "update_applied");
+        assert_eq!(events[3]["properties"]["result"], "ready");
+        assert_eq!(events[3]["properties"]["to_version"], "0.8.0");
 
         // The same release again is a downgrade-or-equal and is refused.
         assert!(matches!(
@@ -898,7 +970,12 @@ mod tests {
             fetch: &fake,
             keys: &keys,
         };
-        assert!(waiting.install_release(&manifest, &[], true).is_err());
+        let attempt = waiting.attempt(UpdateMethod::Auto, None);
+        assert!(
+            waiting
+                .install_release(&manifest, &[], true, attempt)
+                .is_err()
+        );
         updater.install(&manifest, &[]).unwrap();
         rollback::resume(&new.layout, &new.config_dir, &new.state_dir, &new.running);
         assert!(!std::fs::read_to_string(&config).unwrap().contains("notify"));
@@ -966,10 +1043,19 @@ mod tests {
             fetch: &fake,
             keys: &keys,
         };
+        let cli = recorder(&ctx, App::Cli, "0.7.0");
+        let attempt = Attempt::start(Some(&cli), UpdateMethod::Manual, "0.7.0", None);
         assert!(matches!(
-            updater.install(&manifest, &[]),
+            updater.install_manual(MANIFEST_URL, &[], attempt),
             Err(UpdateError::ChecksumMismatch { .. })
         ));
+        let batch = cli.next_batch().unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&batch.body).unwrap();
+        let events = body["batch"].as_array().unwrap();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[1]["properties"]["result"], "started");
+        assert_eq!(events[2]["properties"]["result"], "failed");
+        assert!(!events[2].to_string().contains(&manifest.artifacts[0].name));
         assert!(ctx.layout.kept().is_empty());
         assert!(ctx.layout.current_version().is_none());
     }
@@ -1158,8 +1244,11 @@ mod tests {
                 format!("[update]\n{setting}\n"),
             )
             .unwrap();
+            let attempt = updater.attempt(UpdateMethod::Auto, None);
             assert!(
-                updater.install_release(&manifest, &[], true).is_err(),
+                updater
+                    .install_release(&manifest, &[], true, attempt)
+                    .is_err(),
                 "{setting}"
             );
             assert_eq!(ctx.installed(), v("0.7.0"));
