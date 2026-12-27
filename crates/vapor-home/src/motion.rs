@@ -106,6 +106,49 @@ impl Spinner {
     }
 }
 
+/// A fresh change can light one place. Only the selected session can own a pass.
+/// Deadlines use elapsed time so a delayed frame never catches up by replaying old steps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Cue {
+    Output { start: u64, until: u64 },
+    Review(u64),
+    Request(u64),
+}
+
+impl Cue {
+    pub const PASS: u64 = 14 * STEP;
+    pub const WIDTH: u16 = 24;
+
+    pub fn active(self, ms: u64) -> bool {
+        match self {
+            Self::Output { until, .. } => ms < until,
+            Self::Review(start) | Self::Request(start) => ms.saturating_sub(start) < 2 * STEP,
+        }
+    }
+
+    /// One pass with a short front and a longer tail. The last frame restores the paper.
+    pub fn level(self, ms: u64, cell: u16, width: u16) -> usize {
+        if !self.active(ms) {
+            return 0;
+        }
+        let start = match self {
+            Self::Output { start, .. } => start,
+            Self::Review(start) | Self::Request(start) => {
+                return if ms.saturating_sub(start) < STEP {
+                    3
+                } else {
+                    1
+                };
+            }
+        };
+        let step = (ms.saturating_sub(start) % Self::PASS / STEP) as f32;
+        let front = step / 13.0 * (f32::from(width) + 10.0) - 3.0;
+        let distance = front - f32::from(cell);
+        let share = 1.0 - distance.abs() / if distance > 0.0 { 8.0 } else { 4.0 };
+        [0.12, 0.42, 0.72].iter().filter(|&&at| share >= at).count()
+    }
+}
+
 /// How long the ripple of a new session takes, in milliseconds.
 const RIPPLE: u16 = 440;
 const RINGS: u16 = 11;

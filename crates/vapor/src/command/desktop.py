@@ -20,6 +20,65 @@ except (ImportError, ValueError):
     )
 
 
+# The --here child reserves descriptor 63 for the read end of this pipe.
+# Keep updates out of the PTY, including while it belongs to an editor.
+class DesktopMotion:
+    def __init__(self, terminal):
+        self.terminal = terminal
+        self.settings = terminal.get_settings()
+        self.writer = None
+        self.watches = []
+        self.has_preference = self.settings.find_property("gtk-interface-reduced-motion") is not None
+        self.last = self.reduced()
+
+    def reduced(self):
+        return (
+            not self.terminal.get_mapped()
+            or not self.settings.get_property("gtk-enable-animations")
+            or (self.has_preference and self.settings.get_property("gtk-interface-reduced-motion")
+                == Gtk.ReducedMotion.REDUCE)
+        )
+
+    def prepare(self):
+        env = [f"VAPOR_DESKTOP_REDUCE_MOTION={int(self.last)}"]
+        if not os.environ.get("VAPOR_REDUCE_MOTION"):
+            try:
+                reader, self.writer = os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
+            except OSError:
+                pass
+            else:
+                stat = os.fstat(reader)
+                env.append(f"VAPOR_DESKTOP_MOTION_PIPE={stat.st_dev}:{stat.st_ino}")
+                self.watch(self.settings, "notify::gtk-enable-animations")
+                if self.has_preference:
+                    self.watch(self.settings, "notify::gtk-interface-reduced-motion")
+                self.watch(self.terminal, "map")
+                self.watch(self.terminal, "unmap")
+                return env, [reader], [63]
+        return env + ["VAPOR_DESKTOP_MOTION_PIPE="], [], []
+
+    def watch(self, obj, name):
+        self.watches.append((obj, obj.connect(name, self.changed)))
+
+    def changed(self, *_):
+        reduced = self.reduced()
+        if self.writer is None or reduced == self.last:
+            return
+        try:
+            os.write(self.writer, b"1" if reduced else b"0")
+            self.last = reduced
+        except OSError:
+            self.close()
+
+    def close(self):
+        for obj, handle in self.watches:
+            obj.disconnect(handle)
+        self.watches.clear()
+        if self.writer is not None:
+            os.close(self.writer)
+            self.writer = None
+
+
 class Desktop(Gtk.Application):
     def __init__(self, command):
         super().__init__(application_id="town.vapor.Desktop")
@@ -28,6 +87,7 @@ class Desktop(Gtk.Application):
         self.terminal = None
         self.failure = None
         self.pid = None
+        self.motion = None
 
     def do_activate(self):
         if self.window:
@@ -77,11 +137,16 @@ class Desktop(Gtk.Application):
         self.window.set_child(term)
         self.window.present()
         term.grab_focus()
-        term.spawn_async(
+        self.motion = DesktopMotion(term)
+        env, readers, targets = self.motion.prepare()
+        # VTE takes ownership of the readers, including on launch failure.
+        term.spawn_with_fds_async(
             Vte.PtyFlags.DEFAULT,
             os.getcwd(),
             self.command,
-            None,
+            env,
+            readers,
+            targets,
             GLib.SpawnFlags.DEFAULT,
             None,
             None,
@@ -90,6 +155,11 @@ class Desktop(Gtk.Application):
             self.started,
             None,
         )
+
+    def do_shutdown(self):
+        if self.motion:
+            self.motion.close()
+        Gtk.Application.do_shutdown(self)
 
     def started(self, term, pid, error, *_):
         if error:

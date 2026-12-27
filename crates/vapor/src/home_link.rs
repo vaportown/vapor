@@ -50,6 +50,8 @@ const OTHER_ANSWER: &str = "The daemon answered something else. Run `vapor daemo
 /// Rex has one screen, in a group of its own, and `vapor` goes there from any terminal. The screen
 /// runs in this terminal with `here`, and when Rex or the daemon can't be reached.
 pub(crate) async fn run(here: bool) -> Result<(), String> {
+    // Keep the desktop's pipe out of the service and other child commands.
+    vapor_os::terminal::desktop_reduces_motion();
     let mut daemon = Daemon::local()?;
     // After an update the screen starts itself again, and nobody typed `vapor`.
     let typed = !daemon.restarted;
@@ -440,6 +442,7 @@ async fn start_again(marker: &str, installation: Option<ScreenInstall>) -> Strin
             command
                 .args(std::env::args_os().skip(1))
                 .env(RESTARTED, marker);
+            vapor_os::terminal::pass_desktop_motion(&mut command);
             vapor_os::update::exec(&mut command)
         }
         Err(error) => error,

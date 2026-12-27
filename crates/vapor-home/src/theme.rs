@@ -327,6 +327,36 @@ impl Paper {
         }
     }
 
+    /// A neutral light on the actual ground. Never change the title ink or weight.
+    pub(crate) fn band(&self, base: Look) -> Option<[Look; 4]> {
+        let colors = self.inks?.colors;
+        let ink = match base.ink {
+            Some(Paint::Rgb(ink)) => ink,
+            Some(Paint::Index(_)) => return None,
+            None => colors.ink,
+        };
+        let mut looks = [base; 4];
+        for (look, share) in looks[1..].iter_mut().zip([0.015, 0.0275, 0.04]) {
+            let shade = colors.shade(share);
+            if shade.contrast(ink) < READABLE {
+                // A colored sign can already sit at the threshold. Adjust its tint
+                // on this shade the same way we do when its row gains the highlight.
+                base.ink?;
+                let adjusted = Colors {
+                    paper: shade,
+                    ..colors
+                }
+                .apart(ink, READABLE);
+                if shade.contrast(adjusted) < READABLE {
+                    return None;
+                }
+                look.ink = Some(Paint::Rgb(adjusted));
+            }
+            look.paper = Some(Paint::Rgb(shade));
+        }
+        Some(looks)
+    }
+
     /// The crest of a shimmer. Use the actual background even where the
     /// terminal supplies it, so the same light works on an unselected row.
     pub(crate) fn glow(&self, base: Look) -> Look {

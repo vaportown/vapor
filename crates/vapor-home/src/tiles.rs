@@ -572,7 +572,7 @@ fn middle(name: &str, limit: usize) -> String {
 
 /// Activity advances the visible age without moving a row, even in time
 /// order. Don't carry reports across a stop or a new working interval.
-fn reported(session: &Session, live: &[Live]) -> (Secs, u64) {
+pub(crate) fn reported(session: &Session, live: &[Live]) -> (Secs, u64) {
     if session.state == SessionState::Working {
         for item in live {
             if let Live::Output { at, count } = item

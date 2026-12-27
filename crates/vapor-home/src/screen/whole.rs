@@ -381,6 +381,102 @@ fn a_terminal_shows_the_frame_when_a_day_without_sessions_follows() {
     walk(1, Just((here, day([1, 1, 0, 0]), acts, false)));
 }
 
+// [sessions.live] [screen.fast] [screen.widths] [screen.guard]
+#[test]
+fn the_selected_title_follows_live_output_across_list_and_tile_widths() {
+    use vapor_proto::home::{Live, Now};
+    for cols in [40, 60, 80, 92, 144, 240] {
+        let mut home = sample::busy();
+        home.sessions.truncate(1);
+        home.sessions[0].title = "zzzzzzzzzzzzzzzzzzzzzzzzzzzz".into();
+        home.needs.clear();
+        home.missions.clear();
+        home.live.clear();
+        let mut screen = opened(home.clone(), true, cols, 40);
+        let theme = Theme {
+            motion: true,
+            colors: Some(Colors {
+                ink: Rgb([245; 3]),
+                paper: Rgb([24; 3]),
+            }),
+            ..Theme::default()
+        };
+        let mut painter = Painter::new(theme);
+        screen.frame();
+        screen.move_to(Which::Sessions);
+        screen.stale = true;
+        screen.paint(&mut painter, 40, 0);
+        screen.shown(0);
+        let report = Now {
+            id: "s0".into(),
+            live: vec![Live::Output {
+                at: sample::NOW + 1,
+                count: 220,
+            }],
+        };
+        screen.clock(sample::NOW + 1, 0);
+        home.live = vec![report.clone()];
+        home.version += 1;
+        let event = HomeEvent::Change(Box::new(HomeChange {
+            version: home.version,
+            live: vec![report],
+            ..HomeChange::default()
+        }));
+        screen.daemon(FromDaemon::Event(event), 500);
+        screen.paint(&mut painter, 40, 500);
+        screen.shown(500);
+        let frame = screen.frame().clone();
+        let row = frame
+            .rows
+            .iter()
+            .find(|r| r.marked && r.key == "s0")
+            .unwrap();
+        let tap = (row.start + 2, row.y);
+        let mut light = String::new();
+        for ms in [700, 900, 1100, 1300] {
+            light.push_str(&painter.step(ms));
+        }
+        assert!(light.contains('z'), "{cols} columns: {light:?}, {row:?}");
+        assert_eq!(screen.frame(), &frame);
+        screen.input(Input::Focus(false), 1350);
+        screen.input(
+            Input::Point {
+                col: tap.0,
+                row: tap.1,
+            },
+            1350,
+        );
+        assert!(screen.elsewhere());
+        painter.elsewhere = screen.elsewhere();
+        screen.paint(&mut painter, 40, 1350);
+        assert!(!painter.step(2350).contains('z'));
+        screen.input(Input::Focus(true), 2400);
+        painter.elsewhere = screen.elsewhere();
+        screen.paint(&mut painter, 40, 2400);
+        assert!(!painter.step(2600).contains('z'));
+        screen.daemon(
+            FromDaemon::Offline {
+                words: "Offline".into(),
+                stuck: true,
+            },
+            2700,
+        );
+        screen.paint(&mut painter, 40, 2700);
+        screen.daemon(all(home), 2800);
+        screen.paint(&mut painter, 40, 2800);
+        screen.shown(2800);
+        assert!(!painter.step(3000).contains('z'));
+        let after = screen
+            .frame()
+            .rows
+            .iter()
+            .find(|r| r.marked && r.key == "s0")
+            .unwrap();
+        assert_eq!(tap, (after.start + 2, after.y));
+        assert_eq!(row.tap, after.tap);
+    }
+}
+
 // [sessions.open] [screen.fast] A snapshot can arrive while a wheel gesture holds
 // the list. At the two-column boundary, discard old activity between frames.
 #[test]

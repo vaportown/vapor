@@ -1081,6 +1081,42 @@ final class VaporAppTests: XCTestCase {
 
     // MARK: PTY Lifecycle & Interruption
 
+    // [screen.fast] Only the draft reaches the terminal, including across live preference changes.
+    func testMotionUpdatesBypassThePTYAndRespectTheEnvironment() throws {
+        let child = """
+        import os, stat
+        assert os.environ["VAPOR_DESKTOP_REDUCE_MOTION"] == "1"
+        if os.environ.get("VAPOR_REDUCE_MOTION"):
+            assert "VAPOR_DESKTOP_MOTION_PIPE" not in os.environ
+        else:
+            pipe = os.fstat(63)
+            assert stat.S_ISFIFO(pipe.st_mode) and not os.get_blocking(63)
+            assert os.environ["VAPOR_DESKTOP_MOTION_PIPE"] == f"{pipe.st_dev}:{pipe.st_ino}"
+        assert input() == "draft"
+        if not os.environ.get("VAPOR_REDUCE_MOTION"):
+            assert os.read(63, 128) == b"01"
+        """
+        for override in ["", "1", "0"] {
+            let done = XCTestExpectation(description: "Child received only the draft on its terminal")
+            let session = try PTYSession(
+                executablePath: "/usr/bin/python3", arguments: ["-I", "-c", child],
+                environment: ["VAPOR_REDUCE_MOTION": override], reduceMotion: true,
+                onOutput: { _ in },
+                onExit: { code in
+                    XCTAssertEqual(code, 0)
+                    done.fulfill()
+                }
+            )
+            defer { session.stop(waitForExit: true) }
+            session.reduceMotion(false)
+            session.reduceMotion(false)
+            session.reduceMotion(true)
+            session.write(Data("draft\n".utf8))
+            wait(for: [done], timeout: 5)
+            session.reduceMotion(false)
+        }
+    }
+
     func testPTYSessionRunsResizesAndReapsCleanlyOnInterruption() throws {
         let captured = LockedBox<String>("")
         let gotOutput = XCTestExpectation(description: "Received PTY output")

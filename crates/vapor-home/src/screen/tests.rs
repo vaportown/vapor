@@ -1833,6 +1833,42 @@ fn a_row_asks_what_goes_on_and_the_preview_asks_for_the_words_too() {
     assert_eq!(stage.screen.home.live("s1").len(), 1);
 }
 
+// [screen.fast] [sessions.live]
+#[test]
+fn a_switch_draws_immediately_even_when_a_tool_label_is_waiting() {
+    let mut stage = Stage::full();
+    looks(&mut stage, 1_000);
+    let say = |stage: &mut Stage, ms, item| {
+        stage.version += 1;
+        stage.event(
+            HomeEvent::Change(Box::new(HomeChange {
+                version: stage.version,
+                live: vec![Now {
+                    id: "s1".into(),
+                    live: vec![item],
+                }],
+                ..HomeChange::default()
+            })),
+            ms,
+        );
+        stage.screen.wake_at()
+    };
+    say(&mut stage, 5_000, Live::Doing("Reading".into()));
+    stage.screen.frame();
+    assert_eq!(
+        say(&mut stage, 5_130, Live::Doing("Editing".into())),
+        Some(5_250)
+    );
+    say(
+        &mut stage,
+        5_140,
+        Live::Changing(vapor_proto::home::Changing::Switching),
+    );
+    assert!(stage.screen.stale);
+    stage.screen.frame();
+    assert_eq!(stage.screen.words_due, None);
+}
+
 // [screen.fast]
 #[test]
 fn what_sessions_say_is_drawn_four_times_a_second_and_never_kept() {

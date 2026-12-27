@@ -1995,6 +1995,10 @@ impl Part for Queue {
         self.voice.is_open()
     }
 
+    fn set_motion(&mut self, enabled: bool) {
+        self.voice.set_motion(enabled);
+    }
+
     fn hush(&mut self) -> bool {
         let spoken = self.spoken.as_ref();
         let field = spoken.and_then(|spoken| self.written.get_mut(spoken));

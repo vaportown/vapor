@@ -26,6 +26,7 @@ use vapor_proto::home::{
     SessionState, Target, Update,
 };
 
+mod activity;
 mod detail;
 mod help;
 mod idle;
@@ -244,6 +245,7 @@ pub struct Screen {
     /// The Rex block that shows this screen.
     block: Option<String>,
     live_needs: LiveNeeds,
+    activity: activity::Activity,
     cols: u16,
     rows: u16,
     now: Secs,
@@ -360,6 +362,7 @@ impl Screen {
             board: false,
             block,
             live_needs: LiveNeeds::Waiting,
+            activity: activity::Activity::default(),
             cols: 80,
             rows: 24,
             now: 0,
@@ -448,6 +451,7 @@ impl Screen {
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16) {
+        self.activity = activity::Activity::default();
         // Text has other rows on another width, so the place where the person read is gone. The
         // list in setup is still read from its top.
         let top = self.open == Some(Which::Setup) && self.scroll.offset == 0;
@@ -1813,7 +1817,13 @@ impl Screen {
         // Keys that arrive together each act on what the one before them did.
         self.catch_up();
         self.stale = !matches!(input, Input::Point { .. } | Input::Focus(_));
-        self.elsewhere = matches!(input, Input::Focus(false));
+        // Hover and scroll can reach an inactive window.
+        if !matches!(input, Input::Point { .. } | Input::Wheel { .. }) {
+            self.elsewhere = matches!(input, Input::Focus(false));
+        }
+        if self.elsewhere {
+            self.activity = activity::Activity::default();
+        }
         if !self.elsewhere {
             self.words_due = self.words_due.map(|_| self.words_at + WORDS);
         }
@@ -2659,6 +2669,7 @@ impl Screen {
             let selected = matches!(&event, FromDaemon::Event(HomeEvent::Change(change))
                 if self.reading_session().is_some_and(|id| change.recent.iter().any(|r| r.session == id)));
             if !selected && self.away.is_none() && only_words(&event) {
+                // vapord already settles ordinary tool labels before sending them.
                 let pace = if self.elsewhere { GLANCE } else { WORDS };
                 self.words_due = Some(ms.max(self.words_at + pace));
             } else {
@@ -2676,6 +2687,7 @@ impl Screen {
     fn receive(&mut self, event: FromDaemon, ms: u64) {
         match event {
             FromDaemon::Offline { words, stuck } => {
+                self.activity = activity::Activity::default();
                 self.live_needs = LiveNeeds::Waiting;
                 // [work.request] Only a live feed can say what to do next.
                 // Reconnecting starts with the whole screen.
@@ -2776,6 +2788,7 @@ impl Screen {
         };
         match event {
             HomeEvent::All(mut home) => {
+                self.activity = activity::Activity::default();
                 keep_previews(&mut home.recent, self.reading_session());
                 self.idle.cancel();
                 self.replies.disconnected();
@@ -2793,11 +2806,13 @@ impl Screen {
                 );
                 if let Some(needs) = &change.needs {
                     self.idle.observe(self.ms, &self.home.needs, needs);
+                    self.activity.requests(self.ms, &self.home.needs, needs);
                     if self.live_needs != LiveNeeds::Waiting {
                         self.live_needs = LiveNeeds::Changed;
                     }
                 }
                 if self.home.apply(*change).is_err() {
+                    self.activity = activity::Activity::default();
                     self.live_needs = LiveNeeds::Waiting;
                     self.idle.cancel();
                     self.replies.disconnected();
@@ -3127,6 +3142,13 @@ fn only_words(from: &FromDaemon) -> bool {
     else {
         return false;
     };
+    // A switch, an error, or a stop takes precedence over the label it replaced.
+    if live
+        .iter()
+        .any(|n| n.live.is_empty() || activity::interrupts(&n.live))
+    {
+        return false;
+    }
     let words = !recent.is_empty() || !live.is_empty();
     words && sessions.is_empty() && gone.is_empty() && chapters.is_empty()
 }
