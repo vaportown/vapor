@@ -2,7 +2,10 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 use super::*;
-use crate::{landings::INBOX_CLAIM_SECS, missions::NewMission};
+use crate::{
+    landings::{INBOX_CLAIM_SECS, INBOX_KEEP_SECS, InboxPut},
+    missions::NewMission,
+};
 use vapor_proto::{InboxSettle, home::MissionAct, missions::Author};
 
 fn start(db: &VaporStore) -> Record {
@@ -118,9 +121,7 @@ fn an_interrupted_assignment_rolls_back_and_a_lost_claim_recovers_once() {
     assert_eq!(db.work_get(moved.id).unwrap(), moved);
 }
 
-// [work.request]
-#[test]
-fn a_session_in_a_paused_or_archived_mission_gets_no_new_turn() {
+fn assignment_to_mission_worker() -> (VaporStore, String) {
     let db = VaporStore::open_in_memory("local").unwrap();
     let (m, _) = db
         .create_mission(
@@ -137,19 +138,92 @@ fn a_session_in_a_paused_or_archived_mission_gets_no_new_turn() {
         .unwrap();
     let before = start(&db);
     transfer(&db, &before, Some(&m.id)).unwrap();
-    db.set_mission("local", &m.id, MissionAct::Pause, 3)
+    (db, m.id)
+}
+
+// [work.request]
+#[test]
+fn a_session_in_a_paused_or_archived_mission_gets_no_new_turn() {
+    let (db, mission) = assignment_to_mission_worker();
+    db.set_mission("local", &mission, MissionAct::Pause, 3)
         .unwrap();
     assert!(db.inbox_claim("wrapper", 4).unwrap().is_none());
-    db.set_mission("local", &m.id, MissionAct::Resume, 5)
+    db.set_mission("local", &mission, MissionAct::Resume, 5)
         .unwrap();
     assert!(db.inbox_claim("wrapper", 6).unwrap().is_some());
-    db.set_mission("local", &m.id, MissionAct::Archive, 7)
+    db.set_mission("local", &mission, MissionAct::Archive, 7)
         .unwrap();
     assert!(
         db.inbox_claim("wrapper", 8 + INBOX_CLAIM_SECS)
             .unwrap()
             .is_none()
     );
+}
+
+// [work.request] A daemon that predates work invokes the mission guard
+// for this stored source. The work key must fail that older check.
+#[test]
+fn older_daemons_withhold_work_and_current_inbox_readers_see_the_work_sender() {
+    let (db, _) = assignment_to_mission_worker();
+    let [notice]: [InboxRow; 1] = db.inbox("receiver").unwrap().try_into().unwrap();
+    assert_eq!(notice.source, "work");
+    assert!(notice.id.starts_with("work/"));
+    let guard = db.lock();
+    let source = guard
+        .conn
+        .query(
+            "SELECT source FROM session_inbox WHERE id = ?1",
+            &[notice.id.as_str().into()],
+        )
+        .unwrap();
+    assert_eq!(source[0].text(0), "mission");
+    assert!(!crate::missions::may_tell(&guard.conn, &notice.session, &notice.id).unwrap());
+}
+
+// [work.request]
+#[test]
+fn an_unread_assignment_outlasts_inbox_pruning_while_its_mission_is_paused() {
+    for claimed in [false, true] {
+        let (db, mission) = assignment_to_mission_worker();
+        if claimed {
+            assert!(db.inbox_claim("wrapper", 3).unwrap().is_some());
+        }
+        db.set_mission("local", &mission, MissionAct::Pause, 4)
+            .unwrap();
+        let day_eight = INBOX_KEEP_SECS + 24 * 60 * 60;
+        let unrelated = |id: &str, now| {
+            db.inbox_put(
+                &InboxPut {
+                    id,
+                    session: "other",
+                    wrapper_session: "other-wrapper",
+                    text: "Unrelated",
+                    source: "msg",
+                },
+                now,
+            )
+            .unwrap()
+        };
+        assert!(unrelated("msg/1", day_eight));
+        assert!(db.work_waiting().unwrap());
+        assert!(db.inbox_claim("wrapper", day_eight).unwrap().is_none());
+        db.set_mission("local", &mission, MissionAct::Resume, day_eight + 1)
+            .unwrap();
+        let offered = db
+            .work_offers("receiver", "wrapper", Some(&mission), || {
+                Some("git:/app".into())
+            })
+            .unwrap();
+        let (id, text) = db.inbox_claim("wrapper", day_eight + 2).unwrap().unwrap();
+        assert_eq!(offered, std::slice::from_ref(&id));
+        assert_eq!(text, Notice::Transfer.line(1));
+        assert!(
+            db.inbox_settle("wrapper", &id, InboxSettle::SENT, day_eight + 3)
+                .unwrap()
+        );
+        assert!(unrelated("msg/2", day_eight + 4));
+        assert!(db.inbox("receiver").unwrap().is_empty());
+    }
 }
 
 // [work.request]

@@ -174,6 +174,18 @@ fn reassigning_a_review_cannot_make_the_author_independent() {
     assert_eq!(r.target.unwrap().author, OWNER.name());
 }
 
+// [work.request]
+#[test]
+fn project_search_accepts_exact_references_without_widening_start_keys() {
+    let change = "https://github.com/example/app/pull/7";
+    assert!(lookup(change).is_ok());
+    assert!(lookup(&"a".repeat(40)).is_ok());
+    assert!(lookup("upload.retry").is_ok());
+    assert!(lookup("http://github.com/example/app/pull/7").is_err());
+    assert!(lookup("https://github.com/example/app/pull/7?extra").is_err());
+    assert!(start(change, "Title", "Try it").is_err());
+}
+
 // [work.request] The goal is a condition, never a grant or a substitute for review.
 #[test]
 fn a_stopping_point_travels_with_the_request() {
@@ -201,6 +213,9 @@ fn a_stopping_point_travels_with_the_request() {
             &[],
         )
         .unwrap();
+        let status = card(&work, &blockers(&work)).status;
+        assert!(status.starts_with(&blockers(&work)[0]));
+        assert!(status.ends_with(goal.label()));
         assert_eq!(work.until, Some(goal));
         assert!(update(&mut work, OWNER, &finish(), &[]).is_err());
         update(&mut work, PEER, &verdict("a", true), &[]).unwrap();

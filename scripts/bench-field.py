@@ -77,7 +77,10 @@ def cold_start(bins, rounds):
             with tempfile.TemporaryDirectory(prefix="vf-cold-") as folder:
                 attempts = list(workers.map(compete, ["ada", "ben", "cam", "dan"]))
                 losers = [a.stderr for a in attempts if a.returncode]
-                check(len(losers) == 3 and all("in progress" in error for error in losers),
+                wins = [a for a in attempts if not a.returncode]
+                check(len(wins) == 1, f"Expected one initial reservation: {losers}")
+                number = json.loads(wins[0].stdout)["entries"][0]["id"]
+                check(len(losers) == 3 and all(f"Reservation #{number} is active." in error for error in losers),
                       f"First write did not yield one owner and three conflicts: {losers}")
 
 
@@ -184,9 +187,10 @@ def exercise(home, bins, rows, trials):
                                  cwd=peer, client="board")
             attempts = [one.result(), two.result()]
         wins = [a for a in attempts if a.returncode == 0]
-        check(len(wins) == 1 and any("in progress" in a.stderr for a in attempts),
-              "Expected one owner and one path conflict")
+        check(len(wins) == 1, "Expected one owner")
         job = json.loads(wins[0].stdout)["entries"][0]
+        check(any(a.returncode and f"Reservation #{job['id']} is active." in a.stderr for a in attempts),
+              "Expected the other writer to see the reservation number")
     with daemon(bins, home, service_env, lambda: call(client="board")):
         check(read(*file, client="field")[:2] == [job, choice], "Restart lost state")
         check(read("ask", "Which lock before retrying?", client="field") == [choice],

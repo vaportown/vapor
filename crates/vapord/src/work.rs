@@ -308,14 +308,18 @@ impl<'a> Scope<'a> {
                 folder,
                 before,
             } => {
-                work::key(&key)?;
+                work::lookup(&key)?;
                 if before.is_some_and(|n| !valid_id(n)) {
                     return Err("Give a positive request number.".into());
                 }
                 let project = project_for(&folder)?;
-                let mut rows = self
-                    .db
-                    .work_find(&project, self.owner.as_ref(), &key, before)?;
+                let reviewer = match self.actor {
+                    Actor::Session(id) => Some(id),
+                    Actor::Person => None,
+                };
+                let mut rows =
+                    self.db
+                        .work_find(&project, self.owner.as_ref(), &key, before, reviewer)?;
                 if let Actor::Session(id) = self.actor
                     && self.both
                 {
@@ -324,6 +328,7 @@ impl<'a> Scope<'a> {
                         Some(&Subject::Session(id.into())),
                         &key,
                         before,
+                        reviewer,
                     )?);
                     rows.sort_by_key(|r| std::cmp::Reverse(r.id));
                     rows.truncate(32);

@@ -53,7 +53,25 @@ pub fn subject_id(id: &str) -> Result<(), String> {
     )
 }
 
-pub fn key(value: &str) -> Result<(), String> {
+pub fn lookup(value: &str) -> Result<(), String> {
+    if valid_sha(value) {
+        Ok(())
+    } else if value.starts_with("https://") {
+        change_url(value)
+    } else {
+        key(value)
+    }
+}
+
+fn change_url(url: &str) -> Result<(), String> {
+    text(url, 1024)?;
+    check(
+        parse_change_request_url(url, None).is_ok_and(|p| p.url == url),
+        "Use the exact HTTPS URL of the watched pull request.",
+    )
+}
+
+fn key(value: &str) -> Result<(), String> {
     check(
         valid_topic(value),
         "Use a short lowercase key like timeout-fix.",
@@ -82,11 +100,7 @@ pub fn validate(edit: &Edit) -> Result<(), String> {
             subject_id(reviewer)?;
             check(valid_sha(head), "Use a full lowercase commit ID.")?;
             if let Some(url) = url {
-                text(url, 1024)?;
-                check(
-                    parse_change_request_url(url, None).is_ok_and(|p| p.url == *url),
-                    "Use the exact HTTPS URL of the watched pull request.",
-                )?;
+                change_url(url)?;
             }
             Ok(())
         }
@@ -153,7 +167,7 @@ pub fn blockers(record: &Record) -> Vec<String> {
 }
 
 pub fn card(record: &Record, reasons: &[String]) -> Card {
-    let status = if record.cancelled {
+    let mut status = if record.cancelled {
         "Cancelled".into()
     } else if let Some(result) = &record.result {
         format!("Result · {result}")
@@ -163,6 +177,12 @@ pub fn card(record: &Record, reasons: &[String]) -> Card {
             .cloned()
             .unwrap_or_else(|| "In progress".into())
     };
+    if record.open()
+        && let Some(goal) = &record.until
+    {
+        status.push_str(" · Goal · ");
+        status.push_str(goal.label());
+    }
     Card {
         id: record.id,
         owner: record.owner.clone(),

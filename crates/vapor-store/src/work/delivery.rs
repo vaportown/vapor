@@ -89,7 +89,7 @@ pub(super) fn record(
     conn.execute_cached(
         "UPDATE session_inbox SET state='failed',outcome='stale',settled_at=?3
          WHERE id IN (SELECT message FROM work_delivery WHERE work=?1 AND (kind IN (?2,'result') OR ?2='both'))
-           AND source='work' AND state IN ('queued','claimed')",
+           AND source='mission' AND state IN ('queued','claimed')",
         &[work.id.into(), kind.into(), at.into()],
     )?;
     conn.execute_cached(
@@ -163,9 +163,11 @@ fn queue(
             recipient.mission.clone().into(),
         ],
     )?;
+    // The mission source keeps a downgraded daemon from typing a work/
+    // key. The current inbox decoder recovers the sender from this pair.
     conn.execute_cached(
         "INSERT INTO session_inbox(id,session,wrapper_session,text,source,state,created)
-         VALUES(?1,?2,?3,?4,'work','queued',?5)",
+         VALUES(?1,?2,?3,?4,'mission','queued',?5)",
         &[
             message.as_str().into(),
             session.into(),
@@ -236,7 +238,7 @@ impl VaporStore {
                 conn.execute_cached(
                     "UPDATE session_inbox SET state='failed',outcome='opened',settled_at=?3
                      WHERE id IN (SELECT message FROM work_delivery WHERE work=?1 AND session=?2)
-                     AND source='work' AND state='queued'",
+                     AND source='mission' AND state='queued'",
                     &[record.id.into(), session.into(), at.into()],
                 )?;
             }
@@ -293,7 +295,7 @@ impl VaporStore {
              FROM work_delivery d JOIN work_records w ON w.id=d.work
              JOIN session_inbox i ON i.id=d.message
              WHERE d.session=?1 AND d.mission IS ?2 AND d.opened IS NULL AND w.open=1
-               AND i.source='work' AND i.state IN ('queued','claimed')",
+               AND i.source='mission' AND i.state IN ('queued','claimed')",
             &[session.into(),mission.map(str::to_owned).into()],
         )?;
         if rows.is_empty() {
@@ -313,7 +315,7 @@ impl VaporStore {
                 }
                 self.lock().conn.execute_cached(
                     "UPDATE session_inbox SET wrapper_session=?2 WHERE id=?1 AND wrapper_session=?3
-                     AND source='work' AND state='queued' AND claimed_at IS NULL",
+                     AND source='mission' AND state='queued' AND claimed_at IS NULL",
                     &[row.text(0).into(), wrapper.into(), row.text(2).into()],
                 )?;
             }

@@ -587,7 +587,7 @@ fn project_search_finds_closed_work_and_counts_delays_once() {
     )
     .unwrap();
     let reviewed = target(&db, &next, None);
-    let lookup = |owner, before| db.work_find(PROJECT, owner, "a", before).unwrap();
+    let lookup = |owner, before| db.work_find(PROJECT, owner, "a", before, None).unwrap();
     assert_eq!(lookup(None, None).len(), 2);
     assert_eq!(
         lookup(None, Some(next.id))[0].result.as_deref(),
@@ -596,7 +596,7 @@ fn project_search_finds_closed_work_and_counts_delays_once() {
     assert_eq!(lookup(Some(&other), None), vec![reviewed]);
     assert!(lookup(Some(&Subject::Session("peer".into())), None).is_empty());
     assert!(
-        db.work_find("git:/another", None, "a", None)
+        db.work_find("git:/another", None, "a", None, None)
             .unwrap()
             .is_empty()
     );
@@ -688,6 +688,70 @@ fn a_confirmed_merge_has_two_commit_identities() {
     assert!(finish(&db, &work, None).is_err());
     save("merged", Some(&head), Some(&merged));
     let completed = finish(&db, &work, None).unwrap();
+    for reference in [url, &head, &merged] {
+        assert_eq!(
+            db.work_find(PROJECT, None, reference, None, None).unwrap(),
+            std::slice::from_ref(&completed)
+        );
+        assert!(
+            db.work_find(PROJECT, None, reference, None, Some("peer"))
+                .unwrap()
+                .is_empty()
+        );
+    }
     assert_eq!(completed.merge_commit, Some(merged));
     assert_eq!(completed.target.unwrap().head, head);
+}
+
+// [work.request] A private reviewer match can't consume a place on a page.
+#[test]
+fn project_search_filters_review_assignments_before_paging() {
+    let db = VaporStore::open_in_memory("here").unwrap();
+    let owner = Subject::Session("author".into());
+    for i in 1..=33 {
+        let row = db
+            .work_start(
+                &owner,
+                PROJECT,
+                &format!("case-{i}"),
+                TITLE,
+                "Inspect",
+                10,
+                "/app",
+            )
+            .unwrap();
+        let pin = vapor_proto::verification::Requirement {
+            id: "replay".into(),
+            digest: "c".repeat(64),
+        };
+        let row = db
+            .work_change(
+                row.id,
+                row.revision,
+                "person",
+                &Edit::Require {
+                    checks: vec![pin.id.clone()],
+                },
+                11,
+                None,
+                None,
+                |r| {
+                    r.checks.push(pin);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        if i == 33 {
+            target(&db, &row, None);
+        }
+    }
+    let page = db
+        .work_find(PROJECT, Some(&owner), "replay", None, Some("peer"))
+        .unwrap();
+    assert_eq!(page.len(), 32);
+    assert_eq!((page[0].id, page[31].id), (32, 1));
+    let person = db
+        .work_find(PROJECT, Some(&owner), "replay", None, None)
+        .unwrap();
+    assert_eq!((person[0].id, person[31].id), (33, 2));
 }

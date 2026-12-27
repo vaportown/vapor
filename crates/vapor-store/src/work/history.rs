@@ -15,13 +15,17 @@ impl VaporStore {
         owner: Option<&Subject>,
         key: &str,
         before: Option<u64>,
+        reviewer: Option<&str>,
     ) -> Result<Vec<Record>, String> {
         self.lock()
             .conn
             .query_cached(
                 "SELECT state FROM work_records w WHERE json_extract(state,'$.project')=?1
              AND (?2 IS NULL OR owner=?2) AND id<?3
-             AND (start_key=?4 OR EXISTS (SELECT 1 FROM json_each(w.state,'$.dependencies') d
+             AND (?5 IS NULL OR json_extract(state,'$.target.reviewer') IS NOT ?5)
+             AND (start_key=?4 OR json_extract(state,'$.target.url')=?4
+                 OR json_extract(state,'$.target.head')=?4 OR json_extract(state,'$.merge_commit')=?4
+                 OR EXISTS (SELECT 1 FROM json_each(w.state,'$.dependencies') d
                  WHERE json_extract(d.value,'$.topic')=?4)
              OR EXISTS (SELECT 1 FROM json_each(w.state,'$.checks') c
                  WHERE json_extract(c.value,'$.id')=?4))
@@ -31,6 +35,7 @@ impl VaporStore {
                     owner.map(Subject::key).into(),
                     before.unwrap_or(i64::MAX as u64).into(),
                     key.into(),
+                    reviewer.map(str::to_owned).into(),
                 ],
             )?
             .iter()

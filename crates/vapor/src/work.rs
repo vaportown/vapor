@@ -135,7 +135,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Plan, String> {
     };
     let action = match words.as_slice() {
         ["find", key, tail @ ..] if tail.len() <= 1 => {
-            work::key(key)?;
+            work::lookup(key)?;
             Action::Find {
                 key: (*key).into(),
                 folder: folder()?,
@@ -314,7 +314,9 @@ fn render(report: &Report, details: bool) -> String {
     if !card.next.is_empty() {
         line(format!("  Next  {}", card.next));
     }
-    if let Some(goal) = &record.until {
+    if !record.open()
+        && let Some(goal) = &record.until
+    {
         line(format!("  Stop at  {}", goal.label()));
     }
     if details {
@@ -324,10 +326,9 @@ fn render(report: &Report, details: bool) -> String {
         for message in &report.delivery {
             line(format!("  Delivery  {message}"));
         }
-        for reason in &report.blockers {
-            if reason != &card.status {
-                line(format!("  Blocked  {reason}"));
-            }
+        // The first blocker heads the shared card, before any stopping point.
+        for reason in report.blockers.iter().skip(usize::from(record.open())) {
+            line(format!("  Blocked  {reason}"));
         }
         if !record.key.is_empty() {
             line(format!(

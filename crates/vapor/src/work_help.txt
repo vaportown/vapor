@@ -2,7 +2,7 @@ Follow a request in a session or mission.
 
   vapor work [list]                       See the first blocker and next step
   vapor work show ID [BEFORE_REV]         Read current details and 32 earlier edits
-  vapor work find KEY [BEFORE_ID]          Search visible requests by key, topic, or check
+  vapor work find REF [BEFORE_ID]         Look up a key, topic, check, PR URL, or commit
   vapor work start KEY "TITLE" "NEXT"     Reuse the same key for a retry
     [--until reviewed|checks|merged]        Keep this stopping point through transfers
 

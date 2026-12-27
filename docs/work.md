@@ -99,14 +99,14 @@ A review assignment or transfer to an eligible session queues a notice. Use `vap
 
 ## Find earlier work in a project
 
-From your terminal in the project, look for a request key, a cited decision topic, or a required check ID.
+From your terminal in the project, look for a request key, a cited decision topic, a required check ID, an exact pull request URL, or a full commit ID.
 
 ```sh
 vapor work find upload.retry
 vapor work stats 7
 ```
 
-The lookup includes closed requests. Append the last number for older matches. Agents see only their scope. A reviewer doesn’t get the owner’s history.
+The lookup includes closed requests. It matches the last review target and the recorded merge commit. For a file, start with `vapor field find --file src/upload.rs` and follow a decision topic to its requests. Append the last number for older matches. Agents see only their scope. A reviewer doesn’t get the owner’s history.
 
 Counts include open work of any age. The seven days cover finishes, cancellations, and reviews requesting changes. Mean time to finish measures recorded completions. It can’t tell you whether the fix worked in use.
 
