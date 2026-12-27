@@ -37,18 +37,20 @@ fn embed(env_name: &str, out_name: &str, cfg_name: &str) {
 fn marks() {
     println!("cargo:rerun-if-changed=src/marks");
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    let mut alpha = Vec::new();
     for name in ["vapor", "claude", "codex", "antigravity", "opencode"] {
         let file = std::fs::File::open(format!("src/marks/{name}.png")).unwrap();
         let mut reader = png::Decoder::new(file).read_info().unwrap();
         let mut pixels = vec![0; reader.output_buffer_size()];
         let info = reader.next_frame(&mut pixels).unwrap();
-        assert_eq!(info.width, info.height, "{name} must be square");
+        assert_eq!((info.width, info.height), (40, 40), "{name} must be 40×40");
         assert_eq!(info.color_type, png::ColorType::Rgba);
         assert_eq!(info.bit_depth, png::BitDepth::Eight);
-        let (rgba, _) = pixels.as_chunks::<4>();
-        let alpha: Vec<_> = rgba.iter().map(|pixel| pixel[3]).collect();
-        std::fs::write(out.join(format!("{name}.alpha")), alpha).unwrap();
+        let (rgba, _) = pixels[..info.buffer_size()].as_chunks::<4>();
+        alpha.extend(rgba.iter().map(|pixel| pixel[3]));
     }
+    let packed = miniz_oxide::deflate::compress_to_vec_zlib(&alpha, 9);
+    std::fs::write(out.join("marks.z"), packed).unwrap();
 }
 
 fn main() {

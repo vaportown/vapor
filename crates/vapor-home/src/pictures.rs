@@ -204,22 +204,32 @@ impl Picture {
     }
 }
 
-/// The array length checks the dimensions of every mark at compile time.
 const MASK_SIDE: usize = 40;
-struct Mask(&'static [u8; MASK_SIDE * MASK_SIDE]);
+const MASK_PIXELS: usize = MASK_SIDE * MASK_SIDE;
+const MASK_BYTES: usize = 5 * MASK_PIXELS;
+struct Mask(&'static [u8; MASK_PIXELS]);
+
+fn decode_masks(bytes: &[u8]) -> Option<Vec<u8>> {
+    miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(bytes, MASK_BYTES)
+        .ok()
+        .filter(|alpha| alpha.len() == MASK_BYTES)
+}
 
 fn mask(mark: Mark) -> Mask {
-    Mask(match mark {
-        Mark::Vapor => include_bytes!(concat!(env!("OUT_DIR"), "/vapor.alpha")),
-        Mark::Client(Client::Claude) => include_bytes!(concat!(env!("OUT_DIR"), "/claude.alpha")),
-        Mark::Client(Client::Codex) => include_bytes!(concat!(env!("OUT_DIR"), "/codex.alpha")),
-        Mark::Client(Client::Antigravity) => {
-            include_bytes!(concat!(env!("OUT_DIR"), "/antigravity.alpha"))
-        }
-        Mark::Client(Client::OpenCode) => {
-            include_bytes!(concat!(env!("OUT_DIR"), "/opencode.alpha"))
-        }
-    })
+    // Decode once, in the order build.rs packs the five marks.
+    static ALPHA: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| {
+        decode_masks(include_bytes!(concat!(env!("OUT_DIR"), "/marks.z")))
+            .expect("embedded marks must contain five complete masks")
+    });
+    let index = match mark {
+        Mark::Vapor => 0,
+        Mark::Client(Client::Claude) => 1,
+        Mark::Client(Client::Codex) => 2,
+        Mark::Client(Client::Antigravity) => 3,
+        Mark::Client(Client::OpenCode) => 4,
+    };
+    let (masks, _) = ALPHA.as_chunks::<MASK_PIXELS>();
+    Mask(&masks[index])
 }
 
 impl Mask {
@@ -578,10 +588,24 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn packed_marks_require_the_exact_pixel_count() {
+        for size in [MASK_BYTES - 1, MASK_BYTES + 1] {
+            let packed = miniz_oxide::deflate::compress_to_vec_zlib(&vec![0; size], 9);
+            assert!(decode_masks(&packed).is_none());
+        }
+        assert!(decode_masks(&[]).is_none());
+    }
+
+    #[test]
     fn every_embedded_mask_matches_all_the_pixels_of_its_source() {
         fn check(mark: Mark, png: &[u8]) {
             let source = Image::read(png).unwrap();
+            let first = mask(mark);
             let mask = mask(mark);
+            assert!(std::ptr::eq(first.0, mask.0));
+            let (rgba, remainder) = source.bytes.as_chunks::<4>();
+            assert!(remainder.is_empty());
+            assert!(mask.0.iter().copied().eq(rgba.iter().map(|pixel| pixel[3])));
             for y in -1..=i64::from(source.size.1) {
                 for x in -1..=i64::from(source.size.0) {
                     assert_eq!(mask.solid(x, y), source.solid(x, y), "{mark:?} at {x},{y}");

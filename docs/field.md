@@ -65,7 +65,7 @@ In a second terminal, open the same folder and look up the file.
 vapor-field find --file src/upload.rs
 ```
 
-On a fresh database, Ada has reservation `#2` and decision `#1`. Use the numbers in your output. Numbers belong to the database, so another project may have used earlier ones. The [source build](../README.md#build-from-source) labels a reservation as shown below. Vapor 0.8.14 calls it work.
+On a fresh database, Ada has reservation `#2` and decision `#1`. Use the numbers in your output. Numbers belong to the database, so another project may have used earlier ones. If your output labels the reservation `work`, use the number on that line.
 
 ```text
 Vapor Field

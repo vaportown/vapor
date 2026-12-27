@@ -172,7 +172,7 @@ Ask your agent in a session or a mission.
 
 > Fix the upload retry. Have a second session check that two timeouts produce one upload. Track the review with Vapor and stop at a reviewed draft.
 
-In [Vapor 0.8.14](https://github.com/vaportown/vapor/releases/tag/v0.8.14), run `vapor work` to see open requests. A new commit needs a new review. You can [transfer the request](docs/work.md#change-who-follows-up) to a mission when you want its manager to keep it moving.
+Run `vapor work` to see open requests. A new commit needs a new review. You can [transfer the request](docs/work.md#change-who-follows-up) to a mission when you want its manager to keep it moving.
 
 ### Watch a schedule or GitHub run across switches
 

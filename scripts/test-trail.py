@@ -109,9 +109,13 @@ def summary_calls(bundled, home):
     document, = helper("history-documents", session_id=sid, exchange_ids=[gone["exchange_id"]])["documents"]
     assert (document["exchange_id"], document["action"]) == (gone["exchange_id"], "suppress"), document
 
-    receipt = helper("helper-receipt", provider="anthropic", model="claude-sonnet-4-6", input=12, output=5,
-                     cache_read=0, cache_write=0, cache_write_1h=None)
-    assert receipt["microfuel"] > 0 and receipt["basis"], receipt
+    for provider, model in [("anthropic", "claude-sonnet-4-6"), ("openai", "gpt-6.1-terra"),
+                            ("google", "gemini-4-hydrogen")]:
+        names = helper("price-references", "--provider", provider)
+        assert isinstance(names, list) and model in names and all(isinstance(n, str) for n in names), provider
+        receipt = helper("helper-receipt", provider=provider, model=model, input=12, output=5,
+                         cache_read=0, cache_write=0, cache_write_1h=None)
+        assert receipt["microfuel"] > 0 and receipt["basis"], receipt
 
 
 def replay(directory):

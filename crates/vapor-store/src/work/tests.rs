@@ -677,16 +677,28 @@ fn a_confirmed_merge_has_two_commit_identities() {
             .unwrap()
         );
     };
+    let assert_overview = |blocked| {
+        let overview = db.work_overview().unwrap();
+        let [(record, conditions)] = overview.as_slice() else {
+            panic!("expected one open request")
+        };
+        assert_eq!(conditions, &db.work_conditions(record));
+        assert_eq!(conditions.landing_error.is_some(), blocked);
+    };
     for phase in ["checking", "merging"] {
         save(phase, None, None);
+        assert_overview(true);
         db.work_landing_goal(url, &head, false).unwrap();
         assert!(finish(&db, &work, None).is_err());
     }
     save("merged", Some(&head), None);
+    assert_overview(true);
     assert!(finish(&db, &work, None).is_err());
     save("merged", Some(&merged), Some(&merged));
+    assert_overview(true);
     assert!(finish(&db, &work, None).is_err());
     save("merged", Some(&head), Some(&merged));
+    assert_overview(false);
     let completed = finish(&db, &work, None).unwrap();
     for reference in [url, &head, &merged] {
         assert_eq!(
@@ -754,4 +766,228 @@ fn project_search_filters_review_assignments_before_paging() {
         .work_find(PROJECT, Some(&owner), "replay", None, None)
         .unwrap();
     assert_eq!((person[0].id, person[31].id), (33, 2));
+}
+
+fn seed_overview(db: &VaporStore, count: usize) {
+    let mut work = start(db);
+    let conn = &db.lock().conn;
+    conn.execute("DELETE FROM work_records", &[]).unwrap();
+    for n in 1..=4u64 {
+        conn.execute(
+            "INSERT INTO field_entries(id,project,at,kind,topic,body)
+             VALUES(?1,?2,1,'decision',?3,'test')",
+            &[n.into(), PROJECT.into(), format!("topic{n}").into()],
+        )
+        .unwrap();
+        work.dependencies.push(Dependency {
+            topic: format!("topic{n}"),
+            number: n,
+        });
+    }
+    for id in 1..=count as u64 {
+        let url = format!("https://example.invalid/org/app/pull/{id}");
+        let head = "a".repeat(40);
+        work.id = id;
+        work.target = Some(Target {
+            url: Some(url.clone()),
+            head: head.clone(),
+            author: "author".into(),
+            reviewer: "other".into(),
+            review: None,
+        });
+        let landing = serde_json::json!({
+            "url":url, "repo":"org/app", "pr":id, "phase":"checking",
+            "head_sha":head, "required_ready":true,
+        });
+        conn.execute(
+            "INSERT INTO landings(id,host,repo,pr,url,merge,phase,head_sha,state_json,created,updated)
+             VALUES(?1,'here','org/app',?2,?3,0,'checking',?4,?5,1,1)",
+            &[id.to_string().into(), id.into(), url.into(), head.into(), landing.to_string().into()],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO work_records VALUES(?1,'session/author',?2,'test','session/author',1,?3)",
+            &[
+                id.into(),
+                id.to_string().into(),
+                serde_json::to_string(&work).unwrap().into(),
+            ],
+        )
+        .unwrap();
+    }
+}
+
+fn seed_replays(db: &VaporStore) {
+    let conn = &db.lock().conn;
+    let digest = "d".repeat(64);
+    let pins = serde_json::json!([{"id":"topic1","digest":digest},{"id":"other","digest":digest}]);
+    conn.execute(
+        "UPDATE work_records SET state=json_set(state,'$.checks',json(?1))",
+        &[pins.to_string().into()],
+    )
+    .unwrap();
+    // Include a check with no decision and a newer attempt in a different project.
+    for (project, topic, decision, clean) in [
+        (PROJECT, "topic1", 1_i64, true),
+        (PROJECT, "other", 0, true),
+        ("elsewhere", "other", 0, false),
+    ] {
+        conn.execute(
+            "INSERT INTO field_attempts(project,topic,decision,revision,digest,clean,started,finished,outcome,worktree)
+             VALUES(?1,?2,nullif(?3,0),?4,?5,?6,1,2,'passed','/app')",
+            &[project.into(), topic.into(), decision.into(), "a".repeat(40).into(), digest.as_str().into(), clean.into()],
+        ).unwrap();
+    }
+}
+
+// [work.request] [field.project]
+#[test]
+fn work_overview_reads_a_bounded_number_of_statements() {
+    use crate::sqlite_ffi::QUERY_COUNT;
+    for n in [0, 1, 100] {
+        let db = VaporStore::open_in_memory("here").unwrap();
+        seed_overview(&db, n);
+        QUERY_COUNT.set(0);
+        let overview = db.work_overview().unwrap();
+        let reads = QUERY_COUNT.get();
+        assert_eq!(overview.len(), n);
+        assert!(
+            overview
+                .iter()
+                .all(|(_, c)| *c == WorkConditions::default())
+        );
+        assert!(reads <= 3, "{n} records used {reads} reads");
+        seed_replays(&db);
+        QUERY_COUNT.set(0);
+        let overview = db.work_overview().unwrap();
+        let reads = QUERY_COUNT.get();
+        assert_eq!(overview.len(), n);
+        assert!(overview.iter().all(|(_, c)| c.evidence == Some(Ok(()))));
+        assert!(
+            reads <= 4,
+            "{n} records with replay checks used {reads} reads"
+        );
+    }
+}
+
+// [work.request] [field.project]
+#[test]
+fn overview_uses_the_latest_start_and_first_failing_pin_for_each_head() {
+    let db = VaporStore::open_in_memory("here").unwrap();
+    seed_overview(&db, 2);
+    seed_replays(&db);
+    let reason = |id: usize| {
+        let overview = db.work_overview().unwrap();
+        let (work, checks) = &overview[id];
+        assert_eq!(checks.evidence, Some(db.work_evidence_hint(work)));
+        checks.evidence.clone().unwrap().unwrap_err()
+    };
+    db.lock().conn.exec_batch(
+        "UPDATE work_records SET state=json_set(state,'$.target.head','different') WHERE id=1;
+         INSERT INTO field_attempts(project,topic,decision,revision,digest,clean,started,worktree)
+           SELECT project,topic,decision,revision,digest,clean,3,worktree FROM field_attempts WHERE number=2;"
+    ).unwrap();
+    assert!(reason(0).contains("topic1 ran on another commit"));
+    assert!(reason(1).contains("other is incomplete"));
+    db.lock()
+        .conn
+        .exec_batch("DELETE FROM field_attempts WHERE topic='topic1'")
+        .unwrap();
+    assert!(reason(1).contains("topic1 is missing"));
+}
+
+// [work.request]
+#[test]
+fn overview_matches_individual_checks_for_changed_decisions_and_watches() {
+    let db = VaporStore::open_in_memory("here").unwrap();
+    seed_overview(&db, 8);
+    db.lock()
+        .conn
+        .exec_batch(
+            "
+        UPDATE field_entries SET ended=3 WHERE id=1;
+        UPDATE field_entries SET project='other' WHERE id=2;
+        UPDATE field_entries SET topic='changed' WHERE id=4;
+        UPDATE landings SET cancel_requested=1 WHERE pr=1;
+        UPDATE landings SET head_sha='different' WHERE pr=2;
+        UPDATE landings SET state_json='broken' WHERE pr=3;
+        UPDATE landings SET url=(SELECT url FROM landings WHERE pr=4) WHERE pr=5;
+        UPDATE landings SET url=(SELECT url FROM landings WHERE pr=6) WHERE pr IN (7,8);
+        UPDATE landings SET host='elsewhere' WHERE pr=7;
+        UPDATE landings SET cancel_requested=1 WHERE pr=8;
+    ",
+        )
+        .unwrap();
+    let overview = db.work_overview().unwrap();
+    assert_eq!(overview.len(), 8);
+    for (r, state) in overview {
+        assert_eq!(state, db.work_conditions(&r));
+        assert_eq!(
+            state.changed.iter().map(|d| d.number).collect::<Vec<_>>(),
+            [1, 2, 4]
+        );
+        assert_eq!(state.landing_error.is_some(), r.id != 6);
+    }
+}
+
+// [work.request] The file-backed reader sees only committed work, even
+// while the writer is editing the landing on the same store handle.
+#[test]
+fn overview_uses_the_wal_reader_and_verbatim_landing_host() {
+    let dir = crate::TestDir::new("work-reader");
+    let db = VaporStore::open(&dir.join("store"), "here").unwrap();
+    seed_overview(&db, 1);
+    db.lock()
+        .conn
+        .exec_batch("BEGIN IMMEDIATE; UPDATE landings SET cancel_requested=1;")
+        .unwrap();
+    let overview = db.work_overview();
+    db.lock().conn.exec_batch("ROLLBACK").unwrap();
+    assert_eq!(overview.unwrap()[0].1, WorkConditions::default());
+}
+
+// [work.request]
+#[test]
+fn overview_keeps_the_decisions_and_watch_from_the_record_snapshot() {
+    let dir = crate::TestDir::new("work-overview");
+    let path = dir.join("store");
+    let db = VaporStore::open(&path, "here").unwrap();
+    let writer = VaporStore::open(&path, "here").unwrap();
+    seed_overview(&db, 1);
+    seed_replays(&db);
+    let before = db
+        .work_snapshot(|conn| {
+            let rows = open_work(conn)?;
+            writer.lock().conn.exec_batch(
+                "BEGIN IMMEDIATE;
+             UPDATE field_entries SET ended=2 WHERE id=1;
+             INSERT INTO field_entries(project,at,kind,topic,body)
+                SELECT project,3,kind,topic,'replacement' FROM field_entries WHERE id=1;
+             UPDATE landings SET cancel_requested=3 WHERE pr=1;
+             COMMIT;",
+            )?;
+            Ok(rows)
+        })
+        .unwrap()
+        .into_overview();
+    assert_eq!(before.len(), 1);
+    assert_eq!(
+        before[0].1,
+        WorkConditions {
+            evidence: Some(Ok(())),
+            ..Default::default()
+        }
+    );
+    let after = db.work_overview().unwrap();
+    assert!(
+        after[0]
+            .1
+            .evidence
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap_err()
+            .contains("predates the current decision")
+    );
+    assert_eq!(after[0].1.changed, before[0].0.dependencies[..1]);
+    assert!(after[0].1.landing_error.is_some());
 }
