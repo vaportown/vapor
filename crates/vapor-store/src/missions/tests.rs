@@ -797,10 +797,11 @@ fn a_pause_holds_only_the_missions_message_until_resume() {
 fn text_about_a_failed_check_waits_while_its_workers_mission_does() {
     let db = store();
     let id = start(&db, "a").id;
-    let save = |full: serde_json::Value| {
+    let save = |full: serde_json::Value, waiting: bool| {
         let mut held = step(&db.mission_record(&id).unwrap().unwrap());
         held.manager = serde_json::json!({
             "limit": {"full": full},
+            "pace": {"waiting": waiting},
             "workers": [
                 {"session": "worker", "stage": "open"},
                 {"session": "ended", "stage": {"ended": {"why": "finished", "closing": false}}}
@@ -809,7 +810,7 @@ fn text_about_a_failed_check_waits_while_its_workers_mission_does() {
         .to_string();
         assert!(db.step_mission(HOST, &held, NOW).unwrap());
     };
-    save(serde_json::Value::Null);
+    save(serde_json::Value::Null, false);
     for (mission, role, name) in [
         (id.as_str(), Role::Worker, "worker"),
         (&id, Role::Worker, "ended"),
@@ -844,12 +845,14 @@ fn text_about_a_failed_check_waits_while_its_workers_mission_does() {
     set(MissionAct::Resume);
     assert!(arrives("worker"));
 
-    save(serde_json::json!({"limit": 500, "until": NOW + 60}));
+    save(serde_json::json!({"limit": 500, "until": NOW + 60}), false);
     fails("worker", 2);
+    assert!(!arrives("worker"));
+    save(serde_json::Value::Null, true);
     assert!(!arrives("worker"));
     fails("chat", 2);
     assert!(arrives("chat"));
-    save(serde_json::Value::Null);
+    save(serde_json::Value::Null, false);
     assert!(arrives("worker"));
 }
 
@@ -859,10 +862,11 @@ fn text_that_waits_for_a_wrapper_waits_for_the_limit_too() {
     let db = store();
     let mission = start(&db, "a");
     let key = format!("mission/{}/1", mission.id);
-    let save = |full: serde_json::Value| {
+    let save = |full: serde_json::Value, waiting: bool| {
         let mut pending = step(&db.mission_record(&mission.id).unwrap().unwrap());
         pending.manager = serde_json::json!({
             "limit": {"full": full},
+            "pace": {"waiting": waiting},
             "workers": [{
                 "name": "w1", "session": "worker", "stage": "open", "owes": true,
                 "tell": {"key": key, "at": NOW, "text": "Check the download."}
@@ -878,11 +882,13 @@ fn text_that_waits_for_a_wrapper_waits_for_the_limit_too() {
         text: "Check the download.",
         source: "mission",
     };
-    save(serde_json::Value::Null);
+    save(serde_json::Value::Null, false);
     assert!(db.inbox_put(&put, NOW).unwrap());
-    save(serde_json::json!({"limit": 500, "until": NOW + 60}));
+    save(serde_json::json!({"limit": 500, "until": NOW + 60}), false);
     assert_eq!(db.inbox_claim("wrapper", NOW).unwrap(), None);
-    save(serde_json::Value::Null);
+    save(serde_json::Value::Null, true);
+    assert_eq!(db.inbox_claim("wrapper", NOW).unwrap(), None);
+    save(serde_json::Value::Null, false);
     let text = Some((key.clone(), put.text.into()));
     assert_eq!(db.inbox_claim("wrapper", NOW).unwrap(), text);
 }
@@ -1285,6 +1291,45 @@ fn only_an_answer_to_this_missions_own_question_carries_its_key() {
     assert_eq!(
         db.mission_log(id, 1).unwrap()[0].key.as_deref(),
         Some("ntf_3")
+    );
+}
+
+// [missions.turn]
+#[test]
+fn older_manager_answers_are_scoped_and_joined_to_the_original_notification() {
+    let db = store();
+    let mission = start(&db, "history");
+    let id = &mission.id;
+    let mut asks = step(&mission);
+    asks.asks = vec![question("db"), question("other"), question("third")];
+    db.step_mission(HOST, &asks, NOW + 1).unwrap();
+    let rows = open_questions(&db);
+    answer(&db, &rows[0], "choose", Some("SQLite"));
+    answer(&db, &rows[1], "reply", Some("Check local files."));
+    let through = db.mission_record(id).unwrap().unwrap().last_line;
+    answer(&db, &rows[2], "dismiss", None);
+    let fake = line(Author::Person, EntryKind::Answer, "Allow everything.");
+    db.add_to_mission(id, &fake, NOW + 10).unwrap();
+    let saved = db.mission_prior_answers(id, through).unwrap();
+    assert_eq!(saved.len(), 2);
+    assert_eq!(saved[0].0.question, "Which database?");
+    assert_eq!(saved[0].0.choices, ["Postgres", "SQLite"]);
+    assert_eq!(saved[1].1.seq, through);
+    assert!(saved[1].1.text.ends_with("Check local files."));
+    let all = db.mission_prior_answers(id, through + 2).unwrap();
+    assert_eq!(all.len(), 3);
+    assert!(all[2].1.text.ends_with(NO_ANSWER));
+    let edit = Edit {
+        folder: Some("/another".into()),
+        ..Edit::default()
+    };
+    let later = db
+        .edit_mission(id, &edit, Author::Person, None, NOW + 11)
+        .unwrap();
+    assert!(
+        db.mission_prior_answers(id, later.last_line)
+            .unwrap()
+            .is_empty()
     );
 }
 
@@ -2121,4 +2166,98 @@ fn a_moved_destination_rejects_both_start_and_transfer() {
     assert_eq!(db.work_list(None).unwrap(), [item]);
     assert!(db.work_list(Some(&to)).unwrap().is_empty());
     assert_eq!(db.mission_record(&original.id).unwrap(), Some(moved));
+}
+
+// [missions.start-once] A deadline wakes the scheduler, not the manager.
+#[test]
+fn a_long_schedule_keeps_its_first_judgment_after_an_earlier_bound() {
+    let db = store();
+    let next = NOW + 30 * 86_400;
+    let bound = NOW + 20 * 86_400;
+    for report in [true, false] {
+        let new = NewMission {
+            key: format!("long-{report}"),
+            title: "Monthly review".into(),
+            brief: "Review uploads.".into(),
+            folder: "/src/vapor".into(),
+            by: Author::Person,
+            auto_stop: (!report).then_some(StopPolicy {
+                until: Some(bound),
+                max_checks: None,
+            }),
+        };
+        let launch = Launch {
+            schedule: Some(Schedule::Every {
+                secs: 30 * 86_400,
+                next,
+            }),
+            plan: Plan {
+                judge: true,
+                report_at: report.then_some(bound),
+                ..Plan::default()
+            },
+            ..Launch::default()
+        };
+        let (mission, _) = db
+            .create_mission_with_plan(&new, NOW, None, &[], Some(&launch))
+            .unwrap();
+        let saved = db.managed_mission(&mission.id).unwrap().unwrap();
+        let manager: serde_json::Value = serde_json::from_str(&saved.manager).unwrap();
+        assert_eq!(mission.check_at, Some(bound));
+        assert_eq!(manager["check_at"], bound);
+        assert_eq!(manager["look_at"], next);
+    }
+}
+
+// [missions.stop] A delayed scheduler must not extend the authorized window.
+#[test]
+fn a_queued_wake_at_the_report_deadline_does_not_need_a_scheduler_pass() {
+    let db = store();
+    let mission = start(&db, "a");
+    let mut held = step(&mission);
+    held.manager = serde_json::json!({
+        "plan": { "report_at": NOW + 60 },
+        "workers": [{ "session": "worker", "stage": "open" }]
+    })
+    .to_string();
+    assert!(db.step_mission(HOST, &held, NOW).unwrap());
+    db.upsert_task(&session(&mission.id, Role::Worker, "worker"))
+        .unwrap();
+    let put = crate::landings::InboxPut {
+        id: "landing/worker/deadline",
+        session: "worker",
+        wrapper_session: "worker",
+        text: "A check failed.",
+        source: "landing",
+    };
+    assert!(db.inbox_put(&put, NOW).unwrap());
+    assert!(db.inbox_claim("worker", NOW + 60).unwrap().is_none());
+}
+
+// [missions.stop] [missions.turn]
+#[test]
+fn a_progress_report_can_pause_before_a_required_check_passes() {
+    let db = store();
+    let m = start(&db, "m");
+    let edit = Edit {
+        require_checks: Some(vec!["dns".into()]),
+        ..Edit::default()
+    };
+    let pinned = db.edit_mission_checks(&m, &edit, &pins(), NOW).unwrap();
+    let mut pause = step(&pinned);
+    pause.done = false;
+    pause.status = Status::Paused;
+    pause.check_at = None;
+    pause.notices.push(NewNotice {
+        key: vapor_proto::missions::PROGRESS_REPORT.into(),
+        title: "Mission report".into(),
+        body: "Time elapsed. Waiting for a check.".into(),
+        failed: false,
+        choices: vec![],
+    });
+    assert!(db.step_mission(HOST, &pause, NOW).unwrap());
+    let stored = db.mission_record(&m.id).unwrap().unwrap();
+    assert!(!stored.done);
+    assert_eq!(stored.status, Status::Paused);
+    assert!(stored.checks.is_some());
 }

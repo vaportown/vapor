@@ -37,6 +37,13 @@ say started
 while IFS= read -r line; do
   case "$line" in
     quit) exit 3 ;;
+    reveal)
+      stty raw -echo
+      cat "$HOME/collapsed"
+      dd bs=1 count=6 of="$HOME/show" 2>/dev/null
+      stty -raw -echo
+      screen=last ;;
+    private) screen=private ;;
     clipped)
       stty raw -echo
       small=$(stty size)
@@ -136,6 +143,8 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
                                "    2. Phone\r\n    3. Other\r\n\r\n" + submit + "   ⇧← next question")
     last = queued + "  Which name?\r\n\r\n  Type your answer\r\n\r\n" + submit
     (home / "last").write_text(last)
+    (home / "private").write_text(last.replace("Type your answer", "private note\r\n\r\n  Type your answer\r\n")
+                                + "\x1b[8;3H")
     (home / "last_echo").write_text(last.replace("Type your answer", "Alpha"))
     (home / "text").write_text(text)
     (home / "echo").write_text(text.replace("Type your answer (optional)", "Alpha"))
@@ -294,6 +303,27 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
             assert (home / "confirm").read_bytes() == b"\r"
             until("an idle editor", lambda: not question_item())
 
+            # [queue.changed] A reveal and the new form can share a
+            # delivery. A local paste must retire that form immediately.
+            os.write(terminal, b"reveal\r")
+            hidden = until("the queue", question_item)
+            show = dict(do="answer", need=hidden["id"], seen=hidden["seen"], given=dict(one="reveal"))
+            assert ask("POST", "/v1/home/act", show)["result"] == "done"
+            offered = until("revealed editor", lambda: (n := question_item()) and "Which name?" in n["text"] and n)
+            assert (home / "show").read_bytes() == b"\x1b[1;2D"
+            says("private")
+            until("the local draft", lambda: b"private note" in shown)
+
+            def retired():
+                current = question_item()
+                assert "private note" not in str(current), current
+                return current is None
+
+            until("withdrawal after reveal", retired)
+            stale = dict(do="answer", need=offered["id"], seen=offered["seen"], given=dict(text="Alpha"))
+            assert ask("POST", "/v1/home/act", stale)["result"] == "refused"
+            says("idle")
+
             # [queue.unsure] [queue.changed] A heading can scroll off
             # during reveal. The resize sends no key, and the new form
             # needs a new choice even when the item ID stays the same.
@@ -312,7 +342,11 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
             for step, expected in [("reveal", b"\x1b[1;2D"), ("cancel", b"\x1b"),
                                    ("up", b"\x1b[A"), ("answered", b"\r")]:
                 assert (home / step).read_bytes() == expected, step
-            until("the original pane", lambda: not question_item() and session()["state"] == "idle")
+            # The temporary view can report idle while the child is
+            # waiting for the original size in raw mode. Its reply comes
+            # after stty restores carriage-return handling for the shell.
+            until("the original pane", lambda: f"clipped from {client}.".encode() in shown
+                  and not question_item() and session()["state"] == "idle")
 
             # The first submission leaves a single question with no position.
             os.write(terminal, b"queued\r")

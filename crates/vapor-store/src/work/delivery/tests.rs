@@ -141,6 +141,26 @@ fn assignment_to_mission_worker() -> (VaporStore, String) {
     (db, m.id)
 }
 
+// [missions.limit]
+#[test]
+fn a_transfer_waits_for_its_missions_flexible_start() {
+    let (db, id) = assignment_to_mission_worker();
+    let save = |waiting: bool| {
+        let manager = serde_json::json!({"pace": {"waiting": waiting}});
+        db.lock()
+            .conn
+            .execute(
+                "UPDATE missions SET manager=?1 WHERE id=?2",
+                &[manager.to_string().into(), id.as_str().into()],
+            )
+            .unwrap();
+    };
+    save(true);
+    assert!(db.inbox_claim("wrapper", 3).unwrap().is_none());
+    save(false);
+    assert!(db.inbox_claim("wrapper", 4).unwrap().is_some());
+}
+
 // [work.request]
 #[test]
 fn a_session_in_a_paused_or_archived_mission_gets_no_new_turn() {
@@ -177,7 +197,7 @@ fn older_daemons_withhold_work_and_current_inbox_readers_see_the_work_sender() {
         )
         .unwrap();
     assert_eq!(source[0].text(0), "mission");
-    assert!(!crate::missions::may_tell(&guard.conn, &notice.session, &notice.id).unwrap());
+    assert!(!crate::missions::may_tell(&guard.conn, &notice.session, &notice.id, 3).unwrap());
 }
 
 // [work.request]

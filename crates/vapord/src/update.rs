@@ -445,6 +445,71 @@ mod tests {
         assert!(!app_runtime(&bundled.with_file_name("vapor")));
     }
 
+    /// A manager turn that checked `held() == false` right as `pending` flipped publishes its
+    /// turn before the second tick, so two consecutive quiet ticks catch it without restarting.
+    #[test]
+    fn two_quiet_ticks_catch_a_manager_turn_starting_at_the_first_pending_tick() {
+        let state = DaemonState::new(Default::default(), None, None);
+        let memory = state.mission_memory();
+        let mut wait = Wait::default();
+
+        // Desk::look reads held() == false before Tick 1 flips pending on.
+        assert!(!memory.held());
+        assert_eq!(running_jobs(&state), 0);
+
+        // Tick 1 sets hold and sees 0 reported jobs, but must wait for a second quiet tick.
+        assert!(!wait.over(&state, true));
+        assert!(memory.held());
+
+        // Desk::look finishes its synchronous lock block and publishes the started turn.
+        memory.note(true, 1);
+        assert_eq!(running_jobs(&state), 1);
+
+        // Tick 2 sees the active turn and resets the quiet streak.
+        assert!(!wait.over(&state, true));
+        assert!(memory.held());
+
+        // Once the turn finishes, two consecutive quiet ticks authorize restart.
+        memory.note(true, 0);
+        assert_eq!(running_jobs(&state), 0);
+        assert!(!wait.over(&state, true));
+        assert!(wait.over(&state, true));
+    }
+
+    /// Exhaustively checks all 5-step interleavings of `(pending, turns)` against the
+    /// two-consecutive-quiet-ticks drain specification.
+    #[test]
+    fn drain_state_machine_exhaustively_requires_two_consecutive_quiet_ticks() {
+        let state = DaemonState::new(Default::default(), None, None);
+        let memory = state.mission_memory();
+        let inputs: [(bool, usize); 6] = [
+            (false, 0),
+            (false, 1),
+            (false, 2),
+            (true, 0),
+            (true, 1),
+            (true, 2),
+        ];
+
+        for code in 0..6usize.pow(5) {
+            let mut wait = Wait::default();
+            let mut prev_quiet = false;
+            let mut rem = code;
+            for _ in 0..5 {
+                let (pending, turns) = inputs[rem % 6];
+                rem /= 6;
+                memory.note(turns > 0, turns);
+                assert_eq!(running_jobs(&state), turns as u32);
+                let restart = wait.over(&state, pending);
+                assert_eq!(memory.held(), pending);
+                let quiet = pending && turns == 0;
+                assert_eq!(restart, prev_quiet && quiet);
+                assert!(!restart || (pending && turns == 0 && prev_quiet));
+                prev_quiet = quiet;
+            }
+        }
+    }
+
     #[test]
     fn jitter_stays_in_range() {
         for range in [1, 60, 12 * 3600] {

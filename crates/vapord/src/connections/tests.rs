@@ -789,3 +789,44 @@ async fn a_program_that_a_client_left_behind_still_belongs_to_the_session() {
     client.kill().unwrap();
     client.wait().unwrap();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn recall_wrappers_never_adopts_a_recycled_pid_after_birth_mismatch() {
+    let recycled_pid = std::process::id();
+    let state = daemon_with_a_session(recycled_pid).await;
+    // Simulate a wrapper whose process died and whose PID was recycled by an
+    // unrelated process within the 120-second age slack: `_vapor_wrappers`
+    // holds the original birth, which differs from the live process's birth.
+    state
+        .vapor_store()
+        .unwrap()
+        .remember_wrapper("wrapper-1", recycled_pid, "stale-birth-before-recycle")
+        .unwrap();
+
+    // Even if `recall_wrappers` runs alone, it must not re-adopt the recycled
+    // PID from `watched_tasks` after `_vapor_wrappers` proved it dead.
+    let next = state.restarted();
+    next.reload_tasks();
+    next.recall_wrappers().unwrap();
+    assert_eq!(super::wrapper(&next, "wrapper-1"), None);
+    assert!(not_from_a_session(&next, Some(Peer::Process(recycled_pid))).is_ok());
+
+    // Restore the stale birth row and run the full startup sequence:
+    // `reap_reused_pids` must settle the task by birth mismatch even within
+    // `PID_REUSE_SLACK_SECS`, so subsequent restarts stay clean as well.
+    next.vapor_store()
+        .unwrap()
+        .remember_wrapper("wrapper-1", recycled_pid, "stale-birth-before-recycle")
+        .unwrap();
+    let after_restart = next.restarted();
+    after_restart.reload_tasks();
+    assert_eq!(after_restart.reap_reused_pids().await.unwrap(), 1);
+    after_restart.recall_wrappers().unwrap();
+    assert_eq!(super::wrapper(&after_restart, "wrapper-1"), None);
+
+    let third = after_restart.restarted();
+    third.reload_tasks();
+    third.recall_wrappers().unwrap();
+    assert_eq!(super::wrapper(&third, "wrapper-1"), None);
+}

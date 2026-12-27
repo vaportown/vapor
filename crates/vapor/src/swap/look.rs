@@ -140,25 +140,32 @@ pub(super) struct Occasion<'a> {
     pub(super) person: &'a InputProgress,
 }
 
+/// Only offer a resize when at least one dimension can grow.
+pub(super) fn question_size((rows, cols): (usize, usize)) -> Option<TermSize> {
+    if (rows >= 80 && cols >= 200) || rows > 500 || cols > 500 {
+        return None;
+    }
+    Some(TermSize {
+        rows: (rows as u16).max(80),
+        cols: (cols as u16).max(200),
+    })
+}
+
 impl LivePty {
     // [queue.unsure] A clipped question may have no safe key. Use the
     // same private redraw and pointer fence as a long permission menu.
     pub(super) fn expand_question(&mut self, local: MenuSelection<'_>) -> bool {
+        let Some(size) = question_size((self.screen.rows(), self.screen.cols())) else {
+            return false;
+        };
         if self.provider != ProviderKind::Codex
             || self.looks.on()
             || self.redraw_restore.is_some()
-            || (self.screen.rows() >= 80 && self.screen.cols() >= 200)
-            || self.screen.rows() > 500
-            || self.screen.cols() > 500
             || !self.output_current()
             || !local.router.input.hold_pointer(local.generation)
         {
             return false;
         }
-        let size = TermSize {
-            rows: (self.screen.rows() as u16).max(80),
-            cols: (self.screen.cols() as u16).max(200),
-        };
         self.looks.on = Some(Look::Question {
             until: Instant::now() + LIMIT,
             input: local.generation,

@@ -596,6 +596,27 @@ fn complete(provider: ProviderKind, lines: &[String]) -> Option<Question> {
         if kind == Kind::Async && text && !row.is_empty() {
             return None;
         }
+        // [queue.unsure] The final line of a pasted draft can also
+        // equal the placeholder. Require its own paragraph so the
+        // preceding line of the answer cannot become a title.
+        if kind == Kind::Async
+            && row == "Type your answer"
+            && (index == 0 || !region[index - 1].trim().is_empty())
+        {
+            // Codex also omits the gap when a title fills the pane.
+            // Request more space without copying the ambiguous text.
+            if !known
+                || index == 0
+                || region[index + 1..stop - start]
+                    .iter()
+                    .any(|s| !s.trim().is_empty())
+            {
+                return None;
+            }
+            let mut clipped = expansion(&region[..stop - start], false)?;
+            clipped.body = format!("{row}\n{binding}");
+            return Some(clipped);
+        }
         let pointed = row.starts_with(pointer);
         let literal = row.strip_prefix(pointer).unwrap_or(row).trim_start();
         if literal.contains("reverse-i-search:") || literal.ends_with('…') {
@@ -793,6 +814,34 @@ fn complete(provider: ProviderKind, lines: &[String]) -> Option<Question> {
         control,
         pending,
     })
+}
+
+/// [queue.unsure] While the cursor is in the editor, the apparent
+/// placeholder can itself be the last paragraph of a paste. Codex
+/// renders its hint in dim ink. Do not publish any part of the form
+/// when the cursor is editing ordinary text in that position.
+#[must_use]
+pub fn read_live_question(
+    provider: ProviderKind,
+    screen: &crate::VtScreen,
+    lines: &[String],
+) -> Option<Question> {
+    let panel = read_question(provider, lines)?;
+    if panel.kind == Kind::Async && panel.body.lines().any(|row| row == "Type your answer") {
+        let row = lines
+            .iter()
+            .rposition(|s| strip_box_frame(s) == "Type your answer")?;
+        // A paste may end with newlines. Empty rows between the last
+        // text and the footer are also part of the editable region.
+        let footer = row + 1 + lines[row + 1..].iter().position(|s| !s.trim().is_empty())?;
+        let compact = panel.control == Control::Recover(Recovery::Expand);
+        if row >= screen.rows()
+            || ((compact || screen.cursor().0 < footer) && !screen.dim_from(row, 0))
+        {
+            return None;
+        }
+    }
+    Some(panel)
 }
 
 /// Only a single, focused panel may receive keys. Pane dividers do not

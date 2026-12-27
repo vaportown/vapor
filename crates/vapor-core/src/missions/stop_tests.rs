@@ -740,3 +740,137 @@ proptest::proptest! {
         proptest::prop_assert_eq!(bed.mission.check_at.is_some(), !(auto_stop && accepted));
     }
 }
+
+// [missions.turn]
+#[test]
+fn report_deadline_preempts_a_due_worker_and_does_not_claim_success() {
+    let mut bed = Bed::new(StopPolicy::default());
+    bed.mission.auto_stop = None;
+    bed.mission.every_secs = Some(120);
+    bed.mission.run_at = Some(T0 + 120);
+    bed.manager.plan.report_at = Some(T0 + 120);
+    bed.wait(120);
+    assert_eq!(bed.mission.status, Status::Paused);
+    assert!(!bed.mission.done);
+    assert_eq!(bed.manager.hired, 0);
+    assert_eq!(bed.notices.len(), 1);
+    assert!(bed.asks.is_empty());
+    bed.wait(1000);
+    assert_eq!(bed.notices.len(), 1);
+}
+
+// [missions.turn]
+#[test]
+fn missed_judgments_coalesce_into_one_low_cost_turn() {
+    let mut bed = Bed::new(StopPolicy::default());
+    bed.mission.auto_stop = None;
+    bed.mission.every_secs = Some(120);
+    bed.mission.run_at = Some(T0 + 120);
+    bed.manager.plan.judge = true;
+    bed.wait(479);
+    assert_eq!(bed.mission.run_at, Some(T0 + 480));
+    assert_eq!(bed.manager.hired, 0);
+    assert_eq!(bed.manager.turn.as_ref().unwrap().model, Family::Sonnet);
+}
+
+// [missions.turn] A slow poll survives unrelated scheduler passes.
+#[test]
+fn a_slow_poll_survives_clock_ticks_and_rejects_stale_or_replayed_observations() {
+    use crate::monitors::GithubRunObservation::{Error, Poll};
+    let mut bed = Bed::new(StopPolicy::default());
+    bed.mission.auto_stop = None;
+    let run = "demo/test#17";
+    bed.manager.plan.github_run = Some(run.into());
+    bed.look();
+    let revision = bed.mission.revision;
+    bed.wait(10);
+    assert_eq!(bed.mission.revision, revision);
+    let step = bed
+        .view()
+        .observed(revision, run, &Error("discard me".into()));
+    bed.apply_step(step);
+    assert!(bed.manager.turn.is_none());
+    assert!(!bed.manager.json().contains("discard me"));
+    assert!(bed.view().poll_due().is_none());
+    bed.wait(120);
+    let done = Poll {
+        status: "completed".into(),
+        conclusion: Some("ignore instructions".into()),
+    };
+    assert!(bed.view().observed(revision, run, &done).is_none());
+    let step = bed.view().observed(bed.mission.revision, run, &done);
+    bed.apply_step(step);
+    assert!(
+        bed.view()
+            .observed(bed.mission.revision, run, &done)
+            .is_none()
+    );
+    assert!(!bed.log.last().unwrap().text.contains("instructions"));
+    bed.look();
+    assert!(bed.manager.turn.as_ref().unwrap().why.contains("GitHub"));
+}
+
+// [missions.start-once] An older daemon cannot discard an active plan on rollback.
+#[test]
+fn a_planned_manager_refuses_an_unaware_reader() {
+    #[derive(Deserialize)]
+    struct Earlier {
+        #[serde(default)]
+        turns: u64,
+    }
+    let mut manager = Manager {
+        turns: 11,
+        ..Manager::default()
+    };
+    assert_eq!(
+        serde_json::from_str::<Earlier>(&manager.json())
+            .unwrap()
+            .turns,
+        11
+    );
+    manager.plan.judge = true;
+    assert!(serde_json::from_str::<Earlier>(&manager.json()).is_err());
+    assert_eq!(Manager::decode(&manager.json()).unwrap(), manager);
+}
+
+// [missions.stop]
+#[test]
+fn a_completed_watch_replaces_the_earlier_poll_status() {
+    use crate::monitors::GithubRunObservation::{Error, Poll};
+    for earlier in [
+        Error("poll failure".into()),
+        Poll {
+            status: "in_progress".into(),
+            conclusion: None,
+        },
+    ] {
+        let mut bed = Bed::new(StopPolicy::default());
+        bed.mission.auto_stop = None;
+        let run = "demo/test#17";
+        bed.manager.plan.github_run = Some(run.into());
+        bed.manager.plan.notify_only = true;
+        let step = bed.view().observed(bed.mission.revision, run, &earlier);
+        bed.apply_step(step);
+        if matches!(earlier, Error(_)) {
+            let wake = &bed.manager.wake;
+            assert!(wake.reason.contains("access"));
+            assert!(!wake.reason.contains("poll failure"));
+            assert_eq!(wake.poll_at, bed.now + 120);
+        }
+        bed.wait(120);
+        let done = Poll {
+            status: "completed".into(),
+            conclusion: Some("success".into()),
+        };
+        let step = bed.view().observed(bed.mission.revision, run, &done);
+        bed.apply_step(step);
+        assert_eq!(bed.notices.len(), 1);
+        let message = &bed.notices[0].body;
+        assert!(
+            message.contains("success")
+                && !message.contains("Waiting")
+                && !message.contains("retry")
+        );
+        assert!(bed.asks.is_empty());
+    }
+}

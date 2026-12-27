@@ -300,6 +300,100 @@ fn a_write_in_draft_and_history_search_have_a_way_back() {
     }
 }
 
+// [queue.unsure] A pasted answer can end with the editor hint. That
+// does not make earlier lines of the answer part of the question.
+#[test]
+fn a_placeholder_at_the_end_of_a_freeform_draft_is_private() {
+    let older = "Type your answer\nold reply\n\nWhich folder?\n\nType your answer\n\nenter submit   ⌃] skip   ⇧→ main prompt";
+    assert!(read(older).unwrap().control == Control::Text);
+    let choices = older.replace("\n\nType your answer\n", "\n\n› 1. Alpha\n  2. Other\n");
+    assert!(matches!(
+        read(&choices).unwrap().control,
+        Control::Choices { .. }
+    ));
+    for (header, next) in [("", ""), ("  1 of 2\n\n", "   ⇧← next question")] {
+        for private in [
+            "private first line",
+            "1. private",
+            "› 1. private",
+            "Type your answer",
+        ] {
+            let panel = format!(
+                "• Queued follow-up inputs\n\n{header}  Which folder?\n\n  {private}\n  Type your answer\n\n  enter submit   ⌃] skip   ⇧→ main prompt{next}"
+            );
+            if let Some(q) = read(&panel) {
+                assert!(q.control == Control::Recover(Recovery::Expand));
+                assert!(!q.original.contains("private") && !q.body.contains("private"));
+            }
+            let mut screen = VtScreen::new(20, 120, 0);
+            screen.feed(panel.replace('\n', "\r\n").as_bytes());
+            let lines = screen.visible_lines();
+            assert!(
+                vapor_vt::question::read_live_question(ProviderKind::Codex, &screen, &lines)
+                    .is_none()
+            );
+        }
+    }
+}
+
+// [queue.unsure] Codex can omit the gap before a freeform
+// editor when a long title takes every remaining row.
+#[test]
+fn a_tight_editor_can_expand_without_exporting_a_draft() {
+    let mut screen = VtScreen::new(7, 60, 0);
+    for ink in ["", "\x1b[2m"] {
+        let text = format!(
+            "\x1b[2J\x1b[H  Which address should receive\r\n  the next message?\r\n  {ink}Type your answer\x1b[0m\r\n\r\n  enter submit   ⌃] skip   ⇧→ main prompt\x1b[3;3H"
+        );
+        screen.feed(text.as_bytes());
+        let lines = screen.visible_lines();
+        let current = vapor_vt::question::read_live_question(ProviderKind::Codex, &screen, &lines);
+        if ink.is_empty() {
+            assert!(current.is_none());
+        } else {
+            let panel = current.expect("missing compact editor");
+            assert!(panel.control == Control::Recover(Recovery::Expand));
+            assert!(!panel.original.contains("address") && !panel.body.contains("message"));
+        }
+    }
+}
+
+// [queue.unsure] A blank line in a paste can imitate the spacing
+// around an empty editor. Codex dims the hint but not the draft.
+#[test]
+fn a_paste_cannot_supply_its_own_empty_editor_hint() {
+    use vapor_vt::{VtScreen, question::read_live_question};
+    for counter in ["", "  1 of 2\r\n\r\n"] {
+        let next = if counter.is_empty() {
+            ""
+        } else {
+            "   ⇧← next question"
+        };
+        for hint in [
+            "Type your answer",
+            "\x1b[2mType your\x1b[22m answer",
+            "\x1b[2mType your answer\x1b[22m",
+        ] {
+            let mut screen = VtScreen::new(40, 80, 0);
+            let first = if counter.is_empty() { 5 } else { 7 };
+            let text = format!(
+                "\x1b[H• Queued follow-up inputs\r\n\r\n{counter}  Which folder?\r\n\r\n  Second paragraph\r\n\r\n  {hint}\r\n\r\n  enter submit   ⌃] skip   ⇧→ main prompt{next}"
+            );
+            screen.feed(text.as_bytes());
+            for row in first..=first + 3 {
+                screen.feed(format!("\x1b[{row};3H").as_bytes());
+                let lines = screen.visible_lines();
+                let live = read_live_question(ProviderKind::Codex, &screen, &lines);
+                if hint.starts_with("\x1b[2mType your answer") {
+                    assert!(live.unwrap().control == Control::Text);
+                } else {
+                    assert!(live.is_none());
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn expanded_forms_hide_history_and_free_text_at_wide_sizes() {
     let base = "• Queued follow-up inputs\n\n  Which folder?\n\n  unsent\n\n  enter submit   ⌃] skip   ⇧→ main prompt";

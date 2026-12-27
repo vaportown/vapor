@@ -511,10 +511,132 @@ impl AutoStop {
     const TOOK_AWAY: &str = "Turned auto-stop off.";
 }
 
+/// A progress notice never asserts completion.
+pub const PROGRESS_REPORT: &str = "progress-report";
+
+/// Older readers require an integer here. They must refuse a planned row
+/// rather than silently discard its wake condition or report time on save.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum TurnCount {
+    Ordinary(u64),
+    Planned { planned: u64 },
+}
+
+impl TurnCount {
+    pub fn read<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+        Ok(match Self::deserialize(d)? {
+            Self::Ordinary(n) | Self::Planned { planned: n } => n,
+        })
+    }
+}
+
+/// Choices made at setup. Defaults preserve the behavior of an unplanned mission.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Plan {
+    pub target: Option<u32>,
+    pub flex_secs: u64,
+    pub report_at: Option<Secs>,
+    pub judge: bool,
+    pub judge_model: Option<Family>,
+    pub judge_effort: Option<Effort>,
+    pub github_run: Option<String>,
+    pub notify_only: bool,
+}
+
+/// Creation is atomic. Older daemons must reject a start with these settings.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Launch {
+    /// A retry shifts a relative first tick. An explicit --next must match.
+    pub relative_start: bool,
+    pub plan: Plan,
+    pub schedule: Option<Schedule>,
+    pub limit: Option<u32>,
+}
+
+impl Launch {
+    pub fn check(&self, now: Secs) -> Result<(), String> {
+        if let Some(Schedule::Every { secs, next }) = self.schedule
+            && (!(60..=366 * 86_400).contains(&secs) || next <= now || next > 253_402_300_799)
+        {
+            return Err(
+                "Choose a future start and an interval between a minute and a year.".into(),
+            );
+        }
+        self.plan.check(
+            now,
+            matches!(self.schedule, Some(Schedule::Every { .. })),
+            self.limit,
+        )
+    }
+}
+
+impl Plan {
+    pub fn turns(&self, count: u64) -> TurnCount {
+        if *self == Self::default() {
+            TurnCount::Ordinary(count)
+        } else {
+            TurnCount::Planned { planned: count }
+        }
+    }
+
+    pub fn check(&self, now: Secs, scheduled: bool, limit: Option<u32>) -> Result<(), String> {
+        if self.target == Some(0)
+            || limit == Some(0)
+            || self.target.zip(limit).is_some_and(|(t, l)| t > l)
+        {
+            return Err("Choose a positive fuel target at or below the weekly limit.".into());
+        }
+        if self.flex_secs > 0
+            && (self.target.is_none() || !(60..=604_800).contains(&self.flex_secs))
+        {
+            return Err("Use --flex with --target and choose a minute to a week.".into());
+        }
+        if self
+            .report_at
+            .is_some_and(|t| t <= now || t > 253_402_300_799)
+        {
+            return Err("Choose a future report time.".into());
+        }
+        if !self.judge && (self.judge_model.is_some() || self.judge_effort.is_some()) {
+            return Err("Use --judge to choose a model or effort for each check.".into());
+        }
+        if self.judge && !scheduled {
+            return Err("Use --judge with --every.".into());
+        }
+        if self.judge_model.is_some_and(|f| {
+            !matches!(
+                f,
+                Family::Sonnet | Family::Opus | Family::Astra | Family::Sol
+            )
+        }) || self
+            .judge_effort
+            .is_some_and(|e| !matches!(e, Effort::Low | Effort::Medium | Effort::High))
+        {
+            return Err(
+                "Choose sonnet, opus, sol, or astra and low, medium, or high effort for checks."
+                    .into(),
+            );
+        }
+        if self.github_run.is_some() && scheduled {
+            return Err("Choose one wake source, --github-run or --every.".into());
+        }
+        if self.notify_only && self.github_run.is_none() {
+            return Err("Use --notify-only with --github-run.".into());
+        }
+        Ok(())
+    }
+}
+
 /// What to change about a mission. Absent means unchanged.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Edit {
+    /// A full replacement, never a merge that could leave an old gate armed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan: Option<Plan>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -612,6 +734,14 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         auto_stop: Option<StopPolicy>,
     },
+    CreatePlanned {
+        brief: String,
+        folder: String,
+        key: Option<String>,
+        auto_stop: Option<StopPolicy>,
+        require_checks: Vec<String>,
+        launch: Launch,
+    },
     /// A daemon without project checks must refuse the entire request.
     CreateChecked {
         brief: String,
@@ -695,6 +825,10 @@ pub enum Reply {
 /// A mission as the commands print it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Shown {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<Plan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<serde_json::Value>,
     #[serde(flatten)]
     pub mission: MissionRecord,
     pub state: MissionState,

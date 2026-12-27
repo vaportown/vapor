@@ -13,7 +13,9 @@ use vapor_notify::{
 };
 use vapor_vt::{
     FolderStep,
-    question::{Control, Kind, Question, Recovery, Submit, echo_fits, read_question},
+    question::{
+        Control, Kind, Question, Recovery, Submit, echo_fits, read_live_question, read_question,
+    },
 };
 
 #[derive(PartialEq, Eq)]
@@ -91,11 +93,18 @@ impl Questions {
         }
     }
 
-    fn show(&mut self, link: &Link, owner: Owner, panel: Question) {
-        let Some(id) = self.next.checked_add(1) else {
-            return;
-        };
-        self.next = id;
+    fn form(id: u64, size: (usize, usize), panel: &Question) -> Option<Form> {
+        if panel.control == Control::Recover(Recovery::Expand)
+            && look::question_size(size).is_none()
+        {
+            return Some(Form {
+                id,
+                original:
+                    "Codex clipped this question. Vapor cannot enlarge this view any further."
+                        .into(),
+                input: Input::Preview,
+            });
+        }
         let mut form = Form {
             id,
             original: panel.original.clone(),
@@ -108,7 +117,7 @@ impl Questions {
                 Control::Choices { .. } if panel.kind == Kind::Async => Input::Preview,
                 Control::Choices { labels, .. } => Input::Choices(labels.clone()),
                 Control::Window { selected, total } => Input::Choices(
-                    window(&panel, *selected, *total)
+                    window(panel, *selected, *total)
                         .into_iter()
                         .map(|(label, _)| label)
                         .collect(),
@@ -141,9 +150,17 @@ impl Questions {
         if !form.valid() {
             form.input = Input::Preview;
         }
-        if !form.valid() {
+        form.valid().then_some(form)
+    }
+
+    fn show(&mut self, link: &Link, owner: Owner, panel: Question) {
+        let Some(id) = self.next.checked_add(1) else {
             return;
-        }
+        };
+        self.next = id;
+        let Some(form) = Self::form(id, owner.size, &panel) else {
+            return;
+        };
         link.publish(Some(form), None);
         self.live = Some(Offered {
             owner,
@@ -198,7 +215,7 @@ impl Questions {
         }
         let provider = to_vt_provider(pty.provider);
         let lines = vapor_vt::client_rows(provider, &pty.screen);
-        let current = read_question(provider, &lines).or_else(|| {
+        let current = read_live_question(provider, &pty.screen, &lines).or_else(|| {
             if provider == vapor_vt::ProviderKind::Codex
                 && !view.at_empty_prompt
                 && self.live.as_ref().is_some_and(|l| {
@@ -224,7 +241,11 @@ impl Questions {
         let epoch = pty.screen.screen_epoch();
         let quiet = pty.last_change.elapsed() >= APPROVAL_REDRAW_SETTLE;
         if let Phase::Recovering(before) = live.phase {
-            if quiet && before != epoch && current.as_ref() != Some(&live.panel) {
+            // A larger draw may contain exactly the same fragment.
+            // End the resize and publish a preview at the size limit.
+            let resized =
+                pty.looks.question() && live.panel.control == Control::Recover(Recovery::Expand);
+            if quiet && before != epoch && (resized || current.as_ref() != Some(&live.panel)) {
                 let arrived = current.as_ref().is_some_and(|q| live.recovered(q));
                 self.close(link, arrived);
             } else if live
@@ -421,10 +442,7 @@ fn echo_end(rows: &[String], start: usize, prefix: &str, text: &str) -> Option<u
 
 impl Offered {
     fn recovered(&self, new: &Question) -> bool {
-        if new.kind != Kind::Async
-            || new.control == Control::Preview
-            || new.control == Control::Recover(Recovery::Expand)
-        {
+        if new.kind != Kind::Async {
             return false;
         }
         let Control::Recover(action) = self.panel.control else {
@@ -435,7 +453,11 @@ impl Offered {
             // is evidence of expansion only, never of an answer.
             return true;
         }
-        if self.panel.pending != new.pending {
+        if matches!(
+            new.control,
+            Control::Preview | Control::Recover(Recovery::Expand)
+        ) || self.panel.pending != new.pending
+        {
             return false;
         }
         if action == Recovery::ClearLine {
@@ -705,6 +727,24 @@ mod tests {
     }
     const Q: &str = "Question 1/1 (1 unanswered)\nWhich target?\n› 1. Desktop\n  2. Phone\ntab to add notes | enter to submit answer | esc to interrupt";
     const OTHER: &str = "2 of 2\nWhich target?\n› 1. Other\n  2. Other (write an answer)\nenter submit   ⌃] skip   ⇧→ prev question";
+
+    // [queue.unsure] Once the largest redraw has been requested,
+    // waiting is safe. A second resize cannot recover more content.
+    #[test]
+    fn an_exhausted_redraw_has_no_expand_action() {
+        let panel =
+            read_question(Codex, &rows("• Queued follow-up inputs\n\n  Which image")).unwrap();
+        for size in [(80, 200), (120, 240), (501, 30), (20, 501)] {
+            let form = Questions::form(1, size, &panel).unwrap();
+            assert!(matches!(form.input, Input::Preview));
+            assert!(!form.original.contains("Request a larger"));
+            assert!(!form.accepts(&Value::Choice(1)));
+        }
+        for size in [(80, 199), (79, 200), (16, 40)] {
+            let form = Questions::form(1, size, &panel).unwrap();
+            assert!(form.accepts(&Value::Choice(1)));
+        }
+    }
 
     // [queue.changed] [queue.answer-once]
     #[test]

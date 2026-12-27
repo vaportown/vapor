@@ -1,9 +1,10 @@
 import VaporProofs.Ranking
 import VaporProofs.Meter
+import VaporProofs.QuotaHistory
 
 /-!
 These are reviewed consumer types for the specification theorems. Together with
-the seven types in `Witnesses.auditSignaturePin`, they cover the 44 results in
+the seven types in `Witnesses.auditSignaturePin`, they cover the 67 results in
 `Audit.requiredTheorems`. The kernel must accept each named theorem directly at
 its expected type. Keep the expected types independent of the declarations.
 -/
@@ -152,5 +153,173 @@ example : ∀ (s : PoolState) (id : String) (now : Nat),
     activeSessions (expire s now) id ≤ activeSessions s id ∧
     activeFrontier (expire s now) id ≤ activeFrontier s id :=
   @VaporProofs.expire_never_adds
+
+example : ∀ (accountId : String) (provider : ProviderKind)
+    (group : Option String) (name : QuotaWindowName)
+    (old new : QuotaWindow) (prevObserved observed : Nat)
+    (cause : QuotaResetCause),
+    old.used.val ≤ new.used.val →
+    windowReset accountId provider group name old new prevObserved observed cause = none :=
+  @VaporProofs.windowReset_non_falling_none
+example : ∀ (accountId : String) (provider : ProviderKind)
+    (group : Option String) (name : QuotaWindowName)
+    (old new : QuotaWindow) (prevObserved observed : Nat)
+    (cause : QuotaResetCause),
+    old.used = BasisPoints.zero →
+    windowReset accountId provider group name old new prevObserved observed cause = none :=
+  @VaporProofs.windowReset_zero_use_immune
+example : ∀ (accountId : String) (provider : ProviderKind)
+    (group : Option String) (name : QuotaWindowName)
+    (old new : QuotaWindow) (prevObserved observed : Nat),
+    old.used.val - new.used.val < resetDrop →
+    windowRolledOver old new observed = false →
+    windowReset accountId provider group name old new prevObserved observed .Observed = none :=
+  @VaporProofs.windowReset_observed_jitter_immune
+example : ∀ (accountId : String) (provider : ProviderKind)
+    (group : Option String) (name : QuotaWindowName)
+    (old new : QuotaWindow) (prevObserved observed : Nat)
+    (cause : QuotaResetCause),
+    resetDrop ≤ old.used.val - new.used.val →
+    (windowReset accountId provider group name old new prevObserved observed cause).isSome = true :=
+  @VaporProofs.windowReset_large_drop_triggers
+example : ∀ (accountId : String) (provider : ProviderKind)
+    (group : Option String) (name : QuotaWindowName)
+    (old new : QuotaWindow) (prevObserved observed due : Nat)
+    (cause : QuotaResetCause),
+    new.used.val < old.used.val →
+    old.resetsAtSecs = some due →
+    due ≤ observed →
+    (∀ next, new.resetsAtSecs = some next → due < next) →
+    (windowReset accountId provider group name old new prevObserved observed cause).isSome = true :=
+  @VaporProofs.windowReset_rollover_triggers
+example : ∀ (accountId : String) (provider : ProviderKind)
+    (group : Option String) (name : QuotaWindowName)
+    (old new : QuotaWindow) (prevObserved observed : Nat),
+    old.used.val = bpFull →
+    new.used.val < old.used.val →
+    (windowReset accountId provider group name old new prevObserved observed .Claimed).isSome = true :=
+  @VaporProofs.windowReset_claimed_full_triggers
+example : ∀ (accountId : String) (provider : ProviderKind)
+    (group : Option String) (name : QuotaWindowName)
+    (old new : QuotaWindow) (prevObserved observed : Nat)
+    (m : HarnessQuotaMark),
+    windowReset accountId provider group name old new prevObserved observed .Observed = some m →
+    windowReset accountId provider group name old new prevObserved observed .Claimed =
+      some { m with cause := some .Claimed } :=
+  @VaporProofs.windowReset_claimed_subsumes_observed
+example : ∀ (accountId : String) (provider : ProviderKind)
+    (group : Option String) (name : QuotaWindowName)
+    (old new : QuotaWindow) (prevObserved observed : Nat)
+    (cause : QuotaResetCause) (m : HarnessQuotaMark),
+    windowReset accountId provider group name old new prevObserved observed cause = some m →
+    m.accountId = accountId ∧
+    m.provider = provider ∧
+    m.kind = .Reset ∧
+    m.window = some name ∧
+    m.group = group ∧
+    m.observedAtSecs = observed ∧
+    m.previousObservedAtSecs = some prevObserved ∧
+    m.scheduledResetAtSecs = old.resetsAtSecs ∧
+    m.usedBefore = some old.used ∧
+    m.usedAfter = some new.used ∧
+    new.used.val < old.used.val ∧
+    m.cause = some cause ∧
+    (∀ e, m.earlyBySecs = some e →
+      earlyGraceSecs < e ∧ old.resetsAtSecs = some (observed + e)) ∧
+    (∀ due, old.resetsAtSecs = some due → due ≤ observed + earlyGraceSecs →
+      m.earlyBySecs = none) :=
+  @VaporProofs.windowReset_soundness
+example : ∀ (due observed : Nat), due < 2 ^ 64 →
+    earlyBy (some due) observed =
+      if min (2 ^ 64 - 1) (observed + earlyGraceSecs) < due then
+        some (due - observed)
+      else
+        none :=
+  @VaporProofs.earlyBy_u64_saturating_equiv
+example : ∀ (accountId : String) (provider : ProviderKind)
+    (after : UsageSnapshot) (atSecs : Nat) (cause : QuotaResetCause),
+    detectResets accountId provider none after atSecs cause = [] :=
+  @VaporProofs.detectResets_none_before
+example : ∀ (accountId : String) (provider : ProviderKind)
+    (before after : UsageSnapshot) (atSecs : Nat) (cause : QuotaResetCause),
+    atSecs < before.observedAtSecs →
+    detectResets accountId provider (some before) after atSecs cause = [] :=
+  @VaporProofs.detectResets_rejects_backwards_clock
+example : ∀ (accountId : String) (provider : ProviderKind)
+    (before : Option UsageSnapshot) (after : UsageSnapshot)
+    (atSecs : Nat) (cause : QuotaResetCause) (m : HarnessQuotaMark),
+    m ∈ detectResets accountId provider before after atSecs cause →
+    ∃ b, before = some b ∧
+      b.observedAtSecs ≤ atSecs ∧
+      m.accountId = accountId ∧
+      m.provider = provider ∧
+      m.kind = .Reset ∧
+      m.observedAtSecs = atSecs ∧
+      m.previousObservedAtSecs = some b.observedAtSecs ∧
+      m.cause = some cause ∧
+      (∃ ub ua, m.usedBefore = some ub ∧ m.usedAfter = some ua ∧ ua.val < ub.val) ∧
+      (∀ e, m.earlyBySecs = some e →
+        earlyGraceSecs < e ∧ m.scheduledResetAtSecs = some (atSecs + e)) :=
+  @VaporProofs.detectResets_marks_valid
+example : ∀ (accountId : String) (provider : ProviderKind) (atSecs : Nat)
+    (u : UsageSnapshot),
+    (∀ w, u.weekly = some w → w.used.val = bpFull →
+      (limitReached accountId provider (some u) atSecs).window = some .Weekly ∧
+      (limitReached accountId provider (some u) atSecs).usedBefore = some w.used ∧
+      (limitReached accountId provider (some u) atSecs).scheduledResetAtSecs = w.resetsAtSecs) ∧
+    ((∀ w, u.weekly = some w → w.used.val < bpFull) →
+      ∀ f, u.fiveHour = some f → f.used.val = bpFull →
+        (limitReached accountId provider (some u) atSecs).window = some .FiveHour ∧
+        (limitReached accountId provider (some u) atSecs).usedBefore = some f.used ∧
+        (limitReached accountId provider (some u) atSecs).scheduledResetAtSecs = f.resetsAtSecs) ∧
+    ((∀ w, u.weekly = some w → w.used.val < bpFull) →
+      (∀ f, u.fiveHour = some f → f.used.val < bpFull) →
+      (limitReached accountId provider (some u) atSecs).window = none ∧
+      (limitReached accountId provider (some u) atSecs).usedBefore = none ∧
+      (limitReached accountId provider (some u) atSecs).scheduledResetAtSecs = none) :=
+  @VaporProofs.limitReached_window_precedence
+example : ∀ a b : SummaryKey, compareSummaryKey a b = .eq ↔ a = b :=
+  @VaporProofs.compareSummaryKey_eq_iff
+example : ∀ a b : SummaryKey, compareSummaryKey b a = (compareSummaryKey a b).swap :=
+  @VaporProofs.compareSummaryKey_swap
+example : ∀ {a b c : SummaryKey}, summaryKeyLt a b → summaryKeyLt b c → summaryKeyLt a c :=
+  @VaporProofs.summaryKeyLt_trans
+example : ∀ a : SummaryKey, ¬ summaryKeyLt a a :=
+  @VaporProofs.summaryKeyLt_irrefl
+example : ∀ (total count : Nat), 0 < count → total ≤ count * bpFull →
+    (total + count / 2) / count ≤ bpFull :=
+  @VaporProofs.roundedMean_le_full
+example : ∀ (xs : List BasisPoints), xs ≠ [] →
+    ((xs.map (·.val)).sum + xs.length / 2) / xs.length ≤ bpFull :=
+  @VaporProofs.roundedMean_list_le_full
+example : ∀ (marks : List HarnessQuotaMark) (r : HarnessQuotaSummary),
+    r ∈ summarize marks →
+    r.earlyResets ≤ r.resets ∧
+    r.claimedResets ≤ r.resets ∧
+    0 < r.resets + r.limitsReached ∧
+    (r.resets = 0 → r.lastResetAtSecs = none ∧ r.averageUsedBefore = none) ∧
+    (r.limitsReached = 0 → r.lastLimitAtSecs = none) ∧
+    (∀ avg, r.averageUsedBefore = some avg → avg.val ≤ bpFull) :=
+  @VaporProofs.summarize_row_invariants
+example : ∀ (marks : List HarnessQuotaMark),
+    (summarize marks).Pairwise (fun a b => summaryKeyLt (summaryKey a) (summaryKey b)) :=
+  @VaporProofs.summarize_strictly_sorted
+example : ∀ (marks : List HarnessQuotaMark),
+    totalSummaryResets (summarize marks) =
+      (marks.filter (fun m => m.kind == .Reset)).length ∧
+    totalSummaryEarlyResets (summarize marks) =
+      (marks.filter (fun m => m.kind == .Reset && m.earlyBySecs.isSome)).length ∧
+    totalSummaryClaimedResets (summarize marks) =
+      (marks.filter (fun m => m.kind == .Reset && m.cause == some .Claimed)).length ∧
+    totalSummaryLimits (summarize marks) =
+      (marks.filter (fun m => m.kind == .LimitReached)).length ∧
+    totalSummaryResets (summarize marks) + totalSummaryLimits (summarize marks) = marks.length :=
+  @VaporProofs.summarize_conserves_counts
+example : ∀ (marks extra : List HarnessQuotaMark),
+    totalSummaryResets (summarize marks) ≤ totalSummaryResets (summarize (marks ++ extra)) ∧
+    totalSummaryEarlyResets (summarize marks) ≤ totalSummaryEarlyResets (summarize (marks ++ extra)) ∧
+    totalSummaryClaimedResets (summarize marks) ≤ totalSummaryClaimedResets (summarize (marks ++ extra)) ∧
+    totalSummaryLimits (summarize marks) ≤ totalSummaryLimits (summarize (marks ++ extra)) :=
+  @VaporProofs.summarize_append_monotone
 
 end VaporProofs.Signatures

@@ -769,3 +769,6 @@ proptest! {
         }
     }
 }
+
+#[path = "pacing_tests.rs"]
+mod pacing;
