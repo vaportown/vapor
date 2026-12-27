@@ -154,6 +154,7 @@ pub(crate) fn reported(event: &PoolEvent) -> bool {
             | PoolEvent::HandoffCommitted(_)
             | PoolEvent::NativeSessionCopied(_)
             | PoolEvent::SwitchMissed(_)
+            | PoolEvent::SwitchAttemptRejected(_)
             | PoolEvent::ScreenRedrawn(_)
     )
 }
@@ -1682,6 +1683,65 @@ mod tests {
             assert_eq!(reports.send(&ep, &started("s1")).await, Sent::Accepted);
             assert_eq!(reports.send(&ep, &copied).await, expected);
             assert_eq!(lines(&seen).len(), sent, "{:?}", lines(&seen));
+            assert!(reports.told().await.is_empty());
+            assert!(screen.0.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rejected_switch_attempt_is_dropped_when_daemon_omits_its_type() {
+        let rejected = PoolEvent::SwitchAttemptRejected(vapor_proto::SwitchAttemptRejected {
+            session_id: SessionId("s1".into()),
+            swap_epoch: vapor_proto::SwapEpoch(0),
+            attempt: 1,
+            from_account: AccountId("claude:a".into()),
+            from_provider: ProviderKind::Claude,
+            account_id: AccountId("claude:b".into()),
+            provider: ProviderKind::Claude,
+            stage: vapor_proto::SwitchAttemptStage::Admission,
+            reason: vapor_proto::SwitchAttemptReason::DidNotStart,
+            question: None,
+            elapsed_ms: 420,
+            at_secs: 10,
+            same_conversation: Some(true),
+            opening_history: Some(false),
+            screen: Some(vapor_proto::SwitchScreenState::Unknown),
+            blocker: Some(vapor_proto::SwitchAttemptBlocker::NoOutput),
+            has_text: Some(false),
+            frame_complete: Some(true),
+            drawn_since_resize: Some(true),
+            exit_code: None,
+        });
+        for (listed, sent, expected) in [
+            (vec!["session.started"], 2, Sent::Unsupported),
+            (
+                vec!["session.started", "session.switch.attempt.rejected"],
+                3,
+                Sent::Accepted,
+            ),
+        ] {
+            let (ep, seen) = mock(Arc::new(move |seen: &Seen| {
+                if seen.line.starts_with("GET /v2/meta ") {
+                    let types: Vec<_> = listed.iter().map(|t| json!({"name": t})).collect();
+                    return (
+                        200,
+                        json!({"features": [{"name": "reports"}], "event_types": types}),
+                    );
+                }
+                (200, json!({"wrapper_token": "w-1"}))
+            }))
+            .await;
+            let screen = Screen::default();
+            let types_token = token_file("switch-attempt-types", "local-secret");
+            let reports = Reports::new(Some(types_token.path()), false, None, vec![])
+                .for_test(Duration::from_secs(5), Box::new(screen.clone()));
+            assert_eq!(reports.send(&ep, &started("s1")).await, Sent::Accepted);
+            assert_eq!(reports.send(&ep, &rejected).await, expected);
+            assert_eq!(lines(&seen).len(), sent, "{:?}", lines(&seen));
+            if expected == Sent::Accepted {
+                let last = seen.lock().unwrap().last().unwrap().body.clone();
+                assert_eq!(last["type"], "session.switch.attempt.rejected");
+            }
             assert!(reports.told().await.is_empty());
             assert!(screen.0.lock().unwrap().is_empty());
         }
