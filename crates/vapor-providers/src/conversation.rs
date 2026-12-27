@@ -71,10 +71,25 @@ pub fn pinned_conversation(
             regular(&path).then(|| space.to_owned())
         }
         ProviderKind::Codex => {
-            let path = session_conversation(provider, config_dir, cwd, SystemTime::UNIX_EPOCH)?;
-            let record = read_first_json_record(&path)?;
+            let mut files = Vec::new();
+            visit_changed(
+                &config_dir.join("sessions"),
+                MAX_WALK_DEPTH,
+                SystemTime::UNIX_EPOCH,
+                &mut |path| {
+                    if is_root_codex_rollout_for_cwd(&path, cwd) {
+                        files.push(path);
+                    }
+                },
+            );
+            let record = read_first_json_record(files.first()?)?;
             let id = primary_meta(&record)?.get("id")?.as_str()?;
-            vapor_proto::is_conversation_id(id).then(|| id.to_owned())
+            if !vapor_proto::is_conversation_id(id)
+                || files.len() > 1 && !crate::codex::same_history(config_dir, id, &files)
+            {
+                return None;
+            }
+            Some(id.to_owned())
         }
         ProviderKind::Antigravity => {
             let mut found = None;
@@ -276,6 +291,35 @@ mod tests {
         assert_eq!(find(Codex).as_deref(), Some(id));
         rollout("two.jsonl", "/work", "cli");
         assert_eq!(find(Codex), None);
+    }
+
+    // [sessions.reopen]
+    #[test]
+    fn a_pinned_codex_rewind_needs_one_linked_history() {
+        let tmp = tempfile::tempdir().unwrap();
+        let id = "00000000-0000-4000-8000-000000000001";
+        let part = "00000000-0000-4000-8000-000000000002";
+        let find = || pinned_conversation(ProviderKind::Codex, tmp.path(), "/work", part);
+        let sessions = tmp.path().join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        let file = |tail: &str| sessions.join(format!("rollout-2026-12-22T11-00-00-{tail}.jsonl"));
+        let mut meta = serde_json::json!({"type":"session_meta","payload":{"id":id,"cwd":"/work","source":"cli"}});
+        fs::write(file(id), meta.to_string()).unwrap();
+        let next = file(&format!("{id}_{part}"));
+        fs::write(&next, meta.to_string()).unwrap();
+        assert_eq!(find(), None, "a second unlinked file is ambiguous");
+        meta["payload"]["history_base"] =
+            serde_json::json!({"thread_id":id,"end_byte_offset":meta.to_string().len()});
+        fs::write(&next, meta.to_string()).unwrap();
+        assert_eq!(find().as_deref(), Some(id));
+        fs::create_dir(sessions.join("copy")).unwrap();
+        let duplicate = sessions.join("copy").join(next.file_name().unwrap());
+        fs::write(&duplicate, meta.to_string()).unwrap();
+        assert_eq!(find(), None, "two copies of the continuation");
+        fs::remove_file(duplicate).unwrap();
+        meta["payload"]["id"] = part.into();
+        fs::write(file(part), meta.to_string()).unwrap();
+        assert_eq!(find(), None, "two different conversations");
     }
 
     #[test]

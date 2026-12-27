@@ -448,7 +448,10 @@ where
 }
 
 fn client(provider: ProviderKind, extra_args: Vec<String>) -> Command {
-    if crate::rex::typed::asks_the_client(&extra_args) && !connection_session::named(&extra_args) {
+    let named = connection_session::named(&extra_args);
+    if named && asks_for_help(&extra_args) {
+        Command::Connections(vec!["--help".to_owned()])
+    } else if !named && crate::rex::typed::asks_the_client(&extra_args) {
         Command::AskClient {
             provider,
             extra_args,
@@ -1657,7 +1660,7 @@ https://vapor.town/docs/grid#host
         Command::RexRestore(id) => {
             let home =
                 vapor_os::paths::local_client_home().ok_or("Cannot find the local home folder.")?;
-            connection_session::check_unbound(&home, &[])?;
+            connection_session::check_unbound(&home, None, &[])?;
             let restore = crate::rex::recovery::prepare(&id).await?;
             run_session_command(
                 restore.provider,
@@ -2424,7 +2427,7 @@ async fn run_provider(
         if task.uses_connection() {
             return Err("Open this connection from the Vapor screen.".into());
         }
-        connection_session::check_unbound(&home, &extra_args)?;
+        connection_session::check_unbound(&home, Some(provider), &extra_args)?;
         recoverable = !task.facets.contains_key("vapor.trigger");
         mission = follow_record(&mut config, &task);
         kept = crate::rex::recovery::kept_options(&task);
@@ -3347,6 +3350,29 @@ fn format_claim_reset_status(status: ClaimResetStatus) -> &'static str {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    // [sessions.by-hand]
+    #[test]
+    fn help_for_a_named_connection_never_enters_the_subscription_launcher() {
+        for client in ["codex", "claude", "agy"] {
+            for flag in ["--help", "-h"] {
+                for args in [
+                    vec_s(&[client, "--connection", "work", flag]),
+                    vec_s(&[client, flag, "--connection=work"]),
+                ] {
+                    let parsed = parse_args(args.clone());
+                    assert!(only_a_text(&args, &parsed));
+                    assert_eq!(parsed.unwrap(), Command::Connections(vec_s(&["--help"])));
+                }
+                assert!(matches!(
+                    parse_args(vec_s(&[client, flag])),
+                    Ok(Command::AskClient { .. })
+                ));
+            }
+            let args = vec_s(&[client, "--connection=work", "--", "--help"]);
+            assert!(!only_a_text(&args, &parse_args(args.clone())));
+        }
+    }
 
     #[test]
     fn unavailable_commands_point_to_the_command_list() {

@@ -80,6 +80,17 @@ pub fn project_id<'a>(projects: &'a Projects, cwd: &Path) -> Result<Option<&'a s
         return Ok(None);
     }
     let folder = resolve(cwd)?;
+    // A declared mount can appear as a link after discovery. Follow aliases
+    // into a project, but never follow a replacement for the binding itself.
+    if cwd != folder
+        && let Some(root) = std::path::absolute(cwd)
+            .map_err(|_| FOLDER)?
+            .ancestors()
+            .find(|root| projects.contains_key(*root))
+        && resolve(root)? != root
+    {
+        return Err(FOLDER.into());
+    }
     Ok(folder
         .ancestors()
         .find_map(|p| projects.get(p).map(String::as_str)))
@@ -129,6 +140,30 @@ fn resolve(folder: &Path) -> Result<PathBuf, String> {
         return Err(FOLDER.into());
     }
     Ok(path)
+}
+
+/// An administrator can bind a mount or another user's folder by name.
+/// Check the deepest visible ancestor so a missing suffix cannot hide a link.
+fn managed_folder(path: &Path) -> bool {
+    let unavailable = |e: &io::Error| {
+        matches!(
+            e.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+        )
+    };
+    for folder in path.ancestors() {
+        match folder.symlink_metadata() {
+            Ok(info) if info.is_dir() => {}
+            Err(e) if unavailable(&e) => continue,
+            _ => return false,
+        }
+        match folder.canonicalize() {
+            Ok(actual) => return actual == folder,
+            Err(e) if unavailable(&e) => continue,
+            Err(_) => return false,
+        }
+    }
+    false
 }
 
 fn bound_folder(projects: &[Project], folder: &Path) -> Option<usize> {
@@ -253,43 +288,61 @@ impl Config {
                 revision: revision(connection, managed)?,
             });
         }
+        let project_error = |message: &str| {
+            if managed {
+                "Vapor couldn't verify a managed project binding. Ask your administrator to check the paths, connections, and revisions in /etc/vapor/connections.json.".to_owned()
+            } else {
+                message.to_owned()
+            }
+        };
         let mut projects = Projects::new();
         for record in &self.projects {
             let path = &record.path;
             if !path.is_absolute()
                 || path.parent().is_none()
-                || path
-                    .to_str()
-                    .is_none_or(|s| s.chars().any(char::is_control))
+                || path.to_str().is_none_or(|s| {
+                    s.chars().any(char::is_control)
+                        || managed
+                            && s.split('/')
+                                .skip(1)
+                                .any(|part| matches!(part, "" | "." | ".."))
+                })
                 || projects
                     .insert(path.clone(), record.connection.clone())
                     .is_some()
             {
-                return Err(
-                    "Use one binding per absolute project folder in connections.json.".into(),
-                );
+                return Err(project_error(
+                    "Use one binding per absolute project folder in connections.json.",
+                ));
             }
             // Unbinding must work after a folder moves or a declaration changes.
             if unbinding {
                 continue;
             }
-            if resolve(path).as_ref() != Ok(path)
-                || record.folder_key.as_ref().map_or(!managed, |key| {
-                    crate::trail::profile_key(path).as_ref() != Some(key)
-                })
-            {
-                return Err("A bound folder moved or can't be verified. Restore it or run `vapor connections unbind DIR`.".into());
+            let verified = match &record.folder_key {
+                Some(key) => {
+                    resolve(path).as_ref() == Ok(path)
+                        && crate::trail::profile_key(path).as_ref() == Some(key)
+                }
+                None => managed && managed_folder(path),
+            };
+            if !verified {
+                return Err(project_error(
+                    "A bound folder moved or can't be verified. Restore it or run `vapor connections unbind DIR`.",
+                ));
             }
             let selected = connections
                 .iter()
                 .find(|b| b.connection.id == record.connection)
-                .ok_or(UNKNOWN)?;
+                .ok_or_else(|| project_error(UNKNOWN))?;
             if record
                 .revision
                 .as_ref()
                 .map_or(!managed, |rev| *rev != selected.revision)
             {
-                return Err("A bound connection changed. Run `vapor connections unbind DIR`, review the connection, and bind the folder again.".into());
+                return Err(project_error(
+                    "A bound connection changed. Run `vapor connections unbind DIR`, review the connection, and bind the folder again.",
+                ));
             }
         }
         Ok(Catalog {

@@ -167,6 +167,109 @@ fn managed_policy_replaces_all_personal_choices_and_can_interrupt_a_pending_edit
     assert!(effective(home, Some(managed())).is_ok());
 }
 
+fn managed_projects(paths: &[(&Path, &str)]) -> Config {
+    Config {
+        version: 1,
+        connections: vec![codex("office"), codex("remote")],
+        projects: paths
+            .iter()
+            .map(|&(path, connection)| Project {
+                path: path.into(),
+                connection: connection.into(),
+                revision: None,
+                folder_key: None,
+            })
+            .collect(),
+    }
+}
+
+// [prompt.choice]
+#[test]
+fn an_offline_managed_mount_keeps_its_binding_and_other_projects_work() {
+    let temp = tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let mount = home.join("mount/remote");
+    let office = home.join("office");
+    let local = home.join("personal");
+    fs::create_dir(&office).unwrap();
+    fs::create_dir(&local).unwrap();
+    let read = || {
+        let config = managed_projects(&[(&mount, "remote"), (&office, "office")]);
+        effective(&home, Some(config)).unwrap()
+    };
+    let offline = read();
+    assert_eq!(offline.connections.len(), 2);
+    assert_eq!(offline.projects[&mount], "remote");
+    assert_eq!(
+        project_id(&offline.projects, &office).unwrap(),
+        Some("office")
+    );
+    assert!(read().select(&office, Codex, Some("remote")).is_err());
+    assert!(read().select(&local, Codex, None).unwrap().is_none());
+    assert!(read().select(&mount, Codex, None).is_err());
+
+    let child = mount.join("src");
+    fs::create_dir_all(&child).unwrap();
+    let alias = home.join("shortcut");
+    private_file::link(&child, &alias).unwrap();
+    assert_eq!(
+        project_id(&offline.projects, &alias).unwrap(),
+        Some("remote")
+    );
+    for path in [&mount, &child, &alias] {
+        let bound = read().select(path, Codex, None).unwrap().unwrap();
+        assert_eq!(bound.connection.id, "remote");
+        assert!(read().select(path, Codex, Some("office")).is_err());
+    }
+
+    // A redirect created after the catalog was read cannot turn a bound
+    // project into an ordinary launch in the target folder.
+    fs::rename(&mount, home.join("original")).unwrap();
+    private_file::link(&local, &mount).unwrap();
+    assert!(offline.select(&mount, Codex, None).is_err());
+}
+
+// [prompt.choice]
+#[test]
+fn managed_paths_must_be_canonical_and_pins_must_match_even_offline() {
+    let temp = tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let missing = home.join("missing");
+    let file = home.join("file");
+    fs::write(&file, "").unwrap();
+    let alias = home.join("alias");
+    let dangling = home.join("dangling");
+    private_file::link(&home, &alias).unwrap();
+    private_file::link(&missing, &dangling).unwrap();
+    let refused = |config| {
+        let why = effective(&home, Some(config)).err().unwrap();
+        assert!(
+            why.contains("administrator") && !why.contains("unbind"),
+            "{why}"
+        );
+    };
+    for path in [
+        PathBuf::from("relative"),
+        home.join("missing/../other"),
+        home.join("missing/./other"),
+        home.join("missing//other"),
+        home.join("missing/"),
+        file,
+        alias.join("missing"),
+        alias,
+        dangling,
+    ] {
+        refused(managed_projects(&[(&path, "office")]));
+    }
+    let mut pinned = managed_projects(&[(&missing, "office")]);
+    pinned.projects[0].folder_key = crate::trail::profile_key(&home);
+    refused(pinned);
+    let mut changed = managed_projects(&[(&missing, "office")]);
+    changed.projects[0].revision = Some("changed".into());
+    refused(changed);
+    refused(managed_projects(&[(&missing, "unknown")]));
+}
+
 // [prompt.choice]
 #[test]
 fn the_closest_physical_folder_wins_and_never_permits_a_different_client_or_id() {

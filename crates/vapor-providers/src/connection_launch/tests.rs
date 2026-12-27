@@ -78,6 +78,7 @@ fn codex_uses_the_selected_responses_endpoint_on_start_and_resume() {
                 .collect::<Vec<_>>()
                 .join("\n");
             let config = toml_edit::Document::parse(&settings).unwrap();
+            assert_eq!(config["approvals_reviewer"].as_str(), Some("user"));
             assert_eq!(config["model_provider"].as_str(), Some(name));
             let provider = &config["model_providers"][name];
             assert_eq!(provider["base_url"].as_str(), Some(endpoint));

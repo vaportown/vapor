@@ -81,13 +81,23 @@ fn directory() -> Result<PathBuf, String> {
     std::env::current_dir().map_err(|e| format!("Vapor couldn't open this folder. {e}"))
 }
 
-pub(super) fn check_unbound(home: &Path, args: &[String]) -> Result<(), String> {
-    check_folders(&connections::read(home)?.projects, &directory()?, args)
+pub(super) fn check_unbound(
+    home: &Path,
+    provider: Option<ProviderKind>,
+    args: &[String],
+) -> Result<(), String> {
+    check_folders(
+        &connections::read(home)?.projects,
+        &directory()?,
+        provider,
+        args,
+    )
 }
 
 fn check_folders(
     projects: &connections::Projects,
     cwd: &Path,
+    provider: Option<ProviderKind>,
     args: &[String],
 ) -> Result<(), String> {
     if projects.is_empty() {
@@ -108,8 +118,16 @@ fn check_folders(
     let mut words = args
         .iter()
         .map(String::as_str)
-        .take_while(|word| *word != "--");
+        .take_while(|word| *word != "--")
+        .peekable();
     while let Some(word) = words.next() {
+        // Claude parses --add-dir as a list up to the next option.
+        if provider == Some(ProviderKind::Claude) && word == "--add-dir" {
+            while let Some(dir) = words.next_if(|dir| !dir.starts_with('-')) {
+                check(&cwd.join(dir))?;
+            }
+            continue;
+        }
         let folder = match word {
             "-C" | "--cd" | "--cwd" | "--add-dir" | "--workspace" => words.next(),
             _ => word
@@ -141,7 +159,9 @@ pub(super) async fn by_hand(
             .map(|_| Err("A saved session already has a destination. Omit --connection.".into()));
     }
     let Some(home) = vapor_os::paths::local_client_home().filter(|p| p.is_absolute()) else {
-        return id.map(|_| Err("Set HOME to an absolute path to use connections.".into()));
+        return Some(Err(
+            "Set HOME to an absolute path to check the connections for this folder.".into(),
+        ));
     };
     let cwd = match directory() {
         Ok(path) => path,
@@ -149,7 +169,7 @@ pub(super) async fn by_hand(
     };
     let selected = connections::read(&home).and_then(|catalog| {
         if id.is_none() && connections::project_id(&catalog.projects, &cwd)?.is_none() {
-            check_folders(&catalog.projects, &cwd, &args)?;
+            check_folders(&catalog.projects, &cwd, Some(provider), &args)?;
             return Ok(None);
         }
         catalog.select(&cwd, provider, id.as_deref())
@@ -524,7 +544,8 @@ mod tests {
         let folder = cwd.join("company");
         fs::create_dir_all(folder.join("service")).unwrap();
         let projects = [(folder.clone(), "team".to_string())].into();
-        let check = |args: &[&str]| check_folders(&projects, &cwd, &words(args));
+        let check =
+            |args: &[&str]| check_folders(&projects, &cwd, Some(ProviderKind::Codex), &words(args));
         for args in [
             &["--cd", "company"][..],
             &["--cd=company/service"],
@@ -535,10 +556,17 @@ mod tests {
         ] {
             assert!(check(args).is_err(), "{args:?}");
         }
+        let claude = |args: &[&str]| {
+            check_folders(&projects, &cwd, Some(ProviderKind::Claude), &words(args))
+        };
+        assert!(claude(&["--add-dir", ".", "company/service"]).is_err());
+        assert!(claude(&["--add-dir", ".", "--add-dir", "company"]).is_err());
+        assert!(claude(&["--add-dir", ".", "--", "company"]).is_ok());
+        assert!(check(&["--add-dir", ".", "quoted prompt"]).is_ok());
         assert!(check(&["--", "--cd=company"]).is_ok());
         assert!(check(&["--cd", "."]).is_ok());
         // A checkpoint for the same folder predating the binding is no grant either.
-        assert!(check_folders(&projects, &folder, &[]).is_err());
+        assert!(check_folders(&projects, &folder, None, &[]).is_err());
     }
 
     // [sessions.reopen]

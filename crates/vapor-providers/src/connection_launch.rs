@@ -250,6 +250,7 @@ fn codex(
     cmd.env("CODEX_HOME", profile)
         .args(["--no-daemon", "--strict-config"])
         .args(crate::codex::NO_UPDATE_QUESTION)
+        .args(["-c", crate::mode::PERSON])
         .args(["-c", r#"cli_auth_credentials_store="file""#])
         .args([
             "-c",

@@ -766,6 +766,22 @@ mod unix_e2e {
                 assert!(!output.contains("inert-test-value"));
                 (code, output)
             };
+            if client == "codex" {
+                let no_home = std::process::Command::new(vapor)
+                    .current_dir(&*home)
+                    .env_clear()
+                    .env("DO_NOT_TRACK", "1")
+                    .env("PATH", &path)
+                    .env(
+                        "VAPOR_DAEMON_URL",
+                        format!("unix://{}/absent.sock", home.display()),
+                    )
+                    .args(["codex", "--here"])
+                    .output()
+                    .unwrap();
+                assert!(!no_home.status.success());
+                assert!(String::from_utf8_lossy(&no_home.stderr).contains("HOME"));
+            }
             let starts = home.join("starts");
             assert_ne!(run(false, &["--connection", "team"]).0, 0);
             assert_ne!(run(true, &["--connection=team", "--profile=other"]).0, 0);
