@@ -2704,7 +2704,10 @@ fn the_models_to_choose_from_start_at_the_first_one() {
     screen.input(Input::Tap { col: 4, row }, 3_000);
     let after = text(&mut screen);
     let mut rows = after.lines().filter(|row| !row.trim().is_empty());
+    assert_eq!(screen.scroll.offset, 0, "{after}");
     assert!(rows.any(|row| row.contains("MODELS")), "{after}");
+    let hint = rows.next().unwrap();
+    assert!(hint.contains("vapor connections add"), "{after}");
     let first = rows.next().unwrap();
     assert!(
         first.contains("Claude") && first.contains("Fable"),
@@ -3894,6 +3897,8 @@ fn a_short_picker_keeps_the_destination_the_cost_warning_and_the_way_back_in_vie
             }
             press(&mut screen, Code::Down, 3_000);
             let chosen = text(&mut screen);
+            let client = if cols == 40 { "Cdx" } else { "Codex" };
+            assert!(chosen.lines().next().unwrap().contains(client), "{chosen}");
             for words in [
                 "payments", "Payments", "Pinned", "start", "keep", "Esc undo",
             ] {

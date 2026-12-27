@@ -69,7 +69,7 @@ Choose Codex, name the connection `work`, and enter a model ID your provider off
 
 | What you want | What to do |
 | --- | --- |
-| Check the folder without starting anything | Run `vapor connections here`. |
+| Check the folder without starting anything | Run `vapor connections here`. If help omits `here`, use `vapor connections list` to see folder rules. |
 | Start Codex with your login | Run `vapor codex` in a folder without a required connection. |
 | Start one session on the work API | Run `vapor codex --connection work` in a terminal that has the variable. Your provider may charge for usage. |
 | Require work for a project | Run `vapor connections bind work` there. Then `vapor codex` uses work there and below it. Run `vapor connections unbind` in the same folder to remove that rule. |

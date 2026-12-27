@@ -51,7 +51,7 @@ USAGE:
       --no-auto-followup or VAPOR_AUTO_FOLLOWUP=0.
       Use --no-primer or VAPOR_PRIMER=0 to omit the note pointing to `vapor guide`.
   vapor connections [here | list | show <name>] [--json]
-  vapor connections add                   Set up an API or cloud account
+  vapor connections add                   Set up an API or cloud connection
   vapor connections add <name> --source <source> --payer <label> --model <id> [options]
   vapor connections bind <name> [folder] | unbind [folder] | remove <name>
   vapor codex --connection <name> [prompt]

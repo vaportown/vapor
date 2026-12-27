@@ -216,9 +216,12 @@ fn who_starts(pick: &Pick, home: &Home, cx: &Cx) -> Vec<Token> {
 pub(crate) fn head(pick: &Pick, home: &Home, cx: &Cx) -> Head {
     let choice = pick.choice(home);
     if let Some(c) = picker::selected(&choice, home) {
+        let client = Client::for_connection(c);
         return Head::of(Which::Prompt)
             .left(vec![
-                Token::new(Tone::Title, Client::for_connection(c).name()).or(10, ""),
+                Token::new(Tone::Title, client.name())
+                    .or(5, crate::tiles::brief(client))
+                    .or(10, ""),
                 Token::title(Tone::Changed, &c.id, c.id.width().min(12)),
                 Token::title(Tone::Title, &c.model, c.model.width().min(9)),
             ])

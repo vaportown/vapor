@@ -738,7 +738,11 @@ mod tests {
         fn claude(home: &Home, target: Family) -> String {
             let pick = Pick::default().with(Target::Model(target));
             let lines = Chooser::open(&pick, home).lines(&pick, home, &CX, true);
-            Line::new("", lines[1].right.clone()).text()
+            let row = lines
+                .into_iter()
+                .find(|line| line.key == Client::Claude.name())
+                .expect("Claude has a row");
+            Line::new("", row.right).text()
         }
         let mut home = sample();
         assert!(claude(&home, Family::Sol).starts_with("cla 62%"));

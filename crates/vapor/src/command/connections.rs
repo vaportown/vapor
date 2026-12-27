@@ -15,7 +15,7 @@ use vapor_providers::connections::{self, Catalog, Edit};
 
 mod setup;
 
-const HELP: &str = r#"Use an API or cloud account with Codex, Claude Code, or Antigravity.
+const HELP: &str = r#"Use an API key or cloud profile with Codex, Claude Code, or Antigravity.
 
   vapor connections here         Check what this folder requires
   vapor connections list         See saved connections
