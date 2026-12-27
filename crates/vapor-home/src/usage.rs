@@ -20,7 +20,7 @@ use crate::curve;
 use crate::fit::{self, Token};
 use crate::forecast::{self, Lasts, until, when};
 use crate::layout::is_blank;
-use crate::picker::Hit;
+use crate::picker::{self, Hit};
 use crate::run::Event;
 use crate::settings::{self, Chosen, Item, List};
 use crate::tiles;
@@ -1354,6 +1354,9 @@ impl Usage {
         if let Some(line) = lines.iter_mut().find(|line| !is_blank(line)) {
             line.marked = cx.focused && self.at == Row::Last;
         }
+        if self.step == Some(Step::Add) {
+            lines.extend(picker::setup_help(cx.width));
+        }
         lines
     }
 
@@ -1361,7 +1364,7 @@ impl Usage {
     fn list(&self, home: &Home) -> List {
         let none = Chosen::default();
         let saved = self.saved.as_ref().map_or(&none, |(_, saved)| saved);
-        List::of(&settings::ALL, &home.settings, saved)
+        List::for_home(&settings::ALL, home, saved)
     }
 
     /// The highlighted item. One that went away leaves the highlight to the first.
@@ -1479,7 +1482,10 @@ impl Part for Usage {
             return Some(head.left(vec![now]).tap("close"));
         }
         if home.usage.outlook == Outlook::NotSetUp {
-            return None;
+            return picker::has_connections(home).then(|| {
+                let none = Token::new(Tone::Dim, "No subscription logins").or(10, "No logins");
+                Head::of(Which::Usage).right(vec![none])
+            });
         }
         let mut head = Head::of(Which::Usage).right(head::clients(&home.usage, cx));
         if !home.views.is_empty() {
@@ -1549,7 +1555,13 @@ impl Part for Usage {
         }
         let usage = &home.usage;
         if usage.outlook == Outlook::NotSetUp {
-            return Vec::new();
+            // A connection needs no subscription. Adding one and changing settings
+            // must remain available even when there are no usage meters.
+            return if picker::has_connections(home) {
+                self.last_rows(home, cx)
+            } else {
+                Vec::new()
+            };
         }
         let wide = cx.width >= WIDE;
         let width = if wide { TABLE } else { cx.width };
@@ -1782,7 +1794,8 @@ impl Part for Usage {
         self.find(home, cx);
         self.saved.take_if(|(was, _)| *was != home.settings);
         // The last login went away, or an earlier daemon answers.
-        let gone = home.usage.outlook == Outlook::NotSetUp || home.settings.rows.is_empty();
+        let gone = home.settings.rows.is_empty()
+            || home.usage.outlook == Outlook::NotSetUp && !picker::has_connections(home);
         if gone && self.step == Some(Step::Settings) {
             self.close();
         }

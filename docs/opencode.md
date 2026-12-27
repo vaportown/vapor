@@ -6,6 +6,8 @@ From your project folder, check the OpenCode installation and saved OpenRouter s
 vapor opencode status --json
 ```
 
+For a Codex, Claude Code, or Antigravity API key, [add a connection](connections.md). OpenCode has its own setup. If a folder requires a connection, choose another folder for OpenCode.
+
 Run `vapor opencode` in your own terminal. If that isn't a Rex pane, a new tab in Rex opens for it. Type `l` for local Ollama or `o` for paid OpenRouter. Press Enter at the source prompt to cancel. OpenCode runs outside the subscription pool. Vapor applies your `approve-permissions`, `continue-turns`, and weekly allowance settings. Pass `--no-auto-approve`, `--approvals review|off`, or `--no-auto-continue` to restrict a session.
 
 After setup, run `vapor` and press Tab at the prompt to see the OpenCode row. Choose the model marked `local` for Ollama, a suggested OpenRouter model marked `$`, or **Search OpenRouter**.

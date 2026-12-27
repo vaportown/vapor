@@ -106,7 +106,7 @@ fn check_folders(
     let check = |folder: &Path| {
         if connections::project_id(projects, folder)?.is_some() {
             return Err(
-                "This folder has a connection. Start a session there with that connection."
+                "A folder requires a connection. Run `vapor connections here` in that folder to see which client to use."
                     .to_owned(),
             );
         }

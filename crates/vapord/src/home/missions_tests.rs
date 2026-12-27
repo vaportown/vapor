@@ -1796,6 +1796,77 @@ async fn an_agent_edit_waits_for_the_person_and_applies_only_once() {
     assert_eq!(read(), after);
 }
 
+// [missions.chat] Review the stop policy before the brief and approve both together.
+#[tokio::test]
+async fn an_agent_needs_approval_to_keep_a_mission_going_with_a_new_brief() {
+    use super::super::needs;
+    use vapor_proto::home::Given;
+    use vapor_proto::missions::AutoStop;
+
+    let (_home, state) = state();
+    let create = Request::Create {
+        brief: "Check the examples once.".into(),
+        folder: folder(&state),
+        key: None,
+        auto_stop: Some(StopPolicy {
+            max_checks: Some(2),
+            until: None,
+        }),
+    };
+    let Said::Mission { mission } = ask(&state, "person", &create).await else {
+        panic!("expected mission creation");
+    };
+    let id = &mission.mission.id;
+    let (source, agent) = session(&state, "outside", None).await;
+    let (_, chat) = session(&state, "chat", Some((id, Role::Chat))).await;
+    let (_, worker) = session(&state, "worker", Some((id, Role::Worker))).await;
+    let db = state.vapor_store().unwrap();
+    let before = db.mission_record(id).unwrap().unwrap();
+    let brief = "Check the examples after each release.";
+    let request = Request::Edit {
+        mission: Some(id.clone()),
+        edit: Edit {
+            auto_stop: Some(AutoStop::Off),
+            brief: Some(brief.into()),
+            ..Edit::default()
+        },
+    };
+    for caller in [&chat, &worker] {
+        assert!(refused(&ask(&state, caller, &request).await));
+    }
+    assert!(needs::read(&state).is_empty());
+    let Said::Proposed { notification, .. } = ask(&state, &agent, &request).await else {
+        panic!("expected a mission edit for review");
+    };
+    assert_eq!(db.mission_record(id).unwrap().unwrap(), before);
+    let pending = needs::read(&state);
+    assert_eq!(pending.len(), 1);
+    let n = &pending[0];
+    assert_eq!(n.id, notification);
+    assert!(n.text.find("Auto-stop").unwrap() < n.text.find("Brief").unwrap());
+    assert!(n.text.contains(brief));
+    needs::answer(
+        &state,
+        n.id.clone(),
+        n.seen.clone(),
+        Given::One("allow_once".into()),
+    )
+    .await
+    .unwrap();
+    let after = db.mission_record(id).unwrap().unwrap();
+    assert_eq!(after.auto_stop, None);
+    assert_eq!(after.brief, brief);
+    let entries = log(&state, id);
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.author == Author::Agent(source.clone()) && e.text == brief)
+    );
+    assert!(entries.iter().any(|e| e.author == Author::Person
+        && e.session.as_deref() == Some(source.as_str())
+        && AutoStop::is_logged(&e.text)));
+}
+
 // [missions.chat] The removed lines also go into the review.
 #[tokio::test]
 async fn review_keeps_sensitive_lines_out_of_needs_you() {

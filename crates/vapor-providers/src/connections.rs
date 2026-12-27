@@ -76,6 +76,14 @@ fn effective(home: &Path, system: Option<Config>) -> Result<Catalog, String> {
 }
 
 pub fn project_id<'a>(projects: &'a Projects, cwd: &Path) -> Result<Option<&'a str>, String> {
+    Ok(project_binding(projects, cwd)?.map(|(_, id)| id))
+}
+
+/// Inspection and launch must agree even when a project is reached through a link.
+pub fn project_binding<'a>(
+    projects: &'a Projects,
+    cwd: &Path,
+) -> Result<Option<(&'a Path, &'a str)>, String> {
     if projects.is_empty() {
         return Ok(None);
     }
@@ -91,9 +99,11 @@ pub fn project_id<'a>(projects: &'a Projects, cwd: &Path) -> Result<Option<&'a s
     {
         return Err(FOLDER.into());
     }
-    Ok(folder
-        .ancestors()
-        .find_map(|p| projects.get(p).map(String::as_str)))
+    Ok(folder.ancestors().find_map(|p| {
+        projects
+            .get_key_value(p)
+            .map(|(path, id)| (path.as_path(), id.as_str()))
+    }))
 }
 
 /// Only a missing selection outside a bound project leaves subscription routing open.
@@ -117,7 +127,7 @@ impl Catalog {
         if let (Some(requested), Some(required)) = (id, project)
             && requested != required
         {
-            return Err("This folder requires a different connection. Run `vapor connections list` to check its binding.".into());
+            return Err("This folder requires a different connection. Run `vapor connections here` to see what to start.".into());
         }
         let Some(id) = project.or(id) else {
             return Ok(None);
@@ -128,6 +138,9 @@ impl Catalog {
             .find(|b| b.connection.id == id)
             .ok_or(UNKNOWN)?;
         if selected.connection.source.provider() != provider {
+            if project.is_some() {
+                return Err("This folder requires another client. Run `vapor connections here` to see what to start.".into());
+            }
             return Err("This connection uses a different client. Run `vapor connections list` to see which client to use.".into());
         }
         Ok(Some(selected))
@@ -465,7 +478,7 @@ fn edit_with(
         }
         Edit::Unbind(path) => {
             let index = bound_folder(&config.projects, &path)
-                .ok_or("This folder has no direct binding. Run `vapor connections list` to find its bound parent.")?;
+                .ok_or("This folder has no direct binding. Run `vapor connections here` in that folder to check its parents.")?;
             config.projects.remove(index);
             None
         }
