@@ -132,6 +132,7 @@ const SETTING_NAMES: &[&str] = &[
     "renew-sign-ins",
     "focus-needs",
     "shepherd",
+    "question-hints",
 ];
 
 pub(super) fn switches() -> &'static [&'static str] {
