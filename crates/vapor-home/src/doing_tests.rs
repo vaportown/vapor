@@ -107,9 +107,12 @@ fn a_change_of_the_session_itself_stands_alone_in_every_state() {
         SessionState::Done,
     ];
     for (change, words) in [
+        (Changing::Switching, vapor_proto::SWITCHING_LOGIN),
         (Changing::Compacting, "Compacting its conversation"),
         (Changing::Login("claude-b".into()), "Moving to Claude clb"),
+        (Changing::Login("codex-a".into()), "Moving to Codex coa"),
         (Changing::Login("gone".into()), "Moving to another login"),
+        (Changing::Reopening, "Reopening"),
     ] {
         home.live = vec![Now {
             id: session.id.clone(),
@@ -121,11 +124,14 @@ fn a_change_of_the_session_itself_stands_alone_in_every_state() {
         }];
         for state in states {
             session.state = state;
-            assert_eq!(
-                line(&session, home.live(&session.id), &home, &cx(60), 60).text(),
-                words
-            );
-            assert_eq!(above(&session, &home, 60).unwrap().text(), words);
+            for width in [38, 40, 58, 60, 78, 80] {
+                let row = line(&session, home.live(&session.id), &home, &cx(width), width);
+                assert_eq!(row.text(), words, "{state:?} at {width}");
+                assert!(row.text().width() <= usize::from(width));
+                let tile_row = above(&session, &home, width).unwrap();
+                assert_eq!(tile_row.text(), words, "{state:?} at {width}");
+                assert!(tile_row.text().width() <= usize::from(width));
+            }
         }
     }
 }
@@ -135,6 +141,11 @@ fn a_change_of_the_session_itself_stands_alone_in_every_state() {
 fn a_session_that_works_always_has_something_to_say() {
     // An earlier daemon never sends what goes on.
     assert!(shown(Vec::new(), 60).contains("fix-upload-lock"));
+    let home = sample::busy();
+    let mut session = home.sessions[0].clone();
+    session.branch = Some("feature/restore-last-session-from-history".into());
+    let row = line(&session, &[], &home, &cx(22), 22).text();
+    assert!(row.starts_with("feature/") && row.ends_with('…'), "{row:?}");
 }
 
 #[test]
@@ -146,8 +157,8 @@ fn a_tile_has_what_goes_on_above_the_summary_and_not_in_it() {
     };
     let works = "flaky-upload 4/8 · Editing upload_test.rs  3 bg";
     assert_eq!(above("s0").as_deref(), Some(works));
-    // Nobody knows yet what it does.
-    assert_eq!(above("s9").as_deref(), Some("/src/api · main"));
+    // The badge and the last row carry the project and branch.
+    assert_eq!(above("s9"), None);
     // The pull request of a finished session went on without it.
     assert_eq!(above("s5").as_deref(), Some("PR #402 merged"));
     assert_eq!(above("s6"), None);

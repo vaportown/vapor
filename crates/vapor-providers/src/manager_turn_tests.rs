@@ -230,6 +230,7 @@ impl Bench {
             turn_end: None,
             uses_current_settings: false,
             ultra: false,
+            repository: None,
             branch: None,
         }];
         let logins = [Login {
@@ -268,6 +269,7 @@ impl Bench {
             open: &open,
             chapters: &[],
             places: &places,
+            work: &[],
             repository: "On branch main.",
             missions: &missions,
             sessions: &sessions,
@@ -1171,4 +1173,34 @@ fn mission_turn_includes_field_blocker_and_recovery() {
     assert!(prompt.contains("Missing replay."));
     assert!(prompt.contains("outside a session"));
     assert!(!prompt.contains(&"a".repeat(64)));
+}
+// [work.request]
+#[test]
+fn only_this_missions_oldest_unfinished_requests_reach_the_manager() {
+    use vapor_proto::work::{Card, Subject};
+    let bench = Bench::new();
+    let dir = test_dir();
+    let mut cards: Vec<_> = (1..=6)
+        .map(|id| Card {
+            id,
+            owner: Subject::Mission(bench.mission.id.clone()),
+            title: format!("Upload {id}"),
+            status: "Check the lost reply".into(),
+            next: "Inspect DB_PASSWORD=hunter2.".into(),
+        })
+        .collect();
+    cards[0].owner = Subject::Session(bench.mission.id.clone());
+    assert!(!bench.prompt().contains("Open work for this mission"));
+    let prompt = bench.with(|facts| {
+        Facts {
+            work: &cards,
+            ..*facts
+        }
+        .write(&dir)
+        .unwrap()
+    });
+    assert!(prompt.contains("Upload 2") && prompt.contains("Upload 5"));
+    assert!(prompt.contains("1 more. Ask a worker") && prompt.contains("Check the lost reply"));
+    assert!(!prompt.contains("hunter2"));
+    assert!(!prompt.contains("Upload 1") && !prompt.contains("Upload 6"));
 }

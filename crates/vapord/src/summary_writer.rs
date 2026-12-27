@@ -552,7 +552,6 @@ async fn headroom(
         fuel,
         account.provider,
         &route.model,
-        crate::trail::pricing::Catalog::for_binary(&path),
     )
     .await?;
     let now = DaemonState::now_secs();
@@ -1089,7 +1088,13 @@ impl Job<'_> {
         source(self, true).await?;
         self.verify_context(&record, generation, prev).await?;
         let text = DigestText {
-            short_turn: cleaned(&digest.turn_summary),
+            // The approved digest already found exact question spans. Reuse
+            // its classification without a second call or storing the quotes.
+            short_turn: if digest.asks.is_empty() {
+                cleaned(&digest.turn_summary)
+            } else {
+                cleaned(&format!("Possible question · {}", digest.turn_summary))
+            },
             chapter: ChapterText {
                 title: cleaned(&digest.chapter_title),
                 summary: cleaned(&digest.chapter_summary),
@@ -1129,7 +1134,7 @@ impl Job<'_> {
         history_op(&self.history, move |db| {
             store
                 .with_summary_approval(&approval, DaemonState::now_secs(), || {
-                    db.commit_digest(&host, &record, generation, prev, text)
+                    db.try_commit_digest(&host, &record, generation, prev, text)
                 })?
                 .unwrap_or(Ok(DigestCommit::Withheld))
         })
@@ -1838,6 +1843,9 @@ case "$1" in
     forecast)
         test "$7" = claude-sonnet-5-5
         echo '{"account":"login","has_reference_price":true}' ;;
+    price-references)
+        test "$2 $3" = "--provider anthropic"
+        echo '["claude-sonnet-5-5"]' ;;
     helper-receipt)
         case "$(cat)" in
             *'"model":"claude-sonnet-5-6"'*) echo '{"microfuel":null,"reason":"unpriced_call"}' ;;
@@ -1855,7 +1863,6 @@ esac
         4.0,
         ProviderKind::Claude,
         "claude-sonnet-5-6",
-        crate::trail::pricing::Catalog::Legacy(None),
     )
     .await
     .unwrap();
@@ -1885,7 +1892,7 @@ esac
                 },
                 finalized: None,
             };
-            index.commit_digest(HOST, &source, lineage.0, lineage.1, text)
+            index.try_commit_digest(HOST, &source, lineage.0, lineage.1, text)
         })
         .unwrap()
         .expect("the person's permission still holds")
@@ -1981,7 +1988,7 @@ esac
     };
     let commit = db
         .with_summary_approval(&approval, 19, || {
-            index.commit_digest(HOST, &next, generation, expected_previous_revision, text)
+            index.try_commit_digest(HOST, &next, generation, expected_previous_revision, text)
         })
         .unwrap()
         .unwrap()

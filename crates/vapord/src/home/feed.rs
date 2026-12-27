@@ -398,7 +398,7 @@ mod tests {
         assert_eq!(home.recent[0].moments[0].text, "One");
     }
 
-    // [screen.restart] Rust and the menu app replay the same output from this producer.
+    // [screen.restart] [work.request] Rust and the menu app replay the same output from this producer.
     #[test]
     fn menu_feed_recovers_a_gap_and_distinguishes_an_omitted_list() {
         use vapor_proto::home::{Need, NeedKind, Reply, Rex};
@@ -422,18 +422,29 @@ mod tests {
         };
         let mut first = Home::empty();
         first.needs = vec![need("a"), need("b")];
+        let mut work = vapor_proto::work::Card {
+            id: 1,
+            owner: vapor_proto::work::Subject::Session("a".into()),
+            title: "Restore backups".into(),
+            status: "Waiting for review".into(),
+            next: "Test recovery".into(),
+        };
+        first.work.push(work.clone());
         let mut frames = vec![event(None, &mut first).unwrap()];
         let mut connected = first.clone();
         connected.rex = Rex::Connected;
         frames.push(event(Some(&first), &mut connected).unwrap());
         let mut empty = connected.clone();
         empty.needs.clear();
+        empty.work.clear();
         frames.push(event(Some(&connected), &mut empty).unwrap());
         let mut skipped = empty.clone();
         skipped.needs.push(need("c"));
         event(Some(&empty), &mut skipped).unwrap();
         let mut latest = skipped.clone();
         latest.needs.push(need("d"));
+        work.owner = vapor_proto::work::Subject::Mission("m".into());
+        latest.work.push(work);
         frames.push(event(Some(&skipped), &mut latest).unwrap());
         frames.push(event(None, &mut latest).unwrap());
         let fixture = serde_json::json!({"format":vapor_proto::home::FORMAT,"events":frames});
@@ -452,6 +463,7 @@ mod tests {
             };
             assert_eq!(accepted, i != 3);
             assert_eq!(screen.needs.len(), [2, 2, 0, 0, 2][i]);
+            assert_eq!(screen.work.len(), [1, 1, 0, 0, 1][i]);
         }
         assert_eq!(screen, latest);
     }

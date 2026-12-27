@@ -281,3 +281,97 @@ fn monitor_reads_authenticate_with_local_token_or_session_token_without_auth_env
         assert!(said.contains("mon-1"), "{said:?}");
     }
 }
+
+// [work.request]
+#[test]
+fn work_uses_the_callers_credential_and_only_expands_the_record_on_request() {
+    use std::sync::mpsc;
+    let home = tempfile::tempdir().unwrap();
+    let head = "a".repeat(40);
+    let reply = json!({"items":[{
+        "card":{"id":8,"owner":{"mission":"m"},"title":"Retry once",
+                "status":"Review needed","next":"Test the delay"},
+        "record":{"id":8,"key":"retry","revision":4,"created":10,"updated":12,
+                  "origin":{"session":"author"},"owner":{"mission":"m"},"project":"",
+                  "title":"Retry once","next":"Test the delay","dependencies":[],"checks":[],
+                  "target":{"head":head,"reviewer":"task-2","author":"author","review":null,
+                            "url":"https://github.com/example/demo/pull/8"},"cancelled":false},
+        "blockers":["Review needed","CI pending"],
+        "history":[{"at":12,"actor":"author","revision":4,"edit":{"progress":{"next":"Test the delay"}}}]
+    }]});
+    let mut review = reply.clone();
+    let item = &mut review["items"][0];
+    item["record"]["key"] = json!("");
+    item["record"]["origin"] = json!({"mission":"m"});
+    item["record"]["next"] = json!("Review the commit");
+    item["card"]["next"] = json!("Review the commit");
+    item["blockers"] = json!(["Review needed"]);
+    item["history"] = json!([]);
+    let (tx, rx) = mpsc::channel();
+    let server = stand_in::serve(move |asked| {
+        let body: Value = serde_json::from_slice(&asked.body).unwrap();
+        let auth = match asked.auth.as_deref() {
+            Some("Bearer fixture-session") => "session",
+            Some("Bearer fixture-local") => "person",
+            _ => "unexpected",
+        };
+        tx.send((asked.what.clone(), auth, body.clone())).unwrap();
+        if body["action"].get("change").is_some() {
+            asked.answer(409, r#"{"error":"Read revision 5 before editing"}"#);
+        } else if auth == "session" {
+            asked.answer(200, &review.to_string());
+        } else {
+            asked.answer(200, &reply.to_string());
+        }
+    });
+    let run = |session: bool, args: &[&str], ok: bool, action: Value| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_vapor"));
+        cmd.env_clear()
+            .env("HOME", home.path())
+            .env("DO_NOT_TRACK", "1")
+            .env("VAPOR_DAEMON_URL", format!("http://{server}"))
+            .env("VAPOR_AUTH_TOKEN", "fixture-local")
+            .current_dir(home.path());
+        if session {
+            cmd.env("VAPOR_SESSION_CREDENTIAL", "fixture-session");
+        }
+        let out = cmd.arg("work").args(args).output().unwrap();
+        assert_eq!(out.status.success(), ok);
+        let (route, auth, body) = rx.try_recv().unwrap();
+        assert_eq!(route, "POST /v1/work");
+        assert_eq!(auth, if session { "session" } else { "person" });
+        assert_eq!(body, json!({"owner":null,"action":action}));
+        assert!(rx.try_recv().is_err());
+        let text = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+        assert!(!text.contains("fixture-"));
+        text
+    };
+    let list = run(false, &[], true, json!("list"));
+    assert!(
+        list.contains("8  rev 4")
+            && list.contains("Review needed")
+            && list.contains("Test the delay")
+    );
+    assert!(!list.contains("CI pending") && !list.contains(&head));
+    let shown = run(false, &["show", "8"], true, json!({"show":{"id":8}}));
+    assert!(shown.contains(&head) && shown.contains("task-2") && shown.contains("CI pending"));
+    assert!(shown.contains("History") && shown.contains("progress"));
+    let assigned = run(true, &["show", "8"], true, json!({"show":{"id":8}}));
+    assert!(assigned.contains(&format!("vapor work review 8 4 {head}")));
+    assert!(!assigned.contains("History") && !assigned.contains("Test the delay"));
+    let full = run(
+        false,
+        &["show", "8", "--json"],
+        true,
+        json!({"show":{"id":8}}),
+    );
+    let report: Value = serde_json::from_str(&full).unwrap();
+    assert_eq!(report["items"][0]["history"][0]["revision"], 4);
+    let refused = run(
+        true,
+        &["review", "8", "4", &head, "changes", "Duplicate"],
+        false,
+        json!({"change":{"id":8,"revision":4,"edit":{"review":{"head":head,"pass":false,"finding":"Duplicate"}}}}),
+    );
+    assert!(refused.contains("revision 5"));
+}

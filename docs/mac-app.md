@@ -30,7 +30,7 @@ VAPOR_BIN="$PWD/target/debug/vapor" ./target/Vapor.app/Contents/MacOS/Vapor --wi
 
 The script compiles `macos/VaporApp`, verifies the pinned checksums for `libghostty-vt` and Sparkle, generates the app icon, and writes a signed bundle to `target/Vapor.app`. Add `--install` to copy the bundle to `/Applications/Vapor.app`.
 
-If that path is taken, the installer leaves it alone. Before moving an older app, [check whether Vapor Browser runs from its bundle](https://vapor.town/docs/mac-app) and install a standalone copy if needed. A custom output path must also be free.
+If that path is taken, the installer leaves it alone. If `vapor-browser` points inside `Vapor.app`, [install Vapor Browser separately](https://vapor.town/browser#install) before moving the app. A custom output path must also be free.
 
 ```sh
 bash scripts/build-mac-app.sh --install

@@ -96,6 +96,10 @@ pub enum Action {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Report {
+    /// Fingerprint of the inspected directory. A diagnostic must match it
+    /// without allocating an attempt on the shared board.
+    #[serde(default)]
+    pub worktree: String,
     pub revision: String,
     pub clean: bool,
     pub checks: Vec<Finding>,
@@ -108,6 +112,18 @@ pub struct Finding {
     pub decision: Option<u64>,
     pub state: State,
     pub attempts: Vec<Attempt>,
+    /// Present only on inspection, without names or paths of dependent work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay_impact: Option<ReplayImpact>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplayImpact {
+    pub other_revision: bool,
+    pub other_worktree: bool,
+    pub missions: usize,
+    pub requests: usize,
+    pub in_session: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

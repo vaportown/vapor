@@ -74,6 +74,9 @@ impl Projects {
         {
             return Some(tag);
         }
+        if let Some(repo) = s.repository.as_deref().filter(|repo| !repo.is_empty()) {
+            return Some(repo);
+        }
         for part in title.split(|c| !word(c)) {
             let part = part.trim_end_matches('.');
             // Skip short words and bare version numbers.
@@ -140,5 +143,21 @@ mod tests {
             assert_eq!(sessions.projects.name(&s, &home), Some(expected), "{title}");
         }
         assert!(directories(&root.path().join("missing")).is_empty());
+    }
+
+    // [sessions.chapters]
+    #[test]
+    fn session_column_prefers_the_repository_but_respects_a_named_badge() {
+        let mut home = sample::busy();
+        home.choices.folders.push("/src/library".into());
+        let mut s = home.sessions[0].clone();
+        s.title = "Upgrade library".into();
+        s.folder = "/work/temporary/src".into();
+        let projects = Projects::default();
+        assert_eq!(projects.name(&s, &home), Some("library"));
+        s.repository = Some("orchard".into());
+        assert_eq!(projects.name(&s, &home), Some("orchard"));
+        s.title = "[docs] Upgrade library".into();
+        assert_eq!(projects.name(&s, &home), Some("docs"));
     }
 }

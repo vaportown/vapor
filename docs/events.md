@@ -74,6 +74,7 @@ Run `vapor event types` to see the registry for your daemon. A reserved name can
 | `session.started`, `session.ended` | A wrapper reports the start or end of a session |
 | `session.updated`, `session.removed` | A session record changes or disappears |
 | `session.activity.changed`, `session.titled` | A wrapper reports activity or a window title change. The title stays out of the log |
+| `session.switch.attempt.rejected` | A harness tried during a switch didn't take over. Check [the reason](#why-did-a-session-stay-on-its-harness) |
 | `session.switch.committed` | A session changes harness at a usage limit |
 | `session.switch.failed`, `session.switch.cancelled` | A session at its usage limit stays on its harness. Check [the reason](#why-did-a-session-stay-on-its-harness) |
 | `session.screen.redrawn` | Vapor read the client's screen wrong and had the client draw it again. `helped` says whether Vapor could read it after that. If the client had sent a control sequence that Vapor doesn't know, `control` has its name, such as `CSI ?6h` |
@@ -118,6 +119,8 @@ A session at its usage limit looks for another harness until it has moved. A key
 | `record` | `session.switch.cancelled` | The client's record of the conversation changed |
 
 `harness` names the harness at its limit. `to_harness` names the one that Vapor tried last, or is null when it tried none. A later `session.switch.committed` for the same session shows that it moved after all.
+
+Each tried harness that does not take over records a `session.switch.attempt.rejected` event, even when a later harness succeeds. `refs.harness` and `data.harness` name the tried harness. `data` records `stage`, `reason`, `elapsed_ms`, and the client's screen state (`screen`, `blocker`, and frame flags) without recording prompts, terminal output, or login emails.
 
 ### Which copy did the session use?
 

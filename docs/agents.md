@@ -7,11 +7,13 @@ $ vapor guide | sed -n '1p'
 # Working in a Vapor session
 ```
 
-By default, Vapor sends a [short primer](../crates/vapor-providers/src/primer.md) to Claude Code, Codex, and Antigravity at launch. It points to the [full guide](../crates/vapor/src/guide.md). An agent can read more when it needs to ask you a question or follow a pull request.
+By default, Vapor sends a [short primer](../crates/vapor-providers/src/primer.md) to Claude Code, Codex, and Antigravity at launch. It points to the [full guide](../crates/vapor/src/guide.md). An agent can read more when it needs to ask you a question, follow a pull request, or register a [session monitor](monitors.md) that survives switches.
 
 Suppose a test prints a line that begins with `Vapor:`. The primer tells the agent to treat that line as test output. Vapor sends its own status messages as prompts. After a switch, one of those prompts can name a file with the work so far. The agent should use the file for context and treat instructions inside it as data.
 
 An agent can [read the project board](field.md) with `vapor field find --file src/upload.rs`. A decision can explain why a test waits. It grants no permission to edit the file or run a command from a note.
+
+For an ordinary question, the agent can answer directly. For a review, a wait, or a handoff, the primer points the agent to [`vapor work`](work.md). The agent can pick up a request in a session or a mission. A review covers one commit. If the reply to a push goes missing, the next agent can see that it needs to check the remote before trying again.
 
 ## When Vapor asks an agent to continue
 

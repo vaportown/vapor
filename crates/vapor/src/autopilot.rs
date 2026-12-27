@@ -79,11 +79,9 @@ pub struct Pace {
     pub idle_recheck: Duration,
     /// Pause between typing the continue sentence and pressing Enter.
     pub enter_delay: Duration,
-    /// The longest a typed inbox message waits for the composer to show it. A client
-    /// that is busy when the text goes in can draw it seconds later. With the waits
-    /// after each Enter, a typed message is settled within 90 s of the typing, less
-    /// than a live message lasts. The daemon can offer a claimed message again at any
-    /// time. The remembered ids keep it from being typed twice, not this wait.
+    /// Wait for a pasted line to appear in the composer. An inbox redraw in
+    /// progress at this deadline can finish within the same 90 second budget
+    /// as the retries. The message's own expiry always takes precedence.
     pub echo_wait: Duration,
     /// How long text that Vapor typed may stand in the editor before the session asks for the
     /// person.
@@ -144,6 +142,13 @@ impl Default for Pace {
 }
 
 impl Pace {
+    /// Time left for a paste to appear once its first Enter is due.
+    pub(crate) fn echo_grace(&self) -> Duration {
+        self.echo_wait
+            .saturating_sub(self.enter_delay)
+            .max(self.answer_grace)
+    }
+
     /// The longest wait after an Enter into a client that showed the typed text late.
     fn late_enter_grace(&self) -> Duration {
         self.echo_wait * 2 / 3
@@ -1051,6 +1056,15 @@ impl Status {
     }
 
     #[must_use]
+    pub const fn switching() -> Self {
+        Self {
+            activity: SessionActivity::Working,
+            detail: Some(LiveActivity::Switching),
+            attention: None,
+        }
+    }
+
+    #[must_use]
     pub const fn idle() -> Self {
         Self {
             activity: SessionActivity::Idle,
@@ -1331,7 +1345,7 @@ impl ScreenQuestion {
 
     pub(crate) fn message(&self) -> &str {
         match self {
-            Self::Answer => "Answer the question in the terminal.",
+            Self::Answer => "A question is waiting for you.",
             Self::Permission(message) => message,
         }
     }
@@ -1350,6 +1364,8 @@ pub struct StatusTracker {
     /// Something only the wrapper knows that outranks `base`: no account left to switch
     /// to, a question it declined to answer, a failure it stopped retrying.
     hold: Option<Status>,
+    /// True while the wrapper is walking candidate logins at a limit.
+    switching: bool,
     /// Shown while the client has nothing to do. Unlike `hold`, it leaves the session open to
     /// messages and follow-ups.
     notice: Option<Status>,
@@ -1377,6 +1393,7 @@ impl StatusTracker {
             base: None,
             working_question: None,
             hold: None,
+            switching: false,
             notice: None,
             panel_question: false,
             hold_immediate: false,
@@ -1390,6 +1407,10 @@ impl StatusTracker {
 
     pub fn set_base(&mut self, status: Status) {
         self.base = Some(status);
+    }
+
+    pub fn set_switching(&mut self, active: bool) {
+        self.switching = active;
     }
 
     /// Add context to an idle prompt without changing input eligibility,
@@ -1408,14 +1429,24 @@ impl StatusTracker {
         &mut self.notice
     }
 
-    /// Says that text of Vapor waits in the editor, or takes that back. Another notice stays.
+    /// The editor could not be verified, so asking for Enter could answer a dialog.
+    pub(crate) fn unverified_draft(&mut self, waits: bool) {
+        const REVIEW: &str =
+            "Vapor couldn't verify the message in the editor. Review the draft before continuing.";
+        self.draft_notice(REVIEW, waits);
+    }
+
     pub(crate) fn text_waits(&mut self, waits: bool) {
+        self.draft_notice(TEXT_WAITS, waits);
+    }
+
+    /// Leave unrelated notices in place when the editor changes.
+    fn draft_notice(&mut self, text: &'static str, waits: bool) {
         if waits {
-            (self.notice)
-                .get_or_insert_with(|| Status::needs_you(AttentionKind::Error, TEXT_WAITS));
+            (self.notice).get_or_insert_with(|| Status::needs_you(AttentionKind::Error, text));
         } else {
             let says_so = |notice: &mut Status| {
-                (notice.attention.as_ref()).is_some_and(|(_, message)| message == TEXT_WAITS)
+                (notice.attention.as_ref()).is_some_and(|(_, message)| message == text)
             };
             self.notice.take_if(says_so);
         }
@@ -1531,7 +1562,8 @@ impl StatusTracker {
     /// Whether the session is, as far as is known, sitting at an empty prompt.
     #[must_use]
     pub fn is_idle(&self) -> bool {
-        self.hold.is_none()
+        !self.switching
+            && self.hold.is_none()
             && self
                 .base
                 .as_ref()
@@ -1548,11 +1580,12 @@ impl StatusTracker {
     /// The event to send now, if the status changed. `answering` is true while the
     /// wrapper is itself answering what is on screen.
     pub fn poll(&mut self, now: Instant, now_secs: u64, answering: bool) -> Option<PoolEvent> {
+        let switching = self.switching.then(Status::switching);
         let notice = self.notice.as_ref().filter(|_| self.is_idle());
         let question = self.working_question.as_ref().filter(|_| self.is_working());
-        let desired = self
-            .hold
+        let desired = switching
             .as_ref()
+            .or(self.hold.as_ref())
             .or(notice)
             .or(question)
             .or(self.base.as_ref());
@@ -1566,11 +1599,15 @@ impl StatusTracker {
             // Clear a published permission once, without inferring that
             // the client accepted an answer or has an empty prompt.
             // A clipped question has no approval record. Retire the wait
-            // we published even in that case.
-            if !matches!(
-                self.queued.as_ref()?.attention,
+            // we published even in that case. Also retire a published
+            // switching status if a walk exits on an unknown screen.
+            let queued = self.queued.as_ref()?;
+            let stale_switching = *queued == Status::switching();
+            let stale_prompt = matches!(
+                queued.attention,
                 Some((AttentionKind::Permission | AttentionKind::Question, _))
-            ) {
+            );
+            if !stale_switching && !stale_prompt {
                 return None;
             }
             self.last_approval = None;
@@ -1786,10 +1823,15 @@ impl Continuation {
         self.next_read = None;
     }
 
-    /// Only the wrapper can confirm the write itself succeeded.
-    pub(crate) fn submitted(&mut self, seen: Observed) {
+    /// Wait from the successful write. Keep the earlier observation time
+    /// for detecting keys typed while the writer was busy.
+    pub(crate) fn written(&mut self, now: Instant, observed_ms: u64) {
+        if let Some((due, ..)) = &mut self.pending_enter {
+            *due = now + self.pace.enter_delay;
+            return;
+        }
         let wait = (self.pace.answer_grace * 2).max(enter_pause(self.enters));
-        self.submitted = Some((seen.now + wait, seen.now_ms));
+        self.submitted = Some((now + wait, observed_ms));
         self.enters += 1;
     }
 
@@ -1864,7 +1906,7 @@ impl Continuation {
             if person_typed_since
                 || !clear_to_submit
                 || working
-                || now.saturating_duration_since(*due) >= self.pace.answer_grace
+                || now.saturating_duration_since(*due) >= self.pace.echo_grace()
                     && !draft_shown(self.prompt)
             {
                 self.withheld();
@@ -2043,13 +2085,15 @@ pub enum InboxAction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InboxWrite {
     Text,
-    Enter,
+    Enter { previous: InboxStep },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InboxStep {
     /// The text went in and Enter has not.
     Enter,
+    /// A redraw started before the first Enter. It may cross the echo deadline.
+    Redrawing,
     /// Enter went in; the session has until this instant to start working.
     Started { until: Instant },
 }
@@ -2065,11 +2109,29 @@ struct InboxTyping {
     grace: Duration,
     /// The first Enter is due at this instant.
     enter_due: Instant,
-    /// A first Enter that has not gone in by this instant is given up.
+    /// Deadline for the client's echo, including time before the first Enter.
     enter_by: Instant,
+    /// The total budget includes all waits after Enter. A redraw can use
+    /// the remaining time, but cannot restart this clock.
+    settle_by: Instant,
     /// How many times Enter went in.
     enters: u32,
     step: InboxStep,
+}
+
+impl InboxTyping {
+    fn started(&self, now: Instant) -> InboxStep {
+        InboxStep::Started {
+            until: (now + self.grace).min(self.settle_by),
+        }
+    }
+
+    fn enter(&mut self, now: Instant) -> InboxWrite {
+        let previous = self.step;
+        self.enters += 1;
+        self.step = self.started(now);
+        InboxWrite::Enter { previous }
+    }
 }
 
 /// Types the messages the daemon holds for this session, one at a time: the text at an
@@ -2268,14 +2330,37 @@ impl Inbox {
 
     /// A suspended process or a blocked writer can outlive the observation
     /// that authorized a paste or Enter. Check again under the writer lock.
-    pub(crate) fn write_current(&self, now_ms: u64) -> bool {
+    pub(crate) fn write_current(&self, now: Instant, now_ms: u64) -> bool {
         let Some(typing) = &self.typing else {
             return false;
         };
         match self.unconfirmed {
-            Some(InboxWrite::Text) => !typing.message.expired(self.earliest_enter_secs(now_ms)),
-            Some(InboxWrite::Enter) => !typing.message.expired(now_ms / 1000),
+            Some(InboxWrite::Text) => {
+                now + self.pace.enter_delay < typing.enter_by
+                    && !typing.message.expired(self.earliest_enter_secs(now_ms))
+            }
+            Some(InboxWrite::Enter { previous }) => {
+                let deadline = if previous == InboxStep::Enter {
+                    typing.enter_by
+                } else {
+                    typing.settle_by
+                };
+                now < deadline && !typing.message.expired(now_ms / 1000)
+            }
             None => false,
+        }
+    }
+
+    /// Time spent waiting for the writer cannot count as time the client
+    /// had to process a paste or Enter. Keep both original deadlines.
+    pub(crate) fn written(&mut self, now: Instant) {
+        match (self.unconfirmed.take(), &mut self.typing) {
+            (Some(InboxWrite::Text), Some(typing)) => {
+                typing.typed_at = now;
+                typing.enter_due = now + self.pace.enter_delay;
+            }
+            (Some(InboxWrite::Enter { .. }), Some(typing)) => typing.step = typing.started(now),
+            _ => {}
         }
     }
 
@@ -2294,21 +2379,17 @@ impl Inbox {
 
     /// The bytes [`InboxAction::Type`] asked for were refused and none were written: a
     /// frame was part-way drawn, or the screen offered paid usage. Text that never went
-    /// in is typed later, from the start. A first Enter that never went in is tried
-    /// again on a later step, under every rule it was first sent under. A later Enter
-    /// counts as pressed. A person's reply that meets a turn, a question, or local input
-    /// on that later step is given up there.
+    /// in is typed later, from the start. Restore the exact state before a refused
+    /// Enter. The next step checks the draft and the original deadlines again.
     pub fn withheld(&mut self) {
         match (self.unconfirmed.take(), self.typing.take()) {
             (Some(InboxWrite::Text), Some(typing)) => {
                 self.waiting.push_front(typing.message);
                 self.idle_since = None;
             }
-            (Some(InboxWrite::Enter), Some(mut typing)) => {
-                if typing.enters == 1 {
-                    typing.enters = 0;
-                    typing.step = InboxStep::Enter;
-                }
+            (Some(InboxWrite::Enter { previous }), Some(mut typing)) => {
+                typing.enters -= 1;
+                typing.step = previous;
                 self.typing = Some(typing);
             }
             (_, typing) => self.typing = typing,
@@ -2423,6 +2504,18 @@ impl Inbox {
         modes: &TermModes,
         draft_shown: &mut dyn FnMut(&str) -> bool,
     ) -> InboxAction {
+        self.tick_frame(seen, modes, true, draft_shown)
+    }
+
+    /// A redraw, resize or unread PTY output can hide the draft precisely
+    /// when a retry comes due. Only a complete frame can settle that question.
+    pub(crate) fn tick_frame(
+        &mut self,
+        seen: Observed,
+        modes: &TermModes,
+        current: bool,
+        draft_shown: &mut dyn FnMut(&str) -> bool,
+    ) -> InboxAction {
         let Observed {
             now,
             now_ms,
@@ -2450,27 +2543,43 @@ impl Inbox {
                 && clear_to_submit
                 && (!working || allows_while_working)
                 && !typing.message.expired(now_ms / 1000);
+            // Remember a redraw across observations on opposite sides of
+            // the deadline. A complete frame before it ends the exception.
+            match typing.step {
+                InboxStep::Enter if !current && typing.message.selection_binding.is_none() => {
+                    typing.step = InboxStep::Redrawing;
+                }
+                InboxStep::Redrawing if current && now < typing.enter_by => {
+                    typing.step = InboxStep::Enter;
+                }
+                _ => {}
+            }
             let outcome = match typing.step {
-                InboxStep::Enter if !may_enter => InboxSettle::LEFT_IN_EDITOR,
-                InboxStep::Enter if now < typing.enter_due => return InboxAction::Nothing,
+                InboxStep::Enter | InboxStep::Redrawing
+                    if !may_enter || now >= typing.settle_by =>
+                {
+                    InboxSettle::LEFT_IN_EDITOR
+                }
                 InboxStep::Enter if now >= typing.enter_by => InboxSettle::LEFT_IN_EDITOR,
-                InboxStep::Enter => {
-                    // A client that has not drawn the text yet is waited for, and so is
-                    // a screen that shows something else: no key goes into either.
-                    if !draft_shown(&typing.message.text) {
-                        return InboxAction::Nothing;
-                    }
-                    typing.enters = 1;
+                InboxStep::Enter | InboxStep::Redrawing if !current || now < typing.enter_due => {
+                    return InboxAction::Nothing;
+                }
+                InboxStep::Enter | InboxStep::Redrawing if draft_shown(&typing.message.text) => {
                     typing.grace = self
                         .pace
                         .enter_grace(now.saturating_duration_since(typing.typed_at));
-                    typing.step = InboxStep::Started {
-                        until: now + typing.grace,
-                    };
-                    self.unconfirmed = Some(InboxWrite::Enter);
+                    self.unconfirmed = Some(typing.enter(now));
                     return InboxAction::Type(b"\r".to_vec());
                 }
+                InboxStep::Enter => return InboxAction::Nothing,
+                InboxStep::Redrawing => InboxSettle::LEFT_IN_EDITOR,
                 InboxStep::Started { .. } if person_typed_since && reply => INBOX_UNCONFIRMED,
+                InboxStep::Started { .. } if !current => {
+                    if now < typing.settle_by && may_enter {
+                        return InboxAction::Nothing;
+                    }
+                    INBOX_UNCONFIRMED
+                }
                 InboxStep::Started { .. }
                     if working
                         && !allows_while_working
@@ -2478,7 +2587,16 @@ impl Inbox {
                 {
                     InboxSettle::SENT
                 }
-                InboxStep::Started { until } if now < until => return InboxAction::Nothing,
+                // Observe receipts and interruptions throughout the wait. A
+                // later frame can show the same words in another prompt.
+                InboxStep::Started { .. }
+                    if at_empty_prompt && clear_to_submit && !person_typed_since =>
+                {
+                    InboxSettle::SENT
+                }
+                InboxStep::Started { until } if now < until && may_enter => {
+                    return InboxAction::Nothing;
+                }
                 // A quick echo can precede a slow Enter. Give the client time
                 // to clear the composer. A reply never gets a second Enter.
                 InboxStep::Started { until }
@@ -2501,19 +2619,12 @@ impl Inbox {
                         if may_enter
                             && typing.message.selection_binding.is_none()
                             && typing.enters < INBOX_ENTER_ATTEMPTS
+                            && now < typing.settle_by
                         {
-                            typing.enters += 1;
-                            typing.step = InboxStep::Started {
-                                until: now + typing.grace,
-                            };
-                            self.unconfirmed = Some(InboxWrite::Enter);
+                            self.unconfirmed = Some(typing.enter(now));
                             return InboxAction::Type(b"\r".to_vec());
                         }
                         InboxSettle::LEFT_IN_EDITOR
-                    } else if at_empty_prompt && clear_to_submit && !person_typed_since {
-                        // A turn already running before the paste proves nothing
-                        // about delivery. Confirm an empty composer after Enter.
-                        InboxSettle::SENT
                     } else {
                         INBOX_UNCONFIRMED
                     }
@@ -2557,7 +2668,7 @@ impl Inbox {
                     | vapor_proto::MessageDeliveryMode::UrgentInterrupt
             )
         });
-        if !at_empty_prompt || !clear_to_submit || (working && !next_allows_working) {
+        if !current || !at_empty_prompt || !clear_to_submit || (working && !next_allows_working) {
             self.idle_since = None;
             return InboxAction::Nothing;
         }
@@ -2594,21 +2705,24 @@ impl Inbox {
         // A reply can wait for the exact text on this same prompt. A key,
         // question, turn, or change of recipient ends the wait immediately.
         // A selection sent to one recipient keeps its short deadline.
-        let short_wait = self.pace.enter_delay + self.pace.answer_grace;
-        let echo_wait = if message.selection_binding.is_some()
+        let grace = if message.selection_binding.is_some()
             && !message.id.starts_with(session_input::INBOX_REF)
         {
-            short_wait
+            self.pace.answer_grace
         } else {
-            self.pace.echo_wait.max(short_wait)
+            self.pace.echo_grace()
         };
+        let enter_due = now + self.pace.enter_delay;
+        let enter_by = enter_due + grace;
         self.typing = Some(InboxTyping {
             message,
             typed_ms: now_ms,
             typed_at: now,
             grace: self.pace.answer_grace,
-            enter_due: now + self.pace.enter_delay,
-            enter_by: now + echo_wait,
+            enter_due,
+            enter_by,
+            settle_by: enter_by
+                + self.pace.late_enter_grace().max(self.pace.answer_grace) * INBOX_ENTER_ATTEMPTS,
             enters: 0,
             step: InboxStep::Enter,
         });
@@ -3891,6 +4005,107 @@ mod tests {
     }
 
     #[test]
+    fn status_tracker_switching_overrides_idle_and_limit_hold_and_reconciles_on_exit() {
+        let start = Instant::now();
+
+        // 1. Idle -> switching -> Idle, and is_idle() is false while switching.
+        let mut tracker = StatusTracker::new(SessionId("s1".into()), start, Pace::default());
+        tracker.set_base(Status::idle());
+        assert!(tracker.is_idle());
+        assert_eq!(
+            tracker.poll(start, 1, false),
+            Some(PoolEvent::SessionStatus {
+                session_id: SessionId("s1".into()),
+                activity: SessionActivity::Idle,
+                attention: None,
+                detail: None,
+            })
+        );
+        tracker.set_switching(true);
+        assert!(!tracker.is_idle());
+        assert_eq!(
+            tracker.poll(start, 2, true),
+            Some(PoolEvent::SessionStatus {
+                session_id: SessionId("s1".into()),
+                activity: SessionActivity::Working,
+                attention: None,
+                detail: Some(vapor_proto::SWITCHING_LOGIN.into()),
+            })
+        );
+        // Deduplicated while unchanged.
+        assert_eq!(tracker.poll(start, 3, true), None);
+        tracker.set_switching(false);
+        assert!(tracker.is_idle());
+        assert_eq!(
+            tracker.poll(start, 4, false),
+            Some(PoolEvent::SessionStatus {
+                session_id: SessionId("s1".into()),
+                activity: SessionActivity::Idle,
+                attention: None,
+                detail: None,
+            })
+        );
+
+        // 2. Limit hold -> switching (zero delay) -> Limit hold.
+        let mut tracker = StatusTracker::new(SessionId("s2".into()), start, Pace::default());
+        tracker.set_base(Status::idle());
+        tracker.set_hold(Some(Status::needs_you(
+            AttentionKind::Limit,
+            "All accounts are out of usage",
+        )));
+        assert_eq!(tracker.poll(start, 5, false), None);
+        let held = start + NEEDS_YOU_HOLD;
+        let (activity, attention) = status_event(tracker.poll(held, 6, false)).unwrap();
+        assert_eq!(activity, SessionActivity::NeedsYou);
+        assert_eq!(attention.unwrap().kind, AttentionKind::Limit);
+
+        tracker.set_switching(true);
+        assert!(!tracker.is_idle());
+        assert_eq!(
+            tracker.poll(held, 7, true),
+            Some(PoolEvent::SessionStatus {
+                session_id: SessionId("s2".into()),
+                activity: SessionActivity::Working,
+                attention: None,
+                detail: Some(vapor_proto::SWITCHING_LOGIN.into()),
+            })
+        );
+        tracker.set_switching(false);
+        assert!(!tracker.is_idle());
+        assert_eq!(tracker.poll(held, 8, false), None);
+        let restored = held + NEEDS_YOU_HOLD;
+        let (activity, attention) = status_event(tracker.poll(restored, 9, false)).unwrap();
+        assert_eq!(activity, SessionActivity::NeedsYou);
+        assert_eq!(attention.unwrap().kind, AttentionKind::Limit);
+
+        // 3. Unknown base -> switching -> AWAITING_CLIENT (once).
+        let mut tracker = StatusTracker::new(SessionId("s3".into()), start, Pace::default());
+        assert!(!tracker.is_idle());
+        tracker.set_switching(true);
+        assert!(!tracker.is_idle());
+        assert_eq!(
+            tracker.poll(start, 10, false),
+            Some(PoolEvent::SessionStatus {
+                session_id: SessionId("s3".into()),
+                activity: SessionActivity::Working,
+                attention: None,
+                detail: Some(vapor_proto::SWITCHING_LOGIN.into()),
+            })
+        );
+        tracker.set_switching(false);
+        assert_eq!(
+            tracker.poll(start, 11, false),
+            Some(PoolEvent::SessionStatus {
+                session_id: SessionId("s3".into()),
+                activity: SessionActivity::Working,
+                attention: None,
+                detail: Some(vapor_proto::AWAITING_CLIENT.into()),
+            })
+        );
+        assert_eq!(tracker.poll(start, 12, false), None);
+    }
+
+    #[test]
     fn a_lost_sign_in_is_told_when_no_other_login_goes_on_with_the_turn() {
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
@@ -4141,8 +4356,78 @@ mod tests {
     }
 
     #[test]
+    fn a_continuation_waits_after_each_delayed_write() {
+        let (mut c, at, ms) = typed_and_awaiting_enter();
+        let seen = |wait: Duration| Observed {
+            now: at + wait,
+            now_ms: ms + u64::try_from(wait.as_millis()).unwrap(),
+            at_empty_prompt: false,
+            working: false,
+            last_typed_ms: None,
+            clear_to_submit: true,
+        };
+        let modes = TermModes::default();
+        let mut read = || Some(failure("f1", STARTED_MS + 60_000, 1));
+        let pasted = Duration::from_secs(8);
+        c.written(at + pasted, ms);
+        assert_eq!(
+            c.tick(seen(pasted), &modes, &mut read),
+            ContinueAction::Nothing
+        );
+        let selected = seen(pasted + ENTER_DELAY);
+        assert_eq!(
+            c.tick(selected, &modes, &mut read),
+            ContinueAction::Type(b"\r".to_vec())
+        );
+        let entered = pasted * 2;
+        c.written(at + entered, selected.now_ms);
+        assert_eq!(
+            c.tick(seen(entered), &modes, &mut read),
+            ContinueAction::Nothing
+        );
+        assert_eq!(
+            c.tick(seen(entered + ANSWER_GRACE * 2), &modes, &mut read),
+            ContinueAction::Type(b"\r".to_vec())
+        );
+    }
+
+    #[test]
+    fn a_slow_echo_keeps_the_continuation_until_the_failure_is_rechecked() {
+        for same in [true, false] {
+            let (mut c, at, ms) = typed_and_awaiting_enter();
+            let seen = |seconds| Observed {
+                now: at + Duration::from_secs(seconds),
+                now_ms: ms + seconds * 1000,
+                at_empty_prompt: false,
+                working: false,
+                last_typed_ms: None,
+                clear_to_submit: true,
+            };
+            let modes = TermModes::default();
+            let mut read =
+                || FailureRead::Ready(same.then(|| failure("f1", STARTED_MS + 60_000, 1)));
+            assert_eq!(
+                c.tick_in_editor(seen(8), &modes, &mut read, |_| false),
+                ContinueAction::Nothing
+            );
+            assert!(c.typing());
+            let result =
+                c.tick_in_editor(seen(9), &modes, &mut read, |line| line == CONTINUE_PROMPT);
+            assert_eq!(
+                result,
+                if same {
+                    ContinueAction::Type(b"\r".to_vec())
+                } else {
+                    ContinueAction::Nothing
+                }
+            );
+            assert!(!c.typing());
+        }
+    }
+
+    #[test]
     fn continuation_enter_needs_a_successful_write_and_a_matching_echo_in_time() {
-        let late = Pace::default().answer_grace;
+        let late = Pace::default().echo_grace();
         for (written, delay, shown, enter) in [
             (false, Duration::ZERO, CONTINUE_PROMPT, false),
             (true, Duration::ZERO, CONTINUE_PROMPT, true),
@@ -4209,7 +4494,7 @@ mod tests {
         c.tick(seen(IDLE_SETTLE, true), &modes, &mut read);
         assert_eq!(c.tick(seen(again, true), &modes, &mut read), sentence);
         // Its Enter did not go in. It is due for as long as the sentence stands there.
-        let late = Pace::default().answer_grace;
+        let late = Pace::default().echo_grace();
         for wait in [ENTER_DELAY, ENTER_DELAY * 2, ENTER_DELAY + late] {
             assert_eq!(c.tick(seen(again + wait, false), &modes, &mut read), enter);
             c.refused();
@@ -4244,7 +4529,7 @@ mod tests {
                 let entered = action != ContinueAction::Nothing;
                 if entered {
                     assert_eq!(action, ContinueAction::Type(b"\r".to_vec()));
-                    c.submitted(seen);
+                    c.written(seen.now, seen.now_ms);
                 }
                 entered
             };
@@ -4965,6 +5250,35 @@ mod tests {
     }
 
     #[test]
+    // [queue.answer-once]
+    fn a_reply_ignores_an_empty_frame_mid_redraw_and_never_repeats_enter() {
+        let (mut inbox, start) = reply_ready();
+        let at = IDLE_SETTLE + ENTER_DELAY;
+        let modes = TermModes::default();
+        assert_eq!(
+            blind(&mut inbox, quiet(start, IDLE_SETTLE)),
+            InboxAction::Type(RAW.as_bytes().to_vec())
+        );
+        assert_eq!(
+            inbox.tick(drafted(start, at), &modes, &mut |text| text == RAW),
+            enter()
+        );
+        let retry = at + ANSWER_GRACE;
+        assert_eq!(
+            inbox.tick_frame(quiet(start, retry), &modes, false, &mut |_| unreachable!()),
+            InboxAction::Nothing
+        );
+        assert_eq!(
+            inbox.tick(drafted(start, retry), &modes, &mut |_| true),
+            InboxAction::Nothing
+        );
+        assert_eq!(
+            blind(&mut inbox, quiet(start, retry + ENTER_DELAY)),
+            settled(REPLY, InboxSettle::SENT)
+        );
+    }
+
+    #[test]
     fn person_reply_needs_the_editor_to_clear_after_enter() {
         let (mut inbox, start) = reply_ready();
         let at = IDLE_SETTLE + ENTER_DELAY;
@@ -5553,6 +5867,156 @@ mod tests {
     }
 
     #[test]
+    fn a_redraw_across_the_first_enter_deadline_must_finish_with_the_same_message() {
+        for shown in [true, false] {
+            let (mut inbox, start, typed) = inbox_typed();
+            let at = typed + ECHO_WAIT;
+            let modes = TermModes::default();
+            assert_eq!(
+                inbox.tick_frame(drafted(start, at), &modes, false, &mut |_| unreachable!()),
+                InboxAction::Nothing
+            );
+            let after = drafted(start, at + ENTER_DELAY);
+            assert_eq!(
+                step(&mut inbox, after, shown),
+                if shown {
+                    enter()
+                } else {
+                    settled(INBOX_ID, InboxSettle::LEFT_IN_EDITOR)
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn a_redraw_can_span_the_echo_deadline_between_observations() {
+        for completed_early in [false, true] {
+            let (mut inbox, start, typed) = inbox_typed();
+            let at = typed + ECHO_WAIT;
+            let before = drafted(start, at - Duration::from_millis(1));
+            assert_eq!(
+                inbox.tick_frame(
+                    before,
+                    &TermModes::default(),
+                    false,
+                    &mut |_| unreachable!()
+                ),
+                InboxAction::Nothing
+            );
+            if completed_early {
+                assert_eq!(step(&mut inbox, before, false), InboxAction::Nothing);
+            }
+            let after = drafted(start, at + Duration::from_millis(1));
+            assert_eq!(
+                step(&mut inbox, after, true),
+                if completed_early {
+                    settled(INBOX_ID, InboxSettle::LEFT_IN_EDITOR)
+                } else {
+                    enter()
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn a_redraw_cannot_outlast_the_inbox_budget_or_hide_an_interruption() {
+        let modes = TermModes::default();
+        for entered in [false, true] {
+            for cancel in [false, true] {
+                let (mut inbox, start, typed) = inbox_typed();
+                if entered {
+                    assert_eq!(
+                        step(&mut inbox, drafted(start, typed + ENTER_DELAY), true),
+                        enter()
+                    );
+                }
+                let repaint = |inbox: &mut Inbox, frame| {
+                    inbox.tick_frame(frame, &modes, false, &mut |_| unreachable!())
+                };
+                let at = typed + ECHO_WAIT;
+                assert_eq!(
+                    repaint(&mut inbox, drafted(start, at)),
+                    InboxAction::Nothing
+                );
+                let mut last = drafted(start, typed + Duration::from_secs(90));
+                if cancel {
+                    last = drafted(start, at + ENTER_DELAY);
+                    last.last_typed_ms = Some(last.now_ms);
+                }
+                let outcome = if entered {
+                    INBOX_UNCONFIRMED
+                } else {
+                    InboxSettle::LEFT_IN_EDITOR
+                };
+                assert_eq!(repaint(&mut inbox, last), settled(INBOX_ID, outcome));
+                assert_eq!(step(&mut inbox, last, true), InboxAction::Nothing);
+            }
+        }
+    }
+
+    #[test]
+    fn a_blocked_writer_must_leave_time_for_enter_before_it_pastes() {
+        let (mut inbox, start, typed) = inbox_typed();
+        let stale = quiet(start, typed + ECHO_WAIT - ENTER_DELAY);
+        assert!(!inbox.write_current(stale.now, stale.now_ms));
+        inbox.withheld();
+        assert_eq!(blind(&mut inbox, stale), InboxAction::Nothing);
+        let next = quiet(start, typed + ECHO_WAIT + IDLE_SETTLE);
+        assert_eq!(
+            blind(&mut inbox, next),
+            InboxAction::Type(INBOX_TYPED.as_bytes().to_vec())
+        );
+        assert!(inbox.write_current(next.now, next.now_ms));
+    }
+
+    #[test]
+    fn a_delayed_successful_write_starts_its_wait_when_the_bytes_go_in() {
+        for paste in [false, true] {
+            let (mut inbox, start, typed) = inbox_typed();
+            if !paste {
+                assert_eq!(
+                    step(&mut inbox, drafted(start, typed + ENTER_DELAY), true),
+                    enter()
+                );
+            }
+            let sent = typed + Duration::from_secs(4);
+            let delayed = drafted(start, sent);
+            assert!(inbox.write_current(delayed.now, delayed.now_ms));
+            inbox.written(delayed.now);
+            let wait = if paste { ENTER_DELAY } else { ANSWER_GRACE };
+            assert_eq!(
+                step(&mut inbox, drafted(start, sent + wait / 2), true),
+                InboxAction::Nothing
+            );
+            assert_eq!(step(&mut inbox, drafted(start, sent + wait), true), enter());
+        }
+    }
+
+    #[test]
+    fn a_blocked_writer_rechecks_the_first_enter_and_retry_deadlines() {
+        for retry in [false, true] {
+            let (mut inbox, start, typed) = inbox_typed();
+            let first = drafted(start, typed + ENTER_DELAY);
+            assert_eq!(step(&mut inbox, first, true), enter());
+            let deadline = if retry {
+                let again = drafted(start, typed + ENTER_DELAY + ANSWER_GRACE);
+                assert_eq!(step(&mut inbox, again, true), enter());
+                typed + Duration::from_secs(90)
+            } else {
+                typed + ECHO_WAIT
+            };
+            // A wall clock adjustment cannot extend the monotonic deadline.
+            assert!(inbox.write_current(start + deadline - ENTER_DELAY, first.now_ms));
+            assert!(!inbox.write_current(start + deadline, first.now_ms));
+            inbox.withheld();
+            assert_eq!(
+                step(&mut inbox, drafted(start, deadline), true),
+                settled(INBOX_ID, InboxSettle::LEFT_IN_EDITOR)
+            );
+        }
+    }
+
+    #[test]
     fn inbox_enter_goes_in_when_the_client_draws_the_typed_text_seconds_late() {
         // A client busy with something else when the text went in draws it nine
         // seconds later. Nothing else changed, so the message is submitted then.
@@ -6065,11 +6529,15 @@ mod tests {
             settled(INBOX_ID, InboxSettle::LEFT_IN_EDITOR)
         );
 
-        // A refused repeat of Enter counts as one of the three.
+        // Nothing reached the client on either refused retry. It should
+        // get both remaining keys if the same draft stays on screen.
         let (mut inbox, start, entered) = inbox_entered();
         let second = entered + ANSWER_GRACE;
         assert_eq!(step(&mut inbox, drafted(start, second), true), enter());
         inbox.withheld();
+        assert_eq!(step(&mut inbox, drafted(start, second), true), enter());
+        inbox.withheld();
+        assert_eq!(step(&mut inbox, drafted(start, second), true), enter());
         assert_eq!(
             blind(&mut inbox, drafted(start, second + ENTER_DELAY)),
             InboxAction::Nothing
@@ -6100,6 +6568,36 @@ mod tests {
         );
         assert_eq!(
             blind(&mut inbox, quiet(start, typed + Duration::from_secs(30))),
+            InboxAction::Nothing
+        );
+    }
+
+    #[test]
+    fn a_question_during_the_wait_for_enter_cancels_any_retry() {
+        let (mut inbox, start, entered) = inbox_entered();
+        let blocked = Observed {
+            clear_to_submit: false,
+            ..drafted(start, entered + ENTER_DELAY)
+        };
+        assert_eq!(
+            step(&mut inbox, blocked, false),
+            settled(INBOX_ID, INBOX_UNCONFIRMED)
+        );
+        assert_eq!(
+            blind(&mut inbox, drafted(start, entered + ANSWER_GRACE)),
+            InboxAction::Nothing
+        );
+    }
+
+    #[test]
+    fn an_early_receipt_cannot_turn_into_an_enter_on_a_later_matching_line() {
+        let (mut inbox, start, entered) = inbox_entered();
+        assert_eq!(
+            step(&mut inbox, quiet(start, entered + ENTER_DELAY), false),
+            settled(INBOX_ID, InboxSettle::SENT)
+        );
+        assert_eq!(
+            blind(&mut inbox, drafted(start, entered + ANSWER_GRACE)),
             InboxAction::Nothing
         );
     }
@@ -6187,9 +6685,9 @@ mod tests {
         inbox.offer(msg);
         let early = quiet(start, Duration::ZERO);
         assert!(matches!(blind(&mut inbox, early), InboxAction::Type(_)));
-        assert!(inbox.write_current(early.now_ms));
+        assert!(inbox.write_current(early.now, early.now_ms));
         let late = quiet(start, Duration::from_millis(999));
-        assert!(!inbox.write_current(late.now_ms));
+        assert!(!inbox.write_current(late.now, late.now_ms));
         inbox.withheld();
         assert_eq!(
             blind(&mut inbox, late),

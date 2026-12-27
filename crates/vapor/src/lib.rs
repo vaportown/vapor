@@ -17,6 +17,7 @@ pub mod approve_hook;
 pub mod autopilot;
 mod bug;
 pub mod client;
+mod client_questions;
 pub mod completions;
 pub mod daemon;
 pub mod doctor;
@@ -48,6 +49,7 @@ mod telemetry;
 pub mod title;
 pub mod trail;
 pub mod update_cli;
+mod work;
 
 pub use client::{DaemonEndpoint, LocalPoolStore, VaporClient};
 pub use doctor::{DoctorReport, collect_doctor_report, format_doctor_report};

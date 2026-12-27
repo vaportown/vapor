@@ -194,7 +194,7 @@ resolve_version() {
             *) err "Could not determine the latest release tag. Try again later." ;;
         esac
     fi
-    valid_version "${tag#v}" || err "Expected a release tag such as v0.8.0."
+    valid_version "${tag#v}" || err "Expected a release tag in the form vMAJOR.MINOR.PATCH."
     printf '%s\n' "$tag"
 }
 
@@ -360,8 +360,7 @@ report_daemon() {
     running="$(printf '%s\n' "$health" | LC_ALL=C sed -n 's/.*"version" *: *"\([^"]*\)".*/\1/p')" || return 0
     [ "$running" != "${version#v}" ] && valid_version "$running" || return 0
     log ""
-    log "Vapor's daemon runs ${running}. ${version#v} takes its place by itself, and your sessions"
-    log "go on."
+    log "Vapor's service will start ${version#v} automatically. Your sessions keep running."
 }
 
 # Says one thing to do next. With --open, Vapor opens by itself.
@@ -451,7 +450,7 @@ install_vapor() {
             done
         fi
         if [ "$restore_failed" = true ]; then
-            printf '%s\n' "Previous Vapor files are in $stage_dir/previous. Retry the installer." >&2
+            printf '%s\n' "Vapor saved your files in $stage_dir/previous. Retry the installer." >&2
             status=1
         elif [ -n "$stage_dir" ]; then
             # This private directory was created by this invocation on the destination filesystem.

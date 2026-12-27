@@ -128,3 +128,20 @@ fn a_store_without_a_mark_is_migrated_and_then_skips() {
     assert_eq!(open_counting(&path).1, 1);
     assert_eq!(open_counting(&path).1, 0);
 }
+
+#[path = "schema_scripts.rs"]
+mod schema_scripts;
+
+#[test]
+fn packed_migrations_preserve_script_boundaries_and_the_schema_mark() {
+    use schema_scripts::SCRIPTS;
+    use sha2::{Digest, Sha256};
+    let decoded = super::scripts().unwrap();
+    assert!(decoded.split('\0').eq(SCRIPTS.iter().copied()));
+    let mut source = SCRIPTS.concat();
+    source.push_str(include_str!("automatic_summaries.sql"));
+    assert_eq!(
+        format!("{:x}", Sha256::digest(source)),
+        env!("VAPOR_SCHEMA_DIGEST")
+    );
+}

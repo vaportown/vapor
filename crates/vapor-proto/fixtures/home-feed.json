@@ -63,7 +63,18 @@
         "wake": {
           "mode": "automatic",
           "support": "unavailable"
-        }
+        },
+        "work": [
+          {
+            "id": 1,
+            "next": "Test recovery",
+            "owner": {
+              "session": "a"
+            },
+            "status": "Waiting for review",
+            "title": "Restore backups"
+          }
+        ]
       }
     },
     {
@@ -75,7 +86,8 @@
     {
       "change": {
         "needs": [],
-        "version": 3
+        "version": 3,
+        "work": []
       }
     },
     {
@@ -106,7 +118,18 @@
             "text": "Continue?"
           }
         ],
-        "version": 5
+        "version": 5,
+        "work": [
+          {
+            "id": 1,
+            "next": "Test recovery",
+            "owner": {
+              "mission": "m"
+            },
+            "status": "Waiting for review",
+            "title": "Restore backups"
+          }
+        ]
       }
     },
     {
@@ -172,9 +195,20 @@
         "wake": {
           "mode": "automatic",
           "support": "unavailable"
-        }
+        },
+        "work": [
+          {
+            "id": 1,
+            "next": "Test recovery",
+            "owner": {
+              "mission": "m"
+            },
+            "status": "Waiting for review",
+            "title": "Restore backups"
+          }
+        ]
       }
     }
   ],
-  "format": 7
+  "format": 8
 }

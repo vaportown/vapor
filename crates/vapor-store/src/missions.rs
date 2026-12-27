@@ -488,6 +488,61 @@ fn append(conn: &SqliteConn, id: &str, new: &NewEntry, now: Secs) -> Result<u64,
     append_with_key(conn, id, new, new.key.clone(), now)
 }
 
+/// A message wakes the manager once. Its revision change also fences a
+/// manager step that read the mission before work changed hands.
+pub(crate) fn work_changed(
+    conn: &SqliteConn,
+    id: &str,
+    work: u64,
+    destination: Option<&str>,
+    now: Secs,
+) -> Result<(), String> {
+    let text = if let Some(folder) = destination {
+        if conn.execute_cached(
+            "UPDATE missions SET status_line=CASE WHEN done THEN '' ELSE status_line END,
+             done=0 WHERE id=?1 AND folder=?2 AND status IN ('active','paused')",
+            &[id.into(), folder.into()],
+        )? != 1
+        {
+            return Err("Read the mission again. It moved, was archived, or is missing.".into());
+        }
+        format!(
+            "Work {work} is open. Ask a worker to run vapor work show {work} and report the next step. The request grants no permission."
+        )
+    } else {
+        format!("Work {work} left this mission's open list.")
+    };
+    work_message(conn, id, text, now)
+}
+
+pub(crate) fn work_reviewed(
+    conn: &SqliteConn,
+    id: &str,
+    work: u64,
+    now: Secs,
+) -> Result<(), String> {
+    let text = format!(
+        "Work {work} has a review. Ask a worker to run vapor work show {work} for the current result. The request grants no permission."
+    );
+    work_message(conn, id, text, now)
+}
+
+fn work_message(conn: &SqliteConn, id: &str, text: String, now: Secs) -> Result<(), String> {
+    append(
+        conn,
+        id,
+        &NewEntry {
+            author: Author::Vapor,
+            kind: EntryKind::Message,
+            text,
+            session: None,
+            key: None,
+        },
+        now,
+    )
+    .map(drop)
+}
+
 fn append_with_key(
     conn: &SqliteConn,
     id: &str,
@@ -994,15 +1049,14 @@ impl VaporStore {
         &self,
         work: impl FnOnce(&SqliteConn) -> Result<T, String>,
     ) -> Result<T, String> {
-        work(&self.inner.lock().unwrap_or_else(|e| e.into_inner()).conn)
+        self.read(|conn| conn.with_snapshot(work))
     }
 
     fn write_missions<T>(
         &self,
         work: impl FnOnce(&SqliteConn) -> Result<T, String>,
     ) -> Result<T, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.conn.with_tx(work)
+        self.write_tx(work)
     }
 
     /// Looks up a start by its original key, even if the folder has since moved.
@@ -1897,6 +1951,10 @@ impl VaporStore {
                 return Ok(false);
             }
             let announces_success = step.notices.iter().any(|notice| !notice.failed);
+            if (step.done || announces_success) && crate::work::mission_has_open_work(conn, &step.id)? {
+                // Reload so the manager can defer completion using the current list.
+                return Ok(false);
+            }
             if old.checks.is_some() && announces_success && !step.done {
                 return Err("A mission can announce completion only after the checks pass.".into());
             }

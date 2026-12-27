@@ -380,7 +380,7 @@ async fn exchange_with_token(
     let reason = reason(&reply);
     Err(match (status, reason.is_empty()) {
         (404 | 405, true) => {
-            "The running daemon predates `vapor land`. Install this version of Vapor and run `vapor daemon restart`.".into()
+            "The running daemon does not support `vapor land`. Install a matching CLI and daemon. Run `vapor daemon restart`.".into()
         }
         (_, true) => format!("The daemon answered {status}."),
         (_, false) => format!("The daemon refused the request: {reason}."),
@@ -605,7 +605,7 @@ fn registered(reply: &Value) -> String {
         let repo = terminal_safe(landing["repo"].as_str().unwrap_or(""));
         let pr = landing["pr"].as_u64().unwrap_or(0);
         return format!(
-            "{first}\nThis session cannot be messaged: its wrapper has not asked vapord for a line, and a wrapper started before Vapor 0.7.8 never does. Watch the checks yourself with `gh pr checks {pr} -R {repo} --watch --required --fail-fast`. A session started again receives the lines."
+            "{first}\nThis session cannot receive updates from vapord. Watch the checks with `gh pr checks {pr} -R {repo} --watch --required --fail-fast`."
         );
     }
     format!("{first}\nEnd your turn. Vapor reports a failed check or a merge in this session.")
@@ -1309,7 +1309,7 @@ mod tests {
         }});
         assert_eq!(
             registered(&reply),
-            "vapord is watching https://github.com/a/b/pull/7 and queues the merge when the required checks pass.\nThis session cannot be messaged: its wrapper has not asked vapord for a line, and a wrapper started before Vapor 0.7.8 never does. Watch the checks yourself with `gh pr checks 7 -R a/b --watch --required --fail-fast`. A session started again receives the lines."
+            "vapord is watching https://github.com/a/b/pull/7 and queues the merge when the required checks pass.\nThis session cannot receive updates from vapord. Watch the checks with `gh pr checks 7 -R a/b --watch --required --fail-fast`."
         );
         let listed = json!({"repo": "a/b", "pr": 7, "phase": "checking", "cannot_message": true});
         assert_eq!(

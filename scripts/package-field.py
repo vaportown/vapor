@@ -52,7 +52,7 @@ with tempfile.TemporaryDirectory(prefix="field-package-") as workspace:
     work = ["work", "upload.test", "Test the delay.", "--file", "src/upload.rs"]
     first, = json.loads(run("--as", "ada", *work, "--json"))["entries"]
     assert first["session"] == "local:ada"
-    assert "in progress" in run("--as", "ben", *work, ok=False)
+    assert f"Reservation #{first['id']} is active." in run("--as", "ben", *work, ok=False)
     assert json.loads(run("find", "--file", "src/upload.rs", "--json"))["entries"] == [first]
     run("--as", "ada", "done", str(first["id"]))
     second, = json.loads(run("--as", "ben", *work, "--json"))["entries"]

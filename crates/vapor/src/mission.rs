@@ -240,7 +240,7 @@ fn parse(
         }
         old => {
             return Err(match instead(old) {
-                Some(instead) => format!("vapor mission {old} is gone. {instead}"),
+                Some(instead) => format!("Unknown command vapor mission {old}. {instead}"),
                 None => format!("Unknown command {old}. See vapor mission --help."),
             });
         }

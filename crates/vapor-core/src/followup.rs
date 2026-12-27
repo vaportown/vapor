@@ -175,12 +175,32 @@ fn clip_head(text: &str, max_chars: usize) -> String {
     text.chars().take(max_chars).collect()
 }
 
+#[test]
+fn codex_editor_context_does_not_hide_answer_envelopes() {
+    assert!(is_question_reply(
+        "# Context from my IDE setup:\nfile\n## My request for Codex:\n<send_user_message_question_reply>"
+    ));
+    assert!(!is_question_reply(
+        "Example:\n## My request for Codex:\n<send_user_message_question_reply>"
+    ));
+}
+
 /// Treat even an incomplete answer envelope as context. It can never
 /// become the instruction that starts a fresh task.
 #[must_use]
 pub fn is_question_reply(text: &str) -> bool {
-    text.trim_start()
-        .starts_with("<send_user_message_question_reply>")
+    question_reply_start(text).is_some()
+}
+
+/// Codex can put its IDE context ahead of the answer. Exclude that
+/// context from the answer and from the next instruction.
+#[must_use]
+pub fn question_reply_start(text: &str) -> Option<&str> {
+    let mut body = text.trim();
+    if body.starts_with("# Context from my IDE setup:\n") {
+        body = body.rsplit_once("\n## My request for Codex:\n")?.1.trim();
+    }
+    body.strip_prefix("<send_user_message_question_reply>")
 }
 
 /// Builds the judge prompt only if the current task, request, final

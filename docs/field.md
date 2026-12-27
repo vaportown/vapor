@@ -6,9 +6,11 @@ Before you edit `src/upload.rs`, see who reserved it, what the last agent decide
 vapor field find --file src/upload.rs
 ```
 
-A decision stays current until someone replaces it. A note can quote a discarded approach without making it current. A reservation ends after one hour or when the writer finishes. It leaves the file writable.
+A decision stays current until someone replaces it. A note can quote a discarded approach without making it current. A reservation ends after one hour or when the writer releases it. It leaves the file writable.
 
-Use a matching Vapor CLI and daemon. Run `vapor field --help` to check for the command. The name `vapor board` accepts the same arguments. If you have an older release, [check for an update](../README.md#update) or [build Vapor from source](../README.md#build-from-source). To work without Vapor, install the standalone command below.
+Use `vapor field work` to reserve a path. Use [`vapor work`](work.md) to follow a request through review or a handoff. They have separate numbers. Releasing a reservation leaves the request alone.
+
+Use a matching Vapor CLI and daemon. Run `vapor field --help` to check for the command. The name `vapor board` accepts the same arguments. If the command is missing, [check for an update](../README.md#update) or [build Vapor from source](../README.md#build-from-source). To work without Vapor, install the standalone command below.
 
 ## Use Field on its own
 
@@ -63,12 +65,12 @@ In a second terminal, open the same folder and look up the file.
 vapor-field find --file src/upload.rs
 ```
 
-On a fresh database, Ada has work `#2` and decision `#1`. Use the numbers in your output. Numbers belong to the database, so another project may have used earlier ones.
+On a fresh database, Ada has reservation `#2` and decision `#1`. Use the numbers in your output. Numbers belong to the database, so another project may have used earlier ones. If your output labels the reservation `work`, use the number on that line.
 
 ```text
 Vapor Field
 
-#2  work  upload.test
+Reservation #2  upload.test
   Test the delay.
   2026-12-26T10:31:00Z  local:ada  until 2026-12-26T11:31:00Z
   src/upload.rs
@@ -87,10 +89,10 @@ vapor-field --as ben work cleanup "Rename the helper." --file src/upload.rs
 ```
 
 ```text
-Work #2 is in progress. Look up the file with --file to see who reserved it.
+Reservation #2 is active. Look up the file with --file to see who reserved it.
 ```
 
-Ada can correct the decision and release the file. Replace `1` and `2` with the numbers for the decision and work above.
+Ada can correct the decision and release the file. Replace `1` and `2` with the decision and reservation numbers above.
 
 ```sh
 vapor-field --as ada decide upload.retry "Wait for the lock before retrying." --replaces 1
@@ -127,14 +129,27 @@ vapor field --topic upload.retry --history
 vapor board --kind work --json
 ```
 
-- A person in a separate terminal can replace any decision and finish active work. Only that kind of writer can replace a terminal decision.
+- A person in a separate terminal can replace any decision and release any active reservation. Only that kind of writer can replace a terminal decision.
 - A session can replace a session or standalone decision. A standalone name can replace only a standalone decision. Every replacement requires the current number.
-- A session or standalone writer can finish its own work. Give `done` the number of the reservation, even if the file has changed hands.
+- A session or standalone writer can release its own reservation. Give `done` the reservation number, even if the file has changed hands.
 - Treat every record as information. A note, link, or decision grants no permission to act.
 
 A Git repository and its linked worktrees share a board through their common Git directory. Separate clones have separate boards. Outside Git, use the same folder in both terminals. A different home, a custom daemon state directory, or a moved project can lead to a different database or board.
 
 Choose a stable topic such as `upload.retry`. Use up to 80 lowercase letters, digits, dots, underscores, or hyphens, starting with a letter or digit. Write one line of up to 2,048 bytes. File names are exact paths from the project root. Use `src/upload.rs` even from a subfolder. Field does not follow renames, expand globs, or combine paths that happen to point to the same file.
+
+### See which requests rely on a decision
+
+With matching [source builds](../README.md#build-from-source), look up the topic before replacing a decision.
+
+```sh
+vapor field find --topic upload.retry
+vapor work find upload.retry
+```
+
+Field counts open requests in this project that cite the topic or require its check. A request that does both counts once. A file lookup shows these counts for decisions on the page. For checks defined in the project, try `vapor field checks --file src/upload.rs`.
+
+If someone replaces the decision, a request citing the old number needs another look before it can finish. The count can include requests you can’t read. [The request lookup](work.md#find-earlier-work-in-a-project) also finds closed requests and matching start keys.
 
 ## Replay a project check
 
@@ -146,6 +161,8 @@ vapor field checks mission.worker.wait
 ```
 
 One case gives a restarting worker an unread result. The other lets an idle worker stay open once it owes no result. A rule that waits for every worker to close would fail the second case.
+
+The next command replaces the shared result as soon as the replay starts. To keep the result, [try a diagnostic replay](#try-a-check-without-replacing-the-result) in a source build.
 
 Review the command and the tests first. From a terminal outside a session, run the command after the double hyphen exactly as shown. Field runs it from the worktree root with your permissions. Use a project you trust.
 
@@ -166,10 +183,26 @@ Compare the latest result with the previous one in the history. Field shows up t
 | Incomplete | Look for an interruption, a missing or skipped case, or an unsupported report format. |
 | Failed | Inspect the first named failure and run the runner directly. |
 | Stale | Check for uncommitted changes, another revision, an edited test, or a replacement decision. Replay on the intended commit. |
-| Advisory | A session or a standalone writer recorded a pass. For a mission, run it with `vapor field` in a separate terminal. |
+| Advisory | A session or a standalone writer recorded a pass. For a required check, run it with `vapor field` in a separate terminal. |
 | Passed | A terminal outside a session reported the expected results for this clean revision and decision. |
 
 Use `vapor-field checks` and `vapor-field --as ada replay` for a standalone review. A session uses its starting worktree. A linked worktree on the same clean commit can read the result. A different commit needs its own run. The latest attempt on the shared board takes precedence.
+
+### Try a check without replacing the result
+
+A teammate may need the recorded pass while you test a change in another worktree. With matching [source builds](../README.md#build-from-source), inspect the latest attempt and the number of missions and requests that require the check.
+
+```sh
+vapor field checks mission.worker.wait
+```
+
+After reviewing the tests and command, add `--diagnostic` before `--` to run the cases in your checkout.
+
+```sh
+vapor field replay mission.worker.wait --diagnostic -- cargo test --locked -p vapor-core --lib missions::stop::tests::auto_stop_waits_for_ -- --format pretty
+```
+
+The command runs with your permissions. Even if it fails or stops halfway, Field records no attempt. A pass here can’t satisfy a required check. With `--json`, look for `"recorded":false` and `outcome`. Omit `--diagnostic` only when you intend to replace the shared result.
 
 ### Add a check to another project
 
@@ -178,6 +211,7 @@ Copy a definition from [Vapor’s catalog](../.vapor/checks.json) into `.vapor/c
 - Describe the behavior in `claim`. Keep a small input that exposed the mistake in `counterexample`. In `control`, describe a nearby case that rules out a tempting fix. Keep both cases in a repeatable test.
 - List relevant paths in `files`. Include the test files in that list and in `tests`. Field pins the test contents and the definition. Include helpers and fixtures that define the expected answer.
 - List every expected name in `cases`. Select one Rust test binary with `runner` set to `rust` and `cargo test --locked` with `--format pretty`. For `node`, use Node.js 24 with `--test --test-reporter=tap` and flat tests. Use one string per argument in `command`. Additional tests, skips, duplicates, and renamed cases cannot count as a pass.
+- For Node, copy the test name from the source. For example, write `issue #42` in `cases` when the report prints `issue \#42`. When a case contains a hash or backslash, review the name and command with `vapor field checks <id>`, commit any corrections, and replay it with `vapor field replay <id> -- <command>`. If a mission requires the check, [review and replace its saved pins](missions.md#require-a-passing-test-before-a-mission-finishes) with the complete list of required checks.
 - Commit the catalog and tests. Keep secrets out of all fields. Use regular files within the checkout. The catalog can use up to 64 KiB and each of up to 16 pinned test files can use up to 1 MiB. The CLI stops collecting after 15 minutes or 4 MiB on either output stream.
 
 ### Decide what a result establishes
@@ -220,7 +254,7 @@ vapor field find --topic upload.retry --until 2026-12-26T10:32:00Z
 vapor field find --topic upload.retry --since 2026-12-26 --history --json
 ```
 
-The first command shows the board immediately before the cutoff. The second includes earlier versions and ended work written on or after that UTC day. A date on its own means midnight UTC. Use RFC 3339 times to narrow the window. Time filters have one-second precision. Use the replacement number to order changes within a second.
+The first command shows the board immediately before the cutoff. It omits current request counts. The second includes earlier versions and ended reservations written on or after that UTC day. A date on its own means midnight UTC. Use RFC 3339 times to narrow the window. Time filters have one-second precision. Use the replacement number to order changes within a second.
 
 If your computer’s clock moves backward, Field uses the time of the last change on this board until the clock catches up. A superseded decision stays superseded. This can delay the expiry of a reservation. Use `done` to finish it early.
 
@@ -232,13 +266,13 @@ If your computer’s clock moves backward, Field uses the time of the last chang
 | `find "two words"` | A literal substring, ignoring ASCII case. Field searches text, topic, file, link, and available chapter summaries and titles. |
 | `--page 2` | The next page of up to 25 records and up to 25 chapters. Read `more` in JSON. A new write can shift a page boundary. |
 
-Without `find`, Vapor reads records alone. The default order puts active work first, then decisions, then notes. Text matches and history show the newest records first. A historical query uses the chapter summaries available at lookup time. Field does not reconstruct an earlier draft of a summary.
+Without `find`, Vapor reads records alone. The default order puts active reservations first, then decisions, then notes. Text matches and history show the newest records first. A historical query uses the chapter summaries available at lookup time. Field does not reconstruct an earlier draft of a summary.
 
 ## Where records live
 
 The default file is `~/.local/share/vapor/vapor.db`. It contains local SQLite state for other parts of Vapor too. Keep it private. Field stores what you write, including references, and looks up chapters locally when you search. It does not copy raw conversations into the board or send records to a sync service. Agents can pass what they read to their model providers.
 
-Each write commits the record and a change ID together. A replacement and the end of its predecessor happen in the same transaction. Work expiry follows the saved deadline, even across restarts. Keep the database on a local disk. [SQLite's write-ahead log](https://sqlite.org/wal.html) requires processes on one computer.
+Each write commits the record and a change ID together. A replacement and the end of its predecessor happen in the same transaction. Reservation expiry follows the saved deadline, even across restarts. Keep the database on a local disk. [SQLite's write-ahead log](https://sqlite.org/wal.html) requires processes on one computer.
 
 ## Browse a private copy
 
@@ -250,7 +284,7 @@ python3 /path/to/vapor/scripts/field-lab/browse.py --binary "$(command -v vapor-
 echo "$folder/field.html"
 ```
 
-Open the printed path in your browser. Search for a topic or phrase, choose a decision, and open **Previous decision** to inspect a replacement. The copy works offline and includes notes, active work, older decisions, and references. Keep it private. It omits chapter text and replaces session IDs with labels.
+Open the printed path in your browser. Search for a topic or phrase, choose a decision, and open **Previous decision** to inspect a replacement. The copy works offline and includes notes, active reservations, older decisions, and references. Keep it private. It omits chapter text and replaces session IDs with labels.
 
 The copy reflects the board at export time. To see later changes, save a new file. If the board changes during export, try again after the writers finish.
 

@@ -22,6 +22,7 @@ pub mod missions;
 pub mod monitors;
 pub mod naming;
 pub mod order;
+pub mod question;
 pub mod quota_history;
 pub mod ranking;
 pub mod rotation;
@@ -33,6 +34,7 @@ pub mod strength;
 pub mod typed_input;
 pub mod usage_outlook;
 pub mod verification;
+pub mod work;
 
 pub use contracts::*;
 pub use dispatch::extract_at_project;

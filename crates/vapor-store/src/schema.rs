@@ -5,47 +5,22 @@
 
 use crate::sqlite_ffi::SqliteConn;
 use crate::{landings, shepherd};
-use sha2::{Digest, Sha256};
-use std::sync::OnceLock;
 
-/// In the order they run. Each one can run again on a database that has its tables.
-const SCRIPTS: &[&str] = &[
-    include_str!("schema.sql"),
-    include_str!("session_input.sql"),
-    include_str!("missions.sql"),
-    include_str!("events.sql"),
-    include_str!("landings.sql"),
-    include_str!("notifications.sql"),
-    include_str!("disk_watch.sql"),
-    include_str!("definitions.sql"),
-    include_str!("harness_health.sql"),
-    include_str!("harness_quota_history.sql"),
-    include_str!("session_limit_history.sql"),
-    include_str!("usage_readings.sql"),
-    include_str!("shepherd.sql"),
-    include_str!("retired.sql"),
-    include_str!("used.sql"),
-    include_str!("mission_limits.sql"),
-    include_str!("mission_auto_stop.sql"),
-    include_str!("field.sql"),
-    include_str!("verification.sql"),
-    include_str!("views.sql"),
-    include_str!("monitors.sql"),
-];
+fn scripts() -> Result<String, String> {
+    const SIZE: usize = include!(concat!(env!("OUT_DIR"), "/schema.len"));
+    let packed = include_bytes!(concat!(env!("OUT_DIR"), "/schema.z"));
+    miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(packed, SIZE)
+        .ok()
+        .filter(|bytes| bytes.len() == SIZE)
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .ok_or_else(|| "Vapor could not read its embedded schema.".into())
+}
 
 /// The `_vapor_meta` value an open records once it has migrated a store: this version, its
 /// scripts, and SQLite's schema cookie, which every schema change advances. A later open
 /// that reads the same value knows the scripts would change nothing.
 fn mark(conn: &SqliteConn) -> Result<String, String> {
-    static BUILD: OnceLock<String> = OnceLock::new();
-    let build = BUILD.get_or_init(|| {
-        // The summary queue is installed only on opt-in, but an existing
-        // queue still needs to migrate when its definition changes.
-        let mut source = SCRIPTS.concat();
-        source.push_str(include_str!("automatic_summaries.sql"));
-        let scripts = Sha256::digest(source);
-        format!("{}-{scripts:x}", env!("CARGO_PKG_VERSION"))
-    });
+    let build = concat!(env!("CARGO_PKG_VERSION"), "-", env!("VAPOR_SCHEMA_DIGEST"));
     let rows = conn.query("PRAGMA main.schema_version", &[])?;
     let cookie = rows.first().ok_or("SQLite reported no schema version")?;
     Ok(format!("{build}:{}", cookie.get_i64(0)))
@@ -90,9 +65,10 @@ pub(crate) fn migrate(conn: &SqliteConn) -> Result<(), String> {
     if !is_current(conn) {
         #[cfg(test)]
         RUNS.with(|runs| runs.set(runs.get() + 1));
+        let sql = scripts()?;
         // One transaction: a script that fails leaves the database as it was.
         conn.with_tx(|tx| {
-            for script in SCRIPTS {
+            for script in sql.split('\0') {
                 tx.exec_batch(script)?;
             }
             landings::migrate(tx)?;

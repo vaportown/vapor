@@ -6,7 +6,7 @@
 use super::{
     ModelFamily, Path, ProviderKind, Value, automatic::QUOTE_UNAVAILABLE, mission_routing,
 };
-use crate::trail::pricing::{Catalog, Counts, Receipt};
+use crate::trail::pricing::{Counts, Receipt, price_references};
 use std::time::Duration;
 use vapor_providers::digest::Usage;
 
@@ -42,7 +42,6 @@ pub(super) async fn forecast(
     fuel: f64,
     provider: ProviderKind,
     native: &str,
-    catalog: Catalog<'_>,
 ) -> Result<(Reference, Value), &'static str> {
     let exact = mission_routing::forecast_model(provider, native).ok_or("model")?;
     let (family, _) = ModelFamily::release(exact).ok_or("model")?;
@@ -58,7 +57,9 @@ pub(super) async fn forecast(
         if reference.has_price(path).await? {
             return Ok(reference);
         }
-        let releases = catalog.models(provider).await.ok_or(QUOTE_UNAVAILABLE)?;
+        let releases = price_references(path, provider)
+            .await
+            .ok_or(QUOTE_UNAVAILABLE)?;
         for model in candidates(releases, family, exact) {
             reference.model = model;
             if reference.has_price(path).await? {
@@ -113,10 +114,23 @@ impl Reference {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     #[tokio::test]
     async fn backup_helpers_use_only_their_own_family_for_pricing() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("trail");
+        vapor_test_support::write_executable(
+            &bin,
+            r#"#!/bin/sh
+set -eu
+case "$*" in
+    "price-references --provider openai") echo '["gpt-5.6-terra","gpt-6.1-terra","gpt-6.1-terra"]' ;;
+    "price-references --provider google") echo '["gemini-4-hydrogen"]' ;;
+    *) exit 1 ;;
+esac
+"#,
+            0o700,
+        );
         for (provider, native, expected) in [
             (
                 ProviderKind::Codex,
@@ -134,8 +148,7 @@ mod tests {
             let (family, _) = ModelFamily::release(exact).unwrap();
             assert_eq!(
                 candidates(
-                    Catalog::Legacy(None)
-                        .models(vapor_providers::trail::provider(provider))
+                    price_references(&bin, vapor_providers::trail::provider(provider))
                         .await
                         .unwrap(),
                     family,
@@ -149,18 +162,19 @@ mod tests {
     #[tokio::test]
     async fn only_helium_releases_can_supply_a_missing_helium_price() {
         let dir = tempfile::tempdir().unwrap();
-        let cache = dir.path().join("rates.json");
-        std::fs::write(
-            &cache,
-            json!({"providers":{"google":{
-                "gemini-4-hydrogen":{}, "gemini-5-helium":{}, "gemini-6-helium-preview":{}
-            }}})
-            .to_string(),
-        )
-        .unwrap();
+        let bin = dir.path().join("trail");
+        vapor_test_support::write_executable(
+            &bin,
+            r#"#!/bin/sh
+set -eu
+test "$*" = "price-references --provider google"
+echo '["gemini-4-hydrogen","gemini-5-helium","gemini-6-helium-preview"]'
+"#,
+            0o700,
+        );
         assert_eq!(
             candidates(
-                Catalog::Legacy(Some(cache)).models("google").await.unwrap(),
+                price_references(&bin, "google").await.unwrap(),
                 ModelFamily::Helium,
                 "gemini-helium"
             ),
@@ -172,21 +186,16 @@ mod tests {
     async fn an_unpriced_family_waits_and_new_prices_take_effect_on_the_next_forecast() {
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("trail");
-        let cache = dir.path().join("rates.json");
-        std::fs::write(
-            &cache,
-            json!({"providers":{"anthropic":{
-                "claude-sonnet-5-9":{}, "claude-sonnet-5-10":{}, "claude-opus-6":{},
-                "claude-sonnet-6-preview":{}
-            }}})
-            .to_string(),
-        )
-        .unwrap();
         vapor_test_support::write_executable(
             &bin,
             r#"#!/bin/sh
 set -eu
 case "$1" in
+    price-references)
+        test "$2 $3" = "--provider anthropic"
+        echo q >> "$0.catalog"
+        if test -f "$0.bad"; then echo '["claude-sonnet-5-10",null]'; exit 0; fi
+        echo '["claude-sonnet-5-9","claude-sonnet-5-10","claude-opus-6","claude-sonnet-6-preview","claude-sonnet-5-5","claude-sonnet-5","claude-sonnet-4-6"]' ;;
     helper-receipt)
         model=$(sed -n 's/.*"model":"\([^"]*\)".*/\1/p')
         echo "$model" >> "$0.asked"
@@ -207,17 +216,10 @@ esac
 "#,
             0o700,
         );
-        let check = || {
-            forecast(
-                &bin,
-                "login",
-                4.0,
-                ProviderKind::Claude,
-                "claude-sonnet-6",
-                Catalog::Legacy(Some(cache.clone())),
-            )
-        };
+        let check = || forecast(&bin, "login", 4.0, ProviderKind::Claude, "claude-sonnet-6");
         assert_eq!(check().await.err(), Some("price"));
+        let catalog = dir.path().join("trail.catalog");
+        assert_eq!(std::fs::read_to_string(&catalog).unwrap(), "q\n");
         let forecasts = dir.path().join("trail.forecasts");
         assert!(!forecasts.exists());
         let asked = dir.path().join("trail.asked");
@@ -237,11 +239,19 @@ esac
         );
         assert!(!forecasts.exists());
         std::fs::remove_file(broken).unwrap();
+        let bad = dir.path().join("trail.bad");
+        std::fs::write(&bad, "").unwrap();
+        assert_eq!(check().await.err(), Some(QUOTE_UNAVAILABLE));
+        assert!(!forecasts.exists());
+        std::fs::remove_file(&bad).unwrap();
         let (reference, report) = check().await.unwrap();
         assert_eq!(reference.model, "claude-sonnet-5-10");
         assert_eq!(report["fit"], "no");
         std::fs::write(priced, "claude-sonnet-5-10\nclaude-sonnet-6\n").unwrap();
+        // An exact price needs no catalog, even if its output is broken.
+        std::fs::write(&bad, "").unwrap();
         assert_eq!(check().await.unwrap().0.model, "claude-sonnet-6");
+        assert_eq!(std::fs::read_to_string(catalog).unwrap(), "q\nq\nq\n");
         assert_eq!(
             std::fs::read_to_string(forecasts).unwrap(),
             "claude-sonnet-5-10\nclaude-sonnet-6\n"
@@ -260,6 +270,9 @@ esac
             r#"#!/bin/sh
 set -eu
 case "$1" in
+    price-references)
+        test "$2 $3" = "--provider anthropic"
+        echo '["claude-sonnet-5-5"]' ;;
     helper-receipt)
         case "$(cat)" in
             *'"model":"claude-sonnet-5-5"'*) echo '{"microfuel":1,"basis":"test"}' ;;
@@ -276,16 +289,9 @@ esac
             0o700,
         );
         let native = "claude-sonnet-5-6";
-        let (reference, _) = forecast(
-            &bin,
-            "login",
-            4.0,
-            ProviderKind::Claude,
-            native,
-            Catalog::Legacy(None),
-        )
-        .await
-        .unwrap();
+        let (reference, _) = forecast(&bin, "login", 4.0, ProviderKind::Claude, native)
+            .await
+            .unwrap();
         assert_eq!(reference.model, "claude-sonnet-5-5");
         let forecasts = std::fs::read_to_string(dir.path().join("trail.forecasts")).unwrap();
         assert_eq!(forecasts, "claude-sonnet-5-5\n");

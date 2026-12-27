@@ -85,7 +85,7 @@ pub(crate) fn import(state: &DaemonState, db: &VaporStore, now: Secs) -> bool {
             true
         }
         Err(e) => {
-            eprintln!("vapord: the Missions from before 0.8 couldn't be moved: {e}");
+            eprintln!("vapord: couldn't import saved missions: {e}");
             false
         }
     }

@@ -156,21 +156,119 @@ fn as_screen(lines: &[String]) -> VtScreen {
     screen
 }
 
+#[test]
+fn a_right_aligned_dialog_below_the_draft_blocks_enter_in_every_client() {
+    use vapor_vt::{prompt_echo, prompt_echo_while_working};
+    let rule = "─".repeat(60);
+    let prompt = "Vapor: Check the build.";
+    for (provider, mark) in [
+        (ProviderKind::Antigravity, ">"),
+        (ProviderKind::ClaudeCode, "❯"),
+        (ProviderKind::Codex, "»"),
+    ] {
+        for hint in [
+            "Enter to confirm",
+            "Enter\u{a0}to\u{a0}confirm",
+            "Enter to select",
+            "Enter  to  confirm",
+            "(Enter to confirm)",
+            "[Enter to select]",
+            "Press [Enter] to confirm",
+            "[⏎] approve",
+            "↵ to select",
+            "Press Return: proceed",
+            "⚠Enter to confirm",
+            "Enter to accept",
+            "enter confirm",
+            "enter Select",
+            "Press Return to approve",
+            "↑/↓ navigate · ⏎ choose",
+            "? for shortcuts    Enter to accept",
+        ] {
+            let mut screen = VtScreen::new(10, 64, 0);
+            let editor = format!("{rule}\r\n{mark} {prompt}\r\n{rule}\r\n{hint:>60}");
+            screen.feed(editor.as_bytes());
+            assert_eq!(
+                prompt_echo(provider, &screen, prompt),
+                None,
+                "{provider:?} {hint:?}"
+            );
+            assert_eq!(
+                prompt_echo_while_working(provider, &screen, prompt),
+                None,
+                "{provider:?} {hint:?}"
+            );
+        }
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(128))]
 
+    // [sessions.open] A partial repaint, an extra word, or a missing tail
+    // cannot authorize Enter. Each client must recognize the finished draft.
+    #[test]
+    fn the_same_wrapped_message_survives_redraws_in_every_client(
+        width in 36usize..=144, chunk in 1usize..=97,
+        repeats in 1usize..=14, busy in any::<bool>(),
+        drift in ui_drift(),
+    ) {
+        use vapor_vt::{PromptEcho, prompt_echo, prompt_echo_while_working};
+        let prefix = if busy { "/btw Vapor: " } else { "Vapor: " };
+        let stem = format!("{prefix}Check {}", "package/build-".repeat(repeats));
+        let prompt = format!("{stem}17. Review 测试.");
+        let rule = "─".repeat(width);
+        for (provider, mark, footer) in [
+            (ProviderKind::ClaudeCode, "❯", if busy { "esc to interrupt" } else { "? for shortcuts" }),
+            (ProviderKind::Codex, "»", if busy { "tab to queue message" } else { "⌃/ for side" }),
+            (ProviderKind::Antigravity, ">", if busy { "esc to cancel" } else { "auto · Gemini 4" }),
+        ] {
+            let header = if busy && provider == ProviderKind::Codex {
+                "• Working (1s • esc to interrupt)\r\n"
+            } else { "" };
+            let model = if provider == ProviderKind::Codex { "  GPT-6 high · ~/work\r\n" } else { "" };
+            let footer = drift_chrome(footer, drift);
+            let start = stem.as_bytes().chunks(width - 6)
+                .map(|part| std::str::from_utf8(part).unwrap()).collect::<Vec<_>>().join("\r\n  ");
+            let mut screen = VtScreen::new(20, width, 0);
+            for (end, complete) in [("", false), ("17. Review 测试. edit", false), ("17. Review 测试.", true)] {
+                let frame = format!("\x1b[2J\x1b[H{header}{rule}\r\n{mark} {start}\r\n  {end}\r\n{rule}\r\n{model}  {footer}");
+                screen.feed(b"\x1b[?2026h");
+                for bytes in frame.as_bytes().chunks(chunk) {
+                    screen.feed(bytes);
+                }
+                prop_assert_eq!(prompt_echo_while_working(provider, &screen, &prompt), None);
+                screen.feed(b"\x1b[?2026l");
+                prop_assert_eq!(prompt_echo_while_working(provider, &screen, &prompt),
+                    complete.then_some(PromptEcho::Complete), "{:?} {:?}", provider, frame);
+                prop_assert_eq!(prompt_echo(provider, &screen, &prompt),
+                    (complete && !busy).then_some(PromptEcho::Complete), "{:?} {:?}", provider, frame);
+            }
+        }
+    }
+
     #[test]
     fn wrapped_main_badge_keeps_the_entire_draft_in_the_echo_check(
-        word in "[a-z]{1,12}", chunk in 1usize..=96, width in 48usize..=100,
+        word in "[a-z]{1,12}", chunk in 1usize..=96, width in 36usize..=100,
+        hint in prop::sample::select(vec!["← for agents · ? for shortcuts", "⌃/ for side", "^/ for side"]),
+        drift in ui_drift(), warnings in any::<bool>(),
+        (first, last) in prop::sample::select(vec![
+            (" · Test · Main", "[default]"),
+            (" · Test ·", "Main [default]"),
+            (" · Test", "· Main [default]"),
+            (" ·", "Test · Main [default]"),
+        ]),
     ) {
         let rule = "─".repeat(width);
         let prompt = "Check the build";
+        let status = if warnings && !hint.starts_with('←') { "   ⚠ 1 · f2" } else { "" };
+        let keys = drift_chrome(&format!("{hint}{status}"), drift);
         for (draft, badge, matches) in [
-            (prompt.to_owned(), "[default]".to_owned(), true),
-            (format!("{prompt}\r\n  {word}"), "[default]".to_owned(), false),
-            (prompt.to_owned(), format!("[default] {word}…"), false),
+            (prompt.to_owned(), last.to_owned(), true),
+            (format!("{prompt}\r\n  {word}"), last.to_owned(), false),
+            (prompt.to_owned(), format!("{last} {word}…"), false),
         ] {
-            let frame = format!("{rule}\r\n» {draft}\r\n{rule}\r\n  GPT-6 high · ~/work · Main\r\n  {badge}\r\n  ← for agents · ? for shortcuts");
+            let frame = format!("{rule}\r\n» {draft}\r\n{rule}\r\n  GPT-6 high · ~/work{first}\r\n  {badge}\r\n  {keys}");
             let mut screen = VtScreen::new(12, width, 0);
             for bytes in frame.as_bytes().chunks(chunk) {
                 screen.feed(bytes);
@@ -991,6 +1089,8 @@ fn a_footer_like_line_in_a_draft_keeps_the_words_after_it() {
         "? for shortcuts",
         "83% context left",
         "tab to queue message",
+        "⌃/ for side",
+        "^/ for side   ∞ Persistent · ⚠ 2 · f2",
         "⚠ 1 warning · f2 to view",
     ] {
         let mut screen = VtScreen::new(16, 100, 0);

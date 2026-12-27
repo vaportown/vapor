@@ -6,9 +6,12 @@
 
 use crate::{
     VaporStore,
-    sqlite_ffi::{SqlVal, SqliteConn},
+    sqlite_ffi::{SqlRow, SqlVal, SqliteConn},
 };
-use vapor_proto::verification::{Attempt, CheckOutcome, Requirement};
+use vapor_proto::{
+    verification::{Attempt, CheckOutcome, Requirement},
+    work::Record,
+};
 
 #[derive(Clone, Debug, Default)]
 pub struct Fence {
@@ -18,8 +21,12 @@ pub struct Fence {
     attempts: Vec<u64>,
 }
 
-fn decision(conn: &SqliteConn, project: &str, topic: &str) -> Result<Option<u64>, String> {
-    Ok(conn.query("SELECT id FROM field_entries WHERE project=?1 AND topic=?2 AND kind='decision' AND ended IS NULL", &[project.into(),topic.into()])?.first().map(|row|row.get_u64(0)))
+pub(crate) fn decision(
+    conn: &SqliteConn,
+    project: &str,
+    topic: &str,
+) -> Result<Option<u64>, String> {
+    Ok(conn.query_cached("SELECT id FROM field_entries WHERE project=?1 AND topic=?2 AND kind='decision' AND ended IS NULL", &[project.into(),topic.into()])?.first().map(|row|row.get_u64(0)))
 }
 
 fn history(
@@ -33,28 +40,127 @@ fn history(
          FROM field_attempts WHERE project=?1 AND topic=?2 ORDER BY number DESC LIMIT ?3",
         &[project.into(), topic.into(), count.into()],
     )?;
-    rows.into_iter()
-        .map(|row| {
-            Ok(Attempt {
-                number: row.get_u64(0),
-                revision: row.get_string(1),
-                clean: row.get_u64(2) != 0,
-                digest: row.get_string(3),
-                decision: (row.get_u64(4) != 0).then(|| row.get_u64(4)),
-                author: row.get_opt_string(5),
-                started: row.get_u64(6),
-                finished: (row.get_u64(7) != 0).then(|| row.get_u64(7)),
-                outcome: match row.text(8) {
-                    "passed" => CheckOutcome::Passed,
-                    "failed" => CheckOutcome::Failed,
-                    "incomplete" => CheckOutcome::Incomplete,
-                    _ => return Err("Unknown Field outcome.".into()),
-                },
-                failed_case: row.get_opt_string(9),
-                worktree: row.get_string(10),
+    rows.iter().map(decode_attempt).collect()
+}
+
+fn decode_attempt(row: &SqlRow) -> Result<Attempt, String> {
+    Ok(Attempt {
+        number: row.get_u64(0),
+        revision: row.get_string(1),
+        clean: row.get_u64(2) != 0,
+        digest: row.get_string(3),
+        decision: (row.get_u64(4) != 0).then(|| row.get_u64(4)),
+        author: row.get_opt_string(5),
+        started: row.get_u64(6),
+        finished: (row.get_u64(7) != 0).then(|| row.get_u64(7)),
+        outcome: match row.text(8) {
+            "passed" => CheckOutcome::Passed,
+            "failed" => CheckOutcome::Failed,
+            "incomplete" => CheckOutcome::Incomplete,
+            _ => return Err("Unknown Field outcome.".into()),
+        },
+        failed_case: row.get_opt_string(9),
+        worktree: row.get_string(10),
+    })
+}
+
+// A pin's digest and reviewed head can differ between requests, even when
+// they share the same latest replay. Compare them separately for each card.
+pub(crate) struct WorkEvidence(Vec<SqlRow>);
+
+impl WorkEvidence {
+    pub(crate) fn load(conn: &SqliteConn, records: &[Record]) -> Result<Self, String> {
+        let keys: Vec<_> = records
+            .iter()
+            .filter(|r| r.open())
+            .flat_map(|r| {
+                r.checks
+                    .iter()
+                    .map(move |pin| (r.project.as_str(), pin.id.as_str()))
             })
-        })
-        .collect()
+            .collect();
+        if keys.is_empty() {
+            return Ok(Self(Vec::new()));
+        }
+        // Seek once per (project, topic) in field_attempt_order. A newer
+        // unfinished replay supersedes an older pass, even across worktrees.
+        let rows = conn.query_cached(
+            "WITH pins(project,topic) AS (
+                 SELECT DISTINCT json_extract(value,'$[0]'),json_extract(value,'$[1]')
+                 FROM json_each(?1))
+             SELECT a.number,a.revision,a.clean,a.digest,a.decision,a.author,a.started,
+                    a.finished,a.outcome,a.failed_case,a.worktree,a.project,a.topic,d.id
+             FROM pins p
+             JOIN field_attempts a ON a.number=(
+                 SELECT number FROM field_attempts
+                 WHERE project=p.project AND topic=p.topic
+                 ORDER BY number DESC LIMIT 1)
+             LEFT JOIN field_entries d ON d.project=a.project AND d.topic=a.topic
+                 AND d.kind='decision' AND d.ended IS NULL
+             ORDER BY a.project,a.topic",
+            &[serde_json::to_string(&keys)
+                .map_err(|e| e.to_string())?
+                .into()],
+        )?;
+        Ok(Self(rows))
+    }
+
+    pub(crate) fn hint(&self, record: &Record) -> Result<(), String> {
+        let head = record.target.as_ref().map(|t| t.head.as_str());
+        for pin in &record.checks {
+            let key = (record.project.as_str(), pin.id.as_str());
+            let row = self
+                .0
+                .binary_search_by(|row| (row.text(11), row.text(12)).cmp(&key))
+                .ok()
+                .map(|i| &self.0[i]);
+            let attempt = row.map(decode_attempt).transpose()?;
+            let current = row.and_then(|r| r.get_opt_i64(13)).map(|id| id as u64);
+            check_attempt(attempt.as_ref(), current, pin, head, None)?;
+        }
+        Ok(())
+    }
+}
+
+// A summary can rule out a replay from the database alone. Only the finish
+// path also pins the attempt number after inspecting the current worktree.
+fn check_latest(
+    conn: &SqliteConn,
+    project: &str,
+    pin: &Requirement,
+    head: Option<&str>,
+    number: Option<u64>,
+) -> Result<(), String> {
+    let rows = history(conn, project, &pin.id, 1)?;
+    check_attempt(
+        rows.first(),
+        decision(conn, project, &pin.id)?,
+        pin,
+        head,
+        number,
+    )
+}
+
+fn check_attempt(
+    latest: Option<&Attempt>,
+    current: Option<u64>,
+    pin: &Requirement,
+    head: Option<&str>,
+    number: Option<u64>,
+) -> Result<(), String> {
+    let why = match latest {
+        None => "is missing",
+        Some(a) if number.is_some_and(|n| n != a.number) => "changed during verification",
+        Some(a) if a.digest != pin.digest => "uses a different test definition",
+        Some(a) if head.is_some_and(|sha| sha != a.revision) => "ran on another commit",
+        Some(a) if a.decision != current => "predates the current decision",
+        Some(a) if !a.clean => "ran with uncommitted changes",
+        Some(a) if a.finished.is_none() || a.outcome == CheckOutcome::Incomplete => "is incomplete",
+        Some(a) if a.outcome == CheckOutcome::Failed => "failed",
+        Some(a) if a.author.is_some() => "is advisory",
+        Some(_) => return Ok(()),
+    };
+    Err(format!("Field replay for {} {why}.", pin.id))
 }
 
 impl Fence {
@@ -64,29 +170,55 @@ impl Fence {
             && self.attempts.len() == pins.len()
     }
     pub fn validate(&self, conn: &SqliteConn) -> Result<(), String> {
+        self.validate_at(conn, None)
+    }
+
+    pub(crate) fn validate_work(
+        &self,
+        conn: &SqliteConn,
+        work: &vapor_proto::work::Record,
+    ) -> Result<(), String> {
+        if work.checks.is_empty() {
+            return Ok(());
+        }
+        if self.project != work.project
+            || self.pins != work.checks
+            || self.attempts.len() != work.checks.len()
+        {
+            return Err("The project or its required checks changed. Read the work again.".into());
+        }
+        self.validate_at(
+            conn,
+            work.target.as_ref().map(|target| target.head.as_str()),
+        )
+    }
+
+    fn validate_at(&self, conn: &SqliteConn, head: Option<&str>) -> Result<(), String> {
         for (pin, number) in self.pins.iter().zip(&self.attempts) {
-            let rows = history(conn, &self.project, &pin.id, 1)?;
-            let current = decision(conn, &self.project, &pin.id)?;
-            if !rows.first().is_some_and(|a| {
-                a.number == *number
-                    && a.clean
-                    && a.digest == pin.digest
-                    && a.decision == current
-                    && a.finished.is_some()
-                    && a.author.is_none()
-                    && a.outcome == CheckOutcome::Passed
-            }) {
-                return Err(format!(
-                    "Replay {} from a terminal outside a session before completing this mission.",
-                    pin.id
-                ));
-            }
+            check_latest(conn, &self.project, pin, head, Some(*number))?;
         }
         Ok(())
     }
 }
 
 impl VaporStore {
+    /// [work.request] A missing or stale replay can block work immediately.
+    /// Success leaves Git and the pinned tests to the completion check.
+    pub fn work_evidence_hint(&self, work: &vapor_proto::work::Record) -> Result<(), String> {
+        if work.checks.is_empty() {
+            return Ok(());
+        }
+        let head = work.target.as_ref().map(|t| t.head.as_str());
+        self.read(|conn| {
+            conn.with_snapshot(|conn| {
+                for pin in &work.checks {
+                    check_latest(conn, &work.project, pin, head, None)?;
+                }
+                Ok(())
+            })
+        })
+    }
+
     pub fn field_open(path: &std::path::Path) -> Result<Self, String> {
         let conn = SqliteConn::open_durable(path)?;
         if conn
@@ -110,11 +242,50 @@ impl VaporStore {
         topic: &str,
         all: bool,
     ) -> Result<(Option<u64>, Vec<Attempt>), String> {
-        self.lock().conn.with_snapshot(|c| {
-            Ok((
-                decision(c, project, topic)?,
-                history(c, project, topic, if all { 20 } else { 1 })?,
-            ))
+        self.read(|conn| {
+            conn.with_snapshot(|c| {
+                Ok((
+                    decision(c, project, topic)?,
+                    history(c, project, topic, if all { 20 } else { 1 })?,
+                ))
+            })
+        })
+    }
+
+    /// [field.project] A request stores its project. A mission stores a folder
+    /// that the caller resolves outside the database lock. Standalone Field
+    /// databases may have neither table. Read only check IDs and mission folders.
+    pub fn check_dependents(&self, project: &str) -> Result<Vec<(Option<String>, String)>, String> {
+        self.read(|conn| {
+            conn.with_snapshot(|conn| {
+                let tables = conn.query_cached(
+                    "SELECT name FROM sqlite_master WHERE type='table'
+                 AND name IN ('mission_checks','work_records')",
+                    &[],
+                )?;
+                let mut pins = Vec::new();
+                for table in tables {
+                    let rows = match table.text(0) {
+                        "mission_checks" => conn.query_cached(
+                            "SELECT m.folder, json_extract(pin.value,'$.id')
+                         FROM mission_checks c JOIN missions m ON m.id=c.mission_id,
+                              json_each(c.pins) pin
+                         WHERE m.status IN ('active','paused') AND json_valid(c.pins)",
+                            &[],
+                        )?,
+                        "work_records" => conn.query_cached(
+                            "SELECT NULL, json_extract(pin.value,'$.id')
+                         FROM work_records w, json_each(w.state,'$.checks') pin
+                         WHERE w.open=1 AND json_valid(w.state)
+                           AND json_extract(w.state,'$.project')=?1",
+                            &[project.into()],
+                        )?,
+                        _ => continue,
+                    };
+                    pins.extend(rows.iter().map(|r| (r.get_opt_string(0), r.get_string(1))));
+                }
+                Ok(pins)
+            })
         })
     }
 
@@ -124,7 +295,7 @@ impl VaporStore {
         topic: &str,
         attempt: &Attempt,
     ) -> Result<u64, String> {
-        self.lock().conn.with_tx(|c| {
+        self.write_tx(|c| {
             let current = decision(c, project, topic)?;
             let rows = c.query(
                 "INSERT INTO field_attempts(project,topic,revision,clean,digest,decision,author,started,worktree)
@@ -151,7 +322,7 @@ impl VaporStore {
         topic: &str,
         attempt: &Attempt,
     ) -> Result<(), String> {
-        self.lock().conn.with_tx(|c| {
+        self.write_tx(|c| {
             let outcome = match attempt.outcome {
                 CheckOutcome::Passed => "passed",
                 CheckOutcome::Failed => "failed",
@@ -199,9 +370,7 @@ impl VaporStore {
         if !fence.matches(folder, pins) {
             return Err("Missing Field attempt.".into());
         }
-        self.lock()
-            .conn
-            .with_snapshot(|conn| fence.validate(conn))?;
+        self.read(|conn| conn.with_snapshot(|conn| fence.validate(conn)))?;
         Ok(fence)
     }
 }
@@ -230,6 +399,97 @@ mod tests {
             id: "retry".into(),
             digest: attempt().digest,
         }
+    }
+    // [work.request] [field.project]
+    #[test]
+    fn request_hints_explain_only_known_defects_in_the_latest_attempt() {
+        use vapor_proto::work::{Subject, Target};
+        let db = VaporStore::open_in_memory("local").unwrap();
+        let mut work = db
+            .work_start(
+                &Subject::Session("worker".into()),
+                "app",
+                "test",
+                "Test",
+                "Retry",
+                1,
+                "/app",
+            )
+            .unwrap();
+        assert!(db.work_evidence_hint(&work).is_ok());
+        work.checks.push(pin());
+        let reason = |work: &vapor_proto::work::Record| db.work_evidence_hint(work).unwrap_err();
+        assert!(reason(&work).contains("missing"));
+        let mut good = attempt();
+        good.number = db.begin_check("app", "retry", &good).unwrap();
+        assert!(reason(&work).contains("incomplete"));
+        db.finish_check("app", "retry", &good).unwrap();
+        assert!(db.work_evidence_hint(&work).is_ok());
+        work.target = Some(Target {
+            head: "c".repeat(40),
+            reviewer: "reviewer".into(),
+            author: "worker".into(),
+            url: None,
+            review: None,
+        });
+        assert!(reason(&work).contains("commit"));
+        work.target
+            .as_mut()
+            .unwrap()
+            .head
+            .clone_from(&good.revision);
+        for (mut changed, why) in [
+            (
+                Attempt {
+                    clean: false,
+                    ..attempt()
+                },
+                "uncommitted",
+            ),
+            (
+                Attempt {
+                    digest: "d".repeat(64),
+                    ..attempt()
+                },
+                "definition",
+            ),
+            (
+                Attempt {
+                    outcome: CheckOutcome::Failed,
+                    ..attempt()
+                },
+                "failed",
+            ),
+            (
+                Attempt {
+                    author: Some("session".into()),
+                    ..attempt()
+                },
+                "advisory",
+            ),
+        ] {
+            changed.number = db.begin_check("app", "retry", &changed).unwrap();
+            db.finish_check("app", "retry", &changed).unwrap();
+            assert!(reason(&work).contains(why));
+        }
+        good.number = db.begin_check("app", "retry", &good).unwrap();
+        db.finish_check("app", "retry", &good).unwrap();
+        assert!(db.work_evidence_hint(&work).is_ok());
+        db.field_write(
+            "app",
+            crate::field::Author::Person,
+            &Draft {
+                topic: "retry".into(),
+                text: "Wait".into(),
+                kind: Kind::Decision,
+                file: None,
+                replaces: None,
+                source: None,
+            },
+            || 110,
+        )
+        .unwrap();
+        assert!(reason(&work).contains("decision"));
     }
     // [field.project] [missions.turn]
     #[test]
@@ -290,6 +550,27 @@ mod tests {
         )
         .unwrap();
         assert!(fence.validate(&db.lock().conn).is_err());
+    }
+
+    // [field.project]
+    #[test]
+    fn only_open_requests_in_the_project_contribute_to_a_replay_preview() {
+        let db = VaporStore::open_in_memory("local").unwrap();
+        db.lock()
+            .conn
+            .exec_batch(
+                r#"
+            INSERT INTO work_records(origin,start_key,initial_next,owner,open,state) VALUES
+             ('s','a','','s',1,'{"project":"app","checks":[{"id":"retry"}]}'),
+             ('s','b','','s',0,'{"project":"app","checks":[{"id":"done"}]}'),
+             ('s','c','','s',1,'{"project":"other","checks":[{"id":"retry"}]}');
+        "#,
+            )
+            .unwrap();
+        assert_eq!(
+            db.check_dependents("app").unwrap(),
+            [(None, "retry".into())]
+        );
     }
 
     // [field.project]

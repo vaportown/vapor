@@ -365,6 +365,14 @@ fn parse_view(value: &Value, pr: u64) -> Result<PrView, String> {
     Ok(PrView {
         state,
         draft,
+        merge_commit: if state == PrState::Merged {
+            value["mergeCommit"]["oid"]
+                .as_str()
+                .filter(|v| valid_sha(v))
+                .map(str::to_owned)
+        } else {
+            None
+        },
         head_sha: head_sha.to_owned(),
         labels,
         auto_merge,
@@ -572,14 +580,14 @@ pub fn parse_run_head(out: &str) -> Result<String, String> {
 // gh pr view does not expose queue membership. Ask for it even when a
 // failing check means this poll needs no second read for reviews.
 const PR_FIELDS: &str = r#"
-  id number state isDraft headRefOid mergeable mergeStateStatus isInMergeQueue
+  id number state isDraft headRefOid mergeCommit { oid } mergeable mergeStateStatus isInMergeQueue
   labels(first:100) { totalCount nodes { name } }
   autoMergeRequest { enabledAt }"#;
 
 const REVIEWED_PR: &str = r#"query($owner:String!, $name:String!, $number:Int!, $endCursor:String) {
   repository(owner:$owner, name:$name) {
     pullRequest(number:$number) {
-      number state isDraft headRefOid mergeable mergeStateStatus reviewDecision isInMergeQueue
+      number state isDraft headRefOid mergeCommit { oid } mergeable mergeStateStatus reviewDecision isInMergeQueue
       autoMergeRequest { enabledAt }
       labels(first:100) { totalCount nodes { name } }
       latestReviews(first:100, after:$endCursor) {
@@ -2636,6 +2644,7 @@ impl DaemonState {
         // Close registration before publishing the cancellation, including
         // when this task can finish it without waiting for the supervisor.
         db.landing_cancel(id, now).map_err(store_error)?;
+        crate::home::touch(self);
         let later = || -> Result<LandingRecord, LandError> {
             notes.wake.notify_one();
             self.landing_record(&db, &find()?)
@@ -3249,6 +3258,11 @@ impl DaemonState {
             next_poll: wait.map(|secs| at.saturating_add(secs)),
         };
         db.landing_save_with_waiters(&save, at, seq, waiting)?;
+        // [work.request] A new head or a change to required checks can
+        // invalidate work without changing the session's landing counts.
+        if row.state_json != state_json {
+            crate::home::touch(self);
+        }
         Ok(wait.is_none())
     }
 
@@ -4089,6 +4103,29 @@ mod tests {
 
     #[test]
     fn a_recorded_pull_request_is_read_and_a_malformed_one_is_an_error() {
+        let mut result: Value = serde_json::from_str(PR_OPEN).unwrap();
+        result["mergeCommit"] = serde_json::json!({"oid":HEAD});
+        assert!(
+            parse_pr(&result.to_string(), 20)
+                .unwrap()
+                .merge_commit
+                .is_none()
+        );
+        result["state"] = "MERGED".into();
+        assert_eq!(
+            parse_pr(&result.to_string(), 20)
+                .unwrap()
+                .merge_commit
+                .as_deref(),
+            Some(HEAD)
+        );
+        result["mergeCommit"]["oid"] = "bad".into();
+        assert!(
+            parse_pr(&result.to_string(), 20)
+                .unwrap()
+                .merge_commit
+                .is_none()
+        );
         let open = parse_pr(PR_OPEN, 20).unwrap();
         assert_eq!(open.state, PrState::Open);
         assert_eq!(open.head_sha, HEAD);
@@ -4932,6 +4969,13 @@ mod tests {
                 "ask" => vec![work(
                     "You asked \"Which branch?\". The person answered \"main\".".into(),
                 )],
+                "work" => {
+                    use vapor_store::work::delivery::Notice;
+                    [Notice::Review, Notice::Transfer, Notice::Result]
+                        .into_iter()
+                        .map(|notice| work(notice.line(12)))
+                        .collect()
+                }
                 "mission" | "msg" | "reply" => ["Move the parser.", "PR #84 merged. Rebase."]
                     .into_iter()
                     .map(|text| {
@@ -5059,6 +5103,7 @@ mod tests {
             let merged = PrView {
                 state: PrState::Merged,
                 draft: false,
+                merge_commit: None,
                 head_sha: HEAD.into(),
                 labels: Vec::new(),
                 auto_merge: false,
@@ -5278,6 +5323,7 @@ mod tests {
                     PrState::Open
                 },
                 draft: false,
+                merge_commit: None,
                 head_sha: HEAD.into(),
                 labels: Vec::new(),
                 auto_merge: false,
@@ -5412,6 +5458,7 @@ mod tests {
                 pr: PrView {
                     state: PrState::Open,
                     draft: false,
+                    merge_commit: None,
                     head_sha: HEAD.into(),
                     labels: Vec::new(),
                     auto_merge: false,

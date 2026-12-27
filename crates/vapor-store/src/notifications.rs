@@ -663,8 +663,8 @@ impl VaporStore {
         if let Err(why) = vapor_notify::record::check_key(key).and_then(|()| content.check()) {
             return Ok(Err(Refusal::Invalid(why)));
         }
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        tx_or_refuse(&guard.conn, |conn| {
+        let guard = self.lock();
+        let res = tx_or_refuse(&guard.conn, |conn| {
             if let Some(answer) = repeated(conn, &w, "open", None)? {
                 return Ok(answer);
             }
@@ -672,7 +672,9 @@ impl VaporStore {
             let response = json!({ "notification": row.view(), "opened": opened });
             remember(conn, &w, "open", &row.id, &response)?;
             Ok(Ok(response))
-        })
+        })?;
+        self.record_commit();
+        Ok(res)
     }
 
     /// Applies one step to record `id`, in one transaction with its events.
@@ -698,10 +700,7 @@ impl VaporStore {
         step: &Step,
         surface: Option<&str>,
     ) -> Result<Result<Option<StepReceipt>, Refusal>, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard
-            .conn
-            .with_tx(|conn| Self::notification_step_in(conn, w, id, step, surface))
+        self.write_tx(|conn| Self::notification_step_in(conn, w, id, step, surface))
     }
 
     fn notification_step_in(
@@ -811,7 +810,7 @@ impl VaporStore {
         session: &str,
         waiting: &std::collections::BTreeSet<String>,
     ) -> Result<(), String> {
-        self.lock().conn.with_tx(|conn| {
+        self.write_tx(|conn| {
             conn.execute(
                 "DELETE FROM notification_deliveries WHERE surface='session_inbox' AND firing='answer'
                  AND notification IN (SELECT id FROM notifications WHERE session=?1)",
@@ -843,25 +842,23 @@ impl VaporStore {
 
     /// After a reset, the last reader can disappear on a disconnect or restart.
     pub fn asks_waiting_after_reset(&self) -> Result<Vec<String>, String> {
-        Ok(self
-            .lock()
-            .conn
-            .query(
-                "SELECT id FROM notifications WHERE state<>'resolved'
+        self.read(|conn| {
+            Ok(conn
+                .query(
+                    "SELECT id FROM notifications WHERE state<>'resolved'
              AND key='session/'||session||'/waiting/'||id",
-                &[],
-            )?
-            .iter()
-            .map(|row| row.get_string(0))
-            .collect())
+                    &[],
+                )?
+                .iter()
+                .map(|row| row.get_string(0))
+                .collect())
+        })
     }
 
     /// Answers not yet returned to their waiting process or queued in its inbox.
     pub fn pending_ask_answers(&self, through: u64) -> Result<Vec<NotificationRow>, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard
-            .conn
-            .query(
+        self.read(|conn| {
+            conn.query(
                 &format!(
                     "SELECT {COLUMNS} FROM notifications WHERE id IN \
                 (SELECT notification FROM notification_deliveries \
@@ -873,13 +870,14 @@ impl VaporStore {
             .iter()
             .map(decode)
             .collect()
+        })
     }
 
     /// The clock may have read the answer before a reset or an HTTP receipt.
     /// Transfer a still-pending answer and retire its delivery in one transaction.
     pub fn enqueue_ask_answer(&self, put: &InboxPut<'_>, now: u64) -> Result<Queued, String> {
         let id = put.id.strip_prefix("ask/").ok_or("invalid answer key")?;
-        self.lock().conn.with_tx(|conn| {
+        self.write_tx(|conn| {
             let added = conn.execute(
                 "INSERT OR IGNORE INTO session_inbox(id,session,wrapper_session,text,source,state,created)
                  SELECT ?1,?2,?3,?4,'ask','queued',?5 FROM notification_deliveries d
@@ -902,7 +900,7 @@ impl VaporStore {
 
     /// A direct read can also beat the wrapper to a message already in the inbox.
     pub fn finish_ask_answer(&self, id: &str) -> Result<(), String> {
-        self.lock().conn.with_tx(|conn| {
+        self.write_tx(|conn| {
             forget_answer(conn, id)?;
             conn.execute(
                 "DELETE FROM session_inbox WHERE id='ask/'||?1 AND source='ask' AND state='queued'",
@@ -914,53 +912,52 @@ impl VaporStore {
 
     /// The unresolved record with `key`, if there is one.
     pub fn unresolved_notification(&self, key: &str) -> Result<Option<NotificationRow>, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        unresolved(&guard.conn, key)
+        self.read(|conn| unresolved(conn, key))
     }
 
     /// The newest record with `key`, resolved or not.
     pub fn newest_notification(&self, key: &str) -> Result<Option<NotificationRow>, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        by(
-            &guard.conn,
-            "key = ?1 ORDER BY opened DESC, rowid DESC LIMIT 1",
-            key,
-        )
+        self.read(|conn| {
+            by(
+                conn,
+                "key = ?1 ORDER BY opened DESC, rowid DESC LIMIT 1",
+                key,
+            )
+        })
     }
 
     /// Whether the request `request_id` asked the question `id`.
     pub fn notification_asked_by(&self, id: &str, request_id: &str) -> Result<bool, String> {
-        let rows = self.lock().conn.query(
-            "SELECT 1 FROM notification_commands \
-             WHERE request_id = ?1 AND notification = ?2 AND verb = 'open'",
-            &[request_id.into(), id.into()],
-        )?;
-        Ok(!rows.is_empty())
+        self.read(|conn| {
+            let rows = conn.query(
+                "SELECT 1 FROM notification_commands \
+                 WHERE request_id = ?1 AND notification = ?2 AND verb = 'open'",
+                &[request_id.into(), id.into()],
+            )?;
+            Ok(!rows.is_empty())
+        })
     }
 
     /// One record.
     pub fn notification(&self, id: &str) -> Result<Option<NotificationRow>, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        by(&guard.conn, "id = ?1", id)
+        self.read(|conn| by(conn, "id = ?1", id))
     }
 
     /// Records, unresolved first by when they opened; with `all`, resolved ones too.
     pub fn notifications(&self, query: &ListQuery) -> Result<Vec<NotificationRow>, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let mut clauses = vec!["kind = 'needs_you'".to_owned(), LEADS_SOMEWHERE.to_owned()];
-        let mut params = Vec::new();
-        if !query.all {
-            clauses.push("state <> 'resolved'".to_owned());
-        }
-        if let Some(session) = &query.session {
-            params.push(SqlVal::from(session.as_str()));
-            clauses.push(format!("session = ?{}", params.len()));
-        }
-        let filter = clauses.join(" AND ");
-        params.push(int(query.limit.clamp(1, 1000) as u64));
-        guard
-            .conn
-            .query(
+        self.read(|conn| {
+            let mut clauses = vec!["kind = 'needs_you'".to_owned(), LEADS_SOMEWHERE.to_owned()];
+            let mut params = Vec::new();
+            if !query.all {
+                clauses.push("state <> 'resolved'".to_owned());
+            }
+            if let Some(session) = &query.session {
+                params.push(SqlVal::from(session.as_str()));
+                clauses.push(format!("session = ?{}", params.len()));
+            }
+            let filter = clauses.join(" AND ");
+            params.push(int(query.limit.clamp(1, 1000) as u64));
+            conn.query(
                 &format!(
                     "SELECT {COLUMNS} FROM notifications WHERE {filter} \
                      ORDER BY state = 'resolved', opened DESC, id LIMIT ?{}",
@@ -971,17 +968,19 @@ impl VaporStore {
             .iter()
             .map(decode)
             .collect()
+        })
     }
 
     // The queue, its count, and the last postponed request all cover the same records.
     fn needs_you_rows(&self, columns: &str) -> Result<Vec<SqlRow>, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.conn.query(
-            &format!(
-                "SELECT {columns} FROM notifications WHERE {NEEDS_PERSON} AND {LEADS_SOMEWHERE}"
-            ),
-            &[],
-        )
+        self.read(|conn| {
+            conn.query(
+                &format!(
+                    "SELECT {columns} FROM notifications WHERE {NEEDS_PERSON} AND {LEADS_SOMEWHERE}"
+                ),
+                &[],
+            )
+        })
     }
 
     /// Read the whole queue in one snapshot. A limit before the screen orders it
@@ -1011,43 +1010,46 @@ impl VaporStore {
 
     /// Whether this session still has an unresolved request for the person.
     pub fn session_needs_you(&self, session: &str) -> Result<bool, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let rows = guard.conn.query(
-            &format!("SELECT 1 FROM notifications WHERE session = ?1 AND {NEEDS_PERSON} LIMIT 1"),
-            &[session.into()],
-        )?;
-        Ok(!rows.is_empty())
+        self.read(|conn| {
+            let rows = conn.query(
+                &format!(
+                    "SELECT 1 FROM notifications WHERE session = ?1 AND {NEEDS_PERSON} LIMIT 1"
+                ),
+                &[session.into()],
+            )?;
+            Ok(!rows.is_empty())
+        })
     }
 
     /// Every session that names an unresolved record.
     pub fn sessions_with_open_notifications(&self) -> Result<Vec<String>, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(guard
-            .conn
-            .query(
-                "SELECT DISTINCT session FROM notifications \
-                 WHERE kind = 'needs_you' AND state <> 'resolved' AND session IS NOT NULL",
-                &[],
-            )?
-            .iter()
-            .map(|row| row.get_string(0))
-            .collect())
+        self.read(|conn| {
+            Ok(conn
+                .query(
+                    "SELECT DISTINCT session FROM notifications \
+                     WHERE kind = 'needs_you' AND state <> 'resolved' AND session IS NOT NULL",
+                    &[],
+                )?
+                .iter()
+                .map(|row| row.get_string(0))
+                .collect())
+        })
     }
 
     /// Records whose expiry or snooze end has come by `now`.
     pub fn notifications_due(&self, now: Timestamp, limit: usize) -> Result<Vec<String>, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(guard
-            .conn
-            .query(
-                "SELECT id FROM notifications \
-                 WHERE kind = 'needs_you' AND due IS NOT NULL AND due <= ?1 \
-                 ORDER BY due LIMIT ?2",
-                &[int(now.millis()), int(limit as u64)],
-            )?
-            .iter()
-            .map(|row| row.get_string(0))
-            .collect())
+        self.read(|conn| {
+            Ok(conn
+                .query(
+                    "SELECT id FROM notifications \
+                     WHERE kind = 'needs_you' AND due IS NOT NULL AND due <= ?1 \
+                     ORDER BY due LIMIT ?2",
+                    &[int(now.millis()), int(limit as u64)],
+                )?
+                .iter()
+                .map(|row| row.get_string(0))
+                .collect())
+        })
     }
 
     /// Brings a session's records from what it reports up to date in one
@@ -1064,8 +1066,7 @@ impl VaporStore {
         ended: bool,
     ) -> Result<usize, String> {
         let prefix = format!("session/{session}/pause/");
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.conn.with_tx(|conn| {
+        self.write_tx(|conn| {
             let open: Vec<NotificationRow> = conn
                 .query(
                     &format!(
@@ -1116,8 +1117,7 @@ impl VaporStore {
     /// with the responses they stored. At most `limit` rows each. Returns how many
     /// rows it changed.
     pub fn prune_notification_text(&self, before: u64, limit: usize) -> Result<usize, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.conn.with_tx(|conn| {
+        self.write_tx(|conn| {
             let cleared = conn.execute(
                 "UPDATE notifications SET body = NULL, detail = NULL, \
                  title = CASE WHEN origin = 'declared' THEN '' ELSE title END, \

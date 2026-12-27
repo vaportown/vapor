@@ -53,6 +53,7 @@ fn session(id: &str, title: &str, order: u32, role: Role) -> Session {
         turn_end: None,
         uses_current_settings: false,
         ultra: false,
+        repository: None,
         branch: None,
     }
 }
@@ -1676,4 +1677,61 @@ fn the_view_action_preserves_open_chat_and_follows_the_mission() {
     home.views.clear();
     part.changed(&home, &cx);
     assert_eq!(part.action, Action::Open);
+}
+
+// [work.request] The same name on a session cannot lend its work to a mission.
+#[test]
+fn mission_work_leaves_the_list_and_actions_alone() {
+    use vapor_proto::work::{Card, Subject};
+    for width in [27, 40, 80, 110, 219] {
+        let mut home = Home::empty();
+        home.missions
+            .push(mission("m", "Ship", MissionState::Working));
+        let cx = tall(width, 20);
+        let mut part = entered(&home, &cx);
+        let before = draw(&part, &home, width);
+        let owned = Card {
+            id: 5,
+            owner: Subject::Mission("m".into()),
+            title: "Archive".into(),
+            status: "Waiting for review".into(),
+            next: "Test recovery".into(),
+        };
+        home.work.push(Card {
+            id: 4,
+            title: "Wrong owner".into(),
+            owner: Subject::Session("m".into()),
+            ..owned.clone()
+        });
+        home.work.push(owned.clone());
+        home.work.push(Card {
+            id: 6,
+            title: "Deploy".into(),
+            ..owned
+        });
+        part.changed(&home, &cx);
+        assert_eq!(draw(&part, &home, width), before);
+        press_in(&mut part, &home, &cx, &[Code::Right, Code::Right]);
+        let drawn = draw(&part, &home, width);
+        for detail in [&drawn, &text(&part.preview("m", &home, &cx))] {
+            for words in [
+                "Request #5",
+                "Waiting for review",
+                "Next · Test recovery",
+                "Deploy",
+            ] {
+                assert!(detail.contains(words), "{width} missing {words}\n{detail}");
+            }
+            assert!(!detail.contains("Wrong owner"));
+        }
+        assert!(
+            drawn.find("Pause").unwrap() < drawn.find("Request #5").unwrap(),
+            "{drawn}"
+        );
+        home.work.clear();
+        part.changed(&home, &cx);
+        assert!(!draw(&part, &home, width).contains("Request #"));
+        let action = press_in(&mut part, &home, &cx, &[Code::Enter]);
+        assert_eq!(asks(action), ("m".into(), MissionAct::Pause));
+    }
 }

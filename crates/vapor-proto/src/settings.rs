@@ -309,6 +309,9 @@ pub struct Saved {
     pub renew_sign_ins: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub focus_needs: Option<bool>,
+    /// Before setup there may be no mission whose pause can record this choice.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub shepherd_declined: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_quality: Option<Word<Quality>>,
     /// When the person kept or changed the list of the first run, in Unix seconds.

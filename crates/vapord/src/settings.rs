@@ -211,7 +211,7 @@ impl<'a> Current<'a> {
                 let db = self.state.vapor_store().map_err(|_| unreadable)?;
                 let missions = db.shepherd_missions().map_err(|_| unreadable)?;
                 if missions.is_empty() {
-                    return Ok((None, None));
+                    return Ok((self.saved()?.shepherd_declined.then_some(false), None));
                 }
                 let active = missions
                     .iter()
@@ -436,13 +436,27 @@ fn prepare(
             }
             continue;
         }
-        if current.stored(setting).map_err(failed)?.0 == Some(on) {
+        let stored = current.stored(setting).map_err(failed)?.0;
+        if stored == Some(on) {
             continue;
         }
         match setting {
             Setting::OtherClients => changes.other_clients = Some(on),
             Setting::SummarizeSessions => changes.summaries = Some(on),
-            Setting::Shepherd => changes.shepherd = Some(on),
+            Setting::Shepherd => {
+                changes.shepherd = Some(on);
+                // Before the first confirmation, off has to outlive this request
+                // even when no mission exists to record a pause.
+                if !on && !confirm && stored.is_none() {
+                    let before = current.saved().map_err(failed)?;
+                    if before.confirmed.is_none() {
+                        changes
+                            .saved
+                            .get_or_insert_with(|| before.clone())
+                            .shepherd_declined = true;
+                    }
+                }
+            }
             Setting::ApprovePermissions => changes.approvals = true,
             _ => {
                 let before = current.saved().map_err(failed)?;
@@ -484,6 +498,7 @@ fn prepare(
         if confirm && before.confirmed.is_none() {
             let file = changes.saved.get_or_insert_with(|| before.clone());
             file.confirmed = Some(DaemonState::now_secs());
+            file.shepherd_declined = false;
         }
     }
     // Don't discard a pool that became unreadable since startup.
@@ -1230,7 +1245,8 @@ mod tests {
         fs::write(&path, "{").unwrap();
         let settings = read(&state);
         for row in settings.rows {
-            if Saved::default().is_on(row.setting).is_some() {
+            // Before the first mission, this file can also hold a Shepherd opt-out.
+            if Saved::default().is_on(row.setting).is_some() || row.setting == Shepherd {
                 assert!(!row.on && !is_on(&state, row.setting));
                 assert!(row.fixed.unwrap().contains("settings.json"));
             } else {
@@ -1533,6 +1549,50 @@ mod tests {
             let row = restored.row(setting).unwrap();
             assert!(row.on && row.fixed.is_none());
         }
+    }
+
+    // [settings.first-run] [settings.on]
+    #[tokio::test]
+    async fn a_broken_settings_file_blocks_first_enable_but_not_pausing_a_shepherd_mission() {
+        let dir = crate::TempDir::new("settings-shepherd-unreadable");
+        let state = daemon(&dir);
+        let file = dir.join(Saved::FILE);
+        let db = state.vapor_store().unwrap();
+        fs::write(&file, "{").unwrap();
+        assert!(set(&state, [(Shepherd, true)].into(), false).await.is_err());
+        assert!(db.shepherd_missions().unwrap().is_empty());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "{");
+
+        fs::write(&file, "{}").unwrap();
+        set(&state, [(Shepherd, true)].into(), false).await.unwrap();
+        fs::write(&file, "{").unwrap();
+        assert!(read(&state).row(Shepherd).unwrap().on);
+        set(&state, [(Shepherd, false)].into(), false)
+            .await
+            .unwrap();
+        assert!(!read(&state).row(Shepherd).unwrap().on);
+        assert_eq!(db.shepherd_missions().unwrap().len(), 1);
+        assert_eq!(fs::read_to_string(file).unwrap(), "{");
+    }
+
+    // [settings.first-run] [settings.on]
+    #[tokio::test]
+    async fn shepherd_off_before_setup_survives_restart_and_keeping_the_list() {
+        let dir = crate::TempDir::new("settings-shepherd-early-off");
+        set(&daemon(&dir), [(Shepherd, false)].into(), false)
+            .await
+            .unwrap();
+        let state = daemon(&dir);
+        let first = read(&state);
+        assert!(!first.confirmed);
+        assert!(!first.row(Shepherd).unwrap().on);
+        let keep = Setting::FIRST_RUN.map(|s| (s, first.row(s).unwrap().on));
+        set(&state, keep.into(), true).await.unwrap();
+        let db = state.vapor_store().unwrap();
+        assert!(db.shepherd_missions().unwrap().is_empty());
+        set(&state, [(Shepherd, true)].into(), false).await.unwrap();
+        assert!(is_on(&state, Shepherd));
+        assert_eq!(db.shepherd_missions().unwrap().len(), 1);
     }
 
     // [settings.first-run] [settings.on]

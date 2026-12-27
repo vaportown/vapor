@@ -138,6 +138,14 @@ struct Away {
     say_at: Option<u64>,
 }
 
+/// Only a snapshot can start a live queue. The first frame can come from disk.
+#[derive(PartialEq, Eq)]
+enum LiveNeeds {
+    Waiting,
+    Changed,
+    Reported,
+}
+
 /// A part, and the key of the lines that belong to one of its items.
 type Item = (Which, String);
 
@@ -188,6 +196,13 @@ struct InView {
 }
 
 impl InView {
+    fn selected(&self) -> Option<&str> {
+        self.sessions
+            .first()
+            .filter(|_| self.detail)
+            .map(String::as_str)
+    }
+
     const fn is_empty(&self) -> bool {
         self.sessions.is_empty() && self.rows.is_empty()
     }
@@ -228,6 +243,7 @@ pub struct Screen {
     board: bool,
     /// The Rex block that shows this screen.
     block: Option<String>,
+    live_needs: LiveNeeds,
     cols: u16,
     rows: u16,
     now: Secs,
@@ -342,6 +358,7 @@ impl Screen {
             alone: false,
             board: false,
             block,
+            live_needs: LiveNeeds::Waiting,
             cols: 80,
             rows: 24,
             now: 0,
@@ -448,6 +465,15 @@ impl Screen {
         self.away.is_none()
     }
 
+    /// Take the last accepted queue once per frame, even if the list is out of view.
+    pub(crate) fn take_rex_needs(&mut self) -> Option<&[Need]> {
+        if self.block.is_none() || self.live_needs != LiveNeeds::Changed {
+            return None;
+        }
+        self.live_needs = LiveNeeds::Reported;
+        Some(&self.home.needs)
+    }
+
     /// The person works in another window or pane, as far as the terminal says.
     pub(crate) const fn elsewhere(&self) -> bool {
         self.elsewhere
@@ -474,6 +500,11 @@ impl Screen {
     }
 
     pub fn effects(&mut self) -> Vec<Effect> {
+        // Dispatch an explicit selection in this turn. Pruning the old live
+        // rows inside prepare() would change the data under the frame being drawn.
+        if self.look.wanted.detail {
+            self.send_look();
+        }
         std::mem::take(&mut self.effects)
     }
 
@@ -528,7 +559,7 @@ impl Screen {
         }
         // A command can hold a password. The line of the session that waits may say it, too.
         for need in home.iter_mut().flat_map(|home| &mut home.needs) {
-            if need.kind == NeedKind::Permission {
+            if need.kind == NeedKind::Permission || need.seen.starts_with("question-") {
                 (need.text, need.detail) = (String::new(), None);
                 (need.held, need.reply) = (None, Reply::Pane);
             }
@@ -540,6 +571,7 @@ impl Screen {
         }
         if let Some(h) = &mut home {
             h.views.clear();
+            h.work.clear();
         }
         Saved::new(home, parts, look)
     }
@@ -806,11 +838,13 @@ impl Screen {
         if self.words_due.take().is_some() {
             self.words_at = self.ms;
         }
-        if self.replies.open() && self.panel.is_none() {
+        self.measure();
+        if self.replies.open() && self.panel.is_none() && self.columns.side.is_none() {
+            let last = std::mem::replace(&mut self.frame, Frame::empty(self.cols));
             self.draw_detail();
+            self.replaced(last);
             return &self.frame;
         }
-        self.measure();
         if self.panel.is_some() {
             self.watch(InView::default());
             let frame = self.panel_frame();
@@ -865,8 +899,16 @@ impl Screen {
         self.wall();
         self.foot();
         self.draw_tabs();
-        self.beside();
-        self.add_views();
+        if self.replies.open() {
+            // The search can stay visible, but only the reply owns the cursor.
+            for row in &mut self.frame.rows {
+                row.cursor = None;
+            }
+            self.draw_detail();
+        } else {
+            self.beside();
+            self.add_views();
+        }
         // Keep the live fields of the compared rows current while reviewing them.
         self.want();
         self.render_layout(&last);
@@ -1099,6 +1141,10 @@ impl Screen {
             mut left,
             mut right,
         } = match &self.help {
+            _ if self.replies.open() => Foot {
+                left: vec![Token::new(Tone::Dim, "Select another session").or(1, "Sessions")],
+                right: vec![Token::new(Tone::Text, "Esc Back")],
+            },
             Some(help) if help.preview.is_some() => help::draft_foot(),
             Some(_) => help::foot(),
             // Enter first brings the highlighted choice and its terms into view.
@@ -1125,11 +1171,13 @@ impl Screen {
                 right = about.right;
             }
         }
-        left.extend(self.view_hint());
+        if !self.replies.open() {
+            left.extend(self.view_hint());
+        }
         // These fill the preview by themselves. A pointer can bring something else there, and it
         // moves nothing.
         let preview = !(self.home.needs.is_empty() && self.home.sessions.is_empty());
-        let margins = self.columns.foot(preview);
+        let margins = self.columns.foot(preview && !self.replies.open());
         let width = margins.across().len().saturating_sub(2) as u16;
         let mut line = Line {
             form: Form::Foot,
@@ -1185,7 +1233,9 @@ impl Screen {
             let rule = (which, Line { form, ..rule });
             self.frame.foot(Region::Main, margins, last - 1, rule);
             // Its words end with the last row, and only the line goes on to the edge of the pane.
-            if let Some(row) = self.frame.rows.last_mut() {
+            if !self.replies.open()
+                && let Some(row) = self.frame.rows.last_mut()
+            {
                 row.margins = Margins {
                     from: 0,
                     cols: self.cols,
@@ -1581,7 +1631,9 @@ impl Screen {
             .filter(|p| p.top < end && p.top + p.rows > start)
             .partition(|p| p.is_tall());
         let mut sessions: Vec<_> = tall.iter().map(|p| p.key.clone()).collect();
-        if let Some((which, key)) = &self.side.shown {
+        if !self.replies.open()
+            && let Some((which, key)) = &self.side.shown
+        {
             sessions.extend(self.parts[*which as usize].looks_at(key, &self.home));
         }
         let rows = self.frame.rows.iter();
@@ -1605,10 +1657,19 @@ impl Screen {
         });
         sessions.sort_unstable();
         sessions.dedup();
+        let detail = self.reading_session();
+        if let Some(id) = detail {
+            // The selected session goes first. Other visible tiles keep their previews.
+            sessions.retain(|key| key != id);
+            rows.retain(|key| key != id);
+            if self.home.session(id).is_some() {
+                sessions.insert(0, id.to_owned());
+            }
+        }
         self.watch(InView {
             sessions,
             rows,
-            detail: false,
+            detail: detail.is_some_and(|id| self.home.session(id).is_some()),
         });
     }
 
@@ -1621,10 +1682,15 @@ impl Screen {
         if same {
             self.look.due = None;
         } else if self.look.wanted != wanted || self.look.due.is_none() {
-            let wait = self.look.sent.as_ref().map_or(0, |_| LOOK);
-            self.look.due = Some(self.ms + wait);
+            self.look.due = Some(self.ms + if self.look.sent.is_some() { LOOK } else { 0 });
         }
+        // [screen.fast] Do not debounce an explicit selection behind a hover.
+        let opening = wanted.detail
+            && wanted.selected() != self.look.sent.as_ref().and_then(InView::selected);
         self.look.wanted = wanted;
+        if opening {
+            self.look.due = Some(self.ms);
+        }
     }
 
     /// Asks for the words of the sessions in view.
@@ -1633,6 +1699,14 @@ impl Screen {
             return;
         }
         let look = self.look.wanted.clone();
+        // Back can be undone before this request leaves. Until it does,
+        // the daemon need not send the full answer a second time.
+        if let Some(id) = self.look.sent.as_ref().and_then(InView::selected)
+            && look.selected() != Some(id)
+            && let Some(recent) = self.home.recent.iter_mut().find(|r| r.session == id)
+        {
+            recent.keep_preview();
+        }
         self.look.sent = Some(look.clone());
         self.look.reset = false;
         let InView {
@@ -2514,7 +2588,9 @@ impl Screen {
 
     fn take_in(&mut self, ms: u64) {
         while let Some(event) = self.held.pop_front() {
-            if self.away.is_none() && only_words(&event) {
+            let selected = matches!(&event, FromDaemon::Event(HomeEvent::Change(change))
+                if self.reading_session().is_some_and(|id| change.recent.iter().any(|r| r.session == id)));
+            if !selected && self.away.is_none() && only_words(&event) {
                 let pace = if self.elsewhere { GLANCE } else { WORDS };
                 self.words_due = Some(ms.max(self.words_at + pace));
             } else {
@@ -2532,6 +2608,10 @@ impl Screen {
     fn receive(&mut self, event: FromDaemon, ms: u64) {
         match event {
             FromDaemon::Offline { words, stuck } => {
+                self.live_needs = LiveNeeds::Waiting;
+                // [work.request] Only a live feed can say what to do next.
+                // Reconnecting starts with the whole screen.
+                self.home.work.clear();
                 self.replies.disconnected();
                 self.idle.cancel();
                 // A wake request belongs to that service. A fresh feed owns the switches.
@@ -2617,24 +2697,43 @@ impl Screen {
 
     fn change(&mut self, event: HomeEvent) {
         let was_starting = self.starting();
+        let keep_previews = |messages: &mut [vapor_proto::home::Recent], selected: Option<&str>| {
+            // A full read can finish after the person switches to another row.
+            for recent in messages {
+                if selected != Some(&recent.session) {
+                    recent.keep_preview();
+                }
+            }
+        };
         match event {
-            HomeEvent::All(home) => {
+            HomeEvent::All(mut home) => {
+                keep_previews(&mut home.recent, self.reading_session());
                 self.idle.cancel();
                 self.replies.disconnected();
                 self.home = *home;
+                self.live_needs = LiveNeeds::Changed;
                 self.known = true;
                 self.missed = false;
                 self.look.reset |= self.look.sent.take().is_some_and(|look| !look.is_empty());
             }
             HomeEvent::Change(_) if self.missed => return,
-            HomeEvent::Change(change) => {
+            HomeEvent::Change(mut change) => {
+                keep_previews(
+                    &mut change.recent,
+                    self.look.sent.as_ref().and_then(InView::selected),
+                );
                 if let Some(needs) = &change.needs {
                     self.idle.observe(self.ms, &self.home.needs, needs);
+                    if self.live_needs != LiveNeeds::Waiting {
+                        self.live_needs = LiveNeeds::Changed;
+                    }
                 }
                 if self.home.apply(*change).is_err() {
+                    self.live_needs = LiveNeeds::Waiting;
                     self.idle.cancel();
                     self.replies.disconnected();
                     self.missed = true;
+                    self.home.work.clear();
                     self.effects.push(Effect::Reopen);
                     return;
                 }
@@ -2941,6 +3040,7 @@ fn only_words(from: &FromDaemon) -> bool {
         needs: None,
         missions: None,
         views: None,
+        work: None,
         usage: None,
         models: None,
         choices: None,

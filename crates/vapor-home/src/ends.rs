@@ -36,13 +36,13 @@ pub(crate) fn login<'a>(choice: &Choice, home: &'a Home) -> Option<&'a Login> {
     home.usage.logins.iter().find(|login| login.id == *first)
 }
 
-/// Up to three letters for a login, or its name while nobody gave it any.
-pub(crate) fn code(login: &Login) -> &str {
-    if login.code.is_empty() {
-        &login.name
-    } else {
-        &login.code
+/// The three letters of a login. An earlier daemon sends none.
+pub(crate) fn code(login: &Login) -> String {
+    if !login.code.is_empty() {
+        return login.code.clone();
     }
+    let letters = login.name.chars().filter(|c| c.is_alphanumeric());
+    letters.take(3).collect::<String>().to_lowercase()
 }
 
 /// `max`, or `max  Ultra`, which is `max·u` where there is little room.
@@ -74,7 +74,9 @@ fn what(pick: &Pick, home: &Home, cx: &Cx) -> Vec<Token> {
     };
     let client = family.client();
     let mut words = Vec::new();
-    if !cx.narrow() {
+    if cx.pictures {
+        words.push(crate::tiles::client_mark(client).or(20, ""));
+    } else if !cx.narrow() {
         let same = matches!(usual.target, Target::Model(f) if f.client() == client);
         let name = Token::new(tone(same), client.name());
         words.push(match client {
@@ -432,7 +434,7 @@ pub(crate) fn all_keys() -> Token {
 }
 
 /// The keys while somebody speaks, and what Enter starts, which the heading doesn't say then.
-pub(crate) fn foot_of_voice(keys: Vec<Token>, pick: &Pick, home: &Home) -> Foot {
+pub(crate) fn foot_of_voice(keys: Vec<Token>, pick: &Pick, home: &Home, cx: &Cx) -> Foot {
     let choice = pick.choice(home);
     let words = match choice.target {
         Target::Mission => Token::new(Tone::Dim, "a mission").or(40, ""),
@@ -444,11 +446,14 @@ pub(crate) fn foot_of_voice(keys: Vec<Token>, pick: &Pick, home: &Home) -> Foot 
         }
     };
     let login = pick.shown(home).and_then(|c| login(&c, home));
-    let name = login.map(|login| Token::new(Tone::Dim, &*login.name).or(10, ""));
-    Foot {
-        left: [words].into_iter().chain(name).collect(),
-        right: keys,
+    let mut left = vec![words];
+    if let Target::Model(family) = choice.target
+        && cx.pictures
+    {
+        left.insert(0, crate::tiles::client_mark(family.client()).or(15, ""));
     }
+    left.extend(login.map(|login| Token::new(Tone::Dim, code(login)).or(10, "")));
+    Foot { left, right: keys }
 }
 
 /// What Ultra does, while it is highlighted.
@@ -464,7 +469,7 @@ pub(crate) fn about_ultra(cx: &Cx, enter: Enter) -> Foot {
     }
 }
 
-/// The names that the screen shortens, written out: the release and the login.
+/// The exact release and the login code from Usage.
 pub(crate) fn foot(pick: &Pick, home: &Home, cx: &Cx, enter: Enter, open: bool) -> Foot {
     // In a tall pane it stands beside the folder.
     let less = picker::less(pick, home).filter(|_| !cx.tall);
@@ -473,7 +478,7 @@ pub(crate) fn foot(pick: &Pick, home: &Home, cx: &Cx, enter: Enter, open: bool) 
         Some(why) => vec![why],
         None => pick
             .shown(home)
-            .map_or_else(Vec::new, |c| written_out(&c, home)),
+            .map_or_else(Vec::new, |c| written_out(&c, home, cx)),
     };
     Foot {
         left,
@@ -481,7 +486,7 @@ pub(crate) fn foot(pick: &Pick, home: &Home, cx: &Cx, enter: Enter, open: bool) 
     }
 }
 
-fn written_out(choice: &Choice, home: &Home) -> Vec<Token> {
+fn written_out(choice: &Choice, home: &Home, cx: &Cx) -> Vec<Token> {
     let Target::Model(family) = choice.target else {
         return vec![Token::new(Tone::Dim, "a manager picks the models")];
     };
@@ -491,6 +496,8 @@ fn written_out(choice: &Choice, home: &Home) -> Vec<Token> {
         choice.effort,
         choice.ultra,
         login,
+        family.client(),
+        cx,
     )
 }
 
@@ -531,12 +538,22 @@ pub(crate) fn level_in_words(effort: Option<Effort>, ultra: bool) -> String {
     [space, level, ultra].concat()
 }
 
-/// `claude-opus-5-6 max with Ultra · alex@example.com`
-fn whole(release: &str, effort: Option<Effort>, ultra: bool, login: Option<&Login>) -> Vec<Token> {
+/// `claude-opus-5-6 max with Ultra · alx`
+fn whole(
+    release: &str,
+    effort: Option<Effort>,
+    ultra: bool,
+    login: Option<&Login>,
+    client: Client,
+    cx: &Cx,
+) -> Vec<Token> {
     let level = level_in_words(effort, ultra);
     let words = Token::new(Tone::Dim, format!("{release}{level}")).or(30, "");
-    let name = login.map(|login| Token::title(Tone::Dim, &*login.name, 12));
-    [words].into_iter().chain(name).collect()
+    let mark = cx
+        .pictures
+        .then(|| crate::tiles::client_mark(client).or(40, ""));
+    let name = login.map(|login| Token::new(Tone::Dim, code(login)));
+    mark.into_iter().chain([words]).chain(name).collect()
 }
 
 /// Whether something else runs than the heading said. For a model that stood in for the default,
@@ -565,9 +582,9 @@ pub(crate) fn foot_of_started(
             let logins = &mut home.usage.logins.iter();
             let login = logins.find(|login| session.login.as_ref() == Some(&login.id));
             let ultra = choice.ultra && !changed(ran, choice, stood_in);
-            whole(&ran.model, ran.effort, ultra, login)
+            whole(&ran.model, ran.effort, ultra, login, ran.client, cx)
         }
-        None => written_out(choice, home),
+        None => written_out(choice, home, cx),
     };
     Foot {
         left,

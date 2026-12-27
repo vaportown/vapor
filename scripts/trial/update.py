@@ -175,7 +175,11 @@ print(json.dumps(answer))'
 
     def feed(self):
         """Everything that the new screen knows: the first line of its feed. Each version answers only its own format."""
-        number = {"0.8.0": 1, "0.8.1": 2, "0.8.2": 3, "0.8.3": 4, "0.8.4": 5}.get(self.version(), FORMAT)
+        # The installed release and the candidate can expect different formats.
+        released = {f"0.8.{n}": n + 1 for n in range(6)}
+        released.update({f"0.8.{n}": 7 for n in range(6, 14)})
+        version = self.version()
+        number = FORMAT if version == self.new else released.get(version, FORMAT)
         return self.ask("GET", f"/v1/home/feed?format={number}", read=lambda answer: json.loads(answer.readline()))["all"]
 
     def version(self):

@@ -94,6 +94,7 @@ USAGE:
   vapor prs list|track|untrack|sweep      Follow a review or request a reminder after it merges
   vapor monitor add|ls|show|done|rm       Watch a schedule or GitHub run across harness switches
   vapor mission --help                    Keep a piece of work going until it is done
+  vapor work [--help]                     See what blocks a request and what can move ahead
   vapor field [--help]                    Read project decisions, replay checks, and reserve files
   vapor board [--help]                    Another name for vapor field
   vapor search <query> [--project <name>]  Search session titles and summaries
@@ -108,7 +109,7 @@ USAGE:
       Subscription fuel limits are estimates.
   vapor history chapters --query-stdin    Read chapters for a local session
   vapor history session-summaries --query-stdin  Read the latest chapter and turn for local sessions
-  vapor grid [ARGS...]                    Queue builds with Vapor Grid (separate install on macOS)
+  vapor grid [ARGS...]                    Queue commands with Vapor Grid (separate install)
   vapor trail [ARGS...]                   Run Vapor Trail on this machine
   vapor trail advise --provider <codex|claude|agy> --fuel <amount> [--model ID]
   vapor sessions                          List sessions
@@ -159,7 +160,7 @@ USAGE:
       or can't confirm it is idle, --force restarts it anyway and can interrupt those jobs.
   vapor update [--check] [--channel stable|beta] [--version X] [--yes] | --rollback
       Install a signed release. Use --check to look for updates without installing.
-      --rollback returns to a previous release and pauses automatic installs.
+      --rollback undoes an update and pauses automatic installs.
   vapor agent setup                       Set up the local service and open Vapor in Rex
   vapor agent <claude|codex|agy> --stdio   Check a login and take one app request over pipes
   vapor rex status

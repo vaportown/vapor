@@ -66,7 +66,15 @@ fn open_the_same_database_before_and_after_starting_vapor() {
     assert!(!claim("Ada").status.success());
     let ada = board(claim("ada")).entries.remove(0);
     assert_eq!(ada.session.as_deref(), Some("local:ada"));
-    assert!(!claim("ben").status.success());
+    let declined = claim("ben");
+    assert!(!declined.status.success());
+    assert!(String::from_utf8_lossy(&declined.stderr).contains("Reservation #"));
+    let current = board(run(&["--kind", "work"]));
+    assert!(vapor_field::render(&current, 0, false, "vapor-field").contains("Reservation #"));
+    assert_eq!(
+        serde_json::to_value(&current).unwrap()["entries"][0]["kind"],
+        "work"
+    );
     let db = VaporStore::open(&default_vapor_db_path(home), "host").unwrap();
     let key = vapor_field::project(repo.to_str().unwrap()).unwrap();
     let read = || {

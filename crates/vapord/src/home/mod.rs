@@ -83,6 +83,7 @@ pub(crate) fn read(state: &DaemonState) -> Home {
         wake: state.home_signal().manual.read(),
         needs,
         views: views::cards(state),
+        work: crate::work::cards(state),
         missions,
         usage,
         choices,
@@ -157,7 +158,7 @@ async fn act(
         // The words go only to the screen that asks.
         let screen = peer.map(|peer| peer.named_by(&headers));
         let view = recent::View {
-            detail: *detail && sessions.len() == 1,
+            detail: *detail,
             tiles: sessions.clone(),
             rows: rows.clone(),
             count: 0,

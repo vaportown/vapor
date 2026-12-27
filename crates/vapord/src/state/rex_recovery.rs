@@ -87,133 +87,136 @@ impl DaemonState {
     pub(crate) async fn claim_rex_restore(&self, req: Claim) -> io::Result<bool> {
         let _resume = self.inner.runtime.conversation_resume_lock.lock().await;
         let state = self.clone();
-        let (original, task, allowed) = crate::blocking::run(move || {
-            let files = Recovery::new(&state.effective_home_dir());
-            let item = files.get(&req.reference).ok_or_else(conflict)?;
-            if req.pid == 0
-                || item.host != *state.host_id()
-                || req.digest != item.digest()
-                || !vapor_proto::dispatch::usable_launch_id(&req.session.0)
-                || !vapor_proto::dispatch::usable_launch_id(&req.block)
-                || !item.processes_gone()
-            {
-                return Err(conflict());
-            }
-            let (view, pane) = state.confirm_rex_pane(&item, &req).ok_or_else(conflict)?;
-            let after_upgrade = item.after_upgrade(&req.block, &view.server);
-            let db = state.vapor_store()?;
-            let mut tasks = state.inner.tasks.write().map_err(|_| conflict())?;
-            let id = tasks
-                .id_for_session(&item.session.0)
-                .or_else(|| item.earlier_terminal.clone())
-                .ok_or_else(conflict)?;
-            let mut prior = tasks.get(&id);
-            let fresh_id = format!("session-{}", req.session.0);
-            if !prior.as_ref().map_or(after_upgrade, |t| eligible(t, &item))
-                || tasks.archiving_sessions.contains(&id)
-                || tasks.controlling_panes.contains(&item.block)
-                || req.session == item.session
-                || tasks.id_for_session(&req.session.0).is_some()
-                || tasks.get(&fresh_id).is_some()
-                || tasks.records().any(|other| competing(other, &item, &id))
-            {
-                return Err(conflict());
-            }
-            let now = Self::now_secs();
-            if let Some(task) = &mut prior {
-                if matches!(
-                    actions::ended(task),
-                    Some(Ended::Closed | Ended::GroupClosed)
-                ) && files.signal_that_ended(&item).is_none()
+        let (original, task, allowed) = {
+            let _persist = self.inner.tasks_persist_lock.lock().await;
+            crate::blocking::run(move || {
+                let files = Recovery::new(&state.effective_home_dir());
+                let item = files.get(&req.reference).ok_or_else(conflict)?;
+                if req.pid == 0
+                    || item.host != *state.host_id()
+                    || req.digest != item.digest()
+                    || !vapor_proto::dispatch::usable_launch_id(&req.session.0)
+                    || !vapor_proto::dispatch::usable_launch_id(&req.block)
+                    || !item.processes_gone()
                 {
                     return Err(conflict());
                 }
-                if exhausted(task) || !record_recovery(task, now) {
-                    return Err(io::Error::new(io::ErrorKind::WouldBlock, STOPPED));
-                }
-                if task.state == TaskState::Failed
-                    && !pending(task)
-                    && !(after_upgrade && retained_terminal(task, &item))
+                let (view, pane) = state.confirm_rex_pane(&item, &req).ok_or_else(conflict)?;
+                let after_upgrade = item.after_upgrade(&req.block, &view.server);
+                let db = state.vapor_store()?;
+                let mut tasks = state.inner.tasks.write().map_err(|_| conflict())?;
+                let id = tasks
+                    .id_for_session(&item.session.0)
+                    .or_else(|| item.earlier_terminal.clone())
+                    .ok_or_else(conflict)?;
+                let mut prior = tasks.get(&id);
+                let fresh_id = format!("session-{}", req.session.0);
+                if !prior.as_ref().map_or(after_upgrade, |t| eligible(t, &item))
+                    || tasks.archiving_sessions.contains(&id)
+                    || tasks.controlling_panes.contains(&item.block)
+                    || req.session == item.session
+                    || tasks.id_for_session(&req.session.0).is_some()
+                    || tasks.get(&fresh_id).is_some()
+                    || tasks.records().any(|other| competing(other, &item, &id))
                 {
                     return Err(conflict());
                 }
-            }
-            tasks.allow_pane_registration(Some(&req.block), Some(&id))?;
-            // The new wrapper may end before it saves a record. Then this one brings the session
-            // back, and it says that no turn was under way, because none may run twice.
-            let birth = vapor_os::peer::process_birth(req.pid).ok_or_else(conflict)?;
-            let approved = prior
-                .as_ref()
-                .is_some_and(|task| approvals_enabled(task, &db));
-            let mut run = Checkpoint {
-                session: req.session.clone(),
-                server: Some(view.server),
-                wrapper: req.pid,
-                wrapper_birth: birth,
-                working: false,
-                saved: now,
-                earlier_terminal: None,
-                ..item.clone()
-            };
-            if !approved {
-                run.options.turn_off_approvals();
-            }
-            files.save(&run).map_err(|_| conflict())?;
-            let settings = files.consume(&item).map_err(|_| conflict())?;
-            let allowed = settings.continue_work
-                && approved
-                && prior.as_ref().is_some_and(|task| had_work(task, &item));
-            // The earlier service can discard a terminal while Rex is closed.
-            // Reserve the conversation under a new registration before releasing
-            // the lock. Never resurrect the deleted row or infer work from it.
-            let mut task = if let Some(task) = prior {
-                task
-            } else {
-                // Off could have arrived after the last checkpoint. The new
-                // registration has no verified setting. Start it with Off
-                // before any wrapper or approval hook can use the new ID.
-                let created_at_secs = Self::now_secs();
-                let subject = vapor_proto::session_approval::Subject {
-                    host_id: item.host.0.clone(),
-                    task_id: fresh_id,
-                    created_at_secs,
-                    session_id: req.session.0.clone(),
+                let now = Self::now_secs();
+                if let Some(task) = &mut prior {
+                    if matches!(
+                        actions::ended(task),
+                        Some(Ended::Closed | Ended::GroupClosed)
+                    ) && files.signal_that_ended(&item).is_none()
+                    {
+                        return Err(conflict());
+                    }
+                    if exhausted(task) || !record_recovery(task, now) {
+                        return Err(io::Error::new(io::ErrorKind::WouldBlock, STOPPED));
+                    }
+                    if task.state == TaskState::Failed
+                        && !pending(task)
+                        && !(after_upgrade && retained_terminal(task, &item))
+                    {
+                        return Err(conflict());
+                    }
+                }
+                tasks.allow_pane_registration(Some(&req.block), Some(&id))?;
+                // The new wrapper may end before it saves a record. Then this one brings the session
+                // back, and it says that no turn was under way, because none may run twice.
+                let birth = vapor_os::peer::process_birth(req.pid).ok_or_else(conflict)?;
+                let approved = prior
+                    .as_ref()
+                    .is_some_and(|task| approvals_enabled(task, &db));
+                let mut run = Checkpoint {
+                    session: req.session.clone(),
+                    server: Some(view.server),
+                    wrapper: req.pid,
+                    wrapper_birth: birth,
+                    working: false,
+                    saved: now,
+                    earlier_terminal: None,
+                    ..item.clone()
                 };
-                if !matches!(
-                    db.change_session_approval(&subject, 1, false),
-                    Ok(Some((_, false)))
-                ) {
-                    return Err(conflict());
+                if !approved {
+                    run.options.turn_off_approvals();
                 }
-                tasks.adopt_with_title(
-                    &AdoptSessionRequest {
-                        pid: req.pid,
-                        host_id: Some(item.host.clone()),
-                        session_id: req.session.clone(),
-                        account_id: item.account.clone(),
-                        provider: item.provider,
-                        cwd: item.cwd.clone(),
-                        rex_session: Some(pane.session.clone()),
-                        rex_block: Some(req.block.clone()),
-                        native_session_id: Some(item.conversation.clone()),
-                    },
-                    Some(item.host.clone()),
-                    None,
-                    created_at_secs,
-                    item.provider.as_str().to_owned(),
-                )
-            };
-            if !task.facets.contains_key(RECOVERIES) {
-                // The earlier service had already discarded this task.
-                record_recovery(&mut task, now);
-            }
-            reopen(&mut task, req, pane, &item.account, &item.conversation);
-            tasks.upsert(task.clone());
-            tasks.flush(&db, Self::now_secs())?;
-            Ok((item, task, allowed))
-        })
-        .await
-        .map_err(io::Error::other)??;
+                files.save(&run).map_err(|_| conflict())?;
+                let settings = files.consume(&item).map_err(|_| conflict())?;
+                let allowed = settings.continue_work
+                    && approved
+                    && prior.as_ref().is_some_and(|task| had_work(task, &item));
+                // The earlier service can discard a terminal while Rex is closed.
+                // Reserve the conversation under a new registration before releasing
+                // the lock. Never resurrect the deleted row or infer work from it.
+                let mut task = if let Some(task) = prior {
+                    task
+                } else {
+                    // Off could have arrived after the last checkpoint. The new
+                    // registration has no verified setting. Start it with Off
+                    // before any wrapper or approval hook can use the new ID.
+                    let created_at_secs = Self::now_secs();
+                    let subject = vapor_proto::session_approval::Subject {
+                        host_id: item.host.0.clone(),
+                        task_id: fresh_id,
+                        created_at_secs,
+                        session_id: req.session.0.clone(),
+                    };
+                    if !matches!(
+                        db.change_session_approval(&subject, 1, false),
+                        Ok(Some((_, false)))
+                    ) {
+                        return Err(conflict());
+                    }
+                    tasks.adopt_with_title(
+                        &AdoptSessionRequest {
+                            pid: req.pid,
+                            host_id: Some(item.host.clone()),
+                            session_id: req.session.clone(),
+                            account_id: item.account.clone(),
+                            provider: item.provider,
+                            cwd: item.cwd.clone(),
+                            rex_session: Some(pane.session.clone()),
+                            rex_block: Some(req.block.clone()),
+                            native_session_id: Some(item.conversation.clone()),
+                        },
+                        Some(item.host.clone()),
+                        None,
+                        created_at_secs,
+                        item.provider.as_str().to_owned(),
+                    )
+                };
+                if !task.facets.contains_key(RECOVERIES) {
+                    // The earlier service had already discarded this task.
+                    record_recovery(&mut task, now);
+                }
+                reopen(&mut task, req, pane, &item.account, &item.conversation);
+                tasks.upsert(task.clone());
+                tasks.flush(&db, Self::now_secs())?;
+                Ok((item, task, allowed))
+            })
+            .await
+            .map_err(io::Error::other)??
+        };
         self.publish_if_present(task);
         // A quick restart can beat both the PID sweep and lease expiry.
         // Requests from the dead wrapper cannot carry into the new one.

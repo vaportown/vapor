@@ -196,8 +196,8 @@ struct PendingPaste {
     policy: Policy,
     paste_epoch: u64,
     enter_due: Instant,
-    /// Until then the words have to be in the editor.
-    shown_by: Instant,
+    /// Last instant to start a paste that the writer refused.
+    paste_by: Instant,
     enters: usize,
     step: PasteStep,
 }
@@ -445,9 +445,28 @@ impl AutoFollowup {
 
     /// What became of the last write. A refused one put nothing in, so the next look tries it
     /// again.
-    pub(crate) fn written(&mut self, sent: Option<std::io::Result<bool>>) {
+    pub(crate) fn written(&mut self, sent: Option<std::io::Result<bool>>, elapsed: Duration) {
         match sent {
-            Some(Ok(true)) => {}
+            Some(Ok(true)) => {
+                // Give the client the full pause after the bytes arrive.
+                // The transcript and input guards keep the original observation.
+                if let Some(paste) = &mut self.pending_paste {
+                    paste.enter_due += elapsed;
+                    if let PasteStep::Started {
+                        until,
+                        check_at,
+                        again,
+                        ..
+                    } = &mut paste.step
+                    {
+                        *check_at += elapsed;
+                        *again += elapsed;
+                        if let Some(until) = until {
+                            *until += elapsed;
+                        }
+                    }
+                }
+            }
             Some(Ok(false)) => {
                 if let Some(paste) = &mut self.pending_paste {
                     match &mut paste.step {
@@ -663,10 +682,18 @@ impl AutoFollowup {
             let pasted = paste.step != PasteStep::Draft;
             match &mut paste.step {
                 PasteStep::Draft | PasteStep::Enter => {
-                    // Once all of the words stand in the editor, no time is over.
+                    // A verdict awaiting a write has its own short deadline.
+                    // Once pasted, allow the same echo delay as an inbox message.
+                    let expired = if pasted {
+                        seen.now >= paste.enter_due + self.pace.echo_grace()
+                            && !stands
+                            && screen_settled
+                    } else {
+                        seen.now >= paste.paste_by
+                    };
                     if !still_valid
                         || !seen.clear_to_submit
-                        || seen.now >= paste.shown_by && !(pasted && (stands || !screen_settled))
+                        || expired
                         || !pasted && screen_settled && !seen.at_empty_prompt
                     {
                         self.withheld();
@@ -876,7 +903,7 @@ impl AutoFollowup {
                 policy,
                 paste_epoch: screen_epoch,
                 enter_due: seen.now + self.pace.enter_delay,
-                shown_by: seen.now + self.pace.enter_delay + self.pace.answer_grace * 2,
+                paste_by: seen.now + self.pace.enter_delay + self.pace.answer_grace * 2,
                 enters: 0,
                 step: PasteStep::Enter,
             });
@@ -2014,6 +2041,75 @@ mod tests {
     }
 
     #[test]
+    fn a_followup_waits_after_each_delayed_write() {
+        for paste in [false, true] {
+            let (mut af, mut frame, turn, line) = if paste {
+                first_followup_paste()
+            } else {
+                first_followup_enter()
+            };
+            frame.seen.at_empty_prompt = false;
+            frame.screen_epoch += 1;
+            let elapsed = Duration::from_secs(4);
+            frame.seen.now += elapsed;
+            af.written(Some(Ok(true)), elapsed);
+            let look = |af: &mut AutoFollowup, frame| {
+                tick_turn(
+                    af,
+                    frame,
+                    &sample_facts(),
+                    &TermModes::default(),
+                    TurnRead::Ready(turn.clone()),
+                    &mut |text| text == line,
+                )
+            };
+            assert_eq!(look(&mut af, frame), FollowupAction::Nothing);
+            frame.seen.now += if paste {
+                fast_pace().enter_delay
+            } else {
+                enter_pause(0)
+            };
+            assert_eq!(look(&mut af, frame), FollowupAction::Enter);
+        }
+    }
+
+    #[test]
+    fn a_slow_echo_keeps_the_followup_until_the_turn_is_rechecked() {
+        for same in [true, false] {
+            let (mut af, mut frame, mut turn, line) = first_followup_paste();
+            af.written(Some(Ok(true)), Duration::ZERO);
+            frame.seen.at_empty_prompt = false;
+            let look = |af: &mut AutoFollowup, frame, turn: &TurnSnapshot, shown| {
+                tick_turn(
+                    af,
+                    frame,
+                    &sample_facts(),
+                    &TermModes::default(),
+                    TurnRead::Ready(turn.clone()),
+                    &mut |draft| shown && draft == line,
+                )
+            };
+            frame.screen_epoch += 1;
+            frame.seen.now += Duration::from_secs(8);
+            assert_eq!(look(&mut af, frame, &turn, false), FollowupAction::Nothing);
+            assert!(af.typing());
+            if !same {
+                turn.id = "other".into();
+            }
+            frame.screen_epoch += 1;
+            frame.seen.now += Duration::from_secs(1);
+            assert_eq!(
+                look(&mut af, frame, &turn, true),
+                if same {
+                    FollowupAction::Enter
+                } else {
+                    FollowupAction::Nothing
+                }
+            );
+        }
+    }
+
+    #[test]
     fn happy_path_judges_pastes_verifies_echo_and_sends_enter_once() {
         let (af, f, turn, _) = first_followup_enter();
         assert_followup_acknowledged(af, f, turn);
@@ -2247,7 +2343,7 @@ mod tests {
         for case in ["again", "typed", "other", "answered", "over", "failed"] {
             let (mut af, mut f, turn, line) = first_followup_paste();
             let bytes = line.clone().into_bytes();
-            af.written(refused());
+            af.written(refused(), Duration::ZERO);
             f.screen_settled = false;
             assert_eq!(look(&mut af, f, &turn, &line), FollowupAction::Nothing);
             f.screen_settled = true;
@@ -2258,7 +2354,7 @@ mod tests {
                 "other" => f.seen.at_empty_prompt = false,
                 "answered" => newer.id = "another".into(),
                 "over" => f.seen.now += time_is_over,
-                "failed" => af.written(Some(Err(std::io::Error::other("closed")))),
+                "failed" => af.written(Some(Err(std::io::Error::other("closed"))), Duration::ZERO),
                 _ => {}
             }
             let action = look(&mut af, f, &newer, &line);
@@ -2272,7 +2368,7 @@ mod tests {
             };
             assert_eq!(action, paste);
             // It needs an echo of its own before Enter.
-            af.written(Some(Ok(true)));
+            af.written(Some(Ok(true)), Duration::ZERO);
             f.seen.at_empty_prompt = false;
             f.seen.now += fast_pace().enter_delay;
             assert_eq!(look(&mut af, f, &turn, &line), FollowupAction::Nothing);
@@ -2284,17 +2380,18 @@ mod tests {
         // The screen moved when Enter should go in.
         let (mut af, mut f, turn, line) = first_followup_enter();
         for _ in 0..3 {
-            af.written(refused());
+            af.written(refused(), Duration::ZERO);
             assert!(af.typing() && !af.submitted());
             assert_eq!(look(&mut af, f, &turn, &line), FollowupAction::Nothing);
             f.seen.now += fast_pace().enter_delay;
             assert_eq!(look(&mut af, f, &turn, &line), FollowupAction::Enter);
         }
         // No time is over for words that stand in the editor, only for words that never came.
-        af.written(refused());
+        af.written(refused(), Duration::ZERO);
         f.seen.now += time_is_over;
         assert_eq!(look(&mut af, f, &turn, &line), FollowupAction::Enter);
-        af.written(refused());
+        af.written(refused(), Duration::ZERO);
+        f.seen.now += fast_pace().echo_wait;
         assert_eq!(look(&mut af, f, &turn, "gone"), FollowupAction::Nothing);
         assert!(!af.typing());
     }
