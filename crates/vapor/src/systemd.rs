@@ -36,6 +36,7 @@ pub fn unit_path(home: &Path) -> PathBuf {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnitConfig {
     pub path_env: String,
+    pub network_env: Vec<(String, String)>,
     pub listen: String,
     pub vapord_bin: PathBuf,
     pub state_path: PathBuf,
@@ -69,9 +70,14 @@ pub fn render_unit(cfg: &UnitConfig) -> String {
         "--state".into(),
         quote_arg(&cfg.state_path.to_string_lossy()),
     ];
+    let network: String = cfg
+        .network_env
+        .iter()
+        .map(|(key, value)| format!("Environment={}\n", quote(&format!("{key}={value}"))))
+        .collect();
     format!(
         "[Unit]\nDescription=Vapor pool coordinator (vapord)\n\n\
-         [Service]\nType=simple\nExecStart={}\nEnvironment={}\nEnvironment=VAPOR_SUPERVISOR=systemd\n\
+         [Service]\nType=simple\nExecStart={}\nEnvironment={}\nEnvironment=VAPOR_SUPERVISOR=systemd\n{network}\
          Restart=on-failure\nRestartSec=2\nSuccessExitStatus=75\nRestartForceExitStatus=75\n\
          KillMode=process\nTimeoutStopSec=25\n\n\
          [Install]\nWantedBy=default.target\n",
@@ -141,14 +147,15 @@ fn systemctl_ok(args: &[&str]) -> Result<(), String> {
 
 /// Writes the unit, then enables and starts it.
 pub fn install(unit_path: &Path, unit: &str) -> Result<(), String> {
-    if let Some(parent) = unit_path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("failed to create `{}`: {e}", parent.display()))?;
+    if pending_install(unit_path).is_some() {
+        // Finish that setup. If this fails too, the next try still knows of it.
+        install_for_setup(unit_path, unit)?;
+    } else {
+        crate::daemon::write_service(unit_path, unit)
+            .map_err(|e| format!("failed to write `{}`: {e}", unit_path.display()))?;
+        systemctl_ok(&["daemon-reload"])?;
+        systemctl_ok(&["enable", UNIT])?;
     }
-    std::fs::write(unit_path, unit)
-        .map_err(|e| format!("failed to write `{}`: {e}", unit_path.display()))?;
-    systemctl_ok(&["daemon-reload"])?;
-    systemctl_ok(&["enable", UNIT])?;
     systemctl_ok(&["restart", UNIT])
 }
 
@@ -178,9 +185,23 @@ pub(crate) fn pending_install(path: &Path) -> Option<PathBuf> {
     (identity(path)? == identity(&marker)?).then_some(marker)
 }
 
+/// Takes back the unit of a setup that didn't finish, and the copy that marks it.
+fn discard_pending(unit_path: &Path) -> Result<(), String> {
+    if let Some(marker) = pending_install(unit_path) {
+        for file in [unit_path, &marker] {
+            fs::remove_file(file).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn install_for_setup(unit_path: &Path, unit: &str) -> Result<(), String> {
+    let marker = pending_name(unit_path, unit.as_bytes());
+    // An earlier try can have come from a shell with other settings.
+    if pending_install(unit_path).is_some_and(|earlier| earlier != marker) {
+        discard_pending(unit_path)?;
+    }
     if !unit_path.try_exists().map_err(|e| e.to_string())? {
-        let marker = pending_name(unit_path, unit.as_bytes());
         if !marker.try_exists().map_err(|e| e.to_string())? {
             crate::daemon::write_new_service(&marker, unit)?;
         }
@@ -216,6 +237,7 @@ pub fn stop() -> Result<(), String> {
 
 pub fn uninstall(unit_path: &Path) -> Result<(), String> {
     let _ = systemctl(&["disable", "--now", UNIT]);
+    discard_pending(unit_path)?;
     if unit_path.exists() {
         std::fs::remove_file(unit_path)
             .map_err(|e| format!("failed to remove `{}`: {e}", unit_path.display()))?;
@@ -262,28 +284,57 @@ echo "$*" >> "$HOME/calls"
                 .env("PATH", dir.path())
                 .output()
                 .unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            assert_eq!(
-                fs::read_to_string(dir.path().join("calls")).unwrap(),
-                "--user daemon-reload\n--user enable --now vapord.service\n".repeat(2)
-            );
+            let ran = String::from_utf8_lossy(&output.stdout).contains("1 passed");
+            assert!(ran, "{output:?}");
             return;
         }
         let home = PathBuf::from(env::var_os(CHILD).unwrap());
         assert_eq!(env::var_os("PATH").as_deref(), Some(home.as_os_str()));
         let path = unit_path(&home);
-        let unit = "[Unit]\nDescription=Setup fixture\n";
-        assert!(install_for_setup(&path, unit).is_err());
-        assert!(pending_install(&path).is_some());
-        fs::write(home.join("retry"), "").unwrap();
-        install_for_setup(&path, unit).unwrap();
+        let files = || fs::read_dir(path.parent().unwrap()).unwrap().count();
+        let retry = home.join("retry");
+        let units = ["first", "second"].map(|shell| format!("[Unit]\nDescription={shell} shell\n"));
+        let [first, second] = &units;
+        // Each try can come from a shell with other settings. The last one counts.
+        for unit in &units {
+            assert!(install_for_setup(&path, unit).is_err());
+            assert!(pending_install(&path).is_some());
+            assert_eq!(&fs::read_to_string(&path).unwrap(), unit);
+            assert_eq!(files(), 2);
+        }
+        fs::write(&retry, "").unwrap();
+        install_for_setup(&path, second).unwrap();
         assert!(pending_install(&path).is_none());
-        assert_eq!(fs::read_to_string(&path).unwrap(), unit);
-        assert!(install_for_setup(&path, unit).is_err());
+        for unit in &units {
+            assert!(install_for_setup(&path, unit).is_err());
+            assert_eq!(&fs::read_to_string(&path).unwrap(), second);
+        }
+        // Nor is a finished service enabled again: the person may have disabled it.
+        assert_eq!(
+            fs::read_to_string(home.join("calls")).unwrap(),
+            "--user daemon-reload\n--user enable --now vapord.service\n".repeat(3)
+        );
+        // The copy of an unfinished setup can hold a password, so it goes too.
+        type Finish = fn(&Path) -> Result<(), String>;
+        let unit = Some("[Unit]\n");
+        let ends: [(Finish, Option<&str>); 2] =
+            [(|path| install(path, "[Unit]\n"), unit), (uninstall, None)];
+        for (finish, left) in ends {
+            fs::remove_file(&path).unwrap();
+            fs::remove_file(&retry).unwrap();
+            assert!(install_for_setup(&path, first).is_err());
+            // An installation that fails as well doesn't make it a finished one.
+            assert!(install(&path, second).is_err());
+            assert!(pending_install(&path).is_some());
+            fs::write(&retry, "").unwrap();
+            finish(&path).unwrap();
+            assert_eq!(fs::read_to_string(&path).ok().as_deref(), left);
+            assert_eq!(files(), usize::from(left.is_some()));
+            // A service that already runs gets its new settings only from a restart.
+            let last = left.map_or("daemon-reload", |_| "restart vapord.service");
+            let calls = fs::read_to_string(home.join("calls")).unwrap();
+            assert!(calls.ends_with(&format!("--user {last}\n")), "{calls}");
+        }
     }
 
     #[test]
@@ -309,6 +360,7 @@ echo "$*" >> "$HOME/calls"
             listen: "127.0.0.1:7845".into(),
             state_path: "/home/a b/.config/vapor/pool.json".into(),
             path_env: "/home/a b/.local/bin:/usr/bin".into(),
+            network_env: Vec::new(),
         });
         assert!(unit.contains(
             "ExecStart=\"/home/a b/.local/bin/vapord\" --listen \"127.0.0.1:7845\" --state \"/home/a b/.config/vapor/pool.json\"\n"

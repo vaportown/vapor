@@ -78,7 +78,8 @@ def close_session(child, master):
         raise SessionStillRunning() from None
 
 
-def observe(binary):
+def observe(binary, network):
+    """Return who is signed in. The client also gets the variables that `network` names."""
     # A new private working directory has no project settings or trusted tools.
     with tempfile.TemporaryDirectory(prefix="vapor-agy-") as directory:
         result = Path(directory) / "login"
@@ -87,6 +88,7 @@ def observe(binary):
         env = {key: os.environ[key] for key in (
             "HOME", "PATH", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "TMPDIR",
             "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "XDG_CONFIG_HOME", "XDG_STATE_HOME",
+            *network,
         ) if key in os.environ}
         env.update(TERM="xterm-256color", AGY_CLI_DISABLE_AUTO_UPDATE="true")
         master, slave = pty.openpty()
@@ -121,7 +123,7 @@ def observe(binary):
 
 if __name__ == "__main__":
     try:
-        print(json.dumps(observe(sys.argv[1])))
+        print(json.dumps(observe(sys.argv[1], sys.argv[2:])))
     except SessionStillRunning:
         sys.exit(3)
     except (ValueError, OSError):
