@@ -587,15 +587,15 @@ fn tracked_paths(bytes: &[u8], until: Instant, mut visit: impl FnMut(&str)) -> b
     {
         return false;
     }
-    for name in bytes.split(|b| *b == 0) {
-        if Instant::now() >= until {
+    // Skipping a path could make a name in another checkout appear unique.
+    let Ok(paths) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    for path in paths.split_terminator('\0') {
+        if Instant::now() >= until || !safe_path(path) {
             return false;
         }
-        if let Ok(path) = std::str::from_utf8(name)
-            && safe_path(path)
-        {
-            visit(path);
-        }
+        visit(path);
     }
     Instant::now() < until
 }
@@ -822,12 +822,27 @@ mod tests {
 
     // [prompt.choice]
     #[test]
-    fn tracked_paths_stop_at_the_cap_and_ignore_unsafe_names() {
+    fn an_unreadable_tracked_name_invalidates_the_scan() {
         let until = Instant::now() + TIME;
-        let input = b"bad\xff\0../other\0bad\nline\0src/ok.rs\0";
+        for input in [
+            b"src/ok.rs\0bad\xff/fruit-tray.rs\0".as_slice(),
+            b"src/ok.rs\0../other\0",
+            b"src/ok.rs\0bad\nline\0",
+            b"src/ok.rs\0\0",
+        ] {
+            assert!(!tracked_paths(input, until, |_| {}));
+        }
+    }
+
+    // [prompt.choice]
+    #[test]
+    fn tracked_paths_accept_empty_indexes_and_stop_at_the_cap() {
+        let until = Instant::now() + TIME;
+        assert!(tracked_paths(b"", until, |_| panic!()));
+        let input = b"src/ok.rs\0src/other.rs\0";
         let mut names = Vec::new();
         assert!(tracked_paths(input, until, |path| names.push(path.to_owned())));
-        assert_eq!(names, ["src/ok.rs"]);
+        assert_eq!(names, ["src/ok.rs", "src/other.rs"]);
         let overflow = b"x\0".repeat(TRACKED + 1);
         assert!(!tracked_paths(&overflow, until, |_| panic!()));
         assert!(!tracked_paths(b"partial", until, |_| panic!()));
