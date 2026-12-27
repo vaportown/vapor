@@ -48,6 +48,7 @@ enum Phase {
 pub(super) struct Questions {
     next: u64,
     live: Option<Offered>,
+    freeform: Option<Instant>,
 }
 
 /// Render and execute the same ordered set of actions. A scroll cannot
@@ -83,6 +84,9 @@ impl Questions {
 
     fn close(&mut self, link: &Link, pressed: bool) {
         if let Some(old) = self.live.take() {
+            if pressed {
+                self.freeform = None;
+            }
             link.publish(
                 None,
                 old.answer.map(|_| Took {
@@ -161,6 +165,7 @@ impl Questions {
         let Some(form) = Self::form(id, owner.size, &panel) else {
             return;
         };
+        self.freeform = Self::text_editor(&panel).then_some(owner.start);
         link.publish(Some(form), None);
         self.live = Some(Offered {
             owner,
@@ -169,6 +174,27 @@ impl Questions {
             answer: None,
             phase: Phase::Ready,
         });
+    }
+
+    fn text_editor(panel: &Question) -> bool {
+        panel.kind == Kind::Async
+            && matches!(
+                panel.control,
+                Control::Text | Control::Recover(Recovery::ClearLine)
+            )
+    }
+
+    // [queue.unsure] Local input retires the offer before the next
+    // draw. Remember which editor owns the draft across that gap.
+    fn permits(&self, start: Instant, drafted: bool, panel: &Question) -> bool {
+        self.freeform != Some(start)
+            || !drafted
+            || panel.kind != Kind::Async
+            || Self::text_editor(panel)
+            || self
+                .live
+                .as_ref()
+                .is_some_and(|l| matches!(l.phase, Phase::Sent(_)))
     }
 
     pub(super) fn observe(
@@ -232,6 +258,7 @@ impl Questions {
                 None
             }
         });
+        let current = current.filter(|q| self.permits(pty.started, local.router.has_draft(), q));
         let Some(live) = self.live.as_mut() else {
             if let Some(panel) = current {
                 self.show(link, owner, panel);
@@ -727,6 +754,31 @@ mod tests {
     }
     const Q: &str = "Question 1/1 (1 unanswered)\nWhich target?\n› 1. Desktop\n  2. Phone\ntab to add notes | enter to submit answer | esc to interrupt";
     const OTHER: &str = "2 of 2\nWhich target?\n› 1. Other\n  2. Other (write an answer)\nenter submit   ⌃] skip   ⇧→ prev question";
+
+    // [queue.unsure] A paste can draw an entire menu inside the editor.
+    #[test]
+    fn a_local_edit_cannot_turn_a_text_box_into_choices() {
+        let link = Link::default();
+        let mut questions = Questions::default();
+        let title = "• Queued follow-up inputs\n\n  Which name?\n\n  ";
+        let end = "\n\n  enter submit   ⌃] skip   ⇧→ main prompt";
+        let parse =
+            |value: &str| read_question(Codex, &rows(&format!("{title}{value}{end}"))).unwrap();
+        let owner = Owner {
+            start: Instant::now(),
+            input: 1,
+            size: (40, 100),
+        };
+        let start = owner.start;
+        let fake = parse("private note\n\n  › 1. draft item\n    2. Other");
+        assert!(matches!(fake.control, Control::Choices { .. }));
+        questions.show(&link, owner, parse("Type your answer"));
+        questions.close(&link, false);
+        assert!(!questions.permits(start, true, &fake));
+        assert!(questions.permits(start, true, &parse("private note")));
+        assert!(questions.permits(start, true, &parse("Type your answer")));
+        assert!(questions.permits(start, false, &fake));
+    }
 
     // [queue.unsure] Once the largest redraw has been requested,
     // waiting is safe. A second resize cannot recover more content.

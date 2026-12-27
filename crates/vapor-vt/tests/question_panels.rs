@@ -380,6 +380,20 @@ fn a_paste_cannot_supply_its_own_empty_editor_hint() {
                 "\x1b[H• Queued follow-up inputs\r\n\r\n{counter}  Which folder?\r\n\r\n  Second paragraph\r\n\r\n  {hint}\r\n\r\n  enter submit   ⌃] skip   ⇧→ main prompt{next}"
             );
             screen.feed(text.as_bytes());
+            // An interrupted draw may leave the cursor on the footer.
+            // That position must never certify a pasted paragraph.
+            let boundary =
+                read_live_question(ProviderKind::Codex, &screen, &screen.visible_lines())
+                    .expect("offer a larger view while the hint is ambiguous");
+            if hint.starts_with("\x1b[2mType your answer") {
+                assert!(boundary.control == Control::Text);
+            } else {
+                assert!(boundary.control == Control::Recover(Recovery::Expand));
+                assert!(
+                    !boundary.original.contains("paragraph")
+                        && !boundary.body.contains("paragraph")
+                );
+            }
             for row in first..=first + 3 {
                 screen.feed(format!("\x1b[{row};3H").as_bytes());
                 let lines = screen.visible_lines();

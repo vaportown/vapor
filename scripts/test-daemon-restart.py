@@ -142,7 +142,7 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
     (home / "pair").write_text(queued + "  1 of 2\r\n  Which target?\r\n\r\n  › 1. Desktop\r\n"
                                "    2. Phone\r\n    3. Other\r\n\r\n" + submit + "   ⇧← next question")
     last = queued + "  Which name?\r\n\r\n  Type your answer\r\n\r\n" + submit
-    (home / "last").write_text(last)
+    (home / "last").write_text(last.replace("Type your answer", "\x1b[2mType your answer\x1b[22m"))
     (home / "private").write_text(last.replace("Type your answer", "private note\r\n\r\n  Type your answer\r\n")
                                 + "\x1b[8;3H")
     (home / "last_echo").write_text(last.replace("Type your answer", "Alpha"))

@@ -369,15 +369,19 @@ fn expansion(region: &[String], narrow: bool) -> Option<Question> {
     {
         return None;
     }
-    Some(Question {
-        original: "Codex clipped the question. Request a larger view to see its controls.".into(),
+    Some(request_space(region.to_vec()))
+}
+
+fn request_space(private: Vec<String>) -> Question {
+    Question {
+        original: "Request a larger view to separate the Codex question from the editor.".into(),
         control: Control::Recover(Recovery::Expand),
         kind: Kind::Async,
         pending: None,
         submit: Submit::Enter,
         body: String::new(),
-        private: region.to_vec(),
-    })
+        private,
+    }
 }
 
 fn complete(provider: ProviderKind, lines: &[String]) -> Option<Question> {
@@ -816,10 +820,9 @@ fn complete(provider: ProviderKind, lines: &[String]) -> Option<Question> {
     })
 }
 
-/// [queue.unsure] While the cursor is in the editor, the apparent
-/// placeholder can itself be the last paragraph of a paste. Codex
-/// renders its hint in dim ink. Do not publish any part of the form
-/// when the cursor is editing ordinary text in that position.
+/// [queue.unsure] Codex dims its hint. An ordinary or partly dim
+/// placeholder can be the last paragraph of a paste, even with the
+/// cursor on the footer between draws. Never publish that text.
 #[must_use]
 pub fn read_live_question(
     provider: ProviderKind,
@@ -834,11 +837,14 @@ pub fn read_live_question(
         // A paste may end with newlines. Empty rows between the last
         // text and the footer are also part of the editable region.
         let footer = row + 1 + lines[row + 1..].iter().position(|s| !s.trim().is_empty())?;
-        let compact = panel.control == Control::Recover(Recovery::Expand);
-        if row >= screen.rows()
-            || ((compact || screen.cursor().0 < footer) && !screen.dim_from(row, 0))
-        {
+        if row >= screen.rows() {
             return None;
+        }
+        if !screen.dim_from(row, 0) {
+            // Do not disturb an active edit. With an unstyled frame
+            // outside the editor, a resize can request a fresh draw.
+            return (screen.cursor().0 >= footer && panel.control == Control::Text)
+                .then(|| request_space(vec![panel.original, panel.body]));
         }
     }
     Some(panel)
