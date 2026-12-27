@@ -311,7 +311,8 @@ impl SwitchNotice {
             return Ok(());
         };
         self.text.clear();
-        if row >= screen.rows() {
+        let grid = screen.grid();
+        if row >= grid.len() || !is_blank_row(&grid[row]) {
             return Ok(());
         }
         let (cursor_row, cursor_col) = screen.cursor();
@@ -609,4 +610,27 @@ fn switch_notice_uses_blank_row_only_restores_cursor_and_never_touches_vt_screen
         assert!(out.is_empty());
         assert!(!dense_notice.is_shown());
     }
+}
+
+#[test]
+fn switch_notice_clear_skips_non_blank_row() {
+    let mut screen = VtScreen::new(6, 60, 0);
+    screen.feed(b"Row 0\r\nRow 1\x1b[2;6H");
+    let mut notice = SwitchNotice::new();
+    let mut out = Vec::new();
+    notice
+        .show(&mut out, &screen, false, "Looking for a login with room")
+        .unwrap();
+    assert!(notice.is_shown());
+    assert_eq!(notice.row, Some(2));
+
+    // The client writes content onto row 2 before clear runs.
+    screen.feed(b"\x1b[3;1HClient output\x1b[2;6H");
+    out.clear();
+    notice.clear(&mut out, &screen).unwrap();
+    assert!(
+        out.is_empty(),
+        "clear must not erase a non-blank row: {out:?}"
+    );
+    assert!(!notice.is_shown());
 }

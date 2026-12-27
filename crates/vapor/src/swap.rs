@@ -2432,6 +2432,51 @@ impl LivePty {
         }
     }
 
+    /// Drains replacement output for up to `limit` while waiting for an open synchronized
+    /// update frame to close. Returns `true` if any observed frame (mid-chunk or at chunk
+    /// end) or native progress invalidated swap readiness.
+    fn drain_settling_replacement(&mut self, expected_progress: u64, limit: Duration) -> bool {
+        let deadline = Instant::now() + limit;
+        let mut compromised = false;
+        let frame_ok = |pty: &Self| {
+            pty.progress_seq == expected_progress
+                && (!pty.screen.frame_complete() || pty.ready_for_swap_frame())
+        };
+        loop {
+            if !frame_ok(self) {
+                return true;
+            }
+            if self.screen.frame_complete() || self.eof_seen {
+                return false;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            match self
+                .rx
+                .recv_timeout(deadline.saturating_duration_since(now).min(POLL_INTERVAL))
+            {
+                Ok(PtyEvent::Output(chunk)) => {
+                    self.absorb_observing(&chunk, true, &mut |pty| {
+                        if !frame_ok(pty) {
+                            compromised = true;
+                        }
+                    });
+                    if compromised || !frame_ok(self) {
+                        return true;
+                    }
+                }
+                Ok(PtyEvent::Wake) => {}
+                Ok(PtyEvent::Eof) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    self.eof_seen = true;
+                    return !frame_ok(self);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        }
+    }
+
     /// Draws the client's screen, as the session has read it (characters only, without
     /// colours, until the client redraws them), over whatever the host
     /// terminal shows. A replacement is started detached and draws its first frames before
@@ -2503,6 +2548,27 @@ impl LivePty {
     }
 
     fn end_with(self, active_enders: Option<Arc<AtomicUsize>>) {
+        self.end_with_spawner(active_enders, |task| {
+            std::thread::Builder::new()
+                .name("vapor-pty-end".into())
+                .spawn(task)
+                .map(|_| ())
+        });
+    }
+
+    fn end_with_spawner(
+        self,
+        active_enders: Option<Arc<AtomicUsize>>,
+        spawn: impl FnOnce(Box<dyn FnOnce() + Send + 'static>) -> io::Result<()>,
+    ) {
+        type EndPayload = (
+            Box<dyn Child + Send + Sync>,
+            mpsc::Receiver<PtyEvent>,
+            SharedPtyWriter,
+            Box<dyn MasterPty + Send>,
+            StaticCounterGuard,
+            Option<ActiveCounterGuard>,
+        );
         let until = renderer::patience(self.provider, self.started, Instant::now(), END_GRACE);
         let Self {
             mut child,
@@ -2514,16 +2580,30 @@ impl LivePty {
         renderer::hang_up(&mut *child);
         let global_guard = StaticCounterGuard::enter(&ACTIVE_ENDERS);
         let runner_guard = active_enders.as_ref().map(ActiveCounterGuard::enter);
-        let _ = std::thread::Builder::new()
-            .name("vapor-pty-end".into())
-            .spawn(move || {
-                let _global = global_guard;
-                let _runner = runner_guard;
+        let payload: Arc<Mutex<Option<EndPayload>>> = Arc::new(Mutex::new(Some((
+            child,
+            rx,
+            writer,
+            master,
+            global_guard,
+            runner_guard,
+        ))));
+        let thread_payload = Arc::clone(&payload);
+        let finish = move |slot: &Mutex<Option<EndPayload>>| {
+            if let Some((mut child, rx, writer, master, _global, _runner)) = slot
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .take()
+            {
                 renderer::wait_for_end(&mut *child, until);
                 // Its output needs a reader until here, or it could wait forever to print. And a
                 // terminal that closes sends an Enter, which a client could still take.
                 drop((rx, writer, master));
-            });
+            }
+        };
+        if spawn(Box::new(move || finish(&thread_payload))).is_err() {
+            finish(&payload);
+        }
     }
 
     /// Takes back what Vapor left in this harness's profile for a launch the switch passed
@@ -4257,17 +4337,18 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     view = ScreenView::read(&active);
                 }
             }
-            if orphans_cleared.elapsed() >= ORPHANS_EVERY {
+            let clear_orphans_due = orphans_cleared.elapsed() >= ORPHANS_EVERY;
+            if !legacy_orphans.is_empty()
+                && (clear_orphans_due || legacy_orphans_reaped.elapsed() >= Duration::from_secs(1))
+            {
+                legacy_orphans_reaped = Instant::now();
+                let _ = legacy_orphans.reap_ready();
+            }
+            if clear_orphans_due {
                 orphans_cleared = Instant::now();
                 let clients = std::iter::once(&active).chain(&pending_pty);
                 let clients: Vec<_> = clients.filter_map(|pty| pty.child.process_id()).collect();
                 vapor_os::process::clear_orphans(&clients);
-            }
-            if !legacy_orphans.is_empty()
-                && legacy_orphans_reaped.elapsed() >= Duration::from_secs(1)
-            {
-                legacy_orphans_reaped = Instant::now();
-                let _ = legacy_orphans.reap_ready();
             }
 
             // Half a frame doesn't tell whether the question is gone.
@@ -7552,6 +7633,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let mut switching_msg = vapor_proto::SWITCHING_LOGIN.to_string();
         let mut notice_msg = vapor_proto::SWITCHING_LOGIN.to_string();
         let mut emitted_switching_osc: Option<String> = None;
+        let mut switching_osc_active = false;
 
         let result: Result<(WalkOutcome, SwitchDelivery, availability::Snapshot), String> =
             (|| {
@@ -7680,7 +7762,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                         .is_some()) => {}
                         RotationEffect::EmitOsc7501 { status, message } => {
                             if status == OscStatus::Working
-                                && outcome != WalkOutcome::Withdrawn
+                                && !matches!(
+                                    outcome,
+                                    WalkOutcome::Withdrawn | WalkOutcome::Committed
+                                )
                                 && emitted_switching_osc.is_none()
                             {
                                 emit_osc_force(
@@ -7690,6 +7775,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                     last_osc_status,
                                 )?;
                                 emitted_switching_osc = Some(switching_msg.clone());
+                                switching_osc_active = true;
                                 switch_notice
                                     .show(host_out, &active.screen, active.looks.on(), &notice_msg)
                                     .map_err(|e| format!("failed to show switch notice: {e}"))?;
@@ -7700,6 +7786,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                     message.as_deref().unwrap_or(""),
                                     last_osc_status,
                                 )?;
+                                if status != OscStatus::Working || outcome != WalkOutcome::Withdrawn
+                                {
+                                    switching_osc_active = false;
+                                }
                             }
                         }
 
@@ -7763,6 +7853,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                     last_osc_status,
                                 )?;
                                 emitted_switching_osc = Some(switching_msg.clone());
+                                switching_osc_active = true;
                             }
                             switch_notice
                                 .show(host_out, &active.screen, active.looks.on(), &notice_msg)
@@ -7782,6 +7873,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                     notice_msg: &notice_msg,
                                     switching_msg: &switching_msg,
                                     last_osc_status,
+                                    switching_osc_active: &mut switching_osc_active,
                                 };
                                 turn = active.ask_during_walk(
                                     host_out,
@@ -7817,6 +7909,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                     notice_msg: &notice_msg,
                                     switching_msg: &switching_msg,
                                     last_osc_status,
+                                    switching_osc_active: &mut switching_osc_active,
                                 };
                                 let Some(accounts) = active.ask_during_walk(
                                     host_out,
@@ -7879,6 +7972,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                 notice_msg: &notice_msg,
                                 switching_msg: &switching_msg,
                                 last_osc_status,
+                                switching_osc_active: &mut switching_osc_active,
                             };
                             let Some(selection) = active.ask_during_walk(
                                 host_out,
@@ -8084,6 +8178,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                     last_osc_status,
                                 )?;
                                 emitted_switching_osc = Some(switching_msg.clone());
+                                switching_osc_active = true;
                                 switch_notice
                                     .show(host_out, &active.screen, active.looks.on(), &notice_msg)
                                     .map_err(|e| format!("failed to show switch notice: {e}"))?;
@@ -8098,6 +8193,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                 notice_msg: &notice_msg,
                                 switching_msg: &switching_msg,
                                 last_osc_status,
+                                switching_osc_active: &mut switching_osc_active,
                             };
                             let listed = active.ask_during_walk(
                                 host_out,
@@ -8133,6 +8229,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                     last_osc_status,
                                 )?;
                                 emitted_switching_osc = Some(switching_msg.clone());
+                                switching_osc_active = true;
                                 switch_notice
                                     .show(host_out, &active.screen, active.looks.on(), &notice_msg)
                                     .map_err(|e| format!("failed to show switch notice: {e}"))?;
@@ -8198,13 +8295,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                 };
                                 let still_wanted = drained && router.input_current(input);
                                 if still_wanted {
-                                    if reported {
-                                        let _ = emit_osc_force(
+                                    if reported
+                                        && emit_osc_force(
                                             host_out,
                                             ProgramStatus::Working,
                                             &switching_msg,
                                             last_osc_status,
-                                        );
+                                        )
+                                        .is_ok()
+                                    {
+                                        switching_osc_active = true;
                                     }
                                     if !switch_notice.is_shown() {
                                         let _ = switch_notice.show(
@@ -8345,18 +8445,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                     {
                                         let expected_progress =
                                             admitted_rep_progress.unwrap_or(rep.progress_seq);
-                                        let wait = rep.pump_while(
-                                            &mut io::sink(),
-                                            true,
-                                            delay,
-                                            |pty| pty.screen.frame_complete(),
-                                            |pty| {
-                                                pty.progress_seq == expected_progress
-                                                    && (!pty.screen.frame_complete()
-                                                        || pty.ready_for_swap_frame())
-                                            },
-                                        )?;
-                                        if wait == prompt::PromptWait::Changed {
+                                        if rep.drain_settling_replacement(expected_progress, delay)
+                                        {
                                             rep_compromised = true;
                                         }
                                     } else {
@@ -8554,6 +8644,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                 &format!("Continued on {}", active.account.label),
                                 last_osc_status,
                             )?;
+                            switching_osc_active = false;
 
                             if let Some(prompt) = prompts.next() {
                                 let (typed_at, now) = (evidence.input_at_detection, Instant::now());
@@ -8687,6 +8778,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         &blocked.message,
                         last_osc_status,
                     )?;
+                    switching_osc_active = false;
                 }
                 before_lease.limited_models = limited_models;
                 // The limit stands, so the session waits for its next try as after any other walk.
@@ -8699,18 +8791,25 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // Unconditional cleanup on every walk exit (committed, exhausted, withdrawn, or error).
         let _ = switch_notice.clear(host_out, &active.screen);
         tracker.set_switching(false);
-        let withdrawn_or_err = matches!(&result, Ok((WalkOutcome::Withdrawn, ..)) | Err(_));
-        if withdrawn_or_err && !active.eof_seen {
+        let withdrawn_or_err = matches!(
+            &result,
+            Ok((WalkOutcome::Withdrawn, ..)) | Ok((_, SwitchDelivery::Changed, _)) | Err(_)
+        );
+        let needs_osc_restore =
+            !matches!(&result, Ok((WalkOutcome::Committed, ..))) && switching_osc_active;
+        if !active.eof_seen && (withdrawn_or_err || needs_osc_restore) {
             let view = ScreenView::read(active);
             let status = active.supervision_status(&view);
-            if let Some(base) = status.clone() {
-                tracker.set_base(base);
+            if withdrawn_or_err {
+                if let Some(base) = status.clone() {
+                    tracker.set_base(base);
+                }
+                if let Some(event) = tracker.poll(Instant::now(), now_secs(), false) {
+                    self.emit_event(event);
+                }
             }
-            if let Some(event) = tracker.poll(Instant::now(), now_secs(), false) {
-                self.emit_event(event);
-            }
-            if active.native_status && emitted_switching_osc.is_some() {
-                let (osc_state, osc_msg) = match status.as_ref() {
+            if needs_osc_restore {
+                let (restore_status, restore_msg) = match status.as_ref() {
                     Some(s) => match s.activity {
                         SessionActivity::Working => (ProgramStatus::Working, ""),
                         SessionActivity::Idle => (ProgramStatus::Idle, ""),
@@ -8719,9 +8818,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             s.attention.as_ref().map_or("", |(_, msg)| msg.as_str()),
                         ),
                     },
+                    None if !active.native_status => match is_limit_state(view.classification) {
+                        Some(reason) => (ProgramStatus::Blocked, reason),
+                        None => (ProgramStatus::Idle, ""),
+                    },
                     None => (ProgramStatus::Idle, ""),
                 };
-                let _ = emit_osc_force(host_out, osc_state, osc_msg, last_osc_status);
+                let _ = emit_osc_force(host_out, restore_status, restore_msg, last_osc_status);
             }
         }
         result
@@ -23564,6 +23667,461 @@ esac
     }
 
     #[test]
+    fn pre_commit_mid_sync_frame_past_first_5ms_retry_still_commits() {
+        #[derive(Clone)]
+        struct SlowFirstCapabilityReply {
+            replied: Arc<AtomicBool>,
+        }
+        impl Write for SlowFirstCapabilityReply {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if !self.replied.swap(true, Ordering::AcqRel) {
+                    // Push pump_while deterministically past the 5 ms first-retry
+                    // deadline while absorbing a healthy synchronized frame.
+                    std::thread::sleep(Duration::from_millis(8));
+                }
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        #[derive(Clone)]
+        struct CountingPollChild {
+            polls: Arc<AtomicUsize>,
+            tx: ScriptedReader,
+        }
+        impl std::fmt::Debug for CountingPollChild {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct("CountingPollChild").finish_non_exhaustive()
+            }
+        }
+        impl portable_pty::ChildKiller for CountingPollChild {
+            fn kill(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+            fn clone_killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {
+                Box::new(self.clone())
+            }
+        }
+        impl Child for CountingPollChild {
+            fn try_wait(&mut self) -> io::Result<Option<portable_pty::ExitStatus>> {
+                let n = self.polls.fetch_add(1, Ordering::AcqRel) + 1;
+                if n == 1 {
+                    // Retry 0: answer capability query (crossing 5 ms), close healthy
+                    // frame, and open the next synchronized frame so retries continue.
+                    let _ = self.tx.send(PtyEvent::Output(
+                        b"\x1b]7501;?\x07\x1b[?2026l\x1b[?2026h".to_vec(),
+                    ));
+                } else if n == 3 {
+                    // Retry 2 (after retry 1's 10 ms window elapsed): close cleanly.
+                    let _ = self.tx.send(PtyEvent::Output(b"\x1b[?2026l".to_vec()));
+                }
+                Ok(None)
+            }
+            fn wait(&mut self) -> io::Result<portable_pty::ExitStatus> {
+                Ok(portable_pty::ExitStatus::with_exit_code(0))
+            }
+            fn process_id(&self) -> Option<u32> {
+                None
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("original");
+        fs::write(&path, "limit").unwrap();
+        let mark = stage::capture_watermark(&path).unwrap();
+
+        let (mut active, _orig_tx, _, pace) = idle_handoff_client();
+        active.provider = ProviderKind::Codex;
+        active.account = codex_account("codex:a", "Codex A", dir.path(), false);
+        active.draw(vapor_vt::samples::CODEX_USAGE_LIMIT.as_bytes());
+
+        let (mut rep, rep_tx, _, _) = idle_handoff_client();
+        rep.provider = ProviderKind::Codex;
+        rep.account = codex_account("codex:b", "Codex B", dir.path(), false);
+        rep.draw(vapor_vt::samples::CODEX_IDLE.as_bytes());
+        rep.draw(b"\x1b[?2026h");
+        assert!(!rep.screen.frame_complete());
+
+        let replied = Arc::new(AtomicBool::new(false));
+        let polls = Arc::new(AtomicUsize::new(0));
+        rep.writer = Arc::new(Mutex::new(Box::new(SlowFirstCapabilityReply {
+            replied: Arc::clone(&replied),
+        })));
+        rep.child = Box::new(CountingPollChild {
+            polls: Arc::clone(&polls),
+            tx: rep_tx,
+        });
+
+        let router = InputRouter::new(Arc::clone(&active.writer));
+        let mut config = RunnerConfig::new(ProviderKind::Codex, dir.path().to_str().unwrap());
+        config.handoff_dir = dir.path().join("handoffs");
+        config.pace = pace;
+        let lease = |key, account_id| vapor_proto::Lease {
+            token: LeaseToken(key),
+            session_id: config.session_id.clone(),
+            host_id: vapor_proto::HostId("fixture".into()),
+            account_id,
+            provider: ProviderKind::Codex,
+            tier: ModelTier::Frontier,
+            acquired_at_secs: 1,
+            expires_at_secs: 300,
+        };
+        let mut rotation = InPlaceRotation::new(Some(lease(1, active.account.id.clone())));
+        let _ = rotation.step(RotationInput::LimitDetected {
+            now_secs: 2,
+            watermark: Some(mark.clone()),
+            reason: "limit".into(),
+        });
+        let _ = rotation.step(RotationInput::ReplacementLeased {
+            now_secs: 3,
+            lease: lease(2, rep.account.id.clone()),
+            handoff: vapor_proto::HandoffBundle {
+                handoff_id: "fixture".into(),
+                session_id: config.session_id.clone(),
+                cwd: config.cwd.clone(),
+                source_provider: active.provider,
+                target_provider: rep.provider,
+                source_account: active.account.id.clone(),
+                target_account: rep.account.id.clone(),
+                active_prompt: None,
+                recent_turns: vec![],
+                last_final_answer_index: None,
+                background_note: None,
+                redacted_screen_tail: String::new(),
+                staged_transcript_path: None,
+                watermark: Some(mark),
+                continuation_prompt: String::new(),
+            },
+        });
+        let (effects, _) = rotation.step(RotationInput::ReplacementAdmitted { now_secs: 4 });
+        let failures = FailureReader::new(&active, &config.cwd);
+        let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
+
+        let mut receipts = Vec::new();
+        let mut host = Vec::new();
+        let mut last_status = None;
+        let mut tracker = StatusTracker::new(
+            runner.config.session_id.clone(),
+            Instant::now(),
+            runner.config.pace,
+        );
+        let (outcome, ..) = runner
+            .drive_rotation_effects(
+                effects,
+                &LeaseHeartbeat::default(),
+                &mut rotation,
+                &mut active,
+                &mut Some(rep),
+                &mut host,
+                &mut last_status,
+                &mut tracker,
+                &mut receipts,
+                &router,
+                WalkEvidence {
+                    launch_request: None,
+                    waiting: &[],
+                    agy_snapshot: None,
+                    forward: None,
+                    checkpoint: None,
+                    source: stage::HandoffSource {
+                        path: None,
+                        action: stage::HandoffAction::Resume,
+                        previous: None,
+                    },
+                    warning: false,
+                    failure_id: None,
+                    reader: &failures,
+                    use_reserve: false,
+                    anew: false,
+                    input_at_detection: router.input_generation(),
+                },
+            )
+            .unwrap();
+        assert!(replied.load(Ordering::Acquire));
+        assert!(
+            polls.load(Ordering::Acquire) >= 4,
+            "expected multiple ObserveAgain retries, got {}",
+            polls.load(Ordering::Acquire)
+        );
+        assert!(
+            outcome == WalkOutcome::Committed,
+            "healthy replacement crossing the 5 ms boundary must commit"
+        );
+        assert_eq!(rotation.swap_epoch(), SwapEpoch(1));
+    }
+
+    #[test]
+    fn pre_commit_mid_sync_frame_closing_onto_bad_frame_at_chunk_end_discards() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("original");
+        fs::write(&path, "limit").unwrap();
+        let mark = stage::capture_watermark(&path).unwrap();
+
+        let (mut active, _orig_tx, _, pace) = idle_handoff_client();
+        active.provider = ProviderKind::Codex;
+        active.account = codex_account("codex:a", "Codex A", dir.path(), false);
+        active.draw(vapor_vt::samples::CODEX_USAGE_LIMIT.as_bytes());
+
+        let (mut rep, rep_tx, _, _) = idle_handoff_client();
+        rep.provider = ProviderKind::Codex;
+        rep.account = codex_account("codex:b", "Codex B", dir.path(), false);
+        rep.draw(vapor_vt::samples::CODEX_IDLE.as_bytes());
+        rep.draw(b"\x1b[?2026h");
+        assert!(!rep.screen.frame_complete());
+
+        let tx_for_poll = rep_tx;
+        rep.child = Box::new(FakeChild {
+            on_poll: Some(Arc::new(move || {
+                // Chunk 1 ends right at \x1b[?2026l on a working frame (no trailing bytes),
+                // followed immediately by chunk 2 restoring an idle frame.
+                let bad_close = format!("{}\x1b[?2026l", vapor_vt::samples::CODEX_WORKING);
+                let _ = tx_for_poll.send(PtyEvent::Output(bad_close.into_bytes()));
+                let _ = tx_for_poll.send(PtyEvent::Output(
+                    vapor_vt::samples::CODEX_IDLE.as_bytes().to_vec(),
+                ));
+            })),
+            ..FakeChild::default()
+        });
+
+        let router = InputRouter::new(Arc::clone(&active.writer));
+        let mut config = RunnerConfig::new(ProviderKind::Codex, dir.path().to_str().unwrap());
+        config.handoff_dir = dir.path().join("handoffs");
+        config.pace = pace;
+        let lease = |key, account_id| vapor_proto::Lease {
+            token: LeaseToken(key),
+            session_id: config.session_id.clone(),
+            host_id: vapor_proto::HostId("fixture".into()),
+            account_id,
+            provider: ProviderKind::Codex,
+            tier: ModelTier::Frontier,
+            acquired_at_secs: 1,
+            expires_at_secs: 300,
+        };
+        let mut rotation = InPlaceRotation::new(Some(lease(1, active.account.id.clone())));
+        let _ = rotation.step(RotationInput::LimitDetected {
+            now_secs: 2,
+            watermark: Some(mark.clone()),
+            reason: "limit".into(),
+        });
+        let _ = rotation.step(RotationInput::ReplacementLeased {
+            now_secs: 3,
+            lease: lease(2, rep.account.id.clone()),
+            handoff: vapor_proto::HandoffBundle {
+                handoff_id: "fixture".into(),
+                session_id: config.session_id.clone(),
+                cwd: config.cwd.clone(),
+                source_provider: active.provider,
+                target_provider: rep.provider,
+                source_account: active.account.id.clone(),
+                target_account: rep.account.id.clone(),
+                active_prompt: None,
+                recent_turns: vec![],
+                last_final_answer_index: None,
+                background_note: None,
+                redacted_screen_tail: String::new(),
+                staged_transcript_path: None,
+                watermark: Some(mark),
+                continuation_prompt: String::new(),
+            },
+        });
+        let (effects, _) = rotation.step(RotationInput::ReplacementAdmitted { now_secs: 4 });
+        let failures = FailureReader::new(&active, &config.cwd);
+        let events: Arc<Mutex<Vec<PoolEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_cb = Arc::clone(&events);
+        let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory())
+            .with_event_callback(move |ev| events_cb.lock().unwrap().push(ev));
+
+        let mut receipts = Vec::new();
+        let mut host = Vec::new();
+        let mut last_status = None;
+        let mut tracker = StatusTracker::new(
+            runner.config.session_id.clone(),
+            Instant::now(),
+            runner.config.pace,
+        );
+        let (outcome, ..) = runner
+            .drive_rotation_effects(
+                effects,
+                &LeaseHeartbeat::default(),
+                &mut rotation,
+                &mut active,
+                &mut Some(rep),
+                &mut host,
+                &mut last_status,
+                &mut tracker,
+                &mut receipts,
+                &router,
+                WalkEvidence {
+                    launch_request: None,
+                    waiting: &[],
+                    agy_snapshot: None,
+                    forward: None,
+                    checkpoint: None,
+                    source: stage::HandoffSource {
+                        path: None,
+                        action: stage::HandoffAction::Resume,
+                        previous: None,
+                    },
+                    warning: false,
+                    failure_id: None,
+                    reader: &failures,
+                    use_reserve: false,
+                    anew: false,
+                    input_at_detection: router.input_generation(),
+                },
+            )
+            .unwrap();
+        assert!(
+            outcome == WalkOutcome::Exhausted,
+            "closing onto a non-ready frame at chunk end must discard the replacement"
+        );
+        assert_eq!(rotation.swap_epoch(), SwapEpoch(0));
+        let rejected = events.lock().unwrap();
+        assert!(
+            rejected.iter().any(|ev| matches!(
+                ev,
+                PoolEvent::SwitchAttemptRejected(a)
+                    if a.stage == vapor_proto::SwitchAttemptStage::PreCommit
+                        && a.screen == Some(vapor_proto::SwitchScreenState::Working)
+            )),
+            "expected PreCommit rejection observing the bad frame: {rejected:?}"
+        );
+
+        // Subcase 2: a bad frame closing right as the 5 ms deadline expires, followed by a
+        // new synchronized idle frame, must still mark the replacement compromised and discard.
+        #[derive(Clone)]
+        struct SlowReply(Arc<AtomicBool>);
+        impl Write for SlowReply {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if !self.0.swap(true, Ordering::AcqRel) {
+                    std::thread::sleep(Duration::from_millis(8));
+                }
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let (mut active2, _orig_tx2, _, pace2) = idle_handoff_client();
+        active2.provider = ProviderKind::Codex;
+        active2.account = codex_account("codex:a", "Codex A", dir.path(), false);
+        active2.draw(vapor_vt::samples::CODEX_USAGE_LIMIT.as_bytes());
+        let (mut rep2, rep_tx2, _, _) = idle_handoff_client();
+        rep2.provider = ProviderKind::Codex;
+        rep2.account = codex_account("codex:b", "Codex B", dir.path(), false);
+        rep2.draw(vapor_vt::samples::CODEX_IDLE.as_bytes());
+        rep2.draw(b"\x1b[?2026h");
+        rep2.writer = Arc::new(Mutex::new(Box::new(SlowReply(Arc::new(AtomicBool::new(
+            false,
+        ))))));
+        let tx2_for_poll = rep_tx2;
+        rep2.child = Box::new(FakeChild {
+            on_poll: Some(Arc::new(move || {
+                let bad_across_deadline = format!(
+                    "\x1b]7501;?\x07{}\x1b[?2026l\x1b[?2026h",
+                    vapor_vt::samples::CODEX_WORKING
+                );
+                let _ = tx2_for_poll.send(PtyEvent::Output(bad_across_deadline.into_bytes()));
+                let idle_close = format!("{}\x1b[?2026l", vapor_vt::samples::CODEX_IDLE);
+                let _ = tx2_for_poll.send(PtyEvent::Output(idle_close.into_bytes()));
+            })),
+            ..FakeChild::default()
+        });
+        let router2 = InputRouter::new(Arc::clone(&active2.writer));
+        let mut config2 = RunnerConfig::new(ProviderKind::Codex, dir.path().to_str().unwrap());
+        config2.handoff_dir = dir.path().join("handoffs-2");
+        config2.pace = pace2;
+        let mark2 = stage::capture_watermark(&path).unwrap();
+        let lease2 = |key, account_id| vapor_proto::Lease {
+            token: LeaseToken(key),
+            session_id: config2.session_id.clone(),
+            host_id: vapor_proto::HostId("fixture".into()),
+            account_id,
+            provider: ProviderKind::Codex,
+            tier: ModelTier::Frontier,
+            acquired_at_secs: 1,
+            expires_at_secs: 300,
+        };
+        let mut rotation2 = InPlaceRotation::new(Some(lease2(1, active2.account.id.clone())));
+        let _ = rotation2.step(RotationInput::LimitDetected {
+            now_secs: 2,
+            watermark: Some(mark2.clone()),
+            reason: "limit".into(),
+        });
+        let _ = rotation2.step(RotationInput::ReplacementLeased {
+            now_secs: 3,
+            lease: lease2(2, rep2.account.id.clone()),
+            handoff: vapor_proto::HandoffBundle {
+                handoff_id: "fixture-2".into(),
+                session_id: config2.session_id.clone(),
+                cwd: config2.cwd.clone(),
+                source_provider: active2.provider,
+                target_provider: rep2.provider,
+                source_account: active2.account.id.clone(),
+                target_account: rep2.account.id.clone(),
+                active_prompt: None,
+                recent_turns: vec![],
+                last_final_answer_index: None,
+                background_note: None,
+                redacted_screen_tail: String::new(),
+                staged_transcript_path: None,
+                watermark: Some(mark2),
+                continuation_prompt: String::new(),
+            },
+        });
+        let (effects2, _) = rotation2.step(RotationInput::ReplacementAdmitted { now_secs: 4 });
+        let failures2 = FailureReader::new(&active2, &config2.cwd);
+        let runner2 = PtySessionRunner::new(config2, LocalPoolStore::in_memory());
+        let mut receipts2 = Vec::new();
+        let mut host2 = Vec::new();
+        let mut last_status2 = None;
+        let mut tracker2 = StatusTracker::new(
+            runner2.config.session_id.clone(),
+            Instant::now(),
+            runner2.config.pace,
+        );
+        let (outcome2, ..) = runner2
+            .drive_rotation_effects(
+                effects2,
+                &LeaseHeartbeat::default(),
+                &mut rotation2,
+                &mut active2,
+                &mut Some(rep2),
+                &mut host2,
+                &mut last_status2,
+                &mut tracker2,
+                &mut receipts2,
+                &router2,
+                WalkEvidence {
+                    launch_request: None,
+                    waiting: &[],
+                    agy_snapshot: None,
+                    forward: None,
+                    checkpoint: None,
+                    source: stage::HandoffSource {
+                        path: None,
+                        action: stage::HandoffAction::Resume,
+                        previous: None,
+                    },
+                    warning: false,
+                    failure_id: None,
+                    reader: &failures2,
+                    use_reserve: false,
+                    anew: false,
+                    input_at_detection: router2.input_generation(),
+                },
+            )
+            .unwrap();
+        assert!(
+            outcome2 == WalkOutcome::Exhausted,
+            "bad frame closing across the 5 ms deadline must still discard the replacement"
+        );
+        assert_eq!(rotation2.swap_epoch(), SwapEpoch(0));
+    }
+
+    #[test]
     fn pre_commit_replacement_missing_pushes_to_unopened_and_retries_anew() {
         let dir = unique_temp_dir("pre-commit-unopened-anew");
         let cfg_a = dir.join("codex-a");
@@ -24789,5 +25347,550 @@ exit 1
         let standby = vapor_providers::judge::JudgeStandby::default();
         assert!(standby.is_idle_for_handover());
         assert!(vapor_providers::judge::cleanup_is_quiet());
+    }
+
+    fn host_osc_7501_reports(bytes: &[u8]) -> Vec<vapor_vt::osc7501::StatusReport> {
+        let mut screen = VtScreen::new(24, 100, 0);
+        let mut remaining = bytes;
+        let mut reports = Vec::new();
+        while !remaining.is_empty() {
+            if let Some(TerminalStatusEvent::Frame(StatusFrame::Report(report))) =
+                screen.feed_next(&mut remaining)
+            {
+                reports.push(report);
+            }
+        }
+        reports
+    }
+
+    #[test]
+    fn non_native_withdrawal_restores_osc_7501_instead_of_leaving_switching_message() {
+        // 1. Non-native client withdraws via AdmissionResult::Unwanted while still at limit.
+        let dir = unique_temp_dir("non-native-withdraw-osc-restore");
+        let cfg_a = dir.join("codex-a");
+        let cfg_b = dir.join("codex-b");
+        fs::create_dir_all(&cfg_a).unwrap();
+        fs::create_dir_all(&cfg_b).unwrap();
+        let wait_cmd = format!("{MOCK_CLIENT_TIMEOUT}\nwhile IFS= read -r _; do :; done");
+
+        let (mut active, _orig_tx, _, pace) = idle_handoff_client();
+        active.provider = ProviderKind::Codex;
+        active.account = codex_account("codex:a", "Codex A", &cfg_a, false);
+        active.draw(vapor_vt::samples::CODEX_USAGE_LIMIT.as_bytes());
+        assert!(!active.native_status);
+        let expected_limit_reason =
+            is_limit_state(ScreenView::read(&active).classification).expect("codex limit reason");
+
+        let store = LocalPoolStore::in_memory();
+        store.upsert_account(active.account.clone()).unwrap();
+        store
+            .upsert_account(codex_account("codex:b", "Codex B", &cfg_b, false))
+            .unwrap();
+
+        let mut config = RunnerConfig::new(ProviderKind::Codex, dir.to_str().unwrap());
+        config.handoff_dir = dir.join("handoffs");
+        config.pace = pace;
+        config.admission_timeout = Duration::from_secs(5);
+
+        let router = InputRouter::new(Arc::clone(&active.writer));
+        let router_for_spawn = router.clone();
+        let runner =
+            PtySessionRunner::new(config, store).with_spawn_customizer(move |_, mut spec| {
+                router_for_spawn.forward(b"draft");
+                spec.program = "/bin/sh".into();
+                spec.argv = vec!["-c".into(), wait_cmd.clone(), "_".into()];
+                spec
+            });
+
+        let lease_a = vapor_proto::Lease {
+            token: LeaseToken(1),
+            session_id: runner.config.session_id.clone(),
+            host_id: HostId("fixture".into()),
+            account_id: active.account.id.clone(),
+            provider: ProviderKind::Codex,
+            tier: ModelTier::Frontier,
+            acquired_at_secs: 1,
+            expires_at_secs: 300,
+        };
+        let mut rotation = InPlaceRotation::new(Some(lease_a));
+        let (effects, _) = rotation.step(RotationInput::LimitDetected {
+            now_secs: 2,
+            watermark: None,
+            reason: "limit".into(),
+        });
+        let failures = FailureReader::new(&active, &runner.config.cwd);
+        let mut host = Vec::new();
+        let mut last_status = None;
+        let mut receipts = Vec::new();
+        let mut tracker = StatusTracker::new(
+            runner.config.session_id.clone(),
+            Instant::now(),
+            runner.config.pace,
+        );
+        let (outcome, ..) = runner
+            .drive_rotation_effects(
+                effects,
+                &LeaseHeartbeat::default(),
+                &mut rotation,
+                &mut active,
+                &mut None,
+                &mut host,
+                &mut last_status,
+                &mut tracker,
+                &mut receipts,
+                &router,
+                WalkEvidence {
+                    launch_request: None,
+                    waiting: &[],
+                    agy_snapshot: None,
+                    forward: None,
+                    checkpoint: None,
+                    source: stage::HandoffSource {
+                        path: None,
+                        action: stage::HandoffAction::Resume,
+                        previous: None,
+                    },
+                    warning: false,
+                    failure_id: None,
+                    reader: &failures,
+                    use_reserve: false,
+                    anew: false,
+                    input_at_detection: 0,
+                },
+            )
+            .unwrap();
+        assert!(outcome == WalkOutcome::Withdrawn);
+        let reports = host_osc_7501_reports(&host);
+        assert!(
+            reports.iter().any(|r| {
+                r.state == ProgramStatus::Working
+                    && r.message.as_deref().is_some_and(|m| {
+                        m == vapor_proto::SWITCHING_LOGIN || m.starts_with("Switching to ")
+                    })
+            }),
+            "expected switching OSC 7501 during walk: {reports:?}"
+        );
+        let final_report = reports.last().expect("expected final OSC 7501");
+        assert_eq!(
+            final_report.state,
+            ProgramStatus::Blocked,
+            "final OSC 7501 must restore Blocked instead of staying on switching message: {reports:?}"
+        );
+        assert_eq!(
+            final_report.message.as_deref(),
+            Some(expected_limit_reason),
+            "{reports:?}"
+        );
+        assert_eq!(
+            last_status,
+            Some(TerminalNotice::Status(ProgramStatus::Blocked))
+        );
+
+        // 2. Non-native client withdraws via MISSING_FOLDER while at limit.
+        let missing_cwd = dir.join("deleted-workspace");
+        let (mut active_missing, _orig_tx2, _, pace2) = idle_handoff_client();
+        active_missing.provider = ProviderKind::Codex;
+        active_missing.account = codex_account("codex:a", "Codex A", &cfg_a, false);
+        active_missing.cwd = missing_cwd.to_string_lossy().into_owned();
+        active_missing.draw(vapor_vt::samples::CODEX_USAGE_LIMIT.as_bytes());
+        assert!(!active_missing.native_status);
+
+        let mut config_missing =
+            RunnerConfig::new(ProviderKind::Codex, missing_cwd.to_str().unwrap());
+        config_missing.handoff_dir = dir.join("handoffs-missing");
+        config_missing.pace = pace2;
+        let runner_missing = PtySessionRunner::new(config_missing, LocalPoolStore::in_memory());
+        let lease_m = vapor_proto::Lease {
+            token: LeaseToken(1),
+            session_id: runner_missing.config.session_id.clone(),
+            host_id: HostId("fixture".into()),
+            account_id: active_missing.account.id.clone(),
+            provider: ProviderKind::Codex,
+            tier: ModelTier::Frontier,
+            acquired_at_secs: 1,
+            expires_at_secs: 300,
+        };
+        let mut rotation_m = InPlaceRotation::new(Some(lease_m));
+        let (effects_m, _) = rotation_m.step(RotationInput::LimitDetected {
+            now_secs: 2,
+            watermark: None,
+            reason: "limit".into(),
+        });
+        let router_m = InputRouter::new(Arc::clone(&active_missing.writer));
+        let failures_m = FailureReader::new(&active_missing, &runner_missing.config.cwd);
+        let mut host_m = Vec::new();
+        let mut last_status_m = None;
+        let mut receipts_m = Vec::new();
+        let mut tracker_m = StatusTracker::new(
+            runner_missing.config.session_id.clone(),
+            Instant::now(),
+            runner_missing.config.pace,
+        );
+        let (outcome_m, delivery_m, _) = runner_missing
+            .drive_rotation_effects(
+                effects_m,
+                &LeaseHeartbeat::default(),
+                &mut rotation_m,
+                &mut active_missing,
+                &mut None,
+                &mut host_m,
+                &mut last_status_m,
+                &mut tracker_m,
+                &mut receipts_m,
+                &router_m,
+                WalkEvidence {
+                    launch_request: None,
+                    waiting: &[],
+                    agy_snapshot: None,
+                    forward: None,
+                    checkpoint: None,
+                    source: stage::HandoffSource {
+                        path: None,
+                        action: stage::HandoffAction::Resume,
+                        previous: None,
+                    },
+                    warning: false,
+                    failure_id: None,
+                    reader: &failures_m,
+                    use_reserve: false,
+                    anew: false,
+                    input_at_detection: 0,
+                },
+            )
+            .unwrap();
+        assert!(outcome_m == WalkOutcome::Withdrawn);
+        assert!(matches!(
+            delivery_m,
+            SwitchDelivery::Stopped(MISSING_FOLDER)
+        ));
+        let reports_m = host_osc_7501_reports(&host_m);
+        let final_m = reports_m.last().expect("expected final OSC 7501");
+        assert_eq!(final_m.state, ProgramStatus::Blocked, "{reports_m:?}");
+        assert_eq!(
+            final_m.message.as_deref(),
+            Some(expected_limit_reason),
+            "{reports_m:?}"
+        );
+        assert_eq!(
+            last_status_m,
+            Some(TerminalNotice::Status(ProgramStatus::Blocked))
+        );
+
+        // 3. Non-native client resumes working before pre-commit: withdrawal clears switching message.
+        let (mut active_working, orig_tx3, _, pace3) = idle_handoff_client();
+        active_working.provider = ProviderKind::Codex;
+        active_working.account = codex_account("codex:a", "Codex A", &cfg_a, false);
+        active_working.draw(vapor_vt::samples::CODEX_USAGE_LIMIT.as_bytes());
+        assert!(!active_working.native_status);
+
+        let store3 = LocalPoolStore::in_memory();
+        store3
+            .upsert_account(active_working.account.clone())
+            .unwrap();
+        store3
+            .upsert_account(codex_account("codex:b", "Codex B", &cfg_b, false))
+            .unwrap();
+        let mut config3 = RunnerConfig::new(ProviderKind::Codex, dir.to_str().unwrap());
+        config3.handoff_dir = dir.join("handoffs-working");
+        config3.pace = pace3;
+        config3.admission_timeout = Duration::from_secs(5);
+        let idle_file = frame_file(&dir, "codex_idle_working", vapor_vt::samples::CODEX_IDLE);
+        let ready_cmd =
+            format!("{MOCK_CLIENT_TIMEOUT}\ncat '{idle_file}'\nwhile IFS= read -r _; do :; done");
+        let tx_for_spawn = orig_tx3;
+        let runner3 =
+            PtySessionRunner::new(config3, store3).with_spawn_customizer(move |_, mut spec| {
+                let _ = tx_for_spawn.send(PtyEvent::Output(
+                    vapor_vt::samples::CODEX_WORKING.as_bytes().to_vec(),
+                ));
+                spec.program = "/bin/sh".into();
+                spec.argv = vec!["-c".into(), ready_cmd.clone(), "_".into()];
+                spec
+            });
+        let lease_w = vapor_proto::Lease {
+            token: LeaseToken(1),
+            session_id: runner3.config.session_id.clone(),
+            host_id: HostId("fixture".into()),
+            account_id: active_working.account.id.clone(),
+            provider: ProviderKind::Codex,
+            tier: ModelTier::Frontier,
+            acquired_at_secs: 1,
+            expires_at_secs: 300,
+        };
+        let mut rotation_w = InPlaceRotation::new(Some(lease_w));
+        let (effects_w, _) = rotation_w.step(RotationInput::LimitDetected {
+            now_secs: 2,
+            watermark: None,
+            reason: "limit".into(),
+        });
+        let router_w = InputRouter::new(Arc::clone(&active_working.writer));
+        let failures_w = FailureReader::new(&active_working, &runner3.config.cwd);
+        let mut host_w = Vec::new();
+        let mut last_status_w = None;
+        let mut receipts_w = Vec::new();
+        let mut tracker_w = StatusTracker::new(
+            runner3.config.session_id.clone(),
+            Instant::now(),
+            runner3.config.pace,
+        );
+        let (outcome_w, ..) = runner3
+            .drive_rotation_effects(
+                effects_w,
+                &LeaseHeartbeat::default(),
+                &mut rotation_w,
+                &mut active_working,
+                &mut None,
+                &mut host_w,
+                &mut last_status_w,
+                &mut tracker_w,
+                &mut receipts_w,
+                &router_w,
+                WalkEvidence {
+                    launch_request: None,
+                    waiting: &[],
+                    agy_snapshot: None,
+                    forward: None,
+                    checkpoint: None,
+                    source: stage::HandoffSource {
+                        path: None,
+                        action: stage::HandoffAction::Resume,
+                        previous: None,
+                    },
+                    warning: false,
+                    failure_id: None,
+                    reader: &failures_w,
+                    use_reserve: false,
+                    anew: false,
+                    input_at_detection: 0,
+                },
+            )
+            .unwrap();
+        assert!(outcome_w == WalkOutcome::Withdrawn);
+        let reports_w = host_osc_7501_reports(&host_w);
+        let final_w = reports_w.last().expect("expected final OSC 7501");
+        assert_eq!(final_w.state, ProgramStatus::Working, "{reports_w:?}");
+        assert_eq!(
+            final_w.message, None,
+            "resumed non-native client must clear switching message: {reports_w:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn switch_delivery_changed_restores_osc_7501_instead_of_leaving_switching_message() {
+        for native_status in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let transcript = dir.path().join("transcript.jsonl");
+            fs::write(&transcript, "{\"type\":\"user\",\"text\":\"initial\"}\n").unwrap();
+            let checkpoint = stage::TranscriptRevision::read(&transcript)
+                .unwrap()
+                .for_switch();
+            // Remove the file so checkpoint.change(...) reports TranscriptChange::Rewritten,
+            // driving BeforeSwap::check into Withdrawal::Changed -> SwitchDelivery::Changed.
+            fs::remove_file(&transcript).unwrap();
+
+            let (mut active, _orig_tx, _, pace) = idle_handoff_client();
+            let (mut rep, _rep_tx, _, _) = idle_handoff_client();
+            let provider = if native_status {
+                ProviderKind::Claude
+            } else {
+                ProviderKind::Codex
+            };
+            active.provider = provider;
+            rep.provider = provider;
+            if native_status {
+                active.account = claude_account("claude:a", dir.path(), AccountReadiness::Ready);
+                rep.account = claude_account("claude:b", dir.path(), AccountReadiness::Ready);
+                active.draw(vapor_vt::samples::CLAUDE_LIMIT_MENU.as_bytes());
+                active.draw(b"\x1b]7501;state=blocked:app=claude-code:msg=ZGlhbG9nIG9wZW4=\x07");
+                assert!(active.native_status);
+                rep.draw(vapor_vt::samples::CLAUDE_IDLE.as_bytes());
+            } else {
+                active.account = codex_account("codex:a", "Codex A", dir.path(), false);
+                rep.account = codex_account("codex:b", "Codex B", dir.path(), false);
+                active.draw(vapor_vt::samples::CODEX_USAGE_LIMIT.as_bytes());
+                assert!(!active.native_status);
+                rep.draw(vapor_vt::samples::CODEX_IDLE.as_bytes());
+            }
+            let expected_msg = if native_status {
+                "Waiting for your answer"
+            } else {
+                is_limit_state(ScreenView::read(&active).classification).expect("limit reason")
+            };
+
+            let router = InputRouter::new(Arc::clone(&active.writer));
+            let mut config = RunnerConfig::new(provider, dir.path().to_str().unwrap());
+            config.handoff_dir = dir.path().join("handoffs");
+            config.pace = pace;
+            let lease = |key, account_id| vapor_proto::Lease {
+                token: LeaseToken(key),
+                session_id: config.session_id.clone(),
+                host_id: HostId("fixture".into()),
+                account_id,
+                provider,
+                tier: ModelTier::Frontier,
+                acquired_at_secs: 1,
+                expires_at_secs: 300,
+            };
+            let mut rotation = InPlaceRotation::new(Some(lease(1, active.account.id.clone())));
+            let _ = rotation.step(RotationInput::LimitDetected {
+                now_secs: 2,
+                watermark: None,
+                reason: "limit".into(),
+            });
+            let _ = rotation.step(RotationInput::ReplacementLeased {
+                now_secs: 3,
+                lease: lease(2, rep.account.id.clone()),
+                handoff: vapor_proto::HandoffBundle {
+                    handoff_id: "fixture".into(),
+                    session_id: config.session_id.clone(),
+                    cwd: config.cwd.clone(),
+                    source_provider: provider,
+                    target_provider: provider,
+                    source_account: active.account.id.clone(),
+                    target_account: rep.account.id.clone(),
+                    active_prompt: None,
+                    recent_turns: vec![],
+                    last_final_answer_index: None,
+                    background_note: None,
+                    redacted_screen_tail: String::new(),
+                    staged_transcript_path: None,
+                    watermark: None,
+                    continuation_prompt: String::new(),
+                },
+            });
+            let (mut effects, _) =
+                rotation.step(RotationInput::ReplacementAdmitted { now_secs: 4 });
+            effects.insert(
+                0,
+                RotationEffect::EmitOsc7501 {
+                    status: OscStatus::Working,
+                    message: Some("Switching".into()),
+                },
+            );
+            let failures = FailureReader::new(&active, &config.cwd);
+            let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
+
+            let mut receipts = Vec::new();
+            let mut host = Vec::new();
+            let mut last_status = None;
+            let mut tracker = StatusTracker::new(
+                runner.config.session_id.clone(),
+                Instant::now(),
+                runner.config.pace,
+            );
+            let (outcome, delivery, _) = runner
+                .drive_rotation_effects(
+                    effects,
+                    &LeaseHeartbeat::default(),
+                    &mut rotation,
+                    &mut active,
+                    &mut Some(rep),
+                    &mut host,
+                    &mut last_status,
+                    &mut tracker,
+                    &mut receipts,
+                    &router,
+                    WalkEvidence {
+                        launch_request: None,
+                        waiting: &[],
+                        agy_snapshot: None,
+                        forward: None,
+                        checkpoint: Some(&checkpoint),
+                        source: stage::HandoffSource {
+                            path: None,
+                            action: stage::HandoffAction::Resume,
+                            previous: None,
+                        },
+                        warning: false,
+                        failure_id: None,
+                        reader: &failures,
+                        use_reserve: false,
+                        anew: false,
+                        input_at_detection: router.input_generation(),
+                    },
+                )
+                .unwrap();
+            assert!(
+                outcome == WalkOutcome::Exhausted,
+                "native_status={native_status}"
+            );
+            assert!(
+                matches!(delivery, SwitchDelivery::Changed),
+                "native_status={native_status}"
+            );
+            let reports = host_osc_7501_reports(&host);
+            assert!(
+                reports.iter().any(|r| {
+                    r.state == ProgramStatus::Working
+                        && r.message.as_deref() == Some(vapor_proto::SWITCHING_LOGIN)
+                }),
+                "native_status={native_status}, reports={reports:?}"
+            );
+            let final_report = reports.last().expect("expected final OSC 7501");
+            assert_eq!(
+                final_report.state,
+                ProgramStatus::Blocked,
+                "native_status={native_status}, reports={reports:?}"
+            );
+            assert_eq!(
+                final_report.message.as_deref(),
+                Some(expected_msg),
+                "native_status={native_status}, reports={reports:?}"
+            );
+            assert_eq!(
+                last_status,
+                Some(TerminalNotice::Status(ProgramStatus::Blocked)),
+                "native_status={native_status}"
+            );
+        }
+    }
+
+    #[test]
+    fn end_with_falls_back_to_sync_wait_on_spawn_error() {
+        #[derive(Clone, Default)]
+        struct WaitTrackingChild {
+            waited: Arc<AtomicBool>,
+        }
+        impl std::fmt::Debug for WaitTrackingChild {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct("WaitTrackingChild").finish_non_exhaustive()
+            }
+        }
+        impl portable_pty::ChildKiller for WaitTrackingChild {
+            fn kill(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+            fn clone_killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {
+                Box::new(self.clone())
+            }
+        }
+        impl Child for WaitTrackingChild {
+            fn try_wait(&mut self) -> io::Result<Option<portable_pty::ExitStatus>> {
+                Ok(Some(portable_pty::ExitStatus::with_exit_code(0)))
+            }
+            fn wait(&mut self) -> io::Result<portable_pty::ExitStatus> {
+                self.waited.store(true, Ordering::Release);
+                Ok(portable_pty::ExitStatus::with_exit_code(0))
+            }
+            fn process_id(&self) -> Option<u32> {
+                None
+            }
+        }
+
+        let (mut pty, _tx, _, _) = idle_handoff_client();
+        let waited = Arc::new(AtomicBool::new(false));
+        pty.child = Box::new(WaitTrackingChild {
+            waited: Arc::clone(&waited),
+        });
+        let active_enders = Arc::new(AtomicUsize::new(0));
+        pty.end_with_spawner(Some(Arc::clone(&active_enders)), |_task| {
+            Err(io::Error::other("injected thread spawn failure"))
+        });
+        assert!(
+            waited.load(Ordering::Acquire),
+            "spawn error must wait on child synchronously instead of dropping it unawaited"
+        );
+        assert_eq!(active_enders.load(Ordering::Acquire), 0);
     }
 }

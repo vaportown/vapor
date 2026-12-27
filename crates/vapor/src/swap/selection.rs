@@ -31,19 +31,31 @@ pub(super) struct WalkOverlay<'a> {
     pub(super) notice_msg: &'a str,
     pub(super) switching_msg: &'a str,
     pub(super) last_osc_status: &'a mut Option<TerminalNotice>,
+    pub(super) switching_osc_active: &'a mut bool,
 }
 
 /// An asynchronous lease release to finish before the next pool snapshot.
 pub(super) enum PendingRelease {
     Thread(JoinHandle<()>),
-    Declined(mpsc::Receiver<()>),
+    Declined(Option<mpsc::Receiver<()>>),
 }
 
 impl PendingRelease {
-    fn is_finished(&self) -> bool {
+    fn is_finished(&mut self) -> bool {
         match self {
             Self::Thread(handle) => handle.is_finished(),
-            Self::Declined(_) => false,
+            Self::Declined(slot) => {
+                let Some(rx) = slot.as_ref() else {
+                    return true;
+                };
+                match rx.try_recv() {
+                    Ok(()) | Err(mpsc::TryRecvError::Disconnected) => {
+                        *slot = None;
+                        true
+                    }
+                    Err(mpsc::TryRecvError::Empty) => false,
+                }
+            }
         }
     }
 
@@ -52,9 +64,10 @@ impl PendingRelease {
             Self::Thread(handle) => {
                 let _ = handle.join();
             }
-            Self::Declined(rx) => {
+            Self::Declined(Some(rx)) => {
                 let _ = rx.recv();
             }
+            Self::Declined(None) => {}
         }
     }
 }
@@ -255,6 +268,7 @@ impl LivePty {
                             overlay.switching_msg,
                             overlay.last_osc_status,
                         )?;
+                        *overlay.switching_osc_active = true;
                     }
                 }
                 Ok(PtyEvent::Wake) => {}
@@ -416,20 +430,66 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             })
         {
             let mut pending = self.releases.borrow_mut();
-            pending.retain(|r| !r.is_finished());
+            pending.retain_mut(|r| !r.is_finished());
             pending.push(PendingRelease::Thread(handle));
         }
     }
 
     pub(super) fn track_decline(&self, released: mpsc::Receiver<()>) {
         let mut pending = self.releases.borrow_mut();
-        pending.retain(|r| !r.is_finished());
-        pending.push(PendingRelease::Declined(released));
+        pending.retain_mut(|r| !r.is_finished());
+        pending.push(PendingRelease::Declined(Some(released)));
     }
 
     pub(super) fn finish_releases(&self) {
         for release in self.releases.take() {
             release.wait();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::LocalPoolStore;
+
+    #[test]
+    fn declined_pending_release_is_pruned_once_signaled_or_disconnected() {
+        let runner = PtySessionRunner::new(
+            RunnerConfig::new(ProviderKind::Codex, "/tmp"),
+            LocalPoolStore::in_memory(),
+        );
+        let (tx_done, rx_done) = mpsc::channel();
+        let (tx_dropped, rx_dropped) = mpsc::channel();
+        let (tx_live, rx_live) = mpsc::channel();
+
+        runner.track_decline(rx_done);
+        runner.track_decline(rx_dropped);
+        assert_eq!(runner.releases.borrow().len(), 2);
+
+        tx_done.send(()).unwrap();
+        drop(tx_dropped);
+
+        runner.track_decline(rx_live);
+        assert_eq!(
+            runner.releases.borrow().len(),
+            1,
+            "completed and disconnected declines must be pruned"
+        );
+
+        drop(tx_live);
+        runner.finish_releases();
+        assert!(runner.releases.borrow().is_empty());
+        drop(tx_done);
+
+        // Repeated is_finished() checks stay true and wait() does not block even while sender lives.
+        let (tx_keep, rx_keep) = mpsc::channel();
+        let mut pending = PendingRelease::Declined(Some(rx_keep));
+        assert!(!pending.is_finished());
+        tx_keep.send(()).unwrap();
+        assert!(pending.is_finished());
+        assert!(pending.is_finished());
+        pending.wait();
+        drop(tx_keep);
     }
 }
