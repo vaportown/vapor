@@ -541,6 +541,28 @@ Log
         mission: Box::new(shown.clone()),
     };
     assert_eq!(words(&create, &reply, NOW, 0), row);
+    // [missions.chat] A saved title may be an excerpt from an earlier brief.
+    // Identify the mission that actually changed, including a resting one.
+    let mut resumed = shown.clone();
+    resumed.mission.title = "Review examples. The maintainer requested…".into();
+    resumed.state = MissionState::Resting;
+    resumed.mission.check_at = Some(NOW + 60);
+    resumed.workers.clear();
+    let receipt = |args: &[&str], shown: &Shown| {
+        let reply = Reply::Mission {
+            mission: Box::new(shown.clone()),
+        };
+        words(&request(args), &reply, NOW, 0)
+    };
+    let edit = &["edit", "m-0a1b2c3d", "--brief-stdin"];
+    let active = "m-0a1b2c3d  active, next check in 1m";
+    assert_eq!(receipt(&["resume", "m-0a1b2c3d"], &resumed), active);
+    assert_eq!(receipt(edit, &resumed), active);
+    resumed.mission.check_at = None;
+    assert_eq!(receipt(edit, &resumed), "m-0a1b2c3d  active");
+    resumed.state = MissionState::Paused;
+    resumed.mission.status = Status::Paused;
+    assert_eq!(receipt(edit, &resumed), "m-0a1b2c3d  paused");
     assert_eq!(
         json_reply(&reply).unwrap(),
         serde_json::to_string_pretty(&shown).unwrap()

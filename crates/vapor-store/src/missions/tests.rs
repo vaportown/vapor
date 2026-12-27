@@ -1711,6 +1711,154 @@ fn mission_edits_compare_settings_and_bind_one_immutable_request() {
     assert!(!db.step_mission(HOST, &step(&current), NOW + 10).unwrap());
 }
 
+// [missions.chat] Only the reviewed stop change can relax a bound. The
+// approval records the source and never resumes a paused mission.
+#[test]
+fn reviewed_auto_stop_changes_preserve_other_settings() {
+    let db = store();
+    let id = start(&db, "docs").id;
+    let bounds = StopPolicy {
+        max_checks: Some(3),
+        until: Some(NOW + 60),
+    };
+    let initial = Edit {
+        limit: Some(Limit::Fuel(100)),
+        auto_stop: Some(AutoStop::when_done(bounds)),
+        ..Edit::default()
+    };
+    db.edit_mission(&id, &initial, Author::Person, None, NOW)
+        .unwrap();
+    db.set_mission(HOST, &id, MissionAct::Pause, NOW).unwrap();
+    let read = || db.mission_record(&id).unwrap().unwrap();
+    let paused = read();
+    let change = Edit {
+        auto_stop: Some(AutoStop::WhenDone {
+            max_checks: None,
+            until: Some(Bound::Set(NOW + 180)),
+        }),
+        ..Edit::default()
+    };
+    let ask = |edit: &Edit| db.propose_mission_edit(HOST, &read(), "outside", edit, NOW);
+    assert!(
+        db.edit_mission(
+            &id,
+            &change,
+            Author::Agent("outside".into()),
+            Some("outside"),
+            NOW
+        )
+        .is_err()
+    );
+    assert!(
+        ask(&Edit {
+            limit: Some(Limit::Off),
+            ..change.clone()
+        })
+        .is_err()
+    );
+    let first = ask(&change).unwrap();
+    assert_eq!(ask(&change).unwrap(), first);
+    let row = db.notification(&first).unwrap().unwrap();
+    let body = row.content.body.as_deref().unwrap();
+    assert!(body.contains("restarts the check count"));
+    assert!(body.contains("pending auto-stop question") && body.contains("stays paused"));
+    assert!(
+        body.contains("3 checks") && body.contains("08:01:00 UTC") && body.contains("08:03:00 UTC")
+    );
+    answer(&db, &row, "reject_once", None);
+    assert_eq!(read(), paused);
+    let next = ask(&change).unwrap();
+    assert_ne!(first, next);
+    answer(
+        &db,
+        &db.notification(&next).unwrap().unwrap(),
+        "allow_once",
+        None,
+    );
+    let after = read();
+    assert_eq!(
+        after.auto_stop,
+        Some(StopPolicy {
+            until: Some(NOW + 180),
+            ..bounds
+        })
+    );
+    assert_eq!(after.status, Status::Paused);
+    assert_eq!(after.check_at, None);
+    assert_eq!(after.limit, paused.limit);
+    assert!(ask(&change).is_err());
+
+    let keep = Edit {
+        auto_stop: Some(AutoStop::Off),
+        ..Edit::default()
+    };
+    let stale = ask(&keep).unwrap();
+    db.edit_mission(&id, &initial, Author::Person, None, NOW + 10)
+        .unwrap();
+    assert_eq!(
+        db.notification(&stale)
+            .unwrap()
+            .unwrap()
+            .life
+            .resolution
+            .unwrap()
+            .reason,
+        Reason::Cleared
+    );
+    assert_eq!(read().auto_stop, Some(bounds));
+}
+
+// [missions.chat] Neither half of an approved edit survives a failed write.
+#[test]
+fn reviewed_auto_stop_and_brief_roll_back_together() {
+    let db = store();
+    let mission = start(&db, "docs");
+    let id = &mission.id;
+    let edit = Edit {
+        auto_stop: Some(AutoStop::when_done(StopPolicy {
+            max_checks: None,
+            until: Some(NOW + 60),
+        })),
+        brief: Some("Test the examples.".into()),
+        ..Edit::default()
+    };
+    let request = db
+        .propose_mission_edit(HOST, &mission, "outside", &edit, NOW)
+        .unwrap();
+    let pending = db.notification(&request).unwrap().unwrap();
+    assert_eq!(
+        pending.content.request.as_ref().unwrap().expires,
+        Some(Timestamp::from_secs(NOW + 60))
+    );
+    db.write_missions(|c| {
+        c.exec_batch(
+            "CREATE TEMP TRIGGER interrupt BEFORE UPDATE OF brief ON missions
+         WHEN NEW.brief <> OLD.brief BEGIN SELECT RAISE(ABORT, 'interrupted'); END;",
+        )
+    })
+    .unwrap();
+    let allow = Step::Answer {
+        given: Given {
+            action: "allow_once".into(),
+            value: None,
+            text: None,
+        },
+        seen: None,
+    };
+    assert!(
+        db.notification_step(by_vapor(HOST, NOW + 1), &request, &allow)
+            .is_err()
+    );
+    assert_eq!(db.mission_record(id).unwrap().unwrap(), mission);
+    db.write_missions(|c| c.exec_batch("DROP TRIGGER interrupt"))
+        .unwrap();
+    answer(&db, &pending, "allow_once", None);
+    let after = db.mission_record(id).unwrap().unwrap();
+    assert_eq!(after.brief, "Test the examples.");
+    assert_eq!(after.check_at, Some(NOW + 9));
+    assert_eq!(after.auto_stop.unwrap().until, Some(NOW + 60));
+}
+
 #[test]
 fn a_missed_start_expires_a_mission_edit_and_releases_its_place() {
     let db = store();

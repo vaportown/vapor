@@ -52,6 +52,33 @@ fn brief_delta(old: &str, new: &str, lines: &mut Vec<String>) {
     }
 }
 
+fn utc(conn: &SqliteConn, at: Secs) -> Result<String, String> {
+    let row = conn.query_cached("SELECT datetime(?1,'unixepoch')", &[at.into()])?;
+    let date = row[0].text(0);
+    if date.is_empty() {
+        return Err("Choose a date Vapor can display in the mission review.".into());
+    }
+    Ok(format!("{date} UTC"))
+}
+
+fn stop(conn: &SqliteConn, policy: Option<StopPolicy>) -> Result<String, String> {
+    use std::fmt::Write;
+
+    let Some(policy) = policy else {
+        return Ok("off".into());
+    };
+    let mut words = String::from("when done");
+    if let Some(n) = policy.max_checks {
+        let unit = if n == 1 { "check" } else { "checks" };
+        write!(words, ", at most {n} {unit}").unwrap();
+    }
+    if let Some(at) = policy.until {
+        words.push_str(", until ");
+        words.push_str(&utc(conn, at)?);
+    }
+    Ok(words)
+}
+
 fn schedule(conn: &SqliteConn, when: Schedule) -> Result<String, String> {
     let Schedule::Every { secs, next } = when else {
         return Ok("off".into());
@@ -67,12 +94,10 @@ fn schedule(conn: &SqliteConn, when: Schedule) -> Result<String, String> {
     .unwrap();
     let count = secs / unit;
     let suffix = if count == 1 { "" } else { "s" };
-    let row = conn.query_cached("SELECT datetime(?1,'unixepoch')", &[next.into()])?;
-    let date = row[0].text(0);
-    if date.is_empty() {
-        return Err("Choose a date for the next run.".into());
-    }
-    Ok(format!("every {count} {scale}{suffix}, next {date} UTC"))
+    Ok(format!(
+        "every {count} {scale}{suffix}, next {}",
+        utc(conn, next)?
+    ))
 }
 
 fn preview(conn: &SqliteConn, m: &MissionRecord, edit: &Edit) -> Result<String, String> {
@@ -85,13 +110,31 @@ fn preview(conn: &SqliteConn, m: &MissionRecord, edit: &Edit) -> Result<String, 
         folder: None,
         models: None,
         limit: None,
-        auto_stop: None,
+        auto_stop,
         require_checks: None,
     } = edit
     else {
-        return Err("A session can ask to change the title, brief, schedule, or worker count. Leave out other settings.".into());
+        return Err("A session can ask to change the title, brief, schedule, worker count, or auto-stop. Leave out other settings.".into());
     };
     let mut lines = vec![format!("{:?} ({})", m.title, m.id)];
+    if let Some(change) = auto_stop {
+        let next = change.apply(m.auto_stop);
+        if next != m.auto_stop {
+            lines.push(format!(
+                "Auto-stop {} → {}",
+                stop(conn, m.auto_stop)?,
+                stop(conn, next)?
+            ));
+            if next.is_none() {
+                lines.push("Work can continue after the brief is met. Any report deadline and fuel limit stay in effect.".into());
+            } else if next.is_some_and(|policy| policy.max_checks.is_some()) {
+                lines.push("Vapor restarts the check count.".into());
+            }
+            if m.status == Status::Paused && m.auto_stop.is_some() {
+                lines.push("Vapor closes any pending auto-stop question.".into());
+            }
+        }
+    }
     if let Some(name) = title
         && name.trim() != m.title
     {
@@ -139,6 +182,13 @@ fn permission(
     let expires = now.saturating_add(86400);
     let expires = match edit.schedule {
         Some(Schedule::Every { next, .. }) => expires.min(next),
+        _ => expires,
+    };
+    let expires = match edit.auto_stop {
+        Some(AutoStop::WhenDone {
+            until: Some(Bound::Set(at)),
+            ..
+        }) => expires.min(at),
         _ => expires,
     };
     const TOO_LONG: &str =
@@ -289,22 +339,39 @@ pub(super) fn settle(
     }
     let pending = pending.first().ok_or("This mission edit has expired.")?;
     let session = pending.text(0);
-    let edit: Edit = serde_json::from_str(pending.text(1)).map_err(|e| e.to_string())?;
+    let mut edit: Edit = serde_json::from_str(pending.text(1)).map_err(|e| e.to_string())?;
     let old = get(conn, id)?;
     if pending.text(2) != base(&old)? || row.content.refs.session.as_deref() != Some(session) {
         return Err("The mission changed. Reject this edit and request a new one.".into());
     }
     VaporStore::validate_edit(&edit, now)?;
     preview(conn, &old, &edit)?;
-    VaporStore::edit_in(
-        conn,
-        id,
-        &edit,
-        Author::Agent(session.into()),
-        Some(session),
-        (pending.text(3), now),
-        None,
-    )?;
+    let at = (pending.text(3), now);
+    // Only the approved stop policy is a personal decision. The manager uses
+    // that distinction to reset its check count. Keep the brief and other
+    // edits attributed to the session in the same transaction.
+    if let Some(change) = edit.auto_stop.take() {
+        let policy = Edit {
+            auto_stop: Some(change),
+            ..Edit::default()
+        };
+        VaporStore::edit_in(conn, id, &policy, Author::Person, Some(session), at, None)?;
+    }
+    if edit.title.is_some()
+        || edit.brief.is_some()
+        || edit.schedule.is_some()
+        || edit.max_workers.is_some()
+    {
+        VaporStore::edit_in(
+            conn,
+            id,
+            &edit,
+            Author::Agent(session.into()),
+            Some(session),
+            at,
+            None,
+        )?;
+    }
     append(
         conn,
         id,
