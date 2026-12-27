@@ -399,6 +399,8 @@ pub struct FirstRun {
     sent: bool,
     /// It has saved the list. Its state says so in a moment.
     kept: bool,
+    /// A person reopened setup after confirming it. Only edits are saved.
+    reviewing: bool,
     /// The person doesn't want the key in Rex.
     no_key: bool,
     /// The person dismissed the Remote Control reminder.
@@ -651,9 +653,12 @@ impl FirstRun {
             Act::Turn(_) | Act::Keep if self.sent => {}
             Act::Turn(item) => self.chosen.turn(&item),
             Act::Keep => {
+                if self.reviewing && self.chosen == Chosen::default() {
+                    return Did::And(Then::Focus(Which::Prompt));
+                }
                 self.sent = true;
                 let list = self.list(home);
-                return Did::And(Then::Ask(self.chosen.ask(&list.items, true)));
+                return Did::And(Then::Ask(self.chosen.ask(&list.items, !self.reviewing)));
             }
             Act::Review => {
                 self.closed = false;
@@ -707,7 +712,7 @@ impl FirstRun {
             Some(here) if !facts.set_up && !here.login => Next::Login(here),
             Some(here) if here.startup == Startup::Install && !starts => Next::Service,
             _ if !facts.set_up => Next::Nothing,
-            _ if facts.asks && !self.kept => Next::List,
+            _ if self.reviewing || facts.asks && !self.kept => Next::List,
             _ if local.lacks_key && !self.no_key => Next::Key,
             _ if local.added_key && (!local.lacks_remote_control || self.no_remote_control) => {
                 Next::Added
@@ -1142,6 +1147,18 @@ impl Part for FirstRun {
     }
 
     fn tap(&mut self, tap: &Tap, home: &Home, cx: &Cx) -> Did {
+        if tap.0 == settings::REVIEW && !self.sent && !home.settings.rows.is_empty() {
+            self.reviewing = home.settings.confirmed;
+            self.closed = false;
+            self.kept = false;
+            self.at = 0;
+            self.on = self
+                .list(home)
+                .items
+                .first()
+                .map(|item| item.what.name().into());
+            return Did::Done;
+        }
         if tap.0 == "help" {
             return Did::And(Then::Keys);
         }
@@ -1179,6 +1196,10 @@ impl Part for FirstRun {
     }
 
     fn leave(&mut self) {
+        if self.reviewing {
+            self.reviewing = false;
+            self.chosen = Chosen::default();
+        }
         self.closed |= self.open();
         let mut local = lock(&self.local);
         local.added_key = false;
@@ -1237,7 +1258,7 @@ impl Part for FirstRun {
                 self.start(None);
             }
         }
-        if !self.facts.asks {
+        if !self.facts.asks && !self.reviewing {
             // Kept here, or on another screen.
             (self.closed, self.kept) = (false, false);
             self.chosen = Chosen::default();
@@ -1249,6 +1270,9 @@ impl Part for FirstRun {
         match reply {
             HomeReply::Refused { say, .. } => Did::And(Then::Say(say)),
             _ => {
+                if self.reviewing {
+                    return Did::And(Then::Focus(Which::Prompt));
+                }
                 self.kept = self.facts.asks;
                 Did::Done
             }

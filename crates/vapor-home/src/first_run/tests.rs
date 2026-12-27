@@ -182,8 +182,8 @@ fn on_a_phone_everything_to_press_has_space_under_it() {
             FirstRun::without_key as fn(Here) -> FirstRun,
             3,
         ),
-        // Two qualities, six switches, and the button.
-        (sample::defaults(), FirstRun::without_key, 9),
+        // Two qualities, seven switches, and the button.
+        (sample::defaults(), FirstRun::without_key, 10),
         (sample::quiet(), FirstRun::without_key, 2),
         (sample::quiet(), FirstRun::without_remote_control, 2),
         (
@@ -944,7 +944,7 @@ fn row(home: &mut Home, setting: Setting) -> &mut Row {
 /// Keeps the list with these off, and with this quality if the person chose one.
 fn keeps(quality: Option<Quality>, off: &[Setting]) -> Did {
     let to = Setting::FIRST_RUN.map(|setting| {
-        let on = !off.contains(&setting);
+        let on = !off.contains(&setting) && setting != Setting::QuestionHints;
         if on && setting == Setting::SummarizeSessions {
             (Setting::SummarizeWithClaudeCodexAntigravity, true)
         } else {
@@ -971,6 +971,12 @@ fn the_list_says_everything_and_one_enter_keeps_it() {
             Setting::ContinueTurns => "After errors, limits, or missed work.",
             Setting::SwitchLogins => "The conversation can go to any client.",
             Setting::Shepherd => "Checks health and lost work every 2h.",
+            Setting::QuestionHints => {
+                return format!(
+                    "[ ] {:<31}Send question lines to local Ollama.",
+                    setting.label()
+                );
+            }
             _ => Setting::SummarizeWithClaudeCodexAntigravity.says(),
         };
         format!("[✓] {:<31}{says}", setting.label())
@@ -1063,11 +1069,12 @@ fn a_choice_waits_for_the_button() {
     // Space, Enter, and a tap turn a switch. The arrows leave it alone.
     let codes = [Code::Up, Code::Char(' '), Code::Left, Code::Right];
     assert_eq!(press(&mut part, &home, &codes), Did::Done);
-    assert_eq!(listed(&part, &home)[7], "> [ ] Summarize sessions");
+    assert_eq!(listed(&part, &home)[8], "> [ ] Summarize sessions");
     // Enter is for that switch, and the last row of the screen says what it does there.
     let says = "Titles and chapters, covered by your plans.  Enter turn on";
     assert_eq!(foot(&part, &home, 76), says);
     let codes = [
+        Code::Up,
         Code::Up,
         Code::Up,
         Code::Enter,
@@ -1086,6 +1093,7 @@ fn a_choice_waits_for_the_button() {
         "[✓] Continue incomplete turns",
         "[ ] Switch logins at usage limits",
         "[✓] Run Vapor Shepherd",
+        "[ ] Muse Glimmer hints",
         "[ ] Summarize sessions",
     ];
     assert_eq!(listed(&part, &home), all);
@@ -1143,7 +1151,7 @@ fn a_list_that_nobody_could_save_stays_as_it_is() {
         assert_eq!(did, Did::And(Then::Say(say.clone())));
         assert!(part.open());
         assert_eq!(rows(&part, &home).last().unwrap(), KEEPS);
-        assert_eq!(listed(&part, &home)[7], "[ ] Summarize sessions");
+        assert_eq!(listed(&part, &home)[8], "[ ] Summarize sessions");
     }
 }
 
@@ -1217,6 +1225,7 @@ fn the_list_follows_the_daemon_and_keeps_what_the_person_chose() {
         "[ ] Continue incomplete turns",
         "[✓] Switch logins at usage limits",
         "[✓] Run Vapor Shepherd",
+        "[ ] Muse Glimmer hints",
         "[ ] Summarize sessions",
     ];
     assert_eq!(listed(&part, &home), all);
@@ -1235,6 +1244,7 @@ fn the_list_follows_the_daemon_and_keeps_what_the_person_chose() {
         (Setting::ApprovePermissions, false),
         (Setting::SwitchLogins, true),
         (Setting::SummarizeSessions, false),
+        (Setting::QuestionHints, false),
         (Setting::Shepherd, true),
     ];
     let mut other = asked(&home);
@@ -1276,13 +1286,13 @@ fn the_whole_list_shows_at_once_from_54_by_24_on() {
     };
     // Terminals of 54 by 24 and of 80 by 24 leave 19 rows for it. At 54 columns, shorter
     // switch descriptions move to the footer so the whole list and button fit without scrolling.
-    assert_eq!(shown(50, 19), 17);
-    assert_eq!(shown(76, 19), 15);
+    assert_eq!(shown(50, 19), 19);
+    assert_eq!(shown(76, 19), 16);
     // With more rows, all switch sentences show, and at last space between the switches.
-    assert_eq!(shown(50, 22), 22);
-    assert_eq!(shown(50, 27), 22);
-    assert_eq!(shown(50, 28), 28);
-    assert_eq!(shown(50, 5), 17);
+    assert_eq!(shown(50, 24), 24);
+    assert_eq!(shown(50, 30), 24);
+    assert_eq!(shown(50, 31), 31);
+    assert_eq!(shown(50, 5), 19);
 }
 
 // [settings.first-run] [screen.guard]
@@ -1320,4 +1330,46 @@ fn the_button_counts_with_the_price_and_an_item_without_it() {
         assert_eq!(button.text().trim(), "Keep these");
         assert!(others.iter().all(|line| is_blank(line) || line == button));
     }
+}
+
+// [settings.first-run] [settings.now]
+#[test]
+fn reviewing_setup_only_saves_edits_even_across_feed_updates() {
+    let mut home = sample::quiet();
+    let mut part = asked(&home);
+    let review = Tap(settings::REVIEW.into());
+    let hints = Setting::QuestionHints;
+    let switch = Tap(hints.name().into());
+    assert!(!part.open());
+    assert_eq!(part.tap(&review, &home, &WIDE), Did::Done);
+    assert!(part.open());
+    assert_eq!(part.tap(&switch, &home, &WIDE), Did::Done);
+    // A second screen changes the summary setting while this list is open.
+    row(&mut home, Setting::SummarizeSessions).on = false;
+    part.changed(&home, &WIDE);
+    assert!(part.open());
+    assert_eq!(
+        press(&mut part, &home, &[Code::End, Code::Enter]),
+        Did::And(Then::Ask(HomeRequest::Set {
+            confirm: false,
+            quality: None,
+            to: [(hints, true)].into(),
+        }))
+    );
+    assert_eq!(press(&mut part, &home, &[Code::Enter]), Did::Done);
+    assert_eq!(
+        part.reply(HomeReply::Done, &home, &WIDE),
+        Did::And(Then::Focus(Which::Prompt))
+    );
+    part.leave();
+    assert!(!part.open());
+    // Esc discards the review draft. A subsequent unchanged review writes nothing.
+    part.tap(&review, &home, &WIDE);
+    part.tap(&switch, &home, &WIDE);
+    part.leave();
+    part.tap(&review, &home, &WIDE);
+    assert_eq!(
+        press(&mut part, &home, &[Code::End, Code::Enter]),
+        Did::And(Then::Focus(Which::Prompt))
+    );
 }

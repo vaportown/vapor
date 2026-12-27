@@ -402,7 +402,7 @@ pub fn first_run() -> Home {
 fn settings() -> Settings {
     let on = |setting| Row {
         setting,
-        on: true,
+        on: setting != Setting::QuestionHints,
         note: None,
         fixed: None,
     };

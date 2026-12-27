@@ -867,7 +867,12 @@ fn somebody_who_types_finds_the_list_as_one_row() {
             });
             assert!(further.count() < 50, "the row is out of reach");
             assert_eq!(press(&mut screen, Code::Enter, ms + 1_000), []);
-            assert_eq!(view(&mut screen).1, "Keep these");
+            assert_eq!(
+                view(&mut screen).1,
+                "Keep these",
+                "{cols}\n{}",
+                text(&mut screen)
+            );
             // Space is for the switches here, also with a draft.
             press(&mut screen, Code::Up, ms + 1_100);
             press(&mut screen, Code::Char(' '), ms + 1_200);
@@ -3045,17 +3050,6 @@ fn session_detail_keeps_the_highlight_when_the_last_tile_disappears() {
 // [screen.tap]
 #[test]
 fn clicking_empty_space_below_the_prompt_focuses_the_input() {
-    let tap_words = |frame: &Frame, words: &str| -> Option<Input> {
-        frame.rows.iter().find_map(|row| {
-            let spot = row.spots.iter().find(
-                |spot| matches!(&spot.what, What::Words(text, _) if text.as_str().contains(words)),
-            )?;
-            Some(Input::Tap {
-                col: spot.x,
-                row: row.y,
-            })
-        })
-    };
     let find_blank_between =
         |screen: &mut Screen, above: Which, below: Which| -> Option<(u16, u16)> {
             let high = screen.high();
@@ -3273,17 +3267,6 @@ fn clicking_empty_space_below_the_prompt_focuses_the_input() {
 #[test]
 fn clicking_empty_space_preserves_guards_and_focuses_other_open_inputs() {
     // 1. Folder picker: tapping the folder input places the cursor, and empty space below keeps it open.
-    let tap_words = |frame: &Frame, words: &str| -> Option<Input> {
-        frame.rows.iter().find_map(|row| {
-            let spot = row.spots.iter().find(
-                |spot| matches!(&spot.what, What::Words(text, _) if text.as_str().contains(words)),
-            )?;
-            Some(Input::Tap {
-                col: spot.x,
-                row: row.y,
-            })
-        })
-    };
     let mut home = sample::quiet();
     home.choices.folders = vec!["/Users/me/src/vapor".into()];
     let mut screen = opened(home, true, 80, 40);
@@ -3803,4 +3786,62 @@ fn clicking_empty_space_preserves_guards_and_focuses_other_open_inputs() {
         "must preserve Queue item #1 and move cursor to end:\n{}",
         text(&mut wide)
     );
+}
+
+// [screen.foot] [settings.first-run] [settings.now]
+#[test]
+fn the_footer_reopens_setup_without_overwriting_the_prompt_or_settings() {
+    for cols in [40, 60, 80, 120] {
+        let mut screen = opened(sample::quiet(), true, cols, 32);
+        press(&mut screen, Code::Char('x'), 1_000);
+        screen.shown(1_000);
+        let open = tap_words(screen.frame(), "Settings").expect("Settings on Home");
+        screen.input(open, 1_900);
+        screen.frame();
+        screen.shown(1_900);
+        let review = tap_words(screen.frame(), "Review setup").expect("Review from Settings");
+        screen.input(review, 2_800);
+        assert_eq!(screen.focus, Which::Setup);
+        let shown = text(&mut screen);
+        assert!(shown.contains("VAPOR DEFAULTS"), "{cols}\n{shown}");
+        assert!(press(&mut screen, Code::Esc, 3_600).is_empty());
+        assert_eq!(draft(&screen), "x");
+        assert!(!screen.starting());
+    }
+}
+
+fn tap_words(frame: &Frame, words: &str) -> Option<Input> {
+    frame.rows.iter().find_map(|row| {
+        let spot = row.spots.iter().find(
+            |spot| matches!(&spot.what, What::Words(text, _) if text.as_str().contains(words)),
+        )?;
+        Some(Input::Tap {
+            col: spot.x,
+            row: row.y,
+        })
+    })
+}
+
+// [settings.first-run] [screen.foot]
+#[test]
+fn f4_opens_settings_and_r_reviews_setup_from_the_keyboard() {
+    for cols in [40, 54, 80, 156] {
+        let mut screen = opened(sample::quiet(), true, cols, 24);
+        screen.frame();
+        screen.shown(0);
+        assert!(press(&mut screen, Code::F4, 1_000).is_empty());
+        let shown = text(&mut screen);
+        assert!(shown.contains("Review setup"), "{cols}\n{shown}");
+        assert!(press(&mut screen, Code::Char('r'), 2_000).is_empty());
+        assert_eq!(screen.focus, Which::Setup);
+        assert!(screen.starting());
+        press(&mut screen, Code::End, 3_000);
+        let shown = text(&mut screen);
+        assert!(
+            shown.contains("Muse Glimmer hints") && shown.contains("Keep these"),
+            "{cols}\n{shown}"
+        );
+        assert!(press(&mut screen, Code::Esc, 4_000).is_empty());
+        assert!(!screen.starting());
+    }
 }

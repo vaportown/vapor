@@ -500,6 +500,7 @@ pub enum Code {
     PageDown,
     /// Speaks where somebody can type.
     F2,
+    F4,
     F12,
 }
 

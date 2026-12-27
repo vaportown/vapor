@@ -19,8 +19,10 @@ use std::collections::BTreeMap;
 use vapor_proto::home::HomeRequest;
 use vapor_proto::settings::{Quality, QualityRow, Setting, Settings};
 
+pub const REVIEW: &str = "review-setup";
+
 /// All of them. What belongs to another one stands under it.
-pub const ALL: [Setting; 9] = [
+pub const ALL: [Setting; Setting::ALL.len()] = [
     Setting::ClaimResets,
     Setting::ApprovePermissions,
     Setting::ContinueTurns,
@@ -28,6 +30,7 @@ pub const ALL: [Setting; 9] = [
     Setting::OtherClients,
     Setting::FocusNeeds,
     Setting::Shepherd,
+    Setting::QuestionHints,
     Setting::SummarizeSessions,
     Setting::RenewSignIns,
 ];
@@ -111,7 +114,16 @@ impl Chosen {
             match item.what {
                 What::Quality(_) => quality = self.quality,
                 What::Switch(setting) => {
-                    let on = self.to.get(&setting).copied().unwrap_or(item.on);
+                    // Reopening setup must never reaffirm a summary policy or
+                    // replace another screen's changes to untouched switches.
+                    let Some(on) = self
+                        .to
+                        .get(&setting)
+                        .copied()
+                        .or(confirm.then_some(item.on))
+                    else {
+                        continue;
+                    };
                     to.insert(setting.answer(on, &item.says), on);
                 }
             }
@@ -323,7 +335,9 @@ impl List {
                 fixed: row.fixed.is_some(),
                 says: told.unwrap_or(says).into(),
                 more: if row.fixed.is_some() { FIXED } else { more }.into(),
-                must: told.is_some() || approve || setting == Setting::SummarizeSessions,
+                must: told.is_some()
+                    || approve
+                    || matches!(setting, Setting::SummarizeSessions | Setting::QuestionHints),
                 loud: told.is_none() && approve && on_now,
                 idle,
             })
@@ -505,7 +519,11 @@ impl Item {
 
     /// What it says in this look, in rows of this many cells.
     fn says(&self, room: usize, look: Look) -> Vec<Vec<Piece>> {
-        let more = !self.fixed && self.what == What::Switch(Setting::SummarizeSessions);
+        let more = !self.fixed
+            && matches!(
+                self.what,
+                What::Switch(Setting::SummarizeSessions | Setting::QuestionHints)
+            );
         let says = match look {
             Look::Short if !self.must => String::new(),
             Look::Whole if more => format!("{} {}", self.says, self.more),
@@ -541,7 +559,11 @@ impl Item {
         for line in &mut lines {
             line.tap = Some(Tap(key.into()));
             // Turning summaries on is a yes to their readers and price.
-            line.asks = !self.on && self.what == What::Switch(Setting::SummarizeSessions);
+            line.asks = !self.on
+                && matches!(
+                    self.what,
+                    What::Switch(Setting::SummarizeSessions | Setting::QuestionHints)
+                );
         }
         lines
     }

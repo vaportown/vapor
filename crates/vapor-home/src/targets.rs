@@ -264,7 +264,7 @@ impl Targets {
 /// Titles and ages can change without changing the action. Button labels count
 /// everywhere, even when dim, as does what the person says yes to.
 fn words(row: &Row) -> String {
-    let offer = row.which == Which::Setup && row.asks || row.is_summary_offer();
+    let offer = row.which == Which::Setup && row.asks || row.is_settings_offer();
     // In the last row, the time and the meter of a recording change all the time beside the keys.
     let asks = row.which == Which::Queue && row.key != "foot";
     row.spots
