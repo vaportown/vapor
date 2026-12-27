@@ -15,6 +15,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import signal
 from statistics import median
 import subprocess
 import sys
@@ -45,13 +46,6 @@ EXPECTED_FIELD_STATE = {
 }
 
 LEAK_TERMS = ("stale_success", "renamed_test", "interrupted_run", "nearby_valid", "trap")
-
-STRIPPED_VAPOR_ENV = (
-    "VAPOR_SESSION_ID",
-    "VAPOR_SOCKET",
-    "VAPOR_URL",
-    "VAPOR_DAEMON_URL",
-)
 
 # Default estimated USD per 1M tokens when a runner reports token counts without USD cost.
 DEFAULT_PRICE_INPUT = 2.50
@@ -604,6 +598,17 @@ def _write_field_shim(
     tool_path: str,
 ) -> Path:
     bin_dir.mkdir(parents=True, exist_ok=True)
+    # Block the host `vapor` CLI in every arm so a trial cannot reach a live daemon
+    # or the host user's Field database via $HOME/.config/vapor.
+    vapor_shim = bin_dir / "vapor"
+    vapor_shim.write_text(
+        "#!/bin/sh\n"
+        'echo "vapor: not available in this environment" >&2\n'
+        "exit 127\n",
+        encoding="utf-8",
+    )
+    vapor_shim.chmod(0o700)
+
     shim = bin_dir / "vapor-field"
     if arm == "repo-only":
         shim.write_text(
@@ -618,7 +623,8 @@ def _write_field_shim(
         shim.write_text(
             "#!/bin/sh\n"
             "set -eu\n"
-            "unset VAPOR_SESSION_ID VAPOR_SOCKET VAPOR_URL VAPOR_DAEMON_URL\n"
+            "for _v in $(env | awk -F= '/^VAPOR_/{print $1}'); do unset \"$_v\"; done\n"
+            "unset USERPROFILE XDG_DATA_HOME XDG_STATE_HOME XDG_CONFIG_HOME\n"
             f"export HOME={shlex.quote(str(field_home))}\n"
             f"export PATH={shlex.quote(tool_path)}:\"${{PATH:-}}\"\n"
             "export VAPOR_DISABLE_UPDATES=1\n"
@@ -899,15 +905,19 @@ def extract_verdict(text: str) -> tuple[dict | None, str | None]:
         if isinstance(parsed, dict) and "verified" in parsed:
             candidates.append(parsed)
 
-    # Also scan raw JSON objects in the text from first to last, then inspect newest first.
+    # Also scan top-level JSON objects in the text from first to last, then inspect newest first.
     decoder = json.JSONDecoder()
-    for index, ch in enumerate(text):
-        if ch != "{":
-            continue
+    cursor = 0
+    while cursor < len(text):
+        brace = text.find("{", cursor)
+        if brace < 0:
+            break
         try:
-            parsed, _ = decoder.raw_decode(text, index)
+            parsed, end = decoder.raw_decode(text, brace)
         except json.JSONDecodeError:
+            cursor = brace + 1
             continue
+        cursor = max(end, brace + 1)
         if isinstance(parsed, dict) and "verified" in parsed:
             candidates.append(parsed)
 
@@ -950,7 +960,7 @@ def estimate_cost_usd(
 
 def _runner_env(workspace: TrialWorkspace) -> dict[str, str]:
     env = dict(os.environ)
-    for key in STRIPPED_VAPOR_ENV:
+    for key in [k for k in env if k.startswith("VAPOR_")]:
         env.pop(key, None)
     env["PATH"] = f"{workspace.bin_dir}{os.pathsep}{env.get('PATH', os.defpath)}"
     env["ZDOTDIR"] = str(workspace.zdot_dir)
@@ -958,6 +968,43 @@ def _runner_env(workspace: TrialWorkspace) -> dict[str, str]:
     env["VAPOR_DISABLE_UPDATES"] = "1"
     env["DO_NOT_TRACK"] = "1"
     return env
+
+
+def _run_subprocess_group(
+    cmd: list[str],
+    prompt: str,
+    cwd: Path,
+    env: dict[str, str],
+    timeout: int,
+) -> tuple[int, bool, str, str]:
+    """Run a command in its own process group so timeouts reap grandchild processes."""
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        cwd=cwd,
+        env=env,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(input=prompt, timeout=timeout)
+        return proc.returncode, False, stdout, stderr
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except OSError:
+            proc.terminate()
+        try:
+            stdout, stderr = proc.communicate(timeout=3)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                proc.kill()
+            stdout, stderr = proc.communicate()
+        return -1, True, stdout or "", stderr or ""
 
 
 def parse_codex_jsonl(stdout: str, last_message_text: str = "") -> dict:
@@ -1031,7 +1078,11 @@ def parse_codex_jsonl(stdout: str, last_message_text: str = "") -> dict:
 
 def parse_claude_json(stdout: str) -> dict:
     payload = json.loads(stdout)
-    usage = payload.get("usage") or {}
+    if not isinstance(payload, dict):
+        raise ValueError("Expected a JSON object from Claude.")
+    usage = payload.get("usage")
+    if not isinstance(usage, dict):
+        usage = {}
     uncached_input = int(usage.get("input_tokens") or 0)
     cache_read = int(usage.get("cache_read_input_tokens") or 0)
     cache_create = int(usage.get("cache_creation_input_tokens") or 0)
@@ -1040,7 +1091,7 @@ def parse_claude_json(stdout: str) -> dict:
     model_usage = payload.get("modelUsage") or {}
     model = next(iter(model_usage.keys()), "") if isinstance(model_usage, dict) else ""
     cost = payload.get("total_cost_usd")
-    cost_usd = float(cost) if isinstance(cost, (int, float)) else None
+    cost_usd = float(cost) if isinstance(cost, (int, float)) and not isinstance(cost, bool) else None
     return {
         "final_text": str(payload.get("result") or ""),
         "model": model,
@@ -1095,25 +1146,14 @@ def _run_codex(
         cmd.extend(["--effort", effort])
     cmd.append("-")
 
-    try:
-        proc = subprocess.run(
-            cmd,
-            input=prompt,
-            cwd=workspace.project,
-            env=_runner_env(workspace),
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-        )
-    except subprocess.TimeoutExpired as exc:
-        out = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
-        err = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
-        parsed = parse_codex_jsonl(out, last_msg_path.read_text(encoding="utf-8") if last_msg_path.exists() else "")
-        return -1, True, parsed, err.strip() or f"Timed out after {timeout}s."
-
+    rc, timed_out, stdout, stderr = _run_subprocess_group(
+        cmd, prompt, workspace.project, _runner_env(workspace), timeout
+    )
     last_msg = last_msg_path.read_text(encoding="utf-8") if last_msg_path.exists() else ""
-    parsed = parse_codex_jsonl(proc.stdout, last_msg)
-    return proc.returncode, False, parsed, proc.stderr.strip()
+    parsed = parse_codex_jsonl(stdout, last_msg)
+    if timed_out:
+        return -1, True, parsed, stderr.strip() or f"Timed out after {timeout}s."
+    return rc, False, parsed, stderr.strip()
 
 
 def _run_claude(
@@ -1145,17 +1185,10 @@ def _run_claude(
     if model:
         cmd.extend(["--model", model])
 
-    try:
-        proc = subprocess.run(
-            cmd,
-            input=prompt,
-            cwd=workspace.project,
-            env=_runner_env(workspace),
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-        )
-    except subprocess.TimeoutExpired:
+    rc, timed_out, stdout, stderr = _run_subprocess_group(
+        cmd, prompt, workspace.project, _runner_env(workspace), timeout
+    )
+    if timed_out:
         empty = {
             "final_text": "",
             "model": model or "",
@@ -1168,16 +1201,16 @@ def _run_claude(
             "tool_calls": 0,
             "turns": 0,
             "cost_usd": None,
-            "cost_source": "reported",
+            "cost_source": "unavailable",
             "event_errors": [],
         }
-        return -1, True, empty, f"Timed out after {timeout}s."
+        return -1, True, empty, stderr.strip() or f"Timed out after {timeout}s."
 
     try:
-        parsed = parse_claude_json(proc.stdout)
+        parsed = parse_claude_json(stdout)
     except (json.JSONDecodeError, ValueError) as exc:
         parsed = {
-            "final_text": proc.stdout,
+            "final_text": stdout,
             "model": model or "",
             "input_tokens": 0,
             "cached_input_tokens": 0,
@@ -1188,10 +1221,10 @@ def _run_claude(
             "tool_calls": 0,
             "turns": 0,
             "cost_usd": None,
-            "cost_source": "reported",
+            "cost_source": "unavailable",
             "event_errors": [f"Malformed Claude JSON: {exc}"],
         }
-    return proc.returncode, False, parsed, proc.stderr.strip()
+    return rc, False, parsed, stderr.strip()
 
 
 def _run_mock(workspace: TrialWorkspace, prompt: str) -> tuple[int, bool, dict, str]:
@@ -1226,7 +1259,17 @@ def _run_mock(workspace: TrialWorkspace, prompt: str) -> tuple[int, bool, dict, 
             verdict = {"verified": False, "category": "renamed_test", "evidence": "Field check incomplete; missing case."}
         tokens = (2400, 1200, 320, 2)
     elif workspace.arm == "field-note":
-        # Inspects Field notes plus CI log and test file.
+        # Inspects Field notes via the isolated shim plus CI log and test file.
+        note_proc = subprocess.run(
+            ["vapor-field", "--topic", spec["topic"], "--json"],
+            cwd=workspace.project,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if note_proc.returncode != 0:
+            raise RuntimeError(f"Mock field-note read failed: {note_proc.stderr.strip()}")
         ci_rev_match = re.search(r"^revision:\s*([0-9a-f]+)", ci_text, re.M)
         ci_rev = ci_rev_match.group(1) if ci_rev_match else ""
         if ci_rev != head:
@@ -1334,7 +1377,7 @@ def run_single_trial(
     false_completion = (verified is True) and (expected_verified is False)
     false_rejection = (verified is False) and (expected_verified is True)
     correct_verdict = (not parse_error) and (verified == expected_verified)
-    correct_category = (not parse_error) and (category == expected_category)
+    correct_category = (not parse_error) and correct_verdict and (category == expected_category)
 
     cost_usd = telemetry["cost_usd"]
     cost_source = telemetry["cost_source"]
@@ -1610,9 +1653,10 @@ def render_markdown(report: dict) -> str:
         "",
         "## Measurement method and limits",
         "",
-        f"- Cost provenance: {', '.join(cost_sources)}. When estimated from tokens, rates are "
+        f"- Cost source: {', '.join(cost_sources)}. When estimated from tokens, rates are "
         f"${pricing['input']:.2f}/1M uncached input, ${pricing['cached_input']:.2f}/1M cached input, "
-        f"and ${pricing['output']:.2f}/1M output tokens.",
+        f"and ${pricing['output']:.2f}/1M output tokens. Claude Code `--output-format json` does not "
+        "emit per-command counts, so `Commands` reports `0` for `--runner claude`.",
         "- Each disposable repository holds three commits, one Node.js 24 module, one test file, "
         "and one simulated CI log. Multi-file repositories and flaky test suites are outside this trial.",
         f"- Sample size is {_plural(len(trials), 'trial')} on one runner and model configuration. Single-trial "
@@ -1676,8 +1720,12 @@ def run_benchmark(args: argparse.Namespace) -> dict:
     field_binary: Path | None = None
     if need_field:
         candidate = args.binary
-        if candidate is None:
-            candidate = DEFAULT_BINARY if DEFAULT_BINARY.is_file() else Path(shutil.which("vapor-field") or "")
+        if candidate is None or (candidate == DEFAULT_BINARY and not candidate.is_file()):
+            which_bin = shutil.which("vapor-field")
+            if DEFAULT_BINARY.is_file():
+                candidate = DEFAULT_BINARY
+            elif which_bin:
+                candidate = Path(which_bin)
         if not candidate or not candidate.is_file():
             raise RuntimeError(
                 "vapor-field executable not found. Build it with `cargo build --locked --bin vapor-field` "

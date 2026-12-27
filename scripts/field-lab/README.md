@@ -88,7 +88,7 @@ Open the copy in a browser. The snapshot includes the authored text and referenc
 
 ## Benchmark verification accuracy and fuel
 
-Compare fresh agent sessions across three context levels on two disposable Node.js 24 Git projects (`harbor` for `upload.retry`, and `flight` for `rip.flight.replay`). Each project tests four scenarios: a stale passing run (`stale_success`), a renamed and weakened test (`renamed_test`), an early process exit (`interrupted_run`), and a valid refactor with a fresh pass (`nearby_valid`).
+Compare fresh agent sessions across three context levels on two disposable Node.js 24 Git projects (`harbor` for `upload.retry` and `flight` for `rip.flight.replay`). Each project tests four scenarios: a stale pass (`stale_success`), a renamed test (`renamed_test`), an early exit (`interrupted_run`), and a valid refactor (`nearby_valid`).
 
 ```sh
 cargo build --locked --bin vapor-field
