@@ -3678,24 +3678,63 @@ fn spoken_words_wait_until_the_rest_of_the_request_was_in_view() {
     assert_eq!(press_in(&mut queue, &home, &[Code::Enter], &low), sent);
 }
 
-#[test]
-fn mission_lifecycle_notices_render_and_answer_at_narrow_and_wide_sizes() {
-    let reply = || Reply::One {
+fn mission_choices() -> Reply {
+    Reply::One {
         answers: answers(&[("0", "Archive"), ("1", "Keep paused")]),
-    };
-    let finished = Need {
+    }
+}
+
+fn finished_mission(result: &str) -> Need {
+    Need {
         kind: NeedKind::Review,
         client: None,
         session: None,
         mission: Some("m-done".into()),
-        failed: false,
         ..need(
             "n-done",
             "Verify DNS",
-            "Mission finished\nDNS propagation verified.",
-            reply(),
+            &format!("Mission finished\n{result}"),
+            mission_choices(),
         )
-    };
+    }
+}
+
+// [queue.show-all] [screen.widths]
+#[test]
+fn the_whole_mission_result_fits_in_the_preview_or_show_all() {
+    use crate::layout::Region;
+
+    let checks: String = (1..=6)
+        .map(|n| format!("[Region {n}](https://example.org/checks/dns/{n}/report) verified. "))
+        .collect();
+    let finished = finished_mission(&format!("{checks}Monitoring stopped."));
+    for cols in [40, 60, 80, 122] {
+        let mut screen = at_the_queue((cols, 27), feed([finished.clone()]));
+        let region = if cols == 122 {
+            Region::Side
+        } else {
+            assert!(on_screen(screen.frame()).contains("Show"));
+            assert_eq!(answered(&mut screen, pressed(Code::Enter), 3_000), NONE);
+            Region::Main
+        };
+        let frame = screen.frame();
+        let rows = frame.rows.iter().filter(|row| row.region == region);
+        let text: String = rows
+            .flat_map(|row| &row.spots)
+            .map(|s| says(&s.what))
+            .collect();
+        // A link can wrap in the middle of a word.
+        let all = finished.text.replace([' ', '\n'], "");
+        assert!(text.replace(' ', "").contains(&all), "{cols}: {text}");
+        for choice in ["Archive", "Keep paused"] {
+            assert!(place(frame, choice).is_some(), "{cols}: {text}");
+        }
+    }
+}
+
+#[test]
+fn mission_lifecycle_notices_render_and_answer_at_narrow_and_wide_sizes() {
+    let finished = finished_mission("DNS propagation verified.");
     let failed = Need {
         kind: NeedKind::Review,
         client: None,
@@ -3706,7 +3745,7 @@ fn mission_lifecycle_notices_render_and_answer_at_narrow_and_wide_sizes() {
             "n-fail",
             "Check release",
             "Mission failed\nEnded as failed after no answer before the deadline.",
-            reply(),
+            mission_choices(),
         )
     };
     let home = home([finished, failed]);

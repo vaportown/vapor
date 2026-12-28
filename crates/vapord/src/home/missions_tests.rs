@@ -988,7 +988,7 @@ fn the_screen_gets_the_start_of_each_line_and_a_name_for_who_wrote_it() {
         brief: long.clone(),
         folder: "/src".into(),
         status: Status::Paused,
-        status_line: String::new(),
+        status_line: long.clone(),
         done: false,
         check_at: None,
         every_secs: None,
@@ -1019,7 +1019,11 @@ fn the_screen_gets_the_start_of_each_line_and_a_name_for_who_wrote_it() {
     let mission = on_the_screen(&listed, &[], &[], |id| format!("title of {id}"));
     let by: Vec<_> = mission.log.iter().map(|l| l.by.as_str()).collect();
     assert_eq!(by, ["Worker", "Worker 2", "title of m-2"], "newest first");
-    for (text, most) in [(&mission.brief, BRIEF), (&mission.log[0].text, WORDS)] {
+    for (text, most) in [
+        (&mission.brief, BRIEF),
+        (&mission.status, WORDS),
+        (&mission.log[0].text, WORDS),
+    ] {
         assert_eq!(text.chars().count(), most + 1);
         assert!(text.ends_with("ä…"));
     }
@@ -1554,7 +1558,9 @@ async fn auto_stop_create_edit_and_lifecycle_notices_work_end_to_end() {
     };
 
     step_mission(None, now);
-    step_mission(Some(("DNS propagation verified.", true)), now + 5);
+    let records = "例.example.org verified. ".repeat(14);
+    let status = format!("{records}\nTOKEN=private-value\u{7} DNS propagation verified.");
+    step_mission(Some((&status, true)), now + 5);
 
     let needs = crate::home::needs::read(&state);
     let notice = needs
@@ -1563,11 +1569,14 @@ async fn auto_stop_create_edit_and_lifecycle_notices_work_end_to_end() {
         .expect("expected finish notice");
     assert_eq!(notice.kind, NeedKind::Review);
     assert!(!notice.failed);
-    assert!(notice.text.contains("Mission finished"));
-    assert!(notice.text.contains("DNS propagation verified."));
+    assert_eq!(
+        notice.text,
+        format!("Mission finished\n{records}TOKEN=[redacted] DNS propagation verified.")
+    );
     let shown = read(&state, &[], &needs);
     let row = shown.iter().find(|m| m.id == id).unwrap();
     assert_eq!(row.state, MissionState::Done);
+    assert_eq!(row.status, start_of(&records, WORDS));
     assert_eq!(row.next_check, None);
     assert!(!row.failed);
 

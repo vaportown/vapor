@@ -2433,7 +2433,17 @@ impl<'a> Work<'a> {
     fn apply(&mut self, turn: &Turn, answer: &ManagerAnswer, next: Secs) -> Result<(), String> {
         let View { mission, now, .. } = self.view;
         // Every session can read it, on any login.
-        let status = head(&redact_secrets(&one_line(&answer.status)), HEADLINE);
+        let mut status = redact_secrets(&one_line(&answer.status));
+        // A worker can delay the notice past a restart. Save the final result
+        // with the mission so the notice and the log have the same words.
+        if answer.done && mission.auto_stop.is_some() {
+            if status.len() > Entry::MAX_BYTES {
+                status.truncate(status.floor_char_boundary(Entry::MAX_BYTES - '…'.len_utf8()));
+                status.push('…');
+            }
+        } else {
+            status = head(&status, HEADLINE);
+        }
         if status.is_empty() {
             return Err("The status is empty.".into());
         }
