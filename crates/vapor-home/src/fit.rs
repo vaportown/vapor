@@ -64,12 +64,8 @@ impl Token {
             Piece::Text { tap, .. } => tap.take(),
             _ => None,
         };
-        Self::with_first(Form::new(0, piece), tap)
-    }
-
-    fn with_first(first: Form, tap: Option<Tap>) -> Self {
         Self {
-            first,
+            first: Form::new(0, piece),
             later: Vec::new(),
             gap: None,
             ends: false,
@@ -94,15 +90,9 @@ impl Token {
     /// over, and end in `…` when these are too few. Until they have this many cells,
     /// everything else gives way first. What follows them stands after the longest title.
     pub fn title(tone: Tone, text: impl Into<String>, least: usize) -> Self {
-        Self::with_first(
-            Form {
-                rank: 0,
-                cells: least,
-                piece: Piece::new(tone, text),
-                title: true,
-            },
-            None,
-        )
+        let mut token = Self::new(tone, text);
+        (token.first.cells, token.first.title) = (least, true);
+        token
     }
 
     /// The form that it has from this rank on. Without words, it goes away together with the
@@ -157,9 +147,15 @@ impl Token {
         self.gap.unwrap_or(if table { " " } else { " · " })
     }
 
-    fn at(&self, level: u8) -> &Form {
-        let mut later = self.later.iter().rev();
-        later.find(|form| form.rank <= level).unwrap_or(&self.first)
+    /// While measuring this form, remember the next rank that can change the row.
+    fn at(&self, level: u8, next: &mut Option<u8>) -> &Form {
+        for form in self.later.iter().rev() {
+            if form.rank <= level {
+                return form;
+            }
+            *next = Some(form.rank.min(next.unwrap_or(u8::MAX)));
+        }
+        &self.first
     }
 
     /// What the row shows at this level, in at most this many cells.
@@ -208,27 +204,18 @@ pub fn table(rows: Vec<Ends>, width: u16) -> Vec<Line> {
 
 fn fit(rows: Vec<Ends>, width: u16, table: bool) -> Vec<Line> {
     let width = usize::from(width);
-    // Rank zero is always available, even when there are no words.
-    let mut ranks = [false; 256];
-    for (left, right) in &rows {
-        for token in left.iter().chain(right) {
-            for form in &token.later {
-                ranks[usize::from(form.rank)] = true;
-            }
-        }
-    }
-    let mut levels = (1..=u8::MAX).filter(|level| ranks[usize::from(*level)]);
     let mut level = 0;
     let (mut left, mut right, cells) = loop {
-        let left = End::of(&rows, false, level, table);
-        let right = End::of(&rows, true, level, table);
+        let mut next = None;
+        let left = End::of(&rows, false, level, table, &mut next);
+        let right = End::of(&rows, true, level, table, &mut next);
         // The loop wants two cells between the two ends. Without them it drops words.
         let gap = 2 * usize::from(left.cells > 0 && right.cells > 0);
         let cells = left.cells + gap + right.cells;
         if cells <= width {
             break (left, right, cells);
         }
-        let Some(next) = levels.next() else {
+        let Some(next) = next else {
             break (left, right, cells);
         };
         level = next;
@@ -272,7 +259,7 @@ struct Column {
 }
 
 impl End {
-    fn of(rows: &[Ends], right: bool, level: u8, table: bool) -> Self {
+    fn of(rows: &[Ends], right: bool, level: u8, table: bool, next: &mut Option<u8>) -> Self {
         let rows = rows.iter().map(|row| {
             if right {
                 row.1.as_slice()
@@ -292,7 +279,7 @@ impl End {
                 title: 0,
             };
             for token in rows.clone().filter_map(|row| row.get(nth)) {
-                let form = token.at(level);
+                let form = token.at(level, next);
                 let gap = token
                     .gap
                     .map_or(if table { 1 } else { 3 }, CellWidth::width);
@@ -480,6 +467,21 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_shorter_form_on_either_side_can_choose_the_next_rank() {
+        let shown = |width| {
+            let name = Token::new(Tone::Title, "abc").or(8, "ab").or(255, "a");
+            let time = Token::new(Tone::Dim, "xyz").or(3, "xy").or(14, "x");
+            line(vec![name], vec![time], width).text()
+        };
+        assert_eq!(shown(8), "abc  xyz");
+        assert_eq!(shown(7), "abc  xy");
+        assert_eq!(shown(6), "ab  xy");
+        assert_eq!(shown(5), "ab  x");
+        assert_eq!(shown(4), "a  x");
+        assert_eq!(shown(0), "a  x");
     }
 
     #[test]
