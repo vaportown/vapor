@@ -151,7 +151,9 @@ impl Chooser {
         match (self.at, code) {
             (At::Model, Code::Up | Code::Down) => {
                 let lines = if picker::connections_only(&choice, home)
-                    || (!pick.unselected() && picker::needs_connection(&choice, home))
+                    || (!pick.unselected()
+                        && !home.choices.connections.is_empty()
+                        && picker::needs_connection(&choice, home))
                 {
                     connection_rows(self, &choice, home, cx)
                 } else {

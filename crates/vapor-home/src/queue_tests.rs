@@ -248,6 +248,37 @@ fn wrapped_choices_reflow_after_a_resize_and_stay_with_their_request() {
 
 // [screen.rows] [queue.show-all]
 #[test]
+fn wrapped_choices_above_a_hidden_editor_keep_its_draft() {
+    let narrow = cx(30);
+    for mut request in [name(), store()] {
+        let text_only = request.reply == Reply::Text;
+        request.text = "Please compare these. ".repeat(10);
+        let home = home([request, keys()]);
+        let mut queue = entered(&home);
+        if !text_only {
+            press(&mut queue, &home, &[Code::Right, Code::Right, Code::Enter]);
+        }
+        assert_eq!(queue.paste("My draft", &home, &cx(WIDE)), Did::Done);
+        let shown = draw(&queue, &home, narrow.width);
+        assert!(shown.contains("[Show all"), "{shown}");
+        assert_eq!(
+            press_in(&mut queue, &home, &[Code::Down], &narrow),
+            Did::Done
+        );
+        assert_eq!(queue.on, Some(Choice::Open), "{shown}");
+        assert_eq!(press_in(&mut queue, &home, &[Code::Up], &narrow), Did::Done);
+        assert!(matches!(queue.on, Some(Choice::ShowAll(_))));
+        assert_eq!(
+            press_in(&mut queue, &home, &[Code::Enter], &narrow),
+            Did::Done
+        );
+        assert_eq!(queue.on, Some(Choice::Write));
+        assert!(draw(&queue, &home, narrow.width).contains("My draft"));
+    }
+}
+
+// [screen.rows] [queue.show-all]
+#[test]
 fn wrapped_choices_wait_for_the_reader_and_leave_its_review_guard_intact() {
     let mut request = branches();
     request.text = "Read this line.\n".repeat(45);

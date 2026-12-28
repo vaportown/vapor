@@ -1685,11 +1685,9 @@ impl Part for Queue {
         let last = shown.choices.len() - 1;
         let to = |on: usize| (Some(shown.choices[on.min(last)]), false);
         let before = shown.on.map_or(0, |on| on.saturating_sub(1));
-        if chooses
-            && !sends
-            && !self.writing
-            && !key.shift
-            && matches!(key.code, Code::Up | Code::Down)
+        // Show all can hide a draft. Keep it for the reader without taking its arrows.
+        let editing = self.writing && shown.choice() == Some(Choice::Write);
+        if chooses && !sends && !editing && !key.shift && matches!(key.code, Code::Up | Code::Down)
         {
             let lines = pills(need, &shown.choices, shown.on, self.ticks(need), cx);
             let rows = ChoiceRows::new(&lines);
