@@ -751,6 +751,17 @@ fn mission_review(
     notifications::open_in(conn, &by_vapor(host, now), &id, key, content).map(drop)
 }
 
+/// The single-line preview of a manager's question or notice.
+pub fn notification_title(text: &str) -> String {
+    const TITLE: usize = vapor_notify::record::MAX_TITLE;
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() > TITLE {
+        line.chars().take(TITLE - 1).chain(['…']).collect()
+    } else {
+        line
+    }
+}
+
 impl NewQuestion {
     /// Says what is wrong with a question before anything is stored.
     pub fn check(&self) -> Result<(), String> {
@@ -759,17 +770,7 @@ impl NewQuestion {
     }
 
     fn content(&self, mission: &str) -> Content {
-        const TITLE: usize = vapor_notify::record::MAX_TITLE;
-        let line = self
-            .question
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        let title = if line.chars().count() > TITLE {
-            line.chars().take(TITLE - 1).chain(['…']).collect()
-        } else {
-            line
-        };
+        let title = notification_title(&self.question);
         // The person may answer open questions in their own words. Fixed-choice bound prompts
         // (`auto-stop-limit`) only offer explicit choices so free text cannot wedge the mission.
         let fixed_choice = self.key == "auto-stop-limit" && !self.choices.is_empty();
@@ -838,14 +839,8 @@ fn ask(
 
 impl NewNotice {
     fn content(&self, mission: &str) -> Content {
-        const TITLE: usize = vapor_notify::record::MAX_TITLE;
         const BODY: usize = vapor_notify::record::MAX_BODY;
-        let line = self.title.split_whitespace().collect::<Vec<_>>().join(" ");
-        let title = if line.chars().count() > TITLE {
-            line.chars().take(TITLE - 1).chain(['…']).collect()
-        } else {
-            line
-        };
+        let title = notification_title(&self.title);
         let (answer, actions) = if self.choices.len() >= vapor_notify::record::MIN_OPTIONS {
             (
                 Some(Answer {

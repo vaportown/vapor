@@ -13,7 +13,7 @@
 //! The preview tells the whole story: the brief, the manager's last word, what each worker
 //! does, and the log.
 
-use crate::controls::ChoiceRows;
+use crate::controls::{ChoiceRows, pill_rows};
 use crate::fit::{self, Token};
 use crate::view::{
     CellWidth, Code, Cx, Did, Foot, From, Head, Key, Line, Part, Piece, Tap, Then, Tone, Which,
@@ -901,20 +901,16 @@ impl Missions {
         let id = mission.id.as_str();
         let width = Self::detail_width(cx);
         let marked = cx.focused && self.at == Row::Mission(id.into());
-        let mut rows: Vec<Vec<Piece>> = Vec::new();
-        for action in Action::available(mission, home) {
+        let pills = Action::available(mission, home).map(|action| {
             let on = marked && action == self.action;
             let tone = if on { Tone::On } else { Tone::Text };
-            let pill = Piece::tap(tone, action.word(), format!("action {} {id}", action.key()));
-            let taken = |row: &Vec<Piece>| row.iter().map(Piece::width).sum::<usize>();
-            match rows.last_mut() {
-                Some(row) if taken(row) + 2 + pill.width() <= width => {
-                    row.extend([Piece::new(Tone::Text, "  "), pill]);
-                }
-                _ => rows.push(vec![pill]),
-            }
+            Piece::tap(tone, action.word(), format!("action {} {id}", action.key()))
+        });
+        let mut rows = pill_rows(pills.collect(), width, false);
+        for row in &mut rows {
+            row.indent = 2;
         }
-        rows.into_iter().map(under).collect()
+        rows
     }
 
     /// The action this many places to the right of the highlighted one.
@@ -939,6 +935,11 @@ fn carry_out(id: &str, action: Action) -> Did {
 
 fn by_id<'a>(home: &'a Home, id: &str) -> Option<&'a Mission> {
     home.missions.iter().find(|m| m.id == id)
+}
+
+/// A request can outlive its mission's row in the feed.
+pub(crate) fn can_show(id: &str, home: &Home, now: Secs) -> bool {
+    any(home, now) && by_id(home, id).is_some()
 }
 
 impl Part for Missions {
@@ -1131,6 +1132,16 @@ impl Part for Missions {
             ("fold", _) => {
                 self.archived = !self.archived;
                 self.go_to(Row::Archived, home, cx);
+            }
+            ("reveal", id) => {
+                let Some(mission) = by_id(home, id) else {
+                    return Did::Done;
+                };
+                // Needs you can point past the folded rows, even when there is no chat.
+                self.open = true;
+                self.archived |= mission.state == MissionState::Archived;
+                self.go_to(Row::Mission(id.into()), home, cx);
+                self.more = true;
             }
             ("details", id) if by_id(home, id).is_some() => {
                 self.go_to(Row::Mission(id.into()), home, cx);

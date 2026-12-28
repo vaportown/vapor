@@ -824,9 +824,11 @@ fn view(list: Vec<Placed>, room: usize, open: bool, scroll: &mut Scroll) -> View
             && last - first >= room
             && list[mark].1.marked
             && list[mark].1.cursor.is_none()
-            && let Some(row) =
-                crate::controls::ChoiceRows::new(list[first..=last].iter().map(|(_, line)| line))
-                    .row_to_show(scroll.offset <= first)
+            && let Some(row) = crate::controls::ChoiceRows::row_to_show(
+                list[first..=last].iter().map(|(_, line)| line),
+                scroll.offset <= first,
+                room,
+            )
         {
             list[mark].1.marked = false;
             mark = first + row;

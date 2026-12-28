@@ -7,6 +7,29 @@ use crate::layout::Scroll;
 use crate::view::{Code, Line, Piece, Tap, Tone};
 use vapor_proto::home::{HomeRequest, Wake, WakeMode, WakeSupport};
 
+/// Pack the buttons into rows. Width includes the padding at both ends.
+pub(crate) fn pill_rows(pills: Vec<Piece>, width: usize, thumbs: bool) -> Vec<Line> {
+    let mut rows: Vec<Line> = Vec::new();
+    let mut used = 0;
+    for pill in pills {
+        let wide = pill.width();
+        if let Some(row) = rows.last_mut()
+            && used + 2 + wide <= width
+        {
+            row.left.push(Piece::new(Tone::Text, "  "));
+            row.left.push(pill);
+            used += 2 + wide;
+        } else {
+            if thumbs {
+                rows.push(Line::blank());
+            }
+            rows.push(Line::new("", vec![pill]));
+            used = wide;
+        }
+    }
+    rows
+}
+
 /// A group of choices in reading order. A label can take several lines, and a
 /// narrow pane can leave a blank line between rows for a thumb.
 pub(crate) struct ChoiceRows<'a> {
@@ -21,25 +44,30 @@ struct Button<'a> {
     right: usize,
 }
 
+fn pill(piece: &Piece) -> Option<(&Tap, bool)> {
+    match piece {
+        Piece::Text {
+            text,
+            tone,
+            tap: Some(tap),
+        } if crate::layout::is_pill(text) => Some((tap, *tone == Tone::On)),
+        _ => None,
+    }
+}
+
 impl<'a> ChoiceRows<'a> {
-    pub fn new(lines: impl IntoIterator<Item = &'a Line>) -> Self {
+    pub fn new(lines: &'a [Line]) -> Self {
         let mut buttons: Vec<Button<'_>> = Vec::new();
         let mut on = None;
-        for (row, line) in lines.into_iter().enumerate() {
+        for (row, line) in lines.iter().enumerate() {
             // The first pill borrows a cell from the left margin.
             let mut x = usize::from(line.indent) + 1;
             for (i, piece) in line.left.iter().enumerate() {
                 let width = piece.width();
-                if let Piece::Text {
-                    text,
-                    tone,
-                    tap: Some(tap),
-                } = piece
-                    && crate::layout::is_pill(text)
-                {
+                if let Some((tap, selected)) = pill(piece) {
                     x -= usize::from(i == 0);
                     if buttons.last().is_none_or(|last| last.tap != tap) {
-                        if *tone == Tone::On {
+                        if selected {
                             on = Some(buttons.len());
                         }
                         buttons.push(Button {
@@ -60,11 +88,23 @@ impl<'a> ChoiceRows<'a> {
         self.buttons[index].tap
     }
 
-    /// A newly opened detail starts at its title, even when its first action
-    /// is far below. Once scrolled down, follow the highlight back up too.
-    pub fn row_to_show(&self, at_top: bool) -> Option<usize> {
-        let on = self.on?;
-        (on > 0 || !at_top).then_some(self.buttons[on].row)
+    /// Start a detail at its title. Follow the first button back up only if
+    /// it would stay below the fold. Otherwise a redraw would change the mark.
+    pub fn row_to_show(
+        lines: impl Iterator<Item = &'a Line>,
+        at_top: bool,
+        room: usize,
+    ) -> Option<usize> {
+        let mut first = true;
+        for (row, line) in lines.enumerate() {
+            for (_, selected) in line.left.iter().filter_map(pill) {
+                if selected {
+                    return (!first || (!at_top && row >= room)).then_some(row);
+                }
+                first = false;
+            }
+        }
+        None
     }
 
     /// Follow the center of the current choice to the nearest span on the next

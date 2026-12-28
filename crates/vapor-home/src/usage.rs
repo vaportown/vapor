@@ -16,7 +16,7 @@
 mod head;
 mod rows;
 
-use crate::controls::ChoiceRows;
+use crate::controls::{ChoiceRows, pill_rows};
 use crate::curve;
 use crate::fit::{self, Token};
 use crate::forecast::{self, Lasts, until, when};
@@ -476,7 +476,9 @@ fn shares(login: &Login, room: usize, cx: &Cx) -> Vec<Line> {
         None => {
             let says = Line::new("", vec![arrow, Piece::new(Tone::Dim, short)]);
             let thumbs = cx.narrow() && cx.room.is_none();
-            [vec![says], in_rows(vec![pill], room, thumbs)].concat()
+            let mut lines = vec![says];
+            lines.extend(pill_rows(vec![pill], room + 2, thumbs));
+            lines
         }
     }
 }
@@ -722,9 +724,14 @@ fn menu(login: &Login, now: Secs) -> Vec<Act> {
         ),
         (true, Act::Show(Step::Remove(None))),
     ];
-    let rest = rest.into_iter().filter(|(may, act)| *may && *act != first);
-    let rest: Vec<_> = rest.map(|(_, act)| act).collect();
-    [vec![first], rest].concat()
+    let mut menu = Vec::with_capacity(1 + rest.len());
+    menu.push(first);
+    for (may, act) in rest {
+        if may && act != menu[0] {
+            menu.push(act);
+        }
+    }
+    menu
 }
 
 /// The next 9am on the wall that is at least an hour away.
@@ -733,24 +740,6 @@ fn morning(now: Secs, utc_offset: i32) -> Secs {
     let from = now.cast_signed() + hours(1);
     let nine = hours(9) - i64::from(utc_offset);
     (from + (nine - from).rem_euclid(hours(24))).cast_unsigned()
-}
-
-/// Pills beside each other, in as many rows as they need. The space before the first word and
-/// the one after the last stand in the margins. A thumb needs an empty row above each.
-fn in_rows(pills: Vec<Piece>, width: usize, thumbs: bool) -> Vec<Line> {
-    let mut rows: Vec<(usize, Line)> = Vec::new();
-    for pill in pills {
-        let wide = pill.width();
-        match rows.last_mut() {
-            Some((used, line)) if *used + wide <= width => {
-                line.left.extend([Piece::new(Tone::Text, "  "), pill]);
-                *used += 2 + wide;
-            }
-            _ => rows.push((wide, Line::new("", vec![pill]))),
-        }
-    }
-    let above = |line| [thumbs.then(Line::blank), Some(line)].into_iter().flatten();
-    rows.into_iter().flat_map(|(_, line)| above(line)).collect()
 }
 
 /// The text in rows that end at a comma, so a number stays beside what it says. Where that
@@ -1255,7 +1244,12 @@ impl Usage {
             let thumbs = cx.narrow() && (self.whole || cx.room.is_none());
             (Tone::Dim, cx.width, thumbs)
         };
-        in_rows(self.buttons(acts, login, tone, cx), width.into(), thumbs)
+        // The first and last spaces stand in the margins.
+        pill_rows(
+            self.buttons(acts, login, tone, cx),
+            usize::from(width) + 2,
+            thumbs,
+        )
     }
 
     /// What the highlighted login shows under its row.

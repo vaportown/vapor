@@ -411,6 +411,34 @@ fn a_refresh_during_a_resize_into_the_session_column_keeps_the_frame_consistent(
     walk(1, Just((here, day, acts, false)));
 }
 
+// [screen.rows] A scroll before focusing the first answer must not move the
+// highlight between two draws, even while a resize leaves no columns.
+#[test]
+fn redrawing_a_scrolled_question_keeps_the_same_highlight() {
+    let here = Here {
+        clients: [Client::Claude, Client::Codex, Client::Antigravity]
+            .map(|client| (client, Found::NotInstalled))
+            .into(),
+        ..computer(false)
+    };
+    let first = Day {
+        home: 0,
+        words: Vec::new(),
+        counts: [0; 4],
+    };
+    let acts = vec![
+        Act::Day(Day {
+            home: 0,
+            words: vec![(1, 2)],
+            counts: [2, 1, 0, 0],
+        }),
+        Act::Resize(0, 9),
+        Act::Wheel(2, 0),
+        Act::Key(Key::plain(Code::Down)),
+    ];
+    walk(1, Just((here, first, acts, false)));
+}
+
 /// What setup finds, the first day, what happens then, and whether there are pictures.
 type Way = (Here, Day, Vec<Act>, bool);
 

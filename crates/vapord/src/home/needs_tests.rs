@@ -716,6 +716,30 @@ async fn an_answer_reaches_the_asker_only_for_the_words_the_person_saw() {
 }
 
 #[test]
+fn a_mission_question_shows_the_full_text_once() {
+    let mut asked = content("Which day should we use?", None, TEXT);
+    asked.origin.signal = "manager".into();
+    asked.refs.mission = Some("m-weekly".into());
+    let question = format!("Which day should we use?\n{} Friday.", "Résumé ".repeat(30));
+    asked.title = question
+        .replace('\n', " ")
+        .chars()
+        .take(record::MAX_TITLE - 1)
+        .chain(['…'])
+        .collect();
+    asked.body = Some(question.clone());
+    assert_eq!(text(&asked), question);
+    asked.title = "Weekly report".into();
+    assert!(text(&asked).starts_with("Weekly report\n"));
+    let question = "Which day should we use?\nThe current choice is Friday.";
+    asked.body = Some(question.into());
+    asked.title = "Which day should we use? The current choice is Friday.".into();
+    assert_eq!(text(&asked), question);
+    asked.body = None;
+    assert_eq!(text(&asked), asked.title);
+}
+
+#[test]
 fn all_that_an_agent_writes_is_part_of_its_request() {
     let mut asked = content("Drop the table?", None, TEXT);
     asked.body = Some("Nothing reads it.".into());

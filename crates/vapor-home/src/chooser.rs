@@ -44,11 +44,12 @@ enum At {
 /// The client's models, the strongest first.
 fn best_first(row: &ModelRow) -> Vec<&Model> {
     let strongest = strength::models(row.client);
-    let mut models: Vec<_> = row.models.iter().collect();
-    models.sort_by_key(|m| {
-        let at = strongest.iter().position(|family| *family == m.family);
-        at.unwrap_or(strongest.len())
-    });
+    // Only the short list of preferred families has an order of its own.
+    let mut models = Vec::with_capacity(row.models.len());
+    for family in strongest {
+        models.extend(row.models.iter().filter(|m| m.family == *family));
+    }
+    models.extend(row.models.iter().filter(|m| !strongest.contains(&m.family)));
     models
 }
 

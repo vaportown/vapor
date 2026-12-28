@@ -3875,6 +3875,88 @@ fn finished_mission(result: &str) -> Need {
     }
 }
 
+// [queue.first] [missions.list] [screen.tap] [screen.widths]
+#[test]
+fn a_mission_question_opens_its_own_details_without_starting_a_chat() {
+    for cols in [40, 60, 80, 122] {
+        let mut home = sample::busy();
+        // Include an archived row and a list that has too little room for every mission.
+        let mission = if cols == 80 {
+            home.missions.last_mut().unwrap()
+        } else {
+            &mut home.missions[3]
+        };
+        mission.chat = None;
+        mission.brief = "Check the weekly report.".into();
+        let id = mission.id.clone();
+        home.needs = vec![Need {
+            client: None,
+            session: None,
+            mission: Some(id.clone()),
+            text: if cols == 40 {
+                "Which store should hold the counters?\n".repeat(8)
+            } else {
+                store().text
+            },
+            ..store()
+        }];
+        let all = FromDaemon::Event(HomeEvent::All(Box::new(home)));
+        let mut screen = at_the_queue((cols, 30), all);
+        let (col, row) = place(screen.frame(), "Open mission").expect("mission action");
+        if matches!(cols, 40 | 80) {
+            screen.input(Input::Tap { col, row }, 3_000);
+        } else {
+            for n in 0..4 {
+                screen.input(pressed(Code::Right), 3_000 + n * 500);
+                screen.frame();
+            }
+            screen.input(pressed(Code::Enter), 5_000);
+        }
+        let frame = screen.frame();
+        assert_eq!(frame.rows[frame.target().unwrap()].key, id);
+        assert!(place(frame, "Check the weekly report.").is_some(), "{cols}");
+        assert!(!asked(&mut screen).iter().any(|request| matches!(
+            request,
+            HomeRequest::Open { .. } | HomeRequest::Answer { .. }
+        )));
+    }
+}
+
+#[test]
+fn a_workers_question_opens_the_session_that_asked() {
+    let mut home = home([Need {
+        mission: Some("m0".into()),
+        ..store()
+    }]);
+    home.missions = sample::busy().missions;
+    let mut queue = entered(&home);
+    let open = ask(HomeRequest::Open {
+        session: "store-session".into(),
+        from: None,
+    });
+    assert_eq!(tap(&mut queue, &home, "Open"), open);
+}
+
+#[test]
+fn a_mission_question_cannot_open_a_missing_mission_or_send_an_answer_instead() {
+    let mut home = home([Need {
+        session: None,
+        mission: Some("m-gone".into()),
+        ..store()
+    }]);
+    home.missions = sample::busy().missions;
+    home.missions[0].id = "m-gone".into();
+    let mut queue = entered(&home);
+    press(&mut queue, &home, &[Code::Right; 4]);
+    home.missions.remove(0);
+    queue.changed(&home, &cx(WIDE));
+    assert!(!draw(&queue, &home, WIDE).contains("Open"));
+    assert_eq!(
+        press(&mut queue, &home, &[Code::Enter]),
+        Did::And(Then::Say(CHOOSE.into()))
+    );
+}
+
 // [queue.show-all] [screen.widths]
 #[test]
 fn the_whole_mission_result_fits_in_the_preview_or_show_all() {
@@ -3924,7 +4006,10 @@ fn mission_lifecycle_notices_render_and_answer_at_narrow_and_wide_sizes() {
             mission_choices(),
         )
     };
-    let home = home([finished, failed]);
+    let mut home = home([finished, failed]);
+    home.missions = sample::busy().missions;
+    home.missions[0].id = "m-done".into();
+    home.missions[1].id = "m-fail".into();
     for width in [PHONE, WIDE] {
         let mut queue = Queue::default();
         let view = Cx {
@@ -3937,13 +4022,15 @@ fn mission_lifecycle_notices_render_and_answer_at_narrow_and_wide_sizes() {
         assert!(rendered.contains("Mission finished"), "{width}: {rendered}");
         assert!(rendered.contains("[Archive]"), "{width}: {rendered}");
         assert!(rendered.contains("Keep paused"), "{width}: {rendered}");
-        assert!(rendered.contains("Open"), "{width}: {rendered}");
-        // On a phone Open takes a row of its own before the next notice.
+        assert!(rendered.contains("Open mission"), "{width}: {rendered}");
         if width == WIDE {
             assert!(rendered.contains("✗ Check release"), "{width}: {rendered}");
         } else {
+            // On a phone, Down reaches Open mission before the next notice.
             assert_eq!(press_in(&mut queue, &home, &[Code::Down], &view), Did::Done);
-            assert!(drawn(queue.lines(&home, &view)).contains("[Open]"));
+            let selected = drawn(queue.lines(&home, &view));
+            assert_eq!(queue.on, Some(Choice::Open), "{width}: {selected}");
+            assert!(selected.contains("[Open mission]"), "{width}: {selected}");
         }
         press_in(&mut queue, &home, &[Code::Down], &view);
         let second = drawn(queue.lines(&home, &view));
