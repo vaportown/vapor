@@ -65,7 +65,7 @@ local function read_tabs(group)
     end
     tabs[#tabs + 1] = { id = window.window_id, name = window.label, panes = list(panes) }
   end
-  return tabs, nil, view.session_id == group and view.label
+  return tabs
 end
 
 -- `fresh` marks the groups that haven't changed since they were read.
@@ -136,7 +136,6 @@ local function read()
   return groups, now
 end
 
-local reports, reported, stamp = 0, {}, nil
 local function report()
   waiting = false
   local groups, now = read()
@@ -161,9 +160,7 @@ local function report()
   local text = rex.json.encode(groups)
   if text ~= last then
     last = text
-    reports, reported = reports + 1, groups
-    stamp = (rex.args.link or "") .. "/" .. reports
-    say({ layout = { groups = list(groups), report = stamp } })
+    say({ layout = { groups = list(groups) } })
   end
 end
 
@@ -335,120 +332,6 @@ local function by_name(name)
   end
 end
 
--- [sessions.rex-untouched] Keep the longest run already in relative order
--- between each pair of fixed tabs. A single status change needs one move.
-local function keep_tabs(want)
-  local keep, start = {}, 1
-  while start <= #want do
-    local stop = start
-    while want[stop] and want[stop] ~= stop do stop = stop + 1 end
-    local ends, previous = {}, {}
-    for i = start, stop - 1 do
-      local old = want[i]
-      if old >= start and old < stop then
-        local n = 1
-        while ends[n] and want[ends[n]] < old do n = n + 1 end
-        previous[i], ends[n] = ends[n - 1], i
-      end
-    end
-    local at = ends[#ends]
-    while at do keep[at], at = true, previous[at] end
-    keep[stop], start = true, stop + 1
-  end
-  return keep
-end
-
--- A slot counts panes, including every pane in a split. Only a tab
--- with one pane can take another tab's slot. Others keep their places.
-local function tab_order(tabs, slots)
-  local at, want, n = {}, {}, 0
-  for i, tab in ipairs(tabs) do
-    local count = #(tab.panes or {})
-    if count == 1 then at[n] = i end
-    n = n + count
-    want[i] = i
-  end
-  local eligible = {}
-  for _, slot in ipairs(slots) do
-    local i = at[slot]
-    if not i or eligible[i] then return end
-    eligible[i] = true
-  end
-  local next_slot = 1
-  for i = 1, #tabs do
-    if eligible[i] then
-      want[i] = at[slots[next_slot]]
-      next_slot = next_slot + 1
-    end
-  end
-  return want
-end
-
--- Check the layout before each move, including its inverse. Use tab IDs
--- for anchors so only the single-pane tabs in the request ever move.
-local function move_tab(group, current, tab, before)
-  local live, _, name = read_tabs(group.id)
-  if name ~= group.label or not live or #live ~= #current then return end
-  local from
-  for j, old in ipairs(current) do
-    local panes, seen = old.panes or {}, live[j].panes or {}
-    if old.id ~= live[j].id or #panes ~= #seen then return end
-    for k, pane in ipairs(panes) do
-      if pane.block ~= seen[k].block then return end
-    end
-    if old == tab then from = j end
-  end
-  local ok, why = rex.call("session.move_window", {
-    session_id = group.id, window_id = tab.id, before_window_id = before,
-  })
-  if not ok then return nil, why end
-  local following = current[from + 1]
-  table.remove(current, from)
-  local pos = #current + 1
-  for j, other in ipairs(current) do if other.id == before then pos = j break end end
-  table.insert(current, pos, tab)
-  return {tab = tab, before = following and following.id}
-end
-
-function run.tabs(ask)
-  local group = by_name("Sessions")
-  if not group or not group.id or ask.group ~= group.id or ask.report ~= stamp then return {} end
-  local tabs
-  for _, known in ipairs(reported) do
-    if known.id == group.id and known.name == group.label then tabs = known.tabs end
-  end
-  if not tabs or type(ask.slots) ~= "table" then return {} end
-  local want = tab_order(tabs, ask.slots)
-  if not want then return {} end
-  local keep = keep_tabs(want)
-  local current, undo = {}, {}
-  for i, tab in ipairs(tabs) do current[i] = tab end
-  local before
-  for i = #tabs, 1, -1 do
-    local tab = tabs[want[i]]
-    if not keep[i] then
-      local reverse, why = move_tab(group, current, tab, before)
-      if not reverse then
-        -- A partial move can put our tabs in order while shifting a personal
-        -- tab or a split. Undo our moves only while Rex confirms each step.
-        for j = #undo, 1, -1 do
-          local move = undo[j]
-          if not move_tab(group, current, move.tab, move.before) then break end
-        end
-        if (why or ""):find("code=method_not_found", 1, true) then
-          -- Older servers can answer every other command.
-          run.tabs = function() return {} end
-          return {}
-        end
-        return { again = true }
-      end
-      if #ask.slots < #tabs then undo[#undo + 1] = reverse end
-    end
-    before = tab.id
-  end
-  return {}
-end
-
 -- An empty group. Its tabs come one by one, so that a repeated key can't bring back a tab that
 -- belongs to another session.
 function run.group(ask)
@@ -586,8 +469,13 @@ assert(rex.exec.start({ "/bin/sh", "-c", 'cat "$1"; echo; echo bye', "sh", rex.a
       if line == "bye" then return rex.stop() end
       local ask = rex.json.decode(line)
       if ask then
-        local done, why = run[ask.run](ask)
-        say({ to = ask.id, done = done or nil, no = not done and (why or "no reason") or nil })
+        local action = run[ask.run]
+        if action then
+          local done, why = action(ask)
+          say({ to = ask.id, done = done or nil, no = not done and (why or "no reason") or nil })
+        else
+          say({ to = ask.id, no = "unknown command" })
+        end
       end
     end
   end,

@@ -413,7 +413,7 @@ fn the_same_reader_handles_split_terminal_taps_and_kitty_bars() {
 fn an_inline_panel_never_occupies_another_target() {
     let mut view = item(false);
     view.edit(1, Edit::Accept).unwrap();
-    for (w, quiet) in [27, 40, 58, 60, 80, 91, 92, 144, 218, 219]
+    for (w, quiet) in [27, 40, 58, 60, 80, 91, 92, 144, 218, 219, 315]
         .into_iter()
         .flat_map(|w| [(w, true), (w, false)])
     {
@@ -433,7 +433,7 @@ fn an_inline_panel_never_occupies_another_target() {
         s.frame();
         let mut f = s.frame.clone();
         f.rows.retain(|r| !r.key.starts_with(OPEN));
-        if w == 144 && quiet {
+        if w == 315 && quiet {
             assert!(draw(&mut s).contains("View · Pages"));
             assert_eq!(s.frame.rows.len() - f.rows.len(), 5);
         }

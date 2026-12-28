@@ -2493,13 +2493,9 @@ fn usage_groups_keep_their_marks_and_their_remaining_capacity() {
     }
 }
 
-// [usage.line] Depletion and reset dates take priority. Each rate takes
-// one row and stays beside the curve when a live update changes its width.
-#[test]
-fn rates_fit_below_the_forecast_without_displacing_a_login() {
+fn metered() -> Home {
     use vapor_proto::home::{TokenRate, Trend::*};
     let mut home = busy();
-    let before = Usage::default().lines(&home, &tall(48, 20));
     home.usage.rates = Some([
         TokenRate {
             tokens: 84_200,
@@ -2514,6 +2510,106 @@ fn rates_fit_below_the_forecast_without_displacing_a_login() {
             trend: Some(Record),
         },
     ]);
+    home
+}
+
+// [usage.line]
+#[test]
+fn compact_usage_keeps_the_daily_total_as_rows_run_out() {
+    let part = Usage::default();
+    let mut home = metered();
+    for width in [24, 36, 40, 60, 80] {
+        for rows in 1..=3 {
+            let pane = Cx { rows, ..cx(width) };
+            let lines = part.compact(&home, &pane);
+            let shown = text(&lines);
+            assert!(!lines.is_empty() && lines.len() <= usize::from(rows));
+            assert!(shown.contains("▼ 1.73M tok/day"), "{shown}");
+            if rows == 3 && width >= 36 {
+                assert_eq!(curves(&lines), 2, "{shown}");
+                for words in ["tok/hr", "tok/wk", "now"] {
+                    assert!(shown.contains(words), "{shown}");
+                }
+            }
+            if rows == 1 {
+                assert!(
+                    !shown.contains("tok/hr") && !shown.contains("tok/wk"),
+                    "{shown}"
+                );
+            }
+            for (n, line) in lines.iter().enumerate() {
+                assert_eq!(line.marked, n == 0);
+                assert_eq!(line.tap, Some(Tap("compact-usage".into())));
+                let cells = line.left.iter().chain(&line.right).map(Piece::width);
+                let gap = if line.left.is_empty() || line.right.is_empty() {
+                    0
+                } else {
+                    2
+                };
+                assert!(cells.sum::<usize>() + gap <= usize::from(width), "{shown}");
+            }
+        }
+    }
+    let pane = Cx {
+        rows: 1,
+        focused: false,
+        ..cx(24)
+    };
+    home.usage.rates.as_mut().unwrap()[1].tokens = u64::MAX;
+    let lines = part.compact(&home, &pane);
+    assert!(!lines[0].marked);
+    assert!(text(&lines).contains("18.4E tok/day"));
+}
+
+// [usage.line] [usage.actions]
+#[test]
+fn compact_usage_opens_all_logins_even_if_the_forecast_went_away() {
+    let mut home = metered();
+    let mut part = Usage::default();
+    let pane = Cx { rows: 3, ..cx(50) };
+    let full = Cx {
+        room: None,
+        rows: 36,
+        ..pane
+    };
+    let lines = part.compact(&home, &pane);
+    let tap = lines.last().unwrap().tap.as_ref().unwrap();
+    assert_eq!(part.tap(tap, &home, &pane), Did::Done);
+    assert!(part.open());
+    let lines = part.lines(&home, &full);
+    assert!(curves(&lines) >= 2 && text(&lines).contains("tok/wk"));
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.marked && l.key == home.usage.logins[0].id)
+    );
+    assert_eq!(press(&mut part, &home, &full, &[Code::Enter]), Did::Done);
+    assert!(!pills(&part, &home, &full).is_empty());
+    assert_eq!(press(&mut part, &home, &full, &[Code::Esc]), Did::Done);
+    assert!(part.open());
+    home.usage.curve = None;
+    part.changed(&home, &full);
+    assert_eq!(press(&mut part, &home, &full, &[Code::Esc]), Did::Done);
+    assert!(!part.open());
+    let lines = part.compact(&home, &pane);
+    assert!(text(&lines).contains("tok/day") && curves(&lines) == 0);
+    home.usage.rates = None;
+    let lines = part.compact(&home, &pane);
+    assert!(!text(&lines).contains("tok/"));
+    assert!(lines.iter().any(|line| !line.text().trim().is_empty()));
+    assert_eq!(
+        part.tap(lines[0].tap.as_ref().unwrap(), &home, &pane),
+        Did::Done
+    );
+    assert!(part.open());
+}
+
+// [usage.line] Depletion and reset dates take priority. Each rate takes
+// one row and stays beside the curve when a live update changes its width.
+#[test]
+fn rates_fit_below_the_forecast_without_displacing_a_login() {
+    let before = Usage::default().lines(&busy(), &tall(48, 20));
+    let mut home = metered();
     let lines = Usage::default().lines(&home, &tall(48, 20));
     let keys = |rows: &[Line]| rows.iter().map(|l| l.key.clone()).collect::<Vec<_>>();
     assert_eq!(keys(&lines), keys(&before));
@@ -2591,8 +2687,9 @@ fn a_team_policy_closes_login_settings_and_rejects_old_taps() {
     part.changed(&home, &pane);
     assert!(!part.open());
     assert!(part.lines(&home, &pane).is_empty());
+    assert!(part.compact(&home, &pane).is_empty());
     assert_eq!(part.key(Key::plain(Code::Enter), &home, &pane), Did::Pass);
-    for tap in ["pill 0 ", "login claude-b", "pill 1 claude-b"] {
+    for tap in [COMPACT, "pill 0 ", "login claude-b", "pill 1 claude-b"] {
         assert_eq!(part.tap(&Tap(tap.into()), &home, &pane), Did::Pass);
     }
     home.choices.connection_policy.connections_only = false;

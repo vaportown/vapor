@@ -198,7 +198,13 @@ On a Mac with [Vapor Browser](https://vapor.town/browser#example), choose **Open
 
 ### Read the screen
 
-At 92 columns, a preview opens on the right for the row you point at. For a session, it shows what the agent is doing, its chapters, and its last steps. For a login, it shows the curves of its limits and the sessions that use it. At 219 columns, two sessions fit side by side, and taller panes also show their recent activity.
+Scroll **Sessions** and **Missions** separately. Each card shows a title and a second line with session details, a request, or a mission update. Tap a card or press Enter on it to read more. Esc brings you back to that card.
+
+- **Below 92 columns**, both grids share the space under the prompt. Open a card to fill the pane. Tap the usage chart or the daily token count to see the logins. Press Esc to close the list.
+- **From 92 columns**, both grids move to the right. Press → from an empty prompt to reach them. Opening a card replaces the grids with its details.
+- **From 219 columns**, the middle column shows the item you point at. The grids stay on the right.
+
+Tap the arrow beside a heading or press Ctrl+L to fold or expand that list. On a phone, tap **Sessions**, **Missions**, or **Usage** at the bottom to give that list the space under the prompt.
 
 The [usage guide](https://vapor.town/docs#usage) explains the forecast, reset times, and how much of a weekly allowance may expire unused. [Vapor Trail](https://vapor.town/trail) shows what past sessions used at reference API prices.
 

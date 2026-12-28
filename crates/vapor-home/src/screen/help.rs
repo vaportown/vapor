@@ -66,9 +66,9 @@ const EVERYWHERE: &[Does] = &[
     ("↵", "Enter", "do what the row says"),
     ("Esc", "Esc", "go one step back"),
     ("^F", "Ctrl+F", "search the sessions"),
+    ("^L", "Ctrl+L", "fold or expand list"),
     ("^T", "Ctrl+T", "open views"),
     ("^O", "Ctrl+O", "preview session rows"),
-    ("?", "?", "show these keys"),
 ];
 
 /// Where a text can also be spoken. The page has it only on a machine that can listen.
@@ -104,11 +104,11 @@ const PARTS: [(Which, &[Does]); 5] = [
         Which::Sessions,
         &[
             ("/", "/", "find a session"),
-            ("→", "→", "show the chapters"),
+            ("→", "→", "chapters or next"),
             ("↵", "Enter", "read and reply"),
         ],
     ),
-    (Which::Missions, &[("→", "→", "details and actions")]),
+    (Which::Missions, &[("↵", "Enter", "details and actions")]),
     (
         Which::Usage,
         &[

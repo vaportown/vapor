@@ -474,9 +474,9 @@ async fn layout_inspection_works_offline_without_writing_a_preference() {
     let commands = [
         "layout list --json",
         "layout show --json",
-        "layout preview checks --size 60x30 --size 92x30 --size 144x40 --json",
+        "layout preview checks --size 60x30 --size 92x30 --size 218x60 --json",
         "layout preview checks --size 60x30 --keep-model --json",
-        "layout preview checks --size 92x30 --size 98x30 --search --json",
+        "layout preview checks --size 92x30 --size 218x60 --search --json",
         "layout preview pull --json",
         "layout preview checks --size 30000x90 --json",
         "layout apply checks --json",
@@ -507,7 +507,7 @@ async fn layout_inspection_works_offline_without_writing_a_preference() {
                 let first = &samples[0];
                 match which {
                     2 => {
-                        assert_eq!(first["changes"][0]["before"], "Opus high");
+                        assert_eq!(first["changes"][0]["before"], "Opus");
                         assert_eq!(samples[1]["hidden"], 1);
                         assert!(samples[2]["changes"][0]["before"].is_null());
                         assert_eq!(samples[2]["changes"][0]["after"], "2/7");
@@ -519,7 +519,10 @@ async fn layout_inspection_works_offline_without_writing_a_preference() {
                         assert_eq!(first["hidden"], 1);
                     }
                     4 => {
+                        // Search uses the same tile widths as the grid.
+                        assert_eq!(value["search"], true);
                         assert_eq!(first["hidden"], 1);
+                        assert_eq!(first["shown"], 0);
                         assert_eq!(samples[1]["shown"], 1);
                         assert_eq!(samples[1]["changes"][0]["tap_session"], "s2");
                     }

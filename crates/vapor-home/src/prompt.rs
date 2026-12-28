@@ -1819,6 +1819,10 @@ impl Part for Prompt {
         };
         // A `?` is a letter everywhere else in the prompt.
         if self.free() {
+            if cx.tiles && (crate::sessions::has_open(home) || home.recently_closed > 0) {
+                let grid = Token::new(Tone::Dim, "→ sessions").tap(Hit::Sessions.tap());
+                foot.right.insert(0, grid.or(1, ""));
+            }
             foot.right.insert(0, ends::all_keys());
         }
         foot
@@ -2130,6 +2134,7 @@ impl Part for Prompt {
                 return self.make_default(home);
             }
             Hit::MakeDefault | Hit::Remember(_) => {}
+            Hit::Sessions => return Did::And(Then::Focus(Which::Sessions)),
             Hit::Keys => return Did::And(Then::Keys),
             Hit::OpenRouter(_)
             | Hit::Filters
@@ -2289,6 +2294,10 @@ impl Part for Prompt {
 
     fn is_busy(&self) -> bool {
         self.voice.is_open()
+    }
+
+    fn inspected(&self) -> Option<&str> {
+        matches!(self.under, Under::Models(_)).then_some("models")
     }
 
     /// All rows of the list are about one choice, so they share what stands beside them.

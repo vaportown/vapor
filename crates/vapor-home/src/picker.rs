@@ -53,6 +53,8 @@ pub(crate) enum Hit {
     Speak,
     /// Opens macOS Microphone settings and floating guide when voice permission was denied.
     Microphone,
+    /// Moves from the empty prompt to the session grid.
+    Sessions,
     /// Shows the page with every key.
     Keys,
     MakeDefault,

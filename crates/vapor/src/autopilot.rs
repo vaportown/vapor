@@ -2160,8 +2160,9 @@ enum InboxStep {
     Enter,
     /// A redraw started before the first Enter. It may cross the echo deadline.
     Redrawing,
-    /// Enter went in; the session has until this instant to start working.
-    Started { until: Instant },
+    /// Enter went in. A partial frame showing work rules out another Enter
+    /// even before the full screen can confirm delivery.
+    Started { retry_at: Option<Instant> },
 }
 
 #[derive(Debug)]
@@ -2188,7 +2189,7 @@ struct InboxTyping {
 impl InboxTyping {
     fn started(&self, now: Instant) -> InboxStep {
         InboxStep::Started {
-            until: (now + self.grace).min(self.settle_by),
+            retry_at: Some((now + self.grace).min(self.settle_by)),
         }
     }
 
@@ -2605,10 +2606,10 @@ impl Inbox {
             let reply = typing.message.id.starts_with(session_input::INBOX_REF);
             let person_typed_since = last_typed_ms
                 .is_some_and(|at| at.saturating_add(TYPED_SLACK_MS) >= typing.typed_ms);
-            let may_enter = !person_typed_since
-                && clear_to_submit
-                && (!working || allows_while_working)
-                && !typing.message.expired(now_ms / 1000);
+            let uninterrupted =
+                !person_typed_since && clear_to_submit && !typing.message.expired(now_ms / 1000);
+            let progress = working && !allows_while_working;
+            let may_enter = uninterrupted && !progress;
             // Remember a redraw across observations on opposite sides of
             // the deadline. A complete frame before it ends the exception.
             match typing.step {
@@ -2641,15 +2642,18 @@ impl Inbox {
                 InboxStep::Redrawing => InboxSettle::LEFT_IN_EDITOR,
                 InboxStep::Started { .. } if person_typed_since && reply => INBOX_UNCONFIRMED,
                 InboxStep::Started { .. } if !current => {
-                    if now < typing.settle_by && may_enter {
+                    if now < typing.settle_by && uninterrupted {
+                        // A working composer and its status row can arrive in
+                        // separate PTY reads. Wait for the rest without retrying.
+                        if progress {
+                            typing.step = InboxStep::Started { retry_at: None };
+                        }
                         return InboxAction::Nothing;
                     }
                     INBOX_UNCONFIRMED
                 }
                 InboxStep::Started { .. }
-                    if working
-                        && !allows_while_working
-                        && (!reply || (at_empty_prompt && clear_to_submit)) =>
+                    if progress && (!reply || (at_empty_prompt && clear_to_submit)) =>
                 {
                     InboxSettle::SENT
                 }
@@ -2660,16 +2664,17 @@ impl Inbox {
                 {
                     InboxSettle::SENT
                 }
-                InboxStep::Started { until } if now < until && may_enter => {
+                InboxStep::Started { retry_at: None } => INBOX_UNCONFIRMED,
+                InboxStep::Started { retry_at: Some(at) } if now < at && may_enter => {
                     return InboxAction::Nothing;
                 }
                 // A quick echo can precede a slow Enter. Give the client time
                 // to clear the composer. A reply never gets a second Enter.
-                InboxStep::Started { until }
+                InboxStep::Started { retry_at: Some(at) }
                     if reply
                         && clear_to_submit
                         && !at_empty_prompt
-                        && now < until + self.pace.echo_wait.saturating_sub(typing.grace) =>
+                        && now < at + self.pace.echo_wait.saturating_sub(typing.grace) =>
                 {
                     return InboxAction::Nothing;
                 }
@@ -6033,6 +6038,41 @@ mod tests {
                     enter()
                 }
             );
+        }
+    }
+
+    #[test]
+    fn a_split_working_frame_after_enter_waits_for_a_receipt_without_retrying() {
+        // The PTY can deliver the working composer before its last status row.
+        // The reader already has that row, so the editor is not current yet.
+        for accepted in [true, false] {
+            let (mut inbox, start, entered) = inbox_entered();
+            let working = Observed {
+                working: true,
+                ..quiet(start, entered + ENTER_DELAY)
+            };
+            assert_eq!(
+                inbox.tick_frame(
+                    working,
+                    &TermModes::default(),
+                    false,
+                    &mut |_| unreachable!()
+                ),
+                InboxAction::Nothing
+            );
+            if accepted {
+                assert_eq!(
+                    blind(&mut inbox, working),
+                    settled(INBOX_ID, InboxSettle::SENT)
+                );
+            } else {
+                // The same draft after possible progress cannot justify another Enter.
+                let draft = drafted(start, entered + ANSWER_GRACE);
+                assert_eq!(
+                    step(&mut inbox, draft, true),
+                    settled(INBOX_ID, INBOX_UNCONFIRMED)
+                );
+            }
         }
     }
 

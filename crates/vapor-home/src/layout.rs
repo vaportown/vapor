@@ -94,9 +94,9 @@ impl Margins {
 pub enum Region {
     /// The prompt and what stands under it.
     Main,
-    /// The preview beside them. The highlight never goes there.
+    /// The preview, or the detail opened in its place.
     Side,
-    /// The sessions beside the preview.
+    /// A session or mission grid. Each has its own scroll offset.
     Tiles,
 }
 
@@ -312,14 +312,15 @@ impl Frame {
         lines: Vec<Line>,
         scroll: &mut Scroll,
     ) {
-        let quiet = |line| Line {
-            marked: false,
+        let detail = which == Which::Missions && lines.iter().any(|l| l.marked);
+        let quiet = |line: Line| Line {
+            marked: detail && line.marked,
             cursor: None,
             ..line
         };
         let asks = lines.iter().filter(|line| line.asks).count();
         let list = lines.into_iter().map(|l| (which, quiet(l))).collect();
-        scroll.free = true;
+        scroll.free |= !detail;
         let Viewport { list, thumb, .. } = view(list, rows.len(), true, scroll);
         let first = self.rows.len();
         self.fill(Region::Side, margins, rows.start, list, thumb);
@@ -330,14 +331,14 @@ impl Frame {
     /// them, which doesn't scroll. `at` is the item with the highlight.
     pub fn tiles(
         &mut self,
-        (first, rows): (Margins, Range<u16>),
+        (which, first, area, rows): (Which, Margins, u16, Range<u16>),
         (above, wall): (Vec<(Margins, Line)>, &Wall),
         at: Option<&str>,
         scroll: &mut Scroll,
         tile: impl Fn(&str, u16) -> Vec<Line>,
     ) {
         let mut put = |margins, y, line, wide, cut| {
-            let row = fit(Which::Sessions, line, margins);
+            let row = fit(which, line, margins);
             self.rows.push(Row {
                 region: Region::Tiles,
                 y,
@@ -346,7 +347,7 @@ impl Frame {
                 ..row
             });
         };
-        for (y, (margins, line)) in (0..rows.start.min(rows.end)).zip(above) {
+        for (y, (margins, line)) in (area..rows.start.min(rows.end)).zip(above) {
             put(margins, y, line, false, Cut::default());
         }
         let room = rows.len();
@@ -354,7 +355,7 @@ impl Frame {
             && let Some(place) = at.and_then(|key| wall.find(key))
         {
             // With the row above it, which may have the name of its group.
-            let most = place.top.saturating_sub(1);
+            let most = place.top.saturating_sub(usize::from(room > place.rows));
             let least = (place.top + place.rows).saturating_sub(room);
             scroll.offset = scroll.offset.max(least).min(most);
         }
@@ -388,15 +389,15 @@ impl Frame {
                 before: start.saturating_sub(place.top),
                 missing: false,
             };
-            let mut lines = match &place.name {
+            let lines = match &place.name {
                 Some(name) => vec![name.clone()],
                 None => tile(&place.key, place.rows as u16),
             };
-            lines.resize_with(place.rows, Line::blank);
-            let whole = lines[0].tap.clone();
-            for (row, line) in (place.top..).zip(lines) {
+            // The tile's rows share a target. Space below a shorter item,
+            // such as the closed session count, belongs to the background.
+            let whole = lines.first().and_then(|line| line.tap.clone());
+            for (row, line) in (place.top..last).zip(lines) {
                 let Some(y) = y(row) else { continue };
-                // All of it is one thing to point at and to tap.
                 let line = Line {
                     key: place.key.clone(),
                     marked: row == place.top && at == Some(place.key.as_str()),
@@ -1402,7 +1403,13 @@ mod tests {
         let mut frame = Frame::empty(90);
         let above = [(first.over(2), "count"), (first, "find")];
         let above = above.map(|(margins, words)| (margins, lines("", &[words]).remove(0)));
-        frame.tiles((first, 2..8), (above.into(), &wall), at, scroll, tile);
+        frame.tiles(
+            (Which::Sessions, first, 0, 2..8),
+            (above.into(), &wall),
+            at,
+            scroll,
+            tile,
+        );
         frame
     }
 

@@ -326,13 +326,7 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
     let missions = [
         ("missions", "busy", "", "", ""),
         ("missions-all", "busy", "5 active", "", ""),
-        (
-            "missions-details",
-            "busy",
-            "5 active",
-            "home down right",
-            "",
-        ),
+        ("missions-details", "busy", "5 active", "home enter", ""),
         ("missions-rough", "rough", "5 active", "", ""),
         ("missions-uncounted", "uncounted", "5 active", "", ""),
     ];
@@ -350,7 +344,7 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
     // The list of the sessions in all of its forms, in panes that people have.
     let list = [
         ("list", "busy", "", "", ""),
-        ("list-team", "team", "Fix the flaky", "", ""),
+        ("list-team", "team", "Fix upload", "", ""),
         ("list-answered", "answered", "", "", ""),
         ("list-one", "one", "", "", ""),
         ("list-many", "many", "", "", ""),
@@ -359,7 +353,7 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         ("list-old-daemon", "old-daemon", "", "", ""),
         ("list-projects", "projects", "", "", ""),
         ("list-closed", "busy", "closed in the last", "", ""),
-        ("list-chapters", "busy", "Draft the 2.4", "right", ""),
+        ("list-chapters", "busy", "Draft", "", ""),
         ("list-outside", "busy", "Outside Rex", "", ""),
     ];
     let real = [
@@ -845,6 +839,14 @@ impl Shot {
         if !self.tap.is_empty() {
             // The words may be below the end of a short pane. A high one has other words.
             let rows = self.rows.max(HIGH - 1);
+            // Expand compact Usage before looking for a login. Its letters
+            // also appear on the session cards above the chart.
+            screen.resize(self.cols, rows);
+            if tab == Some("Usage")
+                && let Ok((col, row)) = find(&mut screen, rows, "USAGE")
+            {
+                give(&mut screen, Input::Tap { col, row });
+            }
             // Wrapping can put a session below the last visible row.
             // Try a taller window before giving up on a capture.
             let mut locate = |rows| {
@@ -1074,11 +1076,9 @@ fn activity() -> Home {
 fn team() -> Home {
     use vapor_proto::home::{Moment, MomentKind::*};
     let mut home = sample::busy();
-    home.sessions
-        .iter_mut()
-        .find(|s| s.id == "s0")
-        .unwrap()
-        .summary = "The retry failed in three of 50 runs.".into();
+    let upload = home.sessions.iter_mut().find(|s| s.id == "s0").unwrap();
+    upload.title = "Fix upload".into();
+    upload.summary = "The retry failed in three of 50 runs.".into();
     let recent = home.recent.iter_mut().find(|r| r.session == "s0").unwrap();
     let mut add = |kind, text: &str, open| {
         recent.moments.push(Moment {
