@@ -21,7 +21,7 @@ use vapor_proto::{
 };
 use vapor_providers::{
     claude_usage::SummaryWindows,
-    digest::{Attempt, Input},
+    digest::{Attempt, Input, Skip},
     mission_routing::{self, ModelRoute},
 };
 use vapor_search::{
@@ -443,6 +443,7 @@ pub(crate) async fn qualified_helper(
             .any(|a| a.id == route.account_id && a.active_sessions == 0)
     });
     let mut blocked = None;
+    let mut credits = false;
     for mut route in free.into_iter().chain(shared) {
         if family == ModelFamily::Sonnet {
             if !choice.accepts(&route.model) || !route.summary_efforts().any(|e| e == choice.effort)
@@ -467,7 +468,8 @@ pub(crate) async fn qualified_helper(
             blocked = Some(why);
             continue;
         }
-        if fallback && !fallback::preflight(account, &route, max_microfuel).await {
+        if fallback && let Err(skip) = fallback::preflight(account, &route, max_microfuel).await {
+            credits |= skip == Skip::Credits;
             continue;
         }
         let req = AcquireLeaseRequest {
@@ -500,7 +502,12 @@ pub(crate) async fn qualified_helper(
         }
         let _ = state.release_lease(lease.token).await;
     }
-    Err(blocked.unwrap_or(waiting))
+    let blocked = blocked.unwrap_or(waiting);
+    Err(if credits {
+        fallback::deferral(blocked, "credits")
+    } else {
+        blocked
+    })
 }
 
 pub(crate) struct Headroom {
@@ -1360,6 +1367,7 @@ fn summary_failure(reason: &str) -> Option<SummaryResult> {
     match reason {
         "model" => Some(SummaryResult::Model),
         "capacity" => Some(SummaryResult::Capacity),
+        "credits" => Some(SummaryResult::Credits),
         "login" => Some(SummaryResult::Login),
         "price" => Some(SummaryResult::Price),
         "meter" => Some(SummaryResult::Meter),

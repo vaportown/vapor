@@ -70,14 +70,6 @@ impl Job<'_> {
             }
             Err(reason) => reason,
         };
-        // An absent subscription can be skipped. An enrolled account that is
-        // temporarily busy can still qualify when its capacity returns.
-        let retryable = |reason: &str| {
-            matches!(
-                reason,
-                "capacity" | "model" | "meter" | "price" | automatic::QUOTE_UNAVAILABLE
-            )
-        };
         let mut deferred = Vec::new();
         if blocked == "login" || retryable(blocked) {
             deferred.push(ProviderKind::Claude);
@@ -323,15 +315,26 @@ fn estimated_usage(input: &Input<'_>) -> Option<Usage> {
     })
 }
 
+// An absent subscription can be skipped. An enrolled account that is
+// temporarily busy can still qualify when its capacity returns.
+fn retryable(reason: &str) -> bool {
+    matches!(
+        reason,
+        "capacity" | "credits" | "model" | "meter" | "price" | automatic::QUOTE_UNAVAILABLE
+    )
+}
+
 // Every attempted estimate must be conclusive before publishing a limit
 // notice. A missed quote is still unknown after a different helper quotes.
-fn deferral(previous: &'static str, next: &'static str) -> &'static str {
+// Paid credits rule out a login that has room, so they only replace "capacity".
+pub(super) fn deferral(previous: &'static str, next: &'static str) -> &'static str {
     use automatic::{QUOTE_EXCEEDED, QUOTE_UNAVAILABLE};
     match (previous, next) {
         ("price", _) | (_, "price") => "price",
         (QUOTE_UNAVAILABLE, _) | (_, QUOTE_UNAVAILABLE) => QUOTE_UNAVAILABLE,
         (QUOTE_EXCEEDED, _) | (_, QUOTE_EXCEEDED) => QUOTE_EXCEEDED,
         ("meter", _) | (_, "meter") => "meter",
+        ("credits", _) | (_, "credits") => "credits",
         (_, "capacity") => "capacity",
         _ => previous,
     }
@@ -381,17 +384,21 @@ async fn estimate(path: &Path, reference: &pricing::Reference, input: &Input<'_>
         .filter(|&n| n > 0)
 }
 
-pub(super) async fn preflight(account: &AccountRecord, route: &ModelRoute, max: u64) -> bool {
+pub(super) async fn preflight(
+    account: &AccountRecord,
+    route: &ModelRoute,
+    max: u64,
+) -> Result<(), Skip> {
     // A pre-input handshake may launch a client. Never hold the pool or
     // history locks while probing it and never probe a leased subscription.
     if account.active_sessions != 0 || account.provider != route.provider {
-        return false;
+        return Err(Skip::Other);
     }
     let account = account.clone();
     let route = route.clone();
     crate::blocking::run(move || digest::eligible(&account, &route, max))
         .await
-        .unwrap_or(false)
+        .unwrap_or(Err(Skip::Other))
 }
 
 fn healthy(provider: ProviderKind, usage: &vapor_proto::UsageSnapshot, now: u64) -> bool {
@@ -815,6 +822,40 @@ mod tests {
         for prior in ["unqualified", "capacity", "model", QUOTE_EXCEEDED] {
             assert_eq!(deferral(prior, QUOTE_EXCEEDED), QUOTE_EXCEEDED);
         }
+    }
+
+    #[test]
+    fn paid_credits_replace_only_a_wait_for_capacity() {
+        use automatic::{QUOTE_EXCEEDED, QUOTE_UNAVAILABLE};
+
+        let named = |reason| match reason {
+            "capacity" => "credits",
+            other => other,
+        };
+        for other in [
+            "unqualified",
+            "login",
+            "model",
+            "capacity",
+            "meter",
+            "price",
+            QUOTE_UNAVAILABLE,
+            QUOTE_EXCEEDED,
+        ] {
+            assert_eq!(
+                deferral(other, "credits"),
+                named(deferral(other, "capacity"))
+            );
+            assert_eq!(
+                deferral("credits", other),
+                named(deferral("capacity", other))
+            );
+        }
+        assert!(retryable("credits"));
+        assert!(matches!(
+            summary_failure("credits"),
+            Some(SummaryResult::Credits)
+        ));
     }
 
     #[test]

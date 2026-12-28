@@ -21,7 +21,7 @@ Turning summaries on with `vapor settings summarize-sessions on` gives Claude pe
 
 Accepting that notice also lets Vapor read Codex and Antigravity sessions that began after you turned summaries on, starting with their first turn. Vapor keeps the chapters it already wrote.
 
-Each summary uses the plan allowance of the login that writes it. Vapor uses Trail’s reference prices to count that usage toward a shared daily limit of 20 cents. Vapor charges no separate fee for summaries.
+Each summary uses the plan allowance of the login that writes it. Vapor uses Trail’s reference prices to count that usage toward a shared daily limit of 20 cents. Vapor charges no separate fee for summaries. To avoid spending paid credits, Vapor skips a Codex login whose credit balance is positive or unclear, even if its plan has room.
 
 ## What each setting controls
 

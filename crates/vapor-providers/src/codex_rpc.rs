@@ -329,36 +329,18 @@ pub fn probe_codex_summary_usage(
     isolated::meter(bin, profile, now)
 }
 
-fn complete_summary_meter(report: &Value, now: u64) -> bool {
-    let Some(bucket) = report
+fn complete_summary_meter(report: &Value, now: u64) -> Result<(), &'static str> {
+    const INCOMPLETE: &str = "Incomplete Codex summary meter";
+    let bucket = report
         .pointer("/rateLimitsByLimitId/codex")
         .or_else(|| report.get("rateLimits"))
-    else {
-        return false;
-    };
-    // Only included subscription usage. A positive or ambiguous cash
-    // balance on either representation of the Codex meter disqualifies it,
-    // even when the selected bucket currently shows quota headroom.
-    let eligible = |meter: &Value| {
-        let credits = &meter["credits"];
-        let empty = |s: &str| {
-            s == "0"
-                || s.strip_prefix("0.").is_some_and(|fraction| {
-                    !fraction.is_empty() && fraction.bytes().all(|b| b == b'0')
-                })
-        };
+        .ok_or(INCOMPLETE)?;
+    let meters = [report, bucket, &report["rateLimits"]];
+    let allowed = |meter: &Value| {
         meter.get("ordinaryUsageAllowed").is_none_or(|v| v == true)
             && meter.get("allowed").is_none_or(|v| v == true)
             && meter["rateLimitReachedType"].is_null()
-            && (credits.is_null()
-                || (credits["hasCredits"] == false
-                    && credits["unlimited"] == false
-                    && (credits["balance"].is_null()
-                        || credits["balance"].as_str().is_some_and(empty))))
     };
-    if !eligible(report) || !eligible(bucket) || !eligible(&report["rateLimits"]) {
-        return false;
-    }
     let dated = |key: &str, minutes| {
         let w = &bucket[key];
         w["windowDurationMins"].as_u64() == Some(minutes)
@@ -369,8 +351,32 @@ fn complete_summary_meter(report: &Value, now: u64) -> bool {
                 .as_u64()
                 .is_some_and(|end| end > now && end.saturating_sub(now) <= minutes * 60)
     };
-    (dated("primary", 10080) && bucket["secondary"].is_null())
-        || (dated("primary", 300) && dated("secondary", 10080))
+    let complete = (dated("primary", 10080) && bucket["secondary"].is_null())
+        || (dated("primary", 300) && dated("secondary", 10080));
+    if !complete || !meters.into_iter().all(allowed) {
+        return Err(INCOMPLETE);
+    }
+    // Only included subscription usage. A positive or ambiguous cash
+    // balance on either representation of the Codex meter disqualifies it,
+    // even when the selected bucket currently shows quota headroom.
+    // Check it last. Settings names it only for a login that has room.
+    let included = |meter: &Value| {
+        let credits = &meter["credits"];
+        let empty = |s: &str| {
+            s == "0"
+                || s.strip_prefix("0.").is_some_and(|fraction| {
+                    !fraction.is_empty() && fraction.bytes().all(|b| b == b'0')
+                })
+        };
+        credits.is_null()
+            || (credits["hasCredits"] == false
+                && credits["unlimited"] == false
+                && (credits["balance"].is_null() || credits["balance"].as_str().is_some_and(empty)))
+    };
+    if !meters.into_iter().all(included) {
+        return Err(PAID_CREDITS);
+    }
+    Ok(())
 }
 
 /// Lists the models offered to this signed-in Codex profile. Both identity reads
@@ -465,8 +471,8 @@ fn read_usage_on(
     verify_chatgpt_account(&before)?;
 
     let limits_val = client.call("account/rateLimits/read", json!({}), deadline)?;
-    if summary && !complete_summary_meter(&limits_val, observed_at_secs) {
-        return Err("Incomplete Codex summary meter".into());
+    if summary {
+        complete_summary_meter(&limits_val, observed_at_secs)?;
     }
     let mut reading = parse_rate_limits_response(&limits_val, observed_at_secs)?;
 
@@ -617,6 +623,9 @@ const REFUSAL: &str = "codex app-server `";
 
 /// The error, and the words for it, when nobody is signed in to this profile.
 pub const SIGNED_OUT: &str = "Codex is signed out";
+
+/// The error for a login that has room but could spend paid credits.
+pub(crate) const PAID_CREDITS: &str = "Codex could spend paid credits";
 
 /// Sorts a failed request: `Ok` when the helper refused it, `Err` when no reply came.
 fn answered(error: String) -> Result<(), String> {
@@ -3290,7 +3299,8 @@ for line in sys.stdin:
 #[test]
 fn summary_meter_requires_complete_dated_windows_even_when_only_the_weekly_bar_exists() {
     let mut limits = json!({"rateLimits":{"planType":"pro","primary":{"usedPercent":24.0,"windowDurationMins":10080,"resetsAt":600000},"secondary":null}});
-    let ok = |row: &Value| complete_summary_meter(row, 1000);
+    let check = |row: &Value| complete_summary_meter(row, 1000);
+    let ok = |row: &Value| check(row).is_ok();
     assert!(ok(&limits));
     // Earned reset credits are never used by the helper and are unrelated
     // to an automatic draw from the account's pay-as-you-go balance.
@@ -3308,12 +3318,22 @@ fn summary_meter_requires_complete_dated_windows_even_when_only_the_weekly_bar_e
     ] {
         let mut bad = limits.clone();
         bad["rateLimits"]["credits"] = value.clone();
-        assert!(!ok(&bad));
+        assert_eq!(check(&bad), Err(PAID_CREDITS));
         bad["rateLimitsByLimitId"]["codex"] = limits["rateLimits"].clone();
-        assert!(!ok(&bad));
+        assert_eq!(check(&bad), Err(PAID_CREDITS));
         bad["rateLimits"] = limits["rateLimits"].clone();
         bad["rateLimitsByLimitId"]["codex"]["credits"] = value;
-        assert!(!ok(&bad));
+        assert_eq!(check(&bad), Err(PAID_CREDITS));
+        // This login has no room, or Vapor can't tell. That comes first.
+        for (key, stop) in [
+            ("ordinaryUsageAllowed", json!(false)),
+            ("rateLimitReachedType", json!("rate_limit_reached")),
+            ("rateLimitsByLimitId", json!({"codex":{"credits":false}})),
+        ] {
+            let mut stopped = bad.clone();
+            stopped[key] = stop;
+            assert_eq!(check(&stopped), Err("Incomplete Codex summary meter"));
+        }
     }
     for key in ["usedPercent", "resetsAt", "windowDurationMins"] {
         let mut missing = limits.clone();

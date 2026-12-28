@@ -287,16 +287,24 @@ pub fn run_authorized(
     }
 }
 
+/// Why a login can't write a summary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Skip {
+    /// It has room but could spend paid credits.
+    Credits,
+    Other,
+}
+
 /// Check all newly authorized subscription clients before reserving a call.
 pub fn eligible(
     account: &AccountRecord,
     route: &crate::mission_routing::ModelRoute,
     reserved_microfuel: u64,
-) -> bool {
+) -> Result<(), Skip> {
     match route.provider {
         ProviderKind::Codex => codex::eligible(account, route, reserved_microfuel),
-        ProviderKind::Antigravity => agy::eligible(account, route, reserved_microfuel),
-        ProviderKind::Claude => false,
+        ProviderKind::Antigravity if agy::eligible(account, route, reserved_microfuel) => Ok(()),
+        ProviderKind::Antigravity | ProviderKind::Claude => Err(Skip::Other),
     }
 }
 

@@ -248,3 +248,44 @@ def codex_chapter(home):
     home.check(amount and charges == [(model, amount)], f"Expected one Terra charge of {amount} microfuel, got {charges}")
     home.check(daily == 20_000_000, f"the daily limit changed to {daily} microfuel")
     home.say(f"Without Claude, {model} wrote the chapter for {amount} microfuel.")
+
+
+@journey("sessions.chapters", limit=200, new=True)
+def paid_credits(home):
+    """The idle Codex login could spend paid credits. It gets no prompt, Settings says why, and the turn waits."""
+    home.env.update(VAPOR_TRAIL_OFFLINE="1", VAPOR_TRAIL_NO_CACHE="1")
+    paid = {"hasCredits": True, "unlimited": False, "balance": "1.25"}
+    home.login("codex", credits=paid)
+    ben = home.login("codex", "ben@example.com", ".codex-ben", credits=paid)
+    begin_chapters(home, (80, 24))
+    home.vapor("harness", "add", "--provider", "codex", "--config-dir", str(ben), "--email", "ben@example.com")
+    home.wait_for_logins(2)
+    home.act(do="set", to={"summarize-with-claude-codex-antigravity": True})
+    time.sleep(2)  # The session must start after the second the person said yes.
+    home.start_session("Check the upload", "sol")
+    database = home.root / ".local/share/vapor/vapor.db"
+
+    def store(query):
+        with sqlite3.connect(database, timeout=20) as rows:
+            return rows.execute(query).fetchall()
+
+    def issue():
+        return store("SELECT last_issue FROM automatic_summary_options")[0][0]
+
+    def prompts():
+        return store("SELECT count(*) FROM mission_digest_calls WHERE mission='automatic-summaries'")[0][0]
+
+    until(lambda: issue() == "credits" or prompts(), lambda: f"Vapor stored “{issue()}” as the reason instead of the credits", 100)
+    home.check(not prompts(), "A login with paid credits got a prompt")
+    # Settings names the reason after an hour. Move the start of the wait back.
+    store("UPDATE automatic_summary_queue SET queued=queued-3600")
+    store("UPDATE automatic_summaries SET since=since-3600")
+    me = home.screen()
+    me.tap("Settings", row=-1)
+    me.sees("could spend paid", "credits, and no other login can write.")
+    me.picture("reason")
+    for folder in ("codex", ".codex-ben"):
+        home.meter(folder, credits=None)
+    store("UPDATE automatic_summary_queue SET due=0")  # Don't wait a minute for the next try.
+    until(lambda: not issue(), "The turn got no chapter after the credits were gone", 130)
+    home.check(prompts() == 1, f"Expected one prompt for the chapter, saw {prompts()}")
