@@ -30,6 +30,8 @@ const MOST_HELD: usize = 1 << 20;
 #[derive(Default)]
 pub(super) struct Looks {
     on: Option<Look>,
+    /// At most one private redraw for a launch folder, even if it stays clipped.
+    pub(super) tried_folder: bool,
     /// The menu in the pane that the look is for, until an answer was pressed.
     of: Option<ApprovalRequest>,
     /// The approver waits for a look, so that nobody hears of half a request.
@@ -44,6 +46,11 @@ pub(super) struct Looks {
 }
 
 enum Look {
+    Folder {
+        until: Instant,
+        original: TermSize,
+        undrawn: Undrawn,
+    },
     /// The client draws for [`SIZE`].
     Large { until: Instant, undrawn: Undrawn },
     /// The person requested a larger view from Needs you. Keep it only
@@ -65,6 +72,10 @@ impl Looks {
 
     pub(super) const fn question(&self) -> bool {
         matches!(self.on, Some(Look::Question { .. }))
+    }
+
+    pub(super) const fn folder(&self) -> bool {
+        matches!(self.on, Some(Look::Folder { .. }))
     }
 
     /// Whether the approver has to wait for a better view of the request.
@@ -152,6 +163,113 @@ pub(super) fn question_size((rows, cols): (usize, usize)) -> Option<TermSize> {
 }
 
 impl LivePty {
+    /// Antigravity can repeat the smaller picture before it paints the new one.
+    pub(super) fn folder_stood(&self, at: Instant) -> bool {
+        !self.looks.folder() || at.saturating_duration_since(self.last_change) >= STANDS
+    }
+
+    pub(super) fn clipped_folder(&self, question: &FolderQuestion) -> bool {
+        // A short Codex screen can omit the worktree and show only
+        // the (possibly abbreviated) root, outside the worker's path.
+        match question.repository.as_deref() {
+            None => question.folder.is_none(),
+            Some(root) => {
+                self.provider == ProviderKind::Codex
+                    && (root.contains('…')
+                        || (question.folder.is_none() && !Path::new(&self.cwd).starts_with(root)))
+            }
+        }
+    }
+
+    /// A trust choice without a readable path is reason to give the client
+    /// more room once. The normal launch reader must verify the new frame
+    /// before each key. Hidden replacements have no host picture to restore.
+    // [approvals.judge]
+    pub(super) fn fit_folder(
+        &mut self,
+        at: Instant,
+        view: &ScreenView,
+        answerer: &FolderAnswerer,
+        automatic: bool,
+        local: Option<MenuSelection<'_>>,
+    ) -> bool {
+        let allowed = automatic
+            && answerer.enabled()
+            && !answerer.answered()
+            && answerer.left_to_person().is_none()
+            && at.saturating_duration_since(self.started) <= crate::autopilot::STARTUP_WINDOW
+            && local.is_none_or(|input| input.generation == 0 && input.read == 0);
+        // Claude clears and repaints the primary screen on a resize.
+        // Codex and Antigravity use the alternate screen for this.
+        let repaints = self.screen.alternate() || self.provider == ProviderKind::Claude;
+        if let Some(Look::Folder {
+            until, original, ..
+        }) = self.looks.on
+        {
+            let whole =
+                self.output_current() && self.screen.frame_complete() && self.screen.redrawn();
+            if allowed
+                && at < until
+                && repaints
+                && (!whole
+                    || view.folder_question.is_some()
+                    || at.saturating_duration_since(self.last_change) < STANDS)
+            {
+                return false;
+            }
+            if local.is_some() {
+                self.look_ends(at);
+            } else {
+                self.looks.on = None;
+                self.looks.awaited = false;
+            }
+            self.resize(original);
+            return true;
+        }
+        if !allowed
+            || self.looks.tried_folder
+            || self.looks.on()
+            || self.redraw_restore.is_some()
+            || !repaints
+            || !self.screen.frame_complete()
+            || !self.output_current()
+        {
+            return false;
+        }
+        let clipped = match &view.folder_question {
+            Some(q) => self.clipped_folder(q),
+            None => {
+                view.menu
+                    && vapor_vt::folder_question::has_trust_choice(
+                        to_vt_provider(self.provider),
+                        &self.screen.visible_lines(),
+                    )
+            }
+        };
+        if !clipped {
+            return false;
+        }
+        let (rows, cols) = (self.screen.rows(), self.screen.cols());
+        let Some(size) = question_size((rows, cols)) else {
+            return false;
+        };
+        if local.is_some_and(|input| !input.router.input.hold_pointer(input.generation)) {
+            return false;
+        }
+        self.looks.tried_folder = true;
+        self.looks.on = Some(Look::Folder {
+            until: at + LIMIT,
+            original: TermSize {
+                rows: rows as u16,
+                cols: cols as u16,
+            },
+            undrawn: Undrawn::default(),
+        });
+        self.looks.awaited = true;
+        self.resize(size);
+        true
+    }
+
     // [queue.unsure] A clipped question may have no safe key. Use the
     // same private redraw and pointer fence as a long permission menu.
     pub(super) fn expand_question(&mut self, local: MenuSelection<'_>) -> bool {
@@ -181,9 +299,11 @@ impl LivePty {
     pub(super) fn show<W: Write>(&mut self, host: &mut W, chunk: &[u8]) -> io::Result<()> {
         match &mut self.looks.on {
             None => host.write_all(chunk)?,
-            Some(Look::Large { undrawn, .. } | Look::Question { undrawn, .. }) => {
-                host.write_all(&undrawn.pass(chunk))?
-            }
+            Some(
+                Look::Large { undrawn, .. }
+                | Look::Question { undrawn, .. }
+                | Look::Folder { undrawn, .. },
+            ) => host.write_all(&undrawn.pass(chunk))?,
             Some(Look::Back { held, .. }) => held.extend_from_slice(chunk),
         }
         host.flush()
@@ -201,6 +321,7 @@ impl LivePty {
         let whole_frame = self.screen.frame_complete() && self.output_current();
         let stood = at.saturating_duration_since(self.last_change);
         match &mut self.looks.on {
+            Some(Look::Folder { .. }) => return Ok(false),
             None => {
                 // Also when the client of the last look is gone.
                 now.person.pass_pointer();
@@ -331,7 +452,12 @@ impl LivePty {
 
     /// The caller gives the client the size of the pane.
     pub(super) fn look_ends(&mut self, now: Instant) {
-        if let Some(Look::Large { undrawn, .. } | Look::Question { undrawn, .. }) = &self.looks.on {
+        if let Some(
+            Look::Large { undrawn, .. }
+            | Look::Question { undrawn, .. }
+            | Look::Folder { undrawn, .. },
+        ) = &self.looks.on
+        {
             self.looks.on = Some(Look::Back {
                 until: now + LIMIT,
                 held: undrawn.begun(),

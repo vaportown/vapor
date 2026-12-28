@@ -23,8 +23,8 @@ use crate::rows::{
 /// The client's own accepting choices, for a folder and for the repository it is part of. An
 /// accepting choice on the screen's last row is read only with one of these labels, because
 /// that row may not be drawn to its end yet.
-const ACCEPT_LABEL: &str = "Yes, I trust this folder";
-const ACCEPT_REPOSITORY: &str = "Yes, I trust this repository";
+pub(super) const ACCEPT_LABEL: &str = "Yes, I trust this folder";
+pub(super) const ACCEPT_REPOSITORY: &str = "Yes, I trust this repository";
 /// What stands before the session's folder when it lies outside the repository's root, as a
 /// worktree can.
 const OPENED_FROM: &str = "Opened from";

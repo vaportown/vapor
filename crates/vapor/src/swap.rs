@@ -1488,7 +1488,9 @@ impl LivePty {
                 && self.copier.copied_at().is_none()
                 && self.copier.left_to_person().is_none()
         });
-        let added = !self.adds.is_empty() && vapor_vt::read_added_folder(&self.screen).is_some();
+        let added = !self.looks.folder()
+            && !self.adds.is_empty()
+            && vapor_vt::read_added_folder(&self.screen).is_some();
         if self.settings.is_none() || (!folder && !added && copy.is_none()) {
             return true;
         }
@@ -1546,7 +1548,11 @@ impl LivePty {
         question: Option<&FolderQuestion>,
         selection: Option<MenuSelection<'_>>,
     ) {
-        self.answer_launch_question(now, answerer, question, selection, true);
+        // A clipped intermediate frame must not settle the folder decision
+        // while a newer read waits in the queue.
+        if self.output_current() && self.folder_stood(now) {
+            self.answer_launch_question(now, answerer, question, selection, true);
+        }
     }
 
     /// Closes Codex's startup recap overlay in a visible session with a single Escape via
@@ -1582,7 +1588,7 @@ impl LivePty {
     /// The person has said yes to these folders in this session. Says whether the question
     /// about one of them needs nobody else.
     fn answer_added(&mut self, now: Instant, selection: Option<MenuSelection<'_>>) -> bool {
-        if self.adds.is_empty() {
+        if self.looks.folder() || self.adds.is_empty() {
             return false;
         }
         let Some(question) = vapor_vt::read_added_folder(&self.screen) else {
@@ -5996,6 +6002,15 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
                 last_policy = policy;
             }
+            if active.fit_folder(
+                now,
+                &view,
+                &answerer,
+                policy.enabled,
+                Some(router.selection()),
+            ) {
+                view = ScreenView::read(&active);
+            }
             // Activate the judge under the mode for this request. A later
             // activation retires all tickets from the previous one.
             let mode = if active.settings.is_some()
@@ -6059,10 +6074,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             if view.recap_card {
                 recap_seen = true;
             }
-            let resume_q = (active.provider == ProviderKind::Claude)
+            let claude = active.provider == ProviderKind::Claude && !active.looks.folder();
+            let resume_q = claude
                 .then(|| vapor_vt::read_resume_question(&active.screen))
                 .flatten();
-            let imports_on_screen = (active.provider == ProviderKind::Claude)
+            let imports_on_screen = claude
                 .then(|| vapor_vt::read_imports_question(&active.screen))
                 .flatten();
             let imports_q = imports_on_screen.and_then(|asked| {
@@ -6581,6 +6597,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             }
             let answering = policy.enabled
                 && (answerer.answering(now)
+                    || active.looks.folder()
                     || approver.engaged()
                     || active.copier.answering(now)
                     || active.adds.iter().any(|adds| adds.answering(now))
@@ -10496,6 +10513,17 @@ impl ScreenView {
         }
         let lines = vapor_vt::client_rows(provider, &pty.screen);
         let cols = pty.screen.cols();
+        // A fragment of either repaint can mix old path rows with a new
+        // choice. Never let the private size admit a client or drive other menus.
+        let folder_question = (!pty.looks.tried_folder || pty.screen.redrawn())
+            .then(|| read_folder_question_lines(provider, &lines, cols))
+            .flatten();
+        if pty.looks.folder() {
+            return Self {
+                folder_question: folder_question.filter(|q| !pty.clipped_folder(q)),
+                ..unknown()
+            };
+        }
         let cursor = Some(pty.screen.cursor());
         let classification = if pty.opening_history.is_some() {
             pty.editor_state()
@@ -10521,7 +10549,7 @@ impl ScreenView {
             classification,
             dialog,
             working_question,
-            folder_question: read_folder_question_lines(provider, &lines, cols),
+            folder_question,
             model_change: pty.provider == ProviderKind::Codex
                 && vapor_vt::codex_model_change_lines(&lines),
             recap_card: editor.recap_card,

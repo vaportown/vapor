@@ -12,6 +12,159 @@ const PANE: TermSize = TermSize { rows: 24, cols: 80 };
 const SMALL: (u16, u16) = (24, 80);
 const LARGE: (u16, u16) = (500, 240);
 
+// [approvals.judge] A clipped choice can cause a redraw, never an Enter.
+#[test]
+fn a_launch_redraw_checks_the_full_path_and_gives_the_pane_back() {
+    use vapor_vt::samples::{
+        ANTIGRAVITY_FOLDER_QUESTION, CLAUDE_FOLDER_QUESTION, CODEX_FOLDER_QUESTION, FOLDER,
+    };
+    for (provider, frame, shown) in [
+        (
+            ProviderKind::Claude,
+            CLAUDE_FOLDER_QUESTION,
+            "/tmp/… [+14 chars] …project".to_owned(),
+        ),
+        (ProviderKind::Codex, CODEX_FOLDER_QUESTION, String::new()),
+        (
+            ProviderKind::Codex,
+            CODEX_FOLDER_QUESTION,
+            "Note: Trust applies to the repository root:\r\n  /work/…/app".to_owned(),
+        ),
+        (
+            ProviderKind::Antigravity,
+            ANTIGRAVITY_FOLDER_QUESTION,
+            format!("/{}", "a".repeat(79)),
+        ),
+    ] {
+        for (name, typed, enabled) in [
+            (FOLDER, false, true),
+            ("/work/another", false, true),
+            (FOLDER, true, true),
+            (FOLDER, false, false),
+        ] {
+            let (mut pty, _reader, written, pace) = idle_handoff_client();
+            pty.provider = provider;
+            let router = InputRouter::new(Arc::clone(&pty.writer));
+            pty.resize(PANE);
+            if provider != ProviderKind::Claude {
+                pty.draw(b"\x1b[?1049h");
+            }
+            pty.draw(frame.replace(FOLDER, &shown).as_bytes());
+            let start = Instant::now();
+            let mut answerer = FolderAnswerer::new(enabled, vec![FOLDER.to_owned()], start, pace);
+            let small = ScreenView::read(&pty);
+            let selection = || Some(router.selection());
+            let at = start + Duration::from_millis(300);
+            assert_eq!(
+                pty.fit_folder(at, &small, &answerer, true, selection()),
+                enabled,
+                "{provider:?}"
+            );
+            assert_eq!(written.text(), "");
+            if !enabled {
+                continue;
+            }
+            assert_eq!(pty.screen.cols(), 200);
+            // A delayed copy of the old frame does not settle the answer.
+            pty.draw(frame.replace(FOLDER, &shown).as_bytes());
+            pty.last_change = at;
+            let copied = ScreenView::read(&pty);
+            pty.answer_folder(
+                at,
+                &mut answerer,
+                copied.folder_question.as_ref(),
+                selection(),
+            );
+            assert!(answerer.left_to_person().is_none());
+            assert_eq!(written.text(), "");
+            pty.draw(b"\x1b[H ");
+            if typed {
+                router.forward(b"n");
+            }
+            let full = frame.replace(FOLDER, name);
+            pty.draw(full.as_bytes());
+            pty.last_output = at;
+            pty.last_change = at;
+            let view = ScreenView::read(&pty);
+            let question = view.folder_question.as_ref().expect("complete folder");
+            let settled = at + Duration::from_millis(600);
+            pty.answer_folder(
+                at + Duration::from_millis(250),
+                &mut answerer,
+                Some(question),
+                selection(),
+            );
+            pty.answer_folder(settled, &mut answerer, Some(question), selection());
+            if name == FOLDER && !typed && provider == ProviderKind::Claude {
+                assert_eq!(written.text(), "\x1b[B");
+                pty.draw(
+                    full.replace(" ❯ No,", "   No,")
+                        .replace("   Yes,", " ❯ Yes,")
+                        .as_bytes(),
+                );
+                let moved = ScreenView::read(&pty);
+                pty.last_output = settled;
+                pty.last_change = settled;
+                pty.answer_folder(
+                    settled + Duration::from_millis(250),
+                    &mut answerer,
+                    moved.folder_question.as_ref(),
+                    selection(),
+                );
+                pty.answer_folder(
+                    settled + Duration::from_millis(850),
+                    &mut answerer,
+                    moved.folder_question.as_ref(),
+                    selection(),
+                );
+            }
+            let expected = match (typed, name == FOLDER, provider) {
+                (true, _, _) => "n",
+                (_, false, _) => "",
+                (_, _, ProviderKind::Claude) => "\x1b[B\r",
+                _ => "\r",
+            };
+            assert_eq!(written.text(), expected, "{provider:?}");
+            assert!(pty.fit_folder(
+                start + Duration::from_millis(1800),
+                &view,
+                &answerer,
+                true,
+                selection()
+            ));
+            assert_eq!(pty.screen.cols(), 80);
+            pty.draw(b"\x1b[H ");
+            assert!(!pty.screen.redrawn());
+            assert!(ScreenView::read(&pty).folder_question.is_none());
+        }
+    }
+}
+
+#[test]
+fn a_hidden_client_that_never_redraws_gets_one_try_and_no_keys() {
+    let (mut pty, _reader, written, pace) = idle_handoff_client();
+    pty.provider = ProviderKind::Codex;
+    pty.resize(PANE);
+    let clipped = vapor_vt::samples::CODEX_FOLDER_QUESTION.replace(vapor_vt::samples::FOLDER, "");
+    pty.draw(b"\x1b[?1049h");
+    pty.draw(clipped.as_bytes());
+    let start = Instant::now();
+    let answerer = FolderAnswerer::new(true, vec!["/work/project".into()], start, pace);
+    let first = ScreenView::read(&pty);
+    assert!(pty.fit_folder(start, &first, &answerer, true, None));
+    pty.draw(b"\x1b[H ");
+    assert!(ScreenView::read(&pty).folder_question.is_none());
+    let expired = start + Duration::from_secs(3);
+    let blank = ScreenView::read(&pty);
+    assert!(pty.fit_folder(expired, &blank, &answerer, true, None));
+    assert!(!pty.looks.on());
+    assert_eq!(pty.screen.cols(), 80);
+    pty.draw(clipped.as_bytes());
+    let again = ScreenView::read(&pty);
+    assert!(!pty.fit_folder(expired, &again, &answerer, true, None));
+    assert_eq!(written.text(), "");
+}
+
 struct Recorded {
     provider: ProviderKind,
     /// What the client drew after its terminal got the size of the pane, and the large one.
