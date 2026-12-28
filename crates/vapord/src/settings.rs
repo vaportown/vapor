@@ -926,7 +926,11 @@ mod tests {
             ("turn-limit", "exceeds", "every minute"),
             ("budget", "daily", "00:00 UTC"),
             ("overrun", "cost more", "00:00 UTC"),
-            ("credits", "could spend paid credits", "every minute"),
+            (
+                "credits",
+                "Vapor skips a Codex login that could spend paid credits, and no other login can write.",
+                "every minute",
+            ),
         ] {
             let note = summary_note(issue);
             assert!(note.contains(reason) && note.contains(retry), "{note}");

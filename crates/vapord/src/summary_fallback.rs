@@ -5,7 +5,7 @@
 //! path from a launch, timeout, parse failure or charge back to selection.
 use super::*;
 use automatic::opencode;
-use vapor_providers::digest::{self, Usage};
+use vapor_providers::digest::{self, Skip, Usage};
 
 type Seat = (ModelRoute, AccountRecord, Lease, Headroom);
 enum Helper {
@@ -326,8 +326,8 @@ fn retryable(reason: &str) -> bool {
 
 // Every attempted estimate must be conclusive before publishing a limit
 // notice. A missed quote is still unknown after a different helper quotes.
-// Paid credits rule out a login that has room, so they only replace "capacity".
-pub(super) fn deferral(previous: &'static str, next: &'static str) -> &'static str {
+// Paid credits take the place of "capacity", which is less exact.
+fn deferral(previous: &'static str, next: &'static str) -> &'static str {
     use automatic::{QUOTE_EXCEEDED, QUOTE_UNAVAILABLE};
     match (previous, next) {
         ("price", _) | (_, "price") => "price",
@@ -337,6 +337,15 @@ pub(super) fn deferral(previous: &'static str, next: &'static str) -> &'static s
         ("credits", _) | (_, "credits") => "credits",
         (_, "capacity") => "capacity",
         _ => previous,
+    }
+}
+
+// Why no login of one client can write. The order of the skipped logins doesn't matter.
+pub(super) fn why_blocked(blocked: &'static str, skips: &[Skip]) -> &'static str {
+    if skips.contains(&Skip::Credits) {
+        deferral(blocked, "credits")
+    } else {
+        blocked
     }
 }
 
@@ -851,6 +860,11 @@ mod tests {
                 named(deferral("capacity", other))
             );
         }
+        for skips in [[Skip::Credits, Skip::Other], [Skip::Other, Skip::Credits]] {
+            assert_eq!(why_blocked("capacity", &skips), "credits");
+            assert_eq!(why_blocked("meter", &skips), "meter");
+        }
+        assert_eq!(why_blocked("capacity", &[Skip::Other]), "capacity");
         assert!(retryable("credits"));
         assert!(matches!(
             summary_failure("credits"),

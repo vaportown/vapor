@@ -21,7 +21,7 @@ use vapor_proto::{
 };
 use vapor_providers::{
     claude_usage::SummaryWindows,
-    digest::{Attempt, Input, Skip},
+    digest::{Attempt, Input},
     mission_routing::{self, ModelRoute},
 };
 use vapor_search::{
@@ -443,7 +443,7 @@ pub(crate) async fn qualified_helper(
             .any(|a| a.id == route.account_id && a.active_sessions == 0)
     });
     let mut blocked = None;
-    let mut credits = false;
+    let mut skips = Vec::new();
     for mut route in free.into_iter().chain(shared) {
         if family == ModelFamily::Sonnet {
             if !choice.accepts(&route.model) || !route.summary_efforts().any(|e| e == choice.effort)
@@ -469,7 +469,7 @@ pub(crate) async fn qualified_helper(
             continue;
         }
         if fallback && let Err(skip) = fallback::preflight(account, &route, max_microfuel).await {
-            credits |= skip == Skip::Credits;
+            skips.push(skip);
             continue;
         }
         let req = AcquireLeaseRequest {
@@ -502,12 +502,7 @@ pub(crate) async fn qualified_helper(
         }
         let _ = state.release_lease(lease.token).await;
     }
-    let blocked = blocked.unwrap_or(waiting);
-    Err(if credits {
-        fallback::deferral(blocked, "credits")
-    } else {
-        blocked
-    })
+    Err(fallback::why_blocked(blocked.unwrap_or(waiting), &skips))
 }
 
 pub(crate) struct Headroom {

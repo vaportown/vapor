@@ -250,14 +250,14 @@ def codex_chapter(home):
     home.say(f"Without Claude, {model} wrote the chapter for {amount} microfuel.")
 
 
-@journey("sessions.chapters", limit=200, new=True)
+@journey("sessions.chapters", limit=360, new=True)
 def paid_credits(home):
     """The idle Codex login could spend paid credits. It gets no prompt, Settings says why, and the turn waits."""
     home.env.update(VAPOR_TRAIL_OFFLINE="1", VAPOR_TRAIL_NO_CACHE="1")
     paid = {"hasCredits": True, "unlimited": False, "balance": "1.25"}
     home.login("codex", credits=paid)
     ben = home.login("codex", "ben@example.com", ".codex-ben", credits=paid)
-    begin_chapters(home, (80, 24))
+    begin_chapters(home, (80, 40))
     home.vapor("harness", "add", "--provider", "codex", "--config-dir", str(ben), "--email", "ben@example.com")
     home.wait_for_logins(2)
     home.act(do="set", to={"summarize-with-claude-codex-antigravity": True})

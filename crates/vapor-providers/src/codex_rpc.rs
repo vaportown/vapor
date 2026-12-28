@@ -359,7 +359,7 @@ fn complete_summary_meter(report: &Value, now: u64) -> Result<(), &'static str> 
     // Only included subscription usage. A positive or ambiguous cash
     // balance on either representation of the Codex meter disqualifies it,
     // even when the selected bucket currently shows quota headroom.
-    // Check it last. Settings names it only for a login that has room.
+    // Check it last, so that a reached limit or an incomplete report comes first.
     let included = |meter: &Value| {
         let credits = &meter["credits"];
         let empty = |s: &str| {
@@ -624,7 +624,8 @@ const REFUSAL: &str = "codex app-server `";
 /// The error, and the words for it, when nobody is signed in to this profile.
 pub const SIGNED_OUT: &str = "Codex is signed out";
 
-/// The error for a login that has room but could spend paid credits.
+/// The error for a login that could spend paid credits. Its usage report is complete and
+/// shows no reached limit.
 pub(crate) const PAID_CREDITS: &str = "Codex could spend paid credits";
 
 /// Sorts a failed request: `Ok` when the helper refused it, `Err` when no reply came.
@@ -3324,16 +3325,21 @@ fn summary_meter_requires_complete_dated_windows_even_when_only_the_weekly_bar_e
         bad["rateLimits"] = limits["rateLimits"].clone();
         bad["rateLimitsByLimitId"]["codex"]["credits"] = value;
         assert_eq!(check(&bad), Err(PAID_CREDITS));
-        // This login has no room, or Vapor can't tell. That comes first.
+        // This login reached a limit, or Vapor can't tell. That comes first.
+        let incomplete = Err("Incomplete Codex summary meter");
         for (key, stop) in [
+            ("allowed", json!(false)),
             ("ordinaryUsageAllowed", json!(false)),
             ("rateLimitReachedType", json!("rate_limit_reached")),
-            ("rateLimitsByLimitId", json!({"codex":{"credits":false}})),
         ] {
-            let mut stopped = bad.clone();
-            stopped[key] = stop;
-            assert_eq!(check(&stopped), Err("Incomplete Codex summary meter"));
+            for part in ["", "/rateLimits", "/rateLimitsByLimitId/codex"] {
+                let mut stopped = bad.clone();
+                stopped.pointer_mut(part).unwrap()[key] = stop.clone();
+                assert_eq!(check(&stopped), incomplete, "{part}/{key}");
+            }
         }
+        bad["rateLimitsByLimitId"] = json!({"codex":{"credits":false}});
+        assert_eq!(check(&bad), incomplete);
     }
     for key in ["usedPercent", "resetsAt", "windowDurationMins"] {
         let mut missing = limits.clone();

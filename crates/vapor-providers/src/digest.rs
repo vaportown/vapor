@@ -290,7 +290,7 @@ pub fn run_authorized(
 /// Why a login can't write a summary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Skip {
-    /// It has room but could spend paid credits.
+    /// It could spend paid credits. Its usage report is complete and shows no reached limit.
     Credits,
     Other,
 }

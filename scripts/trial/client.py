@@ -17,7 +17,7 @@ without one it works for three seconds and says "Done.".
 `Home.tell` replaces the steps while it runs.
 
 Who is signed in and how much is used comes from trial.json in the login's own folder. There, `free` is when a free reset ends,
-and `credits` is the paid balance that Codex reports."""
+and `credits` is what Codex reports about paid credits."""
 import base64, codecs, contextlib, datetime, fcntl, json, os, re, secrets, select, shlex, shutil, signal, socket, subprocess, sys, termios, textwrap, time, tty, uuid
 
 NAME, ARGS = sys.argv[1], sys.argv[2:]
