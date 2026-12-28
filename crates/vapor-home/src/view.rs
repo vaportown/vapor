@@ -462,7 +462,7 @@ pub struct Cx {
     pub tall: bool,
     /// The terminal shows pictures, so a client's mark can take the place of its letters.
     pub pictures: bool,
-    /// The sessions stand beside the preview, in columns of their own. See [`Part::tiles`].
+    /// Sessions have a grid apart from the lists, even while a detail covers it. See [`Part::tiles`].
     pub tiles: bool,
     /// The width and the rows of the preview, or nothing while there is none.
     pub beside: Option<(u16, u16)>,
@@ -765,6 +765,11 @@ pub trait Part {
     /// The daemon's state changed. Keep the highlight on the same item if it is still there.
     fn changed(&mut self, _home: &Home, _cx: &Cx) {}
 
+    /// A detail the person opened. It takes priority over a passing pointer.
+    fn inspected(&self) -> Option<&str> {
+        None
+    }
+
     /// More about the item with this key, for the column beside the list. The part returns
     /// every row it has, and the loop scrolls them. `cx` has the width and the rows of that
     /// column. Every tap in it has to name its item, because the highlight may be on another
@@ -801,9 +806,14 @@ pub trait Part {
         None
     }
 
-    /// What the part shows beside the preview in a wide pane. Its [`Part::lines`] aren't on
+    /// A short summary that opens the full list.
+    fn compact(&self, _home: &Home, _cx: &Cx) -> Vec<Line> {
+        Vec::new()
+    }
+
+    /// What the part shows in a grid. Its [`Part::lines`] aren't on
     /// screen then. The loop decides how many tiles stand side by side, how high they are, and
-    /// what scrolls. Only sessions have tiles.
+    /// what scrolls.
     fn tiles(&self, _home: &Home, _cx: &Cx) -> Tiles {
         Tiles::default()
     }

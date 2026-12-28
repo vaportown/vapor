@@ -14,6 +14,8 @@ def in_the_list(home):
     home.login("claude")
     home.login("codex")
     home.approvals("off")
+    # Keep the whole session list in one column, including while searching.
+    home.window = (74, 60)
     home.begin()
     home.plan(**{"Sort the photos": [["work", 900]]})
     me = home.screen()

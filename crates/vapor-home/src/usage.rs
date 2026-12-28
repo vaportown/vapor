@@ -33,11 +33,18 @@ use std::sync::{Arc, OnceLock, mpsc::Sender};
 use vapor_core::usage_outlook::{LATE, series};
 use vapor_proto::home::{
     Change, Changed, Client, Curve, FIVE_HOURS, Files, Home, HomeReply, HomeRequest, Login,
-    LoginAct, LoginState, Outlook, Refusal, Secs, Session, SessionState, Window,
+    LoginAct, LoginState, Outlook, Refusal, Secs, Session, SessionState, TokenRate, Trend, Window,
 };
 use vapor_proto::pool_governor::LimitException;
 use vapor_proto::settings::Settings;
 use vapor_proto::{BasisPoints, HarnessQuotaHistory, QuotaMarkKind, QuotaWindowName};
+
+pub(crate) const COMPACT: &str = "compact-usage";
+/// Cells for a trend, a five-cell value, and the unit.
+const RATE_WIDTH: u16 = 16;
+/// Minimum width for the chart and its labels beside rates.
+const CHART: u16 = 12;
+const INTERVALS: [&str; 3] = ["hr", "day", "wk"];
 
 /// From this width on, the curve of all logins stands beside their rows. These keep this many
 /// cells then, with a few empty ones after them.
@@ -806,33 +813,33 @@ fn dates(home: &Home, (cells, most): (u16, usize), cx: &Cx) -> Vec<Line> {
 /// [usage.line] Use the free rows below the dates. Rate changes have
 /// no good or bad direction, so only the remaining capacity uses color.
 fn caption(home: &Home, (cells, most): (u16, usize), cx: &Cx) -> Vec<Line> {
-    use vapor_proto::home::Trend;
     let mut rows = dates(home, (cells, most), cx);
-    let Some(rates) = home.usage.rates.filter(|_| cells >= 17) else {
+    let Some(rates) = home.usage.rates.filter(|_| cells > RATE_WIDTH) else {
         return rows;
     };
     if !rows.is_empty() && most > rows.len() + rates.len() {
         rows.push(Line::blank());
     }
-    for (rate, unit) in rates.into_iter().zip(["hr", "day", "wk"]) {
-        if rows.len() >= most {
-            break;
-        }
-        let sign = match rate.trend {
-            Some(Trend::Record) => " ★",
-            Some(Trend::Up) => " ▲",
-            Some(Trend::Down) => " ▼",
-            Some(Trend::Same) => " =",
-            None => "  ",
-        };
-        let value = compact_tokens(rate.tokens);
-        let parts = vec![
-            Piece::new(Tone::Text, format!("{sign} {value:>5}")),
-            Piece::new(Tone::Dim, format!(" tok/{unit:<3}")),
-        ];
-        rows.push(Line::new("", parts));
+    let room = most.saturating_sub(rows.len());
+    for (rate, unit) in rates.into_iter().zip(INTERVALS).take(room) {
+        rows.push(Line::new("", token_rate(rate, unit)));
     }
     rows
+}
+
+fn token_rate(rate: TokenRate, unit: &str) -> Vec<Piece> {
+    let sign = match rate.trend {
+        Some(Trend::Record) => " ★",
+        Some(Trend::Up) => " ▲",
+        Some(Trend::Down) => " ▼",
+        Some(Trend::Same) => " =",
+        None => "  ",
+    };
+    let value = compact_tokens(rate.tokens);
+    vec![
+        Piece::new(Tone::Text, format!("{sign} {value:>5}")),
+        Piece::new(Tone::Dim, format!(" tok/{unit:<3}")),
+    ]
 }
 
 /// Three significant digits at most. Round before choosing the unit at 1,000.
@@ -1589,6 +1596,53 @@ impl Part for Usage {
         }
     }
 
+    /// [usage.line] The chart and rates share a tap target. Keep the daily total
+    /// when the other intervals would take rows away from sessions and missions.
+    fn compact(&self, home: &Home, cx: &Cx) -> Vec<Line> {
+        let usage = &home.usage;
+        let rows = usize::from(cx.rows.min(3));
+        if rows == 0
+            || picker::restricted(home)
+            || usage.outlook == Outlook::NotSetUp && !picker::has_connections(home)
+        {
+            return Vec::new();
+        }
+        let rates = usage.rates.filter(|_| cx.width >= RATE_WIDTH);
+        let cells = if rates.is_some() {
+            cx.width.saturating_sub(RATE_WIDTH + GAP)
+        } else {
+            cx.width
+        };
+        let chart = usage.curve.as_ref().filter(|_| rows >= 2 && cells >= CHART);
+        let all = rates.is_some() && rows == INTERVALS.len();
+        let height = if chart.is_some() || all { rows } else { 1 };
+        let mut lines = vec![Line::new(COMPACT, Vec::new()); height];
+        if let Some(curve) = chart {
+            for (line, piece) in lines
+                .iter_mut()
+                .zip(curve::all(curve, (cells, 2), cx.utc_offset))
+            {
+                line.left.push(piece);
+            }
+        } else if cells >= 10 {
+            lines[0].left.push(Piece::new(Tone::Changed, "Show usage"));
+        }
+        if let Some(rates) = rates {
+            if all {
+                for (line, (rate, unit)) in lines.iter_mut().zip(rates.into_iter().zip(INTERVALS)) {
+                    line.right = token_rate(rate, unit);
+                }
+            } else {
+                lines[0].right = token_rate(rates[1], INTERVALS[1]);
+            }
+        }
+        lines[0].marked = cx.focused;
+        for line in &mut lines {
+            line.tap = Some(Tap(COMPACT.into()));
+        }
+        lines
+    }
+
     fn lines(&self, home: &Home, cx: &Cx) -> Vec<Line> {
         if picker::restricted(home) {
             return Vec::new();
@@ -1674,7 +1728,8 @@ impl Part for Usage {
         }
 
         // What the list may take without its last rows and the empty one before them.
-        let most = cx.room.map(usize::from).unwrap_or_default();
+        let room = cx.room.or(self.whole.then_some(cx.rows));
+        let most = room.map(usize::from).unwrap_or_default();
         let most = most.saturating_sub(last.len() + 1);
         let opens = self.step.is_some() && self.at != Row::Last;
         if let Some(curve) = &usage.curve {
@@ -1798,6 +1853,13 @@ impl Part for Usage {
                 let (id, act) = (of.to_owned(), LoginAct::KeepSeparate);
                 return self.ask(HomeRequest::Login { id, act });
             }
+            COMPACT => {
+                self.close();
+                self.whole = true;
+                let groups = self.groups(home);
+                let first = groups.iter().position(|group| is_usable(&group[0]));
+                self.go(home, cx, first.unwrap_or_default());
+            }
             "more" => self.show_all(home, cx),
             "login" => {
                 let to = Row::Login(of.into());
@@ -1870,6 +1932,13 @@ impl Part for Usage {
             || home.usage.outlook == Outlook::NotSetUp && !picker::has_connections(home);
         if gone && self.step == Some(Step::Settings) {
             self.close();
+        }
+    }
+
+    fn inspected(&self) -> Option<&str> {
+        match &self.at {
+            Row::Login(id) if self.step == Some(Step::Menu) => Some(id),
+            _ => None,
         }
     }
 

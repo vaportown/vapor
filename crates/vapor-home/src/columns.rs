@@ -1,19 +1,19 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: MIT
 
-//! Where the columns of a wide pane stand, and the tiles in the last of them.
-//!
-//! A wider pane only adds things at the right, so nothing that was there moves. The size of a
-//! tile depends on the pane and on how many tiles there are, and never on what is in them.
+//! Sessions and missions share the right column until someone opens a detail. Where a third
+//! column fits, the grid and the preview can both stay in view.
 
 use crate::layout::{Margins, Region};
 use crate::view::{Code, Group, Line};
 use std::cmp::Reverse;
 
-/// From this width on, the preview stands beside the small screen.
+/// From this width on, sessions leave the stack under the prompt.
 const TWO: u16 = 92;
-/// From this width on, the sessions leave the small screen and stand beside each other.
+/// From this width on, the preview fits beside the grid.
 const MANY: u16 = 219;
+/// A compact tile leaves room for a title and a project at this width.
+const COMPACT: u16 = 34;
 /// From this height on, the tiles of such a pane show what the sessions did last.
 pub const HIGH: u16 = 60;
 
@@ -72,6 +72,32 @@ impl Columns {
         columns
     }
 
+    /// [screen.widths] Keep the left edge of the grid and the reader in the same
+    /// place. A two-column pane gives their shared space to one at a time.
+    pub(crate) fn home(cols: u16, detail: bool) -> Self {
+        let mut layout = Self::of(cols);
+        if !detail
+            && layout.tiles.is_none()
+            && let Some(side) = layout.side.take()
+        {
+            let room = cols - side.from;
+            let across = (room / (COMPACT + AROUND)).clamp(1, 2);
+            let first = Margins::around(side.from, room / across - AROUND);
+            layout.tiles = Some((first, across));
+        }
+        layout
+    }
+
+    /// In a single column, two compact tiles can share the space under the prompt.
+    pub(crate) fn inline(&self) -> (Margins, u16) {
+        let cols = self.main.cols;
+        if cols >= 2 * (COMPACT + AROUND) {
+            (Margins::around(0, cols / 2 - AROUND), 2)
+        } else {
+            (self.main, 1)
+        }
+    }
+
     pub fn of(cols: u16) -> Self {
         if cols < TWO {
             return Self::one(cols);
@@ -79,7 +105,9 @@ impl Columns {
         // What is left for words.
         let rest = cols - AROUND - APART - AROUND;
         if cols < MANY {
-            let main = MAIN.clamp(rest.saturating_sub(PREVIEW.2), rest - PREVIEW.0);
+            // Leave room for two tiles before giving extra cells to the prompt.
+            let grid = 2 * TILE.0 + AROUND;
+            let main = MAIN.clamp(rest.saturating_sub(grid), rest - PREVIEW.0);
             let main = Margins::around(0, main.min(Margins::of(cols).width));
             let side = (rest - main.width).min(PREVIEW.2);
             return Self {
@@ -108,7 +136,10 @@ impl Columns {
     /// that fills it, because it is about the same item.
     pub fn foot(&self, preview: bool) -> Margins {
         let main = self.main;
-        let side = self.side.filter(|_| preview);
+        let side = self
+            .side
+            .or_else(|| self.tiles.map(|(first, n)| first.over(n)))
+            .filter(|_| preview);
         side.map_or(main, |side| Margins {
             cols: side.end(),
             width: side.left + side.width - main.left,
@@ -127,7 +158,7 @@ impl Columns {
 
     /// Whether tiles have room for what their sessions did last.
     pub const fn high(cols: u16, rows: u16) -> bool {
-        cols >= MANY && rows >= HIGH
+        cols >= TWO && rows >= HIGH
     }
 }
 
@@ -206,6 +237,8 @@ pub enum Height {
     Tall,
     /// A title and a summary.
     Low,
+    /// A title and one metadata row, even for a single tile.
+    Two,
     /// Three rows, whether they all fit or not.
     Three,
 }
@@ -225,6 +258,8 @@ impl Form {
                 rows: (each - 1).min(TALL.1),
                 gap: 1,
             },
+            (Height::Two, 3..) => SHORT,
+            (Height::Two, _) => Self { rows: 2, gap: 0 },
             (Height::Three, _) | (_, 4..) => THREE_ROWS,
             (_, 3) => SHORT,
             _ => Self { rows: 2, gap: 0 },
@@ -446,7 +481,10 @@ mod tests {
 
     /// The first cell of each column, and its width: the small screen, the preview, and tiles.
     fn cells(cols: u16) -> Vec<(u16, u16)> {
-        let columns = Columns::of(cols);
+        positions(Columns::of(cols))
+    }
+
+    fn positions(columns: Columns) -> Vec<(u16, u16)> {
         let tiles = columns
             .tiles
             .into_iter()
@@ -464,8 +502,8 @@ mod tests {
         assert_eq!(cells(92), [(3, 42), (51, 40)]);
         assert_eq!(cells(104), [(3, 50), (59, 44)]);
         assert_eq!(cells(141), [(3, 50), (59, 81)]);
-        // Beyond that the preview has what it needs, and the titles get the rest.
-        assert_eq!(cells(156), [(3, 65), (74, 81)]);
+        // The reader stops at 81 cells. The grid uses the rest.
+        assert_eq!(cells(156), [(3, 50), (59, 81)]);
         assert_eq!(cells(218), [(3, 100), (109, 81)]);
         assert_eq!(cells(219), [(3, 50), (59, 54), (119, 47), (170, 47)]);
         let tiles = [(146, 53), (203, 53), (260, 53)];
@@ -673,8 +711,10 @@ mod tests {
 
     proptest! {
         #[test]
-        fn columns_fit_and_never_touch(cols in 0_u16..1_200) {
-            let all = cells(cols);
+        fn columns_fit_and_never_touch(cols in 0_u16..1_200, detail in any::<bool>()) {
+            let columns = Columns::home(cols, detail);
+            prop_assert_eq!(columns.main, Columns::home(cols, !detail).main);
+            let all = positions(columns);
             for pair in all.windows(2) {
                 prop_assert!(pair[0].0 + pair[0].1 + AROUND <= pair[1].0, "{all:?}");
             }
@@ -682,7 +722,8 @@ mod tests {
                 prop_assert!(left + width < cols, "{all:?}");
             }
             for (left, width) in all.iter().skip(1) {
-                prop_assert!((PREVIEW.0..=PREVIEW.2).contains(width), "{left} {all:?}");
+                let max = if !detail && cols < MANY { 2 * TILE.0 + AROUND } else { PREVIEW.2 };
+                prop_assert!((COMPACT..=max).contains(width), "{left} {all:?}");
             }
         }
 
@@ -691,7 +732,7 @@ mod tests {
             groups in any_groups(),
             across in 1_u16..6,
             room in 0_usize..100,
-            height in proptest::sample::select(vec![Height::Tall, Height::Low, Height::Three]),
+            height in proptest::sample::select(vec![Height::Tall, Height::Low, Height::Two, Height::Three]),
         ) {
             let count = |last| {
                 let some = groups.iter().filter(move |g| g.last == last);

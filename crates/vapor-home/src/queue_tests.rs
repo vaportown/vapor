@@ -2665,7 +2665,11 @@ fn an_answer_waits_until_every_row_was_in_view_for_a_moment() {
         // Down to the answers, so fast that nobody sees what goes by.
         for n in 0..20 {
             let next = if taps {
-                Input::Wheel { by: 20, col: 5 }
+                Input::Wheel {
+                    by: 20,
+                    col: 5,
+                    row: 0,
+                }
             } else {
                 pressed(Code::PageDown)
             };
@@ -2740,7 +2744,7 @@ fn a_long_request_is_answered_while_all_of_it_stands_beside_the_list() {
     home.usage.outlook = Outlook::NotRead;
     for taps in [false, true] {
         let all = HomeEvent::All(Box::new(home.clone()));
-        let mut screen = at_the_queue((156, 60), FromDaemon::Event(all));
+        let mut screen = at_the_queue((219, 60), FromDaemon::Event(all));
         // What led to the request is what its session did.
         let sessions = vec!["s0".to_owned()];
         let rows = Vec::new();
@@ -3443,7 +3447,9 @@ fn follow((cols, rows): (u16, u16), acts: &[Act]) -> Result<Vec<String>, String>
             }
             Act::Tap(n) | Act::Point(n) => {
                 let rows = screen.frame().rows.iter();
-                let rows = rows.filter(|row| row.which == Which::Queue);
+                // Tap the request controls, independently of the list disclosure.
+                let rows =
+                    rows.filter(|row| row.which == Which::Queue && row.key != crate::view::HEAD);
                 let spots = rows.flat_map(|row| {
                     let spots = row.spots.iter().filter(|spot| spot.tap.is_some());
                     spots.map(|spot| (spot.x + spot.width / 2, row.y, says(&spot.what)))
@@ -3466,7 +3472,14 @@ fn follow((cols, rows): (u16, u16), acts: &[Act]) -> Result<Vec<String>, String>
                     screen.input(input, ms);
                 }
             }
-            Act::Wheel(by, col) => screen.input(Input::Wheel { by: *by, col: *col }, ms),
+            Act::Wheel(by, col) => screen.input(
+                Input::Wheel {
+                    by: *by,
+                    col: *col,
+                    row: 0,
+                },
+                ms,
+            ),
             Act::Feed(items) => {
                 let mut ids = HashSet::new();
                 let items = items.iter().filter(|(id, _)| ids.insert(*id));
@@ -3652,7 +3665,7 @@ fn a_tap_on_send_sends_spoken_words_and_no_other_tap_does() {
             Act::Tap(place),
             key(Code::Down),
         ];
-        follow((160, 50), &acts)
+        follow((315, 50), &acts)
     };
     // A walk came upon it. Of these eight places, 36 is the fifth.
     assert_eq!(tapped(36), Ok(vec!["n0".to_owned()]));
@@ -3678,7 +3691,7 @@ fn a_tap_on_send_counts_while_the_meter_moves() {
         ];
         acts.extend(meter.clone());
         acts.extend([Act::Tap(place), Act::Hear(WORDS), Act::Hear(OVER)]);
-        follow((160, 50), &acts) == Ok(vec!["n0".to_owned()])
+        follow((315, 50), &acts) == Ok(vec!["n0".to_owned()])
     };
     assert_eq!((0..8).filter(|place| sent(*place)).count(), 1);
 }
@@ -3691,7 +3704,7 @@ fn an_answer_goes_out_once_its_request_was_read_and_no_sooner() {
     let once = Ok(vec!["n0".to_owned()]);
     // Another key ends the recording, and Enter comes before the last words.
     let ended = [
-        Act::Resize(92, 27),
+        Act::Resize(219, 27),
         Act::Feed(vec![(0, 3)]),
         key(Code::Down),
         key(Code::F2),
@@ -3966,9 +3979,9 @@ fn the_whole_mission_result_fits_in_the_preview_or_show_all() {
         .map(|n| format!("[Region {n}](https://example.org/checks/dns/{n}/report) verified. "))
         .collect();
     let finished = finished_mission(&format!("{checks}Monitoring stopped."));
-    for cols in [40, 60, 80, 122] {
+    for cols in [40, 60, 80, 122, 218, 219] {
         let mut screen = at_the_queue((cols, 27), feed([finished.clone()]));
-        let region = if cols == 122 {
+        let region = if cols >= 219 {
             Region::Side
         } else {
             assert!(on_screen(screen.frame()).contains("Show"));
@@ -4172,7 +4185,15 @@ fn the_arrows_continue_where_a_tap_or_wheel_left_a_long_request() {
                 // Return to reading, then scroll independently of the keyboard.
                 assert_eq!(answered(&mut screen, pressed(Code::Up), 4_100), NONE);
                 assert_eq!(
-                    answered(&mut screen, Input::Wheel { col: 4, by: 100 }, 4_200),
+                    answered(
+                        &mut screen,
+                        Input::Wheel {
+                            col: 4,
+                            by: 100,
+                            row: 0
+                        },
+                        4_200
+                    ),
                     NONE
                 );
             }

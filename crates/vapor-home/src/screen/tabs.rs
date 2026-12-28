@@ -41,8 +41,17 @@ impl Screen {
         }
     }
 
+    /// On a tall phone show both lists until someone chooses a tab.
+    pub(super) fn overview(&self) -> bool {
+        self.tab.is_some()
+            && self.rows >= 24
+            && matches!(self.focus, Which::Prompt | Which::Queue)
+            && !self.parts[Which::Queue as usize].open()
+            && !self.parts[Which::Usage as usize].open()
+    }
+
     pub(super) fn on_page(&self, which: Which) -> bool {
-        !PAGES.contains(&which) || self.tab.is_none_or(|page| page == which)
+        !PAGES.contains(&which) || self.tab.is_none_or(|page| page == which) || self.overview()
     }
 
     pub(super) fn tab_parts(&mut self, page: Which) -> Vec<(Which, Vec<Line>)> {
@@ -51,21 +60,27 @@ impl Screen {
         self.rooms[Which::Sessions as usize] = Some(u16::MAX);
         self.rooms[Which::Missions as usize] = Some(u16::MAX);
         self.rooms[Which::Usage as usize] = Some(self.room);
+        // The selected grid needs the space below the prompt. Setup and the
+        // queue remain reachable with the arrow keys and return on Esc.
+        let grid = self.focus == page && self.in_grid(page);
         let draw = |which| {
-            if !self.on_page(which) {
+            if !self.on_page(which) || grid && which != page {
                 return (which, Vec::new());
             }
             let mut lines = self.lines(which);
             // An expanded queue keeps its place when focus leaves. Only an
             // answer returned to its author can share the chosen list.
             if which == Which::Queue && self.focus != Which::Queue {
+                if self.overview() && self.room < 20 {
+                    lines.retain(|l| !crate::layout::is_blank(l));
+                }
                 let full = self.parts[which as usize].open();
                 let returned = full && lines.iter().any(|l| l.key == crate::queue::FINISHED);
                 if (self.focus == page || self.room < 14 && !full) && !returned {
                     lines.clear();
                 }
             }
-            if which == page && lines.is_empty() {
+            if which == page && lines.is_empty() && !(self.in_grid(page) && self.shows(page)) {
                 let hint = match page {
                     Which::Sessions => "Type a prompt to start a session.",
                     Which::Missions if self.home.models.is_empty() => {
@@ -94,7 +109,7 @@ impl Screen {
             let label = y == self.rows - 1;
             let button = |which: Which| {
                 let head = Head::of(which);
-                let selected = which == active;
+                let selected = which == active && !self.overview();
                 let text = if label {
                     head.name.to_owned()
                 } else if let Piece::Text { text, .. } = head.sign {
