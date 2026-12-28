@@ -1,5 +1,5 @@
 # Copyright 2026 XTE Industries LLC
-# SPDX-License-Identifier: FSL-1.1-MIT
+# SPDX-License-Identifier: MIT
 
 """tap.py LOG PROGRAM ...: runs a program in a terminal of its own and writes down every byte
 in both directions, with times from the clock that all parts here use.

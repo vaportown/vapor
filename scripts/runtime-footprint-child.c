@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 /* Linux wait4 includes Python's memory when Python forks and execs a CLI.
  * Start the measured child from this small native image instead. FD 3 is a

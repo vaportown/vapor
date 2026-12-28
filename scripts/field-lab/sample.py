@@ -1,5 +1,5 @@
 # Copyright 2026 XTE Industries LLC
-# SPDX-License-Identifier: FSL-1.1-MIT
+# SPDX-License-Identifier: MIT
 """A private, disposable Field project. Only synthetic authored records leave its database."""
 
 import json

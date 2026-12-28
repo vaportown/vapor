@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Local replay history. Only a completed attempt from a terminal outside a
 //! session can satisfy a mission. A later attempt immediately retires it.

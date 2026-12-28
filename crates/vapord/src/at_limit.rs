@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! What only the daemon knows about each login when a session is at its limit: how many sessions
 //! work there, and the free reset that Vapor may claim or is claiming.

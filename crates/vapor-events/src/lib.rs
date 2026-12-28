@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Vapor's event log, without I/O: the envelope, the type registry, the mapping from
 //! today's `PoolEvent` broadcasts, and the rules for appending, paging by cursor,

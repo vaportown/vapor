@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! The wrapper's current native conversation is always the authority for a read.
 //! Local registrations can add earlier chapters, never an earlier original.

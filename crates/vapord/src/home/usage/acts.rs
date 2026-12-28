@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! What a person does with a login.
 
@@ -17,6 +17,12 @@ use vapor_providers::codex_rpc::ClaimRequester;
 use vapor_providers::model_cache;
 
 pub(crate) async fn act(state: &DaemonState, id: String, act: LoginAct) -> Reply {
+    if !matches!(
+        act,
+        LoginAct::Hold { .. } | LoginAct::KeepSeparate | LoginAct::Remove { .. }
+    ) {
+        crate::home::connections::logins(state)?;
+    }
     let id = AccountId(id);
     let row = state.account(&id).await.ok_or_else(gone)?;
     match act {
@@ -46,6 +52,7 @@ pub(crate) async fn act(state: &DaemonState, id: String, act: LoginAct) -> Reply
 
 /// Opens the sign-in that adds a login of `client`.
 pub(crate) async fn add(state: &DaemonState, client: Client) -> Reply {
+    crate::home::connections::logins(state)?;
     let login = match client {
         Client::Claude => "claude",
         Client::Codex => "codex",
@@ -135,6 +142,7 @@ async fn sign_in(state: &DaemonState, title: String, login: String) -> Result<()
     let state = state.clone();
     let opened = crate::spawn_background(async move {
         let turn = state.session_turn().lock().await;
+        crate::home::connections::logins(&state)?;
         let command = ["harness", "login", &login];
         let pane = NewPane {
             key: rex_link::random(),

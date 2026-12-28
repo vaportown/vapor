@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Minimal 2D VT screen, provider screen classifiers, and the OSC 7501 status protocol codec.
 

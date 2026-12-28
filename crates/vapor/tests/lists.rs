@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! What Vapor prints in a terminal names folders, logins, and pull requests, and other programs
 //! chose those names. Each one is printed as text, in its own row.

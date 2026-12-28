@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Frozen trait and event contracts shared across `vapor-core`, `vapor-vt`,
 //! `vapor-providers`, `vapord`, `vapor`, `vapor-sim`, and `specs/` (TLA+).

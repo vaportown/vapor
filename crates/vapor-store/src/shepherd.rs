@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Host-local SQLite persistence for courteous session messaging metadata
 //! (`session_inbox_meta`) and tracked pull requests (`tracked_prs`).

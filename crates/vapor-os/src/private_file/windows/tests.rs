@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 use crate::private_file::{
     Create, create_dir, hold_private_dir, lock, open, open_regular, open_regular_below,

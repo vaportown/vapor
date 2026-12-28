@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Host-local history of each harness's usage resets and reached limits, so resets
 //! can be counted per harness over months. Rows are about 100 bytes and the daemon

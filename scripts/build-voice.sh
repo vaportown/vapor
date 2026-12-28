@@ -1,6 +1,6 @@
 #!/bin/sh
 # Copyright 2026 XTE Industries LLC
-# SPDX-License-Identifier: FSL-1.1-MIT
+# SPDX-License-Identifier: MIT
 
 # Compile the program that listens to a spoken prompt. It needs a Mac with Xcode. Vapor carries it
 # inside when VAPOR_VOICE names this file during the build.

@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! In a narrow pane the three lists share one place below the prompt.
 //! The tab strip and a count of requests out of view stay within reach while scrolling.
@@ -16,6 +16,7 @@ impl Screen {
         if !(27..=50).contains(&self.cols)
             || self.rows < 12
             || !self.known
+            || crate::picker::restricted(&self.home)
             || self.help.is_some()
             || self.starting()
             || self.focus == Which::Setup

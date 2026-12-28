@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Who sent a request: the person, a session's wrapper, or a program that runs in a session.
 //! Private reads, answers in Needs you, and session starts rely on it. The daemon knows it

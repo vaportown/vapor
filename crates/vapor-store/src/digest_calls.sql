@@ -1,5 +1,5 @@
 -- Copyright 2026 XTE Industries LLC
--- SPDX-License-Identifier: FSL-1.1-MIT
+-- SPDX-License-Identifier: MIT
 
 CREATE TABLE IF NOT EXISTS mission_digest_calls (
     identity TEXT PRIMARY KEY, host TEXT NOT NULL, mission TEXT NOT NULL, effect TEXT NOT NULL,

@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 use super::*;
 use crate::sample::{NOW, busy, evening};
@@ -2495,4 +2495,24 @@ fn a_connection_only_setup_can_add_a_subscription_or_cancel_without_signing_in()
         assert!(settings.open());
         assert!(text(&settings.lines(&home, &pane)).contains("connections"));
     }
+}
+
+// [usage.actions] [settings.first-run]
+#[test]
+fn a_team_policy_closes_login_settings_and_rejects_old_taps() {
+    let mut home = busy();
+    let pane = cx(76);
+    let mut part = settings(&home, &pane);
+    home.choices.connection_policy.connections_only = true;
+    part.changed(&home, &pane);
+    assert!(!part.open());
+    assert!(part.lines(&home, &pane).is_empty());
+    assert_eq!(part.key(Key::plain(Code::Enter), &home, &pane), Did::Pass);
+    for tap in ["pill 0 ", "login claude-b", "pill 1 claude-b"] {
+        assert_eq!(part.tap(&Tap(tap.into()), &home, &pane), Did::Pass);
+    }
+    home.choices.connection_policy.connections_only = false;
+    part.changed(&home, &pane);
+    assert!(!part.open());
+    assert!(!part.lines(&home, &pane).is_empty());
 }

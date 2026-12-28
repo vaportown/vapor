@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! vapord's side of usage telemetry: the daemon records `session_started`,
 //! `rotation_performed`, its daily activity, and its panics, and it is the one process

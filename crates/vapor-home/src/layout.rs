@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Where every row and every word goes. The painter and the taps read the same places, so a
 //! tap always lands on the word that was drawn there.

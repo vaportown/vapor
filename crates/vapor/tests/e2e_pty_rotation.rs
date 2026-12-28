@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Real-PTY end-to-end integration tests for `PtySessionRunner` in-place rotation.
 //!
@@ -7086,6 +7086,26 @@ dd bs=1 count={size} of=$name-words 2>/dev/null
     // [settings.now] Codex may keep drawing its timer indefinitely without
     // ending the turn or writing a terminal API failure to its conversation.
     fn real_pty_recovers_a_codex_network_wait_once() {
+        check_codex_network_retry(NetworkCase::Waiting);
+    }
+
+    // [sessions.by-hand] This turn has already ended. Esc would interrupt the editor.
+    fn real_pty_retries_a_failed_codex_workspace_lookup_without_escape() {
+        check_codex_network_retry(NetworkCase::Failed);
+    }
+
+    fn real_pty_new_codex_request_after_reconnect_cancels_enter() {
+        check_codex_network_retry(NetworkCase::NewRequest);
+    }
+
+    enum NetworkCase {
+        Waiting,
+        Failed,
+        NewRequest,
+    }
+
+    fn check_codex_network_retry(case: NetworkCase) {
+        let ended = !matches!(case, NetworkCase::Waiting);
         let dir = unique_temp_dir("codex-network");
         let cfg = dir.join("cfg");
         fs::create_dir_all(&cfg).unwrap();
@@ -7099,7 +7119,39 @@ dd bs=1 count={size} of=$name-words 2>/dev/null
             "• Reconnecting... waiting for network (1h 09m 19s • esc to interrupt)\r\n  └ Connection failed: error sending request",
             empty,
         );
-        let stopped = "■ Conversation interrupted - tell the model what to do differently.";
+        let stopped = if ended {
+            "■ workspace routing discovery failed"
+        } else {
+            "■ Conversation interrupted - tell the model what to do differently."
+        };
+        let working = frame_file(&dir, "working", samples::CODEX_WORKING);
+        let before_idle = if ended {
+            format!(
+                r#"cat '{working}'
+sleep 0.1
+printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete","turn_id":"t1","last_agent_message":null,"error":{{"message":"workspace routing discovery failed","codex_error_info":"other"}}}}}}\n' "$({STAMP})" >&3"#
+            )
+        } else {
+            format!(
+                r#"cat '{}'
+{}
+[ "$esc" = 1b ] || exit 2
+printf '%s\n' '{{"type":"event_msg","payload":{{"type":"turn_aborted","turn_id":"t1"}}}}' >&3"#,
+                frame_file(&dir, "wait", &wait),
+                read_key("esc"),
+            )
+        };
+        let ready = dir.join("online-twice");
+        let draft = frame_file(&dir, "draft", &screen(stopped, CONTINUE_PROMPT));
+        let after_paste = if matches!(case, NetworkCase::NewRequest) {
+            format!(
+                r#"printf '%s\n' '{{"type":"event_msg","payload":{{"type":"task_started","turn_id":"t2"}}}}' >&3
+cat '{draft}'
+stty raw -echo min 0 time 10"#
+            )
+        } else {
+            format!("cat '{draft}'\n{READ_ENTER}\ncat '{working}'\nstty raw -echo min 0 time 3")
+        };
         const ID: &str = "01a29d9f-6a00-7222-8333-444455556666";
         let meta = serde_json::json!({"type":"session_meta",
             "payload":{"id":ID,"cwd":dir.to_string_lossy(),"source":"cli","model_provider":"openai"}});
@@ -7114,25 +7166,17 @@ day=$CODEX_HOME/sessions/2026/12/22
 mkdir -p "$day"
 exec 3>>"$day/rollout-2026-12-22T12-00-00-{ID}.jsonl"
 printf '%s\n' '{meta}' '{{"type":"event_msg","payload":{{"type":"task_started","turn_id":"t1"}}}}' >&3
-cat '{waiting}'
-{esc}
-[ "$esc" = 1b ] || exit 2
-printf '%s\n' '{{"type":"event_msg","payload":{{"type":"turn_aborted","turn_id":"t1"}}}}' >&3
+{before_idle}
 cat '{idle}'
 {READ_TEXT}
 [ "$text" = '{CONTINUE_PROMPT}' ] || exit 3
-cat '{draft}'
-{READ_ENTER}
-cat '{working}'
-stty raw -echo min 0 time 3
+[ -f '{ready}' ] || exit 5
+{after_paste}
 {READ_TEXT}
 test -z "$text"
 "#,
-                waiting = frame_file(&dir, "wait", &wait),
-                esc = read_key("esc"),
+                ready = ready.display(),
                 idle = frame_file(&dir, "idle", &screen(stopped, empty)),
-                draft = frame_file(&dir, "draft", &screen(stopped, CONTINUE_PROMPT)),
-                working = frame_file(&dir, "working", samples::CODEX_WORKING),
             ),
         );
         let store = LocalPoolStore::in_memory();
@@ -7154,6 +7198,12 @@ test -z "$text"
                 let (tx, rx) = mpsc::channel();
                 let sample = match probes.fetch_add(1, Ordering::Relaxed) {
                     0 => State::Offline,
+                    1 => State::Online,
+                    2 => State::Unknown,
+                    4 => {
+                        fs::write(&ready, []).unwrap();
+                        State::Online
+                    }
                     _ => State::Online,
                 };
                 tx.send(sample).unwrap();
@@ -18388,6 +18438,8 @@ exec perl -e '
     /// like any other.
     pub(crate) const LONG_RUN: &[crate::harness::Trial] = trials![
         real_pty_recovers_a_codex_network_wait_once,
+        real_pty_retries_a_failed_codex_workspace_lookup_without_escape,
+        real_pty_new_codex_request_after_reconnect_cancels_enter,
         real_pty_claude_idle_session_on_a_full_login_goes_on_with_the_next_message,
         real_pty_claude_opened_again_by_hand_runs_what_it_ran_before,
         real_pty_codex_resume_by_id_starts_the_login_that_holds_the_conversation,

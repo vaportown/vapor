@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Keeping a process that holds secrets out of core dumps and away from debuggers,
 //! where the platform allows it:

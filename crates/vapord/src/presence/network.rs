@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! A route can lead to a captive portal. A waiting Codex session needs a
 //! separate check against its subscription host before an interruption.

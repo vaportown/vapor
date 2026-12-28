@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Vapor's own folders. They hold the person's token, the logins, and the settings of
 //! automatic approval itself. So a request that leads there goes to the person, however it

@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! The session inbox: one-line messages the daemon holds until a session's wrapper
 //! types them at an empty prompt.
@@ -568,6 +568,11 @@ impl DaemonState {
         readiness: SessionDeliveryState,
         supports_btw: bool,
     ) -> io::Result<Option<InboxMessage>> {
+        // An idle wrapper types a queued line as a new turn. Leave the line
+        // unclaimed while this computer disallows subscription work.
+        if self.allow_subscriptions().is_err() {
+            return Ok(None);
+        }
         let db = self.vapor_store()?;
         // An idle wrapper without side chat receives a main prompt. Use the
         // prefix that it will actually type and preserve urgent delivery.
@@ -1403,6 +1408,24 @@ mod tests {
         );
         let parsed: InboxMessage = serde_json::from_str(&body).unwrap();
         assert_eq!(parsed.delivery_mode, MessageDeliveryMode::MainTurn);
+    }
+
+    // [prompt.start]
+    #[tokio::test]
+    async fn a_policy_change_keeps_an_automatic_prompt_in_the_queue() {
+        let (state, record) = adopted("wrapper-1").await;
+        state
+            .queue_session_message(&record, KEY, "A check failed.")
+            .unwrap();
+        state.connections_only_for_test(true);
+        assert!(
+            state
+                .claim_session_message("wrapper-1", SessionDeliveryState::IdlePrompt, false)
+                .unwrap()
+                .is_none()
+        );
+        let rows = state.vapor_store().unwrap().inbox(&record).unwrap();
+        assert_eq!(rows[0].state, "queued");
     }
 
     #[tokio::test]

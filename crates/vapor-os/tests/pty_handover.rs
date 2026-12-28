@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Keep terminal adoption in its own process. Between openpty and setting
 //! close-on-exec, a child spawned by a writer test can inherit the terminal.

@@ -1,10 +1,10 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! A badge describes the work. Opening a session always uses its ID and original folder.
 
 use super::Sessions;
-use crate::{names, run::Event, tiles};
+use crate::{names, run::Event};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, mpsc::Sender};
@@ -63,19 +63,12 @@ impl Projects {
     /// projects doesn't tell us which one the session works on. Live output can mention
     /// dependencies or other sessions, so it never changes this decision.
     pub(crate) fn name<'a>(&'a self, s: &'a Session, home: &'a Home) -> Option<&'a str> {
-        let folder = tiles::project_name(s);
+        let folder = s.folder_name();
         let mut found: Option<&str> = None;
         let title = s.title.trim();
         let word = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '.');
-        // A person can name a pane "[project] task" even before the first checkout.
-        if let Some((tag, _)) = title.strip_prefix('[').and_then(|t| t.split_once(']'))
-            && tag.starts_with(char::is_alphanumeric)
-            && tag.chars().all(word)
-        {
-            return Some(tag);
-        }
-        if let Some(repo) = s.repository.as_deref().filter(|repo| !repo.is_empty()) {
-            return Some(repo);
+        if let Some(project) = s.project() {
+            return Some(project);
         }
         for part in title.split(|c| !word(c)) {
             let part = part.trim_end_matches('.');

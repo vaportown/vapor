@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! What needs you. The item with the highlight is open, with its request and its answers. The
 //! ones after it have a row each, and the heading has the count of them all. A wide pane has all
@@ -219,11 +219,6 @@ pub(crate) fn version(need: &Need) -> (String, String) {
     (need.id.clone(), need.seen.clone())
 }
 
-/// What to open for an item. The ID of a mission opens its chat.
-fn session(need: &Need) -> Option<&String> {
-    need.session.as_ref().or(need.mission.as_ref())
-}
-
 /// All rows of a request. A long line of a command breaks before `&&`, `||`, and `|` first, and
 /// goes on further in, so that nobody takes the rest of it for a line of its own.
 fn request(need: &Need, width: usize) -> Vec<Piece> {
@@ -266,10 +261,15 @@ fn changed(line: &str) -> Tone {
 }
 
 /// What the person can do. A request with too many rows for its place is read first.
-fn choices(need: &Need, long: Option<usize>) -> Vec<Choice> {
+fn choices(need: &Need, long: Option<usize>, home: &Home, cx: &Cx) -> Vec<Choice> {
+    let opens = need.session.is_some()
+        || need
+            .mission
+            .as_deref()
+            .is_some_and(|id| crate::missions::can_show(id, home, cx.now));
     let mut choices = match (long, &need.reply) {
         (Some(rows), _) => vec![Choice::ShowAll(rows)],
-        (None, Reply::Pane) => session(need).map(|_| Choice::Open).into_iter().collect(),
+        (None, Reply::Pane) => opens.then_some(Choice::Open).into_iter().collect(),
         (None, Reply::Text) => vec![Choice::Write],
         (None, Reply::One { answers } | Reply::Several { answers }) => {
             let own = |id: &str| (id == OTHER).then_some(Choice::Write);
@@ -282,7 +282,7 @@ fn choices(need: &Need, long: Option<usize>) -> Vec<Choice> {
     if long.is_none() && matches!(need.reply, Reply::Several { .. }) {
         choices.push(Choice::Send);
     }
-    let opens = session(need).is_some() && !choices.contains(&Choice::Open);
+    let opens = opens && !choices.contains(&Choice::Open);
     choices.push(Choice::Later);
     choices.extend(opens.then_some(Choice::Open));
     choices
@@ -331,6 +331,7 @@ fn label(choice: Choice, need: &Need, ticked: &[usize]) -> String {
         Choice::Write => "Other…",
         Choice::Send => "Send",
         Choice::Later => "Later",
+        Choice::Open if need.session.is_none() => "Open mission",
         Choice::Open => "Open",
     };
     word.into()
@@ -686,7 +687,7 @@ fn whole<'a>(need: &Need, home: &'a Home, cx: &Cx) -> (Vec<Line>, Cow<'a, [Momen
     let edge = || std::iter::once(Line::blank());
     let request = held(need, &ground).into_iter().chain(request);
     let request = edge().chain(request).chain(edge());
-    let answers = 1 + pills(need, &choices(need, None), None, &[], cx).len();
+    let answers = 1 + pills(need, &choices(need, None, home, cx), None, &[], cx).len();
     let request = request.map(|line| Line {
         ground: Ground::Alarm,
         ..line
@@ -878,7 +879,7 @@ impl Queue {
             need,
             text: request(need, width).into_iter().chain(about).collect(),
             cut: false,
-            choices: choices(need, None),
+            choices: choices(need, None, home, cx),
             on: None,
         };
         if self.page.is_none() {
@@ -888,7 +889,7 @@ impl Queue {
                 shown.cut = true;
             } else if long > SHORT || shown.height(home, cx) > cx.rows.into() {
                 shown.cut = true;
-                shown.choices = choices(need, Some(long));
+                shown.choices = choices(need, Some(long), home, cx);
             }
         }
         let free =
@@ -897,7 +898,13 @@ impl Queue {
         // Another width can offer other choices, and then the same place is another answer.
         let mut places = shown.choices.iter();
         let on = self.on.and_then(|on| places.position(|c| c.is(on)));
-        shown.on = on.or(first);
+        // A mission can leave the feed while Open mission has the highlight.
+        // Never let Enter answer the question in its place.
+        shown.on = if self.on == Some(Choice::Open) {
+            on
+        } else {
+            on.or(first)
+        };
         shown
     }
 
@@ -1037,7 +1044,7 @@ impl Queue {
                     need,
                     text: shown.text.clone(),
                     cut: false,
-                    choices: choices(need, None),
+                    choices: choices(need, None, home, cx),
                     on: None,
                 };
                 let fits = all.height(home, cx) <= usize::from(cx.rows);
@@ -1062,11 +1069,14 @@ impl Queue {
             Choice::Send => return self.write(shown, true, home, cx),
             Choice::Later => return Did::And(self.put_off(need, home, cx)),
             Choice::Open => {
-                if let Some(session) = session(need) {
+                if let Some(session) = &need.session {
                     return ask(HomeRequest::Open {
                         session: session.clone(),
                         from: None,
                     });
+                }
+                if let Some(id) = &need.mission {
+                    return Did::And(Then::Tap(Which::Missions, Tap(format!("reveal {id}"))));
                 }
             }
         }
@@ -1468,7 +1478,7 @@ impl Part for Queue {
                 (ticked.collect::<Vec<_>>().join(", "), "↵ send")
             }
             Some(Choice::Later) => ("Behind the others".into(), "↵ later"),
-            Some(Choice::Open) if need.session.is_none() => ("The chat".into(), "↵ open"),
+            Some(Choice::Open) if need.session.is_none() => ("Mission details".into(), "↵ open"),
             Some(Choice::Open) => ("The session".into(), "↵ open"),
             None => ("Choose an answer".into(), "←→ choose"),
         };
@@ -1528,7 +1538,7 @@ impl Part for Queue {
         let (mut lines, before, fits) = whole(need, home, &cx);
         // The answers come after the last word of the request, and both are in view together.
         // Otherwise the person reads it in the queue, page by page.
-        let mut choices = choices(need, (!fits).then_some(0));
+        let mut choices = choices(need, (!fits).then_some(0), home, &cx);
         choices.retain(|choice| !matches!(choice, Choice::ShowAll(_)));
         let mut answers = pills(need, &choices, None, self.ticks(need), &cx);
         if need.reply == Reply::Text && choices.contains(&Choice::Write) {
@@ -2021,7 +2031,7 @@ impl Part for Queue {
         let same = selected.filter(|&index| self.is_at(items[index]));
         if self.writing
             && let Some(at) = &self.at
-            && !same.is_some_and(|i| choices(items[i], None).contains(&Choice::Write))
+            && !same.is_some_and(|i| choices(items[i], None, home, cx).contains(&Choice::Write))
         {
             self.writing = false;
             let mut field = self.written.remove(at).unwrap_or_default();

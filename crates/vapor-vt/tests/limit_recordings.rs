@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Antigravity CLI 1.6.3 and Claude Code 2.1.357 against a stand-in service with made-up names.
 

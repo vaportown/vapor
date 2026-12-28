@@ -12,7 +12,7 @@ cargo build --locked --bin vapor --bin vapord
 ```text
 Sample sessions   Default → PR checks
 60x30      1 shown · 0 won’t fit · 1 model hidden
-           s2   Opus → 2/7
+           s2   Opus high → 2/7
 92x30      0 shown · 1 won’t fit · 0 models hidden
 144x40     1 shown · 0 won’t fit · 0 models hidden
            s2   space → 2/7

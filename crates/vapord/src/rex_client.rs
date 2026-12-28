@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Runs the `rex` program for what doesn't go over the open connection in `rex_link`: a look at
 //! the pane of a session that was lost, and what the old screen does to a pane.

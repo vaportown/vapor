@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Vapor's own screen has a Rex group to itself: one tab, one pane, and `vapor --here` in it.
 //! There is one per Rex, and it closes when the person quits the screen.

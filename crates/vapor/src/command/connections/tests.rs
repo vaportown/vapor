@@ -1,8 +1,8 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 use super::*;
-use vapor_proto::connection::{Bound, Source};
+use vapor_proto::connection::{Bound, ConnectionDefault, Policy, Source};
 
 fn command(line: &str) -> Result<(Action, bool), String> {
     parse(
@@ -30,7 +30,10 @@ fn the_help_example_creates_a_reference_and_previews_no_credential_or_profile() 
     assert_eq!(connection.credential_env.as_deref(), Some("WORK_API_KEY"));
     connection.profile = Some("private-name".into());
     let catalog = Catalog {
-        managed: true,
+        policy: Policy {
+            managed: true,
+            ..Policy::default()
+        },
         connections: vec![Bound {
             connection,
             revision: "selected-version".into(),
@@ -51,6 +54,11 @@ fn the_help_example_creates_a_reference_and_previews_no_credential_or_profile() 
     assert_eq!(list["managed"], true);
     assert_eq!(list["connections"][0]["source"], "codex-api");
     assert_eq!(list["connections"][0]["switching"], "pinned");
+    assert!(
+        !preview(&catalog, Some("work"), false, true)
+            .unwrap()
+            .contains("vapor connections default")
+    );
     assert!(preview(&catalog, Some("unknown"), true, true).is_err());
 }
 
@@ -58,7 +66,14 @@ fn the_help_example_creates_a_reference_and_previews_no_credential_or_profile() 
 #[test]
 fn an_agent_cannot_grant_revoke_or_reassign_access() {
     let home = tempfile::tempdir().unwrap();
-    for line in [ADD, "remove work", "bind work .", "unbind ."] {
+    for line in [
+        ADD,
+        "remove work",
+        "bind work .",
+        "unbind .",
+        "default work",
+        "forget codex",
+    ] {
         let (action, json) = command(&format!("{line} --json")).unwrap();
         assert!(json);
         assert_eq!(
@@ -89,6 +104,12 @@ fn malformed_or_duplicate_options_never_echo_inputs() {
         "unbind a b",
         "list --payer Work",
         "remove work extra",
+        "default",
+        "default work --model gpt-5",
+        "default work extra",
+        "forget",
+        "forget work",
+        "forget codex extra",
     ] {
         assert!(command(invalid).is_err());
     }
@@ -109,7 +130,10 @@ fn here_explains_the_required_client_without_disclosing_other_folders() {
     };
     connection.source = Source::AgyGemini;
     let mut catalog = Catalog {
-        managed: true,
+        policy: Policy {
+            managed: true,
+            ..Policy::default()
+        },
         connections: vec![Bound {
             connection,
             revision: "v1".into(),
@@ -126,12 +150,17 @@ fn here_explains_the_required_client_without_disclosing_other_folders() {
     assert_eq!(free["managed"], true);
     assert_eq!(free["connection"], Value::Null);
     assert_eq!(free["command"], Value::Null);
+    assert_eq!(free["clients"]["codex"]["route"], "login");
+    assert_eq!(free["clients"]["agy"]["command"], "vapor agy");
     catalog.projects.insert(root.clone(), "work".into());
     let bound = explain(&catalog, &child);
     assert_eq!(bound["connection"]["id"], "work");
     assert_eq!(bound["connection"]["switching"], "pinned");
     assert_eq!(bound["connection"]["payer"], "Work");
     assert_eq!(bound["command"], "vapor agy");
+    assert_eq!(bound["clients"]["agy"]["route"], "folder");
+    assert_eq!(bound["clients"]["codex"]["route"], "blocked");
+    assert_eq!(bound["clients"]["codex"]["command"], Value::Null);
     assert_eq!(bound["inherited"], true);
     assert_eq!(explain(&catalog, &root)["inherited"], false);
     for person in [false, true] {
@@ -140,7 +169,7 @@ fn here_explains_the_required_client_without_disclosing_other_folders() {
         assert!(text.contains("vapor agy") && text.contains("Work"));
         assert!(!text.contains("unbind"));
     }
-    catalog.managed = false;
+    catalog.policy.managed = false;
     assert!(
         here(&catalog, &root, false, true)
             .unwrap()
@@ -148,6 +177,132 @@ fn here_explains_the_required_client_without_disclosing_other_folders() {
     );
     catalog.projects.insert(child.clone(), "missing".into());
     assert!(here(&catalog, &child, true, false).is_err());
+}
+
+// [usage.actions] [sessions.by-hand]
+#[test]
+fn no_folder_binding_does_not_imply_a_subscription() {
+    let home = tempfile::tempdir().unwrap();
+    let (Action::Change(change), _) = command(ADD).unwrap() else {
+        panic!()
+    };
+    let Edit::Add(connection) = *change else {
+        panic!()
+    };
+    let mut catalog = Catalog {
+        policy: Policy {
+            managed: true,
+            managed_preferences: true,
+            connections_only: true,
+            ..Policy::default()
+        },
+        connections: vec![Bound {
+            connection,
+            revision: "v1".into(),
+        }],
+        projects: Default::default(),
+    };
+    let inspect = |catalog: &Catalog| -> Value {
+        let json = here(catalog, home.path(), true, false).unwrap();
+        assert!(!json.contains("WORK_API_KEY"));
+        assert!(!json.contains(home.path().to_str().unwrap()));
+        serde_json::from_str(&json).unwrap()
+    };
+    let strict = inspect(&catalog);
+    assert_eq!(strict["connection"], Value::Null);
+    assert_eq!(strict["connections_only"], true);
+    assert_eq!(strict["clients"]["codex"]["route"], "choose");
+    assert_eq!(strict["clients"]["codex"]["command"], Value::Null);
+    assert_eq!(strict["clients"]["claude"]["route"], "unavailable");
+    assert!(
+        preview(&catalog, Some("work"), false, true)
+            .unwrap()
+            .contains("vapor connections default work")
+    );
+    assert!(
+        !preview(&catalog, Some("work"), false, false)
+            .unwrap()
+            .contains("vapor connections default work")
+    );
+    assert!(
+        !here(&catalog, home.path(), false, true)
+            .unwrap()
+            .contains("--subscription")
+    );
+    for (admin, route) in [(true, "admin_default"), (false, "personal_default")] {
+        catalog.policy.defaults.insert(
+            ProviderKind::Codex,
+            ConnectionDefault {
+                id: "work".into(),
+                revision: "v1".into(),
+                admin,
+                stale: false,
+            },
+        );
+        let decision = inspect(&catalog);
+        assert_eq!(decision["connection"], Value::Null);
+        let codex = &decision["clients"]["codex"];
+        assert_eq!(codex["route"], route);
+        assert_eq!(codex["command"], "vapor codex");
+        assert_eq!(codex["connection"]["payer"], "Work");
+        assert_eq!(codex["connection"]["model"], "gpt-5");
+        let one: Value =
+            serde_json::from_str(&preview(&catalog, Some("work"), true, false).unwrap()).unwrap();
+        assert_eq!(one["connection"]["default"], route);
+        let list: Value =
+            serde_json::from_str(&preview(&catalog, None, true, false).unwrap()).unwrap();
+        assert_eq!(list["connections"][0]["default"], route);
+        let text = here(&catalog, home.path(), false, true).unwrap();
+        assert!(text.contains("Work") && text.contains("gpt-5"));
+    }
+    catalog.policy.connections_only = false;
+    assert_eq!(
+        inspect(&catalog)["clients"]["codex"]["route"],
+        "personal_default"
+    );
+    let mixed = here(&catalog, home.path(), false, true).unwrap();
+    assert!(mixed.contains("--subscription") && mixed.contains("Your default"));
+    catalog
+        .projects
+        .insert(home.path().canonicalize().unwrap(), "work".into());
+    assert_eq!(inspect(&catalog)["clients"]["codex"]["route"], "folder");
+    assert_eq!(inspect(&catalog)["clients"]["claude"]["route"], "blocked");
+    catalog.projects.clear();
+    catalog
+        .policy
+        .defaults
+        .get_mut(&ProviderKind::Codex)
+        .unwrap()
+        .stale = true;
+    let changed = inspect(&catalog);
+    assert_eq!(changed["clients"]["codex"]["route"], "stale");
+    assert_eq!(changed["clients"]["codex"]["connection"], Value::Null);
+    assert_eq!(changed["clients"]["claude"]["route"], "login");
+    let list: Value = serde_json::from_str(&preview(&catalog, None, true, false).unwrap()).unwrap();
+    assert_eq!(list["stale_defaults"], json!(["codex"]));
+    assert!(list["connections"][0].get("default").is_none());
+    assert!(
+        here(&catalog, home.path(), false, true)
+            .unwrap()
+            .contains("vapor connections forget codex")
+    );
+}
+
+// [usage.actions]
+#[test]
+fn forget_names_the_client_even_if_the_connection_was_removed() {
+    for (name, client) in [
+        ("codex", ProviderKind::Codex),
+        ("claude", ProviderKind::Claude),
+        ("agy", ProviderKind::Antigravity),
+    ] {
+        let (Action::Forget(parsed), json) = command(&format!("forget {name} --json")).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(parsed, client);
+        assert!(json);
+    }
 }
 
 #[test]

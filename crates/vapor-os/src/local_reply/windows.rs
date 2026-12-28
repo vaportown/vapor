@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! The existing session-link ciphertext travels in one local named pipe.
 //! A receiver acknowledges the bounded frame before the server disconnects

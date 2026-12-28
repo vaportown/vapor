@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 use super::*;
 use crate::layout::{Scroll, Stack, What};
@@ -1734,4 +1734,49 @@ fn mission_work_leaves_the_list_and_actions_alone() {
         let action = press_in(&mut part, &home, &cx, &[Code::Enter]);
         assert_eq!(asks(action), ("m".into(), MissionAct::Pause));
     }
+}
+
+// [missions.chat] [screen.tap] [screen.guard]
+#[test]
+fn a_team_policy_preserves_inspection_and_stopping_without_restarting_work() {
+    let mut home = home();
+    let cx = tall(76, 5);
+    let mut part = entered(&home, &cx);
+    press(&mut part, &home, &[Code::Right, Code::Right, Code::Right]);
+    assert_eq!(part.action, Action::Set(MissionAct::CheckNow));
+    let old = part
+        .lines(&home, &cx)
+        .into_iter()
+        .flat_map(|line| line.left)
+        .find_map(|piece| match piece {
+            Piece::Text { text, tap, .. } if text.trim() == "Check now" => tap,
+            _ => None,
+        })
+        .unwrap();
+    home.choices.connection_policy.connections_only = true;
+    part.changed(&home, &cx);
+    let shown = draw(&part, &home, 76);
+    for words in ["Open chat", "Pause", "Archive"] {
+        assert!(shown.contains(words), "{shown}");
+    }
+    assert!(!shown.contains("Check now"), "{shown}");
+    assert_eq!(
+        part.tap(&old, &home, &cx),
+        Did::Done,
+        "the old tap must not archive the mission"
+    );
+    assert_eq!(
+        press(&mut part, &home, &[Code::Enter]),
+        open_session("ship")
+    );
+    let pause = press(&mut part, &home, &[Code::Right, Code::Enter]);
+    assert_eq!(asks(pause), ("ship".into(), MissionAct::Pause));
+    home.missions[3].state = MissionState::Paused;
+    part.changed(&home, &cx);
+    let shown = draw(&part, &home, 40);
+    assert!(
+        shown.contains("Archive") && !shown.contains("Resume"),
+        "{shown}"
+    );
+    assert_eq!(part.action, Action::Open);
 }

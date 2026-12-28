@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! `vapor monitor`: watch a schedule or GitHub Actions run from `vapord` so
 //! session wake-ups survive login switches, harness switches, and restarts.

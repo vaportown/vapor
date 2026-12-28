@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Test builds migrate one empty database per process and copy it into every new store,
 //! instead of running every script for every test. A database that already exists is still

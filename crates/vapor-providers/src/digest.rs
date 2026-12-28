@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! One tool-free, time-limited call for a finished turn and its running chapter.
 //! The caller grants a host-local harness and reserves fuel before input.

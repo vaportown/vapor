@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! A session keeps its model, effort, and ultracode through every move and restore, also
 //! when the person changed them inside the client. The client's own record says what they

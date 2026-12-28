@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Wire types for courteous session messaging (`/btw` side-chat, 4-state
 //! delivery readiness, bidirectional ask/reply) and pull request shepherding

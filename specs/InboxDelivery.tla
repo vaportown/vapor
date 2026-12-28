@@ -1,7 +1,7 @@
 ---------------------------- MODULE InboxDelivery ----------------------------
 (*
  * Copyright 2026 XTE Industries LLC
- * SPDX-License-Identifier: FSL-1.1-MIT
+ * SPDX-License-Identifier: MIT
  *
  * Formal TLA+ specification of session inbox delivery across `vapord`,
  * `vapor-store`, and the session wrapper (`Inbox` and `InboxWatch`).

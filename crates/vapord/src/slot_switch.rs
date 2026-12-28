@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Daemon-side coordination for host-exclusive login slots (such as Antigravity) and
 //! per-harness health telemetry.
@@ -485,7 +485,8 @@ impl DaemonState {
     /// so it needs a new reading of that login (`read`), unless nobody is signed in: a switch
     /// that failed leaves nobody, and a signed-out client reads nothing.
     pub(crate) async fn maybe_auto_switch_exclusive_slot(&self, now_secs: u64, read: bool) {
-        if !crate::settings::is_on(self, vapor_proto::settings::Setting::SwitchLogins)
+        if self.allow_subscriptions().is_err()
+            || !crate::settings::is_on(self, vapor_proto::settings::Setting::SwitchLogins)
             || !read && self.maybe_signed_in().await
         {
             return;
@@ -608,10 +609,12 @@ impl DaemonState {
             + Sync
             + 'static,
     {
+        self.subscription_access()?;
         // Settings can change while the planned switch waits or the client answers.
         let disabled = || {
-            !interactive
-                && !crate::settings::is_on(self, vapor_proto::settings::Setting::SwitchLogins)
+            self.allow_subscriptions().is_err()
+                || (!interactive
+                    && !crate::settings::is_on(self, vapor_proto::settings::Setting::SwitchLogins))
         };
         let refused = |reason: &str| {
             Ok(SwitchSlotResponse {

@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Steps that the person takes in another window: one that waits in Vapor Browser, and the
 //! sign-in of a login. The answer opens that window, and only for the item that was on screen.
@@ -115,6 +115,9 @@ pub(super) async fn start(
     Some(match (of(row)?, answer.as_str()) {
         (Step::Browser(session), OPEN) => raise(state, session, seen).await,
         (_, OPEN | SIGN_IN | RENEW_ACTION) if !current => Err(changed()),
+        (_, OPEN | SIGN_IN | RENEW_ACTION) if state.allow_subscriptions().is_err() => {
+            Err(changed())
+        }
         (Step::Renew(id), RENEW_ACTION) => {
             renew_now(state, &login(id), default_browser());
             Ok(HomeReply::Done)

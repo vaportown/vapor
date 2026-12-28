@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Tests the timed run leaves out, as libtest leaves out an ignored test. Each one spends
 //! most of its time on other processes or on real rename pauses, not on the daemon's own

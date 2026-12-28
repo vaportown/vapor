@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! [work.request] Decisions that depend on other durable records run inside
 //! the transaction that changes the work revision. No job is run here.

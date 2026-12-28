@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! The rows here have the shape of what Claude Code 2.1.357, Codex 0.180.0, and Antigravity
 //! 1.6.3 write. Everything in them is made up.

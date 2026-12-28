@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! What holds in the prompt however much there is, and however wide the pane is: a key is quick,
 //! no word gets lost, and none is cut.

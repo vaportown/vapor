@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! A local fallback for an exactly bound, finished turn. Trail checks the
 //! indexed group against the protected native source. Never decode prompts,

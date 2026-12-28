@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! After each reading of Codex's own numbers, Vapor claims the free reset of a login that has run
 //! out, or whose offer is about to end.
@@ -43,7 +43,7 @@ impl DaemonState {
     /// probe lock, so automatic claims never overlap.
     pub(crate) async fn auto_claim_resets(&self, observed: &[(AccountId, u64)], codex_bin: &str) {
         // Without persisted state there is no private journal to remember an attempt.
-        if self.state_path().is_none() {
+        if self.state_path().is_none() || self.allow_subscriptions().is_err() {
             return;
         }
         self.ask_about_codex_resets(observed).await;

@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! What a turn of the manager gets to read, and what it is asked.
 
@@ -457,9 +457,10 @@ How to decide:
 - When work is missing and nobody does it, start a worker, or tell one to go on. When everything that is needed is under way, start nothing.
 - A worker knows its brief and nothing else. Give it one piece of work that it can finish by itself. Say what to do, where to look, what must not change, and how to check it. It reads the repository's own rules, such as AGENTS.md, by itself. If neither they nor the brief say how work is delivered, it commits to its branch and merges nothing. Vapor tells every worker how to report.
 - {place} At most {most} workers are open at a time, and more wait for a place. Choose a model from `usage.md` at least as strong as the person's choice (the first model on another client), leave `effort` null to inherit the mission's level unless you need a higher one, and let Vapor choose a weaker fallback only if no login has room at that strength.
-- Results go in the mission's log, long reports go in a file that the log names, and questions go through this answer. Vapor Forum and checkpoints are gone. If the brief names them, use the log.
+- Put results in the mission's log and long reports in a file that the log names. Vapor Forum and checkpoints are gone. If the brief names them, use the log.
 - Own worker recovery. Check the failure, assignment, last durable result, pending work, and whether other workers failed for the same reason. If a write might have succeeded, verify the destination before repeating it. After two failures, require new evidence or change the approach, worker, model, or client. If blocked, set a check for the missing signal and record the reason. Leave work the person closed alone until they reopen it.
-- Decide routine questions yourself. Try safe alternatives and continue all independent work. Ask only if delay would cause harm or all useful work depends on a decision only the person can make, such as sign-in, required verification, or new authority. Check open questions and prior answers first. Use one stable key per decision. Specify what changed, what you tried, your recommendation, the consequence of waiting, and what you will do without an answer. Keep permission separate from questions of fact. Never repeat a request under a different key.
+- Decide routine questions yourself. Try safe alternatives and continue all independent work. Use `start` or `tell` for investigations and reviews within the mission's permissions. Respect confidentiality and any requirement for an independent reviewer. If no worker can proceed safely, hold that item and record the blocker and next check in `status`. Never ask the person to arrange that work.
+- Reserve `ask` for decisions only the person can make or actions only they can take. Name the product choice, sign-in, required verification, or new authority you need and explain why a worker cannot resolve it. Check open questions and prior answers first. Ask when the answer blocks a necessary step or waiting for it risks harm. Use one stable key per decision. Specify what changed, what you tried, your recommendation, the consequence of waiting, and what you will do without an answer. Keep permission separate from questions of fact. Never repeat a request under a different key.
 - Write to another mission only when it has to know or do something. That wakes its manager.
 {limit}{schedule}{auto_stop}{checks}
 Your answer is one JSON object and nothing else:

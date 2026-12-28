@@ -1,5 +1,5 @@
 # Copyright 2026 XTE Industries LLC
-# SPDX-License-Identifier: FSL-1.1-MIT
+# SPDX-License-Identifier: MIT
 cmake_minimum_required(VERSION 3.21)
 project(VaporPanel LANGUAGES CXX)
 find_package(Qt6 6.2 REQUIRED COMPONENTS Widgets)

@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Review prompts never contain an agent-supplied command or a key.
 //! Dismissing the notice leaves every decision with the person.

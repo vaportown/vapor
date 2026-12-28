@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Publishing data and changing a personal view are separate routes. Only
 //! the screen's person-only action accepts edits or returns personal state.

@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! An empty home folder with stand-ins for the clients, Rex, the browser, and the daemon, for
 //! tests that sign in. `tests/first_session.rs` uses it too.

@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! What a mission is, what can be asked of it, and what its manager answers.
 //!
@@ -262,6 +262,9 @@ pub struct Entry {
 }
 
 impl Entry {
+    /// The most text a mission log entry can hold, in bytes.
+    pub const MAX_BYTES: usize = 64 * 1024;
+
     /// Who wrote it, in the words of `vapor mission`: `person`, `manager`, or the name that a
     /// worker has in the commands, such as `w2`.
     pub fn by(&self, mission: &str) -> String {

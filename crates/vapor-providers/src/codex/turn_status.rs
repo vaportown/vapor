@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Acknowledging a request for input only opens the form. Match every
 //! answer to its own call and item before allowing automatic follow-up.

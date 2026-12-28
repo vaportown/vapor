@@ -1,5 +1,5 @@
 # Copyright 2026 XTE Industries LLC
-# SPDX-License-Identifier: FSL-1.1-MIT
+# SPDX-License-Identifier: MIT
 
 """One made-up person's computer in a new folder under /tmp: Rex, a stand-in for its app, Vapor, and stand-in clients.
 
@@ -325,6 +325,14 @@ class Home:
         if not new:
             self.vapor("harness", "import")
             self.act(do="set", to={"summarize-sessions": False}, confirm=True)
+
+    def wait_for_logins(self, count):
+        """Wait for the first usage reading before starting sessions in a fresh home."""
+        def ready():
+            accounts = json.loads(self.ask("/v1/snapshot"))["accounts"]
+            return len(accounts) == count and all((a.get("usage") or {}).get("observed_at_secs") for a in accounts)
+
+        until(ready, "Vapor hasn't read usage for every test login", 100)
 
     def ask(self, path, body=None):
         """One request to the daemon. Its answer as text."""

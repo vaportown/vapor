@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! What the screen shows, and what each key, tap, and daemon event does to it.
 //!
@@ -1245,7 +1245,9 @@ impl Screen {
                 controls::home(
                     self.home.wake,
                     room,
-                    !self.replies.open() && !self.home.settings.rows.is_empty(),
+                    !self.replies.open()
+                        && !crate::picker::restricted(&self.home)
+                        && !self.home.settings.rows.is_empty(),
                 )
             } else {
                 None
@@ -1985,7 +1987,13 @@ impl Screen {
         self.still_until = self.ms + HOLD;
         self.touched = true;
         let free = [&mut self.scroll, &mut self.tiles.scroll].map(Scroll::follow);
-        if (enter || space) && (again || hidden || !self.can_enter(free != [false; 2], arrived)) {
+        let save = self.focus == Which::Prompt
+            && key.ctrl
+            && key.code == Code::Char('s')
+            && crate::picker::has_connections(&self.home);
+        if (enter || space || save)
+            && (again || hidden || !self.can_enter(free != [false; 2], arrived))
+        {
             return;
         }
         self.hush();
@@ -2295,10 +2303,10 @@ impl Screen {
             }
             return;
         };
-        // A tap on Enter follows the same rule as the key. A double tap on
-        // "choose" must not send the draft when "start" takes its place.
+        // Starting and saving follow the same rule as their keys. A double tap
+        // on "choose" must not send the draft when "start" takes its place.
         if hit.which == Which::Prompt
-            && prompt::is_enter(&hit.tap)
+            && prompt::acts_on_choice(&hit.tap)
             && (repeated || !self.connection_steady(arrived))
         {
             return;

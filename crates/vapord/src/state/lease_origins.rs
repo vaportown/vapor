@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Placement names are supplied by wrappers for account selection. Only the
 //! listener knows whether a wrapper ran here. Persist that fact with the pool,

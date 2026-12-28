@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Local connection declarations. A managed file replaces the entire personal file.
 //! Neither discovery nor a project binding reads a credential or starts a client.
@@ -13,7 +13,15 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use vapor_os::private_file::{self, Create};
 use vapor_proto::ProviderKind;
-use vapor_proto::connection::{Bound, Connection, Selection};
+use vapor_proto::connection::{Bound, Connection, Policy, Selection};
+
+mod policy;
+#[cfg(test)]
+use policy::change_default;
+pub use policy::{Decision, allow_subscriptions, forget_default, set_default};
+use policy::{DefaultNames, Remembered, present};
+#[cfg(test)]
+mod policy_tests;
 
 const FILE: &str = "vapor/connections.json";
 const MAX_BYTES: usize = 1024 * 1024;
@@ -25,13 +33,31 @@ const FOLDER: &str = "Vapor couldn't verify the project folder. Choose an access
 const WRITE: &str =
     "Vapor couldn't save connections.json. Check permissions on ~/.config/vapor and try again.";
 
-#[derive(Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
     version: u8,
     connections: Vec<Connection>,
     #[serde(default)]
     projects: Vec<Project>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    connections_only: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    defaults: Option<DefaultNames>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    remembered: Option<Remembered>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -49,8 +75,9 @@ struct Project {
 
 pub type Projects = BTreeMap<PathBuf, String>;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Catalog {
-    pub managed: bool,
+    pub policy: Policy,
     pub connections: Vec<Bound>,
     pub projects: Projects,
 }
@@ -70,7 +97,13 @@ pub fn read(home: &Path) -> Result<Catalog, String> {
 
 fn effective(home: &Path, system: Option<Config>) -> Result<Catalog, String> {
     match system {
-        Some(config) => config.catalog(true, false),
+        Some(config) => {
+            let mut catalog = config.catalog(true, false)?;
+            if config.version == 2 {
+                policy::user_choices(home)?.apply(&mut catalog)?;
+            }
+            Ok(catalog)
+        }
         None => personal(home)?.catalog(false, false),
     }
 }
@@ -106,7 +139,7 @@ pub fn project_binding<'a>(
     }))
 }
 
-/// Only a missing selection outside a bound project leaves subscription routing open.
+/// Resolve a fresh start. Reopening callers supply the exact saved ID and verify its revision.
 pub fn select(
     home: &Path,
     cwd: &Path,
@@ -123,27 +156,7 @@ impl Catalog {
         provider: ProviderKind,
         id: Option<&str>,
     ) -> Result<Option<Bound>, String> {
-        let project = project_id(&self.projects, cwd)?;
-        if let (Some(requested), Some(required)) = (id, project)
-            && requested != required
-        {
-            return Err("This folder requires a different connection. Run `vapor connections here` to see what to start.".into());
-        }
-        let Some(id) = project.or(id) else {
-            return Ok(None);
-        };
-        let selected = self
-            .connections
-            .into_iter()
-            .find(|b| b.connection.id == id)
-            .ok_or(UNKNOWN)?;
-        if selected.connection.source.provider() != provider {
-            if project.is_some() {
-                return Err("This folder requires another client. Run `vapor connections here` to see what to start.".into());
-            }
-            return Err("This connection uses a different client. Run `vapor connections list` to see which client to use.".into());
-        }
-        Ok(Some(selected))
+        Ok(self.decide(cwd, provider, id)?.selected()?.cloned())
     }
 }
 
@@ -283,9 +296,6 @@ fn revision(connection: &Connection, managed: bool) -> Result<String, String> {
 
 impl Config {
     fn catalog(&self, managed: bool, unbinding: bool) -> Result<Catalog, String> {
-        if self.version != 1 {
-            return Err(INVALID.into());
-        }
         let mut ids = BTreeSet::new();
         let mut connections = Vec::new();
         for connection in &self.connections {
@@ -358,21 +368,34 @@ impl Config {
                 ));
             }
         }
-        Ok(Catalog {
-            managed,
+        let mut catalog = Catalog {
             connections,
             projects,
-        })
+            policy: Policy {
+                managed,
+                ..Policy::default()
+            },
+        };
+        self.apply_policy(&mut catalog)?;
+        Ok(catalog)
     }
 }
 
 fn load(base: &Path, managed: bool) -> Result<Option<Config>, String> {
+    load_file(base, FILE, managed)
+}
+
+fn load_file<T: serde::de::DeserializeOwned>(
+    base: &Path,
+    path: &str,
+    managed: bool,
+) -> Result<Option<T>, String> {
     let denied = if managed {
         "Vapor couldn't read the managed connections. Ask your administrator to check /etc/vapor/connections.json."
     } else {
         "Vapor couldn't read connections.json. Check the owner and permissions on the file and ~/.config/vapor."
     };
-    let file = match private_file::open_regular_below(base, Path::new(FILE)) {
+    let file = match private_file::open_regular_below(base, Path::new(path)) {
         Ok(file) => file,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(denied.into()),
@@ -396,7 +419,14 @@ fn load(base: &Path, managed: bool) -> Result<Option<Config>, String> {
 }
 
 fn managed() -> Result<Option<Config>, String> {
-    load(Path::new("/etc"), true)
+    load(Path::new("/etc"), true).map_err(|_| {
+        "Vapor couldn't read the managed settings. Ask your administrator to check the format, owner, and permissions of /etc/vapor/connections.json.".into()
+    })
+}
+
+/// For recovery text when reading the catalog failed. Never grants access.
+pub fn managed_file_present() -> bool {
+    !matches!(managed(), Ok(None))
 }
 
 fn config_dir(home: &Path) -> Result<PathBuf, String> {
@@ -409,8 +439,7 @@ fn config_dir(home: &Path) -> Result<PathBuf, String> {
 fn personal(home: &Path) -> Result<Config, String> {
     Ok(load(&config_dir(home)?, false)?.unwrap_or_else(|| Config {
         version: 1,
-        connections: Vec::new(),
-        projects: Vec::new(),
+        ..Config::default()
     }))
 }
 
@@ -434,12 +463,7 @@ fn edit_with(
         return Err(MANAGED.into());
     }
     let file = config_dir(home)?.join(FILE);
-    let dir = file.parent().ok_or(WRITE)?;
-    private_file::create_dir(dir, true).map_err(|_| WRITE)?;
-    if !private_file::trusted_config(&dir.symlink_metadata().map_err(|_| WRITE)?, false) {
-        return Err(WRITE.into());
-    }
-    let _lock = private_file::lock(&file.with_extension("lock")).map_err(|_| WRITE)?;
+    let _lock = lock_config(&file)?;
     let mut config = personal(home)?;
     let unbinding = matches!(change, Edit::Unbind(_));
     config.catalog(false, unbinding)?;
@@ -458,6 +482,12 @@ fn edit_with(
                 .iter()
                 .position(|c| c.id == id)
                 .ok_or(UNKNOWN)?;
+            if config.remembered.as_ref().is_some_and(|r| r.contains(&id)) {
+                return Err(
+                    "This is a default. Run `vapor connections forget CLIENT` before removing it."
+                        .into(),
+                );
+            }
             config.connections.remove(index);
             None
         }
@@ -497,6 +527,15 @@ fn edit_with(
         .into_iter()
         .find(|c| Some(&c.connection.id) == selected.as_ref())
         .map(|b| b.selection()))
+}
+
+fn lock_config(file: &Path) -> Result<fs::File, String> {
+    let dir = file.parent().ok_or(WRITE)?;
+    private_file::create_dir(dir, true).map_err(|_| WRITE)?;
+    if !private_file::trusted_config(&dir.symlink_metadata().map_err(|_| WRITE)?, false) {
+        return Err(WRITE.into());
+    }
+    private_file::lock(&file.with_extension("lock")).map_err(|_| WRITE.into())
 }
 
 fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {

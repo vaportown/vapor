@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Missions, their logs, and the sessions that belong to them.
 //!
@@ -42,7 +42,7 @@ const RESUME: &str = "until you resume it.";
 const MANAGED: &str = "status<>'archived' OR busy=1";
 /// Read this many entries at a time, plus any later decisions.
 const UNREAD: i64 = 200;
-const MAX_TEXT: usize = 64 * 1024;
+const MAX_TEXT: usize = Entry::MAX_BYTES;
 
 /// A session names its mission and its role in its own record. The index
 /// `core_tasks_mission` is on these two, so a query must spell them the same way.
@@ -751,6 +751,17 @@ fn mission_review(
     notifications::open_in(conn, &by_vapor(host, now), &id, key, content).map(drop)
 }
 
+/// The single-line preview of a manager's question or notice.
+pub fn notification_title(text: &str) -> String {
+    const TITLE: usize = vapor_notify::record::MAX_TITLE;
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() > TITLE {
+        line.chars().take(TITLE - 1).chain(['…']).collect()
+    } else {
+        line
+    }
+}
+
 impl NewQuestion {
     /// Says what is wrong with a question before anything is stored.
     pub fn check(&self) -> Result<(), String> {
@@ -759,17 +770,7 @@ impl NewQuestion {
     }
 
     fn content(&self, mission: &str) -> Content {
-        const TITLE: usize = vapor_notify::record::MAX_TITLE;
-        let line = self
-            .question
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        let title = if line.chars().count() > TITLE {
-            line.chars().take(TITLE - 1).chain(['…']).collect()
-        } else {
-            line
-        };
+        let title = notification_title(&self.question);
         // The person may answer open questions in their own words. Fixed-choice bound prompts
         // (`auto-stop-limit`) only offer explicit choices so free text cannot wedge the mission.
         let fixed_choice = self.key == "auto-stop-limit" && !self.choices.is_empty();
@@ -838,13 +839,8 @@ fn ask(
 
 impl NewNotice {
     fn content(&self, mission: &str) -> Content {
-        const TITLE: usize = vapor_notify::record::MAX_TITLE;
-        let line = self.title.split_whitespace().collect::<Vec<_>>().join(" ");
-        let title = if line.chars().count() > TITLE {
-            line.chars().take(TITLE - 1).chain(['…']).collect()
-        } else {
-            line
-        };
+        const BODY: usize = vapor_notify::record::MAX_BODY;
+        let title = notification_title(&self.title);
         let (answer, actions) = if self.choices.len() >= vapor_notify::record::MIN_OPTIONS {
             (
                 Some(Answer {
@@ -867,6 +863,17 @@ impl NewNotice {
                 }],
             )
         };
+        // A long result must not prevent the transaction from pausing the mission.
+        let (body, detail) = if self.body.chars().count() > BODY {
+            let preview = self.body.chars().take(BODY - 1).chain(['…']).collect();
+            let hint = format!("Run vapor mission show {mission} to read the full result.");
+            (Some(preview), Some(hint))
+        } else {
+            (
+                (!self.body.trim().is_empty()).then(|| self.body.clone()),
+                None,
+            )
+        };
         Content {
             need: if self.failed {
                 Need::Error
@@ -879,8 +886,8 @@ impl NewNotice {
             },
             urgency: Urgency::Active,
             title,
-            body: (!self.body.trim().is_empty()).then(|| self.body.clone()),
-            detail: None,
+            body,
+            detail,
             request: Some(Request {
                 answer,
                 actions,

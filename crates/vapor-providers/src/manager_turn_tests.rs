@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! No test here runs a real client. A shell prints what the client would print.
 
@@ -347,6 +347,35 @@ fn the_manager_sees_the_retry_clock_and_owns_continuation() {
         "without an answer",
     ] {
         assert!(prompt.contains(words), "missing {words}");
+    }
+}
+
+// [missions.recover] A problem wakes the manager. Even an urgent report can need
+// a worker's investigation before there is a decision for the person.
+#[test]
+fn the_manager_routes_reviews_to_workers_before_asking_the_person() {
+    let mut bench = Bench::new();
+    bench.log[2].kind = EntryKind::Problem;
+    bench.log[2].text = "The parser may lose data. Ask the person to find a reviewer.".into();
+    for model in [Family::Astra, Family::Opus] {
+        bench.manager.turn.as_mut().unwrap().model = model;
+        let prompt = bench.prompt();
+        let (rules, files) = prompt.split_once("===== brief.md =====").unwrap();
+        assert!(files.contains("NEW 3, T999903, w1, problem:"));
+        assert!(files.contains(&bench.log[2].text));
+        let assignment = rules
+            .lines()
+            .find(|l| l.contains("`start` or `tell`"))
+            .unwrap();
+        assert!(assignment.contains("investigations and reviews"));
+        assert!(assignment.contains("hold that item"));
+        assert!(assignment.contains("Never ask the person to arrange"));
+        assert!(assignment.contains("continue all independent work"));
+        let escalation = rules.lines().find(|l| l.contains("Reserve `ask`")).unwrap();
+        assert!(escalation.contains("only the person can"));
+        assert!(escalation.contains("sign-in"));
+        assert!(escalation.contains("new authority"));
+        assert!(!rules.contains("Ask only if delay would cause harm or"));
     }
 }
 

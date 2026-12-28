@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Give a recovered local login a chance before a session changes providers, and read a login
 //! that nobody has read yet before a session goes there.

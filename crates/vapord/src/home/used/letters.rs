@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Three letters for each repository in which missions work. All its worktrees have the same.
 //! Letters that were given once stay, also when the mission is archived or its folder is gone.

@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! A text field that somebody speaks into. [`crate::voice`] listens, and a [`Dictation`] gives
 //! it four keys and puts what it hears into the field.

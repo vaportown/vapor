@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Release versions: `MAJOR.MINOR.PATCH` with an optional pre-release, ordered as
 //! Semantic Versioning orders them. A leading `v` (the tag form) is accepted.

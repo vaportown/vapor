@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! One broker per supervised PTY. Scope the listener to one client lifetime,
 //! one selected source, and the one model the person named. The only
@@ -637,6 +637,7 @@ pub(super) async fn start(
     target: Target,
     policy: SessionPolicy,
 ) -> Result<Running, String> {
+    vapor_providers::connections::allow_subscriptions()?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
         .map_err(|_| START)?;
@@ -655,6 +656,7 @@ pub(super) async fn start(
             profile.launch(&target, address, &token, policy.automation),
         )
     };
+    vapor_providers::connections::allow_subscriptions()?;
     let child = tokio::process::Command::from(cmd)
         .kill_on_drop(true)
         .spawn()

@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! A second model of a terminal, to hold [`VtScreen`] against. It has no parser and is slow:
 //! a control is a value, and rows and characters move one at a time. It knows how wide each
