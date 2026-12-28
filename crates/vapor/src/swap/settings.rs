@@ -88,10 +88,23 @@ pub(super) enum Unread {
 impl Reader {
     pub(crate) fn start(
         config: &RunnerConfig,
+        permissions: Permissions,
+        mission: bool,
+        home: Option<PathBuf>,
+        env: impl Fn(&str) -> Option<String>,
+    ) -> std::io::Result<Self> {
+        Self::start_with_access(config, permissions, mission, home, env, || {
+            vapor_providers::connections::allow_subscriptions().is_ok()
+        })
+    }
+
+    fn start_with_access(
+        config: &RunnerConfig,
         mut permissions: Permissions,
         mission: bool,
         home: Option<PathBuf>,
         env: impl Fn(&str) -> Option<String>,
+        access: impl Fn() -> bool + Send + 'static,
     ) -> std::io::Result<Self> {
         let env_mode = env("VAPOR_APPROVALS");
         let (from_env, mut problems) = ApprovalSettings::resolve(None, env_mode.as_deref());
@@ -110,10 +123,17 @@ impl Reader {
         let retries = config.auto_continue;
         let followup = config.auto_followup;
         let decide = move |mut approvals: ApprovalSettings, saved: &Saved| {
+            // Recheck on the settings thread, including for pending keys.
+            // Keep the session open for its owner after a policy change.
+            let allowed = access();
             let mode = permissions.fixed.unwrap_or(approvals.mode);
-            approvals.mode = Permissions::restrict(ceiling, mode);
+            approvals.mode = if allowed {
+                Permissions::restrict(ceiling, mode)
+            } else {
+                ApprovalMode::Off
+            };
             let auto = approvals.mode == ApprovalMode::Auto;
-            let handoff = mission || saved.continue_turns.unwrap_or(true);
+            let handoff = allowed && (mission || saved.continue_turns.unwrap_or(true));
             let continue_turns = retries && handoff;
             // Once the person has seen the list, only a session opt-out still ties
             // follow-ups to approvals. The mission manager alone asks for more work.
@@ -123,7 +143,7 @@ impl Reader {
                 && approvals.auto_followup
                 && approvals.max_auto_followups > 0
                 && (auto || (limit == ApprovalMode::Auto && saved.confirmed.is_some()));
-            let switch_logins = saved.switch_logins.unwrap_or(true);
+            let switch_logins = allowed && saved.switch_logins.unwrap_or(true);
             SessionSettings {
                 approvals,
                 approve_folder: folder && auto,
@@ -508,6 +528,37 @@ mod tests {
 
     fn now(reader: &Reader) -> SessionSettings {
         reader.request().blocking_recv().unwrap().0
+    }
+
+    // [sessions.by-hand] [usage.actions]
+    #[test]
+    fn a_policy_change_overrides_automatic_actions_in_the_open_session() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let access = Arc::new(AtomicBool::new(true));
+        let check = access.clone();
+        let reader = Reader::start_with_access(
+            &RunnerConfig::new(ProviderKind::Claude, "/work"),
+            Permissions {
+                fixed: Some(ApprovalMode::Auto),
+                no_copy: false,
+            },
+            false,
+            None,
+            |_| None,
+            move || check.load(Ordering::Acquire),
+        )
+        .unwrap();
+        let original = now(&reader);
+        assert!(original.switch_logins && original.continue_turns);
+        access.store(false, Ordering::Release);
+        let blocked = now(&reader);
+        assert_eq!(blocked.approvals.mode, ApprovalMode::Off);
+        assert!(!blocked.approve_folder && !blocked.followup_turns);
+        assert!(!blocked.continue_turns && !blocked.handoff);
+        assert!(!blocked.switch_logins && !blocked.copy_conversation);
+        access.store(true, Ordering::Release);
+        assert_eq!(now(&reader), original);
     }
 
     #[test]

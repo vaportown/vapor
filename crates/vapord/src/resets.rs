@@ -419,6 +419,9 @@ impl DaemonState {
     async fn look_after(&self, id: &AccountId, at_limit: bool, bin: &str) {
         let notes = self.resets();
         let _turn = notes.turn.lock().await;
+        if self.allow_subscriptions().is_err() {
+            return;
+        }
         let Some(row) = self.account(id).await.filter(|row| {
             row.provider == ProviderKind::Claude
                 && crate::trail::local_enrollment(row, self.host_id())
@@ -687,6 +690,7 @@ impl DaemonState {
         bin: &str,
         missed_before: bool,
     ) -> Result<(), Stop> {
+        self.allow_subscriptions().map_err(|_| Stop::Off)?;
         self.reset_browser().ok_or(Stop::Page(Problem::NoBrowser))?;
         let (id, now) = (&row.id, Self::now_secs());
         let claiming = self.claiming(id);
@@ -756,6 +760,7 @@ impl DaemonState {
             let verified_at = report.snapshot.observed_at_secs;
             (login, Some(report.snapshot), Some(verified_at))
         };
+        self.allow_subscriptions().map_err(|_| Stop::Off)?;
         let press = move |visit: &Visit<'_>| visit.claim(&journal, ends, by, verified_at);
         let pressed = self.visit(id, login.org.clone(), within, press).await;
         let pressed_at = Self::now_secs();

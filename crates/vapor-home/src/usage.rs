@@ -1355,7 +1355,7 @@ impl Usage {
             line.marked = cx.focused && self.at == Row::Last;
         }
         if self.step == Some(Step::Add) {
-            lines.extend(picker::setup_help(cx.width));
+            lines.extend(picker::setup_help(home, cx.width));
         }
         lines
     }
@@ -1485,6 +1485,9 @@ impl Usage {
 
 impl Part for Usage {
     fn head(&self, home: &Home, cx: &Cx) -> Option<Head> {
+        if picker::restricted(home) {
+            return None;
+        }
         if self.step == Some(Step::Settings) {
             // There is no button under them, so the heading says how they work.
             let now = Token::new(Tone::Dim, "Changes apply at once").or(10, "");
@@ -1523,6 +1526,9 @@ impl Part for Usage {
     }
 
     fn foot(&self, home: &Home, cx: &Cx) -> Foot {
+        if picker::restricted(home) {
+            return Foot::default();
+        }
         if self.step == Some(Step::Settings) {
             let list = self.list(home);
             let item = list.items.get(self.item(&list.items));
@@ -1560,6 +1566,9 @@ impl Part for Usage {
     }
 
     fn lines(&self, home: &Home, cx: &Cx) -> Vec<Line> {
+        if picker::restricted(home) {
+            return Vec::new();
+        }
         if self.step == Some(Step::Settings) {
             return self.settings(home, cx);
         }
@@ -1677,6 +1686,9 @@ impl Part for Usage {
     }
 
     fn key(&mut self, key: Key, home: &Home, cx: &Cx) -> Did {
+        if picker::restricted(home) {
+            return Did::Pass;
+        }
         if key.ctrl || key.alt {
             return Did::Pass;
         }
@@ -1724,6 +1736,9 @@ impl Part for Usage {
     }
 
     fn tap(&mut self, tap: &Tap, home: &Home, cx: &Cx) -> Did {
+        if picker::restricted(home) {
+            return Did::Pass;
+        }
         let (what, of) = tap.0.split_once(' ').unwrap_or((&tap.0, ""));
         match what {
             "open" => {
@@ -1805,6 +1820,11 @@ impl Part for Usage {
     }
 
     fn changed(&mut self, home: &Home, cx: &Cx) {
+        if picker::restricted(home) {
+            self.close();
+            self.saved = None;
+            return;
+        }
         self.find(home, cx);
         self.saved.take_if(|(was, _)| *was != home.settings);
         // The last login and connection went away, or an earlier daemon answers.
@@ -1816,6 +1836,9 @@ impl Part for Usage {
     }
 
     fn preview_head(&self, key: &str, home: &Home, _cx: &Cx) -> Option<Head> {
+        if picker::restricted(home) {
+            return None;
+        }
         let (title, plan) = match self.in_row(key, home) {
             [] => return None,
             [login] => (head::address(login, Tone::Title), head::plan(login)),
@@ -1830,6 +1853,9 @@ impl Part for Usage {
     }
 
     fn preview(&self, key: &str, home: &Home, cx: &Cx) -> Vec<Line> {
+        if picker::restricted(home) {
+            return Vec::new();
+        }
         let says = |login: &Login| details(login, cx, cx.width.into());
         let mut lines = match self.in_row(key, home) {
             [login] => [says(login), more(login, home, cx)].concat(),

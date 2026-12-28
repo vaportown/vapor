@@ -354,8 +354,10 @@ impl Facts {
         Self {
             rex: home.rex,
             set_up: home.usage.outlook != Outlook::NotSetUp || crate::picker::has_connections(home),
-            has_settings: !home.settings.rows.is_empty(),
-            asks: !home.settings.confirmed && !home.settings.rows.is_empty(),
+            has_settings: !crate::picker::restricted(home) && !home.settings.rows.is_empty(),
+            asks: !crate::picker::restricted(home)
+                && !home.settings.confirmed
+                && !home.settings.rows.is_empty(),
         }
     }
 }
@@ -743,19 +745,22 @@ impl FirstRun {
             short: false,
         };
         let facts = Facts {
-            asks: self.facts.asks,
+            asks: self.facts.asks && !crate::picker::restricted(home),
             ..Facts::of(home)
         };
         let next = self.next(&local, facts);
         match next {
             Next::Rex(rex) => {
-                if !facts.set_up && !local.here.as_ref().is_some_and(|here| here.login) {
+                if !facts.set_up
+                    && !home.choices.connection_policy.managed
+                    && !local.here.as_ref().is_some_and(|here| here.login)
+                {
                     page.lines.extend(crate::picker::add_hint(cx.width));
                     page.gap();
                 }
                 page.rex(rex);
             }
-            Next::Login(here) => page.first_login(here),
+            Next::Login(here) => page.first_login(home, here),
             Next::Service => {
                 page.words(
                     Tone::Text,
@@ -1027,13 +1032,14 @@ impl Page<'_> {
         }
     }
 
-    fn first_login(&mut self, here: &Here) {
+    fn first_login(&mut self, home: &Home, here: &Here) {
         let with = |found: Found| {
             let clients = here.clients.iter().filter(move |(_, f)| *f == found);
             clients.map(|(client, _)| *client).collect::<Vec<_>>()
         };
         // Keep both paths above the client list, even in a short pane.
-        self.lines.extend(crate::picker::setup_help(self.cx.width));
+        self.lines
+            .extend(crate::picker::setup_help(home, self.cx.width));
         self.gap();
         self.words(Tone::Title, "Use a subscription login");
         let (signed_in, signed_out) = (with(Found::SignedIn), with(Found::SignedOut));
@@ -1175,7 +1181,7 @@ impl Part for FirstRun {
     }
 
     fn tap(&mut self, tap: &Tap, home: &Home, cx: &Cx) -> Did {
-        if tap.0 == settings::REVIEW && !self.sent && !home.settings.rows.is_empty() {
+        if tap.0 == settings::REVIEW && !self.sent && Facts::of(home).has_settings {
             self.facts = Facts::of(home);
             self.review = Some(home.settings.confirmed);
             self.closed = false;
@@ -1252,7 +1258,7 @@ impl Part for FirstRun {
             return;
         }
         let facts = Facts {
-            asks: self.facts.asks,
+            asks: self.facts.asks && !crate::picker::restricted(home),
             ..Facts::of(home)
         };
         let action = {

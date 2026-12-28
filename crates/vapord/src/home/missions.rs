@@ -363,6 +363,7 @@ pub(crate) async fn set_shepherd(state: &DaemonState, on: bool) -> Result<(), No
     };
     let daemon = state.clone();
     db(state, move |db, now| {
+        super::connections::unbound(&daemon, &folder).map_err(|no| no.1)?;
         usage::change_activity(&daemon, db, true, || {
             db.enable_default_shepherd(
                 &daemon.host_id().0,
@@ -597,10 +598,15 @@ pub(crate) async fn act(state: &DaemonState, id: String, act: MissionAct) -> Rep
 async fn set(state: &DaemonState, id: String, act: MissionAct) -> Result<(), No> {
     let daemon = state.clone();
     db(state, move |db, now| {
+        let starts = matches!(act, MissionAct::Resume | MissionAct::Reopen);
+        if (starts || act == MissionAct::CheckNow)
+            && let Some(mission) = db.mission_record(&id)?
+        {
+            super::connections::unbound(&daemon, &mission.folder).map_err(|no| no.1)?;
+        }
         if act == MissionAct::CheckNow {
             return check_now(db, &id, now);
         }
-        let starts = matches!(act, MissionAct::Resume | MissionAct::Reopen);
         usage::change_activity(&daemon, db, starts, || {
             db.set_mission(&daemon.host_id().0, &id, act, now)
         })

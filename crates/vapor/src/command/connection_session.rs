@@ -5,8 +5,8 @@
 //! detector, reviewer, prompt retry, or handoff. Only the person talks to the native client.
 
 use super::{Registration, ToDaemon, to_daemon};
-use crate::client::{VaporClient, require_person_context, spawn_session_task};
-use std::io::IsTerminal;
+use crate::client::{VaporClient, spawn_session_task};
+use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 use vapor_proto::connection::{
@@ -30,6 +30,25 @@ pub(super) fn named(args: &[String]) -> bool {
     args.iter()
         .take_while(|a| *a != "--")
         .any(|arg| arg == "--connection" || arg.starts_with("--connection="))
+}
+
+pub(super) fn take_subscription(args: &mut Vec<String>) -> Result<bool, String> {
+    let mut position = None;
+    for (index, word) in args.iter().take_while(|w| *w != "--").enumerate() {
+        if word.starts_with("--subscription=")
+            || word == "--subscription" && position.replace(index).is_some()
+        {
+            return Err("Use --subscription once, without a value.".into());
+        }
+    }
+    let Some(index) = position else {
+        return Ok(false);
+    };
+    if named(args) {
+        return Err("Choose either --subscription or --connection NAME for this session.".into());
+    }
+    args.remove(index);
+    Ok(true)
 }
 
 fn take_name(args: &mut Vec<String>) -> Result<Option<String>, String> {
@@ -77,6 +96,13 @@ fn prompt(provider: ProviderKind, args: &[String]) -> Result<Option<&str>, Strin
     Ok(prompt)
 }
 
+fn require_owner() -> Result<(), String> {
+    if crate::client::in_a_session() || std::env::var_os(crate::client::AUTH_TOKEN_ENV).is_some() {
+        return Err("Start a connection from your personal terminal.".into());
+    }
+    Ok(())
+}
+
 fn directory() -> Result<PathBuf, String> {
     std::env::current_dir().map_err(|e| format!("Vapor couldn't open this folder. {e}"))
 }
@@ -86,12 +112,9 @@ pub(super) fn check_unbound(
     provider: Option<ProviderKind>,
     args: &[String],
 ) -> Result<(), String> {
-    check_folders(
-        &connections::read(home)?.projects,
-        &directory()?,
-        provider,
-        args,
-    )
+    let catalog = connections::read(home)?;
+    catalog.allow_logins()?;
+    check_folders(&catalog.projects, &directory()?, provider, args)
 }
 
 fn check_folders(
@@ -148,19 +171,111 @@ fn check_folders(
     Ok(())
 }
 
+/// Preserve the choice that authorized the start across the daemon await.
+/// A saved conversation or a selection on screen is always explicit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Intent {
+    Explicit,
+    Folder,
+    Admin,
+    Remembered,
+}
+
+fn resolve(
+    catalog: &connections::Catalog,
+    cwd: &Path,
+    client: ProviderKind,
+    id: Option<&str>,
+) -> Result<Option<(Bound, Intent)>, String> {
+    use connections::Decision;
+    let decision = catalog.decide(cwd, client, id)?;
+    let Some(bound) = decision.selected()? else {
+        return Ok(None);
+    };
+    let intent = match decision {
+        _ if id.is_some() => Intent::Explicit,
+        Decision::Folder(_) => Intent::Folder,
+        Decision::Default(_) if catalog.policy.defaults[&client].admin => Intent::Admin,
+        Decision::Default(_) => Intent::Remembered,
+        _ => return Err(CHANGED.into()),
+    };
+    Ok(Some((bound.clone(), intent)))
+}
+
+impl Intent {
+    /// A bare client command can gain a paid destination without the
+    /// person changing their command. Check before sending text to it.
+    fn confirm_prompt(self, bound: &Bound) -> Result<bool, String> {
+        let label = match self {
+            Self::Admin => "Team default",
+            Self::Remembered => "Your default",
+            Self::Explicit | Self::Folder => return Ok(true),
+        };
+        if !std::io::stdin().is_terminal()
+            || !std::io::stdout().is_terminal()
+            || !std::io::stderr().is_terminal()
+        {
+            return Err("Review the default in an interactive terminal.".into());
+        }
+        let c = &bound.connection;
+        eprint!(
+            "{label} · {} · {} · Payer label {}. Charges may apply. Send this prompt? [y/N] ",
+            c.id, c.model, c.payer
+        );
+        std::io::stderr()
+            .flush()
+            .map_err(|_| "Could not show the confirmation.")?;
+        confirmed(std::io::stdin().lock())
+    }
+
+    fn current(self, home: &Path, cwd: &Path, bound: &Bound) -> Result<bool, String> {
+        let conn = &bound.connection;
+        let id = (self == Self::Explicit).then_some(conn.id.as_str());
+        Ok(
+            resolve(&connections::read(home)?, cwd, conn.source.provider(), id)?
+                .is_some_and(|(b, how)| b == *bound && how == self),
+        )
+    }
+}
+
+fn confirmed(mut input: impl BufRead) -> Result<bool, String> {
+    let mut answer = String::new();
+    input
+        .read_line(&mut answer)
+        .map_err(|_| "Confirmation interrupted. The prompt was not sent.")?;
+    Ok(
+        answer.ends_with('\n')
+            && matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes"),
+    )
+}
+
 /// None leaves the usual subscription path untouched.
 pub(super) async fn by_hand(
     provider: ProviderKind,
-    args: &[String],
+    args: &mut Vec<String>,
 ) -> Option<Result<i32, String>> {
+    let subscription = match take_subscription(args) {
+        Ok(flag) => flag,
+        Err(e) => return Some(Err(e)),
+    };
     let mut args = args.to_vec();
     let id = match take_name(&mut args) {
         Err(why) => return Some(Err(why)),
         Ok(id) => id,
     };
-    if !matches!(super::extract_task_flag(&mut args), Ok(None)) {
-        return id
-            .map(|_| Err("A saved session already has a destination. Omit --connection.".into()));
+    // A session already has a destination. A selection must never be silently
+    // dropped, or interpreted as the value of a saved-session argument.
+    let mut options = args.iter().take_while(|s| *s != "--").cloned().collect();
+    match super::extract_task_flag(&mut options) {
+        Err(why) => return Some(Err(why)),
+        Ok(Some(_)) if subscription || id.is_some() => {
+            return Some(Err(
+                "A saved session already has a destination. Omit --connection and --subscription."
+                    .into(),
+            ));
+        }
+        Ok(Some(_)) => return None,
+        Ok(None) => {}
     }
     let Some(home) = vapor_os::paths::local_client_home().filter(|p| p.is_absolute()) else {
         return Some(Err(
@@ -172,13 +287,14 @@ pub(super) async fn by_hand(
         Err(why) => return Some(Err(why)),
     };
     let selected = connections::read(&home).and_then(|catalog| {
-        if id.is_none() && connections::project_id(&catalog.projects, &cwd)?.is_none() {
-            check_folders(&catalog.projects, &cwd, Some(provider), &args)?;
-            return Ok(None);
+        if !subscription && let Some(selected) = resolve(&catalog, &cwd, provider, id.as_deref())? {
+            return Ok(Some(selected));
         }
-        catalog.select(&cwd, provider, id.as_deref())
+        catalog.allow_logins()?;
+        check_folders(&catalog.projects, &cwd, Some(provider), &args)?;
+        Ok(None)
     });
-    let bound = match selected {
+    let (bound, intent) = match selected {
         Ok(Some(bound)) => bound,
         Ok(None) if id.is_none() => return None,
         Ok(None) => return Some(Err(MISSING.into())),
@@ -186,14 +302,20 @@ pub(super) async fn by_hand(
     };
     Some(
         async {
-            require_person_context("Starting a connection")?;
+            require_owner()?;
+            let folder_key = trail::profile_key(&cwd).ok_or("Check the project folder.")?;
             let prompt = prompt(provider, &args)?;
+            if prompt.is_some() && !intent.confirm_prompt(&bound)? {
+                eprintln!("Canceled. The prompt was not sent.");
+                return Ok(0);
+            }
             let client = VaporClient::local_from_env()?;
             Plan {
                 home: &home,
-                folder_key: trail::profile_key(&cwd).ok_or("Check the project folder.")?,
+                folder_key,
                 cwd,
                 bound,
+                intent,
                 task: None,
                 prompt,
                 space: trail::random_conversation_id(),
@@ -211,6 +333,7 @@ struct Plan<'a> {
     cwd: PathBuf,
     folder_key: String,
     bound: Bound,
+    intent: Intent,
     task: Option<&'a str>,
     prompt: Option<&'a str>,
     space: String,
@@ -221,7 +344,7 @@ struct Plan<'a> {
 /// interpret the request as a subscription launch.
 pub(super) async fn from_screen(id: &str) -> Result<i32, String> {
     use vapor_providers::mission_receipts;
-    require_person_context("Opening a connection")?;
+    require_owner()?;
     let home = vapor_os::paths::local_client_home()
         .filter(|h| h.is_absolute())
         .ok_or("Set HOME to an absolute path.")?;
@@ -312,6 +435,7 @@ fn from_record<'a>(home: &'a Path, cwd: PathBuf, task: &'a TaskRecord) -> Result
         home,
         cwd,
         bound,
+        intent: Intent::Explicit,
         task: Some(&task.id),
         folder_key,
         prompt,
@@ -445,9 +569,7 @@ impl Plan<'_> {
         let result = async {
             // The service can restart while acknowledging an opening. Recheck
             // its destination and folder after that await and before spawn.
-            let current = connections::select(self.home, &self.cwd, provider, Some(&conn.id))?
-                .ok_or(CHANGED)?;
-            if self.bound != current
+            if !self.intent.current(self.home, &self.cwd, &self.bound)?
                 || trail::profile_key(&self.cwd).as_ref() != Some(&self.folder_key)
             {
                 return Err(CHANGED.into());
@@ -500,6 +622,113 @@ mod tests {
 
     fn words(items: &[&str]) -> Vec<String> {
         items.iter().copied().map(String::from).collect()
+    }
+
+    // [sessions.by-hand]
+    #[test]
+    fn a_one_time_login_is_explicit_and_cannot_mask_a_paid_selector() {
+        let mut args = words(&["--here", "--subscription", "--model", "example"]);
+        assert!(take_subscription(&mut args).unwrap());
+        assert_eq!(args, words(&["--here", "--model", "example"]));
+        let mut escaped = words(&["--", "--subscription"]);
+        assert!(!take_subscription(&mut escaped).unwrap());
+        assert_eq!(escaped, words(&["--", "--subscription"]));
+        for line in [
+            &["--subscription", "--connection=work"][..],
+            &["--connection", "work", "--subscription"],
+            &["--subscription", "--subscription"],
+            &["--subscription=yes"],
+        ] {
+            assert!(take_subscription(&mut words(line)).is_err());
+        }
+    }
+
+    // [sessions.by-hand]
+    #[test]
+    fn handing_over_an_ordinary_launch_preserves_only_client_arguments() {
+        for prefix in [
+            words(&["--subscription"]),
+            words(&["--here", "--subscription"]),
+        ] {
+            let mut args = prefix;
+            args.extend(words(&["--model", "example", "--", "--subscription"]));
+            super::super::handed_options(&mut args);
+            assert_eq!(
+                &args[args.len() - 4..],
+                words(&["--model", "example", "--", "--subscription"])
+            );
+            assert_eq!(args.iter().filter(|a| *a == "--subscription").count(), 1);
+        }
+    }
+
+    // [sessions.by-hand]
+    #[tokio::test]
+    async fn a_saved_conversation_rejects_an_additional_payer_selector() {
+        for selector in ["--subscription", "--connection=work"] {
+            let mut args = words(&[selector, "--session", "saved"]);
+            let error = by_hand(ProviderKind::Codex, &mut args)
+                .await
+                .unwrap()
+                .unwrap_err();
+            assert!(error.contains("already has a destination"));
+        }
+    }
+
+    // [sessions.by-hand]
+    #[test]
+    fn implicit_paid_prompts_cancel_on_interrupt_or_an_unfinished_answer() {
+        for (answer, yes) in [
+            ("y\n", true),
+            ("yes\n", true),
+            ("Y\r\n", true),
+            ("no\n", false),
+            ("\n", false),
+            ("", false),
+            ("y", false),
+            ("send\n", false),
+        ] {
+            assert_eq!(confirmed(answer.as_bytes()).unwrap(), yes);
+        }
+    }
+
+    // [sessions.by-hand]
+    #[test]
+    fn a_delayed_launch_rechecks_the_original_default_even_when_the_old_id_remains_approved() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path();
+        let add = |name: &str| {
+            let c=serde_json::from_value(json!({"id":name,"source":"codex-api","model":"default","payer":"Team","credential_env":"EXAMPLE_API_KEY"})).unwrap();
+            connections::edit(home, connections::Edit::Add(c))
+                .unwrap()
+                .unwrap()
+        };
+        let first = add("a");
+        let other = add("b");
+        connections::set_default(home, &first).unwrap();
+        let (a, how) = resolve(
+            &connections::read(home).unwrap(),
+            home,
+            ProviderKind::Codex,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(a.selection(), first);
+        assert_eq!(how, Intent::Remembered);
+        connections::set_default(home, &other).unwrap();
+        assert!(!how.current(home, home, &a).unwrap());
+        assert!(Intent::Explicit.current(home, home, &a).unwrap());
+        connections::edit(
+            home,
+            connections::Edit::Bind {
+                id: "a".into(),
+                path: home.into(),
+            },
+        )
+        .unwrap();
+        assert!(Intent::Folder.current(home, home, &a).unwrap());
+        connections::edit(home, connections::Edit::Unbind(home.into())).unwrap();
+        assert!(!Intent::Folder.current(home, home, &a).unwrap());
     }
 
     // [sessions.by-hand]

@@ -16,6 +16,7 @@ impl Screen {
         if !(27..=50).contains(&self.cols)
             || self.rows < 12
             || !self.known
+            || crate::picker::restricted(&self.home)
             || self.help.is_some()
             || self.starting()
             || self.focus == Which::Setup

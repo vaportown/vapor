@@ -106,6 +106,19 @@ impl Action {
         }
     }
 
+    // A delayed tap must not fall through to the action that moved into its place.
+    const fn key(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::View => "view",
+            Self::Set(MissionAct::Pause) => "pause",
+            Self::Set(MissionAct::Resume) => "resume",
+            Self::Set(MissionAct::Reopen) => "reopen",
+            Self::Set(MissionAct::CheckNow) => "check",
+            Self::Set(MissionAct::Archive) => "archive",
+        }
+    }
+
     const fn of(mission: &Mission) -> &'static [Self] {
         match mission.state {
             MissionState::Archived => &[Self::Open, Self::Set(MissionAct::Reopen)],
@@ -136,9 +149,17 @@ impl Action {
         let view = home.views.iter().any(
             |c| matches!(&c.subject,vapor_proto::views::Subject::Mission(id) if id==&mission.id),
         );
+        let restricted = crate::picker::restricted(home);
         Self::of(mission)
             .iter()
             .copied()
+            .filter(move |action| {
+                !restricted
+                    || !matches!(
+                        action,
+                        Self::Set(MissionAct::Resume | MissionAct::Reopen | MissionAct::CheckNow)
+                    )
+            })
             .chain(view.then_some(Self::View))
     }
 
@@ -875,10 +896,10 @@ impl Missions {
         let id = mission.id.as_str();
         let marked = cx.focused && self.at == Row::Mission(id.into());
         let mut rows: Vec<Vec<Piece>> = Vec::new();
-        for (nth, action) in Action::available(mission, home).enumerate() {
+        for action in Action::available(mission, home) {
             let on = marked && action == self.action;
             let tone = if on { Tone::On } else { Tone::Text };
-            let pill = Piece::tap(tone, action.word(), format!("action {nth} {id}"));
+            let pill = Piece::tap(tone, action.word(), format!("action {} {id}", action.key()));
             let taken = |row: &Vec<Piece>| row.iter().map(Piece::width).sum::<usize>();
             match rows.last_mut() {
                 Some(row) if taken(row) + 2 + pill.width() <= width => {
@@ -1106,14 +1127,11 @@ impl Part for Missions {
             }
             ("open", id) => return open_session(id),
             ("action", of) => {
-                let (nth, id) = of.split_once(' ').unwrap_or_default();
+                let (key, id) = of.split_once(' ').unwrap_or_default();
                 let Some(mission) = by_id(home, id) else {
                     return Did::Done;
                 };
-                let action = nth
-                    .parse()
-                    .ok()
-                    .and_then(|i| Action::available(mission, home).nth(i));
+                let action = Action::available(mission, home).find(|action| action.key() == key);
                 return action.map_or(Did::Done, |action| carry_out(id, action));
             }
             _ => {}
