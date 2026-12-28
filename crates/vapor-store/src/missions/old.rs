@@ -164,9 +164,9 @@ impl VaporStore {
         let clear =
             |conn: &SqliteConn| notifications::clear_in(conn, &by_vapor(host, now), IMPORT_WARNING);
         // Files take a while, and nobody else can write to the database during a transaction.
-        let files = match folder.filter(|_| has_old) {
+        let reports = match folder.filter(|_| has_old) {
             Some(folder) => self.read_missions(|conn| reports(conn, host, folder))?,
-            None => BTreeMap::new(),
+            None => Reports::default(),
         };
         self.write_missions(|conn| {
             prepare_imports(conn, now)?;
@@ -176,6 +176,16 @@ impl VaporStore {
                 return Ok(Vec::new());
             }
             move_forum_answers(conn, host, now)?;
+            if folder.is_some() {
+                // Only profiles that imported Forum need to find failed writes at startup.
+                conn.exec_batch(&format!(
+                    "CREATE INDEX IF NOT EXISTS _vapor_failed_reports
+                     ON mission_log(mission_id,seq) WHERE {FAILED_REPORT}"
+                ))?;
+            }
+            for (id, note) in &reports.recovered {
+                append(conn, id, note, now)?;
+            }
             let (mut waiting, mut unread) = (Vec::new(), Vec::new());
             for row in conn.query(
                 "SELECT o.id,o.data,m.status,m.title,i.version,i.brief
@@ -186,7 +196,7 @@ impl VaporStore {
             )? {
                 let id = row.text(0);
                 let (mut version, mut brief) = fingerprint(row.text(1));
-                let files = files.get(id).map_or(&[][..], Vec::as_slice);
+                let files = reports.new.get(id).map_or(&[][..], Vec::as_slice);
                 if row.text(2).is_empty() {
                     let old = match row.json::<Ledger>(1) {
                         Ok(old) if old.mission.id == id => old,
@@ -441,18 +451,11 @@ fn release_unclaimed(conn: &SqliteConn, host: &str, id: &str, run: &str) -> Resu
 fn move_later_results(
     conn: &SqliteConn,
     id: &str,
-    files: &[String],
+    files: &[NewEntry],
     now: Secs,
 ) -> Result<(), String> {
     for file in files {
-        let report = NewEntry {
-            author: Author::Vapor,
-            kind: EntryKind::Note,
-            text: file.clone(),
-            session: None,
-            key: None,
-        };
-        append(conn, id, &report, now)?;
+        append(conn, id, file, now)?;
     }
     for run in conn.query_cached(
         "SELECT id,started,json_extract(checkpoint,'$.result') FROM mission_runs
@@ -497,7 +500,7 @@ fn move_one(
     conn: &SqliteConn,
     host: &str,
     old: &Old,
-    files: &[String],
+    files: &[NewEntry],
     now: Secs,
 ) -> Result<Option<String>, String> {
     let (id, brief) = (old.id.as_str(), &old.brief);
@@ -604,7 +607,7 @@ fn move_one(
     };
     let vapor = |text, at| write(Author::Vapor, EntryKind::Note, text, None, None, at);
     for file in files {
-        vapor(file.clone(), created)?;
+        append(conn, id, file, created)?;
     }
     let text = brief.instructions.clone();
     write(Author::Person, EntryKind::Brief, text, None, None, created)?;
@@ -952,16 +955,168 @@ fn review(
     mission_review(conn, host, key, title, body, now, None)
 }
 
-/// Writes each Forum thread that a result names to a file. Returns the log lines that link
-/// the files, for each pass whose result isn't here yet.
-fn reports(
+#[derive(Default)]
+struct Reports {
+    new: BTreeMap<String, Vec<NewEntry>>,
+    recovered: Vec<(String, NewEntry)>,
+}
+
+const FAILED_REPORT: &str = "author='vapor' AND kind='note' AND session_id IS NULL AND (
+    request_id GLOB 'forum-export/*' OR
+    (request_id IS NULL AND text GLOB 'What it wrote in Vapor Forum, *, couldn''t be saved: *'))";
+
+/// A saved link names either the original file or a numbered copy. Compare
+/// only the last component. The title and the directory can also contain IDs.
+fn saved_thread(text: &str) -> Option<&str> {
+    let (_, path) = text
+        .strip_prefix("What it wrote in Vapor Forum: [")?
+        .strip_suffix(".md)")?
+        .split_once("](")?;
+    let (_, file) = path.rsplit_once(['/', '\\'])?;
+    let Some((thread, copy)) = file.split_once('.') else {
+        return Some(file);
+    };
+    (!copy.is_empty() && copy.bytes().all(|b| b.is_ascii_digit())).then_some(thread)
+}
+
+/// Older failures named only the title. An import wrote one note per distinct thread,
+/// in checkpoint order, before logging the results. Reconstruct that order only when
+/// the whole batch agrees with the saved links. Titles can change or repeat.
+fn earlier_reports(
     conn: &SqliteConn,
     host: &str,
-    folder: &Path,
-) -> Result<BTreeMap<String, Vec<String>>, String> {
-    let (mut lines, mut seen) = (BTreeMap::<_, Vec<_>>::new(), BTreeSet::new());
+    id: &str,
+) -> Result<BTreeMap<u64, String>, String> {
+    let rows = conn.query_cached(
+        "SELECT l.seq,l.text,r.checkpoint FROM mission_log l
+         LEFT JOIN mission_runs r ON r.id=l.session_id AND r.mission_id=l.mission_id AND r.host=?2
+         WHERE l.mission_id=?1 AND (
+             (l.author='vapor' AND l.kind='note' AND l.session_id IS NULL
+              AND l.request_id IS NULL AND l.text GLOB 'What it wrote in Vapor Forum[,:]*')
+             OR (l.kind IN ('result','problem') AND r.checkpoint IS NOT NULL))
+         ORDER BY l.seq",
+        &[id.into(), host.into()],
+    )?;
+    let mut failed = BTreeMap::new();
+    let mut rest = rows.as_slice();
+    while !rest.is_empty() {
+        let (notes, tail) = rest.split_at(rest.iter().take_while(|r| r.text(2).is_empty()).count());
+        let (runs, tail) = tail.split_at(tail.iter().take_while(|r| !r.text(2).is_empty()).count());
+        rest = tail;
+        let mut seen = BTreeSet::new();
+        let ids: Vec<_> = runs
+            .iter()
+            .flat_map(|r| threads(r.text(2)))
+            .filter(|thread| seen.insert(*thread))
+            .collect();
+        if notes.len() != ids.len()
+            || notes.iter().zip(&ids).any(|(note, thread)| {
+                let text = note.text(1);
+                text.starts_with("What it wrote in Vapor Forum:")
+                    && saved_thread(text) != Some(*thread)
+            })
+        {
+            continue;
+        }
+        for (note, thread) in notes.iter().zip(ids) {
+            if note.text(1).starts_with("What it wrote in Vapor Forum,") {
+                failed.insert(note.get_u64(0), thread.to_owned());
+            }
+        }
+    }
+    Ok(failed)
+}
+
+/// Only accept an ID from this mission's saved pass on this host.
+fn keyed_thread(
+    conn: &SqliteConn,
+    host: &str,
+    id: &str,
+    key: &str,
+) -> Result<Option<String>, String> {
+    let Some((thread, run)) = key
+        .strip_prefix("forum-export/")
+        .and_then(|k| k.split_once('/'))
+    else {
+        return Ok(None);
+    };
+    let checkpoint = conn.query_cached(
+        "SELECT r.checkpoint FROM mission_runs r
+         JOIN mission_log l ON l.mission_id=r.mission_id AND l.session_id=r.id
+         WHERE r.id=?1 AND r.mission_id=?2 AND r.host=?3 AND l.kind IN ('result','problem')",
+        &[run.into(), id.into(), host.into()],
+    )?;
+    Ok(checkpoint
+        .iter()
+        .any(|r| threads(r.text(0)).any(|t| t == thread))
+        .then(|| thread.to_owned()))
+}
+
+/// A failed write doesn't prevent the result itself from reaching the log.
+/// The recovery note closes that failure in the same transaction as its link.
+fn retries(conn: &SqliteConn, host: &str) -> Result<BTreeMap<(String, String), u64>, String> {
+    let mut retry = BTreeMap::new();
+    let rows = conn.query(
+        &format!(
+            "SELECT f.mission_id,f.seq,f.request_id FROM mission_log f
+             JOIN mission_records m ON m.id=f.mission_id
+             WHERE m.host=?1 AND {FAILED_REPORT} AND NOT EXISTS (
+                 SELECT 1 FROM mission_log saved WHERE saved.mission_id=f.mission_id
+                 AND saved.request_id='forum-recovered/'||f.seq)
+             ORDER BY f.mission_id,f.seq"
+        ),
+        &[host.into()],
+    )?;
+    for failures in rows.chunk_by(|a, b| a.text(0) == b.text(0)) {
+        let id = failures[0].text(0);
+        let mut earlier = if failures.iter().any(|row| row.text(2).is_empty()) {
+            earlier_reports(conn, host, id)?
+        } else {
+            BTreeMap::new()
+        };
+        // An older binary can save the report after a rollback without naming
+        // the failure it resolved. A later save closes all earlier attempts,
+        // even if the person has since removed that file.
+        let mut saved = BTreeMap::new();
+        for link in conn.query_cached(
+            "SELECT seq,text FROM mission_log WHERE mission_id=?1 AND seq>?2
+             AND author='vapor' AND kind='note' AND session_id IS NULL
+             AND text GLOB 'What it wrote in Vapor Forum: *' ORDER BY seq",
+            &[id.into(), failures[0].get_u64(1).into()],
+        )? {
+            if let Some(thread) = saved_thread(link.text(1)) {
+                saved.insert(thread.to_owned(), link.get_u64(0));
+            }
+        }
+        for row in failures {
+            let seq = row.get_u64(1);
+            let thread = if row.text(2).is_empty() {
+                earlier.remove(&seq)
+            } else {
+                keyed_thread(conn, host, id, row.text(2))?
+            };
+            if let Some(thread) = thread
+                && saved.get(&thread).is_none_or(|&at| at < seq)
+            {
+                retry.insert((id.to_owned(), thread), seq);
+            }
+        }
+    }
+    Ok(retry)
+}
+
+fn reports(conn: &SqliteConn, host: &str, folder: &Path) -> Result<Reports, String> {
+    let mut reports = Reports::default();
+    let mut seen = BTreeSet::new();
+    for ((id, thread), seq) in retries(conn, host)? {
+        if let Some(Report::Saved(text)) = report(conn, &folder.join(safe(&id)), &thread)? {
+            let note = report_note(text, Some(format!("forum-recovered/{seq}")));
+            reports.recovered.push((id.clone(), note));
+        }
+        seen.insert((id, thread));
+    }
     for run in conn.query(
-        "SELECT mission_id,checkpoint FROM mission_runs r WHERE host=?1 AND checkpoint IS NOT NULL
+        "SELECT mission_id,checkpoint,id FROM mission_runs r WHERE host=?1 AND checkpoint IS NOT NULL
            AND r.id NOT IN (SELECT session_id FROM mission_log
                WHERE kind IN ('result','problem') AND session_id IS NOT NULL)
          ORDER BY started,rowid",
@@ -972,11 +1127,28 @@ fn reports(
             if seen.insert((mission.clone(), thread.to_owned()))
                 && let Some(line) = report(conn, &folder.join(safe(&mission)), thread)?
             {
-                lines.entry(mission.clone()).or_default().push(line);
+                let note = match line {
+                    Report::Saved(text) => report_note(text, None),
+                    Report::Failed(text) => {
+                        report_note(text, Some(format!("forum-export/{thread}/{}", run.text(2))))
+                    }
+                };
+                reports.new.entry(mission.clone()).or_default().push(note);
             }
         }
     }
-    Ok(lines)
+    Ok(reports)
+}
+
+fn report_note(mut text: String, key: Option<String>) -> NewEntry {
+    text.truncate(text.floor_char_boundary(MAX_TEXT));
+    NewEntry {
+        author: Author::Vapor,
+        kind: EntryKind::Note,
+        text,
+        session: None,
+        key,
+    }
 }
 
 /// The Forum threads that a text names, such as `thr-1766448000000-0000-0123456789abcdef`.
@@ -988,7 +1160,12 @@ fn threads(text: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-fn report(conn: &SqliteConn, folder: &Path, thread: &str) -> Result<Option<String>, String> {
+enum Report {
+    Saved(String),
+    Failed(String),
+}
+
+fn report(conn: &SqliteConn, folder: &Path, thread: &str) -> Result<Option<Report>, String> {
     use std::io::{Read, Write};
 
     let title = "SELECT title FROM plugin_forum__threads WHERE id=?1";
@@ -1034,11 +1211,13 @@ fn report(conn: &SqliteConn, folder: &Path, thread: &str) -> Result<Option<Strin
         }
     });
     Ok(Some(match saved {
-        Ok(()) => format!(
+        Ok(()) => Report::Saved(format!(
             "What it wrote in Vapor Forum: [{title}]({})",
             path.display()
-        ),
-        Err(e) => format!("What it wrote in Vapor Forum, {title}, couldn't be saved: {e}"),
+        )),
+        Err(e) => Report::Failed(format!(
+            "What it wrote in Vapor Forum, {title}, couldn't be saved: {e}"
+        )),
     }))
 }
 
