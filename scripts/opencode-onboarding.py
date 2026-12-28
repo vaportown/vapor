@@ -229,7 +229,8 @@ def replay(vapor, opencode, home, unit):
     state = json.loads(agent("status", "--json").stdout)
     require(state["installed"] and state["suggested"] == before["suggested"]
             and all(set(item) == {"id", "name"} for item in state["suggested"])
-            and len({item["id"] for item in state["suggested"]}) == len(state["suggested"]) == 11
+            and len({item["id"] for item in state["suggested"]}) == len(state["suggested"]) == 10
+            and all(item["id"] != "deepseek/deepseek-v4.1-flash-1214" for item in state["suggested"])
             and {"id": "meta/muse-glimmer-1.5", "name": "Muse Glimmer 1.5"} in state["suggested"],
             "Unexpected suggested models")
     both_sources(agent("status").stdout)
@@ -243,6 +244,7 @@ def replay(vapor, opencode, home, unit):
         require(b"vapor opencode --model ID" in agent(*flags, status=2).stderr,
                 "A retired option did not explain how to pin a model")
     check("--model", "example/model", status=1)
+    check("--model", "deepseek/deepseek-v4.1-flash-1214", status=2)
     check("budget", "1.999", status=2)
     check("credits", status=1)
     play([(b"weekly usd", b"oops\r"), (b"weekly usd", b"8.50\r"),
@@ -365,12 +367,12 @@ def replay(vapor, opencode, home, unit):
                     "command::opencode::broker::tests::standalone_openrouter"]
             interact(args, paid, home, width, [
                 (b"vapor opencode --model", b""), (b"mistralai/mistral-5-flash", b""),
-                (b"read-only tools", b""), (b"2 steps", b""),
+                (b"edits, commands, and web access", b""), (b"24 model steps", b""),
                 (b"start in this folder", b"\r"),
-                (b"choose a number", b"2\r"), (b"from the list", b""),
-                (b"choose a number", b"1\r"), (b"start in this folder", b"\r"),
+                (b"number or search", b"missing-model\r"), (b"no matches", b""),
+                (b"number or search", b"mistralai/mistral-5-flash\r"), (b"start in this folder", b"\r"),
                 (b"openrouter choice", b"c\r"), (b"openrouter choice", b"c\r"),
-                (b"openrouter choice", b"m\r"), (b"choose a number", b"1\r"),
+                (b"openrouter choice", b"m\r"), (b"number or search", b"1\r"),
                 (b"charges can exceed", b""), (b"providers can also bill", b""),
                 (b"start in this folder", b"y\r"),
                 (b"openrouter", b"show folder"), (b"folder", b"\r"),

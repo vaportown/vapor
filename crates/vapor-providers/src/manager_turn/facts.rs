@@ -242,8 +242,9 @@ impl Facts<'_> {
             .map(|e| json!(e))
             .collect();
         efforts.push(Value::Null);
-        let acts = [
-            object(&[
+        let mut acts = Vec::new();
+        if !families.is_empty() {
+            acts.push(object(&[
                 ("do", it("start")),
                 ("client", one_of(clients.iter().map(word).collect())),
                 ("model", one_of(families.iter().map(word).collect())),
@@ -252,7 +253,9 @@ impl Facts<'_> {
                     json!({"type": ["string", "null"], "enum": efforts}).to_string(),
                 ),
                 ("brief", text.clone()),
-            ]),
+            ]));
+        }
+        acts.extend([
             object(&[
                 ("do", it("tell")),
                 ("session", text.clone()),
@@ -271,7 +274,7 @@ impl Facts<'_> {
                 ("mission", text.clone()),
                 ("text", text.clone()),
             ]),
-        ];
+        ]);
         object(&[
             ("status", text.clone()),
             ("next_check", text),
@@ -410,9 +413,13 @@ impl Facts<'_> {
                 "The folder isn't under git, so Vapor lets one worker at a time work in it."
             }
         };
-        let worker = self.families()[0];
-        let client = word(&worker.client());
-        let model = word(&worker);
+        let start = match self.families().first() {
+            Some(worker) => format!(
+                r#"{{"do": "start", "client": "{}", "model": "{}", "effort": null, "brief": "…"}} starts a worker. `effort` can be null."#,
+                word(&worker.client()), word(worker),
+            ),
+            None => "No model on this mission's list can start a worker. Ask the person to change the model list.".into(),
+        };
         let (tools, rest) = if self.reads() {
             let rest = "Read one there when it is cut off here.";
             (
@@ -471,7 +478,7 @@ Your answer is one JSON object and nothing else:
 - `done` is true when the brief is met and you checked it. {done_line}
 - `actions` happen in this order. Leave the list empty when nothing has to change.
 
-{{"do": "start", "client": "{client}", "model": "{model}", "effort": null, "brief": "…"}} starts a worker. `effort` can be null.
+{start}
 {{"do": "tell", "session": "w2", "text": "…"}} tells a worker something. It keeps its conversation, also after it ended.
 {{"do": "stop", "session": "w1"}} closes a worker.
 {{"do": "ask", "key": "release", "question": "…", "choices": ["Yes", "No"]}} asks the person. The same key changes a question that is open. `choices` is empty or has 2 to 8.

@@ -79,12 +79,17 @@ pub(super) async fn select(pin: Option<&str>) -> Result<Option<Device>, String> 
     // Bound discovery only. Do not time the person's choice or
     // loading the model. Never probe every model just to list it.
     const DISCOVERY: Duration = Duration::from_secs(10);
+    // A retired pin needs an explicit replacement even if only one model remains.
+    let replace = pin.is_some_and(vapor_core::choice::deepseek_flash);
+    let pin = pin.filter(|_| !replace);
     loop {
         let models = timeout(DISCOVERY, list()).await.map_err(|_| SLOW)??;
         let ids = models.iter().map(|m| m.id.clone()).collect::<Vec<_>>();
         let id = if let Some(id) = pin {
             id
-        } else if let [id] = ids.as_slice() {
+        } else if let [id] = ids.as_slice()
+            && !replace
+        {
             id
         } else {
             eprintln!("Ollama · installed on this computer");
@@ -133,6 +138,7 @@ fn installed(value: &Value) -> Result<Vec<Installed>, &'static str> {
         .ok_or(MISSING)?
         .iter()
         .filter_map(Installed::parse)
+        .filter(|model| !vapor_core::choice::deepseek_flash(&model.id))
         .collect();
     models.sort_by(|a, b| a.id.cmp(&b.id));
     if models.is_empty() || models.windows(2).any(|w| w[0].id == w[1].id) {
@@ -147,6 +153,17 @@ fn installed(value: &Value) -> Result<Vec<Installed>, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // [prompt.models]
+    #[test]
+    fn deepseek_flash_is_unavailable_in_the_installed_list() {
+        let model = |name: &str| json!({"name":name,"size":5,"digest":"a".repeat(64)});
+        let names =
+            json!({"models":[model("vendor/deepseek-v4.1-flash:q4"), model("other:latest")]});
+        let list = installed(&names).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, "other:latest");
+    }
+
     #[test]
     fn glimmer_is_suggested_without_automatic_edits_or_ambiguous_tags() {
         let name = "muse-glimmer-1.5:30b";

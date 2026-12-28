@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! One broker per supervised PTY. Scope the listener to one client lifetime,
-//! one selected source, and the one model the person named. The only
+//! one selected source, and the models the person approved. The only
 //! upstream credential stays in this process.
 
 use super::{
@@ -57,6 +57,7 @@ pub(super) struct Cloud {
     pub login: Login,
     pub catalog: Catalog,
     pub model: String,
+    pub switches: Vec<String>,
     pub zdr: bool,
 }
 
@@ -82,14 +83,15 @@ impl Target {
 
     fn discovery(&self, method: &Method, path: &str) -> Option<Value> {
         match self {
-            Self::Cloud(_)
+            Self::Cloud(cloud)
                 if *method == Method::GET
                     && matches!(
                         path,
                         "/api/v1/models/user?output_modalities=all" | "/api/v1/models/user"
                     ) =>
             {
-                Some(json!({"data":[{"id":self.model()}]}))
+                let data: Vec<_> = cloud.offers().map(|offer| json!({"id":offer.id})).collect();
+                Some(json!({"data": data}))
             }
             Self::Local(device) if *method == Method::GET && path == "/api/tags" => {
                 Some(device.tags())
@@ -129,6 +131,12 @@ struct Debit {
 }
 
 impl Cloud {
+    pub(super) fn offers(&self) -> impl Iterator<Item = &Offer> {
+        std::iter::once(&self.model)
+            .chain(&self.switches)
+            .filter_map(|id| self.catalog.get(id))
+    }
+
     /// Settle a prior interrupted generation if OpenRouter already has a final
     /// receipt for it, so one dropped stream does not wedge the live session.
     async fn reconcile(&self) -> Result<(), &'static str> {
@@ -163,7 +171,7 @@ impl Cloud {
         Ok(())
     }
 
-    async fn reserve(&self) -> Result<Debit, &'static str> {
+    async fn reserve(&self, model: &str) -> Result<Debit, &'static str> {
         let exclusive = self.wallet.exclusive()?;
         self.reconcile().await?;
         ready(&self.wallet.read()?, self.login.id())?;
@@ -173,7 +181,7 @@ impl Cloud {
             self.router.catalog(&self.login, self.zdr)
         )?;
         let eligible = current.within_selection(&self.catalog);
-        if eligible.get(&self.model).is_none() {
+        if eligible.get(model).is_none() {
             return Err(
                 "The model selection or prices changed. Start OpenCode again to review them.",
             );
@@ -181,7 +189,7 @@ impl Cloud {
         self.wallet.update(|ledger| {
             ready(ledger, self.login.id())?;
             let funds = available(ledger, usage, balance);
-            let offer = eligible.affordable(&self.model, funds).ok_or(EXHAUSTED)?;
+            let offer = eligible.affordable(model, funds).ok_or(EXHAUSTED)?;
             let number = ledger.reserve(
                 self.login.id(),
                 &offer.id,
@@ -294,7 +302,7 @@ async fn relay(
     let mut stream = Stream::default();
     let mut stopped = None;
     let interrupted = if debit.is_some() { PENDING } else { LOCAL };
-    let model = session.target.model();
+    let model = debit.map_or_else(|| session.target.model(), |d| d.offer.id.as_str());
     let review = session.target.review();
     let automation = session.policy.automation;
     let cloud = match &session.target {
@@ -469,6 +477,8 @@ struct Session {
     last_paid: Mutex<Option<[u8; 32]>>,
     /// Whether the model is at work.
     works: watch::Sender<bool>,
+    /// The model of the last request accepted by the provider.
+    selected: watch::Sender<String>,
     /// The person's first request.
     asked: watch::Sender<Option<String>>,
 }
@@ -498,7 +508,14 @@ impl Session {
             .map_err(|_| INVALID)?;
         let raw: Value = serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
         let review = self.target.review();
-        let model = self.target.model();
+        let model = match &self.target {
+            Target::Cloud(cloud) => cloud
+                .offers()
+                .find(|offer| raw["model"] == offer.id)
+                .map(|offer| offer.id.as_str())
+                .ok_or(INVALID)?,
+            Target::Local(_) => self.target.model(),
+        };
         let prompt = Prompt::parse(raw, model, review)?;
         self.asked.send_if_modified(|asked| {
             let first = asked.is_none();
@@ -510,7 +527,7 @@ impl Session {
         let turn = Turn::begin(&self.works);
         let (upstream, debit) = match &self.target {
             Target::Cloud(cloud) => {
-                let d = cloud.reserve().await?;
+                let d = cloud.reserve(model).await?;
                 let mut body = prompt.body(model, Some(&d.offer));
                 let hash = digest(
                     &SHA256,
@@ -568,6 +585,13 @@ impl Session {
         {
             return Err(if debit.is_some() { PENDING } else { LOCAL });
         }
+        self.selected.send_if_modified(|last| {
+            if last == model {
+                return false;
+            }
+            model.clone_into(last);
+            true
+        });
         Ok(stream(upstream.into_body(), self.clone(), debit, turn))
     }
 
@@ -613,8 +637,8 @@ impl Running {
             }
         }
     }
-    pub(super) fn model(&self) -> &str {
-        self.session.target.model()
+    pub(super) fn is_local(&self) -> bool {
+        matches!(&self.session.target, Target::Local(_))
     }
 
     pub(super) fn policy(&self) -> SessionPolicy {
@@ -624,6 +648,10 @@ impl Running {
     /// Follows whether the model is at work.
     pub(super) fn works(&self) -> watch::Receiver<bool> {
         self.session.works.subscribe()
+    }
+
+    pub(super) fn selections(&self) -> watch::Receiver<String> {
+        self.session.selected.subscribe()
     }
 
     /// Gives the person's first request, once they sent it.
@@ -646,6 +674,13 @@ pub(super) async fn start(
     let (forms, cmd) = if let Some(conversation) = &profile.conversation {
         let make = || profile.configured(&target, address, &token, policy.automation);
         let server = forms::Server::start(make(), &conversation.id).await?;
+        if conversation.resumed {
+            let provider = match target {
+                Target::Cloud(_) => "openrouter",
+                Target::Local(_) => "ollama",
+            };
+            server.endpoint().resume(provider, target.model()).await?;
+        }
         let mut tui = make();
         server.connect(&mut tui);
         profile.add_tui_args(&mut tui, policy.automation);
@@ -668,6 +703,7 @@ pub(super) async fn start(
         .ok_or(START)?;
     let client = Client::new(pid, &token, address)?;
     let session = Arc::new(Session {
+        selected: watch::Sender::new(target.model().into()),
         target,
         client,
         policy,

@@ -16,11 +16,13 @@ In **Search OpenRouter**, type part of a model name or ID. Use ↑ and ↓ to mo
 
 Press Enter at the work prompt to send it. Open the session's pane to review the model, price ceiling, and folder before confirming the start.
 
-To return to an OpenCode conversation, open the row under the sessions on the Vapor screen that counts the closed ones. Select the session and press Enter. Vapor uses OpenCode’s saved session ID to continue without sending the original request again. If an older session has no saved ID, review the request and choice in the prompt. Press Enter again only if you want to start it over.
+Open the session in Vapor to read **Latest** and **History**. Vapor reads the saved requests and completed answers from the active OpenCode profile on this computer. The preview shortens the latest answer locally. An interrupted or failed turn shows its status and leaves the previous answer labeled separately. Opening the session sends nothing to a model.
+
+To return to an OpenCode conversation, open the row under the sessions on the Vapor screen that counts the closed ones. Select the session and press Enter. Vapor uses OpenCode’s saved session ID to continue without sending the original request again. If the conversation used DeepSeek Flash, choose another model from the same source to continue. If an older session has no saved ID, review the request and choice in the prompt. Press Enter again only if you want to start it over.
 
 ## Use a local model
 
-Run `vapor opencode --local` to use Ollama without an OpenRouter login. If you have one model installed, Vapor selects it. With several models, enter a number or type part of a name to filter the list. Press Enter on an empty line to cancel.
+Run `vapor opencode --local` to use Ollama without an OpenRouter login. Vapor selects the model for a new session if only one installed model qualifies. With several models, enter a number or type part of a name to filter the list. Press Enter on an empty line to cancel.
 
 To skip the list, replace `ID` in `vapor opencode --local ID` with an installed model ID. Check the model and folder before confirming.
 
@@ -53,9 +55,13 @@ vapor opencode models --all
 
 In Search OpenRouter or at the command line, type `effort:high` to find eligible models that list high effort. Search for `persistent` to find models that advertise it separately. The labels describe [OpenRouter capabilities](https://openrouter.ai/docs/guides/best-practices/reasoning-tokens). Searching leaves [OpenCode variants](https://opencode.ai/docs/models/#variants) and requests unchanged. Even with `--all`, Vapor omits models when it can’t bound the cost of a request.
 
-Without arguments, `vapor opencode models` lists suggested daily drivers (DeepSeek V4.1 Flash, GLM 5.3 Flash, Mistral 5 Flash, Qwen4 35B A3B, and Muse Glimmer 1.5) and frontier options (Kimi K3, GLM 5.4, MiMo V2.6 Pro, Inkling, MiniMax M3, and Kimi K3.1 Pro). Searching with a query or flags filters by ZDR, active OpenRouter programming traffic or ZDR host count, `aicharts.io` coding benchmarks, and a $5/$15 per million input/output cap. Override defaults with `--max-price USD|off` (output cap per million tokens), `--min-bench N`, `--open-weight`, `--no-zdr`, or `--all`.
+Without arguments, `vapor opencode models` lists suggested daily drivers (GLM 5.3 Flash, Mistral 5 Flash, Qwen4 35B A3B, and Muse Glimmer 1.5) and frontier options (Kimi K3, GLM 5.4, MiMo V2.6 Pro, Inkling, MiniMax M3, and Kimi K3.1 Pro). Searching with a query or flags filters by ZDR, active OpenRouter programming traffic or ZDR host count, `aicharts.io` coding benchmarks, and a $5/$15 per million input/output cap. Override defaults with `--max-price USD|off` (output cap per million tokens), `--min-bench N`, `--open-weight`, `--no-zdr`, or `--all`.
 
 Use `vapor opencode --model ID` (add `--no-zdr` for models without a ZDR host) with an ID from the list. Muse Glimmer 1.5 and models outside the suggested list ask for approval in OpenCode unless you pass `--auto`. Other suggested models default to `--auto`. Review the model, price, ZDR policy, and folder before confirming. A hold reserves room for one request, and the final charge can exceed the hold.
+
+At **Start in this folder?**, type `y` to use one model. When other suggested models fit the available balance, allowance, and session settings, type `m` to review their rates and holds. Confirm the list to switch between those models with `/models` in OpenCode. Press Enter without confirming to cancel the start.
+
+Each request uses the selected model’s limits and hold. If its price rises or its approved route disappears, start OpenCode again to review the choices. Reopening a session asks you to confirm the start again.
 
 ## Disconnect OpenRouter or revoke a key
 

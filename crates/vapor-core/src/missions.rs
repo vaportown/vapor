@@ -863,7 +863,7 @@ pub fn model_for(allowed: &[Family], default: Option<Family>) -> Family {
 /// Both the manager's instructions and the check on its answer use this rule.
 pub fn may_hire(allowed: &[Family], usual: Family, model: Family) -> bool {
     if model.client() == Client::OpenCode {
-        return allowed.contains(&model);
+        return model != Family::DeepSeek && allowed.contains(&model);
     }
     if !allowed.is_empty() && !allowed.contains(&model) {
         return false;
@@ -900,6 +900,10 @@ pub fn available_worker(
     rows: &[ModelRow],
     allowed: &[Family],
 ) -> Started {
+    // Reject a retired request at launch instead of assigning its work to another login.
+    if wanted.family == Family::DeepSeek {
+        return wanted.clone();
+    }
     let candidates = rows.iter().flat_map(|row| &row.models).filter_map(|model| {
         let family = model.family;
         if model.room != vapor_proto::home::Room::Ready
@@ -2041,6 +2045,16 @@ impl<'a> Work<'a> {
             }
             return;
         }
+        let model = model_for(&mission.models, Some(self.view.seen.usual));
+        if model == Family::DeepSeek {
+            self.line(
+                Author::Vapor,
+                EntryKind::Problem,
+                "DeepSeek Flash is unavailable. Choose another model for this schedule.".into(),
+                None,
+            );
+            return;
+        }
         for i in 0..self.step.manager.workers.len() {
             let worker = &self.step.manager.workers[i];
             if !worker.scheduled || worker.ended() {
@@ -2053,7 +2067,6 @@ impl<'a> Work<'a> {
             }
             self.end(i, Why::MadeRoom);
         }
-        let model = model_for(&mission.models, Some(self.view.seen.usual));
         let name = self.hire(model, mission.effort, &mission.brief, true);
         let effort = mission
             .effort

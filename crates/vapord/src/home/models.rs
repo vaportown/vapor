@@ -1047,7 +1047,16 @@ async fn paid_models_are_choices_for_one_prompt_even_when_they_are_the_only_row(
     std::fs::write(own.join("allowance.json"), r#"{"connection":{}}"#).unwrap();
     let mut rows = read(&state);
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].models.len(), 5);
+    let choices_here = [
+        Family::Kimi,
+        Family::Glm,
+        Family::Mistral,
+        Family::OpenRouter,
+    ];
+    assert_eq!(rows[0].models.len(), choices_here.len());
+    for family in choices_here {
+        assert!(rows[0].models.iter().any(|model| model.family == family));
+    }
     let opus = Target::Model(Family::Opus);
     assert_eq!(choices(&state).default.target, opus);
 
@@ -1137,7 +1146,6 @@ fn the_opencode_row_names_the_reviewed_release_and_says_who_pays() {
         Family::Mistral,
         Family::Local,
         Family::Kimi,
-        Family::DeepSeek,
         Family::Glm,
         Family::OpenRouter,
     ];
@@ -1160,7 +1168,6 @@ fn the_opencode_row_names_the_reviewed_release_and_says_who_pays() {
     );
     for (family, id) in [
         (Family::Kimi, "moonshotai/kimi-k3"),
-        (Family::DeepSeek, "deepseek/deepseek-v4.1-flash-1214"),
         (Family::Glm, "z-ai/glm-5.4"),
         (Family::Mistral, "mistralai/mistral-5-flash"),
     ] {

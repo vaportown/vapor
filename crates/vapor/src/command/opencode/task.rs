@@ -92,10 +92,7 @@ pub(super) async fn run(id: &str) -> Result<i32, String> {
         Ok(action) => personal(action, Some(conversation), saved_options).await,
         Err(why) => Err(why),
     };
-    if let Ok(Some(running)) = &started {
-        reports.launched(Some(native), running.model(), running.policy());
-    }
-    let result = run_client(started, prompted, &reports, client).await;
+    let result = run_client(started, prompted, &reports, client, native).await;
     reports.ended(&result, sender).await;
     result
 }
@@ -108,28 +105,17 @@ pub(super) async fn by_hand(action: Action) -> Result<i32, String> {
     let folder = std::env::current_dir().map_err(|e| e.to_string())?;
     let conversation = Conversation {
         id: new_conversation(),
+        resumed: false,
+        mission: false,
         prompt: None,
     };
     let native = conversation.id.clone();
     let Some(running) = personal(action, Some(conversation), None).await? else {
         return Ok(0);
     };
-    let (asked, model, policy) = (
-        running.asked(),
-        running.model().to_owned(),
-        running.policy(),
-    );
     let folder = folder.to_string_lossy().into_owned();
     let (reports, sender) = Reports::new(None, &home, folder, client.clone());
-    reports.launched(None, &model, policy);
-    let result = {
-        let runs = run_client(Ok(Some(running)), false, &reports, client);
-        tokio::pin!(runs);
-        tokio::select! {
-            result = &mut runs => result,
-            () = reports.begun(asked, native, &model, policy) => runs.await,
-        }
-    };
+    let result = run_client(Ok(Some(running)), false, &reports, client, native).await;
     reports.ended(&result, sender).await;
     result
 }
@@ -188,8 +174,8 @@ impl<'a> Reports<'a> {
         self.status(SessionActivity::NeedsYou, Some(asks));
     }
 
-    fn launched(&self, native: Option<String>, model: &str, policy: SessionPolicy) {
-        self.register(native, Some(model.to_owned()), policy);
+    fn launched(&self, native: Option<String>, choice: &Started, policy: SessionPolicy) {
+        self.register(native, Some(choice.clone()), policy);
     }
 
     /// OpenCode saves a conversation with its first request. Before that there is nothing to
@@ -198,14 +184,14 @@ impl<'a> Reports<'a> {
         &self,
         mut asked: watch::Receiver<Option<String>>,
         native: String,
-        model: &str,
+        choice: &Started,
         policy: SessionPolicy,
     ) {
         let title = match asked.wait_for(Option::is_some).await {
             Ok(words) => words.as_deref().and_then(title),
             Err(_) => return,
         };
-        self.launched(Some(native), model, policy);
+        self.launched(Some(native), choice, policy);
         if let Some(title) = title {
             self.event(PoolEvent::SessionTitle {
                 session_id: self.request.session_id.clone(),
@@ -214,7 +200,8 @@ impl<'a> Reports<'a> {
         }
     }
 
-    fn register(&self, native: Option<String>, model: Option<String>, policy: SessionPolicy) {
+    fn register(&self, native: Option<String>, choice: Option<Started>, policy: SessionPolicy) {
+        let model = choice.as_ref().and_then(|c| c.release.clone());
         let options = model.as_ref().map(|model| {
             Box::new(vapor_providers::rex_recovery::Options {
                 model: Some(model.clone()),
@@ -224,6 +211,7 @@ impl<'a> Reports<'a> {
             })
         });
         let choices = Choices {
+            choice,
             options,
             ..Default::default()
         };
@@ -291,15 +279,46 @@ fn title(words: &str) -> Option<String> {
     title_from_intent(scrub(words).trim_start().trim_start_matches('@'))
 }
 
+// [prompt.models] Keep the source even when a local name looks like an OpenRouter ID.
+fn selection(model: &str, local: bool) -> Started {
+    let family = if local {
+        Family::Local
+    } else {
+        vapor_core::choice::family_for(Client::OpenCode, model)
+            .filter(|f| matches!(f, Family::Kimi | Family::Mistral | Family::Glm))
+            .unwrap_or(Family::OpenRouter)
+    };
+    Started {
+        release: Some(model.to_owned()),
+        ..Started::new(family, None)
+    }
+}
+
 async fn run_client(
     started: Result<Option<super::Running>, String>,
     prompted: bool,
     reports: &Reports<'_>,
     client: VaporClient,
+    native: String,
 ) -> Result<i32, String> {
     let Some(running) = started? else {
         // Report an interrupt to the shell and the mission. No client ran a turn.
         return Ok(130);
+    };
+    let mut selected = running.selections();
+    let local = running.is_local();
+    let policy = running.policy();
+    let first = selection(&selected.borrow(), local);
+    let asked = running.asked();
+    reports.launched(reports.id.map(|_| native.clone()), &first, policy);
+    let changes = async {
+        if reports.id.is_none() {
+            reports.begun(asked, native.clone(), &first, policy).await;
+        }
+        while selected.changed().await.is_ok() {
+            let choice = selection(&selected.borrow_and_update(), local);
+            reports.launched(Some(native.clone()), &choice, policy);
+        }
     };
     let works = running.works();
     let questions = running.questions(client, reports.request.session_id.0.clone());
@@ -308,10 +327,14 @@ async fn run_client(
         tokio::pin!(client);
         tokio::select! {result=&mut client=>result,()=questions=>client.await}
     };
+    let follow = async {
+        tokio::join!(changes, follow(works, prompted, reports));
+    };
     tokio::pin!(finished);
     tokio::select! {
+        biased;
+        () = follow => finished.await,
         result = &mut finished => result,
-        () = follow(works, prompted, reports) => finished.await,
     }
 }
 
@@ -345,21 +368,23 @@ async fn follow(mut works: watch::Receiver<bool>, prompted: bool, reports: &Repo
 /// OpenCode creates this exact ID on first use. Continuing the last session could pick
 /// another pane's conversation, and replaying the original prompt could repeat its work.
 fn conversation(task: &TaskRecord) -> Result<Conversation, String> {
+    let mission = vapor_proto::missions::mission_of(task).is_some();
     if let Some(resume) = task.facets.get(vapor_proto::RESUME_FACET) {
         let id = resume["id"].as_str().unwrap_or_default();
-        if !id
-            .strip_prefix("ses_")
-            .is_some_and(|s| s.len() == 26 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
-        {
+        if !vapor_providers::opencode::session_id(id) {
             return Err("Vapor couldn't read the saved OpenCode conversation ID.".into());
         }
         return Ok(Conversation {
             id: id.to_owned(),
+            resumed: true,
+            mission,
             prompt: resume["prompt"].as_str().map(str::to_owned),
         });
     }
     Ok(Conversation {
         id: new_conversation(),
+        resumed: false,
+        mission,
         prompt: Some(task.prompt.clone()),
     })
 }
@@ -384,22 +409,32 @@ fn action(home: &Path, task: &TaskRecord) -> Result<Action, String> {
     let saved = saved_options(task)
         .and_then(|options| options["model"].as_str())
         .map(str::to_owned);
+    // A Flash conversation keeps its native ID, but waits in the OpenRouter picker.
+    let resume = task.facets.contains_key(vapor_proto::RESUME_FACET);
+    let cloud = |model: Option<String>| {
+        let retired = model
+            .as_deref()
+            .is_some_and(vapor_core::choice::deepseek_flash);
+        if (retired && !resume) || model.as_deref().is_some_and(|id| !valid_model(id)) {
+            return Err("Choose another model in Search OpenRouter.".into());
+        }
+        Ok(Action::Start {
+            model: model.filter(|_| !retired),
+            openrouter: true,
+            flags: LaunchFlags::default(),
+        })
+    };
     let Some(family) = family else {
         // Somebody started it by hand. OpenRouter's IDs begin with a lab, and Ollama's have a tag.
         let ours = task.account_id.as_ref() == Some(&login());
         let saved = saved.filter(|_| ours);
         let id = saved.ok_or("This session doesn't run in OpenCode.")?;
-        return Ok(if valid_model(&id) {
-            Action::Start {
-                model: Some(id),
-                openrouter: true,
-                flags: LaunchFlags::default(),
-            }
-        } else {
-            Action::Local {
-                model: Some(id),
-                flags: LaunchFlags::default(),
-            }
+        if valid_model(&id) {
+            return cloud(Some(id));
+        }
+        return Ok(Action::Local {
+            model: Some(id),
+            flags: LaunchFlags::default(),
         });
     };
     if family == Family::Local {
@@ -408,31 +443,15 @@ fn action(home: &Path, task: &TaskRecord) -> Result<Action, String> {
             flags: LaunchFlags::default(),
         });
     }
-    if saved.is_some() {
-        return Ok(Action::Start {
-            model: saved,
-            openrouter: true,
-            flags: LaunchFlags::default(),
-        });
+    if saved.is_some() || (resume && family == Family::DeepSeek) {
+        return cloud(saved);
     }
     if family == Family::OpenRouter {
-        let model = started.and_then(|choice| choice.release);
-        if model.as_deref().is_some_and(|id| !valid_model(id)) {
-            return Err("Choose another model in Search OpenRouter.".into());
-        }
-        return Ok(Action::Start {
-            model,
-            openrouter: true,
-            flags: LaunchFlags::default(),
-        });
+        return cloud(started.and_then(|choice| choice.release));
     }
     let offer = model_cache::offer(home, &login(), family);
     let offer = offer.ok_or_else(|| format!("OpenCode doesn't offer {}.", family.name()))?;
-    Ok(Action::Start {
-        model: Some(offer.release),
-        openrouter: true,
-        flags: LaunchFlags::default(),
-    })
+    cloud(Some(offer.release))
 }
 
 #[cfg(test)]
@@ -504,12 +523,12 @@ mod tests {
         let (reports, messages) = reports(Some("task"));
         let client = VaporClient::new("http://127.0.0.1:1", None).unwrap();
         assert_eq!(
-            run_client(Ok(None), true, &reports, client.clone()).await,
+            run_client(Ok(None), true, &reports, client.clone(), "unused".into()).await,
             Ok(130)
         );
         let error = "Could not start OpenCode.".to_owned();
         assert_eq!(
-            run_client(Err(error.clone()), true, &reports, client).await,
+            run_client(Err(error.clone()), true, &reports, client, "unused".into()).await,
             Err(error)
         );
         assert!(messages.is_empty());
@@ -545,7 +564,11 @@ mod tests {
         let (reports, mut messages) = reports(Some("task"));
         reports.starting(None);
         let native = "ses_abcdefghijklmnopqrstuvwxyz";
-        reports.launched(Some(native.into()), "local-test", SessionPolicy::default());
+        reports.launched(
+            Some(native.into()),
+            &selection("local-test", true),
+            SessionPolicy::default(),
+        );
 
         let attach = |messages: &mut UnboundedReceiver<ToDaemon>| {
             let ToDaemon::Register(Registration::Attach(_, attachment)) =
@@ -565,11 +588,31 @@ mod tests {
             launched.request.request.native_session_id.as_deref(),
             Some(native)
         );
+        assert_eq!(launched.choices.choice.unwrap().family, Family::Local);
         let options = launched.choices.options.unwrap();
         assert_eq!(options.model.as_deref(), Some("local-test"));
         assert_eq!(options.permissions, "auto");
         assert!(options.retries);
         assert!(messages.is_empty());
+        for (id, family) in [
+            ("z-ai/glm-5.3-flash", Family::Glm),
+            ("other/model", Family::OpenRouter),
+        ] {
+            reports.launched(
+                Some(native.into()),
+                &selection(id, false),
+                SessionPolicy::default(),
+            );
+            let changed = attach(&mut messages);
+            assert_eq!(
+                changed.request.request.native_session_id.as_deref(),
+                Some(native)
+            );
+            assert_eq!(changed.choices.choice.unwrap().family, family);
+            assert_eq!(changed.choices.options.unwrap().model.as_deref(), Some(id));
+            assert_eq!(changed.request.launch.unwrap().model, id);
+        }
+        assert_eq!(selection("lab/local", true).family, Family::Local);
     }
 
     #[tokio::test]
@@ -587,7 +630,7 @@ mod tests {
             adopted.request.native_session_id
         };
         let policy = SessionPolicy::default();
-        reports.launched(None, "gemma:2b", policy);
+        reports.launched(None, &selection("gemma:2b", true), policy);
         assert_eq!(adopted(&mut messages), None);
 
         // Nobody asked for anything.
@@ -595,13 +638,18 @@ mod tests {
         let ends = asked.subscribe();
         drop(asked);
         reports
-            .begun(ends, "ses_1".into(), "gemma:2b", policy)
+            .begun(ends, "ses_1".into(), &selection("gemma:2b", true), policy)
             .await;
         assert!(messages.is_empty());
 
         let asked = watch::Sender::new(Some("@README.md  Shorten this\nand that".to_owned()));
         reports
-            .begun(asked.subscribe(), "ses_1".into(), "gemma:2b", policy)
+            .begun(
+                asked.subscribe(),
+                "ses_1".into(),
+                &selection("gemma:2b", true),
+                policy,
+            )
             .await;
         assert_eq!(adopted(&mut messages).as_deref(), Some("ses_1"));
         let ToDaemon::Event(event, None, _) = messages.try_recv().unwrap() else {
@@ -690,6 +738,59 @@ mod tests {
         task.facets
             .insert(vapor_proto::RESUME_FACET.into(), json!({"id":""}));
         assert!(conversation(&task).is_err());
+    }
+
+    // [sessions.reopen] [prompt.choice]
+    #[test]
+    fn deepseek_flash_resumes_wait_for_an_explicit_model_in_the_same_conversation() {
+        let home = tempfile::tempdir().unwrap();
+        let flash = "deepseek/deepseek-v4.1-flash-1214";
+        let native = "ses_12345678901234567890123456";
+        let mut task: TaskRecord = serde_json::from_value(json!({
+            "id": "one", "prompt": "Look around", "title": "", "provider": "claude",
+            "cwd": "/", "project": "/", "rex_session": "", "state": "launching",
+            "headline": "", "created_at_secs": 1, "updated_at_secs": 1,
+            "account_id": "opencode",
+            "facets": { vapor_proto::RESUME_FACET: {"id":native, "options":{"model":flash}} },
+        }))
+        .unwrap();
+        let ask = || {
+            Ok(Action::Start {
+                model: None,
+                openrouter: true,
+                flags: LaunchFlags::default(),
+            })
+        };
+        assert_eq!(action(home.path(), &task), ask());
+        task.facets
+            .insert(Started::FACET.into(), json!({"family":"deepseek"}));
+        assert_eq!(action(home.path(), &task), ask());
+        task.facets.insert(
+            vapor_proto::RESUME_FACET.into(),
+            json!({"id": native, "options":{"model":"lab/chosen"}}),
+        );
+        assert_eq!(
+            action(home.path(), &task),
+            Ok(Action::Start {
+                model: Some("lab/chosen".into()),
+                openrouter: true,
+                flags: LaunchFlags::default(),
+            })
+        );
+        task.facets
+            .insert(vapor_proto::RESUME_FACET.into(), json!({"id":native}));
+        assert_eq!(action(home.path(), &task), ask());
+        task.facets.insert(
+            Started::FACET.into(),
+            json!({"family":"openrouter", "release":flash}),
+        );
+        assert_eq!(action(home.path(), &task), ask());
+        let next = conversation(&task).unwrap();
+        assert!(next.resumed);
+        assert_eq!(next.id, native);
+        assert_eq!(next.prompt, None);
+        task.facets.remove(vapor_proto::RESUME_FACET);
+        assert!(action(home.path(), &task).is_err());
     }
 
     #[test]

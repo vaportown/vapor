@@ -2585,8 +2585,8 @@ mod tests {
  Claude       Opus 5.6   Sonnet  Fable                       cla 62% to reset
  Codex       [Astra 6.3] Sol     Terra                       coa 18% ~25h
  Antigravity  Neon  Carbon  Helium  Claude Opus  Claude Sonnet    back at 6pm
- OpenCode     Kimi K3 $  DeepSeek V4.1 Flash $  GLM 5.4 $  Mistral 5 Flash $
-              Search OpenRouter $  Qwen4 35B local
+ OpenCode     Kimi K3 $  GLM 5.4 $  Mistral 5 Flash $  Search OpenRouter $
+              Qwen4 35B local
  Mission      a manager picks the models
  Effort                                                     Shift+Tab cycle
  low  medium  high  xhigh  max  persistent                       U  Ultra off
@@ -2606,8 +2606,7 @@ mod tests {
  Codex  [Astra 6.3] Sol  Terra     coa 18% ~25h
  Antgrv  Neon  Carbon  Helium           back at 6pm
          Claude Opus  Claude Sonnet
- OpnCde  Kimi K3 $  DeepSeek V4.1 Flash $
-         GLM 5.4 $  Mistral 5 Flash $
+ OpnCde  Kimi K3 $  GLM 5.4 $  Mistral 5 Flash $
          Search OpenRouter $  Qwen4 35B local
  Mission  a manager picks the models
  Effort                                  ⇧⇥ cycle
@@ -2636,11 +2635,7 @@ mod tests {
 
          Claude Sonnet
 
- OpnCde  Kimi K3 $
-
-         DeepSeek V4.1 Flash $
-
-         GLM 5.4 $
+ OpnCde  Kimi K3 $  GLM 5.4 $
 
          Mistral 5 Flash $
 
@@ -2747,8 +2742,8 @@ Claude A   1 session                    resets Mon 7pm   71%
         let helium = "Helium xhigh\nNo signed-in login offers Helium.\n";
         assert_eq!(t.beside(60), helium);
         t.press("down");
-        let glm = "GLM\nYou pay for each use, so it has no limit.\n";
-        assert_eq!(t.beside(60), glm);
+        let mistral = "Mistral\nYou pay for each use, so it has no limit.\n";
+        assert_eq!(t.beside(60), mistral);
         t.press("down");
         let mission = "Mission\nA manager picks the models and keeps the work going.\n";
         assert_eq!(t.beside(60), mission);
@@ -2866,7 +2861,7 @@ Claude A   1 session                    resets Mon 7pm   71%
             ("@n enter", "Neon xhigh"),
             ("@a enter", "Astra persistent"),
             ("@c enter", "Carbon high"),
-            ("@d enter", "DeepSeek"),
+            ("@opencode enter", "Kimi"),
             ("@f enter", "Fable max"),
             ("@h enter", "Helium xhigh"),
             ("@k enter", "Kimi"),
@@ -2939,7 +2934,7 @@ Claude A   1 session                    resets Mon 7pm   71%
             (
                 3,
                 "Opus low, Fable max, Sonnet max, Astra persistent, Sol max, Terra max, Carbon high, \
-                 Neon xhigh, Helium xhigh, Kimi, DeepSeek, Mission, Terra low",
+                 Neon xhigh, Helium xhigh, Kimi, Mission, Terra low",
             ),
             (4, "Opus medium, Opus high, Mistral"),
         ] {
@@ -3924,7 +3919,7 @@ Claude A   1 session                    resets Mon 7pm   71%
         t.press("tab right");
         assert!(t.line().starts_with("Codex · Sol · xhigh"), "{}", t.line());
         t.press("down down");
-        assert!(t.line().starts_with("OpenCode · DeepSeek"), "{}", t.line());
+        assert!(t.line().starts_with("OpenCode · GLM"), "{}", t.line());
         assert!(!t.line().contains("max"), "{}", t.line());
         assert!(t.line().contains("pay per use"), "{}", t.line());
         t.press("up up left");

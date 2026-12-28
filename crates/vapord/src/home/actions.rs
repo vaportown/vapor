@@ -602,7 +602,7 @@ fn record(state: &DaemonState, id: String, new: NewSession) -> Result<TaskRecord
     };
     let mut started = Started::new(new.family, effort);
     if let Some(id) = new.openrouter_model {
-        if new.family != Family::OpenRouter {
+        if new.family != Family::OpenRouter || vapor_core::choice::deepseek_flash(id.as_str()) {
             return Err(No::new(
                 Refusal::Failed,
                 "Choose an OpenRouter model in Search OpenRouter.",

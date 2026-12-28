@@ -649,7 +649,7 @@ fn an_answer_that_doesnt_fit_is_refused() {
 // [missions.any-client]
 #[test]
 fn a_worker_runs_on_any_client() {
-    for model in Family::ALL {
+    for model in Family::ALL.into_iter().filter(|m| *m != Family::DeepSeek) {
         let mut bed = Bed::new();
         bed.mission.models = vec![model];
         bed.wait(120);
@@ -740,13 +740,21 @@ fn a_worker_can_move_up_on_its_client_or_take_the_first_model_elsewhere() {
     }
 }
 
+// [missions.any-client]
+#[test]
+fn deepseek_flash_is_not_a_worker_option_on_an_old_mission() {
+    let allowed = [Family::DeepSeek, Family::Kimi];
+    assert!(!may_hire(&allowed, Family::Opus, Family::DeepSeek));
+    assert!(may_hire(&allowed, Family::Opus, Family::Kimi));
+}
+
 #[test]
 fn opencode_needs_a_place_on_the_missions_list_even_if_it_is_the_default() {
     let mut bed = Bed::new();
-    bed.seen.usual = Family::DeepSeek;
+    bed.seen.usual = Family::Kimi;
     let start = Act::Start {
         client: Client::OpenCode,
-        model: Family::DeepSeek,
+        model: Family::Kimi,
         effort: None,
         brief: "Fix it.".into(),
     };
@@ -754,7 +762,7 @@ fn opencode_needs_a_place_on_the_missions_list_even_if_it_is_the_default() {
     for by in [Author::Manager, Author::Chat, Author::Person] {
         assert!(bed.view().act(&by, &start).is_err());
     }
-    bed.mission.models = vec![Family::Opus, Family::DeepSeek];
+    bed.mission.models = vec![Family::Opus, Family::Kimi];
     assert!(bed.view().act(&Author::Manager, &start).is_ok());
 }
 
@@ -2154,6 +2162,35 @@ fn shepherd_mission_leaves_healthy_checks_to_the_schedule() {
     assert!(bed.turn().shown.contains(&first));
     bed.answer(bed.now + DAY, false, Vec::new());
     assert!(bed.manager.scheduled_results.is_empty());
+}
+
+// [missions.any-client]
+#[test]
+fn deepseek_flash_cannot_start_or_redirect_a_scheduled_worker() {
+    let mut bed = Bed::checked();
+    bed.mission.every_secs = Some(HOUR);
+    bed.mission.run_at = Some(T0 + HOUR);
+    bed.mission.models = vec![Family::DeepSeek];
+    bed.wait(T0 + HOUR - bed.now);
+    assert!(bed.manager.workers.is_empty());
+    assert_eq!(bed.mission.run_at, Some(T0 + 2 * HOUR));
+    assert!(
+        bed.log
+            .iter()
+            .any(|e| e.kind == EntryKind::Problem && e.text.contains("DeepSeek Flash"))
+    );
+
+    // A worker queued by an older release cannot switch to a subscription.
+    let flash = Started::new(Family::DeepSeek, None);
+    let ready = ModelRow {
+        client: Client::Claude,
+        models: vec![
+            serde_json::from_value(serde_json::json!({"family":"opus","room":"ready"})).unwrap(),
+        ],
+    };
+    let allowed = [Family::DeepSeek, Family::Opus];
+    let actual = available_worker(&flash, Quality::Best, &flash, &[ready], &allowed);
+    assert_eq!(actual.family, Family::DeepSeek);
 }
 
 #[test]

@@ -811,6 +811,27 @@ fn the_prompt_the_shape_and_the_types_agree() {
     assert_eq!(models(&bench), json!(["opus", "astra", "neon"]));
 }
 
+// [missions.any-client] An old list cannot authorize a replacement.
+#[test]
+fn deepseek_flash_alone_leaves_the_manager_without_a_start_action() {
+    let mut bench = Bench::new();
+    bench.mission.models = vec![Family::DeepSeek];
+    let shape: Value = serde_json::from_str(&bench.with(|facts| facts.shape())).unwrap();
+    let actions = shape["properties"]["actions"]["items"]["anyOf"]
+        .as_array()
+        .unwrap();
+    let allows = |name: &str| {
+        actions
+            .iter()
+            .any(|a| a["properties"]["do"]["enum"][0] == name)
+    };
+    assert!(!allows("start"));
+    assert!(allows("ask"));
+    let prompt = bench.prompt();
+    assert!(!prompt.contains(r#""do": "start""#));
+    assert!(prompt.contains("change the model list"));
+}
+
 /// Codex refuses a shape in which a property is optional or something else is allowed.
 #[test]
 fn every_object_of_the_shape_is_closed() {

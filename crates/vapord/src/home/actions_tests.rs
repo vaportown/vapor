@@ -1025,6 +1025,23 @@ async fn reopening_a_legacy_mission_worktree_worker_backfills_its_missions_folde
     }
 }
 
+// [prompt.choice] Old screens can send an ID without opening search.
+#[test]
+fn deepseek_flash_is_refused_before_creating_a_session() {
+    let home = tempfile::tempdir().unwrap();
+    let state =
+        DaemonState::new(Default::default(), None, None).with_home_dir(home.path().to_owned());
+    let mut new = session("key", "Fix the build");
+    new.family = Family::OpenRouter;
+    new.openrouter_model = Some(
+        "deepseek/deepseek-v4.1-flash-1214"
+            .to_owned()
+            .try_into()
+            .unwrap(),
+    );
+    assert!(record(&state, "one".into(), new).is_err());
+}
+
 #[tokio::test]
 async fn openrouter_keeps_the_chosen_model_in_the_task() {
     let fake = FakeRex::new();
