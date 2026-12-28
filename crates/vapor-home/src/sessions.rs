@@ -3,7 +3,7 @@
 
 //! The sessions, as a list that is always there.
 //!
-//! The list and the tiles share the order of Vapor's session tabs in Rex. Search
+//! The list and tiles share a priority order independent of Rex tabs. Search
 //! ranks matches across open and closed sessions. Closed history opens separately.
 
 pub(crate) mod projects;

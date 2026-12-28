@@ -11,7 +11,7 @@ Use `vapor search "installer rollback" --project demo` to narrow the JSON result
 
 Run `vapor` in Rex. Sessions that need you come first, followed by done and working sessions. Within each status, projects appear alphabetically. The earliest session in each project comes first, so new output leaves the order alone.
 
-Vapor uses a leading `[project]` tag, then the repository name, then the launch folder to group sessions. A badge inferred from other words in the title doesn't move the row. In Rex’s default **Sessions** group, Vapor puts its single-pane session tabs in the same order. Split tabs and tabs in groups you create or rename keep their places.
+Vapor uses a leading `[project]` tag, then the repository name, then the launch folder to group sessions. A badge inferred from other words in the title doesn't move the row. You can arrange tabs in Rex. When a session asks for input, it moves up in Vapor and keeps its place in Rex.
 
 Press Ctrl+F to search, or `/` while a session has the highlight. Search puts the best match first. Press Esc to clear the search.
 
