@@ -814,7 +814,7 @@ fn view(list: Vec<Placed>, room: usize, open: bool, scroll: &mut Scroll) -> View
     let whole = top.into_iter().map(|row| (row, Cut::default()));
     let mut shown: Vec<_> = whole.take(room).collect();
     let room = room - shown.len();
-    let is_heading = |(_, line): &Placed| open && line.stick == Stick::Heading;
+    let is_heading = |(_, line): &Placed| open && room > 1 && line.stick == Stick::Heading;
     let mark = highlight(&list).filter(|_| !scroll.free || scroll.tapped.is_some());
     if let Some(mut mark) = mark {
         let (first, last) = item(&list, mark);
@@ -867,12 +867,11 @@ fn view(list: Vec<Placed>, room: usize, open: bool, scroll: &mut Scroll) -> View
         .iter()
         .rposition(is_heading)
         .filter(|&i| {
-            room > 1
-                && list[at..]
-                    .iter()
-                    .take(room)
-                    .find(|(_, line)| !is_blank(line))
-                    .is_some_and(|(part, line)| *part == list[i].0 && line.stick != Stick::Heading)
+            list[at..]
+                .iter()
+                .take(room)
+                .find(|(_, line)| !is_blank(line))
+                .is_some_and(|(part, line)| *part == list[i].0 && line.stick != Stick::Heading)
         })
         .map(|i| list[i].clone());
     let (start, end) = (at + usize::from(heading.is_some()), at + room);

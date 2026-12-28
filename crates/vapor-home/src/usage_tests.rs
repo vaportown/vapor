@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 use super::*;
+use crate::layout::{Scroll, Stack};
 use crate::sample::{NOW, busy, evening};
 use proptest::prelude::*;
 use vapor_proto::home::Uses;
@@ -1315,6 +1316,33 @@ fn an_open_login_says_everything_about_it() {
     let under: Vec<_> = lines.iter().filter(|line| line.indent == 4).collect();
     assert_eq!(under.len(), 2, "{}", text(&lines));
     assert!(under.iter().all(|line| line.text().contains("again")));
+}
+
+// [screen.fast] [usage.actions]
+#[test]
+fn wrapped_choices_keep_the_login_highlight_on_redraw() {
+    let (mut part, home, pane) = (Usage::default(), one(|_| {}), cx(30));
+    part.enter(From::Above, &home, &pane);
+    press(&mut part, &home, &pane, &[Code::Enter]);
+    let stack = Stack {
+        parts: vec![(Which::Usage, part.lines(&home, &pane))],
+        open: true,
+        ..Stack::default()
+    };
+    for rows in 1..=16 {
+        for offset in [0, 1, 7] {
+            let mut scroll = Scroll {
+                offset,
+                ..Scroll::default()
+            };
+            let first = stack.clone().place(33, rows, &mut scroll);
+            assert_eq!(
+                first,
+                stack.clone().place(33, rows, &mut scroll),
+                "33x{rows} at offset {offset}"
+            );
+        }
+    }
 }
 
 // [screen.rows] [usage.actions]
