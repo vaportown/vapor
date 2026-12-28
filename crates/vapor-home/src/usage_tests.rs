@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 use super::*;
+use crate::layout::{Scroll, Stack};
 use crate::sample::{NOW, busy, evening};
 use proptest::prelude::*;
 use vapor_proto::home::Uses;
@@ -1315,6 +1316,59 @@ fn an_open_login_says_everything_about_it() {
     let under: Vec<_> = lines.iter().filter(|line| line.indent == 4).collect();
     assert_eq!(under.len(), 2, "{}", text(&lines));
     assert!(under.iter().all(|line| line.text().contains("again")));
+}
+
+// [screen.fast] [usage.actions]
+#[test]
+fn wrapped_choices_keep_the_login_highlight_on_redraw() {
+    let (mut part, home, pane) = (Usage::default(), one(|_| {}), cx(30));
+    part.enter(From::Above, &home, &pane);
+    press(&mut part, &home, &pane, &[Code::Enter]);
+    let stack = Stack {
+        parts: vec![(Which::Usage, part.lines(&home, &pane))],
+        open: true,
+        ..Stack::default()
+    };
+    for rows in 1..=16 {
+        for offset in [0, 1, 7] {
+            let mut scroll = Scroll {
+                offset,
+                ..Scroll::default()
+            };
+            let first = stack.clone().place(33, rows, &mut scroll);
+            assert_eq!(
+                first,
+                stack.clone().place(33, rows, &mut scroll),
+                "33x{rows} at offset {offset}"
+            );
+        }
+    }
+}
+
+// [screen.rows] [usage.actions]
+#[test]
+fn wrapped_choices_follow_the_login_menu_and_the_add_buttons() {
+    let (mut part, home, pane) = (Usage::default(), one(|_| {}), cx(30));
+    part.enter(From::Above, &home, &pane);
+    press(&mut part, &home, &pane, &[Code::Enter, Code::Enter]);
+    let mut key = |code| press(&mut part, &home, &pane, &[code]);
+    assert_eq!(key(Code::Down), Did::Done);
+    assert_eq!(key(Code::Up), Did::Done);
+    assert_eq!(
+        pills(&part, &home, &pane).first().map(String::as_str),
+        Some(">For an hour")
+    );
+    part.close();
+    part.enter(From::Below, &home, &pane);
+    press(&mut part, &home, &pane, &[Code::Enter]);
+    // At 30 cells the three names fit on one row. At 28 the last wraps.
+    assert_eq!(press(&mut part, &home, &pane, &[Code::Down]), Did::Pass);
+    let pane = cx(28);
+    assert_eq!(press(&mut part, &home, &pane, &[Code::Down]), Did::Done);
+    assert_eq!(part.on, Some(Act::Add(Client::Antigravity)));
+    assert_eq!(press(&mut part, &home, &pane, &[Code::Down]), Did::Pass);
+    assert_eq!(press(&mut part, &home, &pane, &[Code::Up]), Did::Done);
+    assert_eq!(part.on, Some(Act::Add(Client::Claude)));
 }
 
 #[test]

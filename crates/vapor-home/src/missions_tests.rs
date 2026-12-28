@@ -834,6 +834,82 @@ fn right_on_the_heading_goes_to_the_sessions_when_they_stand_beside_it() {
     assert!(part.open());
 }
 
+// [screen.rows] [missions.list]
+#[test]
+fn wrapped_choices_stay_in_view_below_a_long_brief() {
+    let home = home();
+    let pane = tall(36, 3);
+    let mut part = entered(&home, &pane);
+    press_in(&mut part, &home, &pane, &[Code::Right, Code::Down]);
+    let mut scroll = Scroll::default();
+    for word in ["Archive", "Open chat"] {
+        let stack = Stack {
+            parts: vec![(Which::Missions, part.lines(&home, &pane))],
+            open: true,
+            ..Stack::default()
+        };
+        let frame = stack.place(39, 8, &mut scroll);
+        let selected = &frame.rows[frame.target().unwrap()];
+        assert!(selected.spots.iter().any(|spot| {
+            matches!(&spot.what, What::Words(text, Tone::On) if text.as_str().trim() == word)
+        }));
+        press_in(&mut part, &home, &pane, &[Code::Up]);
+    }
+}
+
+// [screen.rows] [missions.list]
+#[test]
+fn wrapped_choices_stay_visible_when_the_detail_just_fits() {
+    let mut home = home();
+    home.missions[2].limit = Some(50);
+    home.missions[2].fuel.as_mut().unwrap().gap = Some(Gap::All);
+    let pane = tall(36, 3);
+    for rows in 8..=16 {
+        let mut scroll = Scroll::default();
+        let mut actions = entered(&home, &pane);
+        press_in(
+            &mut actions,
+            &home,
+            &pane,
+            &[Code::Down, Code::Right, Code::Down],
+        );
+        assert_eq!(actions.action, Action::Set(MissionAct::Archive));
+        for word in ["Archive", "Open chat"] {
+            let stack = Stack {
+                parts: vec![(Which::Missions, actions.lines(&home, &pane))],
+                open: true,
+                ..Stack::default()
+            };
+            let frame = stack.clone().place(39, rows, &mut scroll);
+            assert_eq!(frame, stack.place(39, rows, &mut scroll));
+            assert!(frame.rows.iter().flat_map(|row| &row.spots).any(|spot| {
+                matches!(&spot.what, What::Words(text, Tone::On) if text.as_str().trim() == word)
+            }), "{word} at 39x{rows}");
+            press_in(&mut actions, &home, &pane, &[Code::Up]);
+        }
+    }
+}
+
+// [screen.rows] [missions.list]
+#[test]
+fn wrapped_choices_in_a_mission_come_before_the_workers() {
+    let home = home();
+    let pane = tall(36, 3);
+    let mut part = entered(&home, &pane);
+    let mut key = |code| {
+        assert_eq!(press_in(&mut part, &home, &pane, &[code]), Did::Done);
+        (part.at.clone(), part.action)
+    };
+    let (mission, _) = key(Code::Right);
+    assert_eq!(
+        key(Code::Down),
+        (mission.clone(), Action::Set(MissionAct::Archive))
+    );
+    assert_eq!(key(Code::Up), (mission, Action::Open));
+    key(Code::Down);
+    assert!(matches!(key(Code::Down).0, Row::Worker(..)));
+}
+
 // [missions.list]
 #[test]
 fn right_shows_the_brief_the_use_the_workers_the_log_and_what_can_be_done() {

@@ -1,11 +1,164 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: MIT
 
-//! Controls for the row above the footer. Every host draws and hits the same cells.
+//! Controls shared by every host. The keys follow the same cells as a tap.
 
 use crate::layout::Scroll;
-use crate::view::{Line, Piece, Tap, Tone};
+use crate::view::{Code, Line, Piece, Tap, Tone};
 use vapor_proto::home::{HomeRequest, Wake, WakeMode, WakeSupport};
+
+/// Pack the buttons into rows. Width includes the padding at both ends.
+pub(crate) fn pill_rows(pills: Vec<Piece>, width: usize, thumbs: bool) -> Vec<Line> {
+    let mut rows: Vec<Line> = Vec::new();
+    let mut used = 0;
+    for pill in pills {
+        let wide = pill.width();
+        if let Some(row) = rows.last_mut()
+            && used + 2 + wide <= width
+        {
+            row.left.push(Piece::new(Tone::Text, "  "));
+            row.left.push(pill);
+            used += 2 + wide;
+        } else {
+            if thumbs {
+                rows.push(Line::blank());
+            }
+            rows.push(Line::new("", vec![pill]));
+            used = wide;
+        }
+    }
+    rows
+}
+
+/// A group of choices in reading order. A label can take several lines, and a
+/// narrow pane can leave a blank line between rows for a thumb.
+pub(crate) struct ChoiceRows<'a> {
+    buttons: Vec<Button<'a>>,
+    on: Option<usize>,
+}
+
+struct Button<'a> {
+    tap: &'a Tap,
+    row: usize,
+    left: usize,
+    right: usize,
+}
+
+fn pill(piece: &Piece) -> Option<(&Tap, bool)> {
+    match piece {
+        Piece::Text {
+            text,
+            tone,
+            tap: Some(tap),
+        } if crate::layout::is_pill(text) => Some((tap, *tone == Tone::On)),
+        _ => None,
+    }
+}
+
+impl<'a> ChoiceRows<'a> {
+    pub fn new(lines: &'a [Line]) -> Self {
+        let mut buttons: Vec<Button<'_>> = Vec::new();
+        let mut on = None;
+        for (row, line) in lines.iter().enumerate() {
+            // The first pill borrows a cell from the left margin.
+            let mut x = usize::from(line.indent) + 1;
+            for (i, piece) in line.left.iter().enumerate() {
+                let width = piece.width();
+                if let Some((tap, selected)) = pill(piece) {
+                    x -= usize::from(i == 0);
+                    if buttons.last().is_none_or(|last| last.tap != tap) {
+                        if selected {
+                            on = Some(buttons.len());
+                        }
+                        buttons.push(Button {
+                            tap,
+                            row,
+                            left: x,
+                            right: x + width,
+                        });
+                    }
+                }
+                x += width;
+            }
+        }
+        Self { buttons, on }
+    }
+
+    pub fn tap(&self, index: usize) -> &'a Tap {
+        self.buttons[index].tap
+    }
+
+    /// Start a detail at its title. Follow the first button back up only if
+    /// it would stay below the fold. Otherwise a redraw would change the mark.
+    pub fn row_to_show(
+        lines: impl Iterator<Item = &'a Line>,
+        at_top: bool,
+        room: usize,
+    ) -> Option<usize> {
+        let mut first = true;
+        for (row, line) in lines.enumerate() {
+            for (_, selected) in line.left.iter().filter_map(pill) {
+                if selected {
+                    return (!first || (!at_top && row >= room)).then_some(row);
+                }
+                first = false;
+            }
+        }
+        None
+    }
+
+    /// Follow the center of the current choice to the nearest span on the next
+    /// row. At an edge the surrounding list gets the key.
+    pub fn step(&self, code: Code) -> Option<usize> {
+        self.neighbor(code, None, false)
+    }
+
+    /// The model list cycles and keeps its column past a short row or Mission.
+    pub fn cycle(&self, code: Code, column: &mut Option<usize>) -> Option<&'a Tap> {
+        let to = self.neighbor(code, *column, true)?;
+        if let Some(on) = self.on {
+            let here = &self.buttons[on];
+            column.get_or_insert(here.left + here.right);
+        }
+        Some(self.tap(to))
+    }
+
+    fn neighbor(&self, code: Code, column: Option<usize>, cycle: bool) -> Option<usize> {
+        let down = match code {
+            Code::Down => true,
+            Code::Up => false,
+            _ => return None,
+        };
+        let first = self.buttons.first()?;
+        let last = self.buttons.last()?;
+        let Some(on) = self.on else {
+            // A sensitive request starts without a selection. Down can enter a
+            // wrapped group, and single-row groups keep their usual shortcuts.
+            return match (cycle, down) {
+                (true, false) => Some(self.buttons.len() - 1),
+                (true, true) => Some(0),
+                (false, _) => (down && first.row != last.row).then_some(0),
+            };
+        };
+        let here = &self.buttons[on];
+        let row = if down {
+            self.buttons.iter().find(|b| b.row > here.row)
+        } else {
+            self.buttons.iter().rfind(|b| b.row < here.row)
+        };
+        let row = row
+            .or_else(|| cycle.then_some(if down { first } else { last }))?
+            .row;
+        // Doubled coordinates keep half-cell centers exact. Ties go left.
+        let x = column.unwrap_or(here.left + here.right);
+        self.buttons
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.row == row)
+            .min_by_key(|(_, b)| x.abs_diff(x.clamp(2 * b.left, 2 * b.right)))
+            .map(|(i, _)| i)
+    }
+}
 
 pub(crate) const PAGES: &str = "pages";
 

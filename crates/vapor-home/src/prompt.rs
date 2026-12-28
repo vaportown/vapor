@@ -1254,7 +1254,7 @@ impl Prompt {
                 return Did::And(Then::Edit(self.field.text().into()));
             }
             _ => {
-                if let Some(did) = self.press_in_models(key, home) {
+                if let Some(did) = self.press_in_models(key, home, cx) {
                     return did;
                 }
                 let tracking = self.from.is_some()
@@ -1325,11 +1325,11 @@ impl Prompt {
 
     /// Nothing when the list has no use for the key. A digit takes an earlier choice and `U`
     /// switches Ultra, unless more letters follow and it was a sentence.
-    fn press_in_models(&mut self, key: Key, home: &Home) -> Option<Did> {
+    fn press_in_models(&mut self, key: Key, home: &Home, cx: &Cx) -> Option<Did> {
         let Under::Models(models) = &mut self.under else {
             return None;
         };
-        if key == Key::plain(key.code) && models.step(key.code, &mut self.pick, home) {
+        if key == Key::plain(key.code) && models.step(key.code, &mut self.pick, home, cx) {
             return Some(Did::Done);
         }
         if picker::connections_only(&self.pick.choice(home), home) {
@@ -2596,6 +2596,77 @@ mod tests {
         assert_eq!(drawing().drawn(80), want);
     }
 
+    // [screen.rows] [prompt.models]
+    #[test]
+    fn wrapped_choices_in_the_model_list_visit_each_visible_row() {
+        let mut t = drawing();
+        t.cx.width = Margins::of(54).width;
+        for (key, word) in [
+            ("down", "[Neon]"),
+            ("down", "[Claude Opus]"),
+            ("down", "[Kimi K3]"),
+            ("down", "[GLM 5.4]"),
+            ("down", "[Search OpenRouter]"),
+            ("up", "[GLM 5.4]"),
+        ] {
+            t.press(key);
+            let rows = t.drawn(54);
+            assert!(rows.contains(word), "{key} expected {word}\n{rows}");
+        }
+        t.press("esc");
+        assert_eq!(t.text(), TEXT);
+        assert!(t.sent.is_empty());
+    }
+
+    // [screen.rows] [prompt.models]
+    #[test]
+    fn wrapped_choices_skip_connection_notes_and_come_back_to_the_model() {
+        for cols in [40, 60, 80, 120] {
+            let mut t = Try::new();
+            t.cx.width = Margins::of(cols).width;
+            t.home.choices.connections = crate::sample::connections().choices.connections;
+            let before = t.prompt.pick.choice(&t.home);
+            t.press("tab up");
+            assert_eq!(t.prompt.pick.choice(&t.home).target, Target::Mission);
+            for i in (0..t.home.choices.connections.len()).rev() {
+                t.press("up");
+                assert_eq!(
+                    t.prompt.pick.choice(&t.home).login,
+                    Some(t.home.choices.connections[i].token())
+                );
+            }
+            t.press("up");
+            assert!(matches!(
+                t.prompt.pick.choice(&t.home).target,
+                Target::Model(_)
+            ));
+            t.press("down");
+            assert_eq!(
+                t.prompt.pick.choice(&t.home).connection_id(),
+                Some("payments")
+            );
+            t.press("esc");
+            assert_eq!(t.prompt.pick.choice(&t.home), before);
+            assert!(t.sent.is_empty());
+        }
+    }
+
+    // [screen.rows] [prompt.models]
+    #[test]
+    fn wrapped_choices_in_effort_include_persistent_and_ultra() {
+        let mut t = Try::empty();
+        t.cx.width = Margins::of(40).width;
+        t.press("@astra space @low space /effort enter");
+        assert!(t.drawn(40).contains("[low]"));
+        t.press("down");
+        assert!(t.drawn(40).contains("[persistent]"));
+        t.press("right");
+        assert!(t.drawn(40).contains("[Ultra off]"));
+        t.press("up");
+        assert!(t.drawn(40).contains("[xhigh]"));
+        assert!(t.sent.is_empty());
+    }
+
     #[test]
     fn the_models_look_like_the_drawing_on_a_split_pane() {
         let want = " ♨︎ Codex · Astra 6.3 · persistent    coa 18% ~25h
@@ -2743,10 +2814,11 @@ Claude A   1 session                    resets Mon 7pm   71%
         for model in &mut t.home.models[2].models {
             model.room = Room::NoLogin;
         }
-        t.press("down down");
+        // Fable stands over Claude Opus, one place to the right of Helium.
+        t.press("down down left");
         let helium = "Helium xhigh\nNo signed-in login offers Helium.\n";
         assert_eq!(t.beside(60), helium);
-        t.press("down");
+        t.press("down right");
         let glm = "GLM\nYou pay for each use, so it has no limit.\n";
         assert_eq!(t.beside(60), glm);
         t.press("down");

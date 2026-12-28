@@ -411,6 +411,34 @@ fn a_refresh_during_a_resize_into_the_session_column_keeps_the_frame_consistent(
     walk(1, Just((here, day, acts, false)));
 }
 
+// [screen.rows] A scroll before focusing the first answer must not move the
+// highlight between two draws, even while a resize leaves no columns.
+#[test]
+fn redrawing_a_scrolled_question_keeps_the_same_highlight() {
+    let here = Here {
+        clients: [Client::Claude, Client::Codex, Client::Antigravity]
+            .map(|client| (client, Found::NotInstalled))
+            .into(),
+        ..computer(false)
+    };
+    let first = Day {
+        home: 0,
+        words: Vec::new(),
+        counts: [0; 4],
+    };
+    let acts = vec![
+        Act::Day(Day {
+            home: 0,
+            words: vec![(1, 2)],
+            counts: [2, 1, 0, 0],
+        }),
+        Act::Resize(0, 9),
+        Act::Wheel(2, 0),
+        Act::Key(Key::plain(Code::Down)),
+    ];
+    walk(1, Just((here, first, acts, false)));
+}
+
 /// What setup finds, the first day, what happens then, and whether there are pictures.
 type Way = (Here, Day, Vec<Act>, bool);
 
@@ -2104,6 +2132,29 @@ fn each_of_twenty_requests_opens_with_its_answers_in_view() {
             assert!(has(Tone::Title), "{cols}x{rows}: the title of {n}");
             let answers = main.cursor.is_some() || has(Tone::On);
             assert!(answers, "{cols}x{rows}: the answers of {n}");
+            if main.cursor.is_none() {
+                // Down visits each wrapped row before the next request.
+                let choices: Vec<_> = frame.rows.iter().filter(|row| {
+                    row.region == Region::Main && row.key.starts_with(&own)
+                        && row.spots.iter().any(|s| s.tap.is_some()
+                            && matches!(&s.what, What::Words(t, _) if crate::layout::is_pill(t.as_str())))
+                }).map(|row| row.y).collect();
+                for (step, y) in choices.into_iter().enumerate().skip(1) {
+                    let effects = press(&mut screen, Code::Down, 1_000 * (n + 1) + step as u64);
+                    assert!(answered(&effects).is_empty());
+                    assert!(
+                        screen.frame().rows.iter().any(|row| {
+                            row.y == y
+                                && row.key.starts_with(&own)
+                                && row
+                                    .spots
+                                    .iter()
+                                    .any(|s| matches!(s.what, What::Words(_, Tone::On)))
+                        }),
+                        "{cols}x{rows}: request {n} row {y}"
+                    );
+                }
+            }
         }
         press(&mut screen, Code::Down, 30_000);
         assert_ne!(screen.focus, Which::Queue, "{cols}x{rows}");

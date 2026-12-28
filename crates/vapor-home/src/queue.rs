@@ -9,6 +9,7 @@
 //! stand above its answers stands beside them. Where that isn't possible, it is read by itself,
 //! page by page. The answers stay above the request and count once every row was in view.
 
+use crate::controls::ChoiceRows;
 use crate::cursor::{Field, Typed};
 use crate::dictation::{Dictation, End, Taps};
 use crate::fit::{self, Token};
@@ -1422,7 +1423,7 @@ impl Part for Queue {
             let head = head.left(self.voice.head(&now)).right(vec![kinds]);
             return Some(head.tap(KEYS[0].0));
         }
-        let keys = Token::new(Tone::Dim, "←→ · ↵").or(2, "");
+        let keys = Token::new(Tone::Dim, "←↑↓→ ↵").or(2, "");
         let head = head.left(vec![count]).right(vec![kinds, keys]);
         Some(head.tap(if ended { CLOSE_FINISHED } else { "rest" }))
     }
@@ -1694,6 +1695,23 @@ impl Part for Queue {
         let last = shown.choices.len() - 1;
         let to = |on: usize| (Some(shown.choices[on.min(last)]), false);
         let before = shown.on.map_or(0, |on| on.saturating_sub(1));
+        // Show all can hide a draft. Keep it for the reader without taking its arrows.
+        let editing = self.writing && shown.choice() == Some(Choice::Write);
+        if chooses && !sends && !editing && !key.shift && matches!(key.code, Code::Up | Code::Down)
+        {
+            let lines = pills(need, &shown.choices, shown.on, self.ticks(need), cx);
+            let rows = ChoiceRows::new(&lines);
+            if let Some(next) = rows.step(key.code) {
+                // A text-only reply has a field in place of its first pill.
+                let tap = rows.tap(next);
+                self.on = shown
+                    .choices
+                    .iter()
+                    .copied()
+                    .find(|c| target(*c, need) == tap.0);
+                return Did::Done;
+            }
+        }
         match (key.code, self.reads(&shown, cx)) {
             // The loop holds back Enter alone while an item is new, so no other key may do this.
             (Code::Enter, _) if chooses && !key.shift => return self.act(&shown, home, cx),

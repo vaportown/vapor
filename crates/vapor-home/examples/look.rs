@@ -43,8 +43,12 @@ use vapor_proto::home::{
 };
 use vapor_proto::views::{Edit, Subject, Submission, View};
 
-/// To the question in the queue, to its last answer, and the key that speaks.
-const SPEAK: &str = "down down right right right f2";
+/// From the first answer to Other, then the key that speaks.
+const SPEAK: &str = "right right right f2";
+
+/// Up wraps past Mission and the four connections to payments. The number
+/// of model rows above payments depends on the width.
+const MIXED_CONNECTION: &str = "tab up up up up up";
 
 const HELP: &str = "look [--width N] [--height N] [--dark | --light] [--plain] [--color]
      [--frame N] [--state busy|view|proposal|widgets|activity|projects|team|nine|evening|answered|one|many|crowd|stopped|old-daemon|rough|morning|quiet|awake|unlocked|low]
@@ -67,6 +71,8 @@ struct Shot {
     color: bool,
     overlay: Option<String>,
     state: String,
+    /// Which request a queue capture starts on, counting from zero.
+    request: usize,
     text: Option<String>,
     /// Words on screen to tap, before the keys. `@claude-b` is the login with this ID.
     tap: String,
@@ -87,6 +93,7 @@ impl Default for Shot {
             color: false,
             overlay: None,
             state: "busy".into(),
+            request: 0,
             text: None,
             tap: String::new(),
             keys: String::new(),
@@ -161,13 +168,7 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         ("connections", "connections", "", "tab down", ""),
         ("choose-connection", "connections", "", "tab", ""),
         ("mixed", "mixed", "", "tab", ""),
-        (
-            "mixed-connection",
-            "mixed",
-            "",
-            "tab down down down down",
-            "",
-        ),
+        ("mixed-connection", "mixed", "", MIXED_CONNECTION, ""),
         ("bound", "bound", "", "tab", ""),
         ("blocked", "blocked", "", "tab", ""),
         ("managed", "managed", "", "tab", ""),
@@ -205,13 +206,7 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         ("connections", "connections", "", "tab down", ""),
         ("choose-connection", "connections", "", "tab", ""),
         ("mixed", "mixed", "", "tab", ""),
-        (
-            "mixed-connection",
-            "mixed",
-            "",
-            "tab down down down down",
-            "",
-        ),
+        ("mixed-connection", "mixed", "", MIXED_CONNECTION, ""),
         ("bound", "bound", "", "tab", ""),
         ("blocked", "blocked", "", "tab", ""),
         ("managed", "managed", "", "tab", ""),
@@ -254,10 +249,10 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
     let needs = [
         ("queue", "queue", "", "", ""),
         ("needs", "needs", "", "", ""),
-        ("needs-edit", "needs", "", "down", ""),
-        ("needs-question", "needs", "", "down down", ""),
-        ("needs-sign-in", "needs", "", "down down down", ""),
-        ("needs-twenty", "twenty", "", "down down down", ""),
+        ("needs-edit", "needs", "", "", ""),
+        ("needs-question", "needs", "", "", ""),
+        ("needs-sign-in", "needs", "", "", ""),
+        ("needs-twenty", "twenty", "", "", ""),
         ("needs-long", "long-request", "", "", ""),
         ("needs-long-read", "long-request", "", "enter", ""),
         ("needs-spoken", "spoken", "", SPEAK, ""),
@@ -460,6 +455,12 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
                 rows,
                 light,
                 state: state.into(),
+                request: match view {
+                    "needs-edit" => 1,
+                    "needs-question" | "needs-spoken" | "needs-download" => 2,
+                    "needs-sign-in" | "needs-twenty" => 3,
+                    _ => 0,
+                },
                 tap: tap.into(),
                 keys: keys.into(),
                 point: point.into(),
@@ -751,6 +752,7 @@ impl Shot {
         let queue = Queue::default().with_voice(voice.clone(), true);
         parts[Which::Queue as usize] = Box::new(queue);
         let heard = heard(&self.state);
+        let request = home.needs.get(self.request).map(vapor_home::queue::key);
         let saved = Saved::new(Some(home.clone()), serde_json::Map::new(), None);
         let mut screen = Screen::new(parts, Some(saved), None);
         screen.clock(sample::NOW, 0);
@@ -771,6 +773,7 @@ impl Shot {
             screen.input(input, ms);
             screen.frame();
             ms += 1_000;
+            ms
         };
         let text = self.text.as_deref().unwrap_or(text);
         if !text.is_empty() {
@@ -812,6 +815,18 @@ impl Shot {
         ];
         if queue.contains(&self.state.as_str()) {
             give(&mut screen, Input::Key(Key::plain(Code::Down)));
+            // The same request can be one or several Down presses away.
+            if self.request > 0 {
+                let target = request.ok_or("Missing sample request")?;
+                let reached = (0..usize::from(self.rows) * self.request).any(|_| {
+                    give(&mut screen, Input::Key(Key::plain(Code::Down)));
+                    let frame = screen.frame();
+                    frame.target().is_some_and(|i| frame.rows[i].key == target)
+                });
+                if !reached {
+                    return Err(format!("Down did not reach request {}", self.request).into());
+                }
+            }
         }
         // Follow the bottom tabs before looking for a row. Login codes also
         // occur in the prompt and in session rows.
@@ -843,12 +858,13 @@ impl Shot {
             give(&mut screen, Input::Tap { col, row });
             screen.resize(self.cols, self.rows);
         }
+        let mut after_keys = 20_000;
         for name in self.keys.split_whitespace() {
-            give(&mut screen, Input::Key(key(name)?));
+            after_keys = after_keys.max(give(&mut screen, Input::Key(key(name)?)));
         }
         if !heard.is_empty() {
             heard.iter().for_each(|line| voice.say(line));
-            screen.learned(20_000);
+            screen.learned(after_keys);
         }
         if self.state == "started" {
             for effect in screen.effects() {
