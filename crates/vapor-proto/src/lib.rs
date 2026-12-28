@@ -170,6 +170,17 @@ pub struct UsageSnapshot {
     pub earned_reset_available: bool,
 }
 
+impl UsageSnapshot {
+    /// Long and short limits for the forecast. A single monthly limit can occupy
+    /// the same slot as a five-hour limit in the provider's reply.
+    pub fn shared_limits(&self) -> (Option<&QuotaWindow>, Option<&QuotaWindow>) {
+        match (&self.weekly, &self.five_hour) {
+            (None, Some(month)) if month.window_secs > 7 * 86_400 => (Some(month), None),
+            (long, short) => (long.as_ref(), short.as_ref()),
+        }
+    }
+}
+
 /// Current operational readiness of an account in the pool.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
