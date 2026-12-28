@@ -85,6 +85,8 @@ The Rex pane that starts the client needs access to the variable. A variable set
 
 ## Remember a connection for one client
 
+You can save a default with a personal list. With a managed list, you need version 2 and a client without a team default. Otherwise, choose an approved connection for one session with `--connection NAME`.
+
 Suppose you use `work` for Codex across projects. In your terminal, save it once and check the result.
 
 ```sh
@@ -214,7 +216,7 @@ Use your device management system to install `/etc/vapor/connections.json`. Keep
 }
 ```
 
-Run `vapor connections here` in a project. Check that `vapor codex` would use `dev` and `vapor claude` would use `ops`. The command `vapor agy` stops because there’s no approved Antigravity connection.
+Run `vapor connections here` in a project. Check that `vapor codex` would use `dev` and `vapor claude` would use `ops`. The command `vapor agy` stops because there’s no approved Antigravity connection. If you omit `defaults`, each person can use `vapor codex --connection dev` once or save `dev` with `vapor connections default dev`.
 
 - Include at least one connection. Set `connections_only` to `true` to block subscription starts or `false` to allow them outside required folders. Omitting this setting makes a version 2 managed file invalid.
 - Use any subset of `codex`, `claude`, and `agy` in `defaults`, or omit `defaults`. Each value must name a listed connection for that client. Omit a client to let each person remember a choice. Vapor never picks a default by counting connections.
