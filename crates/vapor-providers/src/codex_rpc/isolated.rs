@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! A tool-free, ephemeral app-server thread. Keep this separate from interactive
 //! clients and ordinary probes, which allow notifications and inherited tools.

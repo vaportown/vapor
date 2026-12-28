@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Hybrid post-quantum TLS 1.3 provider (`X25519MLKEM768`) over `ring`.
 //!

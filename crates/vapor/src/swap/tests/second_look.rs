@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! A session whose own login has room again, beside clients that act as the installed ones
 //! do when their conversation is opened a second time.

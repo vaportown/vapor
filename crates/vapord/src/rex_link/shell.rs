@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! After a restart, Rex puts a shell in each pane. In a pane that Vapor opened itself, it asks
 //! a shell that nobody used to end, and takes its place.

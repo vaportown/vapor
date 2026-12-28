@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! A running Codex session owns both the profile and the native thread ID.
 //! A missing control socket, closed turn, or dialog makes steering unavailable.

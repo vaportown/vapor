@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Canonical wire and domain types shared across Vapor crates (`vapor-core`,
 //! `vapor-providers`, `vapord`, `vapor`, and `vapor-sim`).
@@ -16,13 +16,16 @@ pub use login::{FIRST_LOGIN, NATIVE_LOGIN, SHARING, Sharing, login_address, logi
 pub mod messaging_shepherd;
 pub mod missions;
 pub mod monitors;
+pub mod network;
 pub mod pool_governor;
 pub mod selection_effects;
 pub mod session_approval;
 pub mod session_input;
 pub mod settings;
 pub mod shepherd_sweep;
+pub mod targets;
 pub mod views;
+pub mod watches;
 pub mod work;
 
 pub use messaging_shepherd::{
@@ -885,6 +888,7 @@ pub enum LiveActivity {
     RunningCommands,
     Searching,
     CallingTools,
+    WaitingForNetwork,
     Compacting,
     Switching,
 }
@@ -900,6 +904,7 @@ impl LiveActivity {
             Self::RunningCommands => "Running commands",
             Self::Searching => "Searching",
             Self::CallingTools => "Calling tools",
+            Self::WaitingForNetwork => "Waiting for network",
             Self::Compacting => "Compacting the conversation",
             Self::Switching => SWITCHING_LOGIN,
         }

@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! A local character language model ranks possible requests for a decision.
 //! It can only point into the supplied text. It never gets a delivery handle.
@@ -63,6 +63,67 @@ const ASKS: &[&str] = &[
     "使用哪个项目？",
     "¿Debo abrirlo?",
     "您希望如何继续？",
+    "Want me to leave it here?",
+    "OK to send it?",
+    "Is this what you expected?",
+    "Ready to publish?",
+    "How many do you need?",
+    "Mind if I start?",
+    "Would you mind choosing a name?",
+    "Please confirm before I proceed.",
+    "Do you want to keep that value?",
+    "Pick the target folder.",
+    "Select the destination.",
+    "One, two, or three?",
+    "¿Prefieres otro color?",
+    "¿Quieres que use otro nombre?",
+    "¿Debo continuar?",
+    "Voulez-vous essayer la suite ?",
+    "Send a copy or leave it alone?",
+    "What do you think of that?",
+    "What would be a good name?",
+    "Pick any two items.",
+    "Select all that apply.",
+    "Please choose your favorite.",
+    "Which would you rather keep?",
+    "Is it time to try again?",
+    "What if we move it to next week?",
+    "Should we stop if one fails?",
+    "Is that what you had in mind?",
+    "このまま進めましょうか？",
+    "いつ始めますか？",
+    "你更喜欢哪个？",
+    "어느 쪽을 선택하시겠어요?",
+    "계속할까요?",
+    "Вы хотите продолжить?",
+    "Can I go ahead?",
+    "What date works for you?",
+    "Who should I invite?",
+    "What's your preferred format?",
+    "Which do you like best?",
+    "Should we include it by default?",
+    "Is there another time you prefer?",
+    "What name would fit?",
+    "Would a shorter delay work for you?",
+    "Can you confirm the details?",
+    "Send me your choice.",
+    "Tell me where to start.",
+    "Say yes or no.",
+    "Do u want a copy?",
+    "OK to keep this?",
+    "Soll ich weitermachen?",
+    "Welche Variante möchtest du?",
+    "Zal ik doorgaan?",
+    "Czy mam zacząć?",
+    "¿Qué opción prefieres?",
+    "要继续吗？",
+    "你喜欢哪一个？",
+    "請選擇一個項目",
+    "진행할까요?",
+    "어떤 걸 원하세요?",
+    "Какой вариант вам подходит?",
+    "هل تريد الاستمرار؟",
+    "क्या मैं आगे बढ़ूँ?",
 ];
 const OTHER: &[&str] = &[
     "What changed?",
@@ -94,6 +155,42 @@ const OTHER: &[&str] = &[
     "You asked me to continue.",
     "What's next?",
     "Why not both?",
+    "Please note this detail.",
+    "Please wait a moment.",
+    "Please check the manual.",
+    "Please restart after the update.",
+    "Let me know if you need anything else.",
+    "Select is a keyword.",
+    "Pick is the default value.",
+    "Was this the cause?",
+    "What does this error mean?",
+    "How do the tests work?",
+    "Did that work?",
+    "Where did the job fail?",
+    "Has the upload finished?",
+    "Which file is missing?",
+    "¿Por qué cambió eso?",
+    "なぜ処理が止まったのか？",
+    "何が起こりましたか？",
+    "为什么会出错？",
+    "어떻게 실행하나요?",
+    "Почему так произошло?",
+    "ماذا حدث؟",
+    "لماذا فشل الاختبار؟",
+    "यह क्यों हुआ?",
+    "Co się zmieniło?",
+    "¿Qué pasó aquí?",
+    "Let me know if anything else comes up.",
+    "Select all is available.",
+    "I can do that whenever you like.",
+    "Can you believe the timing?",
+    "Is that any surprise?",
+    "How would a race happen?",
+    "Would a timeout affect the result?",
+    "What does this option do?",
+    "Do you remember what it was?",
+    "What would that require?",
+    "How could this be possible?",
 ];
 
 fn features(s: &str, mut add: impl FnMut(usize)) {
@@ -147,7 +244,12 @@ pub fn eligible(s: &str) -> bool {
     let lower = s.to_ascii_lowercase();
     // Quoted conversations and instructions followed by a question are
     // ambiguous. Keep them in the original view without a second highlight.
-    if s.contains(". ") || s.contains(": ") || lower.starts_with("why ") {
+    if s.contains(". ")
+        || s.contains(": ")
+        || ["why ", "¿por qué ", "なぜ", "لماذا ", "почему "]
+            .iter()
+            .any(|prefix| lower.starts_with(prefix))
+    {
         return false;
     }
     if [
@@ -163,6 +265,7 @@ pub fn eligible(s: &str) -> bool {
         "allow once",
         "approve",
         "sign in",
+        "would you believe",
         "you asked",
         "i asked",
         "asked me",
@@ -183,7 +286,7 @@ pub fn eligible(s: &str) -> bool {
     {
         return false;
     }
-    s.ends_with(['?', '？'])
+    s.ends_with(['?', '？', '؟'])
         || [
             "please ",
             "choose ",
@@ -192,9 +295,30 @@ pub fn eligible(s: &str) -> bool {
             "let me know ",
             "i need your ",
             "请选择",
+            "請選擇",
+            "send me ",
+            "tell me ",
+            "say yes ",
+            "do u want ",
+            "do you want ",
         ]
         .iter()
         .any(|word| lower.starts_with(word))
+}
+
+/// Rank the uncertain lines locally before asking for a second opinion.
+/// The caller filters the whole preview for secrets and code blocks.
+/// A larger preview or a confident match needs no second reader.
+#[must_use]
+pub fn uncertain(text: &str) -> Option<&str> {
+    if text.len() > 4096 || text.lines().count() > 32 || possible(text).is_some() {
+        return None;
+    }
+    text.lines()
+        .filter(|s| !s.starts_with("    "))
+        .map(str::trim)
+        .filter(|s| eligible(s))
+        .max_by_key(|s| score(s))
 }
 
 /// Last likely decision, exactly as written. A quotation, an unfinished code
@@ -222,6 +346,42 @@ pub fn possible(text: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // [queue.unsure]
+    #[test]
+    fn only_uncertain_requests_get_a_second_look() {
+        assert_eq!(uncertain("Where should I save this?"), None);
+        assert_eq!(uncertain("    What happened?"), None);
+        assert_eq!(uncertain(&"What happened?\n".repeat(33)), None);
+        assert_eq!(
+            uncertain("When does the meter refill?\nOption two then?"),
+            Some("Option two then?")
+        );
+    }
+
+    #[test]
+    fn decision_benchmark() {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut counts = [0_usize; 4];
+        for row in include_str!("../tests/fixtures/question-lines.txt").lines() {
+            if row.starts_with("# ") {
+                continue;
+            }
+            let (label, text) = row.split_once(' ').unwrap();
+            assert!(matches!(label, "+" | "-"));
+            assert!(
+                seen.insert(text) && !ASKS.contains(&text) && !OTHER.contains(&text),
+                "duplicate {text}"
+            );
+            let pick = possible(text);
+            assert!(pick.is_none_or(|line| line == text));
+            counts[usize::from(label == "+") * 2 + usize::from(pick.is_some())] += 1;
+        }
+        let [quiet, false_alerts, missed, found] = counts;
+        assert_eq!((quiet + false_alerts, missed + found), (100, 100));
+        println!("[TN FP FN TP] {counts:?}");
+        assert!(found >= 75 && false_alerts <= 6, "{counts:?}");
+    }
+
     #[test]
     fn brief_options_and_status_questions_are_different() {
         for line in ["Today or tomorrow?", "选择哪种颜色？", "Local or cloud?"] {
@@ -266,8 +426,12 @@ mod tests {
     proptest::proptest! {
         #[test]
         fn the_classifier_only_selects_a_complete_original_line(text in "(?s).{0,512}"){
-            if let Some(choice)=possible(&text){
+            let certain = possible(&text);
+            let tentative = uncertain(&text);
+            proptest::prop_assert!(certain.is_none() || tentative.is_none());
+            if let Some(choice) = certain.or(tentative) {
                 proptest::prop_assert!(text.lines().any(|row|row.trim()==choice));
+                proptest::prop_assert!(eligible(choice));
             }
         }
     }

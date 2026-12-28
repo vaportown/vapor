@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 use super::*;
 use proptest::prelude::*;
@@ -146,9 +146,10 @@ fn managed_policy_replaces_all_personal_choices_and_can_interrupt_a_pending_edit
             revision: None,
             folder_key: None,
         }],
+        ..Config::default()
     };
     let admin = effective(home, Some(managed())).unwrap();
-    assert!(admin.managed);
+    assert!(admin.policy.managed);
     let selected = admin.select(home, Codex, None).unwrap().unwrap();
     assert_ne!(selected.revision, local.revision);
     let mut broken = managed();
@@ -180,6 +181,7 @@ fn managed_projects(paths: &[(&Path, &str)]) -> Config {
                 folder_key: None,
             })
             .collect(),
+        ..Config::default()
     }
 }
 
@@ -298,8 +300,12 @@ fn the_closest_physical_folder_wins_and_never_permits_a_different_client_or_id()
             pick(folder, Codex, None).unwrap().unwrap().selection(),
             nested
         );
-        assert!(pick(folder, Codex, Some("office")).is_err());
-        assert!(pick(folder, Claude, None).is_err());
+        for result in [
+            pick(folder, Codex, Some("office")),
+            pick(folder, Claude, None),
+        ] {
+            assert!(result.unwrap_err().contains("vapor connections here"));
+        }
     }
     assert!(pick(&adjacent, Codex, None).unwrap().is_none());
     assert!(pick(&adjacent, Codex, Some("missing")).is_err());

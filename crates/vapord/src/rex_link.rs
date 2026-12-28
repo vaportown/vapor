@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! One open connection to Rex. It always holds the current layout, and it brings a pane
 //! forward without starting a program.
@@ -36,7 +36,7 @@ pub(crate) use shell::clear as clear_shell;
 pub(crate) use typed::run;
 pub(crate) use vapor_proto::home::OurGroup;
 
-/// The API revision of the oldest Rex that has everything the script calls.
+/// The API revision of the oldest Rex with the required methods.
 const OLDEST: u32 = 26;
 
 /// How long a jump may take before Vapor says that Rex didn't answer.
@@ -498,6 +498,70 @@ pub(crate) fn session_panes(
     Some((layout, owned))
 }
 
+/// [sessions.rex-untouched] Only move tabs in the Sessions group Vapor made.
+/// An older pane can have an opening in the session record alone.
+fn tab_order(state: &DaemonState) -> Option<Value> {
+    let layout = layout(state)?;
+    let (report, group, openings) = {
+        let now = state.rex_link().now();
+        let group = now.marks.sessions.id.as_ref()?;
+        if !Arc::ptr_eq(&layout, now.layout.as_ref()?)
+            || layout.name(group) != OurGroup::Sessions.label()
+        {
+            return None;
+        }
+        let mut openings = HashMap::new();
+        for pane in layout.panes.iter().filter(|p| &p.group == group) {
+            if now.shown.get(&pane.block)?.tab.is_none() {
+                continue;
+            }
+            let receipt = now.marks.session_panes.get(&pane.block);
+            if receipt.is_none_or(|(original, _)| original == group) {
+                openings.insert(pane.block.as_str(), receipt.is_some());
+            }
+        }
+        if openings.len() < 2 {
+            return None;
+        }
+        (now.report.clone(), group.clone(), openings)
+    };
+    let slots = crate::home::sessions::tab_order(state, &layout, &openings)?;
+    Some(json!({ "group": group, "report": report, "slots": slots }))
+}
+
+/// Return true to retry a busy connection or a refused move from a fresh snapshot.
+async fn order_tabs(state: &DaemonState) -> bool {
+    if status(state) != Rex::Connected {
+        return false;
+    }
+    let read = state.clone();
+    let Ok(Some(ask)) = crate::blocking::run(move || tab_order(&read)).await else {
+        return false;
+    };
+    match state.rex_link().ask(JUMP, "tabs", ask).await {
+        Ok(done) => done["again"] == true,
+        Err(_) => true,
+    }
+}
+
+/// Coalesce client updates and Rex layout reports. One retry covers a
+/// collision without polling a server that keeps declining the move.
+pub(crate) async fn keep_tabs(state: &DaemonState) {
+    let mut changes = state.home_signal().subscribe();
+    loop {
+        for _ in 0..2 {
+            time::sleep(Duration::from_millis(250)).await;
+            changes.borrow_and_update();
+            if !order_tabs(state).await {
+                break;
+            }
+        }
+        if changes.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
 /// Writes a label. Rex leaves it alone while a program other than `pid` is in front.
 pub(crate) async fn write_label(state: &DaemonState, block: &str, pid: u32, change: &Relabel) {
     let layout = layout(state).unwrap_or_default();
@@ -670,6 +734,7 @@ struct Waiting {
 #[derive(Default)]
 struct Now {
     layout: Option<Arc<Layout>>,
+    report: String,
     shown: Arc<HashMap<String, Shown>>,
     /// The script's commands go in here. Dropping it ends the script.
     commands: Option<File>,
@@ -761,7 +826,11 @@ impl Link {
         let now = &mut *self.now();
         // Whoever asked last may have stopped waiting.
         now.check();
-        let optional = run == "review" || (run == "close" && ask["ended_only"] == true);
+        if run == "tabs" && ask["report"] != now.report {
+            return Err(Miss::Unsent);
+        }
+        let optional =
+            matches!(run, "review" | "tabs") || (run == "close" && ask["ended_only"] == true);
         if optional && !now.waiting.is_empty() {
             return Err(Miss::Unsent);
         }
@@ -770,6 +839,10 @@ impl Link {
         ask["id"] = now.asked.into();
         ask["run"] = run.into();
         let line = format!("{ask}\n");
+        // Optional tab placement must never split a write to the shared pipe.
+        if run == "tabs" && line.len() > 4096 {
+            return Err(Miss::Unsent);
+        }
         match commands.write(line.as_bytes()) {
             Ok(written) if written == line.len() => {}
             // The pipe is full, which on a Mac takes 8 KiB.
@@ -991,6 +1064,7 @@ struct Up {
 #[serde(default)]
 struct Seen {
     groups: Vec<SeenGroup>,
+    report: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1200,7 +1274,7 @@ fn stop(program: &Mutex<Child>) {
 fn connect(state: DaemonState, find: &impl Fn() -> Option<DaemonState>) -> io::Result<Ended> {
     let program = state.rex_client().program();
     let program = program.ok_or(io::ErrorKind::NotFound)?;
-    let source = crate::rex_scripts::LINK.text()?;
+    let source = crate::embedded_scripts::LINK.text()?;
     let pipe = named_pipe(&state.effective_home_dir())?;
     let commands = private_file::open_pipe(&pipe)?;
     let (lines, out) = io::pipe()?;
@@ -1217,7 +1291,9 @@ fn connect(state: DaemonState, find: &impl Fn() -> Option<DaemonState>) -> io::R
     }
     let mut rex = Command::new(program)
         .args(["--autostart=false", "do", "-", "--all", "--args"])
-        .arg(json!({"pipe": pipe, "oldest": OLDEST, "groups": groups}).to_string())
+        .arg(
+            json!({"pipe": pipe, "oldest": OLDEST, "groups": groups, "link": random()}).to_string(),
+        )
         // A daemon that was started from a Rex pane must not act as that pane.
         .env_remove("REX_BLOCK")
         .env_remove("REX_SESSION")
@@ -1320,6 +1396,7 @@ fn heard(state: &DaemonState, said: Said, ended: &mut Ended) {
             let mut now = link.now();
             now.waiting.remove(&0);
             now.layout = Some(layout);
+            now.report = seen.report;
             now.shown = Arc::new(shown);
         }
         let first = !std::mem::replace(&mut ended.was_up, true);

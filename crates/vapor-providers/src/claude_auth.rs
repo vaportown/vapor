@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Observe the native CLI's view of a local Claude profile. Its credential store
 //! may be the OS keychain. A key or token in the environment is no login, and no

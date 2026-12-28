@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Facts about the host: the operating system's version, the administrator's managed
 //! settings, and the variables that lead to the internet.

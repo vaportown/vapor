@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Several sessions can meet one Codex limit together. Only callers waiting on
 //! the same enrollment revision can share the result of an automatic check.

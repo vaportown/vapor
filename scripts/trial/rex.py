@@ -1,5 +1,5 @@
 # Copyright 2026 XTE Industries LLC
-# SPDX-License-Identifier: FSL-1.1-MIT
+# SPDX-License-Identifier: MIT
 
 """Rex for the trial: the program itself from its maker, a client for its control socket, and a stand-in for its app."""
 import base64, hashlib, json, os, platform, queue, shutil, socket, struct, subprocess, threading, time

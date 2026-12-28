@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Approval keys, menu redraws and terminal notices.
 
@@ -185,6 +185,42 @@ fn a_failed_approval_flush_never_writes_again_on_a_redrawn_menu() {
     assert!(approver.waiting_on_person().is_some());
     let done = approver.client_exited(1_005, LastScreen::Prompt).unwrap();
     assert_eq!(done.state, ApprovalState::Withdrawn);
+}
+
+// [queue.changed] [queue.answer-once]
+#[test]
+fn a_title_update_between_question_selection_and_write_requires_a_fresh_read() {
+    let (mut pty, reader, written, _) = idle_handoff_client();
+    let send = || pty.write_key_if_current(b"\r", || true).unwrap();
+    let pending = pty.write_key_if_current(b"\r", || {
+        assert!(pty.writer.try_lock().is_err());
+        reader
+            .send(PtyEvent::Output(b"\x1b]0;New title\x07".to_vec()))
+            .unwrap();
+        true
+    });
+    assert!(matches!(pending, Ok(KeyWrite::ReadAgain)));
+    assert!(matches!(send(), KeyWrite::ReadAgain));
+    assert!(matches!(
+        pty.write_key_if_current(b"\r", || false),
+        Ok(KeyWrite::Cancelled)
+    ));
+    assert_eq!(written.text(), "");
+    assert!(pty.drain_before_key(&mut io::sink(), false).unwrap());
+    assert!(matches!(
+        pty.write_key_if_current(b"\r", || true),
+        Ok(KeyWrite::Written)
+    ));
+    assert_eq!(written.text(), "\r");
+
+    pty.writer = Arc::new(Mutex::new(Box::new(FlushFails(written.clone()))));
+    assert!(pty.write_key_if_current(b"\n", || true).is_err());
+    assert_eq!(written.text(), "\r\n");
+    pty.eof_seen = true;
+    assert!(matches!(
+        pty.write_key_if_current(b"\r", || true),
+        Ok(KeyWrite::Cancelled)
+    ));
 }
 
 #[test]

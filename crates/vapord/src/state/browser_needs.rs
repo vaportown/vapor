@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Follow Browser requests on this Mac without changing what a wrapper reported.
 //! A wait is attached to one running session. Each reply is a complete snapshot.

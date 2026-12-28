@@ -1,10 +1,10 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 import Foundation
 
 /// Wire format version for `GET /v1/home/feed?format=...`, matching `vapor_proto::home::FORMAT`.
-public let homeWireFormat: UInt32 = 9
+public let homeWireFormat: UInt32 = 10
 
 public enum RexState: String, Codable, Equatable, Sendable {
     case connected
@@ -230,10 +230,31 @@ public struct MissionSummary: Equatable, Sendable, Decodable {
         public struct Requirement: Equatable, Sendable, Decodable {
             public let id: String
             public let digest: String
+
+            public init(id: String, digest: String) {
+                self.id = id
+                self.digest = digest
+            }
         }
 
         public let required: [Requirement]
         public let problem: String?
+
+        public init(required: [Requirement], problem: String? = nil) {
+            self.required = required
+            self.problem = problem
+        }
+
+        public var ids: String {
+            required.map(\.id).joined(separator: ", ")
+        }
+
+        public var summary: String {
+            if let problem {
+                return "Required checks (\(ids)) · \(problem)"
+            }
+            return "Required checks passed (\(ids))"
+        }
     }
 
     public let id: String
@@ -530,4 +551,196 @@ public enum DaemonConnectionState: Equatable, Sendable {
     case offline(String)
     case formatMismatch
     case authRefused
+}
+
+// MARK: - Field Checks Wire Models
+
+public enum FieldCheckRunner: String, Equatable, Sendable, Decodable {
+    case node
+    case rust
+}
+
+public enum FieldCheckOutcome: String, Equatable, Sendable, Decodable {
+    case passed
+    case failed
+    case incomplete
+}
+
+public enum FieldCheckState: String, Equatable, Sendable, Decodable {
+    case missing
+    case stale
+    case incomplete
+    case failed
+    case advisory
+    case passed
+}
+
+public struct FieldCheckSpec: Equatable, Sendable, Decodable {
+    public let id: String
+    public let claim: String
+    public let tests: [String]
+    public let files: [String]
+    public let counterexample: String
+    public let control: String
+    public let runner: FieldCheckRunner
+    public let command: [String]
+    public let cases: [String]
+
+    public init(
+        id: String,
+        claim: String,
+        tests: [String],
+        files: [String],
+        counterexample: String,
+        control: String,
+        runner: FieldCheckRunner,
+        command: [String],
+        cases: [String]
+    ) {
+        self.id = id
+        self.claim = claim
+        self.tests = tests
+        self.files = files
+        self.counterexample = counterexample
+        self.control = control
+        self.runner = runner
+        self.command = command
+        self.cases = cases
+    }
+}
+
+public struct FieldCheckAttempt: Equatable, Sendable, Decodable {
+    public let number: UInt64
+    public let worktree: String
+    public let revision: String
+    public let clean: Bool
+    public let digest: String
+    public let decision: UInt64?
+    public let author: String?
+    public let started: UInt64
+    public let finished: UInt64?
+    public let outcome: FieldCheckOutcome
+    public let failedCase: String?
+
+    public init(
+        number: UInt64,
+        worktree: String,
+        revision: String,
+        clean: Bool,
+        digest: String,
+        decision: UInt64? = nil,
+        author: String? = nil,
+        started: UInt64,
+        finished: UInt64? = nil,
+        outcome: FieldCheckOutcome,
+        failedCase: String? = nil
+    ) {
+        self.number = number
+        self.worktree = worktree
+        self.revision = revision
+        self.clean = clean
+        self.digest = digest
+        self.decision = decision
+        self.author = author
+        self.started = started
+        self.finished = finished
+        self.outcome = outcome
+        self.failedCase = failedCase
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case number, worktree, revision, clean, digest, decision, author, started, finished, outcome
+        case failedCase = "failed_case"
+    }
+}
+
+public struct FieldCheckReplayImpact: Equatable, Sendable, Decodable {
+    public let otherRevision: Bool
+    public let otherWorktree: Bool
+    public let missions: Int
+    public let requests: Int
+    public let inSession: Bool
+
+    public init(
+        otherRevision: Bool = false,
+        otherWorktree: Bool = false,
+        missions: Int = 0,
+        requests: Int = 0,
+        inSession: Bool = false
+    ) {
+        self.otherRevision = otherRevision
+        self.otherWorktree = otherWorktree
+        self.missions = missions
+        self.requests = requests
+        self.inSession = inSession
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case otherRevision = "other_revision"
+        case otherWorktree = "other_worktree"
+        case missions
+        case requests
+        case inSession = "in_session"
+    }
+}
+
+public struct FieldCheckFinding: Equatable, Sendable, Decodable {
+    public let check: FieldCheckSpec
+    public let digest: String
+    public let decision: UInt64?
+    public let state: FieldCheckState
+    public let attempts: [FieldCheckAttempt]
+    public let replayImpact: FieldCheckReplayImpact?
+
+    public init(
+        check: FieldCheckSpec,
+        digest: String,
+        decision: UInt64? = nil,
+        state: FieldCheckState,
+        attempts: [FieldCheckAttempt] = [],
+        replayImpact: FieldCheckReplayImpact? = nil
+    ) {
+        self.check = check
+        self.digest = digest
+        self.decision = decision
+        self.state = state
+        self.attempts = attempts
+        self.replayImpact = replayImpact
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case check, digest, decision, state, attempts
+        case replayImpact = "replay_impact"
+    }
+}
+
+public struct FieldChecksReport: Equatable, Sendable, Decodable {
+    public let worktree: String
+    public let revision: String
+    public let clean: Bool
+    public let checks: [FieldCheckFinding]
+
+    public init(
+        worktree: String = "",
+        revision: String,
+        clean: Bool,
+        checks: [FieldCheckFinding]
+    ) {
+        self.worktree = worktree
+        self.revision = revision
+        self.clean = clean
+        self.checks = checks
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case worktree, revision, clean, checks
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        worktree = try container.decodeIfPresent(String.self, forKey: .worktree) ?? ""
+        revision = try container.decode(String.self, forKey: .revision)
+        clean = try container.decode(Bool.self, forKey: .clean)
+        checks = try container.decode([FieldCheckFinding].self, forKey: .checks)
+    }
 }

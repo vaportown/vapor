@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Copyright 2026 XTE Industries LLC
-# SPDX-License-Identifier: FSL-1.1-MIT
+# SPDX-License-Identifier: MIT
 
 # Build and sign the macOS Vapor.app bundle.
 # Usage:
@@ -103,6 +103,7 @@ done < <(otool -l "$main" | awk '$1 == "cmd" { r = ($2 == "LC_RPATH") } r && $1 
 install_name_tool -add_rpath '@executable_path/../Frameworks' "$main"
 
 if [[ $app_only == 0 ]]; then
+  cp "$repo_root/crates/vapor-home/src/marks/LobeHub-LICENSE.txt" "$app_stage/Contents/Resources/"
   helpers="$app_stage/Contents/Helpers"
   mkdir "$helpers"
   trail=("$runtime"/vapor-trail-*)

@@ -1,5 +1,5 @@
 # Copyright 2026 XTE Industries LLC
-# SPDX-License-Identifier: FSL-1.1-MIT
+# SPDX-License-Identifier: MIT
 
 """Exercise the exact distribution archive from this checkout."""
 import argparse
@@ -47,7 +47,7 @@ with tempfile.TemporaryDirectory(prefix="vapor-release-", dir="/tmp") as tempora
         members = package.getmembers()
         expected = {
             f"{extracted.name}/{name}" for name in
-            ("vapor", "vapord", "vapor-plugin-host", trail, "LICENSE", "README.md", "SOURCE_COMMIT")
+            ("vapor", "vapord", "vapor-plugin-host", trail, "LICENSE", "LobeHub-LICENSE.txt", "README.md", "SOURCE_COMMIT")
         }
         assert {item.name.rstrip("/") for item in members} == expected
         assert len(members) == len(expected)
@@ -61,6 +61,9 @@ with tempfile.TemporaryDirectory(prefix="vapor-release-", dir="/tmp") as tempora
     assert (extracted / "vapor").samefile(extracted / "vapord")
     assert not (extracted / "vapor").samefile(extracted / "vapor-plugin-host")
     assert (extracted / "SOURCE_COMMIT").read_text().strip() == source
+    assert (extracted / "LICENSE").read_bytes() == Path("LICENSE").read_bytes()
+    marks = Path("crates/vapor-home/src/marks/LobeHub-LICENSE.txt")
+    assert (extracted / marks.name).read_bytes() == marks.read_bytes()
     if os.environ.get("VAPOR_SIZE_MODE"):
         assert os.environ["VAPOR_BUILD_COMMIT"] == source
     # Surface size deltas before subprocess smoke tests. Keep the original
@@ -98,7 +101,7 @@ with tempfile.TemporaryDirectory(prefix="vapor-release-", dir="/tmp") as tempora
     assert preview["source"] == "sample" and all(s["behavior_unchanged"] for s in preview["samples"])
     narrow, split, wide = preview["samples"]
     assert narrow["models_replaced"] == 1 and split["hidden"] == 1 and not split["changes"]
-    for frame, before in ((narrow, "Opus"), (wide, None)):
+    for frame, before in ((narrow, "Opus high"), (wide, None)):
         change, = frame["changes"]
         assert change["session"] == change["tap_session"] == "s2"
         assert change["before"] == before and change["after"] == "2/7"

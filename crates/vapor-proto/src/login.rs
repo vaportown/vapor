@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! What Vapor knows about a login besides its limits: the details the local host verified with a
 //! provider, and whether it shares the person's instructions, tools, and sessions.

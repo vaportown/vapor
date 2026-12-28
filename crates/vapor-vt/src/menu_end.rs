@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Whether a menu or a form holds the keyboard. This finds the dialogs that no other reader
 //! knows, and those whose top is off the screen.

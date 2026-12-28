@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Only Antigravity can offer Opus on the same login as a refused Gemini turn.
 //! This choice must not add an Antigravity route for another client's Opus models.

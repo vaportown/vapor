@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 use super::*;
 use crate::fit;
@@ -136,6 +136,7 @@ Vapor does these without asking.
 [ ] Continue incomplete turns      After errors, limits, or missed work.
 [✓] Switch logins at usage limits  The conversation can go to any client.
 [✓] Run Vapor Shepherd             Checks health and lost work every 2h.
+[ ] Muse Glimmer hints             Send question lines to local Ollama.
 [✓] Summarize sessions             Session text goes to Claude, Codex, or
                                    Antigravity, at most 20 cents a day.";
     for room in [0, 11, TALL] {
@@ -160,10 +161,12 @@ Vapor does these without asking.
     The conversation can go to any client.
 [✓] Run Vapor Shepherd
     Checks health and lost work every 2h.
+[ ] Muse Glimmer hints
+    Send question lines to local Ollama.
 [✓] Summarize sessions
     Session text goes to Claude, Codex, or
     Antigravity, at most 20 cents a day.";
-    assert_eq!(text(&rows(&list, 50, 20).lines), under);
+    assert_eq!(text(&rows(&list, 50, 22).lines), under);
     // On a phone, everything to press has space under it.
     let phone = "\
 Model quality for new sessions
@@ -243,25 +246,24 @@ fn a_sentence_has_one_row_from_eighty_columns_on_and_none_ends_with_a_word_alone
 #[test]
 fn under_the_names_the_list_uses_the_room_there_is() {
     let settings = sample::quiet().settings;
-    let six = List::of(&Setting::FIRST_RUN, &settings, &Chosen::default());
+    let setup = List::of(&Setting::FIRST_RUN, &settings, &Chosen::default());
     let list = all(&settings);
     let blanks = |rows: &Rows| rows.lines.iter().filter(|line| is_blank(line)).count();
     for (room, used, blank, short) in [
-        (60, 35, 10, false),
-        (35, 35, 10, false),
-        (34, 26, 1, false),
-        (26, 26, 1, false),
-        (25, 18, 1, true),
-        // Fewer have to scroll.
-        (4, 18, 1, true),
+        (60, 38, 11, false),
+        (38, 38, 11, false),
+        (37, 28, 1, false),
+        (28, 28, 1, false),
+        (27, 20, 1, true),
+        (4, 20, 1, true),
     ] {
         let rows = rows(&list, 50, room);
         let shown = (rows.lines.len(), blanks(&rows), rows.short);
         assert_eq!(shown, (used, blank, short), "{room}");
     }
     // When `may` is false, every first-run sentence stays visible.
-    for (room, used) in [(26, 26), (25, 20), (20, 20), (4, 20)] {
-        let rows = six.rows(&cx(50), room, false);
+    for (room, used) in [(29, 29), (28, 22), (22, 22), (4, 22)] {
+        let rows = setup.rows(&cx(50), room, false);
         assert_eq!((rows.lines.len(), rows.short), (used, false), "{room}");
     }
 
@@ -281,6 +283,8 @@ Vapor does these without asking.
   [✓] Also switch to another client
 [✓] Focus Needs you when idle
 [✓] Run Vapor Shepherd
+[ ] Muse Glimmer hints
+    Send question lines to local Ollama.
 [✓] Summarize sessions
     Session text goes to Claude, Codex, or
     Antigravity, at most 20 cents a day.
@@ -322,13 +326,22 @@ fn the_last_row_says_what_the_list_leaves_out_and_what_enter_does() {
             (75, "Enter turn off"),
             (100, "Enter turn off"),
         ] {
+            let does = if item.on {
+                does.into()
+            } else {
+                does.replace("off", "on")
+            };
             assert_eq!(of(setting, false, width), format!("{says}  {does}"));
         }
         // A phone has no room for the words. Its list has those that nobody may miss, like every
         // other.
         assert_eq!(
             of(setting, false, 37),
-            format!("{}  ↵ off", setting.label())
+            format!(
+                "{}  ↵ {}",
+                setting.label(),
+                if item.on { "off" } else { "on" }
+            )
         );
     }
     let turns = Setting::ContinueTurns;
@@ -726,7 +739,7 @@ proptest! {
     fn every_row_fits_and_no_word_gets_lost(
         width in 27_u16..=140,
         room in 0_usize..60,
-        switches in proptest::collection::vec((any::<bool>(), any::<bool>()), 7),
+        switches in proptest::collection::vec((any::<bool>(), any::<bool>()), ALL.len()),
         (balanced, fixed, saved) in any::<(bool, bool, bool)>(),
         first in any::<bool>(),
     ) {
@@ -763,8 +776,8 @@ proptest! {
             if !rows.short || item.must {
                 whole.push(item.says.clone());
             }
-            let summaries = item.what == What::Switch(Setting::SummarizeSessions);
-            if width < 48 && summaries && !item.fixed {
+            let notice = matches!(item.what, What::Switch(Setting::SummarizeSessions | Setting::QuestionHints));
+            if width < 48 && notice && !item.fixed {
                 whole.push(item.more.clone());
             }
         }

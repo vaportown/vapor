@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! The event envelope: one JSON object per event, the same for every type.
 //!
@@ -84,16 +84,7 @@ pub struct EventType(String);
 
 impl EventType {
     pub fn parse(value: &str) -> Result<Self, String> {
-        let segments: Vec<&str> = value.split('.').collect();
-        let valid = value.len() <= 128
-            && (2..=8).contains(&segments.len())
-            && segments.iter().all(|segment| {
-                !segment.is_empty()
-                    && segment.bytes().all(|b| {
-                        b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-')
-                    })
-            });
-        if valid {
+        if vapor_proto::targets::event_type(value) {
             Ok(Self(value.to_owned()))
         } else {
             Err(format!("invalid event type {value:?}"))
@@ -137,15 +128,7 @@ pub struct Subject {
 
 impl Subject {
     pub fn new(kind: &str, id: &str) -> Result<Self, String> {
-        let kind_ok = !kind.is_empty()
-            && kind.len() <= 32
-            && kind
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
-        let id_ok = !id.is_empty()
-            && id.len() <= 256
-            && !id.chars().any(|c| c.is_whitespace() || c.is_control());
-        if kind_ok && id_ok {
+        if vapor_proto::targets::subject(kind, id) {
             Ok(Self {
                 kind: kind.to_owned(),
                 id: id.to_owned(),

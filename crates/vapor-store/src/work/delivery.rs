@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! [work.request] An assignment and its inbox line commit together. A wrapper
 //! sending the line and a session opening the request are separate observations.

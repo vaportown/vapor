@@ -125,12 +125,12 @@ jobs:
             echo "Expected one versioned Vapor Trail executable in $stage." >&2
             exit 1
           fi
-          cp LICENSE README.md "$stage/"
+          cp LICENSE crates/vapor-home/src/marks/LobeHub-LICENSE.txt README.md "$stage/"
           git rev-parse HEAD > "$stage/SOURCE_COMMIT"
           # Listing vapor first makes vapord its hard link on both BSD and GNU tar.
           COPYFILE_DISABLE=1 tar -C dist -czf "dist/$prefix.tar.gz" \
             "$prefix/vapor" "$prefix/vapord" "$prefix/vapor-plugin-host" \
-            "$prefix/$helper" "$prefix/LICENSE" "$prefix/README.md" "$prefix/SOURCE_COMMIT"
+            "$prefix/$helper" "$prefix/LICENSE" "$prefix/LobeHub-LICENSE.txt" "$prefix/README.md" "$prefix/SOURCE_COMMIT"
 
       - name: Verify the Mac app with this archive’s runtime
         if: endsWith(matrix.target, '-apple-darwin')

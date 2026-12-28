@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Own the same private stdio lease as OpenCode's standalone launcher.
 //! The TUI and this reader connect to that one server. No server discovery,

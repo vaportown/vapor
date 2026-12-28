@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Local read-only session sweep (`POST /v1/shepherd/sweep`).
 //!
@@ -156,6 +156,7 @@ pub(crate) fn collect_and_evaluate(
     state: &DaemonState,
     request: &SessionSweepRequest,
 ) -> SessionSweepReport {
+    let network = state.network().reading();
     let now = DaemonState::now_secs();
     let host_id = state.host_id().clone();
     let mut unknowns: Vec<SweepUnknown> = Vec::new();
@@ -203,6 +204,8 @@ pub(crate) fn collect_and_evaluate(
             since_secs: request.since_secs,
             stale_after_secs: request.stale_after_secs,
             rex_status,
+            network,
+            network_waits: Vec::new(),
             summary: Default::default(),
             findings: Vec::new(),
             unknowns: vec![SweepUnknown {
@@ -616,6 +619,9 @@ pub(crate) fn collect_and_evaluate(
             canonical_worktree,
             folder_missing,
             state: task.state,
+            waiting_for_network: task.provider == vapor_proto::ProviderKind::Codex
+                && task.attention.is_none()
+                && task.headline == vapor_proto::LiveActivity::WaitingForNetwork.label(),
             ended_reason,
             exit_code: crate::tasks::exit_code(task),
             cut_off: crate::tasks::cut_off(task),
@@ -672,6 +678,7 @@ pub(crate) fn collect_and_evaluate(
         exclude_session: request.exclude_session.clone(),
         include_missions: request.include_missions,
         rex_status,
+        network,
         sessions,
         worktrees: git.roots,
         prs,
@@ -1445,6 +1452,35 @@ mod tests {
             r,
             SweepReason::KeptIgnoredFiles { sample } if sample.contains("report.pdf")
         )));
+    }
+
+    // [shepherd.disk]
+    #[test]
+    fn sweep_reports_a_codex_network_wait_until_work_resumes() {
+        use vapor_proto::{LiveActivity, PoolEvent, SessionActivity};
+
+        let dir = crate::TempDir::new("sweep-network");
+        let state = test_daemon(&dir);
+        let mut session = task(&state, "editor", &dir, TaskState::Working);
+        session.pid = None;
+        let id = session.session_id.clone().unwrap();
+        state.hold_tasks().upsert(session);
+        let report = |activity: LiveActivity| {
+            state.emit_event(PoolEvent::SessionStatus {
+                session_id: id.clone(),
+                activity: SessionActivity::Working,
+                attention: None,
+                detail: Some(activity.label().into()),
+            });
+            let sweep = collect_and_evaluate(&state, &SessionSweepRequest::default());
+            serde_json::to_value(sweep).unwrap()
+        };
+        let waiting = report(LiveActivity::WaitingForNetwork);
+        assert_eq!(waiting["network_waits"], serde_json::json!(["editor"]));
+        assert_eq!(waiting["network"]["state"], "unknown");
+        assert!(!waiting.to_string().contains("private user prompt"));
+        let working = report(LiveActivity::RunningCommands);
+        assert_eq!(working["network_waits"], serde_json::json!([]));
     }
 
     // [shepherd.disk]

@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! What the person's own settings for Rex do for Vapor: Remote Control lets it switch groups,
 //! and a key goes to its screen from every group. Vapor writes there only after a yes.

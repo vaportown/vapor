@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! A source grant does not grant new destinations. The stored order and
 //! revision bind the worker, its one reservation and the publication check.

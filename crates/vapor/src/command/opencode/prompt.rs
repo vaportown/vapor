@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! One answer per setup prompt. A paste or interrupted key must never
 //! supply a second answer or become a shortcut when the workspace returns.

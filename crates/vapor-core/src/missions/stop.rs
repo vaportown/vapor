@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Auto-stopping missions: shut a mission off once its brief is met, pause and ask the person
 //! when a check or time bound is reached (defaulting to ending as failed if unanswered), and
@@ -462,6 +462,33 @@ impl Work<'_> {
             });
         policy.and_then(|p| p.until)
     }
+}
+
+// [missions.turn]
+#[test]
+fn an_open_worker_can_hold_the_mission_for_three_independent_reasons() {
+    use vapor_proto::home::Family;
+    let mut worker: Worker = serde_json::from_value(serde_json::json!({
+        "name": "w1", "brief": "Run checks", "model": Family::Opus, "stage": "open"
+    }))
+    .unwrap();
+    assert!(!worker_busy(&worker, None));
+    worker.owes = true;
+    assert!(worker_busy(&worker, None));
+    worker.owes = false;
+    worker.tell = Some(serde_json::from_str(r#"{"text":"Retry"}"#).unwrap());
+    assert!(worker_busy(&worker, None));
+    worker.tell = None;
+    let mut seen = SeenSession {
+        doing: Doing::Working,
+        turn: None,
+        silent: 0,
+        landing: None,
+        elsewhere: None,
+    };
+    assert!(worker_busy(&worker, Some(&seen)));
+    seen.doing = Doing::Idle { since: 42 };
+    assert!(!worker_busy(&worker, Some(&seen)));
 }
 
 #[cfg(test)]

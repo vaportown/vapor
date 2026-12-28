@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 use super::*;
 use crate::fit::Token;
@@ -1952,7 +1952,7 @@ proptest! {
                 prop_assert!(row.y < stage.screen.rows && row.margins.left < kept.cols.max(4));
                 prop_assert!(places.insert((row.margins.from, row.y)), "{row:?}");
             }
-            // At most one row has the orange mark, and it belongs to the highlighted part.
+            // At most one row has the focus mark, and it belongs to the highlighted part.
             let main = kept.main().map(|i| kept.rows[i].which);
             prop_assert!(main.is_none_or(|w| w == stage.screen.focus));
             // A frame that was kept is what a new one would be.

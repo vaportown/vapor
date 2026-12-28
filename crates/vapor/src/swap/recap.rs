@@ -1,11 +1,11 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Decide which request and answer can survive a switch or a second refusal.
 
 use super::{
-    CONTINUE_PROMPT, CompletedTurn, FailureKind, FailureReader, HandoffBundle, PendingHandoff,
-    ProviderKind, QueuedPrompt, Submission, claude, now_secs, stage, typed_input, unix_ms,
+    CONTINUE_PROMPT, CompletedTurn, FailureReader, HandoffBundle, PendingHandoff, ProviderKind,
+    QueuedPrompt, Submission, claude, now_secs, stage, typed_input, unix_ms,
 };
 use vapor_providers::antigravity::without_log_paths;
 
@@ -161,9 +161,8 @@ impl PendingHandoff {
             handoff_progress(reader.provider, tail, &prompt, start)
         });
         let refused = || {
-            (tail.and_then(|tail| reader.parse_failure(tail))).is_some_and(|failure| {
-                failure.kind != FailureKind::Transient && failure.at_ms > start
-            })
+            (tail.and_then(|tail| reader.parse_failure(tail)))
+                .is_some_and(|failure| !failure.kind.is_transient() && failure.at_ms > start)
         };
         match progress {
             HandoffProgress::Advanced => None,

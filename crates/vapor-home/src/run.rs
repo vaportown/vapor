@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! The loop: keys, taps, and daemon events in, frames out.
 //!
@@ -2568,7 +2568,7 @@ mod tests {
         let place = |shown: &str| {
             let mut lines = shown.lines().enumerate();
             lines.find_map(|(row, line)| {
-                let before = &line[..line.find("Fix the flaky")?];
+                let before = &line[..line.find("Rotate the signing")?];
                 Some((row + 1, before.chars().count() + 1))
             })
         };
@@ -2585,7 +2585,7 @@ mod tests {
                 _ => None,
             })
         };
-        assert_eq!(opens(12_100).as_deref(), Some("s0"));
+        assert_eq!(opens(12_100).as_deref(), Some("s1"));
         // Nobody can have aimed at what has only just come to that place.
         assert_eq!(opens(12_600), None);
     }

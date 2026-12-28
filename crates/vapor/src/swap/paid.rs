@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Claude Code goes on with paid credits once a login has used up what it includes, and it asks
 //! nobody. Vapor uses only what a login includes. It stops that turn, and the session moves or

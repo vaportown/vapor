@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Verify that wrapped sessions authenticate with `VAPOR_SESSION_CREDENTIAL`
 //! when a client strips `*TOKEN*` environment variables, and never fall back

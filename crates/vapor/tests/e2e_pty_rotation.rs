@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Real-PTY end-to-end integration tests for `PtySessionRunner` in-place rotation.
 //!
@@ -6608,27 +6608,72 @@ perl -0777 -MIO::Select -e '
     }
 
     fn answers_codex_mission_question(dir: &Path, root: &Path, tree: &Path, mission: &Path) {
+        answers_mission_question(
+            dir,
+            tree,
+            mission,
+            ProviderKind::Codex,
+            200,
+            &codex_repository_question(root, tree),
+        );
+    }
+
+    // [approvals.judge] The native notice has no path. The menu that follows
+    // it wraps the worker's path in a narrow pane.
+    fn real_pty_answers_antigravitys_wrapped_mission_folder_once() {
+        let dir = unique_temp_dir("launch-antigravity-mission-worktree");
+        let (root, _, tree) = repository(&dir);
+        let folder = tree.to_str().unwrap();
+        let cols = if folder.len().is_multiple_of(54) {
+            55
+        } else {
+            54
+        };
+        assert!(folder.len() > cols);
+        let question = format!(
+            "\x1b]7501;state=blocked:kind=permission:app=antigravity:msg=VHJ1c3QgdGhpcyBmb2xkZXI/\x07\
+             \x1b[?2026h{}\x1b[?2026l",
+            samples::ANTIGRAVITY_FOLDER_QUESTION.replace(samples::FOLDER, folder)
+        );
+        answers_mission_question(
+            &dir,
+            &tree,
+            &root,
+            ProviderKind::Antigravity,
+            cols as u16,
+            &question,
+        );
+    }
+
+    fn answers_mission_question(
+        dir: &Path,
+        tree: &Path,
+        mission: &Path,
+        provider: ProviderKind,
+        cols: u16,
+        question: &str,
+    ) {
         let cfg = dir.join("cfg");
         fs::create_dir_all(&cfg).unwrap();
-        let script = dir.join("mock_codex.sh");
+        let script = dir.join("mock_client.sh");
         write_executable_script(
             &script,
             &format!(
                 "#!/bin/sh\n{WATCHDOG}\nstty raw -echo\ncat '{}'\n\
                  key=$(dd bs=64 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\n\
                  printf \"\\033[2J\\033[HKEY=[%s]\\r\\n\" \"$key\"\nexit 0\n",
-                frame_file(dir, "question", &codex_repository_question(root, tree))
+                frame_file(dir, "question", question)
             ),
         );
         let store = LocalPoolStore::in_memory();
-        let mut login = make_claude_account("codex:a", "Account A", &cfg);
-        login.provider = ProviderKind::Codex;
+        let mut login = make_claude_account(&format!("{}:a", provider.as_str()), "Account A", &cfg);
+        login.provider = provider;
         store.upsert_account(login).unwrap();
-        let mut config = RunnerConfig::new(ProviderKind::Codex, tree.to_string_lossy());
+        let mut config = RunnerConfig::new(provider, tree.to_string_lossy());
         config.worker = true;
         config.mission = true;
         config.mission_folder = Some(mission.to_string_lossy().into_owned());
-        config.cols = 200;
+        config.cols = cols;
         config.primer = false;
         config.pace = fast_pace();
         let (events, sink) = event_log();
@@ -7036,6 +7081,146 @@ dd bs=1 count={size} of=$name-words 2>/dev/null
             assert_eq!(words(gets).unwrap(), MESSAGE, "{screen}");
             assert!(words(not).unwrap_or_default().is_empty(), "{screen}");
         }
+    }
+
+    // [settings.now] Codex may keep drawing its timer indefinitely without
+    // ending the turn or writing a terminal API failure to its conversation.
+    fn real_pty_recovers_a_codex_network_wait_once() {
+        check_codex_network_retry(NetworkCase::Waiting);
+    }
+
+    // [sessions.by-hand] This turn has already ended. Esc would interrupt the editor.
+    fn real_pty_retries_a_failed_codex_workspace_lookup_without_escape() {
+        check_codex_network_retry(NetworkCase::Failed);
+    }
+
+    fn real_pty_new_codex_request_after_reconnect_cancels_enter() {
+        check_codex_network_retry(NetworkCase::NewRequest);
+    }
+
+    enum NetworkCase {
+        Waiting,
+        Failed,
+        NewRequest,
+    }
+
+    fn check_codex_network_retry(case: NetworkCase) {
+        let ended = !matches!(case, NetworkCase::Waiting);
+        let dir = unique_temp_dir("codex-network");
+        let cfg = dir.join("cfg");
+        fs::create_dir_all(&cfg).unwrap();
+        let screen = |status: &str, draft: &str| {
+            format!(
+                "\x1b[2J\x1b[H{status}\r\n\r\n» {draft}\r\n\r\n  GPT-6.3 Astra max · ~/work · Review build · Main [default]\r\n  ← for agents · ? for shortcuts · ⌃/ for side"
+            )
+        };
+        let empty = "Ask Codex to do anything";
+        let wait = screen(
+            "• Reconnecting... waiting for network (1h 09m 19s • esc to interrupt)\r\n  └ Connection failed: error sending request",
+            empty,
+        );
+        let stopped = if ended {
+            "■ workspace routing discovery failed"
+        } else {
+            "■ Conversation interrupted - tell the model what to do differently."
+        };
+        let working = frame_file(&dir, "working", samples::CODEX_WORKING);
+        let before_idle = if ended {
+            format!(
+                r#"cat '{working}'
+sleep 0.1
+printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete","turn_id":"t1","last_agent_message":null,"error":{{"message":"workspace routing discovery failed","codex_error_info":"other"}}}}}}\n' "$({STAMP})" >&3"#
+            )
+        } else {
+            format!(
+                r#"cat '{}'
+{}
+[ "$esc" = 1b ] || exit 2
+printf '%s\n' '{{"type":"event_msg","payload":{{"type":"turn_aborted","turn_id":"t1"}}}}' >&3"#,
+                frame_file(&dir, "wait", &wait),
+                read_key("esc"),
+            )
+        };
+        let ready = dir.join("online-twice");
+        let draft = frame_file(&dir, "draft", &screen(stopped, CONTINUE_PROMPT));
+        let after_paste = if matches!(case, NetworkCase::NewRequest) {
+            format!(
+                r#"printf '%s\n' '{{"type":"event_msg","payload":{{"type":"task_started","turn_id":"t2"}}}}' >&3
+cat '{draft}'
+stty raw -echo min 0 time 10"#
+            )
+        } else {
+            format!("cat '{draft}'\n{READ_ENTER}\ncat '{working}'\nstty raw -echo min 0 time 3")
+        };
+        const ID: &str = "01a29d9f-6a00-7222-8333-444455556666";
+        let meta = serde_json::json!({"type":"session_meta",
+            "payload":{"id":ID,"cwd":dir.to_string_lossy(),"source":"cli","model_provider":"openai"}});
+        let script = dir.join("codex");
+        write_executable_script(
+            &script,
+            &format!(
+                r#"#!/bin/sh
+{WATCHDOG}
+stty raw -echo min 0 time 40
+day=$CODEX_HOME/sessions/2026/12/22
+mkdir -p "$day"
+exec 3>>"$day/rollout-2026-12-22T12-00-00-{ID}.jsonl"
+printf '%s\n' '{meta}' '{{"type":"event_msg","payload":{{"type":"task_started","turn_id":"t1"}}}}' >&3
+{before_idle}
+cat '{idle}'
+{READ_TEXT}
+[ "$text" = '{CONTINUE_PROMPT}' ] || exit 3
+[ -f '{ready}' ] || exit 5
+{after_paste}
+{READ_TEXT}
+test -z "$text"
+"#,
+                ready = ready.display(),
+                idle = frame_file(&dir, "idle", &screen(stopped, empty)),
+            ),
+        );
+        let store = LocalPoolStore::in_memory();
+        let mut login = make_claude_account("codex:a", "Account A", &cfg);
+        login.provider = ProviderKind::Codex;
+        store.upsert_account(login).unwrap();
+        let mut config = RunnerConfig::new(ProviderKind::Codex, dir.to_string_lossy());
+        config.cols = 160;
+        config.pace = fast_pace();
+        config.pace.idle_settle = Duration::from_millis(60);
+        config.pace.idle_recheck = Duration::from_millis(80);
+        config.continue_policy.first_wait_ms = 0;
+        let (events, sink) = event_log();
+        let host = SharedBuf::default();
+        let probes = AtomicU64::new(0);
+        let outcome = PtySessionRunner::new(config, store)
+            .with_network_check(move || {
+                use vapor_proto::network::State;
+                let (tx, rx) = mpsc::channel();
+                let sample = match probes.fetch_add(1, Ordering::Relaxed) {
+                    0 => State::Offline,
+                    1 => State::Online,
+                    2 => State::Unknown,
+                    4 => {
+                        fs::write(&ready, []).unwrap();
+                        State::Online
+                    }
+                    _ => State::Online,
+                };
+                tx.send(sample).unwrap();
+                rx
+            })
+            .with_event_callback(sink)
+            .with_spawn_customizer(move |_, mut spec| {
+                spec.program = script.to_string_lossy().into_owned();
+                spec
+            })
+            .run_with_writer(host.clone(), None)
+            .unwrap();
+        assert_eq!(outcome.exit_code, 0, "{}", host.as_string());
+        assert!(events.lock().unwrap().iter().any(|event| matches!(event,
+            PoolEvent::SessionStatus { detail: Some(label), .. }
+                if label == vapor_proto::LiveActivity::WaitingForNetwork.label()
+        )));
     }
 
     fn real_pty_continues_a_turn_that_failed_transiently_and_only_once() {
@@ -18252,6 +18437,9 @@ exec perl -e '
     /// same required CI jobs, slowest first. A test listed here is a test this file has,
     /// like any other.
     pub(crate) const LONG_RUN: &[crate::harness::Trial] = trials![
+        real_pty_recovers_a_codex_network_wait_once,
+        real_pty_retries_a_failed_codex_workspace_lookup_without_escape,
+        real_pty_new_codex_request_after_reconnect_cancels_enter,
         real_pty_claude_idle_session_on_a_full_login_goes_on_with_the_next_message,
         real_pty_claude_opened_again_by_hand_runs_what_it_ran_before,
         real_pty_codex_resume_by_id_starts_the_login_that_holds_the_conversation,
@@ -18339,6 +18527,7 @@ exec perl -e '
         real_pty_answers_codexs_launch_question_for_its_own_folder,
         real_pty_answers_codexs_launch_question_for_a_mission_worktree,
         real_pty_answers_codex_when_the_mission_and_worker_are_sibling_worktrees,
+        real_pty_answers_antigravitys_wrapped_mission_folder_once,
         real_pty_a_new_session_answers_for_a_repository_trusted_on_another_login,
         real_pty_a_server_outlives_the_session_that_started_it,
         real_pty_a_separate_login_opens_where_the_shell_names_its_folder,

@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Unit tests the timed run leaves out, as libtest leaves out an ignored test. Each one
 //! waits on something outside the daemon's own code: a script runtime it starts, a timeout
@@ -24,10 +24,10 @@ use std::path::Path;
 /// other libraries' ignored tests out.
 const RUN_LINE: &str = "cargo test --manifest-path \"$ROOT_DIR/Cargo.toml\" \"${tested[@]}\" --lib --quiet -- --ignored --exact \"${VAPORD_LONG_RUN[@]}\"";
 
-/// Ignored for another reason and left out of the list: one needs a Rex install and one a
-/// signed-in client, which CI does not have. They are run by hand.
+/// These need an installed Rex, a signed-in client, or a local model outside CI.
 const BY_HAND: &[&str] = &[
     "missions::desk::tests::a_real_client_takes_a_turn",
+    "prompt_history::automatic::opencode::question_model::tests::bench_glimmer",
     "rex_link::tests::two_hundred_jumps_on_a_rex_server",
 ];
 

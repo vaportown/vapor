@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! The board's rows, the defaults, and the choices made before.
 //!
@@ -63,13 +63,12 @@ pub(super) fn board(
     (rows, choices)
 }
 
-/// The login on which `shown` may start in place of the default. Nothing starts that the person
-/// didn't see before Enter.
+/// The model and login verified at Enter while the default has no room.
 pub(super) fn stands_in(
     state: &DaemonState,
     default: &Choice,
     shown: &Choice,
-) -> Result<AccountId, No> {
+) -> Result<(Started, AccountId), No> {
     let changed = |say| No::new(Refusal::Changed, say);
     let shelf = Shelf::for_start(state)?;
     let wish = wish(default).ok_or_else(|| changed("The default has changed.".into()))?;
@@ -83,7 +82,7 @@ pub(super) fn stands_in(
     let found = found.filter(|(runs, _)| {
         shown.effort == runs.choice_effort() && shown.ultra == (runs.ultra == Some(true))
     });
-    found.map(|(_, login)| login).ok_or_else(|| {
+    found.ok_or_else(|| {
         changed(format!(
             "What stands in for {name} has changed. Check it before you press Enter."
         ))
@@ -614,6 +613,9 @@ async fn keep_logins(state: &DaemonState) {
     loop {
         let reader = state.clone();
         let changed = crate::blocking::run(move || {
+            if reader.allow_subscriptions().is_err() {
+                return false;
+            }
             let (home, now) = (reader.effective_home_dir(), DaemonState::now_secs());
             let logins = logins(&reader, now);
             model_cache::due(&home, &logins, now) && model_cache::refresh(&home, &logins, now)
@@ -900,11 +902,16 @@ pub(crate) fn last_folder(state: &DaemonState) -> String {
 
 pub(crate) async fn set_default(state: &DaemonState, choice: Choice) -> Reply {
     if matches!(choice.target, Target::Connection(_)) {
-        return Err(No::new(
-            Refusal::Failed,
-            "Choose a connection for each session.",
-        ));
+        return super::connections::set_default(state, choice).await;
     }
+    if choice
+        .login
+        .as_deref()
+        .is_some_and(|id| id.starts_with("connection/"))
+    {
+        return Err(super::connections::changed());
+    }
+    super::connections::logins(state)?;
     if paid(choice.target) {
         return Err(No::new(
             Refusal::Failed,

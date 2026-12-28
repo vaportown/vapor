@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Controls for the row above the footer. Every host draws and hits the same cells.
 
@@ -86,6 +86,31 @@ fn toggle(label: &str, on: bool, target: &str) -> [Piece; 2] {
             tap: Some(Tap(target.into())),
         },
     ]
+}
+
+pub(crate) const SETTINGS: &str = "open-settings";
+
+// [screen.foot] Preserve both wake controls when the pane is narrow.
+pub(crate) fn home(state: Wake, room: u16, settings: bool) -> Option<Line> {
+    if settings {
+        for label in [" F4 Settings ", " Settings "] {
+            let Some(width) = room.checked_sub(label.len() as u16) else {
+                continue;
+            };
+            let mut row = match wake(state, width) {
+                Some(row) => row,
+                None if state.support == WakeSupport::Unavailable
+                    || wake(state, room).is_none() =>
+                {
+                    Line::new(SETTINGS, vec![])
+                }
+                None => continue,
+            };
+            row.left.push(Piece::tap(Tone::Title, label, SETTINGS));
+            return Some(row);
+        }
+    }
+    wake(state, room)
 }
 
 /// Size both labels together so turning on the first switch never moves it.

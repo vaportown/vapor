@@ -1,5 +1,5 @@
 # Copyright 2026 XTE Industries LLC
-# SPDX-License-Identifier: FSL-1.1-MIT
+# SPDX-License-Identifier: MIT
 
 """The update from an earlier 0.8 to the programs under test, and the way back. Skipped while these are that release themselves."""
 import json, time

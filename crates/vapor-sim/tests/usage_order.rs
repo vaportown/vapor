@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Three weeks of sessions on six logins, several times over. The rule by which a session
 //! gets its login is written here a second time, and both must name the same one.

@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 import AppKit
 import Foundation
@@ -13,6 +13,9 @@ public final class StatusBarController: NSObject {
 
     public var onRequestOpenInRex: (() -> Void)? {
         didSet { popoverController.onRequestOpenInRex = onRequestOpenInRex }
+    }
+    public var onRequestMissionChecks: (() -> Void)? {
+        didSet { popoverController.onRequestMissionChecks = onRequestMissionChecks }
     }
     public var onRequestQuit: (() -> Void)? {
         didSet { popoverController.onRequestQuit = onRequestQuit }

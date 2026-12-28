@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Copyright 2026 XTE Industries LLC
-# SPDX-License-Identifier: FSL-1.1-MIT
+# SPDX-License-Identifier: MIT
 """Compare searches on a temporary Harbor project using the standalone Vapor Field CLI."""
 
 import argparse
@@ -121,7 +121,15 @@ def run():
     ask.add_argument("query")
     preview = sub.add_parser("serve", help="Browse a read-only snapshot on this computer")
     preview.add_argument("--port", type=int, default=0)
+    from bench_fuel import build_parser as build_bench_parser
+    bench = sub.add_parser("bench", help="Run the three-arm verification and fuel benchmark")
+    build_bench_parser(bench)
     args = parser.parse_args()
+
+    if args.command == "bench":
+        from bench_fuel import run_benchmark
+        run_benchmark(args)
+        return
 
     fixture = json.loads(HARBOR.read_text())
     with tempfile.TemporaryDirectory() as base:

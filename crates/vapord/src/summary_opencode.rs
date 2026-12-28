@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! The local model path from Vapor's OpenCode integration. Never start an
 //! agent, inspect its project, or send tools. Paid inference has its own grant.

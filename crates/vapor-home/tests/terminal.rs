@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! The whole screen, in a real terminal and in a program of its own. A stand-in takes the
 //! daemon's place. Nothing here sleeps: each test waits for output, and a limit ends the wait
@@ -398,7 +398,7 @@ fn the_next_start_shows_the_last_screen_before_the_daemon_says_anything() {
     for words in [
         "Fix the login",
         "Codex · Sol",
-        "9 working · 3 done",
+        "4 need you · 3 done · 5 working",
         "5 active",
     ] {
         assert!(shown.contains(words), "{shown}");

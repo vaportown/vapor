@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Nothing starts this program. It ships because an installed Vapor from before 0.8 refuses
 //! a release without it.

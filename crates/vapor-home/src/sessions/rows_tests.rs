@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 use super::super::tests::{cx, head, text};
 use super::*;
@@ -30,38 +30,35 @@ fn opens(id: &str) -> Did {
 
 // [screen.rows] [sessions.count] [sessions.live]
 #[test]
-fn the_sessions_stand_in_their_groups_with_what_goes_on_in_each() {
+fn the_sessions_show_what_is_waiting_then_what_finished_then_what_is_running() {
     let home = busy();
     let list = draw(&Sessions::default(), &home, 40);
     assert_eq!(
         list,
-        " Vapor  7 sessions
->● Fix the flaky upload test  Cld·clb Opus high     2m
-   flaky-upload 4/8 · Editing upload_test.rs  3 in the background
- ! Rotate the signing keys  Cdx·coa Sol high      4m
+        ">! Rotate the signing keys  Vapor Cdx·coa Sol high      4m
    Run ./scripts/rotate-keys.sh --env staging --dry-run
- ? Add rate limits to the public API  Cld·clb Opus high     3m
+ ? Add rate limits to the public API  Vapor Cld·clb Opus high     3m
    Which store should hold the counters?
- ? Name the new settings page  Cld·clb Sonnet high   2m
+ ? Name the new settings page  Vapor Cld·clb Sonnet high   2m
    What should the page be called?
- ◇ Compare the two map libraries  Agy·ant Neon high     1m
+ ◇ Compare the two map libraries  Vapor Agy·ant Neon high     1m
    Signed out. Sign in to continue.
- ○ Draft the 2.4 release notes  Cld·clb Sonnet high  14m
-   PR #402 merged · Lists the new upload lock and nine fixes.
- ○ Trim the install script  Cdx·coa Terra low     1h
-   Removed two checks that the package does itself.
- api  4 sessions
- ● Split billing into its own service  Cld·clb Fable ultra   1m
-   split-billing 11/40 · review 1/3 · main  4 in the background
- ● Write the billing migration  Cld·clb Opus xhigh    3m
-   Compacting its conversation
- ● Port the search filters  Cdx·coa Astra high    5m
-   main
- ● Cut the cold start time  Cdx·coa Sol xhigh     6m
-   PR #421 checks passed · Measuring a cold start · main
- site  1 session
- ○ Fix the pricing table on phones  Cld·clb Sonnet high   2h
+ ○ Fix the pricing table on phones  site  Cld·clb Sonnet high   2h
    The columns wrap below 400 pixels.
+ ○ Trim the install script  Vapor Cdx·coa Terra low     1h
+   Removed two checks that the package does itself.
+ ○ Draft the 2.4 release notes  Vapor Cld·clb Sonnet high  14m
+   PR #402 merged · Lists the new upload lock and nine fixes.
+ ● Cut the cold start time  api   Cdx·coa Sol xhigh     6m
+   PR #421 checks passed · Measuring a cold start · main
+ ● Port the search filters  api   Cdx·coa Astra high    5m
+   main
+ ● Write the billing migration  api   Cld·clb Opus xhigh    3m
+   Compacting its conversation
+ ● Split billing into its own service  api   Cld·clb Fable ultra   1m
+   split-billing 11/40 · review 1/3 · main  4 in the background
+ ● Fix the flaky upload test  Vapor Cld·clb Opus high     2m
+   flaky-upload 4/8 · Editing upload_test.rs  3 in the background
  Outside Rex  1 session folded
  ↺ 12 closed in the last 7 days"
     );
@@ -78,18 +75,18 @@ fn a_narrow_row_keeps_the_title_and_the_age() {
     let list = text(&Sessions::default().lines(&home, &cx));
     assert_eq!(
         list,
-        ">● Fix the flaky upload test    2m
- ! Rotate the signing keys    4m
+        ">! Rotate the signing keys    4m
  ? Add rate … the public API    3m
  ? Name the … settings page    2m
  ◇ Compare … map libraries    1m
- ○ Draft the … release notes   14m
+ ○ Fix the … table on phones    2h
  ○ Trim the install script    1h
- ● Split billin… own service    1m
- ● Write the … migration    3m
- ● Port the search filters    5m
+ ○ Draft the … release notes   14m
  ● Cut the cold start time    6m
- ○ Fix the … table on phones    2h"
+ ● Port the search filters    5m
+ ● Write the … migration    3m
+ ● Split billin… own service    1m
+ ● Fix the flaky upload test    2m"
     );
 }
 
@@ -116,44 +113,20 @@ fn the_words_at_the_right_get_the_cells_that_no_title_needs() {
 
 // [screen.rows]
 #[test]
-fn with_less_room_the_second_rows_go_first_and_then_the_names() {
+fn with_less_room_the_titles_come_before_details_and_history() {
     let mut home = busy();
     let part = Sessions::default();
-    // Twelve titles, three groups, and two rows that lead to other sessions.
     let rows = |home: &Home, room| part.lines(home, &with(room)).len();
-    for (room, takes) in [
-        (60, 29),
-        (29, 29),
-        // The last sessions lose their second row first.
-        (28, 28),
-        (17, 17),
-        // Without the names of the groups there are two second rows again.
-        (16, 16),
-        (14, 14),
-        // Without the rows that lead to other sessions.
-        (13, 13),
-        (12, 12),
-        // Some are out of view.
-        (11, 11),
-        (3, 3),
-        (2, 2),
-        (1, 1),
-        (0, 0),
-    ] {
-        assert_eq!(rows(&home, room), takes, "{room}");
+    for room in 0..=32 {
+        assert_eq!(rows(&home, room), usize::from(room.min(26)), "{room}");
     }
-    assert!(
-        draw(&part, &home, 17).contains("\n Vapor") || draw(&part, &home, 17).starts_with(" Vapor")
-    );
-    assert!(!draw(&part, &home, 16).contains(" Vapor "));
     assert!(draw(&part, &home, 14).ends_with("12 closed in the last 7 days"));
     assert!(!draw(&part, &home, 13).contains("closed"));
-    // What the sessions say never moves anything.
     home.live.clear();
     for session in &mut home.sessions {
         session.summary.clear();
     }
-    assert_eq!(rows(&home, 60), 29);
+    assert_eq!(rows(&home, 60), 26);
     home.sessions.clear();
     home.recently_closed = 0;
     assert_eq!(rows(&home, 60), 0);
@@ -175,16 +148,16 @@ fn sessions_out_of_view_come_with_the_highlight() {
         (rows[0].clone(), rows[5].clone())
     };
     let (first, last) = page(0);
-    assert!(first.starts_with(">● Fix the flaky upload test"), "{first}");
+    assert!(first.starts_with(">! Rotate the signing keys"), "{first}");
     assert_eq!(last, " ↓ 7 more");
     // Nothing moves until the highlight has to.
     let (first, last) = page(4);
-    assert!(first.starts_with(" ● Fix the flaky upload test"), "{first}");
+    assert!(first.starts_with(" ! Rotate the signing keys"), "{first}");
     assert_eq!(last, " ↓ 7 more");
     assert_eq!(page(1), (" ↑ 2 more".to_owned(), " ↓ 6 more".to_owned()));
     let (first, last) = page(6);
     assert_eq!(first, " ↑ 7 more");
-    assert!(last.starts_with(">○ Fix the pricing table"), "{last}");
+    assert!(last.starts_with(">● Fix the flaky upload"), "{last}");
     assert_eq!(press(&mut part, &home, 6, Code::Down), Did::Pass);
     // On the way up they also wait until the highlight comes to the first one.
     let titles = |part: &Sessions| {
@@ -197,10 +170,10 @@ fn sessions_out_of_view_come_with_the_highlight() {
         assert_eq!(titles(&part), below);
     }
     press(&mut part, &home, 6, Code::Up);
-    assert_eq!(titles(&part), ["more ↑", "s6", "s7", "s8", "s9", "more ↓"]);
+    assert_eq!(titles(&part), ["more ↑", "s5", "s10", "s9", "s8", "more ↓"]);
     // Two rows have the session with the highlight, and say how many others there are.
     let two = draw(&part, &home, 2);
-    assert!(two.starts_with(">○ Trim the install script"), "{two}");
+    assert!(two.starts_with(">○ Draft the 2.4 release notes"), "{two}");
     assert!(two.ends_with("\n ↓ 5 more"), "{two}");
     // A tap on what is out of view opens the whole list.
     let more = part.lines(&home, &with(6)).remove(0);
@@ -214,21 +187,21 @@ fn the_highlight_goes_through_the_sessions_and_on_to_the_next_part() {
     let home = busy();
     let mut part = Sessions::default();
     part.enter(From::Above, &home, &with(40));
-    assert_eq!(part.at, Item::Session("s0".into()));
+    assert_eq!(part.at, Item::Session("s1".into()));
     assert_eq!(press(&mut part, &home, 40, Code::Up), Did::Pass);
     // Letters are for the prompt.
     for code in [Code::Char('l'), Code::Backspace, Code::Esc] {
         assert_eq!(press(&mut part, &home, 40, code), Did::Pass);
     }
     press(&mut part, &home, 40, Code::Down);
-    assert_eq!(press(&mut part, &home, 40, Code::Enter), opens("s1"));
+    assert_eq!(press(&mut part, &home, 40, Code::Enter), opens("s2"));
 
     part.enter(From::Below, &home, &with(40));
     assert_eq!(part.at, Item::Head(GONE.into()));
     assert_eq!(press(&mut part, &home, 40, Code::Down), Did::Pass);
     press(&mut part, &home, 40, Code::Up);
     press(&mut part, &home, 40, Code::Up);
-    assert_eq!(part.at, Item::Session("s11".into()));
+    assert_eq!(part.at, Item::Session("s0".into()));
     // The search starts from there.
     let mut other = Sessions {
         at: part.at.clone(),
@@ -242,61 +215,47 @@ fn the_highlight_goes_through_the_sessions_and_on_to_the_next_part() {
     press(&mut other, &home, 40, Code::Char('/'));
     for part in [part, other] {
         assert!(part.open());
-        assert_eq!(part.at, Item::Session("s11".into()));
+        assert_eq!(part.at, Item::Session("s0".into()));
     }
 }
 
 // [sessions.count]
 #[test]
-fn a_group_folds_from_any_of_its_sessions_and_unfolds_again() {
+fn outside_sessions_fold_without_hiding_rex_sessions() {
     let home = busy();
-    let mut part = Sessions {
-        at: Item::Session("s8".into()),
-        ..Sessions::default()
+    let mut part = Sessions::default();
+    let tap = |part: &Sessions| {
+        part.lines(&home, &with(40))
+            .into_iter()
+            .filter_map(|line| line.tap)
+            .find(|tap| tap.0 == "head outside")
+            .unwrap()
     };
+    part.tap(&tap(&part), &home, &with(40));
+    assert_eq!(part.at, Item::Session("s12".into()));
     press(&mut part, &home, 40, Code::Left);
-    assert_eq!(part.at, Item::Head("in api".into()));
-    let list = draw(&part, &home, 40);
-    assert!(
-        list.contains("\n>api") && list.contains("4 sessions folded\n"),
-        "{list}"
-    );
-    assert!(!list.contains("Split billing"), "{list}");
+    assert_eq!(part.at, Item::Head(OUTSIDE.into()));
+    assert!(!draw(&part, &home, 40).contains("Check the backup"));
     press(&mut part, &home, 40, Code::Enter);
-    assert_eq!(part.at, Item::Session("s7".into()));
-
-    let name = |part: &Sessions| {
-        let lines = part.lines(&home, &with(40)).into_iter();
-        let mut taps = lines.filter_map(|line| line.tap);
-        taps.find(|tap| tap.0 == "head in api").unwrap()
-    };
-    part.tap(&name(&part), &home, &with(40));
-    assert!(part.turned.contains("in api"));
-    part.tap(&name(&part), &home, &with(40));
-    assert!(part.turned.is_empty());
+    assert!(draw(&part, &home, 40).contains("Check the backup"));
+    part.tap(&tap(&part), &home, &with(40));
+    assert!(!part.outside_open);
 }
 
 // [sessions.count] [screen.rows]
 #[test]
-fn one_group_alone_has_its_name_where_nothing_else_needs_the_row() {
+fn custom_group_names_follow_the_session_when_it_moves() {
     let mut home = busy();
-    let of_api = |session: &Session| super::super::group_name(&busy(), session) == "api";
-    home.sessions.retain(of_api);
-    home.recently_closed = 0;
-    let mut part = Sessions::default();
-    // Its four sessions have two rows each.
-    for (room, rows) in [(8, 8), (9, 9), (40, 9)] {
-        let list = draw(&part, &home, room);
-        assert_eq!(list.lines().count(), rows, "{list}");
-        assert_eq!(list.starts_with(" api  4 sessions\n"), room > 8, "{list}");
+    home.sessions.truncate(1);
+    home.groups[0].name = "Books".into();
+    let part = Sessions::default();
+    let title = |home: &Home| part.lines(home, &with(40))[0].text();
+    assert!(title(&home).contains("Books"));
+    if let Place::Rex { group, .. } = &mut home.sessions[0].place {
+        *group = "api".into();
     }
-    // In a lower pane nothing would say that it is folded, so it never folds.
-    assert_eq!(part.lines(&home, &with(40))[0].tap, None);
-    press(&mut part, &home, 40, Code::Left);
-    part.turned.insert("in api".into());
-    let list = draw(&part, &home, 40);
-    assert!(list.starts_with(" api  4 sessions\n"), "{list}");
-    assert!(list.contains("Split billing"), "{list}");
+    assert!(title(&home).contains("api"));
+    assert!(!title(&home).contains("Books"));
 }
 
 // [screen.tap]
@@ -318,7 +277,10 @@ fn a_tap_on_either_row_of_a_session_opens_its_pane() {
 #[test]
 fn chapters_take_the_place_of_the_second_row_and_move_no_other_part() {
     let home = busy();
-    let mut part = Sessions::default();
+    let mut part = Sessions {
+        at: Item::Session("s0".into()),
+        ..Sessions::default()
+    };
     press(&mut part, &home, 20, Code::Right);
     let list = draw(&part, &home, 20);
     let rows = "
@@ -326,7 +288,7 @@ fn chapters_take_the_place_of_the_second_row_and_move_no_other_part() {
    3  Reproduce it          Fails 3 times in 50 with two uploads.
    2  Read the queue code   One worker owns the lock, two can retry.
    1  Set up the branch     Tests pass on a fresh checkout.
- ! Rotate the signing keys ";
+ Outside Rex";
     assert!(list.contains(rows), "{list}");
     assert_eq!(list.lines().count(), 20);
     // Esc closes them before it does anything else.
@@ -346,7 +308,10 @@ fn arrow_shows_live_words_in_a_narrow_pane_before_the_first_chapter() {
     latest.kind = vapor_proto::home::MomentKind::Update;
     latest.text = "Checking timing".into();
     recent.moments.push(latest);
-    let mut part = Sessions::default();
+    let mut part = Sessions {
+        at: Item::Session("s0".into()),
+        ..Sessions::default()
+    };
     let narrow = Cx {
         width: 40,
         beside: None,
@@ -370,7 +335,13 @@ fn arrow_shows_live_words_in_a_narrow_pane_before_the_first_chapter() {
 
 #[test]
 fn opened_chapters_come_into_view_with_their_session() {
-    let home = busy();
+    let mut home = busy();
+    // Give the two sessions with chapters positions zero and five.
+    for (index, s) in home.sessions.iter_mut().take(12).enumerate() {
+        s.state = SessionState::Working;
+        s.repository = Some("test".into());
+        s.started = index as u64;
+    }
     let mut part = Sessions::default();
     let keys = |part: &Sessions, room| {
         let lines = part.lines(&home, &with(room)).into_iter();
@@ -404,14 +375,14 @@ fn the_highlight_stays_at_its_place_when_a_session_ends() {
     let mut home = busy();
     let mut part = Sessions::default();
     part.enter(From::Above, &home, &with(40));
-    press(&mut part, &home, 40, Code::Down);
+    assert_eq!(part.at, Item::Session("s1".into()));
     home.sessions[1].state = SessionState::Closed;
     home.sessions[1].place = Place::Nowhere;
     part.changed(&home, &with(40));
     assert_eq!(part.at, Item::Session("s2".into()));
     // The pane became small, so there is only the heading.
     assert!(part.lines(&home, &with(0)).is_empty());
-    let counts = "◎ Sessions · 8 working · 3 done  Rex order · / find";
+    let counts = "◎ Sessions · 3 need you · 3 done · 5 working  / find";
     assert_eq!(head(&part, &home, 75), counts);
 }
 
@@ -506,14 +477,14 @@ proptest! {
         room in 0_u16..70,
         width in 10_u16..130,
         kept in prop::collection::vec(any::<bool>(), 24),
-        by_time in any::<bool>(),
+        outside_open in any::<bool>(),
         keys in prop::collection::vec(0_usize..5, 0..40),
     ) {
         let mut home = rough();
         let mut kept = kept.into_iter().cycle();
         home.sessions.retain(|_| kept.next().unwrap_or_default());
         let cx = Cx { width, ..with(room) };
-        let mut part = Sessions { by_time, ..Sessions::default() };
+        let mut part = Sessions { outside_open, ..Sessions::default() };
         for key in keys {
             let codes = [Code::Down, Code::Up, Code::Right, Code::Left, Code::Tab];
             part.key(Key::plain(codes[key]), &home, &cx);

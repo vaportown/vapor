@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! When Vapor reads what is left on every login. It starts each client for that, so it takes
 //! its time. But a session that waits for a login goes on only once a reading shows room.
@@ -37,7 +37,9 @@ impl DaemonState {
                     until_a_reset(ledger.accounts(), Self::now_secs())
                 };
                 let _ = tokio::time::timeout(reset, ticker.tick()).await;
-                if let Err(err) = state.probe_local_usage().await {
+                if state.allow_subscriptions().is_ok()
+                    && let Err(err) = state.probe_local_usage().await
+                {
                     eprintln!("vapord: background usage probe failed: {err}");
                 }
             }

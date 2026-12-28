@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! What a session did last: in a tile among the others, and in the preview.
 //!
@@ -111,7 +111,7 @@ pub(crate) fn in_group(
     whole(session, rows, height)
 }
 
-/// The age always fits. Keep space for the group in search and time order,
+/// The age always fits. Keep space for a custom group,
 /// and for the project if it leaves at least 16 cells for the title.
 pub(crate) fn label(
     session: &Session,
@@ -547,11 +547,6 @@ fn title(session: &Session, name: Vec<Piece>, home: &Home, cx: &Cx) -> Line {
     left.extend(name);
     let (tone, when) = updated(session, home.live(&session.id), cx);
     Line::new("", left).right(vec![Piece::new(tone, when)])
-}
-
-pub(crate) fn project_name(session: &Session) -> Option<&str> {
-    let name = Path::new(&session.folder).file_name()?.to_str()?.trim();
-    (!name.is_empty() && name != "~").then_some(name)
 }
 
 /// Hash the full name so a resize or a change of parent keeps its color.

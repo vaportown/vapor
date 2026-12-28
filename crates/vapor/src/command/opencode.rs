@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Personal OpenCode sessions. The funding source never joins the subscription
 //! pool. The pinned client receives a session-only loopback capability.
@@ -944,47 +944,17 @@ pub(super) async fn finish(running: Option<Running>) -> Result<i32, String> {
 }
 
 pub(super) async fn run(action: Action) -> Result<i32, String> {
+    if !matches!(
+        action,
+        Action::Help | Action::Status { .. } | Action::Version | Action::Logout | Action::Task(_)
+    ) {
+        vapor_providers::connections::allow_subscriptions()?;
+    }
     if action != Action::Help {
         install::require_host(Platform::current())?;
     }
     if action == Action::Help {
-        println!(
-            "{USAGE}
-On macOS or Linux, run vapor opencode for guided setup.
-Choose l for local Ollama or o for OpenRouter.
-OpenRouter bills per request.
-OpenCode starts in auto mode by default, honoring Vapor's approval, continuation, and weekly allowance settings. These sessions run outside the subscription pool.
-  status       Check installation and OpenRouter setup offline, with --json
-  setup local  Let the person choose an Ollama model in a separate terminal
-  setup        Install OpenCode and offer OpenRouter sign-in
-  setup PAGE   Open login or credits for the person to review
-  setup --json         Request the source chooser from a local app
-  setup local --json   Request the Ollama terminal from a local app
-  setup auto --json    Request the paid OpenRouter terminal from a local app
-  models [QUERY] Search OpenRouter models (defaults: ZDR, <=$15/M out, active traffic/benchmarks)
-  models effort:high  Find models that list high effort on OpenRouter
-  models persistent   Find models that list persistent mode
-  These filters show OpenRouter capabilities. They leave OpenCode settings alone.
-  Vapor skips models when it can't bound the cost of a request.
-  models --all Show all eligible OpenRouter IDs without default traffic/price filters
-  models --max-price USD|off  Override the output price ceiling in USD per million tokens
-  models --min-bench N  Require a coding benchmark score of at least N (0-100)
-  models --open-weight  Show open-weight models only
-  --model ID   Start with an eligible OpenRouter model by ID (ZDR enabled by default)
-  --no-zdr     Allow OpenRouter providers without Zero Data Retention
-  --local [ID] Choose installed Ollama weights or pin one by ID
-  --auto       Launch OpenCode in auto-approval mode
-  --approvals MODE  Override approvals for this session (auto, review, or off)
-  --no-auto-approve Ask for each tool request in OpenCode
-  --no-auto-continue Stop automatic continuation on output limits
-  login        Connect OpenRouter in your browser
-  credits      Add OpenRouter credits in a private payment window
-  budget USD   Set a weekly allowance on this computer, or use off
-  usage        Refresh spending, credits, and pending receipts
-  resolve      Review an interrupted request or an unexpected charge
-  logout       Disconnect this computer
-  install      Install the pinned OpenCode release"
-        );
+        print!("{USAGE}\n{}", crate::embedded_text::opencode_help()?);
         return Ok(0);
     }
     match action {

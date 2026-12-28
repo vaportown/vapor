@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Asks a login's own client which releases of a model family it offers, for the summaries of
 //! turns. Also knows the client options and programs whose usage Vapor can meter.

@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! The process of each session's wrapper on this host, with the moment it began. A session's
 //! record can end or go while that process runs on, so this is kept beside the records.

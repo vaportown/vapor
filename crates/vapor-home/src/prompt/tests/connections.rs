@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 use super::*;
 
@@ -39,7 +39,7 @@ fn named_connections_need_a_choice_and_keep_the_draft_on_cancel_or_lost_reply() 
         t.press("esc");
         assert_eq!(t.text(), TEXT);
         assert!(t.prompt.pick.choice(&t.home).login.is_none());
-        t.press("tab down down shift+tab ctrl+s");
+        t.press("tab down down shift+tab");
         assert!(t.sent.is_empty());
         t.press("enter");
         let expected = &t.home.choices.connections[1];
@@ -167,4 +167,465 @@ fn a_long_list_keeps_the_full_name_and_payer_of_the_highlighted_row() {
     t.press("enter");
     assert!(matches!(&t.sent[..], [HomeRequest::Start {choice, ..}]
         if choice.login.as_ref() == Some(&extra.token())));
+}
+
+// [prompt.choice] [prompt.models] [screen.widths] [limit.switch]
+#[test]
+fn a_mixed_picker_explains_both_choices_and_escape_restores_the_subscription() {
+    for cols in [40, 60, 80, 120] {
+        let mut t = Try::new();
+        t.cx.width = Margins::of(cols).width;
+        t.home.choices.connections = crate::sample::connections().choices.connections;
+        let subscription = t.prompt.pick.choice(&t.home);
+        t.press("tab");
+        let shown = t.drawn(cols);
+        for words in [
+            "Subscription",
+            "switch",
+            "API or cloud",
+            "payments",
+            "Payer",
+        ] {
+            assert!(shown.contains(words), "{cols} missing {words}\n{shown}");
+        }
+        let row = t
+            .home
+            .settings
+            .rows
+            .iter_mut()
+            .find(|row| row.setting == vapor_proto::settings::Setting::SwitchLogins)
+            .unwrap();
+        row.on = false;
+        t.prompt.changed(&t.home, &t.cx);
+        assert!(
+            t.drawn(cols).contains("switching is off"),
+            "{}",
+            t.drawn(cols)
+        );
+        t.tap("payments");
+        let chosen = t.drawn(cols);
+        for words in ["code-eu", "Payments", "label", "fallback", "start", "Esc"] {
+            assert!(chosen.contains(words), "{cols} missing {words}\n{chosen}");
+        }
+        let preview = t.beside(40);
+        assert!(
+            preview.contains("billing") && preview.contains("switch"),
+            "{preview}"
+        );
+        t.press("esc");
+        assert_eq!(t.prompt.pick.choice(&t.home), subscription);
+        assert_eq!(t.text(), TEXT);
+        assert!(t.sent.is_empty());
+        t.press("enter");
+        assert!(
+            matches!(&t.sent[..], [HomeRequest::Start { choice, .. }] if *choice == subscription)
+        );
+    }
+}
+
+// [prompt.choice] [screen.tap] [screen.widths]
+#[test]
+fn a_changed_or_unreadable_connection_keeps_the_draft_and_offers_a_way_back() {
+    for cols in [40, 60, 80, 120] {
+        let mut t = fresh(cols);
+        t.paste(TEXT);
+        t.press("tab down");
+        let old = t.prompt.pick.choice(&t.home);
+        let tap = t
+            .lines()
+            .into_iter()
+            .find(|l| l.marked)
+            .unwrap()
+            .tap
+            .unwrap();
+        t.home.choices.connections_invalid = true;
+        t.prompt.changed(&t.home, &t.cx);
+        t.prompt.tap(&tap, &t.home, &t.cx);
+        let blocked = t.drawn(cols);
+        assert!(
+            blocked.contains("vapor connections list") && blocked.contains("Esc"),
+            "{blocked}"
+        );
+        assert!(
+            !blocked.contains("payments") && !blocked.contains("start"),
+            "{blocked}"
+        );
+        t.press("enter");
+        assert!(t.sent.is_empty());
+        assert_eq!(t.text(), TEXT);
+        t.home.choices.connections_invalid = false;
+        t.home.choices.connections[0].revision = "b".repeat(64);
+        t.prompt.changed(&t.home, &t.cx);
+        t.press("enter");
+        assert!(t.sent.is_empty());
+        assert_eq!(t.prompt.pick.choice(&t.home), old);
+        let stale = t.drawn(cols);
+        assert!(stale.contains("changed") && stale.contains("↑↓"), "{stale}");
+        t.press("esc");
+        assert_eq!(t.text(), TEXT);
+        assert!(t.prompt.pick.choice(&t.home).connection_id().is_none());
+    }
+}
+
+// [prompt.choice] [screen.widths]
+#[test]
+fn a_bound_folder_names_the_required_connection_and_explains_how_to_change_it() {
+    for cols in [40, 60, 80, 120] {
+        let mut t = Try::new();
+        t.cx.width = Margins::of(cols).width;
+        t.home.choices.connections = crate::sample::connections().choices.connections;
+        t.prompt.pick.pin("/src/api/tests".into());
+        t.press("tab");
+        let Under::Models(models) = &mut t.prompt.under else {
+            panic!("Tab did not open the model list");
+        };
+        models.go_to_levels(&t.prompt.pick, &t.home);
+        t.home
+            .choices
+            .connection_projects
+            .insert("/src/api".into(), "tools".into());
+        t.prompt.changed(&t.home, &t.cx);
+        t.press("enter");
+        assert!(t.sent.is_empty());
+        let shown = t.drawn(cols);
+        for words in [
+            "folder",
+            "requires",
+            "tools",
+            "vapor connections here",
+            "↑↓",
+            "Esc",
+        ] {
+            assert!(shown.contains(words), "{cols} missing {words}\n{shown}");
+        }
+        assert!(
+            !shown.contains("Opus") && !shown.contains("payments"),
+            "{shown}"
+        );
+        t.press("down");
+        assert_eq!(t.prompt.pick.choice(&t.home).connection_id(), Some("tools"));
+        t.press("esc enter");
+        assert_eq!(t.text(), TEXT);
+        assert!(t.sent.is_empty());
+    }
+}
+
+// [prompt.choice] [limit.switch]
+#[test]
+fn a_subscription_limit_never_sends_a_draft_to_an_available_connection() {
+    let mut t = Try::new();
+    t.home.choices.connections = crate::sample::connections().choices.connections;
+    crate::picker::tests::hold_claude(&mut t.home, None);
+    t.prompt.changed(&t.home, &t.cx);
+    t.press("enter");
+    assert!(t.sent.is_empty());
+    assert_eq!(t.text(), TEXT);
+    t.press("tab");
+    let preview = t.beside(50);
+    assert!(
+        preview.contains("hold") && preview.contains("never switches"),
+        "{preview}"
+    );
+    t.tap("tools");
+    t.press("enter");
+    assert!(
+        matches!(&t.sent[..], [HomeRequest::Start { choice, .. }] if choice.connection_id()==Some("tools"))
+    );
+}
+
+// [prompt.choice] [screen.restart]
+#[test]
+fn removing_the_last_connection_keeps_the_draft_when_a_subscription_appears() {
+    let mut t = fresh(40);
+    t.paste(TEXT);
+    t.press("tab down tab");
+    let old = t.prompt.pick.choice(&t.home);
+    t.home.choices.connections.clear();
+    t.prompt.changed(&t.home, &t.cx);
+    assert_eq!(t.press("enter"), Did::And(Then::Focus(Which::Setup)));
+    t.restart(None);
+    t.home = sample();
+    t.prompt.changed(&t.home, &t.cx);
+    t.press("enter");
+    assert!(t.sent.is_empty());
+    assert_eq!(t.text(), TEXT);
+    assert_eq!(t.prompt.pick.choice(&t.home).login, old.login);
+    let shown = t.drawn(40);
+    assert!(
+        shown.contains("vapor connections add") && shown.contains("pick a model"),
+        "{shown}"
+    );
+    assert!(!shown.contains("pick a connection"), "{shown}");
+}
+
+// [prompt.choice] [screen.widths] [screen.tap]
+#[test]
+fn keeping_a_connection_returns_to_the_draft_and_escape_restores_it_next_time() {
+    for cols in [40, 60, 80, 120] {
+        let mut t = fresh(cols);
+        t.paste(TEXT);
+        t.press("tab down");
+        let foot = t.foot();
+        for words in ["keep", "Esc undo", "start", "Payments"] {
+            assert!(foot.contains(words), "{cols} missing {words}\n{foot}");
+        }
+        if cols == 40 {
+            t.press("tab");
+        } else {
+            t.tap(if foot.contains("Tab keep") {
+                "Tab keep"
+            } else {
+                "⇥ keep"
+            });
+        }
+        assert!(matches!(t.prompt.under, Under::Nothing));
+        assert_eq!(t.text(), TEXT);
+        t.press("tab down");
+        assert_eq!(t.prompt.pick.choice(&t.home).connection_id(), Some("tools"));
+        t.press("esc");
+        assert_eq!(
+            t.prompt.pick.choice(&t.home).connection_id(),
+            Some("payments")
+        );
+        assert_eq!(t.text(), TEXT);
+        assert!(t.sent.is_empty());
+    }
+}
+
+fn set_connection_default(t: &mut Try, index: usize, admin: bool) {
+    let connection = &t.home.choices.connections[index];
+    let policy = &mut t.home.choices.connection_policy;
+    policy.defaults.insert(
+        connection.source.provider(),
+        vapor_proto::connection::ConnectionDefault {
+            id: connection.id.clone(),
+            revision: connection.revision.clone(),
+            admin,
+            stale: false,
+        },
+    );
+}
+
+// [prompt.choice] [screen.restart] [screen.widths]
+#[test]
+fn a_team_default_never_redirects_a_draft_or_picks_the_first_client() {
+    for cols in [40, 60, 80, 120] {
+        let mut t = fresh(cols);
+        let p = &mut t.home.choices.connection_policy;
+        p.managed = true;
+        p.managed_preferences = true;
+        p.connections_only = true;
+        set_connection_default(&mut t, 1, true);
+        set_connection_default(&mut t, 2, false);
+        t.paste(TEXT);
+        t.press("enter enter");
+        let shown = t.drawn(cols);
+        for words in ["Team default", "Your default", "tools", "reports", "Payer"] {
+            assert!(shown.contains(words), "{cols} missing {words}\n{shown}");
+        }
+        assert!(t.sent.is_empty());
+        assert!(t.prompt.pick.choice(&t.home).connection_id().is_none());
+        t.tap("tools");
+        let old = t.prompt.pick.choice(&t.home);
+        t.press("ctrl+s");
+        assert!(t.sent.is_empty(), "admin default");
+        t.press("tab");
+        set_connection_default(&mut t, 0, true);
+        t.home.choices.connections.reverse();
+        t.prompt.changed(&t.home, &t.cx);
+        t.restart(None);
+        assert_eq!(t.text(), TEXT);
+        assert_eq!(t.prompt.pick.choice(&t.home), old);
+        t.press("enter");
+        assert!(matches!(&t.sent[..], [HomeRequest::Start { choice, .. }] if choice == &old));
+    }
+}
+
+// [prompt.choice] [screen.tap] [usage.actions]
+#[test]
+fn saving_a_connection_remembers_the_reviewed_revision_and_never_sends_the_draft() {
+    for cols in [40, 60, 80, 120] {
+        let mut t = fresh(cols);
+        t.paste(TEXT);
+        t.press("tab down");
+        let choice = t.prompt.pick.choice(&t.home);
+        let shown = t.drawn(cols);
+        assert!(
+            shown.contains("Ctrl+S") && shown.contains("default"),
+            "{shown}"
+        );
+        let tap = t
+            .lines()
+            .into_iter()
+            .flat_map(|line| line.left.into_iter().chain(line.right))
+            .find_map(|piece| match piece {
+                Piece::Text { text, tap, .. } if text.contains("Ctrl+S") => tap,
+                _ => None,
+            })
+            .unwrap();
+        if cols == 40 {
+            t.press("ctrl+s");
+        } else {
+            let did = t.prompt.tap(&tap, &t.home, &t.cx);
+            t.note(did);
+        }
+        assert_eq!(
+            t.sent,
+            [HomeRequest::SetDefault {
+                choice: choice.clone()
+            }]
+        );
+        assert_eq!(choice.folder.as_deref(), Some("/src/api"));
+        assert_eq!(t.text(), TEXT);
+        t.reply(HomeReply::Done);
+        set_connection_default(&mut t, 0, false);
+        t.prompt.changed(&t.home, &t.cx);
+        t.press("down");
+        let did = t.prompt.tap(&tap, &t.home, &t.cx);
+        t.note(did);
+        assert_eq!(t.sent.len(), 1, "a delayed tap changed the default");
+        t.press("esc");
+        assert_eq!(t.text(), TEXT);
+    }
+}
+
+// [prompt.choice] [usage.actions]
+#[test]
+fn stale_defaults_offer_recovery_and_bound_or_changed_choices_cannot_be_saved() {
+    let mut t = fresh(40);
+    set_connection_default(&mut t, 0, false);
+    t.home
+        .choices
+        .connection_policy
+        .defaults
+        .values_mut()
+        .next()
+        .unwrap()
+        .stale = true;
+    t.paste(TEXT);
+    t.press("tab");
+    let shown = t.drawn(40);
+    assert!(shown.contains("vapor connections forget codex"), "{shown}");
+    t.press("down");
+    t.home.choices.connections[0].revision = "b".repeat(64);
+    t.prompt.changed(&t.home, &t.cx);
+    t.press("ctrl+s enter");
+    assert!(t.sent.is_empty());
+    t.home
+        .choices
+        .connection_projects
+        .insert("/src".into(), "tools".into());
+    t.prompt.changed(&t.home, &t.cx);
+    t.press("down ctrl+s");
+    let shown = t.drawn(40);
+    assert!(
+        !shown.contains("Ctrl+S") && shown.contains("tools"),
+        "{shown}"
+    );
+    assert!(t.sent.is_empty());
+    assert_eq!(t.text(), TEXT);
+}
+
+// [prompt.choice] [screen.restart]
+#[test]
+fn an_empty_policy_cannot_release_a_draft_to_a_new_subscription() {
+    let mut t = fresh(40);
+    t.home.choices.connections.clear();
+    t.home.choices.connection_policy.managed = true;
+    t.home.choices.connection_policy.connections_only = true;
+    t.paste(TEXT);
+    t.press("enter");
+    assert!(t.drawn(40).contains("administrator"));
+    t.restart(None);
+    t.home = sample();
+    t.prompt.changed(&t.home, &t.cx);
+    t.press("enter");
+    assert_eq!(t.text(), TEXT);
+    assert!(t.sent.is_empty());
+    t.press("down enter");
+    assert!(
+        matches!(&t.sent[..], [HomeRequest::Start {choice, ..}] if matches!(choice.target, Target::Model(_)))
+    );
+}
+
+// [prompt.default] [screen.guard]
+#[test]
+fn remembering_a_connection_requires_permission_and_a_known_folder() {
+    let mut t = fresh(40);
+    t.home.choices.connection_policy.managed = true;
+    t.paste(TEXT);
+    t.press("tab down");
+    assert!(!t.drawn(40).contains("Ctrl+S"));
+    t.press("ctrl+s");
+    assert!(t.sent.is_empty());
+    t.home.choices.connection_policy.managed_preferences = true;
+    t.prompt.changed(&t.home, &t.cx);
+    assert!(t.drawn(40).contains("Ctrl+S"));
+    t.home.choices.folders.clear();
+    t.prompt.changed(&t.home, &t.cx);
+    assert!(!t.drawn(40).contains("Ctrl+S"));
+    t.press("ctrl+s");
+    assert!(t.sent.is_empty());
+    assert_eq!(t.text(), TEXT);
+}
+
+// [prompt.default] [screen.widths]
+#[test]
+fn the_last_removed_connection_offers_recovery_for_a_personal_default() {
+    let mut t = fresh(40);
+    set_connection_default(&mut t, 0, false);
+    t.home
+        .choices
+        .connection_policy
+        .defaults
+        .values_mut()
+        .next()
+        .unwrap()
+        .stale = true;
+    t.home.choices.connections.clear();
+    t.paste(TEXT);
+    t.press("enter down enter");
+    let shown = t.drawn(40);
+    assert!(
+        shown.contains("vapor connections forget codex") && shown.contains("vapor connections add"),
+        "{shown}"
+    );
+    assert!(
+        !shown.contains("↑↓ pick") && !shown.contains("start"),
+        "{shown}"
+    );
+    assert!(t.sent.is_empty());
+    assert_eq!(t.text(), TEXT);
+}
+
+// [prompt.default] [screen.guard]
+#[test]
+fn a_changed_default_does_not_reorder_the_open_list_or_replace_a_selection() {
+    let mut t = fresh(40);
+    set_connection_default(&mut t, 1, false);
+    set_connection_default(&mut t, 2, false);
+    t.paste(TEXT);
+    t.press("tab down");
+    let chosen = t.prompt.pick.choice(&t.home);
+    assert_eq!(chosen.connection_id(), Some("tools"));
+    set_connection_default(&mut t, 0, false);
+    t.prompt.changed(&t.home, &t.cx);
+    assert_eq!(t.prompt.pick.choice(&t.home), chosen);
+    let first = t
+        .lines()
+        .into_iter()
+        .find(|line| line.key.starts_with("connection/"))
+        .unwrap();
+    assert!(first.text().contains("tools"), "{}", first.text());
+    t.press("down");
+    assert_eq!(
+        t.prompt.pick.choice(&t.home).connection_id(),
+        Some("reports")
+    );
+    t.press("esc tab down");
+    assert_eq!(
+        t.prompt.pick.choice(&t.home).connection_id(),
+        Some("payments")
+    );
+    assert!(t.sent.is_empty());
 }

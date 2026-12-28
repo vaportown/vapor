@@ -1,7 +1,7 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
-//! Sessions in Rex's order, with their chapters.
+//! Sessions, their chapters, and their places in Rex.
 //!
 //! The feed reads all of this again after every change. So the records and Rex's layout come
 //! from memory, and a chapter is read from the database once.
@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use vapor_core::find::{CLOSED, Found, Query};
 use vapor_core::naming::title_from_intent;
+use vapor_proto::dispatch::Launched;
 use vapor_proto::home::{
     Chapter, Client, Effort, Family, Group, HomeReply, Need, NeedKind, Place, Refusal, Role,
     SUMMARY_FUEL, Secs, Session, SessionState,
@@ -54,6 +55,57 @@ pub(crate) fn read(state: &DaemonState, needs: &[Need]) -> Open {
     let mut open = open(state, rex_link::layout(state).as_deref());
     wait_for_answers(needs, &mut open.1);
     open
+}
+
+/// [sessions.count] Read the same title, project, and state as the screen.
+/// Summaries, chapters, and reset times never affect a tab's position.
+pub(crate) fn tab_order(
+    state: &DaemonState,
+    layout: &Layout,
+    openings: &HashMap<&str, bool>,
+) -> Option<Vec<u32>> {
+    let panes = Panes::of(Some(layout));
+    let mut rows = state.with_tasks(|tasks| {
+        let mut by_block = HashMap::new();
+        for task in tasks.records() {
+            let Some(pane) = panes.pane(task) else {
+                continue;
+            };
+            let Some(&recorded) = openings.get(pane.block.as_str()) else {
+                continue;
+            };
+            if !is_here(state, task) || state_of(task) == SessionState::Closed {
+                continue;
+            }
+            // A pane with two live claimants stays where it is.
+            by_block
+                .entry(&pane.block)
+                .and_modify(|row| *row = None)
+                .or_insert_with(|| {
+                    let opened =
+                        recorded || (actions::opened_here(task) && task.rex_session == pane.group);
+                    (opened && mission_of(task).is_none()).then(|| session(task, &panes))
+                });
+        }
+        by_block.into_values().flatten().collect::<Vec<_>>()
+    })?;
+    if rows.len() < 2 {
+        return None;
+    }
+    for row in &mut rows {
+        checkout(state, row);
+    }
+    wait_for_answers(&super::needs::read(state), &mut rows);
+    let mut sorted: Vec<_> = rows.iter().collect();
+    sorted.sort_by_cached_key(|s| s.list_key());
+    let slots: Vec<_> = sorted
+        .into_iter()
+        .filter_map(|s| match s.place {
+            Place::Rex { order, .. } => Some(order),
+            _ => None,
+        })
+        .collect();
+    (!slots.is_sorted()).then_some(slots)
 }
 
 fn open(state: &DaemonState, layout: Option<&Layout>) -> Open {
@@ -1063,9 +1115,13 @@ pub(crate) fn current_source(task: &TaskRecord, source: &str) -> bool {
         && conversation(task).as_deref() == Some(source)
 }
 
-/// The client that a session runs.
+/// The client for the wrapper command, including the way back to the preferred model.
 pub(crate) fn client(task: &TaskRecord) -> Client {
-    started(task).map_or_else(|| runs(task), |started| started.family.client())
+    client_for(task, started(task).as_ref())
+}
+
+fn client_for(task: &TaskRecord, model: Option<&Started>) -> Client {
+    model.map_or_else(|| runs(task), |model| model.family.client())
 }
 
 /// The client that the record names. For an OpenCode session it names the one that Vapor wraps
@@ -1109,10 +1165,30 @@ fn updated(task: &TaskRecord, closed: bool) -> Secs {
     }
 }
 
+/// The first registration can name the login before the wrapper reports the model.
+/// Keep the preview only while that login and client agree with the launch plan.
+fn stand_in(task: &TaskRecord) -> Option<Started> {
+    let value = task.facets.get(crate::tasks::STAND_IN)?;
+    if task.uses_connection() || task.facets.contains_key(Launched::FACET) {
+        return None;
+    }
+    let shown = serde_json::from_value::<Started>(value.clone()).ok()?;
+    match task.state {
+        TaskState::Launching if task.session_id.is_none() && task.account_id.is_none() => {
+            Some(shown)
+        }
+        TaskState::Working if runs(task) == shown.family.client() => {
+            let first = task.facets.get(vapor_proto::FIRST_LOGIN)?.as_str()?;
+            (task.account_id.as_ref()?.0 == first).then_some(shown)
+        }
+        _ => None,
+    }
+}
+
 fn session(task: &TaskRecord, panes: &Panes) -> Session {
-    use vapor_proto::dispatch::Launched;
     use vapor_proto::home::TurnEnd;
-    let (client, started) = (client(task), started(task));
+    let started = stand_in(task).or_else(|| started(task));
+    let client = client_for(task, started.as_ref());
     let launch = task
         .facets
         .get(Launched::FACET)

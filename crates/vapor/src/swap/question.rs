@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! [queue.person-answers] [queue.changed] [queue.answer-once]
 //! Keep a question bound to one child and one interval without local input.
@@ -357,7 +357,7 @@ impl Questions {
                 if pty.expand_question(local) {
                     live.owner.size = (pty.screen.rows(), pty.screen.cols());
                     live.phase = Phase::Recovering(epoch);
-                } else {
+                } else if pty.eof_seen || !local.current() || pty.output_current() {
                     self.close(link, false);
                 }
                 return;
@@ -394,15 +394,14 @@ impl Questions {
             self.close(link, false);
             return;
         };
-        match pty.write_bytes_if(&bytes, || {
-            local.current()
-                && pty.output_current()
-                && !pty.eof_seen
-                && !pty.reserved()
-                && answer.current(continuous_millis())
+        match pty.write_key_if_current(&bytes, || {
+            local.current() && !pty.reserved() && answer.current(continuous_millis())
         }) {
-            Ok(true) => live.phase = phase,
-            Ok(false) => self.close(link, false),
+            Ok(KeyWrite::Written) => live.phase = phase,
+            // Keep the prior phase, never the bytes. Recheck the same owner,
+            // deadline, question, and expected cursor on the next full frame.
+            Ok(KeyWrite::ReadAgain) => {}
+            Ok(KeyWrite::Cancelled) => self.close(link, false),
             Err(_) => live.phase = Phase::Unconfirmed,
         }
     }

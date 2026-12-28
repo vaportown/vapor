@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! What a mission does next.
 //!
@@ -23,6 +23,7 @@ pub mod pacing;
 pub mod recovery;
 pub mod stop;
 pub mod wake;
+pub mod watches;
 
 pub use limit::{Count, FUEL, Full, Held, Week, grouped, unclear, weekday, whole};
 pub use stop::StopOutcome;
@@ -78,6 +79,8 @@ const DONE: [u64; 4] = [1, 2, 4, 7];
 /// A check later than this was set while the clock was wrong.
 const FURTHEST: Secs = 8 * DAY;
 
+/// An idempotent command has no effect and needs no new mission revision.
+pub const NO_CHANGE: &str = "That changes nothing.";
 const MAX_ACTIONS: usize = 12;
 const MAX_QUEUED: usize = 8;
 const MAX_BRIEF: usize = 20_000;
@@ -108,6 +111,7 @@ pub struct Manager {
     pub plan: vapor_proto::missions::Plan,
     pub pace: pacing::Pace,
     pub wake: wake::Wake,
+    pub watches: watches::State,
     /// Recent questions and redacted answers, scoped to the brief and folder.
     pub decisions: Vec<recovery::Decision>,
     /// The first turn imported older manager answers within this brief.
@@ -170,9 +174,20 @@ impl Serialize for Manager {
         let mut row = serializer.serialize_map(None)?;
         macro_rules! fields {
             ($($name:ident),* $(,)?) => {{
-                let Self { turns, decisions, read_ahead, scheduled_results, $($name,)* } = self;
+                let Self { turns, watches, decisions, read_ahead, scheduled_results, $($name,)* } = self;
                 $(row.serialize_entry(stringify!($name), $name)?;)*
-                row.serialize_entry("turns", &self.plan.turns(*turns))?;
+                // A log cutoff survives removing the last rule. It grants no
+                // authority and does not require an observer-aware scheduler.
+                let count = if watches.dormant() {
+                    if watches.ignore_through != 0 {
+                        row.serialize_entry("watches", watches)?;
+                    }
+                    self.plan.turns(*turns)
+                } else {
+                    row.serialize_entry("watches", watches)?;
+                    vapor_proto::missions::TurnCount::Watched { watched: *turns }
+                };
+                row.serialize_entry("turns", &count)?;
                 if !decisions.is_empty() {
                     row.serialize_entry("decisions", decisions)?;
                 }
@@ -746,6 +761,10 @@ impl Worker {
 }
 
 impl Manager {
+    fn automatic_chat(&self, mission: &MissionRecord) -> bool {
+        !self.plan.notify_only && (!self.plan.quiet_start() || mission.chat.is_some())
+    }
+
     /// Whether the last decision still needs the daemon to watch the mission.
     pub fn busy(&self, status: Status) -> bool {
         status != Status::Archived
@@ -1022,6 +1041,14 @@ pub fn for_a_model(entry: &Entry) -> String {
     redact_secrets(others) + own
 }
 
+/// [missions.stop] A manager's answer can precede the last worker and its checks.
+pub fn finished(mission: &MissionRecord, manager: &Manager) -> bool {
+    mission.status == Status::Paused
+        && mission.done
+        && manager.stop.asked.is_none()
+        && manager.stop.outcome == Some(StopOutcome::Finished)
+}
+
 /// What the list shows. `asked` says whether a question of this mission is open.
 pub fn shown(
     mission: &MissionRecord,
@@ -1031,9 +1058,7 @@ pub fn shown(
 ) -> MissionState {
     match mission.status {
         Status::Paused if manager.stop.asked.is_some() => return MissionState::NeedsYou,
-        Status::Paused if mission.done && manager.stop.outcome == Some(StopOutcome::Finished) => {
-            return MissionState::Done;
-        }
+        Status::Paused if finished(mission, manager) => return MissionState::Done,
         Status::Paused => return MissionState::Paused,
         Status::Archived => return MissionState::Archived,
         Status::Active => {}
@@ -1122,13 +1147,14 @@ impl<'a> View<'a> {
         }
         work.tidy();
         work.limit();
-        if !self.manager.plan.notify_only || self.mission.chat.is_some() {
+        if !self.manager.plan.quiet_start() || self.mission.chat.is_some() {
             work.chat();
         }
         for i in 0..work.step.manager.workers.len() {
             work.worker(i);
         }
         work.answer();
+        work.watch_tick();
         work.stop();
         if work.active() && !self.manager.blocks_assignments(self.now) {
             work.schedule();
@@ -1257,11 +1283,21 @@ impl<'a> View<'a> {
             work.pause_and_report("The report time arrived.");
             return work.finish();
         }
+        // A signal or timer can become due while the manager is thinking,
+        // even before the daemon has made its next regular pass.
+        work.watch_tick();
         work.step.manager.turn = None;
         if work.active() {
             // A new decision invalidates the answer. A failed attempt still
             // counts toward the warning and the delay between retries.
-            let stale = work.void(turn);
+            let stale = work.void(turn)
+                || (!work.step.lines.is_empty() && self.manager.voided < VOIDED)
+                || (matches!(&outcome, Outcome::Answer(answer, _) if answer.done)
+                    && (!work.step.lines.is_empty()
+                        || self.unread.iter().any(|e| {
+                            e.seq > turn.read.max(self.manager.watches.ignore_through)
+                                && watch_message(e)
+                        })));
             if stale {
                 work.retry_turn();
             }
@@ -1295,7 +1331,7 @@ impl<'a> View<'a> {
             );
         }
         let name = work.act(by, act)?;
-        let step = work.finish().ok_or("That changes nothing.")?;
+        let step = work.finish().ok_or(NO_CHANGE)?;
         Ok((step, name))
     }
 
@@ -1346,7 +1382,11 @@ impl<'a> View<'a> {
             let session = mission.chat.clone().filter(|_| !pane.fresh);
             if pane.asked && passed(now, pane.since, OPENING) {
                 todo.push(Do::Settle { key, session });
-            } else if !pane.asked && !manager.plan.notify_only && may_open && now >= pane.since {
+            } else if !pane.asked
+                && manager.automatic_chat(mission)
+                && may_open
+                && now >= pane.since
+            {
                 todo.push(Do::OpenChat { key, session });
             }
         }
@@ -1545,9 +1585,12 @@ impl<'a> Work<'a> {
         if m.look_at.is_none() && mission.run_at.is_some() && mission.effort.is_some() {
             m.look_at = Some(now + 7 * DAY);
         }
-        if m.look_at
-            .is_none_or(|at| at > now + FURTHEST && Some(at) != mission.run_at)
-        {
+        if m.look_at.is_none_or(|at| {
+            at > now + FURTHEST
+                && Some(at) != mission.run_at
+                && Some(at) != m.watches.earlier
+                && !(m.watches.long_review() && at <= now.saturating_add(366 * DAY))
+        }) {
             m.look_at = Some(now);
         }
         if let Some(turn) = self.view.manager.turn.as_ref() {
@@ -1685,7 +1728,7 @@ impl<'a> Work<'a> {
     /// fresh chat with the same capped delay as a worker's retries.
     fn open_chat(&mut self) {
         // [missions.start-once] Reopening a watch must not start a client.
-        if self.step.manager.plan.notify_only {
+        if !self.step.manager.automatic_chat(self.view.mission) {
             return;
         }
         let chat = &mut self.step.manager.chat;
@@ -2185,6 +2228,9 @@ impl<'a> Work<'a> {
 
     /// Whether an entry asks for a turn of the manager.
     fn wakes(&self, e: &Entry) -> bool {
+        if self.step.manager.watches.obsolete(e) {
+            return false;
+        }
         match e.kind {
             // The first check is for the first brief.
             EntryKind::Brief => e.seq > 1,
@@ -2252,7 +2298,8 @@ impl<'a> Work<'a> {
         self.step.manager.empty = None;
         let unread = self.view.new_entries();
         let waking: Vec<&Entry> = unread.clone().filter(|e| self.wakes(e)).collect();
-        let due = self.step.manager.look_at.is_some_and(|at| at <= now);
+        let due = (!self.step.manager.watches.quiet || self.step.manager.wake.judging)
+            && self.step.manager.look_at.is_some_and(|at| at <= now);
         let pending = mission
             .last_line
             .saturating_sub(mission.read_to)
@@ -2297,11 +2344,15 @@ impl<'a> Work<'a> {
             self.wait = Some(now + HOUR / 2);
             return;
         };
+        manager.watches.quiet = false;
         manager.queued = true;
         manager.turns += 1;
         let mut why = reasons(due, &waking);
         if manager.wake.judging {
             why = format!("Scheduled judgment. {why}");
+        }
+        if let Some(entry) = waking.iter().rev().find(|e| watch_message(e)) {
+            why = format!("{} {why}", head(&entry.text, HEADLINE));
         }
         manager.wake.reason = why.clone();
         let shown: Vec<_> = unread.map(|entry| entry.seq).collect();
@@ -2407,6 +2458,12 @@ impl<'a> Work<'a> {
         if !self.step.done || !self.active() {
             return false;
         }
+        if let Some(why) = self.supervision() {
+            self.step.done = false;
+            self.step.manager.done = 0;
+            self.step.status_line = why.into();
+            return true;
+        }
         let Some(why) = self
             .view
             .mission
@@ -2433,7 +2490,17 @@ impl<'a> Work<'a> {
     fn apply(&mut self, turn: &Turn, answer: &ManagerAnswer, next: Secs) -> Result<(), String> {
         let View { mission, now, .. } = self.view;
         // Every session can read it, on any login.
-        let status = head(&redact_secrets(&one_line(&answer.status)), HEADLINE);
+        let mut status = redact_secrets(&one_line(&answer.status));
+        // A worker can delay the notice past a restart. Save the final result
+        // with the mission so the notice and the log have the same words.
+        if answer.done && mission.auto_stop.is_some() {
+            if status.len() > Entry::MAX_BYTES {
+                status.truncate(status.floor_char_boundary(Entry::MAX_BYTES - '…'.len_utf8()));
+                status.push('…');
+            }
+        } else {
+            status = head(&status, HEADLINE);
+        }
         if status.is_empty() {
             return Err("The status is empty.".into());
         }
@@ -2453,7 +2520,15 @@ impl<'a> Work<'a> {
             self.act(&Author::Manager, act)?;
         }
         self.pace_decision(turn, answer);
-        self.step.done = answer.done;
+        self.step
+            .manager
+            .watches
+            .reviewed(&self.view.manager.watches);
+        // A pending wait vetoes completion. Keep the chosen next review
+        // instead of repeatedly calling the manager to check the same veto.
+        let held = answer.done.then(|| self.supervision()).flatten();
+        let status = held.map_or(status, String::from);
+        self.step.done = answer.done && held.is_none();
         let blocked = self.block_unverified_completion();
         if !blocked {
             if status != mission.status_line {
@@ -2495,14 +2570,25 @@ impl<'a> Work<'a> {
         } else if self.step.done {
             now + DONE[(before as usize).min(DONE.len() - 1)] * DAY
         } else {
-            // A schedule keeps a mission going by itself, so its manager may rest longer.
-            let days = if self.step.run_at.is_some() { 7 } else { 1 };
+            // Watches can replace a periodic review. Keep checking stalled work.
+            let days = if manager.watches.long_review() {
+                366
+            } else if self.step.run_at.is_some() {
+                7
+            } else {
+                1
+            };
             next.clamp(now + 5 * MINUTE, now + days * DAY)
         });
         if manager.wake.judging {
             manager.wake.judging = false;
-            if answer.actions.is_empty() && !blocked && self.step.run_at.is_some() {
-                manager.look_at = self.step.run_at;
+            if answer.actions.is_empty()
+                && !blocked
+                && let Some(next_run) = self.step.run_at
+            {
+                let earlier = next.max(now.saturating_add(5 * MINUTE));
+                manager.watches.earlier = (earlier < next_run).then_some(earlier);
+                manager.look_at = Some(earlier.min(next_run));
             }
         }
         manager.repairs = if turn.repair { manager.repairs + 1 } else { 0 };
@@ -2525,6 +2611,11 @@ impl<'a> Work<'a> {
             found.ok_or_else(|| format!("This mission has no worker {name}."))
         };
         match act {
+            Act::Watch { .. }
+            | Act::Wait { .. }
+            | Act::Track { .. }
+            | Act::Cancel { .. }
+            | Act::Signal { .. } => self.arrange(by, act)?,
             Act::Start {
                 client,
                 model,
@@ -2701,7 +2792,7 @@ impl<'a> Work<'a> {
         let manager = &mut self.step.manager;
         // Retire requests queued before a plan change. A request already
         // sent to Rex must settle so a delayed pane keeps its identity.
-        if manager.plan.notify_only
+        if !manager.automatic_chat(self.view.mission)
             && manager
                 .chat
                 .opening
@@ -2745,6 +2836,24 @@ impl<'a> Work<'a> {
         let next = match &manager.turn {
             Some(turn) => turn.since + TURN,
             None => self.wait.or(manager.look_at).unwrap_or(self.view.now),
+        };
+        let next = if let Some(at) = manager.watches.next() {
+            // Keep the scheduler's poll time separate from a paid manager review.
+            let poll = if at <= self.view.now {
+                // While a poll runs, keep its revision stable within this minute.
+                self.view
+                    .now
+                    .saturating_add(MINUTE - (self.view.now - at) % MINUTE)
+            } else {
+                at
+            };
+            if manager.watches.quiet && manager.turn.is_none() && self.wait.is_none() {
+                poll
+            } else {
+                next.min(poll)
+            }
+        } else {
+            next
         };
         let next = self.step.run_at.map_or(next, |run| next.min(run));
         let next = if manager.plan.github_run.is_some() && manager.wake.observed_at.is_none() {
@@ -2854,6 +2963,11 @@ fn reasons(due: bool, waking: &[&Entry]) -> String {
             {
                 "The GitHub run finished."
             }
+            EntryKind::Message
+                if entry.author == Author::Vapor && entry.text.starts_with("Watch ") =>
+            {
+                "A watch needs review."
+            }
             EntryKind::Message if entry.author == Author::Vapor => {
                 "The mission reached its limit, or is below it again."
             }
@@ -2882,6 +2996,10 @@ fn passed(now: Secs, then: Secs, long: Secs) -> bool {
 fn can_be_typed(text: &str) -> bool {
     let most = max_inbox_text_chars(MessageDeliveryMode::MainTurn);
     !text.contains('@') && typed_line(text, false).is_ok_and(|line| line.chars().count() <= most)
+}
+
+fn watch_message(e: &Entry) -> bool {
+    e.author == Author::Vapor && e.kind == EntryKind::Message && e.text.starts_with("Watch ")
 }
 
 fn one_line(text: &str) -> String {

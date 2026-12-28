@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Open the same screen from a personal terminal without forwarding arbitrary
 //! arguments or asking the shell to interpret a project folder.
@@ -27,7 +27,8 @@ fn launcher(platform: Platform, binary: &Path) -> Result<Command, String> {
         Platform::Linux => {
             let mut cmd = Command::new("/usr/bin/python3");
             // Isolated mode excludes both the project and the user's Python path.
-            cmd.args(["-I", "-c", include_str!("desktop.py")])
+            cmd.args(["-I", "-c"])
+                .arg(crate::embedded_text::desktop()?)
                 .arg(binary);
             Ok(cmd)
         }
@@ -86,6 +87,7 @@ mod tests {
         let args = linux.get_args().collect::<Vec<_>>();
         assert_eq!(&args[..2], ["-I", "-c"]);
         assert_eq!(args.len(), 4);
+        assert_eq!(args[2], include_str!("desktop.py"));
         assert_eq!(args[3], file.as_os_str());
         assert!(launcher(Platform::Other, file).is_err());
         assert!(run(&["--apply".into()]).is_err());

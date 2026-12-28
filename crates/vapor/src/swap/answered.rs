@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! A client reports that it waits for an answer, and something newer once it has one. When
 //! nothing newer comes, its question would hold the session for good. Where Vapor gave the

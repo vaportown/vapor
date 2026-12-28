@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Somebody speaks a prompt. The voice is a pretend one, which says what a test tells it, so no
 //! microphone opens and no program runs.
@@ -95,7 +95,7 @@ fn the_words_appear_where_the_cursor_is() {
     assert!(t.head().starts_with("● Voice  "), "{}", t.head());
     voice.say(LISTENS);
     assert!(t.head().starts_with("● Voice · 0:0"), "{}", t.head());
-    assert!(t.head().ends_with("cla 62% lasts"), "{}", t.head());
+    assert!(t.head().ends_with("cla 62% to reset"), "{}", t.head());
     assert!(t.foot().ends_with("Space pause · Esc cancel · Enter start"));
 
     // What may still change is dim, and it isn't in the text yet.
@@ -662,7 +662,7 @@ fn a_prompt_that_did_not_start_waits_until_nobody_speaks() {
 #[test]
 fn no_width_cuts_a_word_of_the_voice() {
     let words = "● Voice ♨︎ · Space pause resume Esc cancel ↵ Enter start download paused listening \
-                 claude-opus-5-6 Opus 5.6 max with Ultra Claude A cla 62% lasts";
+                 claude-opus-5-6 Opus 5.6 max with Ultra Claude A cla 62% to reset";
     let whole: HashSet<&str> = words.split_whitespace().collect();
     for motion in [true, false] {
         for line in [None, Some(LISTENS), Some(ASKS)] {
@@ -892,4 +892,36 @@ fn the_folder_chosen_before_enter_survives_a_correction() {
     assert!(matches!(t.sent.as_slice(),
         [HomeRequest::StartInProject { prompt, project, .. }]
             if prompt.contains("here") && project.folder == projects::ORCHARD));
+}
+
+// [prompt.voice] [prompt.choice] [screen.widths]
+#[test]
+fn dictation_waits_for_a_destination_when_the_team_requires_a_connection() {
+    for cols in [40, 80, 120] {
+        let (mut t, voice) = heard("Check the build");
+        t.cx.width = Margins::of(cols).width;
+        t.home.choices.connection_policy.connections_only = true;
+        t.home.choices.connections = crate::sample::connections().choices.connections;
+        t.prompt.changed(&t.home, &t.cx);
+        t.press("f2");
+        t.hear(&voice, LISTENS);
+        let shown = t.drawn(cols);
+        for word in ["Opus", "opus", "clb", "start"] {
+            assert!(!shown.contains(word), "{cols} leaked {word}\n{shown}");
+        }
+        if cols >= 80 {
+            assert!(shown.contains("review"), "{shown}");
+        }
+        t.press("enter");
+        t.words(&voice, "today.");
+        t.hear(&voice, OVER);
+        assert!(t.sent.is_empty());
+        assert!(t.text().contains("today."));
+        assert!(t.drawn(cols).contains("payments"));
+        t.press("down tab f2");
+        t.hear(&voice, LISTENS);
+        assert!(t.foot().contains("Payments"), "{}", t.foot());
+        t.press("esc");
+        assert!(t.sent.is_empty());
+    }
 }

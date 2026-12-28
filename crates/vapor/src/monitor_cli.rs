@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! `vapor monitor`: watch a schedule or GitHub Actions run from `vapord` so
 //! session wake-ups survive login switches, harness switches, and restarts.
@@ -23,11 +23,14 @@ const HELP: &str = "Watch a schedule or GitHub Actions run across harness switch
 
   vapor monitor add --in <duration> [--until <duration>] [--label <text>] [--key <key>] [--session <id>] [--json] [--] <prompt...>
   vapor monitor add --every <duration> [--max-checks <n>] [--until <duration>] [--label <text>] [--key <key>] [--session <id>] [--json] [--] <prompt...>
-  vapor monitor add --github-run <url | owner/repo#id> [--every <duration>] [--until <duration>] [--label <text>] [--key <key>] [--session <id>] [--json] [--] [prompt...]
+  vapor monitor add --github-run <url | owner/repo#id[@attempt]> [--every <duration>] [--until <duration>] [--label <text>] [--key <key>] [--session <id>] [--json] [--] [prompt...]
   vapor monitor ls [--all] [--session <id>] [--json]
   vapor monitor show <id> [--json]
   vapor monitor done <id> [--note <text>] [--json]
   vapor monitor rm <id> [--json]
+
+Use owner/repo#42@2 or a run URL ending in /attempts/2 to follow only the
+second attempt. Without an attempt number, Vapor follows the latest attempt.
 
 Monitors live in vapord and stay attached to your Vapor session ID. When a
 login or harness switches at a usage limit, vapord keeps watching and delivers
@@ -375,10 +378,7 @@ fn format_next(rec: &MonitorRecord, now: u64) -> String {
 }
 
 fn target_summary(target: &MonitorTarget) -> String {
-    match target {
-        MonitorTarget::Timer => "timer".to_owned(),
-        MonitorTarget::GithubRun { repo, run_id, .. } => format!("{repo}#{run_id}"),
-    }
+    target.github_label().unwrap_or_else(|| "timer".into())
 }
 
 // Compare the returned settings even with daemons that predate the
@@ -394,7 +394,9 @@ fn registration_warning(
     }
     let describe = |r: &MonitorRegistration| {
         let target = match &r.target {
-            MonitorTarget::GithubRun { url, .. } => url.clone(),
+            MonitorTarget::GithubRun { url, .. } | MonitorTarget::GithubAttempt { url, .. } => {
+                url.clone()
+            }
             MonitorTarget::Timer => "timer".to_owned(),
         };
         let interval = format_duration_secs(r.interval_secs);
@@ -432,7 +434,9 @@ fn print_detail(rec: &MonitorRecord) {
     if !rec.label.is_empty() {
         println!("Label:    {}", label(&rec.label));
     }
-    if let MonitorTarget::GithubRun { url, .. } = &rec.target {
+    if let MonitorTarget::GithubRun { url, .. } | MonitorTarget::GithubAttempt { url, .. } =
+        &rec.target
+    {
         println!("Run:      {}", label(url));
     }
     if !rec.prompt.is_empty() {
@@ -445,7 +449,7 @@ fn print_detail(rec: &MonitorRecord) {
                 format!("once after {}", format_duration_secs(rec.interval_secs))
             }
             MonitorTarget::Timer => format!("every {}", format_duration_secs(rec.interval_secs)),
-            MonitorTarget::GithubRun { .. } => {
+            MonitorTarget::GithubRun { .. } | MonitorTarget::GithubAttempt { .. } => {
                 format!("poll every {}", format_duration_secs(rec.interval_secs))
             }
         },
@@ -496,7 +500,7 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
                 let status = format_next(&rec, now);
                 let about = if rec.label.is_empty() {
                     target_summary(&rec.target)
-                } else if matches!(rec.target, MonitorTarget::GithubRun { .. }) {
+                } else if !matches!(rec.target, MonitorTarget::Timer) {
                     format!("{} ({})", rec.label, target_summary(&rec.target))
                 } else {
                     rec.label.clone()
@@ -567,13 +571,15 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
                         rec.session_id,
                         rec.id,
                     ),
-                    MonitorTarget::GithubRun { .. } => format!(
-                        "Watching {} ({}, polling every {}, session {}).",
-                        name,
-                        rec.id,
-                        format_duration_secs(rec.interval_secs),
-                        rec.session_id,
-                    ),
+                    MonitorTarget::GithubRun { .. } | MonitorTarget::GithubAttempt { .. } => {
+                        format!(
+                            "Watching {} ({}, polling every {}, session {}).",
+                            name,
+                            rec.id,
+                            format_duration_secs(rec.interval_secs),
+                            rec.session_id,
+                        )
+                    }
                 };
                 println!("{}", label(&summary));
             }
@@ -760,6 +766,29 @@ mod tests {
                 json: true,
             }
         );
+    }
+
+    #[test]
+    fn keeps_the_attempt_from_a_url_or_short_target() {
+        for target in [
+            "Org/Tool#77@2",
+            "https://github.com/org/tool/actions/runs/77/attempts/2",
+        ] {
+            let Plan::Add { request, .. } =
+                parse(&vec_s(&["add", "--github-run", target])).unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(target_summary(&request.target), "org/tool#77@2");
+            assert!(matches!(
+                request.target,
+                MonitorTarget::GithubAttempt {
+                    run_id: 77,
+                    attempt: 2,
+                    ..
+                }
+            ));
+        }
     }
 
     #[test]

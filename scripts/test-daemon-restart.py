@@ -1,5 +1,5 @@
 # Copyright 2026 XTE Industries LLC
-# SPDX-License-Identifier: FSL-1.1-MIT
+# SPDX-License-Identifier: MIT
 
 """Restart the daemon under a running session, once with a kill and once as an update does.
 
@@ -286,7 +286,7 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
             assert ask("POST", "/v1/home/act", both)["result"] == "done"
             feedback = json.loads(until("the tool feedback", lambda: (home / "feedback").read_bytes()))
             assert feedback["decision"] == "deny"
-            assert feedback["reason"].endswith('{"Which targets?":"Phone, Desktop"}')
+            assert feedback["reason"].endswith('{"Which targets?":["Phone","Desktop"]}')
             until("the second hook retired", lambda: not question_item())
 
             says("replace")

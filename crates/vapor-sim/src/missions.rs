@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! A week of missions in virtual time. Workers crash, panes open late or never, logins run
 //! empty, and the manager's answers come back broken. The person changes things. Rex, the
@@ -1618,6 +1618,124 @@ fn a_jumping_clock_cannot_refill_the_mission_budget() -> Result<(), String> {
         week.look(0, |view| view.look())?;
         assert_eq!(week.missions[0].manager.turns, limit + 1);
     }
+    Ok(())
+}
+
+// [missions.turn] [missions.recover] [missions.start-once]
+#[test]
+fn a_replaced_wait_survives_two_crashes_and_consumes_one_result() -> Result<(), String> {
+    use vapor_core::contracts::Sample;
+    use vapor_proto::watches::Rule;
+
+    let mut week = Week::new(872, true);
+    week.faults = false;
+    week.missions.truncate(1);
+    week.missions[0].record.auto_stop = Some(Default::default());
+    week.missions[0].manager.plan.watches = Some(
+        serde_json::from_value(serde_json::json!({
+            "sources":{"event":{"kind":"event","target":"release.created"}},
+            "wait":[{"key":"upload","any":["event"]}]
+        }))
+        .unwrap(),
+    );
+    let batch = |position: &str, found| {
+        BTreeMap::from([(
+            "event".into(),
+            Sample {
+                matched: Some(found),
+                stamp: position.into(),
+                cursor: Some(position.into()),
+                summary: "Release event.".into(),
+            },
+        )])
+    };
+    let track = |state: &str, evidence: &str| Act::Track {
+        key: "publish".into(),
+        state: state.into(),
+        evidence: evidence.into(),
+        next: "Verify the release.".into(),
+    };
+    week.keeps()?;
+    week.asks(0, &track("uncertain", "The reply was lost."));
+    let revision = week.missions[0].record.revision;
+    assert!(
+        week.look(0, |v| v.sampled(
+            revision,
+            "upload",
+            &batch("events:10", false)
+        ))?
+        .0
+    );
+
+    // A read was in flight during the edit. Retain its cursor, but make
+    // the returning evidence prove that it belongs to the new wait.
+    week.now += MINUTE;
+    let old = week.missions[0].record.revision;
+    week.asks(
+        0,
+        &Act::Wait {
+            rule: Box::new(Rule {
+                key: "upload".into(),
+                any: vec!["event".into()],
+                after_secs: HOUR,
+                ..Default::default()
+            }),
+        },
+    );
+    week.asks(
+        0,
+        &Act::Wait {
+            rule: Box::new(Rule {
+                key: "retry".into(),
+                after_secs: MINUTE,
+                ..Default::default()
+            }),
+        },
+    );
+    week.asks(
+        0,
+        &Act::Cancel {
+            key: "retry".into(),
+        },
+    );
+    week.stops();
+    week.now = week.daemon + MINUTE;
+    week.keeps()?;
+    let state = &week.missions[0].manager.watches;
+    assert_eq!(state.cursor("upload", "event"), Some("events:10"));
+    assert_eq!(state.rule("upload").unwrap().after_secs, HOUR);
+    assert!(state.rule("retry").is_none());
+    assert_eq!(state.objectives["publish"].state, "uncertain");
+    assert!(week.missions[0].run.is_none());
+    let result = batch("events:11", true);
+    assert!(!week.look(0, |v| v.sampled(old, "upload", &result))?.0);
+    let current = week.missions[0].record.revision;
+    assert!(week.look(0, |v| v.sampled(current, "upload", &result))?.0);
+
+    // The matched event is durable before a manager starts. A replay
+    // after restart cannot consume another turn or stop the mission.
+    week.stops();
+    week.now = week.daemon + MINUTE;
+    week.keeps()?;
+    assert!(!week.look(0, |v| v.sampled(current, "upload", &result))?.0);
+    let (id, _) = week.missions[0].run.expect("one review");
+    let answer = week.answer(vec![track("done", "Release verified.")]);
+    week.look(0, |v| v.ended(id, answer))?;
+    week.now += HOUR;
+    week.keeps()?;
+    let mission = &week.missions[0];
+    assert!(mission.active() && !mission.record.done && mission.questions.is_empty());
+    assert_eq!(mission.manager.turns, 1);
+    assert!(mission.manager.watches.rules.is_empty());
+    assert_eq!(mission.manager.watches.objectives["publish"].state, "done");
+    assert_eq!(
+        mission
+            .log
+            .iter()
+            .filter(|e| e.text.starts_with("Watch upload matched."))
+            .count(),
+        1
+    );
     Ok(())
 }
 

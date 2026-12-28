@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! A single hosted turn over the app's private pipes. The local model does
 //! not use this command, the subscription pool, or the daemon.
@@ -235,6 +235,7 @@ impl Host {
                 .cloned()
                 .ok_or(NO_PROVIDER)?;
             tokio::task::spawn_blocking(move || {
+                vapor_providers::connections::allow_subscriptions().map_err(|_| NO_PROVIDER)?;
                 vapor_providers::judge::agent::complete(
                     &account,
                     &prompt.system,
@@ -294,9 +295,13 @@ pub(super) async fn run(provider: ProviderKind) -> Result<i32, String> {
     if io::stdin().is_terminal() || io::stdout().is_terminal() {
         return Err("Connect the app through private input and output pipes.".into());
     }
-    let host = timeout(Duration::from_secs(5), Host::connect(provider))
-        .await
-        .unwrap_or(Err(TIMEOUT));
+    let host = if vapor_providers::connections::allow_subscriptions().is_ok() {
+        timeout(Duration::from_secs(5), Host::connect(provider))
+            .await
+            .unwrap_or(Err(TIMEOUT))
+    } else {
+        Err(NO_PROVIDER)
+    };
     let greeting = greeting(provider, host.as_ref().err().copied());
     let write = |value: &Value| {
         send(io::stdout().lock(), value).map_err(|_| "The app disconnected.".to_owned())

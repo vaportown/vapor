@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Durable host allowance. The short file lock serializes read/modify/write.
 //! A separate nonblocking lock covers the entire paid call, including recovery.

@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Integration tests for `vapord` HTTP/1.1, WebSocket, persistence, reaper, and reset hook.
 

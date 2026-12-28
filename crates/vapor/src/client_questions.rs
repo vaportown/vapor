@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Client hooks have a private return channel. Only ordinary, non-secret
 //! question tools use it. No tool name or key binding comes from a model.
@@ -65,7 +65,7 @@ fn parse(provider: ProviderKind, request: &Value) -> Option<Form<'_>> {
                     return None;
                 }
                 let label = option.as_str().or_else(|| option["label"].as_str())?;
-                if label.contains(',') && many {
+                if provider == ProviderKind::Claude && many && label.contains(',') {
                     return None;
                 }
                 labels.push(label.to_owned());
@@ -115,13 +115,28 @@ async fn ask(client: &VaporClient, field: &Field) -> Option<Vec<String>> {
 fn result(
     provider: ProviderKind,
     form: &Form<'_>,
-    answers: BTreeMap<&str, String>,
+    answers: BTreeMap<&str, Vec<String>>,
 ) -> Option<Value> {
     if answers.len() != form.fields.len()
         || !form.fields.iter().all(|(key, _)| answers.contains_key(key))
     {
         return None;
     }
+    // Claude accepts one string per question. Antigravity receives JSON in
+    // feedback, so keep even a single selection in a multi-select as a list.
+    let answers: BTreeMap<_, _> = form
+        .fields
+        .iter()
+        .map(|(key, field)| {
+            let values = &answers[key];
+            let value = if field.many && provider == ProviderKind::Antigravity {
+                json!(values)
+            } else {
+                Value::String(values.join(", "))
+            };
+            (*key, value)
+        })
+        .collect();
     match provider {
         ProviderKind::Claude => {
             let mut updated = form.original.clone();
@@ -139,6 +154,15 @@ fn result(
     }
 }
 
+fn review(values: &[String]) -> String {
+    let separator = if values.iter().any(|v| v.contains(',')) {
+        "\n"
+    } else {
+        ", "
+    };
+    values.join(separator)
+}
+
 pub(crate) async fn run(provider: ProviderKind, request: &Value) -> Option<Value> {
     if !crate::client::has_session_credential_env() {
         return None;
@@ -147,12 +171,12 @@ pub(crate) async fn run(provider: ProviderKind, request: &Value) -> Option<Value
     let client = VaporClient::local_from_env().ok()?;
     let mut answers = BTreeMap::new();
     for (key, field) in &form.fields {
-        answers.insert(*key, ask(&client, field).await?.join(", "));
+        answers.insert(*key, ask(&client, field).await?);
     }
     if answers.len() > 1 {
         let mut prompt = String::from("Send these answers together?");
         for (key, _) in &form.fields {
-            prompt.push_str(&format!("\n\n{key}\n{}", answers[key]));
+            prompt.push_str(&format!("\n\n{key}\n{}", review(&answers[key])));
         }
         let confirm = Field {
             prompt,
@@ -178,7 +202,7 @@ mod tests {
         let got = result(
             ProviderKind::Claude,
             &form,
-            BTreeMap::from([("Tea or coffee?", "Tea".into())]),
+            BTreeMap::from([("Tea or coffee?", vec!["Tea".into()])]),
         )
         .unwrap();
         let updated = &got["hookSpecificOutput"]["updatedInput"];
@@ -195,15 +219,51 @@ mod tests {
         }
     }
 
+    // [queue.person-answers]
+    #[test]
+    fn review_keeps_short_lists_and_separates_labels_that_contain_commas() {
+        assert_eq!(review(&["PNG".into(), "SVG".into()]), "PNG, SVG");
+        assert_eq!(
+            review(&["Paris, France".into(), "Lisbon".into()]),
+            "Paris, France\nLisbon"
+        );
+    }
+
+    // [queue.answer-once]
+    #[test]
+    fn agy_keeps_commas_inside_each_answer() {
+        let input = json!({"hookEventName":"PreToolUse","toolCall":{"name":"ask_question",
+            "args":{"questions":[{"question":"Where?","options":["Paris, France","Lisbon"],"is_multi_select":true}]}}});
+        let form = parse(ProviderKind::Antigravity, &input).expect("selectable labels");
+        assert_eq!(form.fields[0].1.labels, ["Paris, France", "Lisbon"]);
+        let got = result(
+            ProviderKind::Antigravity,
+            &form,
+            [("Where?", form.fields[0].1.labels.clone())].into(),
+        )
+        .unwrap();
+        assert!(
+            got["reason"]
+                .as_str()
+                .unwrap()
+                .ends_with(r#"{"Where?":["Paris, France","Lisbon"]}"#)
+        );
+    }
+
     #[test]
     fn agy_feedback_is_limited_to_a_question_call() {
         let mut r = json!({"hookEventName":"PreToolUse","toolCall":{"name":"ask_question","args":{"questions":[{"question":"Targets?","options":["A","B"],"is_multi_select":true}]}}});
         let p = ProviderKind::Antigravity;
         let form = parse(p, &r).unwrap();
         assert!(form.fields[0].1.many);
-        let answer = result(p, &form, BTreeMap::from([("Targets?", "A, B".into())])).unwrap();
+        let answer = result(
+            p,
+            &form,
+            BTreeMap::from([("Targets?", vec!["A".into(), "B".into()])]),
+        )
+        .unwrap();
         assert_eq!(answer["decision"], "deny");
-        assert!(answer["reason"].as_str().unwrap().contains("A, B"));
+        assert!(answer["reason"].as_str().unwrap().contains(r#"["A","B"]"#));
         r["toolCall"]["name"] = json!("run_command");
         assert!(parse(p, &r).is_none());
     }

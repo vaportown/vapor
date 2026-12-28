@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Copyright 2026 XTE Industries LLC
-# SPDX-License-Identifier: FSL-1.1-MIT
+# SPDX-License-Identifier: MIT
 """Exercise the bundle copy in a disposable Applications folder."""
 from pathlib import Path
 import plistlib
@@ -38,10 +38,15 @@ with tempfile.TemporaryDirectory() as tmp:
         info = plistlib.load(f)
     urls = info["CFBundleURLTypes"]
     assert info["CFBundleIdentifier"] == "town.vapor.app"
-    assert (fresh / "Contents/Resources/AppIcon.icns").stat().st_size > 0
+    repo = Path(__file__).resolve().parents[1]
+    resources = fresh / "Contents/Resources"
+    assert (resources / "LICENSE").read_bytes() == (repo / "LICENSE").read_bytes()
+    assert (resources / "AppIcon.icns").stat().st_size > 0
     assert (fresh / "Contents/Frameworks/Sparkle.framework/Sparkle").is_file()
     if "--bundled" in sys.argv:
         # [settings.first-run] Finder has no shell profile. The app must bring every program.
+        marks = repo / "crates/vapor-home/src/marks/LobeHub-LICENSE.txt"
+        assert (resources / marks.name).read_bytes() == marks.read_bytes()
         helpers = fresh / "Contents/Helpers"
         version = info["CFBundleShortVersionString"]
         for name in ["vapor", "vapord", "vapor-plugin-host", *[f.name for f in helpers.glob("vapor-trail-*")]]:

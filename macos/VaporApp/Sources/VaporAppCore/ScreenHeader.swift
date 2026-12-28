@@ -1,21 +1,26 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 import AppKit
 
-/// The popover supplies its own row. In a window AppKit places both groups
-/// beside the traffic lights and keeps the title bar draggable.
+/// AppKit moves the title and controls beside the traffic lights in a window.
+/// Only an incompatible feed needs space below that row in either host.
 final class ScreenHeader: NSView {
     private let title = NSTextField(labelWithString: "Vapor")
     private let status = NSTextField(labelWithString: "")
     private let warning = NSImageView()
     let layoutButton = NSButton(title: "Layout", target: nil, action: nil)
     let menuButton = NSButton(title: "⋯", target: nil, action: nil)
+    let recoveryButton = NSButton(title: "", target: nil, action: nil)
     var onBackgroundClick: (() -> Void)?
 
     private lazy var heading = NSStackView(views: [title, warning, status])
     private lazy var actions = NSStackView(views: [layoutButton, menuButton])
     private lazy var height = heightAnchor.constraint(equalToConstant: 0)
+    private let explanation = NSTextField(wrappingLabelWithString: "")
+    private lazy var recovery = NSStackView(views: [explanation, recoveryButton])
+    private lazy var recoveryTop = recovery.topAnchor.constraint(equalTo: topAnchor)
+    private lazy var recoveryBottom = recovery.bottomAnchor.constraint(equalTo: bottomAnchor)
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -54,6 +59,26 @@ final class ScreenHeader: NSView {
             menuButton.imagePosition = .imageOnly
         }
         menuButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 26).isActive = true
+
+        explanation.font = .systemFont(ofSize: 12)
+        explanation.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        explanation.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        recoveryButton.controlSize = .small
+        recoveryButton.bezelStyle = .rounded
+        recoveryButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+        recovery.orientation = .horizontal
+        recovery.alignment = .centerY
+        recovery.distribution = .fill
+        recovery.spacing = 12
+        recovery.edgeInsets = NSEdgeInsets(top: 5, left: 12, bottom: 9, right: 10)
+        recovery.translatesAutoresizingMaskIntoConstraints = false
+        recovery.isHidden = true
+        addSubview(recovery)
+        NSLayoutConstraint.activate([
+            recoveryTop,
+            recovery.leadingAnchor.constraint(equalTo: leadingAnchor),
+            recovery.trailingAnchor.constraint(equalTo: trailingAnchor),
+        ])
     }
 
     @available(*, unavailable)
@@ -65,7 +90,8 @@ final class ScreenHeader: NSView {
         heading.removeFromSuperview()
         actions.removeFromSuperview()
         height.constant = desktop == nil ? 30 : 0
-        isHidden = desktop != nil
+        recoveryTop.constant = height.constant
+        isHidden = desktop != nil && recovery.isHidden
         if let desktop {
             let actionWidth = ceil(actions.fittingSize.width) + 10
             // Leave room for the native window buttons even at the smallest supported width.
@@ -77,10 +103,10 @@ final class ScreenHeader: NSView {
             addSubview(actions)
             NSLayoutConstraint.activate([
                 heading.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
-                heading.centerYAnchor.constraint(equalTo: centerYAnchor),
+                heading.centerYAnchor.constraint(equalTo: topAnchor, constant: height.constant / 2),
                 heading.trailingAnchor.constraint(lessThanOrEqualTo: actions.leadingAnchor, constant: -8),
                 actions.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
-                actions.centerYAnchor.constraint(equalTo: centerYAnchor),
+                actions.centerYAnchor.constraint(equalTo: heading.centerYAnchor),
             ])
         }
     }
@@ -100,7 +126,11 @@ final class ScreenHeader: NSView {
         window.addTitlebarAccessoryViewController(accessory)
     }
 
-    func update(_ badge: BadgeState) {
+    enum Recovery: Equatable {
+        case check, busy, restart(String), openRex
+    }
+
+    func update(_ badge: BadgeState, recoveryAction: Recovery) {
         let message: String
         let problem: Bool
         switch badge.connection {
@@ -122,7 +152,8 @@ final class ScreenHeader: NSView {
             message = reason
         case .formatMismatch:
             problem = true
-            message = "Update Vapor to sync notifications"
+            message = "Mac notifications paused"
+            showRecovery(recoveryAction)
         case .authRefused:
             problem = true
             message = "Daemon refused local token"
@@ -131,6 +162,36 @@ final class ScreenHeader: NSView {
         status.isHidden = message.isEmpty
         status.toolTip = message.isEmpty ? nil : message
         warning.isHidden = !problem
+        let collapsed = badge.connection != .formatMismatch
+        guard recovery.isHidden != collapsed else { return }
+        recovery.isHidden = collapsed
+        if collapsed {
+            recoveryBottom.isActive = false
+            height.isActive = true
+        } else {
+            height.isActive = false
+            recoveryBottom.isActive = true
+        }
+        isHidden = collapsed && height.constant == 0
+    }
+
+    private func showRecovery(_ action: Recovery) {
+        let reason = "The app and local service use different alert formats."
+        let next: String
+        switch action {
+        case .check, .busy:
+            next = "In Rex, open “Needs you” to see requests."
+            recoveryButton.title = action == .check ? "Check for updates…" : "Checking for updates"
+        case .restart(let version):
+            next = "Vapor \(version) is ready to install."
+            recoveryButton.title = "Restart to update…"
+        case .openRex:
+            next = "Install both from the same Vapor release."
+            recoveryButton.title = "Open in Rex"
+        }
+        explanation.stringValue = "\(reason) \(next)"
+        recoveryButton.isEnabled = action != .busy
+        recoveryButton.setAccessibilityHelp(explanation.stringValue)
     }
 
     override func mouseDown(with event: NSEvent) {

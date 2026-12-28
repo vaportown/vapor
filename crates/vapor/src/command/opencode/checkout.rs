@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! This action opens a fixed page. The site owns sign-in, funding, and any
 //! payment challenge. No checkout data crosses the process boundary.

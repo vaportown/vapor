@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 import AppKit
 import CoreGraphics
@@ -158,6 +158,12 @@ private func currentPhysicalFootprintBytes() -> UInt64 {
 // MARK: - Tests
 
 final class VaporAppTests: XCTestCase {
+    func testTerminalFocusUsesPurple() {
+        for palette in [TerminalPalette.dark, .light] {
+            XCTAssertGreaterThan(palette.cursor.b, palette.cursor.r)
+            XCTAssertGreaterThan(palette.cursor.r, palette.cursor.g)
+        }
+    }
 
     // MARK: Endpoint & Wire Models
 
@@ -330,7 +336,9 @@ final class VaporAppTests: XCTestCase {
         let client = DaemonClient(endpoint: .tcp(host: "127.0.0.1", port: server.port), tokenProvider: { "test" })
         let ready = XCTestExpectation(description: "A question after the next full snapshot")
         let received = LockedBox<[Int]>([])
+        let connecting = LockedBox(0)
         let watcher = HomeFeedWatcher(client: client) { state, connection in
+            if connection == .connecting { connecting.withLock { $0 += 1 } }
             guard case .connected = connection, state.needs.first?.id == "q" else { return }
             let n = attempt.withLock { $0 }
             received.withLock { $0.append(n) }
@@ -340,6 +348,7 @@ final class VaporAppTests: XCTestCase {
         defer { watcher.stop() }
         wait(for: [ready], timeout: 8)
         XCTAssertEqual(received.withLock { $0 }, [3])
+        XCTAssertEqual(connecting.withLock { $0 }, 1, "Keep the last failure visible during retries")
     }
 
     func testNotificationsDeduplicateSuppressAndClearResolved() {
@@ -763,6 +772,25 @@ final class VaporAppTests: XCTestCase {
         defer { watcher.stop() }
         wait(for: [ready], timeout: 5)
         XCTAssertEqual(received.withLock { $0 }, 2)
+    }
+
+    // [screen.restart] A missing route does not prove that the formats differ.
+    func testMissingFeedDoesNotRecommendAnAppUpdate() throws {
+        let server = try MockLoopbackServer { _, fd in
+            sendText(fd, "HTTP/1.0 404 Not Found\r\n\r\n")
+        }
+        defer { server.stop() }
+        let client = DaemonClient(endpoint: .tcp(host: "127.0.0.1", port: server.port), tokenProvider: { "test" })
+        let rejected = XCTestExpectation(description: "Unavailable feed")
+        let watcher = HomeFeedWatcher(client: client) { state, connection in
+            guard connection != .connecting else { return }
+            defer { rejected.fulfill() }
+            XCTAssertFalse(state.hasSnapshot)
+            guard case .offline = connection else { return XCTFail("Unexpected state: \(connection)") }
+        }
+        watcher.start()
+        defer { watcher.stop() }
+        wait(for: [rejected], timeout: 3)
     }
 
     func testFeedWatcherReportsFormatMismatchOn426() throws {

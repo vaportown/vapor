@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Distinguish a question for the person from a command approval. Never infer a
 //! reply or include a question, its choices, or a draft in the result.

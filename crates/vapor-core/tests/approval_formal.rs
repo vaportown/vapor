@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Formal property-based and exhaustive invariant tests for `vapor_core::approval`:
 //! `hard_floor`, `hard_floor_with`, `fast_allow_for_oversight`, `check_reading`,

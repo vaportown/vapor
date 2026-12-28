@@ -1,6 +1,6 @@
 #!/bin/sh
 # Copyright 2026 XTE Industries LLC
-# SPDX-License-Identifier: FSL-1.1-MIT
+# SPDX-License-Identifier: MIT
 
 # Pull a Docker Hub image pinned by digest and print the reference that worked.
 # Try both public mirrors before sleeping. A digest names

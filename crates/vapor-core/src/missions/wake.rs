@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Wake conditions are durable. Only the daemon can supply observations.
 use super::*;
@@ -23,7 +23,9 @@ pub fn target(raw: &str) -> Result<String, String> {
         host, repo, run_id, ..
     } = parse_github_run_target(raw)?
     else {
-        return Err("Choose a GitHub Actions run.".into());
+        return Err(
+            "Use --wait build=github_run:owner/repo#42@2 for a numbered GitHub attempt.".into(),
+        );
     };
     if !host.is_empty() && host != "github.com" {
         return Err("Choose a workflow on github.com.".into());

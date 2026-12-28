@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Formal state-machine and interleaving integration tests for `vapord`'s session
 //! approval authority and wrapper identity protocol.
