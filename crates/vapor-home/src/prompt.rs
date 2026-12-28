@@ -1148,7 +1148,7 @@ impl Prompt {
             && self.pick.can_route(home)
             && matches!(self.under, Under::Nothing | Under::Models(_))
         {
-            let project = if home.choices.projects.is_empty() {
+            let project = if home.choices.projects.is_empty() || !self.history.allows_project() {
                 None
             } else {
                 self.projects.names(&home.choices.projects);
