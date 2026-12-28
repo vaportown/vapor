@@ -3229,7 +3229,8 @@ mod reviewed_openrouter {
         start["review"] = Value::Null;
         settle_timeout(&state, KEY, None).await;
         assert_eq!(enter(&app, &start).await, uncertain);
-        drop(claim);
+        // A concurrent fork can keep the claim locked after close.
+        claim.release().unwrap();
         settle_timeout(&state, KEY, None).await;
         assert!(matches!(
             enter(&app, &start).await,
