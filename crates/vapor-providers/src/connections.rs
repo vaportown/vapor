@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Local connection declarations. A managed file replaces the entire personal file.
 //! Neither discovery nor a project binding reads a credential or starts a client.

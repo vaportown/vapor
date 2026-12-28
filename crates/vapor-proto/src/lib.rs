@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Canonical wire and domain types shared across Vapor crates (`vapor-core`,
 //! `vapor-providers`, `vapord`, `vapor`, and `vapor-sim`).
@@ -23,7 +23,9 @@ pub mod session_approval;
 pub mod session_input;
 pub mod settings;
 pub mod shepherd_sweep;
+pub mod targets;
 pub mod views;
+pub mod watches;
 pub mod work;
 
 pub use messaging_shepherd::{

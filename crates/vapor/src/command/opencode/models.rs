@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! [prompt.models] The broker and OpenCode see the same offers. Choosing
 //! one model never authorizes a second model on its own.

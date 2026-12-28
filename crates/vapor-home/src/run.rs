@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! The loop: keys, taps, and daemon events in, frames out.
 //!
@@ -82,6 +82,8 @@ pub struct Options {
     pub usage_history: Option<fn() -> Option<HarnessQuotaHistory>>,
     /// Fetch only when the person opens Search OpenRouter.
     pub openrouter: Option<crate::openrouter::Load>,
+    /// Fetch terms after the person chooses a paid model.
+    pub openrouter_launch: Option<crate::openrouter::launch::Prepare>,
     /// Somebody may speak where they can type. The microphone opens only at their key.
     pub voice: bool,
 }
@@ -102,6 +104,7 @@ impl Default for Options {
             feed: None,
             usage_history: None,
             openrouter: None,
+            openrouter_launch: None,
             voice: false,
         }
     }
@@ -135,6 +138,7 @@ impl Options {
             feed: None,
             usage_history: None,
             openrouter: None,
+            openrouter_launch: None,
             voice: true,
         }
     }
@@ -146,6 +150,8 @@ pub enum Event {
     /// What the person typed, and what the terminal answered.
     Bytes(Instant, Vec<u8>),
     Resized,
+    /// The desktop changed its accessibility setting while the window was open.
+    ReduceMotion(bool),
     /// The terminal is gone, or this signal asks the program to end.
     End(Option<i32>),
     /// From the daemon. The number says which opening of the feed it belongs to.
@@ -374,6 +380,7 @@ impl Edits {
         if old["field"]["text"] != new["field"]["text"]
             || old["pick"] != new["pick"]
             || old["pending"] != new["pending"]
+            || old["openrouter_queue"] != new["openrouter_queue"]
         {
             // The two processes have different start times. Count from the read,
             // even when the drawing thread was still waiting for the terminal.
@@ -458,7 +465,9 @@ fn drive_loop<'a>(
         paper: look.as_ref().and_then(|l| l.colors).map(|c| c.paper),
         pictures: options.pictures && look.is_some_and(|l| l.pictures),
     };
+    let mut motion = options.motion && !vapor_os::terminal::desktop_reduces_motion();
     let mut painter = Painter::new(own.theme(options));
+    painter.theme.motion = motion;
     let mut rex_needs = needs::RexNeeds::default();
     let (into, events) = channel();
     let mut prompt = match options.folder.clone() {
@@ -471,13 +480,14 @@ fn drive_loop<'a>(
     prompt.reader = Some(FolderReader::new(into.clone()));
     prompt.projects = crate::projects::Catalog::new(into.clone());
     prompt.openrouter.source = options.openrouter.map(|load| (load, into.clone()));
+    prompt.paid.source = options.openrouter_launch.map(|load| (load, into.clone()));
     // Each field has a voice of its own, because a voice gives every word only once.
     let voice = || {
         let into = into.clone();
         Voice::new(move || drop(into.send(Event::Learned)))
     };
     if options.voice {
-        prompt = prompt.with_voice(voice(), options.motion);
+        prompt = prompt.with_voice(voice(), motion);
     }
     let mut parts = screen::with_prompt(prompt);
     if let Some(src) = &options.projects {
@@ -487,7 +497,7 @@ fn drive_loop<'a>(
         ));
     }
     if options.voice {
-        let queue = Queue::default().with_voice(voice(), options.motion);
+        let queue = Queue::default().with_voice(voice(), motion);
         parts[Which::Queue as usize] = Box::new(queue);
     }
     if let Some(read) = options.usage_history {
@@ -501,7 +511,7 @@ fn drive_loop<'a>(
     }
     let mut screen = Screen::new(parts, saved, options.block.clone());
     if options.voice {
-        screen.reply_voice(voice(), options.motion);
+        screen.reply_voice(voice(), motion);
     }
     let layout_dir = options.saved.as_deref().and_then(|path| path.parent());
     if let Some(dir) = layout_dir {
@@ -586,6 +596,10 @@ fn drive_loop<'a>(
                     parser_due = parser
                         .waiting()
                         .then_some(ms + if waiting_for_paste { PASTE } else { ESC });
+                }
+                Event::ReduceMotion(reduced) => {
+                    motion = options.motion && !reduced;
+                    screen.set_motion(motion);
                 }
                 Event::Resized => {
                     rows = resize(host, &mut screen, &mut painter)?;
@@ -693,7 +707,9 @@ fn drive_loop<'a>(
                         if let Some(into) = &keeper
                             && matches!(
                                 request,
-                                HomeRequest::Start { .. } | HomeRequest::StartInProject { .. }
+                                HomeRequest::Start { .. }
+                                    | HomeRequest::StartInProject { .. }
+                                    | HomeRequest::StartOpenRouter { .. }
                             )
                         {
                             starting = Some(number);
@@ -751,8 +767,8 @@ fn drive_loop<'a>(
             }
         }
         painter.elsewhere = screen.elsewhere();
-        painter.theme.motion = options.motion && screen.connected();
-        let mut bytes = painter.draw(screen.prepare(), rows, ms);
+        painter.theme.motion = motion && screen.connected();
+        let mut bytes = screen.paint(&mut painter, rows, ms);
         if started {
             bytes += &painter.ripple(ms);
         } else if let Some((from, cells)) = flash {
@@ -2568,7 +2584,7 @@ mod tests {
         let place = |shown: &str| {
             let mut lines = shown.lines().enumerate();
             lines.find_map(|(row, line)| {
-                let before = &line[..line.find("Fix the flaky")?];
+                let before = &line[..line.find("Rotate the signing")?];
                 Some((row + 1, before.chars().count() + 1))
             })
         };
@@ -2585,7 +2601,7 @@ mod tests {
                 _ => None,
             })
         };
-        assert_eq!(opens(12_100).as_deref(), Some("s0"));
+        assert_eq!(opens(12_100).as_deref(), Some("s1"));
         // Nobody can have aimed at what has only just come to that place.
         assert_eq!(opens(12_600), None);
     }
@@ -2620,6 +2636,32 @@ mod tests {
         assert_eq!(writes(true, &moves, true), 10);
         assert_eq!(writes(false, &moves, false), 0);
         assert_eq!(writes(true, &Options::default(), false), 0);
+    }
+
+    // [screen.fast]
+    #[test]
+    fn a_live_desktop_change_stops_the_clock_without_overriding_the_terminal() {
+        let writes = |motion, end| {
+            let home = HomeEvent::All(Box::new(sample::busy()));
+            let events = vec![
+                (100, Event::Daemon(1, FromDaemon::Event(home))),
+                (1_000, Event::ReduceMotion(true)),
+                (10_000, Event::ReduceMotion(false)),
+            ];
+            play_with(
+                &Options {
+                    motion,
+                    ..Options::default()
+                },
+                events,
+                end,
+            )
+            .written
+            .len()
+        };
+        assert_eq!(writes(true, 2_000), writes(true, 9_000));
+        assert!(writes(true, 11_000) < writes(true, 13_000));
+        assert_eq!(writes(false, 11_000), writes(false, 13_000));
     }
 
     // [screen.fast]

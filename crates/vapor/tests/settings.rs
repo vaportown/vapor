@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 use std::net::SocketAddr;
 use std::process::Command;
@@ -91,6 +91,7 @@ fn settings_now_shows_the_daemons_answer_and_changes_only_one_row() {
                 },
             ],
             quality: None,
+            local_model: None,
         };
         let line = serde_json::to_string(&HomeEvent::All(Box::new(home))).unwrap();
         asked.answer(200, &format!("{line}\nmore\n"));
@@ -130,6 +131,7 @@ fn settings_now_shows_the_daemons_answer_and_changes_only_one_row() {
         vec![HomeRequest::Set {
             to: [(Setting::ClaimResets, false)].into(),
             quality: None,
+            local_model: None,
             confirm: false,
         }]
     );
@@ -167,6 +169,7 @@ fn quality_checks_the_returned_value_even_when_the_service_reports_success() {
                     HomeRequest::Set {
                         to: Default::default(),
                         quality: Some(Quality::Balanced),
+                        local_model: None,
                         confirm: false,
                     }
                 );

@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Wait for a key or the loss of the terminal, including terminals that
 //! do not send a hangup signal to this process.

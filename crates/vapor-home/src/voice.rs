@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Speaking a prompt or an answer. A small program beside Vapor listens and turns speech into
 //! words, and this file is the only one that talks to it.

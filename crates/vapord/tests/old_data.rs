@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Vapor stores no files, links, or Forum posts now, and people still have to export
 //! what they saved with the version they have. A start and a stop of the daemon must

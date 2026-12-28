@@ -7,7 +7,7 @@ authors:
     website: "https://vapor.town"
 repository-code: "https://github.com/vaportown/vapor"
 url: "https://vapor.town/harness"
-license: "NOASSERTION"
+license: "MIT"
 date-released: "2026-12-08"
 keywords:
   - coding-agents

@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Public fields from the selected connection. Never persist the full reply,
 //! which may contain identifiers, prompts, or provider-specific metadata.

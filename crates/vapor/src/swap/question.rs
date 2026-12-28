@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! [queue.person-answers] [queue.changed] [queue.answer-once]
 //! Keep a question bound to one child and one interval without local input.

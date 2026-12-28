@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Runs the `rex` program for what doesn't go over the open connection in `rex_link`: a look at
 //! the pane of a session that was lost, and what the old screen does to a pane.
@@ -273,7 +273,7 @@ impl CliRexClient {
             "block": rex_block.map(str::trim).unwrap_or_default(),
         });
         let args = args.to_string();
-        let script = crate::rex_scripts::FOCUS
+        let script = crate::embedded_scripts::FOCUS
             .text()
             .map_err(|_| "Vapor can’t read its Rex script. Reinstall Vapor.")?;
         let answer = match self.query_rex(&["do", "-e", script, "--args", &args]) {

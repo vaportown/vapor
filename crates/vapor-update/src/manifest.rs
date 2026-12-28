@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! `vapor-release.json`, the signed list of a release's archives, and its checks: the
 //! signature over the exact bytes, then the product, then each archive's size and SHA-256.

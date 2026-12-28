@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! A permission request that is taller than its pane. The client draws only the last rows of
 //! it. The person has to learn that it waits, and nobody may answer it from what those rows

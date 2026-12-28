@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Rules common to a request in a session and one in a mission.
 //! The caller establishes identity and checks external facts at commit.

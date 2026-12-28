@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Network presence comes from this machine's daemon. Older commands
 //! about the person's availability answer immediately without a request.

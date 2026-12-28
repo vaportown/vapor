@@ -1,5 +1,5 @@
 # Copyright 2026 XTE Industries LLC
-# SPDX-License-Identifier: FSL-1.1-MIT
+# SPDX-License-Identifier: MIT
 
 """Sessions that somebody starts by hand, with `vapor claude` typed in a pane or in another terminal."""
 import subprocess, sys, time
@@ -76,8 +76,9 @@ class Wrong(list):
 
 
 def opens(home, me, wrong, words, place, said):
-    """A tap on the session brings its own tab to the front, and that shows what the client said."""
+    """Read the session, then open its tab in Rex and check what the client said."""
     wrong.tries(f"{words} opens", me.tap, words)
+    wrong.tries(f"{words} opens", me.key, "ctrl+r")
     wrong.tries(f"{words} opens", until, lambda: home.app.front_tab() == place, lambda: f"{home.app.front_tab()} is in front and not {place}")
     wrong.tries(f"{words} opens", home.front, said)
 
@@ -119,9 +120,9 @@ def own_panes(home):
         wrong.tries(f"{client} is done", me.sees, f"{len(places)} done")
         me.picture(f"{client}-done")
         tree(home)
-    order = listed(me, "Books", "Sort the shelves", "Water the beds", "Garden", "Weigh the parcels")
+    order = listed(me, "Sort the shelves", "Weigh the parcels", "Water the beds")
     if None in order or order != sorted(order):
-        wrong.append(f"the rows aren't in Rex's order: {order}")
+        wrong.append(f"the rows aren't in start order: {order}")
     for n, (client, (_, words)) in enumerate(sessions.items(), 1):
         opens(home, me, wrong, words, places[client], f"All of it is done, {client}.")
         home.app.show(*places[client])
@@ -154,7 +155,7 @@ def moved_panes(home):
     app = home.app
 
     def stands(what, group, count, words="Sort the shelves"):
-        wrong.tries(what, until, lambda: None not in (at := listed(me, group, words, count)) and at[0] < at[1],
+        wrong.tries(what, until, lambda: None not in (at := listed(me, group, words, count)) and at[0] == at[1],
                     lambda: f"{group}, {words}, and {count} stand at {listed(me, group, words, count)}")
         me.picture(what.replace(" ", "-"))
         tree(home)
@@ -172,6 +173,7 @@ def moved_panes(home):
     time.sleep(1)
     stands("in another group", "Garden", "1 working")
     wrong.tries("it opens there", me.tap, "Sort the shelves")
+    wrong.tries("it opens there", me.key, "ctrl+r")
     wrong.tries("it opens there", until, lambda: app.front_tab() == (garden, second) and app.pane()["block_id"] == pane,
                 lambda: f"{app.front_tab()} {app.front()[1]} is in front and not {(garden, second)} {pane}")
     home.picture("front", app.text())

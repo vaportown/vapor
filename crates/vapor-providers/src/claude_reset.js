@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 // Says what Claude's settings show. With `row`, it presses the button in the row that has
 // exactly those words. What the words mean is decided outside, where recorded pages test it.

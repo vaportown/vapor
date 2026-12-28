@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! The program that keeps missions going. What the screen and `vapor mission` ask for is in
 //! `crate::home::missions`.
@@ -23,6 +23,7 @@ mod desk;
 mod git;
 mod hands;
 mod keep;
+mod observe;
 mod seen;
 #[cfg(test)]
 pub(crate) use desk::stored;

@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Zero-dependency HTTP/1.1 client for the `vapord` on this computer (loopback TCP or a Unix
 //! socket), with the pool file (`~/.config/vapor/pool.json`) for when none runs.

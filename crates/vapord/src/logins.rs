@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Who may change a login. Every session reads them. With its own token, a session adds a login,
 //! signs in to one again, renews it, holds it, and ends a hold, and the event log says which

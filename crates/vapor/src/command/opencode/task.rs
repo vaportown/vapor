@@ -1,18 +1,19 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! OpenCode sessions in Vapor's list. Vapor's screen or a mission opened them in a Rex pane, or
 //! somebody started them by hand.
 
 use super::{
-    Action, Conversation, LaunchFlags, SessionPolicy, finish, personal, valid_model, wallet::now,
+    Action, Conversation, LaunchFlags, SessionPolicy, finish, home, personal, valid_model,
+    wallet::now,
 };
 use crate::client::{VaporClient, spawn_session_task};
 use crate::command::{
     own_record,
     to_daemon::{self, Registration, ToDaemon},
 };
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
@@ -42,9 +43,9 @@ async fn claim(
     home: &Path,
     id: &str,
     report_failure: impl Future<Output = Result<(), String>>,
-) -> Result<bool, String> {
-    let opening = mission_receipts::opening(id);
-    match mission_receipts::try_claim(home, id, &opening, std::process::id()) {
+) -> Result<Option<mission_receipts::OpenCodeClaim>, String> {
+    let opening = std::env::var(mission_receipts::OPENING).ok();
+    match mission_receipts::claim_opencode(home, id, opening.as_deref(), std::process::id()) {
         Ok(claimed) => Ok(claimed),
         Err(error) => {
             if let Err(why) = report_failure.await {
@@ -55,28 +56,26 @@ async fn claim(
     }
 }
 
-fn home() -> Result<PathBuf, String> {
-    vapor_os::paths::local_client_home()
-        .ok_or_else(|| "Set HOME to an absolute path before running vapor opencode.".into())
-}
-
 /// Runs the session `id`, and tells the daemon when it starts, waits, and ends.
 pub(super) async fn run(id: &str) -> Result<i32, String> {
     crate::client::require_person_context("OpenCode")?;
     let home = home()?;
     let client = VaporClient::from_env()?;
-    if !claim(&home, id, client.task_launch_failed(id)).await? {
+    let Some(opening) = claim(&home, id, client.task_launch_failed(id)).await? else {
         eprintln!("This session was closed or is already running.");
         return Ok(1);
-    }
-    let task = own_record(&client, id).await?;
-    // A policy change after the tab was opened must finish the pending
-    // launch, but a second pane must leave the first one's claim alone.
-    let conversation = match crate::command::connection_session::check_unbound(&home, None, &[])
-        .and_then(|()| crate::command::check_project(&task))
-        .and_then(|()| conversation(&task))
-    {
-        Ok(conversation) => conversation,
+    };
+    // Only the pane holding the opening can fail it. A second pane must
+    // never cancel the one already working.
+    let prepare = async {
+        crate::command::connection_session::check_unbound(&home, None, &[])?;
+        let task = own_record(&client, id).await?;
+        crate::command::check_project(&task)?;
+        let conversation = conversation(&task)?;
+        Ok::<_, String>((task, conversation))
+    };
+    let (task, conversation) = match prepare.await {
+        Ok(prepared) => prepared,
         Err(why) => {
             let _ = client.task_launch_failed(id).await;
             return Err(why);
@@ -84,13 +83,38 @@ pub(super) async fn run(id: &str) -> Result<i32, String> {
     };
     let prompted = conversation.prompt.is_some();
     let native = conversation.id.clone();
-    let (reports, sender) = Reports::new(Some(id), &home, task.cwd.clone(), client.clone());
-    let resumes = task.facets.contains_key(vapor_proto::RESUME_FACET);
-    reports.starting(resumes.then(|| native.clone()));
-    let saved_options = saved_options(&task);
-    let started = match action(&home, &task) {
-        Ok(action) => personal(action, Some(conversation), saved_options).await,
-        Err(why) => Err(why),
+    let report = || Reports::new(Some(id), &home, task.cwd.clone(), client.clone());
+    let ((reports, sender), started) = if opening.reviewed() {
+        let running = match super::launch::start(&home, &task, &opening, conversation).await {
+            Ok(running) => running,
+            Err(why) => {
+                let _ = client.task_launch_failed(id).await;
+                return Err(why);
+            }
+        };
+        // The child can connect, but broker::run only accepts requests
+        // after this attachment. A dead wrapper with no registration
+        // therefore cannot have spent anything.
+        let (reports, sender) = report();
+        if let Err(why) =
+            to_daemon::confirm_attachment(&client, id, reports.request.clone(), &native).await
+        {
+            drop(running);
+            let _ = client.task_launch_failed(id).await;
+            let result = Err(why);
+            reports.ended(&result, sender).await;
+            return result;
+        }
+        ((reports, sender), Ok(Some(running)))
+    } else {
+        let (reports, sender) = report();
+        let resumes = task.facets.contains_key(vapor_proto::RESUME_FACET);
+        reports.starting(resumes.then(|| native.clone()));
+        let started = match action(&home, &task) {
+            Ok(action) => personal(action, Some(conversation), saved_options(&task)).await,
+            Err(why) => Err(why),
+        };
+        ((reports, sender), started)
     };
     let result = run_client(started, prompted, &reports, client, native).await;
     reports.ended(&result, sender).await;
@@ -367,7 +391,7 @@ async fn follow(mut works: watch::Receiver<bool>, prompted: bool, reports: &Repo
 
 /// OpenCode creates this exact ID on first use. Continuing the last session could pick
 /// another pane's conversation, and replaying the original prompt could repeat its work.
-fn conversation(task: &TaskRecord) -> Result<Conversation, String> {
+pub(super) fn conversation(task: &TaskRecord) -> Result<Conversation, String> {
     let mission = vapor_proto::missions::mission_of(task).is_some();
     if let Some(resume) = task.facets.get(vapor_proto::RESUME_FACET) {
         let id = resume["id"].as_str().unwrap_or_default();
@@ -485,7 +509,7 @@ mod tests {
             Ok(())
         };
         assert!(mission_receipts::fence(home, "closed"));
-        assert!(!claim(home, "closed", report()).await.unwrap());
+        assert!(claim(home, "closed", report()).await.unwrap().is_none());
         assert_eq!(calls.get(), 0);
 
         let receipt = home.join(".local/state/vapor/starts/blocked");
@@ -495,8 +519,9 @@ mod tests {
         assert!(!error.contains("already running"));
         assert_eq!(calls.get(), 1);
         std::fs::remove_dir(receipt).unwrap();
-        assert!(claim(home, "blocked", report()).await.unwrap());
-        assert!(!claim(home, "blocked", report()).await.unwrap());
+        let opening = claim(home, "blocked", report()).await.unwrap().unwrap();
+        assert!(!opening.reviewed());
+        assert!(claim(home, "blocked", report()).await.unwrap().is_none());
         assert_eq!(calls.get(), 1);
     }
 

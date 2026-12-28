@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Disk checks and a mission preview work offline. Watching or starting work takes an explicit command.
 
@@ -445,6 +445,9 @@ fn format_reason(reason: &SweepReason) -> String {
         SweepReason::MissingNeedsNotification => "waiting without Needs you item".into(),
         SweepReason::WaitingTooLong { age_secs } => format!("waiting for {age_secs}s"),
         SweepReason::WorkingWithoutUpdate { age_secs } => format!("no update for {age_secs}s"),
+        SweepReason::UnresolvedLimit { age_secs } => {
+            format!("idle after a usage limit {age_secs}s ago with no recorded switch or reply")
+        }
         SweepReason::Upgrade { work, age_secs } => format!("work {work} · {age_secs}s"),
         SweepReason::MissionWorkerNoReport => "worker ended without mission log entry".into(),
         SweepReason::MissionNotActive { status } => format!("mission is {status}"),

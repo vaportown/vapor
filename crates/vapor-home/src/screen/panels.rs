@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Host navigation stays here. Documents can supply values, never tap targets.
 //! The reader takes over the frame without changing the prompt, lists, or focus.

@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Installed Ollama weights only. A cloud alias is not a local model even
 //! when the server answering /api/tags is on the loopback interface.
@@ -11,7 +11,7 @@ use std::time::Duration;
 use tokio::time::timeout;
 pub(super) use vapor_providers::opencode::local::{Device, valid};
 use vapor_providers::opencode::{
-    local::{Installed, NO_TEXT, NO_TOOLS, TOO_SHORT, UNREADABLE, UNSUPPORTED},
+    local::{Installed, NO_TEXT, NO_TOOLS, TOO_SHORT, UNREADABLE, UNSUPPORTED, parse_tags},
     usage::LOCAL,
 };
 
@@ -128,18 +128,10 @@ async fn list() -> Result<Vec<Installed>, &'static str> {
     let data = api::bounded(response.into_body(), 2 * 1024 * 1024)
         .await
         .map_err(|_| UNREADABLE)?;
-    let value: Value = serde_json::from_slice(&data).map_err(|_| UNREADABLE)?;
-    installed(&value)
+    order_installed(parse_tags(&data)?)
 }
 
-fn installed(value: &Value) -> Result<Vec<Installed>, &'static str> {
-    let mut models: Vec<_> = value["models"]
-        .as_array()
-        .ok_or(MISSING)?
-        .iter()
-        .filter_map(Installed::parse)
-        .filter(|model| !vapor_core::choice::deepseek_flash(&model.id))
-        .collect();
+fn order_installed(mut models: Vec<Installed>) -> Result<Vec<Installed>, &'static str> {
     models.sort_by(|a, b| a.id.cmp(&b.id));
     if models.is_empty() || models.windows(2).any(|w| w[0].id == w[1].id) {
         return Err(MISSING);
@@ -148,6 +140,17 @@ fn installed(value: &Value) -> Result<Vec<Installed>, &'static str> {
     // or starting a session when the person cancels.
     models.sort_by_key(|item| !item.is_glimmer_1_5());
     Ok(models)
+}
+
+#[cfg(test)]
+fn installed(value: &Value) -> Result<Vec<Installed>, &'static str> {
+    let models: Vec<_> = value["models"]
+        .as_array()
+        .ok_or(MISSING)?
+        .iter()
+        .filter_map(Installed::parse)
+        .collect();
+    order_installed(models)
 }
 
 #[cfg(test)]

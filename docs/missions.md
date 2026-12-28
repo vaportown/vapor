@@ -42,7 +42,94 @@ The preview opens the folder, reads any required check definitions, and prints t
 | Report one workflow result after you leave | `--github-run owner/repo#123456 --notify-only` | Vapor checks GitHub and reports the conclusion without a model turn. Omit `--notify-only` to have the manager decide what to do next. |
 | Improve something when capacity permits | `--target 500 --limit 650 --flex 6h` | Vapor can defer starts for up to six hours when the forecast is high. A spent allowance or unavailable login can keep work waiting longer. |
 
-For a fixed daily start, combine `--every 1d` with `--next` and a future timestamp including its UTC offset. Intervals use elapsed time. Missed runs count as one, and a scheduled worker that is busy skips its next run. A scheduled judgment reads the evidence available to the manager. When a check must fetch a new observation, assign that check to a worker or use the GitHub trigger. The GitHub trigger uses the local `gh` login for github.com and backs off on poll errors.
+For a fixed daily start, combine `--every 1d` with `--next` and a future timestamp including its UTC offset. Intervals use elapsed time. Missed runs count as one, and a scheduled worker that is busy skips its next run. A scheduled judgment reads the evidence available to the manager. When a check must fetch a new observation, use a named source or assign the check to a worker. The GitHub trigger uses the local `gh` login for github.com and backs off on poll errors.
+
+### Wait for one result and keep other work moving
+
+The second attempt of a GitHub Actions run is in flight. You want its result, and you want someone to check the examples whenever the guide changes. In the project folder, preview both requests with matching builds of `vapor` and `vapord` from this source.
+
+```sh
+vapor mission create "Review attempt 2 and check the examples when the guide changes." \
+  --wait 'build=github_run:owner/repo#42@2' --watch guide=file:README.md \
+  --watch publish=signal --for 5d --preview
+```
+
+Replace the repository and run ID. Check the plan, the project folder, and access to the run. The preview runs no observers. Remove `--preview` to start. Use the returned ID for `ID` below. A mission with an initial wait or watch can wait without a model turn. A scheduled judgment or worker can run alongside those rules.
+
+- **Wait once** for attempt 2 of run 42. A result for attempt 1 cannot satisfy that wait. The manager sees the conclusion, including a failure. Check the log for the result after the wait disappears.
+- **Watch repeatedly** for changes to the contents of `README.md`. The first reading sets the baseline. If the file disappears and returns between polls, the observer can miss it.
+- **Send a signal** from a local process when the upload finishes. Give each delivery a key. Reuse it on retry. Vapor remembers the last 128 keys per source. Several deliveries before a check can wake the manager once.
+
+```sh
+vapor mission signal publish --mission ID --key upload-42
+vapor mission show ID --log 12 --json
+```
+
+Inspect `plan.watches.sources` for the approved inputs, `progress.watches.rules` for pending work and readings, and `progress.watches.objectives` for evidence and next steps. Add `--source room=capacity` at creation to let the manager include spare capacity in a rule later. A source on its own adds no rule. The manager, the mission chat, and you can change the rules. A worker can signal its own mission. The session that started the mission has no additional control.
+
+If you rerun the same workflow, replace the wait with one for attempt 3. Reuse the rule key to supersede the earlier wait. A late observation from the previous rule cannot satisfy the new one.
+
+```sh
+vapor mission wait build --mission ID --any build@3 --after 30m --reason "Inspect the rerun."
+vapor mission track docs --mission ID --state working --evidence "Found two changed examples." --next "Run both."
+```
+
+Here `--after 30m` wakes the manager on timeout if the result has yet to arrive. To cancel the wait early and leave the file watch in place, run `vapor mission cancel build --mission ID`. A timer needs only `--after`. Use `watch` in place of `wait` to keep a rule after a match. To change the inputs, use `edit ID --replace-plan` from your terminal and supply the complete plan. Changing the set of sources or moving the mission to a different folder requires a fresh look at the inputs.
+
+Track each objective as `open`, `working`, `blocked`, `uncertain`, `done`, or `dropped`. Provide evidence each time and a next action for unfinished work. If a publish command loses its reply, record it as uncertain and check the destination before retrying. A pending wait or unfinished objective keeps the mission open. Add `--maintain` at creation to keep watching after a repair. Choose `--until-done` for a finite outcome. Both modes respect a report deadline and any fuel limit.
+
+### Combine evidence and set time bounds
+
+Suppose a service sends a heartbeat through a local job. You want a wake after ten minutes of silence, with a separate check for a growing queue when a login is free. Preview this JSON plan from your terminal.
+
+```sh
+vapor mission create "Check the queue and restore the heartbeat. Report every repair." \
+  --maintain --watches - --preview <<'JSON'
+{
+  "sources": {
+    "beat": {"kind": "signal"},
+    "queue": {"kind": "directory", "target": "jobs", "test": "ge", "value": "20"},
+    "room": {"kind": "capacity"}
+  },
+  "watch": [
+    {"key": "silent", "any": ["beat"], "absent_secs": 600},
+    {"key": "drain", "all": ["queue", "room"], "for_secs": 120, "cooldown_secs": 1800}
+  ]
+}
+JSON
+```
+
+After starting, send `vapor mission signal beat --mission ID --key tick-1` for the first heartbeat. Change the key for each new beat. If the queue has 20 visible entries but there is no spare login, the second rule waits. Once both conditions hold for two minutes of observations, the rule can fire. It needs a new match to fire again.
+
+| Rule option | What it controls |
+| --- | --- |
+| `--any A,B`, `--all C,D` | At least one of A or B, together with both C and D. Omit either group when you only need the other. |
+| `--every 2m` | Time between samples of this rule. The default is one minute. |
+| `--for 5m` | How long a match must hold across samples. On `create`, `--for` sets the mission report deadline. |
+| `--absent 10m` | Wake on a missed heartbeat. An unavailable reading breaks the evidence of silence. |
+| `--debounce 2m`, `--cooldown 1h` | Wait for values to settle, or put space between wakes. |
+| `--after 1h`, `--until TIME` | Set a timer or a fallback wake, or expire a rule at an RFC3339 time. Neither timeout nor expiry counts as a successful observation. |
+
+Use whole seconds for the JSON fields `every_secs`, `for_secs`, `absent_secs`, `debounce_secs`, `cooldown_secs`, and `after_secs`. Set `until` to Unix time in seconds. Durations run from one minute to 366 days. The plan accepts up to 32 sources, 16 rules, and eight distinct inputs per rule. Use names up to 48 characters, starting with a letter or digit and continuing with letters, digits, dots, underscores, or hyphens.
+
+### Choose the observation
+
+JSON sources default to `"test": "ready"`. Set `"test": "changed"` to compare versions. The short `--watch` form uses changes for files, directories, Git refs, pull requests, releases, Field, Work, landings, sessions, and missions. Both `--wait` and `--source` use readiness. Signals, capacity, calendars, and events accept only `ready`. To compare an observed value, use `eq` or `ne` and a string `value`. Numbers also support `gt`, `ge`, `lt`, and `le` on directory counts, idle seconds, Field decision numbers, scripts, and HTTPS responses.
+
+| Source | Target and reading |
+| --- | --- |
+| `github_run`, `pull_request`, `release` | Use the service’s GitHub CLI login for github.com. A run like `owner/repo#42@2` is ready when complete. Omit the attempt to follow the run. A pull request like `owner/repo#7` is ready when closed or merged. Watch the latest release of `owner/repo` or specify `owner/repo@tag`. |
+| `file`, `directory`, `git` | Give a relative path or Git ref such as `HEAD`. Files report presence and compare up to 1 MiB for changes. Directories compare immediate entry names, up to 4,096 entries. Avoid hidden paths and symlinks. |
+| `field`, `work`, `landing` | Give a Field topic, `check:ID`, a Work number, or a tracked `owner/repo#7` landing. Readiness means a decision exists, the last recorded replay passed, the request finished, or the pull request merged. Use [required checks](#require-a-passing-test-before-a-mission-finishes) to verify current inputs before accepting completion. |
+| `signal`, `capacity`, `calendar` | Leave the target out for a signal or spare login. Use `daily@09:00` or `weekdays@09:00` for a time on the service machine’s local clock. |
+| `session`, `idle`, `mission` | Give a session or another mission ID in the same project. Observe exit, idle time, or completion. |
+| `event` | Give a local event type such as `session.ended`, optionally followed by `@kind/id`. The first check starts at the end of the retained log. A gap in the log yields an unknown reading. |
+| `http` | Give a public HTTPS URL without credentials, query, or fragment. Compare the status code, or use a JSON `pointer` such as `/queue/size` for a scalar from a successful response up to 64 KiB. Vapor follows no redirects. |
+| `command` | Give the path to a project script of up to 64 KiB and its lowercase `sha256` digest. The script must exit successfully and print one short value. A changed script yields an unknown reading. |
+
+Set up `http`, `command`, `event`, `session`, `idle`, and `mission` from your own terminal. Keep secrets out of targets, comparisons, evidence, and signals. Review every command and its dependencies first. A creation preview checks the script’s bytes against its digest without running it. Vapor runs the verified script bytes under `/bin/sh` with your user permissions in the project directory. A digest pins the script alone. Use a read-only probe that is safe to repeat, including after a crash.
+
+For a script or JSON scalar, readiness accepts `true`, `ready`, `ok`, `success`, `done`, `healthy`, or a nonzero number. When a check cannot run, inspect the observation and its failure count. Three consecutive incomplete readings prompt the manager to investigate. The mission can keep working on other objectives while it waits.
 
 ### Get a report after five days
 
@@ -54,7 +141,7 @@ At the deadline Vapor stops issuing assignments and posts the last status, worke
 
 Inspect `plan` and `progress` with `vapor mission show ID --json`. The next scheduler check is `check_at`. Read `progress.wake.reason` for the last wake, `progress.look_at` for the manager’s next review, `progress.retry_at` for a manager retry, and `progress.worker_retries` for failed workers. Read `progress.pace` for the forecast, reservations, allowance, and reason for a delay. Use `--log 12` to read the last twelve entries.
 
-From your terminal, `vapor mission edit ID --replace-plan --for 2d` replaces all judgment, GitHub, report, and pacing options with a two-day window. Repeat any of those options you want to keep. The schedule and hard limit have separate controls. Use `--every off` to remove a schedule. Resume a paused mission after replacing an expired window.
+From your terminal, `vapor mission edit ID --replace-plan --for 2d` replaces all judgment, GitHub, watch, wait, maintenance, report, and pacing options with a two-day window. Repeat any of those options you want to keep. The schedule and hard limit have separate controls. Use `--every off` to remove a schedule. Resume a paused mission after replacing an expired window.
 
 Before installing an older version, pause missions with these options or intervals longer than eight days. Older services can deliver queued messages or start an early review without observing the new conditions.
 

@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Read only the requested process and, for recovery, its descendants. A
 //! partial result must never make two conversation writers look like one.

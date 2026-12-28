@@ -32,3 +32,6 @@ CREATE INDEX IF NOT EXISTS session_monitors_session
 CREATE UNIQUE INDEX IF NOT EXISTS session_monitors_active_key
     ON session_monitors(host, session_id, dedup_key)
     WHERE phase = 'active' AND dedup_key IS NOT NULL;
+-- Includes attempts whose deadline is invisible to an older scheduler.
+CREATE INDEX IF NOT EXISTS session_monitors_active_host
+    ON session_monitors(host) WHERE phase = 'active';

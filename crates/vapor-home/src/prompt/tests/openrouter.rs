@@ -1,12 +1,12 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 use super::*;
 use crate::openrouter::{Catalog, Matches, Model};
 use std::sync::{Arc, OnceLock};
 
 #[derive(Debug)]
-struct Offers;
+pub(super) struct Offers;
 
 impl Catalog for Offers {
     fn search(&self, query: &str, all: bool) -> Matches {

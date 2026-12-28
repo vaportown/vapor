@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 use ring::digest::{Context, SHA256};
 use std::fs::{self, File};
@@ -140,6 +140,14 @@ impl Release {
         self.verified(&local).then_some(local)
     }
 
+    /// Preview a launch without installing or copying a binary.
+    pub(super) fn on_path(&self, paths: &std::ffi::OsStr) -> Option<PathBuf> {
+        std::env::split_paths(paths)
+            .filter(|p| p.is_absolute())
+            .filter_map(|p| p.join("opencode").canonicalize().ok())
+            .find(|p| self.verified(p))
+    }
+
     pub(super) fn find(
         &self,
         root: &Path,
@@ -151,11 +159,7 @@ impl Release {
             return Ok(Some(local));
         }
         let local = dir.join("opencode");
-        let Some(source) = std::env::split_paths(paths)
-            .filter(|p| p.is_absolute())
-            .filter_map(|p| p.join("opencode").canonicalize().ok())
-            .find(|p| self.verified(p))
-        else {
+        let Some(source) = self.on_path(paths) else {
             return Ok(None);
         };
         // A package manager can replace its executable while a sign-in or

@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Goes on with a session whose program ended without a word. After a restart Rex starts it again
 //! in its pane, and its new wrapper claims the record here. Where Rex doesn't, Vapor opens it

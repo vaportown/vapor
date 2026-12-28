@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Which local process is on the other end of a connection, and whose descendant it
 //! is. This is attribution among processes of the same user, not proof of who sent a

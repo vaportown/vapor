@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! SQLite-backed `TaskStore` for dispatched Rex tasks.
 
@@ -33,6 +33,10 @@ pub struct TaskStore {
 const CUT_OFF: &str = "vapor.cut_off";
 const EXIT_CODE: &str = "vapor.exit_code";
 const STATE_SINCE: &str = "vapor.state_since_secs";
+
+/// What Home showed at dispatch when another client starts in place of the default.
+/// The wrapper needs the original choice to return to it after a switch.
+pub(crate) const STAND_IN: &str = "vapor.stand_in";
 
 /// The two times agree at a state change and on records from earlier releases.
 pub(crate) fn state_since(task: &TaskRecord) -> u64 {
@@ -159,6 +163,7 @@ fn continued_on(task: &mut TaskRecord, account: &AccountId) {
     if task.account_id.as_ref() == Some(account) {
         return;
     }
+    task.facets.remove(STAND_IN);
     task.account_id = Some(account.clone());
     task.tier = None;
     if !matches!(task.state, TaskState::Exited | TaskState::Failed) {
@@ -474,6 +479,7 @@ impl TaskStore {
             task.account_id = Some(req.account_id.clone());
         }
         if let Some(ran) = launch {
+            task.facets.remove(STAND_IN);
             task.facets
                 .insert(Launched::FACET.into(), serde_json::json!(ran));
         } else if !same_login {

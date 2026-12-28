@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Pure session-sweep classifier for Vapor Shepherd.
 //!
@@ -68,6 +68,8 @@ pub struct SessionFact {
     pub pid_reused: bool,
     pub updated_at_secs: u64,
     pub state_since_secs: u64,
+    /// Last usage limit on this login without a switch, wait, reset, answer, or user input.
+    pub unresolved_limit_at_secs: Option<u64>,
     pub native_conversation: Option<String>,
     pub resumed_from: Option<String>,
     pub earlier_conversations: Vec<String>,
@@ -784,15 +786,25 @@ pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
                 } else if s.state == TaskState::Idle
                     && idle_or_waiting_stale
                     && !s.is_shepherd_session
-                    && s.mission_role != Some(MissionSessionRole::Chat)
-                    && has_linked_artifacts
                 {
-                    kind = Some(if linked_landings.is_empty() {
-                        SweepKind::IdleWithUnmergedWork
-                    } else {
-                        SweepKind::StalledLanding
-                    });
-                    severity = SweepSeverity::Medium;
+                    if s.has_open_notification == Some(false)
+                        && let Some(at) = s.unresolved_limit_at_secs
+                        && let Some(age_secs) = input.now_secs.checked_sub(at)
+                        && age_secs >= input.stale_after_secs
+                    {
+                        kind = Some(SweepKind::StalledLimit);
+                        severity = SweepSeverity::High;
+                        reasons.push(SweepReason::UnresolvedLimit { age_secs });
+                    } else if s.mission_role != Some(MissionSessionRole::Chat)
+                        && has_linked_artifacts
+                    {
+                        kind = Some(if linked_landings.is_empty() {
+                            SweepKind::IdleWithUnmergedWork
+                        } else {
+                            SweepKind::StalledLanding
+                        });
+                        severity = SweepSeverity::Medium;
+                    }
                 }
 
                 if kind.is_none() {
@@ -1307,6 +1319,9 @@ fn session_next_step(s: &SessionFact, kind: SweepKind) -> &'static str {
         }
         SweepKind::StalledWaiting => "Check Needs you or inspect the request in Rex.",
         SweepKind::StalledWorking => "Check whether the turn is progressing in Rex.",
+        SweepKind::StalledLimit => {
+            "Check the session in Rex and run `vapor harness resets` to review the limit."
+        }
         _ => "Review the session.",
     }
 }
@@ -1398,6 +1413,7 @@ mod tests {
             pid_reused: false,
             updated_at_secs: 99_500,
             state_since_secs: 99_500,
+            unresolved_limit_at_secs: None,
             native_conversation: Some(format!("conv-{id}")),
             resumed_from: None,
             earlier_conversations: Vec::new(),
@@ -1702,6 +1718,45 @@ mod tests {
         let report = evaluate_session_sweep(&input);
         assert!(report.findings.is_empty());
         assert_eq!(report.summary.active_healthy, 1);
+    }
+
+    // [shepherd.disk]
+    #[test]
+    fn sweep_requires_a_stale_limit_and_a_stale_idle_session() {
+        let mut input = base_input();
+        let mut idle = session("idle", TaskState::Idle);
+        let cutoff = input.now_secs - input.stale_after_secs;
+        idle.unresolved_limit_at_secs = Some(cutoff);
+        idle.state_since_secs = cutoff + 1;
+        // The login can renew its lease without the client answering.
+        idle.updated_at_secs = input.now_secs;
+        input.sessions.push(idle);
+        assert!(evaluate_session_sweep(&input).findings.is_empty());
+        input.sessions[0].state_since_secs = cutoff;
+        input.sessions[0].unresolved_limit_at_secs = Some(cutoff + 1);
+        assert!(evaluate_session_sweep(&input).findings.is_empty());
+        input.sessions[0].unresolved_limit_at_secs = Some(cutoff);
+        let report = evaluate_session_sweep(&input);
+        let [item] = report.findings.as_slice() else {
+            panic!("{report:?}");
+        };
+        assert_eq!(item.kind, SweepKind::StalledLimit);
+        assert_eq!(item.severity, SweepSeverity::High);
+        assert_eq!(
+            item.reasons,
+            [SweepReason::UnresolvedLimit {
+                age_secs: input.stale_after_secs
+            }]
+        );
+        assert_eq!(report.summary.active_healthy, 0);
+        input.sessions[0].has_open_notification = Some(true);
+        assert!(evaluate_session_sweep(&input).findings.is_empty());
+        input.sessions[0].has_open_notification = Some(false);
+        input.sessions[0].state = TaskState::Working;
+        assert!(evaluate_session_sweep(&input).findings.is_empty());
+        input.sessions[0].state = TaskState::Idle;
+        input.sessions[0].is_shepherd_session = true;
+        assert!(evaluate_session_sweep(&input).findings.is_empty());
     }
 
     // [shepherd.disk]

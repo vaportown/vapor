@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Landings over the daemon's own routes and its supervisor's tick: a session
 //! registers a pull request, a failing check sends that session one message and

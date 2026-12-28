@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! What telemetry remembers between runs on this machine, in
 //! `<state>/telemetry/state.json`: the last day each app counted as active, and

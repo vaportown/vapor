@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Found by a second reading of the order at a limit: where a session got less than another
 //! login had for it, or cost money that nobody had agreed to.

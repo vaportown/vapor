@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! The release image is installed under two names. Both use the same entry
 //! points as their standalone Cargo binaries. Plugin code runs in its own executable.

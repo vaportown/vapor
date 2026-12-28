@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Shared contract with the versioned Vapor Trail binary in the release archive.
 use serde_json::Value;
@@ -11,7 +11,7 @@ use std::{
 use vapor_proto::ProviderKind;
 
 /// The `trail` binary from the pinned vapor-trail release, staged beside `vapor` and `vapord`.
-pub const EXECUTABLE: &str = "vapor-trail-0.6.19";
+pub const EXECUTABLE: &str = "vapor-trail-0.6.22";
 
 pub fn executable_path() -> io::Result<PathBuf> {
     let mut name = std::ffi::OsString::from(EXECUTABLE);

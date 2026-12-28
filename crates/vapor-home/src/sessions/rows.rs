@@ -1,20 +1,20 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! The rows of the list. [`Sessions::rows`] makes every one of them, for drawing and for moving,
 //! so the highlight can't reach a row that isn't shown.
 //!
 //! The list has the rows that the other parts leave free, and the whole pane while its search is
-//! open. The titles come first. With more room there are the names of the groups, and then what
+//! open. The titles come first. Extra rows show what
 //! goes on in each session, from the first one down. With less room some titles are out of view
 //! until the highlight comes to them. Live updates leave these rows in place.
 
-use super::{GONE, Item, NONE, OUTSIDE, Row, Section, Sessions, Show};
+use super::{GONE, Item, NONE, OUTSIDE, Row, Sessions, Show};
 use crate::find::{Chapters, Marked};
 use crate::fit::{self, Token};
 use crate::view::{CellWidth, Cx, Line, Piece, Stick, Tap, Tone, cut, wrap};
 use crate::{doing, tiles};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use vapor_core::find::{At, How, Text};
 use vapor_core::usage_outlook::short;
 use vapor_proto::home::{Chapter, Home, Live, Place, Session, SessionState, TurnEnd};
@@ -22,35 +22,8 @@ use vapor_proto::home::{Chapter, Home, Live, Place, Session, SessionState, TurnE
 /// With less room than this, the summary of a chapter stands under its title.
 const WIDE: u16 = 64;
 
-/// What there is besides the titles.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Extras {
-    /// The names of the groups.
-    names: bool,
-    /// The rows after the last group, which lead to other sessions.
-    rest: bool,
-    /// The sessions from the first one on that have a second row.
-    second: usize,
-}
-
 /// From this width on, a row has room for the model with its level beside a title of 35 cells.
 const ROOMY: u16 = 63;
-
-/// The one place that decides how much of the list a number of free rows shows. The names of
-/// the groups come before the second rows, or after this many of them.
-const fn extras(room: usize, titles: usize, rest: usize, names: usize, after: usize) -> Extras {
-    let names = if titles + rest + names + after <= room {
-        names
-    } else {
-        0
-    };
-    let rest = if titles + rest <= room { rest } else { 0 };
-    Extras {
-        names: names > 0,
-        rest: rest > 0,
-        second: room.saturating_sub(titles + rest + names),
-    }
-}
 
 /// Moving the highlight needs only the stops. Scrolling needs their
 /// vertical positions, and drawing also needs the words.
@@ -71,8 +44,6 @@ struct Draw<'a> {
     /// What goes on in each session. [`Home::live`] looks through all of them each time.
     live: HashMap<&'a str, &'a [Live]>,
     layout: Layout,
-    /// Groups already labeled with their project's badge.
-    projects: HashSet<&'a str>,
 }
 
 impl Sessions {
@@ -113,25 +84,10 @@ impl Sessions {
     }
 
     fn list(&self, home: &Home, cx: &Cx, layout: Layout) -> Vec<Row> {
-        let sections = self.sections(home);
-        // Rows that lead to the sessions outside Rex and to the closed ones. They stand at the
-        // end, and no search or filter needs them.
-        let (rest, groups): (Vec<_>, Vec<_>) = sections
-            .into_iter()
-            .partition(|section| section.head == OUTSIDE);
-        let closed = self.can_fold() && home.recently_closed > 0;
-        // The name of one group alone can be missing, and then nothing would say that it is
-        // folded.
-        let several = groups.len() > 1;
-        let folded = |section: &Section| several && self.folded(&section.head);
-        let named = groups.iter().any(|group| !group.head.is_empty())
-            && (several
-                || groups[0]
-                    .sessions
-                    .first()
-                    .is_some_and(|s| label(home, s).is_some()));
-        let shown = groups.iter().filter(|group| !folded(group));
-        let shown: Vec<_> = shown.flat_map(|group| &group.sessions).copied().collect();
+        let list = self.listed(home);
+        let shown = list.main;
+        let outside = list.outside;
+        let closed = self.has_history(home);
 
         // Nobody looks into the chapters of sessions that don't show them, and there may be
         // thousands.
@@ -163,8 +119,7 @@ impl Sessions {
             inline.insert(id.as_str(), lines);
         }
         let live = home.live.iter().filter(|_| layout == Layout::Paint);
-        let mut draw = Draw {
-            projects: HashSet::new(),
+        let draw = Draw {
             home,
             cx,
             chapters,
@@ -173,30 +128,23 @@ impl Sessions {
             layout,
         };
         let told: usize = shown.iter().map(|s| self.told_rows(&draw, s)).sum();
-        let names = if named { groups.len() } else { 0 };
-        let hidden = groups.iter().filter(|group| folded(group)).count();
-        // Those that somebody unfolded, or that a filter shows, count like any others.
-        let (shut, wide): (Vec<_>, Vec<_>) =
-            rest.iter().partition(|section| self.folded(&section.head));
-        let wide: usize = wide.iter().map(|section| 1 + section.sessions.len()).sum();
-        let after = shut.len() + usize::from(closed);
-        let extras = if self.open {
-            extras(usize::MAX, 0, after, names, 0)
+        // Preserve one stop per session. Use spare rows for history and detail.
+        let room = if self.open {
+            usize::MAX
         } else {
-            let room = usize::from(cx.room.unwrap_or_default());
-            let titles = shown.len() + hidden + told + wide;
-            if room == 0 {
-                return Vec::new();
-            }
-            // The name of one group alone says less than what goes on in its sessions.
-            let first = if several {
-                0
-            } else {
-                let second = shown.iter().filter(|s| self.told_rows(&draw, s) == 0);
-                second.count()
-            };
-            extras(room, titles, after, names - hidden.min(names), first)
+            usize::from(cx.room.unwrap_or_default())
         };
+        if room == 0 {
+            return Vec::new();
+        }
+        let mut spare = room.saturating_sub(shown.len() + told);
+        let rest = usize::from(closed)
+            + usize::from(!outside.is_empty())
+            + if self.outside_open { outside.len() } else { 0 };
+        let show_rest = spare >= rest;
+        if show_rest || self.outside_open {
+            spare = spare.saturating_sub(rest);
+        }
 
         let mut rows = if self.open {
             self.field_rows(home, cx)
@@ -204,13 +152,6 @@ impl Sessions {
             Vec::new()
         };
         rows.reserve(2 * shown.len());
-        if extras.names && layout != Layout::Stops {
-            draw.projects = groups
-                .iter()
-                .filter(|g| project_tone(g, self, home).is_some())
-                .map(|g| super::group(g.sessions[0]))
-                .collect();
-        }
         // A verified handoff has no question card in the queue. Give it
         // the first free detail row before wrapping or showing summaries.
         let waiting = |s: &Session| {
@@ -218,64 +159,51 @@ impl Sessions {
                 && s.turn_end == Some(TurnEnd::Input)
                 && self.told_rows(&draw, s) == 0
         };
-        let count = shown
-            .iter()
-            .filter(|s| waiting(s))
-            .count()
-            .min(extras.second);
+        let count = shown.iter().filter(|s| waiting(s)).count().min(spare);
         let mut handoffs = 0..count;
-        let mut spare = extras.second - count;
+        spare -= count;
         let mut titles = self.titles(&draw, &shown, &mut spare).into_iter();
         let mut second = 0..spare;
-        for group in &groups {
-            let folded = folded(group);
-            if named && (extras.names || folded) {
-                rows.push(self.name(group, several, cx, home));
-            }
-            for session in group.sessions.iter().filter(|_| !folded) {
-                let line = titles.next().unwrap_or_default();
-                let second = self.told_rows(&draw, session) > 0
-                    || (waiting(session) && handoffs.next().is_some())
-                    || second.next().is_some();
-                self.session(&draw, session, line, second, &mut rows);
-            }
+        for session in shown {
+            let line = titles.next().unwrap_or_default();
+            let second = self.told_rows(&draw, session) > 0
+                || (waiting(session) && handoffs.next().is_some())
+                || second.next().is_some();
+            self.session(&draw, session, line, second, &mut rows);
         }
-        for section in &rest {
-            let folded = self.folded(&section.head);
-            if !folded || extras.rest {
-                rows.push(self.name(section, true, cx, home));
-            }
-            if !folded {
+        if !outside.is_empty() && (show_rest || self.outside_open) {
+            rows.push(self.outside(outside.len(), cx));
+            if self.outside_open {
                 let mut spare = if self.open { usize::MAX } else { 0 };
-                let mut titles = self
-                    .titles(&draw, &section.sessions, &mut spare)
-                    .into_iter();
-                for session in &section.sessions {
+                let mut titles = self.titles(&draw, &outside, &mut spare).into_iter();
+                for session in outside {
                     let line = titles.next().unwrap_or_default();
                     self.session(&draw, session, line, self.open, &mut rows);
                 }
             }
         }
-        if closed && extras.rest {
+        if closed && show_rest {
             rows.push(gone(home));
         }
         rows.extend(self.none(home).map(|line| (Some(Item::Count), line)));
         rows
     }
 
-    /// What stands there while the filter shows nothing. Enter and a tap take the filter away.
+    /// Enter and a tap leave an empty history.
     pub(super) fn none(&self, home: &Home) -> Option<Line> {
-        if self.can_fold() || self.searches() || self.all(home).any(|session| self.shows(session)) {
+        if self.show != Show::Closed
+            || self.searches()
+            || self.all(home).any(|session| self.shows(session))
+        {
             return None;
         }
-        let words = match self.show {
-            Show::Working => "No session is working.",
-            Show::Done => "No session is done.",
-            _ if self.closed_for.is_none() => "Reading the closed sessions",
-            _ => "No closed sessions.",
+        let words = if self.answered() {
+            "No closed sessions."
+        } else {
+            "Reading the closed sessions"
         };
         Some(Line {
-            tap: Some(Tap(format!("show {}", Show::All as usize))),
+            tap: Some(Tap("back".into())),
             ..Line::new(NONE, vec![Piece::new(Tone::Dim, words)])
         })
     }
@@ -293,39 +221,25 @@ impl Sessions {
         rows.map(|line| (None, Line { stick, ..line })).collect()
     }
 
-    /// The name of a group, as Rex has it. The highlight stops there only while the group is
-    /// folded, because it has nothing else to stop at then.
-    fn name(&self, section: &Section, folds: bool, cx: &Cx, home: &Home) -> Row {
-        let folds = folds && self.can_fold();
-        let folded = folds && self.folded(&section.head);
-        let count = section.sessions.len();
+    fn outside(&self, count: usize, cx: &Cx) -> Row {
         let word = if count == 1 { "session" } else { "sessions" };
-        let right = if folded {
-            format!("{count} {word} folded")
-        } else {
-            format!("{count} {word}")
-        };
-        let name = Token::title(
-            project_tone(section, self, home).unwrap_or(Tone::Dim),
-            section.name,
-            8,
-        );
-        let right = Token::new(Tone::Dim, right).or(1, count.to_string());
-        let key = format!("head {}", section.head);
+        let folded = if self.outside_open { "" } else { " folded" };
+        let name = Token::title(Tone::Dim, "Outside Rex", 8);
+        let right =
+            Token::new(Tone::Dim, format!("{count} {word}{folded}")).or(1, count.to_string());
+        let key = format!("head {OUTSIDE}");
         let line = Line {
-            tap: folds.then(|| Tap(key.clone())),
+            tap: Some(Tap(key.clone())),
             key,
             stick: if self.open { Stick::Heading } else { Stick::No },
             ..fit::line(vec![name], vec![right], cx.width)
         };
-        let item = folded.then(|| Item::Head(section.head.clone()));
+        let item = (!self.outside_open).then(|| Item::Head(OUTSIDE.into()));
         (item, line)
     }
 
-    /// The model with its level fits beside a long title. In a search and in the other order,
-    /// each row names its group instead.
     fn is_roomy(&self, cx: &Cx) -> bool {
-        cx.width >= ROOMY && !self.by_time && !self.searches()
+        cx.width >= ROOMY && !self.searches()
     }
 
     /// Cells that a title keeps before the words at its right give way. A longer one may be cut.
@@ -414,25 +328,25 @@ impl Sessions {
         } else {
             12
         };
-        let mut badge = if draw.projects.contains(super::group(session)) {
-            None
-        } else {
-            self.projects
-                .name(session, home)
-                .map(|name| tiles::project(name, limit))
-        };
-        let keep = if badge.is_some() && phone {
+        let mut badge = self
+            .projects
+            .name(session, home)
+            .map(|name| tiles::project(name, limit));
+        // A custom group with the project's name needs one label. In the
+        // compact list let it give way before wrapping a title or hiding Ultra.
+        let same = badge
+            .as_ref()
+            .is_some_and(|(_, name)| name.eq_ignore_ascii_case(&group));
+        let compact = same && !self.open;
+        let keep = if badge.is_some() && phone && !compact {
             usize::from(cx.width.saturating_sub(22)).clamp(8, 24)
         } else {
             self.keeps(cx)
         };
-        // Use one column when the project is also the name of the group,
-        // or when a closed session has only its project.
         let mut place = Token::new(Tone::Dim, group.as_str()).or(1, "");
-        if let Some((tone, name)) =
-            badge.take_if(|(_, name)| group.is_empty() || name.eq_ignore_ascii_case(&group))
-        {
-            place = Token::new(tone, if group.is_empty() { name } else { group }).or(7, "");
+        if let Some((tone, name)) = badge.take_if(|_| group.is_empty() || same) {
+            let rank = if compact { 1 } else { 7 };
+            place = Token::new(tone, if same { group } else { name }).or(rank, "");
         }
         let badge = badge.map_or_else(Token::none, |(tone, name)| Token::new(tone, name).or(7, ""));
         let least = session.title.width().min(keep);
@@ -463,9 +377,7 @@ impl Sessions {
     /// Where a session is, when no name above it says so.
     pub(super) fn whereabouts(&self, home: &Home, session: &Session) -> Option<String> {
         match session.place {
-            Place::Rex { .. } if self.by_time || self.searches() => {
-                label(home, session).map(|name| cut(name, 12))
-            }
+            Place::Rex { .. } => label(home, session).map(|name| cut(name, 12)),
             Place::Elsewhere if self.searches() => Some("Outside Rex".into()),
             _ => None,
         }
@@ -658,24 +570,6 @@ fn label<'a>(home: &'a Home, session: &Session) -> Option<&'a str> {
     Some(&group.name)
 }
 
-/// A matching group heading can carry a single badge for all its rows.
-fn project_tone(section: &Section, part: &Sessions, home: &Home) -> Option<Tone> {
-    let name = part.projects.name(section.sessions.first()?, home)?;
-    if !name.eq_ignore_ascii_case(section.name) {
-        return None;
-    }
-    section
-        .sessions
-        .iter()
-        .skip(1)
-        .all(|s| {
-            part.projects
-                .name(s, home)
-                .is_some_and(|n| name.eq_ignore_ascii_case(n))
-        })
-        .then(|| tiles::project_color(name))
-}
-
 fn is_title(piece: &Piece) -> bool {
     matches!(piece, Piece::Text { tone, .. } if *tone == Tone::Title)
 }
@@ -704,8 +598,13 @@ pub(super) fn chapter_key(chapter: &Chapter) -> String {
 /// The last row, which leads to the closed sessions.
 pub(super) fn gone(home: &Home) -> Row {
     let count = home.recently_closed;
-    let words = Token::new(Tone::Dim, format!("{count} closed in the last 7 days"));
-    let words = words.gap(" ").or(1, format!("{count} closed"));
+    let words = if count == 0 {
+        Token::new(Tone::Dim, "Closed sessions")
+    } else {
+        Token::new(Tone::Dim, format!("{count} closed in the last 7 days"))
+            .or(1, format!("{count} closed"))
+    }
+    .gap(" ");
     let line = Line {
         key: format!("head {GONE}"),
         tap: Some(Tap(format!("head {GONE}"))),

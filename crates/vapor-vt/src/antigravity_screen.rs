@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Antigravity (`agy`) screens, recognised by where their rows sit.
 //!
@@ -12,7 +12,7 @@
 use crate::rows::{
     contains_ci, eq_norm_str, eq_norm_words, eq_norm_words_iter, hint_eq_clauses,
     hint_starts_with_clauses, is_dialog_hint, is_hint_separator, reach, starts_with_ci,
-    strip_prefix_norm_words,
+    strip_prefix_norm_words, text_width,
 };
 
 /// Rows of the screen's tail a control is read from.
@@ -20,7 +20,7 @@ const TAIL_ROWS: usize = 20;
 /// Rows of the screen's tail the composer can occupy when a long draft wraps on a narrow terminal.
 const COMPOSER_TAIL_ROWS: usize = 48;
 
-const ACCEPT: &str = "Yes, I trust this folder";
+pub(super) const ACCEPT: &str = "Yes, I trust this folder";
 const DECLINE: &str = "No, exit";
 const TRUST: &str = "Do you trust the contents of this project?";
 const LOCATION: &str = "Accessing workspace:";
@@ -125,27 +125,48 @@ pub(crate) fn editor_refusal(lines: &[String]) -> Option<String> {
 }
 
 /// The folder question as `agy` draws it.
-pub(crate) struct FolderReading<'a> {
-    pub folder: &'a str,
+pub(crate) struct FolderReading {
+    pub folder: String,
     pub selected: usize,
 }
 
 /// The index of the choice that trusts. `agy` draws it first.
 pub(crate) const FOLDER_ACCEPT: usize = 0;
 
-/// The folder question, when it is the last thing on the screen: the client's own two
-/// choices with one pointer, its key row under them, and above them its heading and the one
-/// row that names the folder. A name that reaches the terminal's last column may have been
-/// cut off, and a name on two rows is not read.
-pub(crate) fn folder_question(
-    lines: &[String],
-    columns: Option<usize>,
-) -> Option<FolderReading<'_>> {
+/// Antigravity breaks a path at a space, after a hyphen, or at the right edge.
+/// Only join adjacent rows where the next word would not fit. The last row
+/// must leave room, since a cut-off path could name a different folder.
+fn workspace_path(rows: &[String], columns: Option<usize>) -> Option<String> {
+    let (last, wrapped) = rows.split_last()?;
+    if rows.len() > 8 || !rows[0].starts_with('/') || columns.is_some_and(|w| reach(last) >= w) {
+        return None;
+    }
+    let mut path = String::new();
+    for (row, next) in wrapped.iter().zip(&rows[1..]) {
+        let width = columns?;
+        let used = text_width(row);
+        let space = used < width && !row.ends_with('-');
+        let word = next.split_whitespace().next()?;
+        if used > width || used + usize::from(space) + text_width(word) <= width {
+            return None;
+        }
+        path.push_str(row);
+        if space {
+            path.push(' ');
+        }
+    }
+    path.push_str(last);
+    Some(path)
+}
+
+/// The folder question ends in two choices with one pointer and a key row.
+/// The workspace path and the question above them each occupy a paragraph.
+pub(crate) fn folder_question(lines: &[String], columns: Option<usize>) -> Option<FolderReading> {
     let (rows, from) = tail(lines);
     let rows = &rows[from..];
     let footer = rows.last().is_some_and(|row| model_footer(row));
     let rows = &rows[..rows.len() - usize::from(footer)];
-    let [.., yes, no, keys] = rows else {
+    let [body @ .., yes, no, keys] = rows else {
         return None;
     };
     if !hint_eq_clauses(keys, &["↑/↓ navigate", "enter confirm"]) {
@@ -164,18 +185,27 @@ pub(crate) fn folder_question(
         return None;
     }
     let selected = usize::from(no_pointed);
-    let heading = rows.iter().position(|row| eq_norm_words(row, TRUST))?;
-    let location = rows[..heading]
-        .iter()
-        .rposition(|row| eq_norm_words(row, LOCATION))?;
-    let [name] = &rows[location + 1..heading] else {
+    let header = body.iter().rposition(|row| eq_norm_words(row, LOCATION))?;
+    let location = lines.iter().rposition(|row| eq_norm_words(row, LOCATION))?;
+    let mut paragraphs = lines[location + 1..]
+        .split(|row| row.trim().is_empty())
+        .filter(|part| !part.is_empty());
+    let name = paragraphs.next()?;
+    let heading = paragraphs.next()?;
+    if !eq_norm_words_iter(heading.iter().flat_map(|row| row.split_whitespace()), TRUST) {
         return None;
-    };
-    if columns.is_some_and(|width| crate::rows::reach(name) >= width) {
+    }
+    let details = body.get(header + 1 + name.len() + heading.len()..)?;
+    if !details.is_empty()
+        && !eq_norm_words_iter(
+            details.iter().flat_map(|row| row.split_whitespace()),
+            "Antigravity CLI requires permission to read, edit, and execute files here.",
+        )
+    {
         return None;
     }
     Some(FolderReading {
-        folder: name,
+        folder: workspace_path(name, columns)?,
         selected,
     })
 }
@@ -980,7 +1010,7 @@ mod tests {
 
     fn folder(rows: &[&str]) -> Option<(String, usize)> {
         let rows = screen(rows);
-        folder_question(&rows, Some(120)).map(|q| (q.folder.to_string(), q.selected))
+        folder_question(&rows, Some(120)).map(|q| (q.folder, q.selected))
     }
 
     #[test]
@@ -1015,7 +1045,8 @@ mod tests {
             (11, "  ↑/↓ Navigate"),
             (4, "Do you trust this project?"),
             (0, "Workspace:"),
-            // A wrapped or missing name is not read.
+            (6, "Also trust the parent directory."),
+            // An unrelated second row or a missing name is not read.
             (3, "/a-second-row"),
             (2, ""),
         ] {

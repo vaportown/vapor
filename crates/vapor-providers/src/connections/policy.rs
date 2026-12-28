@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! An organization restricts access. A per-client preference only affects
 //! new interactive starts and never grants access to a destination.

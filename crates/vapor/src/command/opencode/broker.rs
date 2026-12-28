@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! One broker per supervised PTY. Scope the listener to one client lifetime,
 //! one selected source, and the models the person approved. The only
@@ -13,7 +13,7 @@ use super::{
     loopback::{self, Answer},
     wallet::{Wallet, now},
 };
-use crate::command::FileLock;
+use crate::command::{FileLock, connection_session::check_unbound};
 mod forms;
 pub mod summary;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -29,6 +29,8 @@ use serde_json::{Value, json};
 use std::{
     convert::Infallible,
     net::{Ipv4Addr, SocketAddr},
+    path::Path,
+    process::Command,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -667,12 +669,22 @@ impl Running {
     }
 }
 
+fn spawn_tui(home: &Path, cmd: Command) -> Result<tokio::process::Child, String> {
+    // The folder can acquire a binding while the server loads the model.
+    check_unbound(home, None, &[])?;
+    tokio::process::Command::from(cmd)
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|_| "Could not start OpenCode. Run vapor opencode install.".into())
+}
+
 pub(super) async fn start(
+    home: &Path,
     profile: Profile,
     target: Target,
     policy: SessionPolicy,
 ) -> Result<Running, String> {
-    vapor_providers::connections::allow_subscriptions()?;
+    check_unbound(home, None, &[])?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
         .map_err(|_| START)?;
@@ -684,6 +696,7 @@ pub(super) async fn start(
         let mut tui = make();
         server.connect(&mut tui, &target).await?;
         if conversation.resumed {
+            check_unbound(home, None, &[])?;
             server
                 .endpoint()
                 .resume(target.provider(), target.model())
@@ -697,11 +710,7 @@ pub(super) async fn start(
             profile.launch(&target, address, &token, policy.automation),
         )
     };
-    vapor_providers::connections::allow_subscriptions()?;
-    let child = tokio::process::Command::from(cmd)
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|_| "Could not start OpenCode. Run vapor opencode install.")?;
+    let child = spawn_tui(home, cmd)?;
     let pid = forms
         .as_ref()
         .map(forms::Server::pid)

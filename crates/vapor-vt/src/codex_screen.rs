@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Codex screens, recognised by where their rows sit.
 //!
@@ -23,7 +23,7 @@ use crate::rows::{
 
 const HEADING: &str = "Folder access";
 /// The choice that grants access. It is compared with a whole label, never searched for.
-const ACCEPT_LABEL: &str = "Trust and continue";
+pub(super) const ACCEPT_LABEL: &str = "Trust and continue";
 /// The body opens with the question. Here it only ends the folder name above it: a small
 /// terminal leaves no blank row between the two.
 const QUESTION_PREFIX: &str = "Trust this folder?";

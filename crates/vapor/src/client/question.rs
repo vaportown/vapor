@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Carry one live question between the terminal loop and its host.
 //! A newer frame cancels a poll, including one on a previous connection.

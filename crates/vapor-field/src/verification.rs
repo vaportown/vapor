@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Project-owned examples and local replay records. Opening a catalog, querying
 //! Field and evaluating a mission never execute a project's test command.

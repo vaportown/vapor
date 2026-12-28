@@ -25,6 +25,7 @@ terminal = ["dep:signal-hook"]
 test-store = ["secrets"]
 
 [dependencies]
+sha2.workspace = true
 tokio = { workspace = true, optional = true }
 rusqlite = { version = "0.41", optional = true, features = ["blob"] }
 rand = { workspace = true, optional = true }
@@ -42,7 +43,6 @@ rusqlite = { version = "0.41", optional = true, features = ["bundled"] }
 libc.workspace = true
 signal-hook = { version = "0.3", optional = true }
 rustix = { version = "1.1.6", features = ["event", "fs", "termios"] }
-sha2.workspace = true
 socket2 = "0.6.5"
 
 # Enable the SHA-256 instructions used to check long conversations on Apple silicon.

@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Frozen trait and event contracts shared across `vapor-core`, `vapor-vt`,
 //! `vapor-providers`, `vapord`, `vapor`, `vapor-sim`, and `specs/` (TLA+).
@@ -296,4 +296,13 @@ pub fn statement(
         receipt,
     ))
     .map_err(|_| "Vapor could not prepare the runner statement.".into())
+}
+
+/// [missions.turn] Observers return only comparison results, safe summaries and opaque cursors.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sample {
+    pub matched: Option<bool>,
+    pub stamp: String,
+    pub summary: String,
+    pub cursor: Option<String>,
 }

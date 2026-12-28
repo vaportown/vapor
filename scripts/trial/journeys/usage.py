@@ -1,5 +1,5 @@
 # Copyright 2026 XTE Industries LLC
-# SPDX-License-Identifier: FSL-1.1-MIT
+# SPDX-License-Identifier: MIT
 
 """What the logins have left, in which order Vapor uses them, and what a person can do with one."""
 import re, sqlite3, time

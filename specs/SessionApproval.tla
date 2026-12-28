@@ -1,7 +1,7 @@
 --------------------------- MODULE SessionApproval ---------------------------
 (*
  * Copyright 2026 XTE Industries LLC
- * SPDX-License-Identifier: FSL-1.1-MIT
+ * SPDX-License-Identifier: MIT
  *
  * Formal TLA+ specification of Vapor's session approval authority and wrapper
  * identity protocol across `vapord`, `vapor-store`, and the local `vapor`

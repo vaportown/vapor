@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! What a prompt will start, the words for it, what the chosen model has left, and the lists
 //! of names and folders.
@@ -42,6 +42,10 @@ pub(crate) enum Hit {
     Ultra,
     /// Enter and Esc.
     Start,
+    /// The number changes with each quote, even if its label stays the same.
+    StartPaid(u64),
+    RefreshPaid(u64),
+    Resolve(u64),
     Undo,
     /// Opens the list of folders.
     Folders,
@@ -402,7 +406,7 @@ pub fn client_start(home: &Home, client: Client) -> Option<Started> {
     })
 }
 
-fn retired(choice: &Choice) -> bool {
+pub(crate) fn retired(choice: &Choice) -> bool {
     choice.target == Target::Model(Family::DeepSeek)
         || choice
             .openrouter_model
@@ -473,6 +477,10 @@ impl Pick {
                 self.substitute = substitute(home);
             }
         }
+    }
+
+    pub(crate) fn explicit(&self) -> bool {
+        self.target.is_some()
     }
 
     pub(crate) fn unselected(&self) -> bool {
@@ -1184,7 +1192,9 @@ pub(crate) fn preview(pick: &Pick, home: &Home, cx: &Cx) -> Vec<Line> {
         (None, _) if choice.searches_openrouter() => {
             "Press Enter to search. Choosing a model returns you to your draft.".into()
         }
-        (None, []) if pays(family) => "You pay for each use, so it has no limit.".into(),
+        (None, []) if pays(family) => {
+            "OpenRouter bills per request. Check prices before starting.".into()
+        }
         (None, []) if family == Family::Local => "It runs here, so it has no limit.".into(),
         (None, []) => String::new(),
         (None, [only]) => format!("Uses {only}."),

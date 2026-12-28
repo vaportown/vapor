@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Copyright 2026 XTE Industries LLC
-# SPDX-License-Identifier: FSL-1.1-MIT
+# SPDX-License-Identifier: MIT
 
 """Black-box installer upgrades against an isolated running daemon; no network."""
 import hashlib
@@ -72,7 +72,7 @@ with tempfile.TemporaryDirectory(prefix="vapor-install-test-") as temporary:
         shutil.copy2(cli_binary.with_name("vapor-plugin-host"), payload / "vapor-plugin-host")
     else:
         executable(payload / "vapor", f"#!/bin/sh\nprintf 'vapor {version}\\n'\n")
-    companion = "vapor-trail-0.6.19"
+    companion = "vapor-trail-0.6.22"
     (payload / companion).write_bytes(b"fixture companion")
     expected_names = {"vapor", "vapord", companion, ".vapor-install.user-owned"}
     if cli_binary:

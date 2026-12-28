@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Local read-only session sweep (`POST /v1/shepherd/sweep`).
 //!
@@ -229,6 +229,7 @@ pub(crate) fn collect_and_evaluate(
     });
 
     let mut upgrades = Vec::new();
+    let mut limit_history = None;
     // Snapshot SQLite facts (open notifications, landings, PRs, revivals, missions).
     let (
         open_notifs,
@@ -400,6 +401,9 @@ pub(crate) fn collect_and_evaluate(
                     (BTreeSet::new(), false)
                 }
             };
+            if crate::settings::is_on(state, vapor_proto::settings::Setting::SwitchLogins) {
+                limit_history = Some(db);
+            }
             (
                 notifs,
                 landings,
@@ -609,6 +613,26 @@ pub(crate) fn collect_and_evaluate(
                     .as_ref()
                     .is_some_and(|s| notifs.contains(&s.0))
         });
+        let unresolved_limit_at_secs = if in_scope
+            && task.state == TaskState::Idle
+            && task.attention.is_none()
+            && let (Some(db), Some(session), Some(account)) =
+                (&limit_history, &task.session_id, &task.account_id)
+        {
+            match db.unresolved_session_limit(session, account, task.provider) {
+                Ok(at) => at.filter(|&seen| seen >= task.created_at_secs),
+                Err(_) => {
+                    limit_history = None;
+                    unknowns.push(SweepUnknown {
+                        scope: "session_limits".into(),
+                        reason: "Vapor couldn't read the sessions' usage limit history.".into(),
+                    });
+                    None
+                }
+            }
+        } else {
+            None
+        };
 
         sessions.push(SessionFact {
             id: task.id.clone(),
@@ -634,6 +658,7 @@ pub(crate) fn collect_and_evaluate(
             pid_reused,
             updated_at_secs: task.updated_at_secs,
             state_since_secs: crate::tasks::state_since(task),
+            unresolved_limit_at_secs,
             native_conversation,
             resumed_from,
             earlier_conversations,
@@ -1209,6 +1234,134 @@ mod tests {
                 .findings
                 .is_empty()
         );
+    }
+
+    // [shepherd.disk] [limit.switch] A cancelled switch can leave the original
+    // client idle with no worktree changes or open pull requests.
+    #[test]
+    fn sweep_reports_an_idle_session_after_a_cancelled_switch_until_it_answers() {
+        use vapor_proto::{
+            AccountId, LimitProgress, PoolEvent, SessionActivity, SwitchMissed, SwitchMissedWhy,
+        };
+
+        let dir = crate::TempDir::new("sweep-limit");
+        let state = test_daemon(&dir);
+        let mut idle = task(&state, "idle", &dir, TaskState::Idle);
+        let account = AccountId("codex:private-login".into());
+        let session = idle.session_id.clone().unwrap();
+        idle.account_id = Some(account.clone());
+        idle.pid = None;
+        let seen = idle.updated_at_secs - 30;
+        state.hold_tasks().upsert(idle);
+        let mut progress = LimitProgress {
+            seen_at_secs: seen,
+            from_account: Some(account.clone()),
+            provider: Some(ProviderKind::Codex),
+            ..Default::default()
+        };
+        let db = state.vapor_store().unwrap();
+        let status = PoolEvent::SessionStatus {
+            session_id: session.clone(),
+            activity: SessionActivity::Idle,
+            attention: None,
+            detail: None,
+        };
+        let now = DaemonState::now_secs();
+        db.observe_session_limit(
+            &PoolEvent::LimitHit {
+                session_id: session.clone(),
+                account_id: account.clone(),
+                provider: ProviderKind::Codex,
+                reason: "Codex usage limit reached".into(),
+                resolved_by_reset: false,
+            },
+            Some(&progress),
+            seen,
+        )
+        .unwrap();
+        db.observe_session_limit(
+            &PoolEvent::SwitchMissed(SwitchMissed {
+                session_id: session.clone(),
+                account_id: account,
+                provider: ProviderKind::Codex,
+                to_account: None,
+                why: SwitchMissedWhy::Record,
+                at_secs: seen + 30,
+            }),
+            None,
+            seen + 30,
+        )
+        .unwrap();
+        db.observe_session_limit(&status, Some(&progress), seen + 30)
+            .unwrap();
+
+        let request = SessionSweepRequest {
+            stale_after_secs: 60,
+            ..Default::default()
+        };
+        let before = db.session_limits(None, seen, now).unwrap();
+        let report = collect_and_evaluate(&state, &request);
+        let [item] = report.findings.as_slice() else {
+            panic!("{report:?}");
+        };
+        assert_eq!(item.kind.as_str(), "stalled_limit");
+        assert_eq!(item.session_id.as_deref(), Some("idle"));
+        assert_eq!(item.severity, SweepSeverity::High);
+        assert!(
+            !serde_json::to_string(&report)
+                .unwrap()
+                .contains("private-login")
+        );
+        assert_eq!(db.session_limits(None, seen, now).unwrap(), before);
+        let excluded = SessionSweepRequest {
+            exclude_session: Some(session.0),
+            ..request.clone()
+        };
+        assert!(collect_and_evaluate(&state, &excluded).findings.is_empty());
+
+        let settings = dir.join(vapor_proto::settings::Saved::FILE);
+        std::fs::write(&settings, r#"{"switch-logins":false}"#).unwrap();
+        assert!(collect_and_evaluate(&state, &request).findings.is_empty());
+        std::fs::write(&settings, "{}").unwrap();
+        assert_eq!(collect_and_evaluate(&state, &request).findings.len(), 1);
+        progress.first_answer_at_secs = Some(now);
+        db.observe_session_limit(&status, Some(&progress), now)
+            .unwrap();
+        assert!(collect_and_evaluate(&state, &request).findings.is_empty());
+    }
+
+    // [shepherd.disk]
+    #[test]
+    fn sweep_reports_an_unreadable_limit_history_once() {
+        let dir = crate::TempDir::new("sweep-limit-unknown");
+        let state = test_daemon(&dir);
+        for id in ["first", "second"] {
+            let mut idle = task(&state, id, &dir, TaskState::Idle);
+            idle.account_id = Some(vapor_proto::AccountId("codex:test".into()));
+            idle.pid = None;
+            state.hold_tasks().upsert(idle);
+        }
+        vapor_store::sqlite_ffi::open_raw_for_tests(state.database_path().unwrap())
+            .unwrap()
+            .execute(
+                "ALTER TABLE session_limit_history RENAME TO unavailable",
+                [],
+            )
+            .unwrap();
+        let request = SessionSweepRequest {
+            stale_after_secs: 60,
+            ..Default::default()
+        };
+        let report = collect_and_evaluate(&state, &request);
+        assert_eq!(
+            report
+                .unknowns
+                .iter()
+                .filter(|u| u.scope == "session_limits")
+                .count(),
+            1
+        );
+        assert!(report.findings.is_empty());
     }
 
     // [shepherd.disk]

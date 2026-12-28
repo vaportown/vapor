@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! `~/.local/share/vapor/vapor.db`, the daemon's SQLite database: sessions, missions,
 //! notifications, landings, the event log, and what each login has used. It never leaves this

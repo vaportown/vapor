@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Pool coordinator library for `vapord`.
 
@@ -20,6 +20,7 @@ mod child;
 mod claude_login;
 mod client_update;
 mod connections;
+mod embedded_scripts;
 pub mod events_v2;
 mod field;
 mod forge_client;
@@ -99,7 +100,6 @@ mod reports_v2;
 mod resets;
 pub mod rex_client;
 mod rex_link;
-mod rex_scripts;
 mod slot_switch;
 mod standstill;
 pub mod state;

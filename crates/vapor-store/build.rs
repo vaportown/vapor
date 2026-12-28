@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Store one compressed copy of the migrations. An up-to-date database
 //! needs only the digest, so opening it requires no decompression.

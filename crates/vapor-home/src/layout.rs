@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Where every row and every word goes. The painter and the taps read the same places, so a
 //! tap always lands on the word that was drawn there.
@@ -180,6 +180,7 @@ impl Row {
             && self.asks
             && [
                 vapor_proto::settings::Setting::SummarizeSessions,
+                vapor_proto::settings::Setting::LocalSummaries,
                 vapor_proto::settings::Setting::QuestionHints,
             ]
             .iter()
@@ -447,14 +448,15 @@ const LOW: usize = 3;
 /// space hangs into the margin, so that the words line up with the rows around them.
 fn padded(piece: Option<&Spot>) -> bool {
     piece.is_some_and(|spot| match &spot.what {
-        What::Words(text, tone) => is_pill(text) && (spot.tap.is_some() || *tone == Tone::On),
+        What::Words(text, tone) => {
+            is_pill(text.as_str()) && (spot.tap.is_some() || *tone == Tone::On)
+        }
         _ => false,
     })
 }
 
 /// Whether the words have the space around them that a pill needs.
-pub(crate) fn is_pill(text: &Safe) -> bool {
-    let text = text.as_str();
+pub(crate) fn is_pill(text: &str) -> bool {
     text.starts_with(' ') && text.ends_with(' ') && !text.trim().is_empty()
 }
 
@@ -807,18 +809,40 @@ struct Viewport {
 }
 
 fn view(list: Vec<Placed>, room: usize, open: bool, scroll: &mut Scroll) -> Viewport {
-    let (top, list): (Vec<_>, Vec<_>) = list
+    let (top, mut list): (Vec<_>, Vec<_>) = list
         .into_iter()
         .partition(|(_, l)| open && l.stick == Stick::Top);
     let whole = top.into_iter().map(|row| (row, Cut::default()));
     let mut shown: Vec<_> = whole.take(room).collect();
     let room = room - shown.len();
-    let is_heading = |i: usize| open && list[i].1.stick == Stick::Heading;
+    let is_heading = |(_, line): &Placed| open && room > 1 && line.stick == Stick::Heading;
     let mark = highlight(&list).filter(|_| !scroll.free || scroll.tapped.is_some());
-    if let Some(mark) = mark {
+    if let Some(mut mark) = mark {
         let (first, last) = item(&list, mark);
-        let margin = if room >= 10 && !scroll.free { 2 } else { 0 };
-        let heading = usize::from((0..first).any(is_heading));
+        let heading = usize::from(list[..first].iter().any(is_heading));
+        let available = room.saturating_sub(heading);
+        // A long detail can fit its title or the selected button. Keep the
+        // button in view and give Enter the same item as the visible mark.
+        if !scroll.free
+            && last - first >= available
+            && list[mark].1.marked
+            && list[mark].1.cursor.is_none()
+            && let Some(row) = crate::controls::ChoiceRows::row_to_show(
+                list[first..=last].iter().map(|(_, line)| line),
+                scroll.offset <= first.saturating_sub(heading),
+                available,
+            )
+        {
+            list[mark].1.marked = false;
+            mark = first + row;
+            list[mark].1.marked = true;
+        }
+        // Leave context above a detail only if its last row stays in view.
+        let margin = if room >= 10 && !scroll.free {
+            available.saturating_sub(last - first + 1).min(2)
+        } else {
+            0
+        };
         let most = first.saturating_sub(margin + heading);
         let least = (last + 1 + margin).saturating_sub(room);
         let mut at = scroll.offset.max(least).min(most);
@@ -840,20 +864,19 @@ fn view(list: Vec<Placed>, room: usize, open: bool, scroll: &mut Scroll) -> View
     let at = scroll.offset;
     // A blank tap target can separate two rows under the same heading.
     // Leave the gap alone when the next visible item starts another group.
-    let heading = (0..at)
-        .rev()
-        .find(|i| is_heading(*i))
+    let heading = list[..at]
+        .iter()
+        .rposition(is_heading)
         .filter(|&i| {
-            room > 1
-                && list[at..]
-                    .iter()
-                    .take(room)
-                    .find(|(_, line)| !is_blank(line))
-                    .is_some_and(|(part, line)| *part == list[i].0 && line.stick != Stick::Heading)
+            list[at..]
+                .iter()
+                .take(room)
+                .find(|(_, line)| !is_blank(line))
+                .is_some_and(|(part, line)| *part == list[i].0 && line.stick != Stick::Heading)
         })
         .map(|i| list[i].clone());
     let (start, end) = (at + usize::from(heading.is_some()), at + room);
-    let named = (0..list.len()).find(|i| is_heading(*i));
+    let named = list.iter().position(is_heading);
     let cut = |i: usize| {
         let (first, last) = item(&list, i);
         // The name of its group takes the row above it.

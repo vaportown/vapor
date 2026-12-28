@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 // Use the SDK's file flags, process states and vnode layout. No pointers to
 // kernel records cross the boundary, and no path is opened during inspection.

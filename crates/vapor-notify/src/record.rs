@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! What a notification says: its kind, what it needs, where it came from, how it may
 //! be answered, and the checks every record passes before the store keeps it.

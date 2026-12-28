@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 use super::*;
 
@@ -356,6 +356,18 @@ fn removing_the_last_connection_keeps_the_draft_when_a_subscription_appears() {
         "{shown}"
     );
     assert!(!shown.contains("pick a connection"), "{shown}");
+    // The saved connection has gone. Down must reach the first visible model.
+    t.press("down");
+    let picked = t.prompt.pick.choice(&t.home);
+    assert!(matches!(picked.target, Target::Model(_)), "{picked:?}");
+    assert_eq!(t.text(), TEXT);
+    assert!(t.sent.is_empty());
+    t.press("enter");
+    assert!(matches!(
+        &t.sent[..],
+        [HomeRequest::Start { choice, prompt, .. }]
+            if choice.target == picked.target && prompt == TEXT.trim_end()
+    ));
 }
 
 // [prompt.choice] [screen.widths] [screen.tap]

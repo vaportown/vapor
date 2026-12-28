@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Which models each login offers, and at which effort levels.
 //!
@@ -93,6 +93,16 @@ pub fn offer(home: &Path, login: &AccountId, family: Family) -> Option<Offer> {
     Lists::read(home).offer(login, family)
 }
 
+fn configured_local_model(home: &Path) -> Option<String> {
+    read_opencode::<vapor_proto::settings::Saved>(
+        home,
+        vapor_proto::settings::Saved::FILE,
+        64 * 1024,
+    )
+    .and_then(|saved| saved.local_model)
+    .filter(|model| crate::opencode::local::valid(model))
+}
+
 /// OpenCode's models, once the person has set it up.
 pub fn opencode(home: &Path) -> Vec<Family> {
     #[derive(Deserialize)]
@@ -111,10 +121,13 @@ pub fn opencode(home: &Path) -> Vec<Family> {
             Family::OpenRouter,
         ]);
     }
-    let set_up = !families.is_empty() || own.join("managed/ollama").is_dir();
-    if set_up
-        && std::fs::read_dir(home.join(".ollama/models/manifests"))
-            .is_ok_and(|mut models| models.next().is_some())
+    let configured = configured_local_model(home);
+    let set_up =
+        !families.is_empty() || configured.is_some() || own.join("managed/ollama").is_dir();
+    if configured.is_some()
+        || (set_up
+            && std::fs::read_dir(home.join(".ollama/models/manifests"))
+                .is_ok_and(|mut models| models.next().is_some()))
     {
         families.push(Family::Local);
     }
@@ -209,7 +222,7 @@ fn only_local(home: &Path) -> Option<String> {
         ("registry.ollama.ai", _) => format!("{namespace}/{model}:{tag}"),
         _ => format!("{registry}/{namespace}/{model}:{tag}"),
     };
-    (crate::opencode::local::valid(&id) && !vapor_core::choice::deepseek_flash(&id)).then_some(id)
+    crate::opencode::local::valid(&id).then_some(id)
 }
 
 /// Without a newer reading, a refusal lasts as long as an undated full meter.
@@ -361,7 +374,9 @@ impl Lists {
             .filter_map(|family| self.offer(login, family))
             .collect();
         if let Some(local) = offers.iter_mut().find(|o| o.family == Family::Local) {
-            local.release = only_local(home).unwrap_or_default();
+            local.release = configured_local_model(home)
+                .or_else(|| only_local(home))
+                .unwrap_or_default();
         }
         if offers.len() < 2 {
             return offers;
@@ -1343,6 +1358,34 @@ mod tests {
             opencode(&place.0).is_empty(),
             "Ollama alone sets up nothing"
         );
+        // Choosing a valid local model in settings.json enables Family::Local directly.
+        let config_dir = place.0.join(".config/vapor");
+        fs::create_dir_all(&config_dir).unwrap();
+        fs::write(
+            config_dir.join("settings.json"),
+            r#"{"local-model":"muse-glimmer-1.5:30b"}"#,
+        )
+        .unwrap();
+        assert_eq!(opencode(&place.0), [Family::Local]);
+        assert_eq!(
+            configured_local_model(&place.0).as_deref(),
+            Some("muse-glimmer-1.5:30b")
+        );
+        // [prompt.models] A retired tag in settings cannot restore the local choice.
+        fs::write(
+            config_dir.join("settings.json"),
+            r#"{"local-model":"deepseek-v4.1-flash:q4"}"#,
+        )
+        .unwrap();
+        assert!(opencode(&place.0).is_empty());
+        // Invalid or cloud aliases never enable Family::Local.
+        fs::write(
+            config_dir.join("settings.json"),
+            r#"{"local-model":"remote:cloud"}"#,
+        )
+        .unwrap();
+        assert!(opencode(&place.0).is_empty());
+        fs::remove_file(config_dir.join("settings.json")).unwrap();
         fs::create_dir_all(own.join("managed/ollama")).unwrap();
         assert_eq!(opencode(&place.0), [Family::Local]);
         fs::write(own.join("allowance.json"), r#"{"connection": null}"#).unwrap();

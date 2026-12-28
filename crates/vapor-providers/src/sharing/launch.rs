@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! What a link can't carry into another login goes along with each start of its client: the
 //! person's servers, the project's memory, where the plugins are, and which hooks they trust.

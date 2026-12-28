@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Notification records in `vapor.db`: one unresolved record per key, each change
 //! applied by the lifecycle machine in `vapor-notify` and recorded as a

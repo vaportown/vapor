@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! The daemon's half of Vapor's one screen. `vapor_proto::home` says what travels.
 //!
@@ -135,6 +135,26 @@ async fn act(
     if let Some(refused) = crate::http::local_person_refusal(&state, &guard, &headers, peer) {
         return refused;
     }
+    if let HomeRequest::StartOpenRouter {
+        key,
+        prompt,
+        choice,
+        project,
+        review,
+    } = request
+    {
+        if matches!(peer, None | Some(crate::http::Peer::Unknown)) {
+            return axum::http::StatusCode::FORBIDDEN.into_response();
+        }
+        let result =
+            actions::start_openrouter(&state, key, prompt, choice, project.map(|p| *p), review)
+                .await;
+        return (
+            [(axum::http::header::CACHE_CONTROL, "no-store")],
+            Json(reply(&state, result)),
+        )
+            .into_response();
+    }
     if let HomeRequest::Input { action } = request {
         if peer.is_none() {
             return axum::http::StatusCode::FORBIDDEN.into_response();
@@ -186,8 +206,10 @@ async fn act(
 
 pub(crate) async fn carry_out(state: &DaemonState, request: HomeRequest) -> HomeReply {
     let result = match request {
-        // Input also requires the originating process, checked in act.
-        HomeRequest::Input { .. } => Err(No::new(Refusal::Failed, "Open this session from Vapor.")),
+        // These actions also require the originating connection, checked in act.
+        HomeRequest::Input { .. } | HomeRequest::StartOpenRouter { .. } => {
+            Err(No::new(Refusal::Failed, "Open this session from Vapor."))
+        }
         HomeRequest::View { subject, edit } => views::act(state, subject, edit).await,
         HomeRequest::DiskWatch { action } => disk::act(state, action).await,
         HomeRequest::Start {
@@ -234,8 +256,9 @@ pub(crate) async fn carry_out(state: &DaemonState, request: HomeRequest) -> Home
         HomeRequest::Set {
             to,
             quality,
+            local_model,
             confirm,
-        } => crate::settings::set_choices(state, to, quality, confirm).await,
+        } => crate::settings::set_choices(state, to, quality, local_model, confirm).await,
         // [`act`] knows which screen asks, so it has done this.
         HomeRequest::Look { .. } | HomeRequest::ShowNeed { .. } => Ok(HomeReply::Done),
         HomeRequest::Show {
@@ -258,6 +281,10 @@ pub(crate) async fn carry_out(state: &DaemonState, request: HomeRequest) -> Home
             Err(no) => Err(no),
         },
     };
+    reply(state, result)
+}
+
+fn reply(state: &DaemonState, result: Reply) -> HomeReply {
     // The configuration may have changed on disk while the person was choosing.
     if matches!(&result, Err(No(Refusal::Changed, _))) {
         touch(state);

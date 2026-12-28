@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Send Field commands as the current Vapor session or local terminal.
 
@@ -48,8 +48,8 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
         return Err("The running daemon does not support Vapor Field.".into());
     }
     let text = shared::answer(status, &bytes)?;
-    let board: Board =
-        serde_json::from_str(&text).map_err(|_| "Vapor could not read the Field reply.")?;
+    let board: Board = serde_json::from_slice(text.as_bytes())
+        .map_err(|_| "Vapor could not read the Field reply.")?;
     if json {
         println!("{}", shared::terminal_safe(&text));
     } else {
@@ -82,6 +82,6 @@ async fn send_checks(
     if status == 404 {
         return Err("The running daemon does not support Field checks.".into());
     }
-    serde_json::from_str(&shared::answer(status, &bytes)?)
+    serde_json::from_slice(shared::answer(status, &bytes)?.as_bytes())
         .map_err(|_| "Vapor could not read the Field checks.".into())
 }

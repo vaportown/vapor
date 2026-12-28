@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! What needs the person, and their answers.
 //!
@@ -318,7 +318,15 @@ fn from(
 fn text(content: &Content) -> String {
     // The title of a prompt that Vapor saw only says what kind it is.
     let seen = content.origin.how == How::Detected && content.body.is_some();
-    let title = (!seen).then_some(&content.title);
+    // A manager's question stores the full text alongside a one-line preview.
+    let preview = content.need == Asks::Question
+        && content.origin.signal == "manager"
+        && content.refs.mission.is_some()
+        && content
+            .body
+            .as_deref()
+            .is_some_and(|body| vapor_store::missions::notification_title(body) == content.title);
+    let title = (!seen && !preview).then_some(&content.title);
     let words = title
         .into_iter()
         .chain(&content.body)

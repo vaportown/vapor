@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! The page behind `?`: every key on one screen.
 //!
@@ -95,7 +95,7 @@ const PARTS: [(Which, &[Does]); 5] = [
     (
         Which::Queue,
         &[
-            ("← →", "← →", "choose an answer"),
+            ("↔↕", "← → ↑ ↓", "choose an answer"),
             ("L", "L", "decide later"),
             SPEAK,
         ],
@@ -103,8 +103,7 @@ const PARTS: [(Which, &[Does]); 5] = [
     (
         Which::Sessions,
         &[
-            ("⇥", "Tab", "show only some"),
-            ("⇧⇥", "Shift+Tab", "change the order"),
+            ("/", "/", "find a session"),
             ("→", "→", "show the chapters"),
             ("↵", "Enter", "read and reply"),
         ],

@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! What the screen shows, and what each key, tap, and daemon event does to it.
 //!
@@ -26,6 +26,7 @@ use vapor_proto::home::{
     SessionState, Target, Update,
 };
 
+mod activity;
 mod detail;
 mod help;
 mod idle;
@@ -244,6 +245,7 @@ pub struct Screen {
     /// The Rex block that shows this screen.
     block: Option<String>,
     live_needs: LiveNeeds,
+    activity: activity::Activity,
     cols: u16,
     rows: u16,
     now: Secs,
@@ -360,6 +362,7 @@ impl Screen {
             board: false,
             block,
             live_needs: LiveNeeds::Waiting,
+            activity: activity::Activity::default(),
             cols: 80,
             rows: 24,
             now: 0,
@@ -448,6 +451,7 @@ impl Screen {
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16) {
+        self.activity = activity::Activity::default();
         // Text has other rows on another width, so the place where the person read is gone. The
         // list in setup is still read from its top.
         let top = self.open == Some(Which::Setup) && self.scroll.offset == 0;
@@ -1221,6 +1225,31 @@ impl Screen {
                 *text = format!("↵ {does}");
             }
         }
+        // [screen.guard] The fixed head can lose its last rows in a short pane.
+        // Keep the action and its quote together, including after a resize.
+        if which == Which::Prompt
+            && let Some(tap) = line.right.iter().find_map(|piece| match piece {
+                Piece::Text { tap: Some(tap), .. } if prompt::paid::shortcut(tap).is_some() => {
+                    Some(tap)
+                }
+                _ => None,
+            })
+        {
+            if self.paste_stopped() {
+                line.left = vec![Piece::tap(Tone::Dim, "Esc ends paste", END_PASTE)];
+                line.right.clear();
+            } else if self
+                .frame
+                .rows
+                .iter()
+                .any(|row| row.which == Which::Prompt && row.key == prompt::paid::LAST)
+            {
+                line.key = format!("{}{width}/{}", prompt::paid::ACTION, tap.0);
+            } else {
+                line.left = vec![Piece::new(Tone::Caution, "Enlarge the pane to review.")];
+                line.right.clear();
+            }
+        }
         let last = self.rows - 1 - self.tab_rows();
         let hidden = self.count_hidden();
         // A very low pane has no line above it. That something needs the person comes first.
@@ -1813,7 +1842,13 @@ impl Screen {
         // Keys that arrive together each act on what the one before them did.
         self.catch_up();
         self.stale = !matches!(input, Input::Point { .. } | Input::Focus(_));
-        self.elsewhere = matches!(input, Input::Focus(false));
+        // Hover and scroll can reach an inactive window.
+        if !matches!(input, Input::Point { .. } | Input::Wheel { .. }) {
+            self.elsewhere = matches!(input, Input::Focus(false));
+        }
+        if self.elsewhere {
+            self.activity = activity::Activity::default();
+        }
         if !self.elsewhere {
             self.words_due = self.words_due.map(|_| self.words_at + WORDS);
         }
@@ -1832,6 +1867,9 @@ impl Screen {
             return;
         }
         if self.paste_stopped() {
+            if input == Input::Key(prompt::paid::RESOLVE) {
+                return;
+            }
             // A slow connection can bring the rest a page at a time. Insert each
             // piece together so we don't lay out the screen for every letter.
             if let Some(first) = pasted_letter(&input) {
@@ -1982,8 +2020,10 @@ impl Screen {
                 .frame
                 .target()
                 .is_none_or(|at| self.frame.rows[at].is_settings_offer());
+        // A held Ctrl+R must not count a charge when the next record appears.
+        let resolve = self.focus == Which::Prompt && key == prompt::paid::RESOLVE;
         let again = self.pressed_again(arrived);
-        self.pressed = enter.then_some(arrived);
+        self.pressed = (enter || resolve).then_some(arrived);
         self.still_until = self.ms + HOLD;
         self.touched = true;
         let free = [&mut self.scroll, &mut self.tiles.scroll].map(Scroll::follow);
@@ -1991,7 +2031,7 @@ impl Screen {
             && key.ctrl
             && key.code == Code::Char('s')
             && crate::picker::has_connections(&self.home);
-        if (enter || space || save)
+        if (enter || space || save || resolve)
             && (again || hidden || !self.can_enter(free != [false; 2], arrived))
         {
             return;
@@ -2195,6 +2235,25 @@ impl Screen {
             return Did::Done;
         }
         let cx = self.cx(which);
+        // Only the paid action on the frame the terminal took can authorize
+        // a start or resolve a charge. Keys can arrive before a repaint.
+        if which == Which::Prompt
+            && (key == Key::plain(Code::Enter) || key == prompt::paid::RESOLVE)
+            && let Some((at, row)) =
+                self.frame.rows.iter().enumerate().find(|(_, row)| {
+                    row.which == which && row.key.starts_with(prompt::paid::ACTION)
+                })
+            && let Some(tap) = row
+                .spots
+                .iter()
+                .filter_map(|s| s.tap.as_ref())
+                .find(|tap| prompt::paid::shortcut(tap) == Some(key))
+        {
+            if !self.targets.settled(at, arrived) {
+                return Did::Done;
+            }
+            return self.parts[which as usize].tap(tap, &self.home, &cx);
+        }
         self.parts[which as usize].key(key, &self.home, &cx)
     }
 
@@ -2323,9 +2382,19 @@ impl Screen {
         if hit.which != Which::Prompt && (again || !settled) {
             return;
         }
-        let Some(row) = now.map(|at| &self.frame.rows[at]) else {
+        let Some(at) = now else {
             return;
         };
+        let row = &self.frame.rows[at];
+        if hit.which == Which::Prompt
+            && prompt::paid::shortcut(&hit.tap).is_some()
+            && (!settled
+                || !row.key.starts_with(prompt::paid::ACTION)
+                || !self.targets.settled(at, arrived)
+                || !self.can_enter(false, arrived))
+        {
+            return;
+        }
         if hit.which == Which::Prompt && row.key.starts_with("connection/") && !settled {
             return;
         }
@@ -2659,6 +2728,7 @@ impl Screen {
             let selected = matches!(&event, FromDaemon::Event(HomeEvent::Change(change))
                 if self.reading_session().is_some_and(|id| change.recent.iter().any(|r| r.session == id)));
             if !selected && self.away.is_none() && only_words(&event) {
+                // vapord already settles ordinary tool labels before sending them.
                 let pace = if self.elsewhere { GLANCE } else { WORDS };
                 self.words_due = Some(ms.max(self.words_at + pace));
             } else {
@@ -2676,6 +2746,7 @@ impl Screen {
     fn receive(&mut self, event: FromDaemon, ms: u64) {
         match event {
             FromDaemon::Offline { words, stuck } => {
+                self.activity = activity::Activity::default();
                 self.live_needs = LiveNeeds::Waiting;
                 // [work.request] Only a live feed can say what to do next.
                 // Reconnecting starts with the whole screen.
@@ -2776,6 +2847,7 @@ impl Screen {
         };
         match event {
             HomeEvent::All(mut home) => {
+                self.activity = activity::Activity::default();
                 keep_previews(&mut home.recent, self.reading_session());
                 self.idle.cancel();
                 self.replies.disconnected();
@@ -2793,11 +2865,13 @@ impl Screen {
                 );
                 if let Some(needs) = &change.needs {
                     self.idle.observe(self.ms, &self.home.needs, needs);
+                    self.activity.requests(self.ms, &self.home.needs, needs);
                     if self.live_needs != LiveNeeds::Waiting {
                         self.live_needs = LiveNeeds::Changed;
                     }
                 }
                 if self.home.apply(*change).is_err() {
+                    self.activity = activity::Activity::default();
                     self.live_needs = LiveNeeds::Waiting;
                     self.idle.cancel();
                     self.replies.disconnected();
@@ -2876,7 +2950,9 @@ impl Screen {
             self.stale = true;
             return;
         }
-        if let HomeRequest::Start { key, .. } | HomeRequest::StartInProject { key, .. } = &request
+        if let HomeRequest::Start { key, .. }
+        | HomeRequest::StartInProject { key, .. }
+        | HomeRequest::StartOpenRouter { key, .. } = &request
             && self.side.start.as_ref() == Some(key)
         {
             self.side.start = match &reply {
@@ -2941,7 +3017,13 @@ impl Screen {
             });
         }
         if let HomeRequest::Start { key, choice, .. }
-        | HomeRequest::StartInProject { key, choice, .. } = &request
+        | HomeRequest::StartInProject { key, choice, .. }
+        | HomeRequest::StartOpenRouter {
+            key,
+            choice,
+            review: Some(_),
+            ..
+        } = &request
         {
             // The daemon uses the prompt's key as the session ID. The feed can arrive
             // before the reply that names it.
@@ -3127,6 +3209,13 @@ fn only_words(from: &FromDaemon) -> bool {
     else {
         return false;
     };
+    // A switch, an error, or a stop takes precedence over the label it replaced.
+    if live
+        .iter()
+        .any(|n| n.live.is_empty() || activity::interrupts(&n.live))
+    {
+        return false;
+    }
     let words = !recent.is_empty() || !live.is_empty();
     words && sessions.is_empty() && gone.is_empty() && chapters.is_empty()
 }

@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! A coding agent can prepare the client and request a view. Only the
 //! separate desktop terminal runs personal commands and receives replies.
@@ -246,7 +246,7 @@ pub(super) fn setup(page: Page) -> Result<i32, String> {
             }
             Gate::Review(message) => return Err(message.into()),
             Gate::Ready { connected } if page == Page::Connect => {
-                profile(&root()?, true)?;
+                profile(&root()?, super::MissingBinary::Install)?;
                 if connected {
                     println!("OpenCode installed. OpenRouter sign-in saved.");
                     return Ok(0);

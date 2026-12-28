@@ -1,5 +1,5 @@
 # Copyright 2026 XTE Industries LLC
-# SPDX-License-Identifier: FSL-1.1-MIT
+# SPDX-License-Identifier: MIT
 
 """Run python3 scripts/test-rex-recovery.py target/debug with Rex installed.
 
@@ -537,9 +537,17 @@ exec """
         assert len(visits()) == 11
         print("Normal exit, pane close, and opt-out stayed closed.")
 
-        # Nothing opens by itself from here on. One item offers the sessions that end with Rex,
-        # and none of the three above.
-        wait_for(lambda: not undecided(), "the session that ended alone was not settled")
+        # [sessions.reopen] The CLI can show the exit before SQLite records the loss.
+        # Restarting Rex in that gap can add this session to the next three.
+        def ended_alone():
+            for record, facets in tasks():
+                if record.get("session_id") == current["claude"]["session"]:
+                    lost = facets.get("vapor.lost", {})
+                    return record["state"] == "failed" and "at" in lost and "began" not in lost
+            return False
+
+        wait_for(ended_alone, "the session that ended alone was not settled")
+        assert not undecided() and not offers()
         for name in CLIENTS:
             (root / (name + ".state")).write_text("IDLE")
             launch(name)

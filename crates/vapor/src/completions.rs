@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Shell completion script generation for `bash`, `zsh`, and `fish`.
 
@@ -129,6 +129,7 @@ const SETTING_NAMES: &[&str] = &[
     "continue-turns",
     "switch-logins",
     "summarize-sessions",
+    "local-summaries",
     "other-clients",
     "renew-sign-ins",
     "focus-needs",
@@ -177,6 +178,20 @@ pub const COMMANDS: &[CommandSpec] = &[
             "--project",
             "--location",
             "--cloud-profile",
+            "--help",
+        ],
+    },
+    CommandSpec {
+        name: "local",
+        description: "Set up and manage local Ollama models",
+        subcommands: &["status", "setup", "models", "pull", "use", "warm", "off"],
+        flags: &[
+            "--json",
+            "--model",
+            "--yes",
+            "--hints",
+            "--summaries",
+            "-h",
             "--help",
         ],
     },
@@ -930,6 +945,7 @@ mod tests {
         "claude",
         "codex",
         "agy",
+        "local",
         "opencode",
         "connections",
         "dispatch",

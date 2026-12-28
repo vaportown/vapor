@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Wire types for session monitors managed by `vapord` across harness switches.
 
@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 pub enum MonitorKind {
     Timer,
     GithubRun,
+    GithubAttempt,
 }
 
 impl MonitorKind {
@@ -19,6 +20,7 @@ impl MonitorKind {
         match self {
             Self::Timer => "timer",
             Self::GithubRun => "github_run",
+            Self::GithubAttempt => "github_attempt",
         }
     }
 
@@ -27,6 +29,7 @@ impl MonitorKind {
         match raw.trim().to_ascii_lowercase().as_str() {
             "timer" => Some(Self::Timer),
             "github_run" | "github-run" => Some(Self::GithubRun),
+            "github_attempt" | "github-attempt" => Some(Self::GithubAttempt),
             _ => None,
         }
     }
@@ -75,7 +78,7 @@ impl MonitorPhase {
 
 /// What a session monitor watches.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum MonitorTarget {
     Timer,
     GithubRun {
@@ -83,6 +86,15 @@ pub enum MonitorTarget {
         host: String,
         repo: String,
         run_id: u64,
+        url: String,
+    },
+    /// Older services must reject this request instead of dropping an attempt field.
+    GithubAttempt {
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        host: String,
+        repo: String,
+        run_id: u64,
+        attempt: u32,
         url: String,
     },
 }
@@ -93,6 +105,27 @@ impl MonitorTarget {
         match self {
             Self::Timer => MonitorKind::Timer,
             Self::GithubRun { .. } => MonitorKind::GithubRun,
+            Self::GithubAttempt { .. } => MonitorKind::GithubAttempt,
+        }
+    }
+
+    pub const fn attempt(&self) -> Option<u32> {
+        match self {
+            Self::GithubAttempt { attempt, .. } => Some(*attempt),
+            _ => None,
+        }
+    }
+
+    pub fn github_label(&self) -> Option<String> {
+        match self {
+            Self::Timer => None,
+            Self::GithubRun { repo, run_id, .. } => Some(format!("{repo}#{run_id}")),
+            Self::GithubAttempt {
+                repo,
+                run_id,
+                attempt,
+                ..
+            } => Some(format!("{repo}#{run_id}@{attempt}")),
         }
     }
 }

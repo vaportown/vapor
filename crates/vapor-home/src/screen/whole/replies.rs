@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! [sessions.open] Exercise the screen, including the rendered buttons and
 //! asynchronous daemon replies. Only the daemon and microphone are synthetic.

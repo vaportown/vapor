@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! The local preview and the GitHub URL use the same text. Only build facts go in it.
 use std::env::consts::{ARCH, OS};

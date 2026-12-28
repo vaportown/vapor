@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Starts and resumes a session for a command or an app. Vapor's screen asks
 //! [`actions`] itself.

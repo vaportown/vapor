@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Usage telemetry for the CLI, and `vapor telemetry status|enable|disable|reset`.
 //!
@@ -198,6 +198,7 @@ pub(crate) fn command_name(args: &[String]) -> &'static str {
         "-V" | "--version" | "version" => "version",
         "tui" | "--here" => "tui",
         "agent" => "agent",
+        "local" => "local",
         "opencode" => "opencode",
         "history" => "history",
         "field" | "board" => "field",
@@ -546,6 +547,7 @@ mod tests {
         assert!(passive(name(&["shepherd", "check", "--invalid"])));
         assert_eq!(name(&["field", "find", "sensitive"]), "field");
         assert_eq!(name(&["opencode", "private"]), "opencode");
+        assert_eq!(name(&["local", "pull", "private-model"]), "local");
         assert_eq!(name(&["harness", "login", "private"]), "harness login");
         assert_eq!(name(&["doctor", "--json"]), "doctor");
         assert_eq!(name(&[]), "tui");

@@ -1,5 +1,5 @@
 # Copyright 2026 XTE Industries LLC
-# SPDX-License-Identifier: FSL-1.1-MIT
+# SPDX-License-Identifier: MIT
 
 """A stand-in for GitHub's `gh`, which never talks to anybody. ~/.trial/prs.json holds the pull requests, and a merge changes
 them there, also one that waits for the checks. Each has a state, a commit, and checks with a name, a result (pending, pass, or fail), and a run.

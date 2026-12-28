@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! A single reading of the filesystem that would hold a job's scratch files.
 //! Keep the directory open across the access and space checks. Results are

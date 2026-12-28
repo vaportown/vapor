@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 use super::*;
 use crate::home::carry_out;
@@ -1040,4 +1040,48 @@ async fn a_damaged_file_costs_the_choices_and_nothing_else() {
     assert!(choices(&place.1).recent.is_empty());
     started(&place.1, &choice(Family::Opus, Effort::High, "/src/api"));
     assert_eq!(choices(&place.1).recent.len(), 1);
+}
+
+#[tokio::test]
+async fn choosing_a_local_model_refreshes_the_opencode_watch_immediately() {
+    use vapor_proto::settings::LocalChoice;
+
+    let place = Place::new();
+    let watch = OpenCodeWatch::start(place.1.effective_home_dir());
+    watch.refresh(&place.1, opencode_offers).await;
+    assert!(read(&place.1).is_empty());
+
+    let reply = carry_out(
+        &place.1,
+        HomeRequest::Set {
+            to: BTreeMap::new(),
+            quality: None,
+            local_model: Some(LocalChoice::Use("muse-glimmer-1.5:30b".into())),
+            confirm: false,
+        },
+    )
+    .await;
+    assert_eq!(reply, HomeReply::Done);
+    let rows = read(&place.1);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].client, Client::OpenCode);
+    assert_eq!(rows[0].models.len(), 1);
+    let local = &rows[0].models[0];
+    assert_eq!(local.family, Family::Local);
+    assert_eq!(local.release.as_deref(), Some("muse-glimmer-1.5:30b"));
+    assert_eq!(local.name(), "Muse Glimmer 1.5:30b");
+
+    let cleared = carry_out(
+        &place.1,
+        HomeRequest::Set {
+            to: BTreeMap::new(),
+            quality: None,
+            local_model: Some(LocalChoice::Clear),
+            confirm: false,
+        },
+    )
+    .await;
+    assert_eq!(cleared, HomeReply::Done);
+    assert!(read(&place.1).is_empty());
+    drop(watch);
 }

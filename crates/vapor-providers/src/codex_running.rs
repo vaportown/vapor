@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Codex records settings at the start of each turn and when /model changes them.
 //! The latest choice for this conversation survives temporary use of the reserve model.

@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 use super::*;
 use crate::keys::Input;
@@ -83,9 +83,10 @@ fn both_preferences_keep_the_targets_in_lists_and_tiles() {
             shown[usize::from(row.region == Region::Tiles)] = true;
         }
         match width {
-            60 => {
+            52 | 60 => {
                 let c = at(&checks).unwrap();
-                assert_eq!((&*c.before, &*c.after), ("Opus", "2/7"));
+                let model = if width == 52 { "Opus" } else { "Opus high" };
+                assert_eq!((&*c.before, &*c.after), (model, "2/7"));
                 assert_eq!(at(&pulls).unwrap().after, "#418");
             }
             92 => assert!(at(&checks).is_none()),
@@ -114,7 +115,7 @@ fn use_the_largest_count_to_decide_whether_to_hide_the_model() {
     let mut positions = [None; 2];
     for passed in [9, 10, 11] {
         *home.live.iter_mut().find(|n| n.id == "s2").unwrap() = checks(passed, 11);
-        for (i, (w, h)) in [(60, 30), (144, 40)].into_iter().enumerate() {
+        for (i, (w, h)) in [(52, 30), (144, 40)].into_iter().enumerate() {
             let mut s = screen(&home, Style::Default, w, h);
             let (after, report) = compare(s.frame(), &home, Style::Checks);
             let change = at(&report);
@@ -242,8 +243,9 @@ fn wrapped_titles_in_search_keep_their_stops() {
     input(&mut s, find(), 1_000);
     let frame = s.frame();
     let (after, _) = compare(frame, &home, Style::Checks);
-    let target = targets::hit(&after, 0, 7).unwrap();
-    assert_eq!(target.tap.0, "chapters s1");
+    let y = after.rows.iter().find(|row| row.key == "s2").unwrap().y;
+    let target = targets::hit(&after, 0, y).unwrap();
+    assert_eq!(target.tap.0, "chapters s2");
     let mut moved = after.clone();
     moved
         .rows
@@ -256,7 +258,7 @@ fn wrapped_titles_in_search_keep_their_stops() {
         .find(|spot| spot.tap.as_ref() == Some(&target.tap))
         .unwrap()
         .tap = Some(Tap("open s0".into()));
-    assert_ne!(targets::hit(&wrong, 0, 7), Some(target));
+    assert_ne!(targets::hit(&wrong, 0, y), Some(target));
     assert!(!same_behavior(frame, &wrong));
 }
 

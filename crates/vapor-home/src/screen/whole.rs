@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! The parts that ship, on the whole way from the daemon's state to a terminal, with words,
 //! sizes, and keys that nobody planned for.
@@ -381,6 +381,102 @@ fn a_terminal_shows_the_frame_when_a_day_without_sessions_follows() {
     walk(1, Just((here, day([1, 1, 0, 0]), acts, false)));
 }
 
+// [sessions.live] [screen.fast] [screen.widths] [screen.guard]
+#[test]
+fn the_selected_title_follows_live_output_across_list_and_tile_widths() {
+    use vapor_proto::home::{Live, Now};
+    for cols in [40, 60, 80, 92, 144, 240] {
+        let mut home = sample::busy();
+        home.sessions.truncate(1);
+        home.sessions[0].title = "zzzzzzzzzzzzzzzzzzzzzzzzzzzz".into();
+        home.needs.clear();
+        home.missions.clear();
+        home.live.clear();
+        let mut screen = opened(home.clone(), true, cols, 40);
+        let theme = Theme {
+            motion: true,
+            colors: Some(Colors {
+                ink: Rgb([245; 3]),
+                paper: Rgb([24; 3]),
+            }),
+            ..Theme::default()
+        };
+        let mut painter = Painter::new(theme);
+        screen.frame();
+        screen.move_to(Which::Sessions);
+        screen.stale = true;
+        screen.paint(&mut painter, 40, 0);
+        screen.shown(0);
+        let report = Now {
+            id: "s0".into(),
+            live: vec![Live::Output {
+                at: sample::NOW + 1,
+                count: 220,
+            }],
+        };
+        screen.clock(sample::NOW + 1, 0);
+        home.live = vec![report.clone()];
+        home.version += 1;
+        let event = HomeEvent::Change(Box::new(HomeChange {
+            version: home.version,
+            live: vec![report],
+            ..HomeChange::default()
+        }));
+        screen.daemon(FromDaemon::Event(event), 500);
+        screen.paint(&mut painter, 40, 500);
+        screen.shown(500);
+        let frame = screen.frame().clone();
+        let row = frame
+            .rows
+            .iter()
+            .find(|r| r.marked && r.key == "s0")
+            .unwrap();
+        let tap = (row.start + 2, row.y);
+        let mut light = String::new();
+        for ms in [700, 900, 1100, 1300] {
+            light.push_str(&painter.step(ms));
+        }
+        assert!(light.contains('z'), "{cols} columns: {light:?}, {row:?}");
+        assert_eq!(screen.frame(), &frame);
+        screen.input(Input::Focus(false), 1350);
+        screen.input(
+            Input::Point {
+                col: tap.0,
+                row: tap.1,
+            },
+            1350,
+        );
+        assert!(screen.elsewhere());
+        painter.elsewhere = screen.elsewhere();
+        screen.paint(&mut painter, 40, 1350);
+        assert!(!painter.step(2350).contains('z'));
+        screen.input(Input::Focus(true), 2400);
+        painter.elsewhere = screen.elsewhere();
+        screen.paint(&mut painter, 40, 2400);
+        assert!(!painter.step(2600).contains('z'));
+        screen.daemon(
+            FromDaemon::Offline {
+                words: "Offline".into(),
+                stuck: true,
+            },
+            2700,
+        );
+        screen.paint(&mut painter, 40, 2700);
+        screen.daemon(all(home), 2800);
+        screen.paint(&mut painter, 40, 2800);
+        screen.shown(2800);
+        assert!(!painter.step(3000).contains('z'));
+        let after = screen
+            .frame()
+            .rows
+            .iter()
+            .find(|r| r.marked && r.key == "s0")
+            .unwrap();
+        assert_eq!(tap, (after.start + 2, after.y));
+        assert_eq!(row.tap, after.tap);
+    }
+}
+
 // [sessions.open] [screen.fast] A snapshot can arrive while a wheel gesture holds
 // the list. At the two-column boundary, discard old activity between frames.
 #[test]
@@ -409,6 +505,34 @@ fn a_refresh_during_a_resize_into_the_session_column_keeps_the_frame_consistent(
         Act::Wait(0),
     ];
     walk(1, Just((here, day, acts, false)));
+}
+
+// [screen.rows] A scroll before focusing the first answer must not move the
+// highlight between two draws, even while a resize leaves no columns.
+#[test]
+fn redrawing_a_scrolled_question_keeps_the_same_highlight() {
+    let here = Here {
+        clients: [Client::Claude, Client::Codex, Client::Antigravity]
+            .map(|client| (client, Found::NotInstalled))
+            .into(),
+        ..computer(false)
+    };
+    let first = Day {
+        home: 0,
+        words: Vec::new(),
+        counts: [0; 4],
+    };
+    let acts = vec![
+        Act::Day(Day {
+            home: 0,
+            words: vec![(1, 2)],
+            counts: [2, 1, 0, 0],
+        }),
+        Act::Resize(0, 9),
+        Act::Wheel(2, 0),
+        Act::Key(Key::plain(Code::Down)),
+    ];
+    walk(1, Just((here, first, acts, false)));
 }
 
 /// What setup finds, the first day, what happens then, and whether there are pictures.
@@ -1101,7 +1225,7 @@ fn a_late_start_leaves_the_preview_where_the_person_put_it() {
         let (number, key) = start_from_prompt(&mut screen, 1_000);
         let keypress = |code| Input::Key(Key::plain(code));
         if pointer {
-            point_at_session(&mut screen, "s5", 2_000);
+            point_at_session(&mut screen, "s0", 2_000);
             screen.input(keypress(Code::Char('a')), 2_100);
         } else {
             screen.input(keypress(Code::Right), 2_000);
@@ -1117,7 +1241,7 @@ fn a_late_start_leaves_the_preview_where_the_person_put_it() {
         home.version += 1;
         home.sessions.push(session);
         screen.daemon(feed(home), 4_000);
-        preview_of(&mut screen, if pointer { "s5" } else { "s0" });
+        preview_of(&mut screen, if pointer { "s0" } else { "s5" });
     }
 }
 
@@ -1617,7 +1741,7 @@ fn narrow_preview_requests_words_before_the_first_chapter() {
         let mut recent = home
             .recent
             .iter()
-            .find(|r| r.session == "s0")
+            .find(|r| r.session == "s1")
             .unwrap()
             .clone();
         home.recent.clear();
@@ -1630,7 +1754,7 @@ fn narrow_preview_requests_words_before_the_first_chapter() {
         assert_eq!(screen.focus, Which::Sessions);
         press(&mut screen, Code::Right, 1_100);
         let (words, rows) = asks(&mut screen, 2_000);
-        assert_eq!(words, ["s0"]);
+        assert_eq!(words, ["s1"]);
         assert!(!rows.contains(&id));
         let mut answer = recent.moments.pop().unwrap();
         answer.kind = vapor_proto::home::MomentKind::Said;
@@ -1679,8 +1803,8 @@ fn enter_never_opens_what_took_the_place_of_a_session_that_ended() {
         press(&mut screen, Code::Esc, ms + 1500);
         now
     };
-    assert_eq!(ended(&mut home, 0, 2_000), Some("s1".into()));
-    assert_eq!(ended(&mut home, 1, 5_000), Some("s2".into()));
+    assert_eq!(ended(&mut home, 1, 2_000), Some("s2".into()));
+    assert_eq!(ended(&mut home, 2, 5_000), Some("s3".into()));
 }
 
 // [screen.fast]
@@ -2104,6 +2228,29 @@ fn each_of_twenty_requests_opens_with_its_answers_in_view() {
             assert!(has(Tone::Title), "{cols}x{rows}: the title of {n}");
             let answers = main.cursor.is_some() || has(Tone::On);
             assert!(answers, "{cols}x{rows}: the answers of {n}");
+            if main.cursor.is_none() {
+                // Down visits each wrapped row before the next request.
+                let choices: Vec<_> = frame.rows.iter().filter(|row| {
+                    row.region == Region::Main && row.key.starts_with(&own)
+                        && row.spots.iter().any(|s| s.tap.is_some()
+                            && matches!(&s.what, What::Words(t, _) if crate::layout::is_pill(t.as_str())))
+                }).map(|row| row.y).collect();
+                for (step, y) in choices.into_iter().enumerate().skip(1) {
+                    let effects = press(&mut screen, Code::Down, 1_000 * (n + 1) + step as u64);
+                    assert!(answered(&effects).is_empty());
+                    assert!(
+                        screen.frame().rows.iter().any(|row| {
+                            row.y == y
+                                && row.key.starts_with(&own)
+                                && row
+                                    .spots
+                                    .iter()
+                                    .any(|s| matches!(s.what, What::Words(_, Tone::On)))
+                        }),
+                        "{cols}x{rows}: request {n} row {y}"
+                    );
+                }
+            }
         }
         press(&mut screen, Code::Down, 30_000);
         assert_ne!(screen.focus, Which::Queue, "{cols}x{rows}");
@@ -2225,14 +2372,24 @@ fn four_hundred_lines_on_a_phone_are_read_before_they_are_answered() {
     // Enter shows all of it, and each Down after that goes on by a page.
     let sent = (3..200).find(|n| {
         let words = text(&mut screen);
-        let words = words.split_whitespace();
-        let parts = words.filter_map(|word| word.strip_prefix("part-"));
-        read.extend(parts.map(str::to_owned));
+        // Only the request counts. The session can repeat a clipped copy below it.
+        let rows = &screen.frame().rows;
+        for (y, line) in words.lines().enumerate() {
+            if rows
+                .iter()
+                .any(|r| r.which == Which::Queue && usize::from(r.y) == y)
+            {
+                let parts = line
+                    .split_whitespace()
+                    .filter_map(|word| word.strip_prefix("part-"));
+                read.extend(parts.map(str::to_owned));
+            }
+        }
         let code = if n % 2 == 0 { Code::Down } else { Code::Enter };
         !answered(&press(&mut screen, code, 1_000 * n)).is_empty()
     });
     assert!(sent.is_some(), "it never gets to the answers");
-    assert_eq!(read.len(), 400);
+    assert_eq!(read, (0..400).map(|n| n.to_string()).collect());
 }
 
 // [screen.guard]
@@ -2289,6 +2446,44 @@ fn what_stands_below_the_last_request_moves_up_once_after_the_answer() {
     }
 }
 
+// [sessions.count] [sessions.open] [screen.tap]
+#[test]
+fn a_status_change_moves_the_highlight_and_guards_the_old_position() {
+    for cols in [40, 60, 80, 240] {
+        let mut home = sample::busy();
+        home.sessions.truncate(3);
+        home.needs.clear();
+        home.recently_closed = 0;
+        let mut screen = on_a_day(home.clone(), cols, 40);
+        screen.input(
+            Input::Key(Key {
+                ctrl: true,
+                ..Key::plain(Code::Char('f'))
+            }),
+            1_000,
+        );
+        let position = |screen: &mut Screen, id: &str| {
+            let frame = screen.frame();
+            let row = frame
+                .rows
+                .iter()
+                .find(|r| r.which == Which::Sessions && r.region != Region::Side && r.key == id)
+                .unwrap();
+            (row.margins.left + 4, row.y)
+        };
+        let (col, row) = position(&mut screen, "s1");
+        home.sessions[1].state = SessionState::Done;
+        home.version += 1;
+        screen.daemon(all(home), 2_000);
+        assert_eq!(position(&mut screen, "s2"), (col, row), "{cols}");
+        assert_ne!(position(&mut screen, "s1"), (col, row), "{cols}");
+        screen.input(Input::Tap { col, row }, 2_001);
+        assert_eq!(screen.reading_session(), None, "{cols}");
+        press(&mut screen, Code::Enter, 3_000);
+        assert_eq!(screen.reading_session(), Some("s1"), "{cols}");
+    }
+}
+
 // [screen.tap]
 #[test]
 fn a_tap_counts_although_a_new_second_moves_its_row_away() {
@@ -2298,8 +2493,9 @@ fn a_tap_counts_although_a_new_second_moves_its_row_away() {
     press(&mut screen, Code::Down, 1_000);
     press(&mut screen, Code::Enter, 2_000);
     let session = |screen: &mut Screen| {
-        let rows = screen.frame().rows.iter();
-        let mut rows = rows.filter(|row| row.which == Which::Sessions && row.key == "s0");
+        // Aim at the last line so the next session moves into its place.
+        let rows = screen.frame().rows.iter().rev();
+        let mut rows = rows.filter(|row| row.which == Which::Sessions && row.key == "s1");
         rows.next().map(|row| (row.margins.left + 4, row.y))
     };
     assert!(text(&mut screen).contains("✓ All clear"));
@@ -2307,14 +2503,14 @@ fn a_tap_counts_although_a_new_second_moves_its_row_away() {
     screen.clock(sample::NOW + 2, 0);
     screen.input(Input::Tap { col, row }, 4_000);
     screen.frame();
-    assert_eq!(screen.reading_session(), Some("s0"));
+    assert_eq!(screen.reading_session(), Some("s1"));
     // A second click must not act on the newly pinned controls.
     screen.input(Input::Tap { col, row }, 4_150);
-    assert_eq!(screen.reading_session(), Some("s0"));
+    assert_eq!(screen.reading_session(), Some("s1"));
     press(&mut screen, Code::Esc, 4_600);
     assert!(session(&mut screen).unwrap().1 < row, "it has moved by now");
     screen.input(Input::Tap { col, row }, 5_500);
-    assert!(screen.reading_session().is_some_and(|other| other != "s0"));
+    assert!(screen.reading_session().is_some_and(|other| other != "s1"));
 }
 
 /// The requests of a tap, and where the highlight stands after it.
@@ -2634,6 +2830,10 @@ fn tapping_the_request_count_closes_the_list_like_esc_and_highlights_the_request
     });
     for cols in [40, 60, 80] {
         let mut home = sample::many(40);
+        // Keep enough matches to cover the queue. Make the first session the
+        // best match so moving up doesn't also scroll through other projects.
+        home.sessions[1].title = "Test the signing keys".into();
+        home.sessions[1].updated = sample::NOW;
         let mut needs = std::mem::take(&mut home.needs);
         needs.truncate(1);
         let feed = |home| FromDaemon::Event(HomeEvent::All(Box::new(home)));
@@ -2672,12 +2872,9 @@ fn tapping_the_request_count_closes_the_list_like_esc_and_highlights_the_request
         // The same rows, including the gaps, as closing the list and moving up.
         screen.input(find.clone(), 4_000);
         screen.input(key(Code::Esc), 5_000);
-        for ms in (6_000..).step_by(1_000).take(9) {
-            screen.frame();
-            if screen.focus != Which::Queue {
-                screen.input(key(Code::Up), ms);
-            }
-        }
+        screen.frame();
+        screen.input(key(Code::Up), 6_000);
+        assert_eq!(screen.focus, Which::Queue, "{cols} columns");
         assert_eq!(&after, screen.frame(), "{cols} columns");
     }
 }
@@ -2807,7 +3004,7 @@ fn a_command_leads_from_the_prompt_to_the_closed_sessions() {
             |effect: &Effect| matches!(effect, Effect::Ask(_, HomeRequest::FindClosed { .. }));
         assert!(asked.iter().any(closed), "{cols}: {asked:?}");
         assert_eq!((screen.focus, draft(&screen)), (Which::Sessions, "".into()));
-        assert!(text(&mut screen).contains("closed"), "{cols}");
+        assert!(text(&mut screen).contains("Closed"), "{cols}");
         for ms in [4_000, 5_000] {
             press(&mut screen, Code::Esc, ms);
         }
@@ -3885,7 +4082,7 @@ fn f4_opens_settings_and_r_reviews_setup_from_the_keyboard() {
         press(&mut screen, Code::End, 3_000);
         let shown = text(&mut screen);
         assert!(
-            shown.contains("Muse Glimmer hints") && shown.contains("Keep these"),
+            shown.contains("Local question hints") && shown.contains("Keep these"),
             "{cols}\n{shown}"
         );
         assert!(press(&mut screen, Code::Esc, 4_000).is_empty());
@@ -4193,4 +4390,275 @@ fn a_short_team_picker_shows_defaults_before_anybody_chooses_a_client() {
         assert_eq!(draft(&screen), "Check the build");
         assert!(!text(&mut screen).contains("Pinned"));
     }
+}
+
+// [settings.first-run] [screen.widths] [screen.foot]
+#[test]
+fn local_models_opens_from_settings_selects_model_and_preserves_prompt_draft() {
+    use crate::first_run::{LocalModelInfo, LocalState, OllamaStatus};
+    use vapor_proto::settings::LocalChoice;
+
+    let gib = 1024 * 1024 * 1024_u64;
+    let state = LocalState {
+        status: OllamaStatus::Running,
+        ram_bytes: Some(36 * gib),
+        free_disk_bytes: Some(120 * gib),
+        installed: vec![LocalModelInfo {
+            id: "qwen3.5:9b".into(),
+            size_bytes: 6_550_825_550,
+            loaded: false,
+        }],
+        can_brew: true,
+        brew_installed: true,
+    };
+
+    for cols in [40, 54, 80, 120] {
+        let mut parts = parts();
+        parts[Which::Setup as usize] =
+            Box::new(FirstRun::showing_local(computer(true), state.clone()));
+        let mut screen = Screen::new(parts, None, None);
+        screen.clock(sample::NOW, 3_600);
+        screen.resize(cols, 28);
+        screen.daemon(all(sample::quiet()), 0);
+        screen.frame();
+        screen.shown(0);
+
+        screen.input(Input::Paste("Keep my draft".into()), 1_000);
+        screen.frame();
+        screen.shown(1_000);
+
+        assert!(press(&mut screen, Code::F4, 2_000).is_empty());
+        assert_eq!(screen.focus, Which::Usage);
+        let settings_text = text(&mut screen);
+        assert!(
+            settings_text.contains("Local models"),
+            "{cols}\n{settings_text}"
+        );
+
+        assert!(press(&mut screen, Code::Char('l'), 3_000).is_empty());
+        assert_eq!(screen.focus, Which::Setup);
+        assert!(screen.starting());
+        let shown = text(&mut screen);
+        assert!(shown.contains("LOCAL MODELS"), "{cols}\n{shown}");
+        assert!(shown.contains("qwen3.5:9b"), "{cols}\n{shown}");
+        assert!(shown.contains("muse-glimmer-1.5:30b"), "{cols}\n{shown}");
+
+        // Narrow 30-column resize renders without overflowing or losing the heading.
+        screen.resize(30, 28);
+        let narrow = text(&mut screen);
+        assert!(narrow.contains("LOCAL MODELS"), "30\n{narrow}");
+        assert!(narrow.contains("qwen3.5:9b"), "30\n{narrow}");
+        screen.resize(cols, 28);
+        screen.frame();
+        screen.shown(3_100);
+
+        // Pressing Enter on the first installed model emits LocalChoice::Use.
+        let effects = press(&mut screen, Code::Enter, 4_000);
+        let number = match effects.as_slice() {
+            [
+                Effect::Ask(
+                    number,
+                    HomeRequest::Set {
+                        to,
+                        quality: None,
+                        local_model: Some(LocalChoice::Use(model)),
+                        confirm: false,
+                    },
+                ),
+            ] if to.is_empty() && model == "qwen3.5:9b" => *number,
+            other => panic!("unexpected effects at {cols}: {other:?}"),
+        };
+        screen.daemon(FromDaemon::Reply(number, HomeReply::Done), 4_100);
+        assert_eq!(screen.focus, Which::Setup);
+        assert!(screen.starting());
+        let after = text(&mut screen);
+        assert!(
+            after.contains("Active local model:") && after.contains("(idle)"),
+            "{cols}\n{after}"
+        );
+        assert!(after.contains("Warm up now"), "{cols}\n{after}");
+
+        // Esc closes Local models and returns to the prompt with the draft intact.
+        assert!(press(&mut screen, Code::Esc, 5_000).is_empty());
+        assert_eq!(screen.focus, Which::Prompt);
+        assert!(!screen.starting());
+        assert_eq!(draft(&screen), "Keep my draft");
+    }
+}
+
+// [settings.first-run] [screen.widths]
+#[test]
+fn local_models_mid_pull_esc_preserves_draft_and_defaults_auto_enter_when_enabled() {
+    use crate::first_run::{Computer, LocalState, OllamaStatus, Program, PullProgress};
+    use std::sync::{Arc, Mutex, mpsc::channel};
+    use std::time::Duration;
+    use vapor_proto::settings::Setting;
+
+    #[derive(Debug)]
+    struct PullStub {
+        here: Here,
+        state: LocalState,
+        gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+
+    impl Computer for PullStub {
+        fn look(&self, report: &mut dyn FnMut(Here) -> bool) {
+            let _ = report(self.here.clone());
+        }
+        fn add(&self, _clients: &[Client]) -> Result<(), String> {
+            Ok(())
+        }
+        fn sign_in(&self, _client: Client) -> Result<(), String> {
+            Ok(())
+        }
+        fn show_page(&self, _program: Program) -> Result<(), String> {
+            Ok(())
+        }
+        fn lacks_key(&self) -> bool {
+            false
+        }
+        fn add_key(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn probe_local(&self) -> LocalState {
+            self.state.clone()
+        }
+        fn pull_ollama(
+            &self,
+            _model: &str,
+            cancel: &std::sync::atomic::AtomicBool,
+            on_progress: &mut dyn FnMut(PullProgress) -> bool,
+        ) -> Result<(), String> {
+            if !on_progress(PullProgress {
+                status: "pulling layer".into(),
+                completed: 9_617_282_382,
+                total: 19_234_564_765,
+            }) {
+                return Err("Download cancelled.".into());
+            }
+            if let Some(rx) = self.gate.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(10));
+            }
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err("Download cancelled.".into());
+            }
+            if !on_progress(PullProgress {
+                status: "pulling layer".into(),
+                completed: 14_000_000_000,
+                total: 19_234_564_765,
+            }) {
+                return Err("Download cancelled.".into());
+            }
+            Ok(())
+        }
+    }
+
+    let gib = 1024 * 1024 * 1024_u64;
+    let (release_pull, pull_gate) = channel();
+    let stub = Arc::new(PullStub {
+        here: computer(true),
+        state: LocalState {
+            status: OllamaStatus::Running,
+            ram_bytes: Some(36 * gib),
+            free_disk_bytes: Some(120 * gib),
+            installed: Vec::new(),
+            can_brew: true,
+            brew_installed: true,
+        },
+        gate: Mutex::new(Some(pull_gate)),
+    });
+    let (wake_tx, wake_rx) = channel();
+    let part = FirstRun::new(stub, move || {
+        let _ = wake_tx.send(());
+    });
+    let patience = Duration::from_secs(10);
+    wake_rx.recv_timeout(patience).unwrap();
+    wake_rx.recv_timeout(patience).unwrap();
+
+    let mut parts = parts();
+    parts[Which::Setup as usize] = Box::new(part);
+    let mut screen = Screen::new(parts, None, None);
+    screen.clock(sample::NOW, 3_600);
+    screen.resize(80, 28);
+    screen.daemon(all(sample::quiet()), 0);
+    screen.frame();
+    screen.shown(0);
+
+    screen.input(Input::Paste("Draft stays safe".into()), 1_000);
+    screen.frame();
+    screen.shown(1_000);
+
+    assert!(press(&mut screen, Code::F4, 2_000).is_empty());
+    assert!(press(&mut screen, Code::Char('l'), 3_000).is_empty());
+    wake_rx.recv_timeout(patience).unwrap();
+    screen.learned(3_100);
+    screen.frame();
+    screen.shown(3_100);
+
+    // Start pulling the first curated model.
+    assert!(press(&mut screen, Code::Enter, 4_000).is_empty());
+    wake_rx.recv_timeout(patience).unwrap();
+    screen.learned(4_100);
+    screen.frame();
+    screen.shown(4_100);
+    assert!(screen.is_busy());
+    let during = text(&mut screen);
+    assert!(
+        during.contains("Downloading muse-glimmer-1.5:30b") && during.contains("Cancel pull"),
+        "{during}"
+    );
+
+    // Mid-pull Esc cancels cleanly without leaving Local models or dropping the prompt draft.
+    assert!(press(&mut screen, Code::Esc, 5_000).is_empty());
+    assert_eq!(screen.focus, Which::Setup);
+    assert_eq!(draft(&screen), "Draft stays safe");
+    release_pull.send(()).unwrap();
+    wake_rx.recv_timeout(patience).unwrap();
+    screen.learned(5_100);
+    screen.frame();
+    screen.shown(5_100);
+    assert!(!screen.is_busy());
+    assert!(text(&mut screen).contains("Download cancelled."));
+
+    // Next Esc returns to the prompt with the draft untouched.
+    assert!(press(&mut screen, Code::Esc, 6_000).is_empty());
+    assert_eq!(screen.focus, Which::Prompt);
+    assert!(!screen.starting());
+    assert_eq!(draft(&screen), "Draft stays safe");
+
+    // First-run Keep these auto-enters Local models when Local question hints is enabled
+    // without a saved local_model.
+    let mut defaults_screen = opened(sample::defaults(), true, 80, 32);
+    defaults_screen.frame();
+    defaults_screen.shown(0);
+    assert_eq!(defaults_screen.focus, Which::Setup);
+    press(&mut defaults_screen, Code::Up, 1_000);
+    press(&mut defaults_screen, Code::Up, 1_500);
+    press(&mut defaults_screen, Code::Char(' '), 2_000);
+    assert!(
+        text(&mut defaults_screen).contains("[✓] Local question hints"),
+        "{}",
+        text(&mut defaults_screen)
+    );
+    press(&mut defaults_screen, Code::End, 2_500);
+    let effects = press(&mut defaults_screen, Code::Enter, 3_500);
+    let number = match effects.as_slice() {
+        [
+            Effect::Ask(
+                number,
+                HomeRequest::Set {
+                    to, confirm: true, ..
+                },
+            ),
+        ] if to.get(&Setting::QuestionHints) == Some(&true) => *number,
+        other => panic!("unexpected defaults effects: {other:?}"),
+    };
+    defaults_screen.daemon(FromDaemon::Reply(number, HomeReply::Done), 3_600);
+    assert_eq!(defaults_screen.focus, Which::Setup);
+    assert!(defaults_screen.starting());
+    assert!(
+        text(&mut defaults_screen).contains("LOCAL MODELS"),
+        "{}",
+        text(&mut defaults_screen)
+    );
 }

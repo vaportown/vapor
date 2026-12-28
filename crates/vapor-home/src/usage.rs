@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! What is left of every login, in the order in which Vapor uses them.
 //!
@@ -16,6 +16,7 @@
 mod head;
 mod rows;
 
+use crate::controls::{ChoiceRows, pill_rows};
 use crate::curve;
 use crate::fit::{self, Token};
 use crate::forecast::{self, Lasts, until, when};
@@ -475,7 +476,9 @@ fn shares(login: &Login, room: usize, cx: &Cx) -> Vec<Line> {
         None => {
             let says = Line::new("", vec![arrow, Piece::new(Tone::Dim, short)]);
             let thumbs = cx.narrow() && cx.room.is_none();
-            [vec![says], in_rows(vec![pill], room, thumbs)].concat()
+            let mut lines = vec![says];
+            lines.extend(pill_rows(vec![pill], room + 2, thumbs));
+            lines
         }
     }
 }
@@ -721,9 +724,14 @@ fn menu(login: &Login, now: Secs) -> Vec<Act> {
         ),
         (true, Act::Show(Step::Remove(None))),
     ];
-    let rest = rest.into_iter().filter(|(may, act)| *may && *act != first);
-    let rest: Vec<_> = rest.map(|(_, act)| act).collect();
-    [vec![first], rest].concat()
+    let mut menu = Vec::with_capacity(1 + rest.len());
+    menu.push(first);
+    for (may, act) in rest {
+        if may && act != menu[0] {
+            menu.push(act);
+        }
+    }
+    menu
 }
 
 /// The next 9am on the wall that is at least an hour away.
@@ -732,24 +740,6 @@ fn morning(now: Secs, utc_offset: i32) -> Secs {
     let from = now.cast_signed() + hours(1);
     let nine = hours(9) - i64::from(utc_offset);
     (from + (nine - from).rem_euclid(hours(24))).cast_unsigned()
-}
-
-/// Pills beside each other, in as many rows as they need. The space before the first word and
-/// the one after the last stand in the margins. A thumb needs an empty row above each.
-fn in_rows(pills: Vec<Piece>, width: usize, thumbs: bool) -> Vec<Line> {
-    let mut rows: Vec<(usize, Line)> = Vec::new();
-    for pill in pills {
-        let wide = pill.width();
-        match rows.last_mut() {
-            Some((used, line)) if *used + wide <= width => {
-                line.left.extend([Piece::new(Tone::Text, "  "), pill]);
-                *used += 2 + wide;
-            }
-            _ => rows.push((wide, Line::new("", vec![pill]))),
-        }
-    }
-    let above = |line| [thumbs.then(Line::blank), Some(line)].into_iter().flatten();
-    rows.into_iter().flat_map(|(_, line)| above(line)).collect()
 }
 
 /// The text in rows that end at a comma, so a number stays beside what it says. Where that
@@ -1237,6 +1227,31 @@ impl Usage {
         acts.iter().enumerate().map(pill).collect()
     }
 
+    fn menu_indent(cx: &Cx) -> u16 {
+        let width = if cx.width >= WIDE { TABLE } else { cx.width };
+        let indent = rows::indent(width);
+        if cx.narrow() { indent.min(2) } else { indent }
+    }
+
+    fn button_rows(&self, acts: &[Act], login: Option<&str>, cx: &Cx) -> Vec<Line> {
+        let (tone, width, thumbs) = if login.is_some() {
+            (
+                Tone::Text,
+                cx.width.saturating_sub(Self::menu_indent(cx)),
+                cx.narrow(),
+            )
+        } else {
+            let thumbs = cx.narrow() && (self.whole || cx.room.is_none());
+            (Tone::Dim, cx.width, thumbs)
+        };
+        // The first and last spaces stand in the margins.
+        pill_rows(
+            self.buttons(acts, login, tone, cx),
+            usize::from(width) + 2,
+            thumbs,
+        )
+    }
+
     /// What the highlighted login shows under its row.
     fn under(&self, login: &Login, width: u16, home: &Home, cx: &Cx) -> Vec<Line> {
         let Some(step) = &self.step else {
@@ -1254,8 +1269,7 @@ impl Usage {
             lines.extend(words(Tone::Text, &question(step, login, home), room));
         }
         let id = Some(login.id.as_str());
-        let pills = self.buttons(&self.pills(home, cx), id, Tone::Text, cx);
-        lines.extend(in_rows(pills, room, cx.narrow()));
+        lines.extend(self.button_rows(&self.pills(home, cx), id, cx));
         for line in &mut lines {
             line.asks = !menu;
         }
@@ -1323,8 +1337,7 @@ impl Usage {
             if !unfolds {
                 under(shares(login, cells + 2, cx), indent);
             } else {
-                // On a phone, the words need these cells.
-                let indent = if cx.narrow() { indent.min(2) } else { indent };
+                let indent = Self::menu_indent(cx);
                 let width = cx.width.saturating_sub(indent);
                 under(self.under(login, width, home, cx), indent);
             }
@@ -1345,9 +1358,7 @@ impl Usage {
 
     /// The row that adds a login and opens the settings.
     fn last_rows(&self, home: &Home, cx: &Cx) -> Vec<Line> {
-        let pills = self.buttons(&self.last(home), None, Tone::Dim, cx);
-        let thumbs = cx.narrow() && (self.whole || cx.room.is_none());
-        let mut lines = in_rows(pills, cx.width.into(), thumbs);
+        let mut lines = self.button_rows(&self.last(home), None, cx);
         for line in &mut lines {
             line.key = "last".into();
         }
@@ -1387,15 +1398,27 @@ impl Usage {
         if let Some(at) = rows.at.get(self.item(&list.items)) {
             rows.lines[*at].marked = cx.focused;
         }
-        let review = Piece::tap(Tone::Title, "R  Review setup", settings::REVIEW);
+        let (review_label, local_label) = if cx.width < 34 {
+            ("R Setup", "L Local")
+        } else {
+            ("R  Review setup", "L  Local models")
+        };
+        let review = Piece::tap(Tone::Title, review_label, settings::REVIEW);
+        let gap = Piece::new(Tone::Dim, "   ");
+        let local = Piece::tap(Tone::Title, local_label, settings::LOCAL_MODELS);
         rows.lines
-            .insert(0, Line::new(settings::REVIEW, vec![review]));
+            .insert(0, Line::new(settings::REVIEW, vec![review, gap, local]));
         rows.lines
     }
 
     fn review(&mut self) -> Did {
         self.leave_settings();
         Did::And(Then::Tap(Which::Setup, Tap(settings::REVIEW.into())))
+    }
+
+    fn local_models(&mut self) -> Did {
+        self.leave_settings();
+        Did::And(Then::Tap(Which::Setup, Tap(settings::LOCAL_MODELS.into())))
     }
 
     /// Asks for the other value of a switch, or for this quality. The row shows it when the
@@ -1415,6 +1438,7 @@ impl Usage {
         let at = self.item(&items);
         let to = match code {
             Code::Char('r' | 'R') => return self.review(),
+            Code::Char('l' | 'L') => return self.local_models(),
             Code::Enter | Code::Char(' ') => {
                 return items.get(at).map_or(Did::Done, |item| self.turn(item));
             }
@@ -1699,6 +1723,17 @@ impl Part for Usage {
         let last = self.shown(home, cx).0.len();
         let pills = self.pills(home, cx);
         let on = self.on(&pills);
+        if !key.shift && matches!(key.code, Code::Up | Code::Down) && pills.len() > 1 {
+            let id = match &self.at {
+                Row::Login(id) => Some(id.as_str()),
+                Row::Last => None,
+            };
+            let lines = self.button_rows(&pills, id, cx);
+            if let Some(next) = ChoiceRows::new(&lines).step(key.code) {
+                self.on = pills.get(next).cloned();
+                return Did::Done;
+            }
+        }
         // A question goes back to the pill that asked it.
         let asks = !matches!(self.step, None | Some(Step::Menu | Step::Add));
         match key.code {
@@ -1751,6 +1786,9 @@ impl Part for Usage {
                 return self.carry_out(Act::Show(Step::Settings), home, cx);
             }
             settings::REVIEW if self.step == Some(Step::Settings) => return self.review(),
+            settings::LOCAL_MODELS if self.step == Some(Step::Settings) => {
+                return self.local_models();
+            }
             "close" if self.step == Some(Step::Settings) => self.leave_settings(),
             "close" => self.close(),
             "separate" => {

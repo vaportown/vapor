@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Copyright 2026 XTE Industries LLC
-# SPDX-License-Identifier: FSL-1.1-MIT
+# SPDX-License-Identifier: MIT
 
 """Replay setup and local inference with synthetic data. Allow only loopback in the test environment.
 
@@ -83,6 +83,7 @@ def interact(command, env, home, width, steps, status, *, restore=False, read_af
             visible = re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", frame).lower()
             if steps and steps[0][0] == b"fixture-result":
                 require(b"model unavailable" not in visible, "OpenCode started with an unavailable model")
+                require(b"start in this folder" not in visible, "The reviewed start asked again")
             if steps and steps[0][0] == b"ollama ps":
                 require(b"private fixture detail" not in visible, "Displayed a raw Ollama error")
                 require(b"ollama did not complete" not in visible, "Missing context recovery")
@@ -361,13 +362,16 @@ def replay(vapor, opencode, home, unit):
              width=width, restore=True)
     if unit:
         # The fixture offers one model. Decline the pin and the first selection,
-        # open checkout twice, then approve one request and inspect its receipt.
+        # open checkout twice, then start by hand and from the Vapor prompt.
         for width in (60, 120):
             root = Path(home, f"paid-{width}")
+            project = Path(home, f"project-{width}")
+            project.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=project, env=env, check=True)
             paid = dict(env, VAPOR_TEST_OPENCODE_ROOT=str(root))
             args = [str(unit), "--ignored", "--quiet", "--nocapture", "--exact",
                     "command::opencode::broker::tests::standalone_openrouter"]
-            interact(args, paid, home, width, [
+            interact(args, paid, project, width, [
                 (b"vapor opencode --model", b""), (b"mistralai/mistral-5-flash", b""),
                 (b"edits, commands, and web access", b""), (b"24 model steps", b""),
                 (b"start in this folder", b"\r"),
@@ -381,9 +385,11 @@ def replay(vapor, opencode, home, unit):
                 (b"starting opencode with openrouter/", b""),
                 (b"build", b"show folder"), (b"folder", b"\r"),
                 (b"fixture-result", b"\x03\x03"),
+                (b"starting opencode with openrouter/mistralai/mistral-5-flash", b""),
+                (b"fixture-result", b"\x03\x03"),
             ], 0)
             receipt = json.loads((root / "allowance.json").read_bytes())
-            require(receipt["pending"] is None and receipt["spent"] == 3_000_000 and
+            require(receipt["pending"] is None and receipt["spent"] == 6_000_000 and
                     receipt["limit"] == 1_000_000_000 and
                     receipt["last"]["model"] == "mistralai/mistral-5-flash",
                     "Wrong model or receipt")
@@ -409,6 +415,8 @@ def replay(vapor, opencode, home, unit):
             require(not local.models and path.read_bytes() == snapshot,
                     "Local selection sent a prompt or changed a paid hold")
             local.paths.clear()
+            # Vapor names the provider during startup. Wait for OpenCode's
+            # Build agent and provider together before typing in the editor.
             for width in (60, 120):
                 play([(b"choose a source", b"l\r"), (b"ollama \xc2\xb7 fixture/one", b""),
                       (b"start in this folder", b"\r")], width=width)

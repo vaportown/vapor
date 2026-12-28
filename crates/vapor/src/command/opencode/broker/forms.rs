@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Own the same private stdio lease as OpenCode's standalone launcher.
 //! The TUI and this reader connect to that one server. No server discovery,
@@ -564,6 +564,7 @@ impl Endpoint {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     // [prompt.choice]
     #[tokio::test(start_paused = true)]
     async fn the_first_prompt_waits_for_the_selected_provider_and_model() {

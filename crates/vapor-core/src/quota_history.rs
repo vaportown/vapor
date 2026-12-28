@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Usage resets and limits as a harness's quota history: which change between two
 //! usage readings counts as a window starting over, and the totals the history adds

@@ -1,7 +1,8 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 use super::*;
+use crate::layout::{Scroll, Stack};
 use crate::sample::{NOW, busy, evening};
 use proptest::prelude::*;
 use vapor_proto::home::Uses;
@@ -1317,6 +1318,59 @@ fn an_open_login_says_everything_about_it() {
     assert!(under.iter().all(|line| line.text().contains("again")));
 }
 
+// [screen.fast] [usage.actions]
+#[test]
+fn wrapped_choices_keep_the_login_highlight_on_redraw() {
+    let (mut part, home, pane) = (Usage::default(), one(|_| {}), cx(30));
+    part.enter(From::Above, &home, &pane);
+    press(&mut part, &home, &pane, &[Code::Enter]);
+    let stack = Stack {
+        parts: vec![(Which::Usage, part.lines(&home, &pane))],
+        open: true,
+        ..Stack::default()
+    };
+    for rows in 1..=16 {
+        for offset in [0, 1, 7] {
+            let mut scroll = Scroll {
+                offset,
+                ..Scroll::default()
+            };
+            let first = stack.clone().place(33, rows, &mut scroll);
+            assert_eq!(
+                first,
+                stack.clone().place(33, rows, &mut scroll),
+                "33x{rows} at offset {offset}"
+            );
+        }
+    }
+}
+
+// [screen.rows] [usage.actions]
+#[test]
+fn wrapped_choices_follow_the_login_menu_and_the_add_buttons() {
+    let (mut part, home, pane) = (Usage::default(), one(|_| {}), cx(30));
+    part.enter(From::Above, &home, &pane);
+    press(&mut part, &home, &pane, &[Code::Enter, Code::Enter]);
+    let mut key = |code| press(&mut part, &home, &pane, &[code]);
+    assert_eq!(key(Code::Down), Did::Done);
+    assert_eq!(key(Code::Up), Did::Done);
+    assert_eq!(
+        pills(&part, &home, &pane).first().map(String::as_str),
+        Some(">For an hour")
+    );
+    part.close();
+    part.enter(From::Below, &home, &pane);
+    press(&mut part, &home, &pane, &[Code::Enter]);
+    // At 30 cells the three names fit on one row. At 28 the last wraps.
+    assert_eq!(press(&mut part, &home, &pane, &[Code::Down]), Did::Pass);
+    let pane = cx(28);
+    assert_eq!(press(&mut part, &home, &pane, &[Code::Down]), Did::Done);
+    assert_eq!(part.on, Some(Act::Add(Client::Antigravity)));
+    assert_eq!(press(&mut part, &home, &pane, &[Code::Down]), Did::Pass);
+    assert_eq!(press(&mut part, &home, &pane, &[Code::Up]), Did::Done);
+    assert_eq!(part.on, Some(Act::Add(Client::Claude)));
+}
+
 #[test]
 fn a_hold_lasts_an_hour_until_the_morning_or_until_someone_ends_it() {
     let (mut part, home, pane) = (Usage::default(), one(|_| {}), cx(76));
@@ -1695,6 +1749,7 @@ fn set(setting: Setting, on: bool) -> HomeRequest {
     HomeRequest::Set {
         to: [(setting, on)].into(),
         quality: None,
+        local_model: None,
         confirm: false,
     }
 }
@@ -1708,7 +1763,7 @@ fn the_settings_take_the_place_of_the_logins() {
     // In a pane of 24 rows, each has one, and two sentences that nobody may miss.
     assert_eq!(
         text(&part.lines(&home, &alone)),
-        " R  Review setup
+        " R  Review setup   L  Local models
  Model quality for new sessions
 >(•) Best   Opus max, Astra persistent, Neon xhigh.
  ( ) Balanced  Opus, Astra, and Neon at medium.
@@ -1723,11 +1778,13 @@ fn the_settings_take_the_place_of_the_logins() {
    [✓] Also switch to another client
  [✓] Focus Needs you when idle
  [✓] Run Vapor Shepherd
- [ ] Muse Glimmer hints
+ [ ] Local question hints
      Send question lines to local Ollama.
  [✓] Summarize sessions
      Session text goes to Claude, Codex, or
      Antigravity, at most 20 cents a day.
+   [ ] Local session summaries
+       Write summaries in local Ollama.
  [✓] Renew sign-ins"
     );
     // The heading says how they work, and the last row what the highlighted one does.
@@ -1751,7 +1808,7 @@ fn the_settings_take_the_place_of_the_logins() {
         "Free ones only, never paid ones.  ↵ off"
     );
     // With more rows, the list has that sentence itself, and the last row goes on from there.
-    let more = Cx { rows: 29, ..alone };
+    let more = Cx { rows: 31, ..alone };
     assert!(text(&part.lines(&home, &more)).contains("\n     Free ones only, never paid ones.\n"));
     let then = "Claimed at a limit, or before they expire.  ↵ off";
     assert_eq!(foot(&part, &more), then);
@@ -1860,6 +1917,7 @@ fn a_change_is_sent_at_once_and_shows_when_the_daemon_has_it() {
     let quality = |quality| HomeRequest::Set {
         to: Default::default(),
         quality: Some(quality),
+        local_model: None,
         confirm: false,
     };
     for code in [Code::Enter, Code::Char(' ')] {
@@ -1927,11 +1985,11 @@ fn the_highlight_stays_in_the_settings_and_with_its_item() {
     // An arrow too many doesn't leave them.
     assert_eq!(press(&mut part, &home, &pane, &[Code::Up]), Did::Done);
     assert_eq!(at(&part, &home), first);
-    assert_eq!(press(&mut part, &home, &pane, &[Code::Down; 11]), Did::Done);
+    assert_eq!(press(&mut part, &home, &pane, &[Code::Down; 13]), Did::Done);
     assert_eq!(at(&part, &home), last);
     press(&mut part, &home, &pane, &[Code::Home]);
     assert_eq!(at(&part, &home), first);
-    press(&mut part, &home, &pane, &[Code::End, Code::Up]);
+    press(&mut part, &home, &pane, &[Code::End, Code::Up, Code::Up]);
     assert_eq!(at(&part, &home), "> [✓] Summarize sessions");
     // Letters are for the prompt.
     let letter = press(&mut part, &home, &pane, &[Code::Char('x')]);
@@ -1966,7 +2024,7 @@ fn the_settings_close_only_when_there_is_nothing_to_set() {
         &[Code::Left, Code::Right, Code::Enter],
     );
     let shown = listed(&part, &home);
-    assert_eq!(shown.len(), 12);
+    assert_eq!(shown.len(), 13);
     part.reply_to(&add, HomeReply::Done, &home, &pane);
     assert_eq!(listed(&part, &home), shown);
 
@@ -1997,7 +2055,7 @@ fn settings_have_space_between_them_for_a_thumb_or_where_there_is_room() {
         (lines.len(), blank)
     };
     // One after the quality, one under the words above the switches, and one between them.
-    let (all, close, short) = ((39, 11), (29, 1), (21, 1));
+    let (all, close, short) = ((42, 12), (31, 1), (23, 1));
     let alone = |rows, width| Cx {
         rows,
         room: None,
@@ -2006,19 +2064,64 @@ fn settings_have_space_between_them_for_a_thumb_or_where_there_is_room() {
     let low = |rows| alone(rows, 48);
     for (pane, shown) in [
         (low(60), all),
-        (low(39), all),
-        (low(38), close),
-        (low(29), close),
-        (low(28), short),
+        (low(42), all),
+        (low(41), close),
+        (low(31), close),
+        (low(30), short),
         // Beside other parts, all of the sentences show. The others give way first.
-        (tall(48, 39), all),
-        (tall(48, 38), close),
+        (tall(48, 42), all),
+        (tall(48, 41), close),
         (tall(48, 5), close),
     ] {
         assert_eq!(rows(&pane), shown, "{pane:?}");
     }
     // On a phone, each quality has space above it, too.
-    assert_eq!(rows(&alone(20, 37)).1, 13);
+    assert_eq!(rows(&alone(20, 37)).1, 14);
+}
+
+#[test]
+fn local_models_shortcut_and_tap_open_setup_and_fit_all_widths() {
+    let home = busy();
+    let expected = Did::And(Then::Tap(Which::Setup, Tap(settings::LOCAL_MODELS.into())));
+    for key in [Code::Char('l'), Code::Char('L')] {
+        let pane = cx(50);
+        let mut part = settings(&home, &pane);
+        assert_eq!(press(&mut part, &home, &pane, &[key]), expected);
+        assert!(!part.open());
+    }
+    {
+        let pane = cx(50);
+        let mut part = settings(&home, &pane);
+        let tap = Tap(settings::LOCAL_MODELS.into());
+        assert_eq!(part.tap(&tap, &home, &pane), expected);
+        assert!(!part.open());
+    }
+    for width in [27, 30, 37, 40, 50, 54, 76, 80, 120] {
+        let pane = Cx {
+            room: None,
+            ..cx(width)
+        };
+        let mut part = Usage::default();
+        part.tap(&Tap(crate::controls::SETTINGS.into()), &home, &pane);
+        assert!(part.open());
+        let top = &part.lines(&home, &pane)[0];
+        let cells: usize = top.left.iter().map(Piece::width).sum();
+        assert!(cells <= usize::from(width), "{width}: {}", top.text());
+        if width < 34 {
+            assert_eq!(top.text(), "R Setup   L Local");
+        } else {
+            assert_eq!(top.text(), "R  Review setup   L  Local models");
+        }
+        let taps: Vec<_> = top
+            .left
+            .iter()
+            .filter_map(|piece| match piece {
+                Piece::Text { tap, .. } => tap.as_ref().map(|t| t.0.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(taps, [settings::REVIEW, settings::LOCAL_MODELS]);
+    }
 }
 
 #[test]

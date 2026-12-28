@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! One mission, played forward by hand.
 
@@ -2970,3 +2970,6 @@ fn old_workers_leave_the_record() {
     assert_eq!(bed.manager.workers.len(), REMEMBERED);
     assert_eq!(bed.manager.hired, 20);
 }
+
+#[path = "missions/watch_tests.rs"]
+mod watch_tests;

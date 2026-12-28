@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! [sessions.open] OpenCode 2.6.4 writes a request on its message, but the
 //! answer lives in separate parts. A cancelled stream can have text too.

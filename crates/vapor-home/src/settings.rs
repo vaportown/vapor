@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! The list of what Vapor does by itself. The first run shows the part of it that a careful
 //! person may not want, and Settings under the logins shows all of it.
@@ -20,6 +20,7 @@ use vapor_proto::home::{Home, HomeRequest};
 use vapor_proto::settings::{Quality, QualityRow, Setting, Settings};
 
 pub const REVIEW: &str = "review-setup";
+pub const LOCAL_MODELS: &str = "local-models";
 
 /// All of them. What belongs to another one stands under it.
 pub const ALL: [Setting; Setting::ALL.len()] = [
@@ -32,6 +33,7 @@ pub const ALL: [Setting; Setting::ALL.len()] = [
     Setting::Shepherd,
     Setting::QuestionHints,
     Setting::SummarizeSessions,
+    Setting::LocalSummaries,
     Setting::RenewSignIns,
 ];
 
@@ -143,6 +145,7 @@ impl Chosen {
         HomeRequest::Set {
             to,
             quality,
+            local_model: None,
             confirm,
         }
     }
@@ -314,7 +317,10 @@ impl List {
         items.extend(which.iter().filter_map(|&setting| {
             let row = settings.row(setting)?;
             let on_now = on(setting)?;
-            let idle = setting == Setting::OtherClients && on(Setting::SwitchLogins) == Some(false);
+            let idle = (setting == Setting::OtherClients
+                && on(Setting::SwitchLogins) == Some(false))
+                || (setting == Setting::LocalSummaries
+                    && on(Setting::SummarizeSessions) == Some(false));
             let (says, more) = match setting {
                 _ if idle => (IDLE, ""),
                 // Whoever presses Enter at once has to know where that ends.
@@ -337,15 +343,24 @@ impl List {
                     };
                     (says, more)
                 }
+                Setting::QuestionHints => (
+                    "Send question lines to local Ollama.",
+                    "Uses Muse Glimmer 1.5 or your local model.",
+                ),
                 Setting::SummarizeSessions => {
                     (Setting::SummarizeWithClaudeCodexAntigravity.says(), PURPOSE)
                 }
+                Setting::LocalSummaries => (
+                    "Write summaries in local Ollama.",
+                    "Uses your local model at zero plan cost.",
+                ),
                 setting => halves(setting.says()),
             };
             // The first run asks for a yes to the sentence, so nothing takes its place there.
             // A reply can beat the feed. The old readers no longer describe the switch then.
             let note = row.note.as_deref().filter(|_| {
-                settings.confirmed
+                !idle
+                    && settings.confirmed
                     && (setting != Setting::SummarizeSessions
                         || row.on && !chosen.to.contains_key(&setting))
             });
@@ -359,7 +374,12 @@ impl List {
                 more: if row.fixed.is_some() { FIXED } else { more }.into(),
                 must: told.is_some()
                     || approve
-                    || matches!(setting, Setting::SummarizeSessions | Setting::QuestionHints),
+                    || matches!(
+                        setting,
+                        Setting::SummarizeSessions
+                            | Setting::LocalSummaries
+                            | Setting::QuestionHints
+                    ),
                 loud: told.is_none() && approve && on_now,
                 idle,
             })
@@ -507,7 +527,7 @@ impl Item {
 
     const fn indent(&self) -> usize {
         match self.what {
-            What::Switch(Setting::OtherClients) => 2,
+            What::Switch(Setting::OtherClients | Setting::LocalSummaries) => 2,
             _ => 0,
         }
     }
@@ -548,7 +568,9 @@ impl Item {
         let more = !self.fixed
             && matches!(
                 self.what,
-                What::Switch(Setting::SummarizeSessions | Setting::QuestionHints)
+                What::Switch(
+                    Setting::SummarizeSessions | Setting::LocalSummaries | Setting::QuestionHints
+                )
             );
         let says = match look {
             Look::Short if !self.must => String::new(),
@@ -584,11 +606,15 @@ impl Item {
         let mut lines = rows_of(key, (self.indent(), name), says, beside, under);
         for line in &mut lines {
             line.tap = Some(Tap(key.into()));
-            // Turning summaries on is a yes to their readers and price.
+            // Turning summaries or local model switches on asks for an explicit yes.
             line.asks = !self.on
                 && matches!(
                     self.what,
-                    What::Switch(Setting::SummarizeSessions | Setting::QuestionHints)
+                    What::Switch(
+                        Setting::SummarizeSessions
+                            | Setting::LocalSummaries
+                            | Setting::QuestionHints
+                    )
                 );
         }
         lines

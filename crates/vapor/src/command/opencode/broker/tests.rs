@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 use super::*;
 use hyper::service::service_fn;
@@ -502,6 +502,35 @@ async fn session_with(target: Target, policy: SessionPolicy) -> (Arc<Session>, T
         }),
         listener,
     )
+}
+
+// [prompt.choice] [usage.actions]
+#[test]
+fn a_folder_bound_during_model_startup_blocks_the_prepared_prompt() {
+    use vapor_providers::connections::{Edit, edit};
+
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path();
+    let connection = serde_json::from_value(json!({
+        "id": "work", "source": "codex-api", "model": "team", "payer": "Team",
+        "credential_env": "EXAMPLE_API_KEY"
+    }))
+    .unwrap();
+    edit(home, Edit::Add(connection)).unwrap();
+    check_unbound(home, None, &[]).unwrap();
+    let mut tui = Command::new(home.join("missing-opencode"));
+    tui.arg("--prompt=Check the build");
+    // A folder rule arrives while the server loads the selected model.
+    edit(
+        home,
+        Edit::Bind {
+            id: "work".into(),
+            path: std::env::current_dir().unwrap(),
+        },
+    )
+    .unwrap();
+    let refused = check_unbound(home, None, &[]).unwrap_err();
+    assert_eq!(spawn_tui(home, tui).unwrap_err(), refused);
 }
 
 #[tokio::test]
@@ -1304,6 +1333,190 @@ async fn openrouter_search_reads_the_catalog_without_starting_or_spending() {
     }
 }
 
+// [prompt.choice] The local screen has the same prices and permissions as
+// the pane, and checking them never reserves a request.
+#[tokio::test]
+async fn openrouter_reviews_the_exact_offer_without_spending() {
+    use super::super::{Account, launch};
+    use vapor_home::openrouter::launch::Selection;
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path().join("project");
+    std::fs::create_dir(&folder).unwrap();
+    let selection = Selection {
+        model: MODEL.to_owned().try_into().unwrap(),
+        folder: folder.to_str().unwrap().into(),
+    };
+    let wallet = ledger(root.path());
+    let fixture = Fixture::serve(wallet.clone(), Outcome::Complete).await;
+    let account = Account {
+        wallet: wallet.clone(),
+        router: Router::Fixture(fixture.host),
+    };
+    let login = Login::new(ID, GRANT.as_bytes()).unwrap();
+    let before = wallet.snapshot().unwrap();
+    let offers = launch::Offers::load(&account, &login, true).await.unwrap();
+    let policy = SessionPolicy::default();
+    let quote = offers.quote(&selection, &before, policy).unwrap();
+    assert_eq!(quote.review.model, selection.model);
+    assert_eq!(quote.weekly_left.as_deref(), Some("$1.00"));
+    assert_eq!(
+        quote.review.permissions,
+        vapor_proto::session_approval::PermissionMode::Auto
+    );
+    assert!(quote.strict_zdr && quote.review.continue_turns);
+    assert_eq!(quote.steps, 24);
+    assert_eq!(quote.input_per_million, "$0.1");
+    assert_eq!(quote.output_per_million, "$0.5");
+    let offer = offers.catalog.get(MODEL).unwrap();
+    assert_eq!(quote.hold, offer.maximum.compact());
+    let different = |offers: &launch::Offers, state: &Ledger, policy| {
+        let other = offers.quote(&selection, state, policy).unwrap();
+        assert_ne!(quote.review, other.review);
+    };
+    different(
+        &offers,
+        &before,
+        SessionPolicy {
+            automation: Automation::MANUAL,
+            ..policy
+        },
+    );
+    let mut state = before.clone();
+    state.connection = Some("a".repeat(32));
+    different(&offers, &state, policy);
+    state = before.clone();
+    state.limit = None;
+    different(&offers, &state, policy);
+    let changed = Fixture::serve(wallet.clone(), Outcome::Changed).await;
+    let other = Account {
+        wallet: wallet.clone(),
+        router: Router::Fixture(changed.host),
+    };
+    let updated = launch::Offers::load(&other, &login, true).await.unwrap();
+    different(&updated, &before, policy);
+    let mut changed = launch::Offers::load(&account, &login, true).await.unwrap();
+    for (field, value) in [
+        (
+            "pricing",
+            json!({"prompt":"0.0000002","completion":"0.0000005","discount":0}),
+        ),
+        ("safety_retention", json!(true)),
+    ] {
+        let mut listing = zdr_listing();
+        let last = listing["data"].as_array_mut().unwrap().last_mut().unwrap();
+        last[field] = value;
+        changed.catalog = Catalog::parse(&models())
+            .unwrap()
+            .apply_zdr(&ZdrDirectory::parse(&listing).unwrap(), true);
+        different(&changed, &before, policy);
+    }
+    let mut tight = before.clone();
+    tight.limit = Usd::budget("0.01");
+    assert!(
+        offers
+            .quote(&selection, &tight, policy)
+            .unwrap_err()
+            .contains("allowance")
+    );
+    std::fs::rename(&folder, root.path().join("old")).unwrap();
+    std::fs::create_dir(&folder).unwrap();
+    different(&offers, &before, policy);
+    assert_eq!(wallet.snapshot().unwrap(), before);
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
+}
+
+// [prompt.start] Looking up an old charge and settling an estimate are
+// separate from the next start. A stale answer cannot close a newer hold.
+#[tokio::test]
+async fn openrouter_reconciles_known_receipts_and_requires_each_other_decision() {
+    use super::super::{Account, launch};
+    use vapor_home::openrouter::launch::{Charge, Preview};
+    let root = tempfile::tempdir().unwrap();
+    let wallet = ledger(root.path());
+    let fixture = Fixture::serve(wallet.clone(), Outcome::Complete).await;
+    let account = Account {
+        wallet: wallet.clone(),
+        router: Router::Fixture(fixture.host),
+    };
+    let login = Login::new(ID, GRANT.as_bytes()).unwrap();
+    let amount = Usd::budget("0.10").unwrap();
+    let reserve = || {
+        wallet
+            .update(|state| state.reserve(ID, MODEL, amount, amount, Usd::ZERO, now()?))
+            .unwrap()
+    };
+    let first = reserve();
+    let active = wallet.exclusive().unwrap();
+    assert_eq!(
+        launch::blocker(&account, &login, None).await.unwrap(),
+        Some(Preview::Busy)
+    );
+    drop(active);
+    let missing = || async {
+        let Some(Preview::Resolve {
+            charge: Charge::MissingReceipt { hold, .. },
+            revision,
+        }) = launch::blocker(&account, &login, None).await.unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(hold, "$0.10");
+        revision
+    };
+    let stale = missing().await;
+    assert_eq!(wallet.snapshot().unwrap().spent, Usd::ZERO);
+    wallet
+        .update(|state| {
+            state.hold(first)?.generation = Some("gen-fixture-0".into());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(launch::blocker(&account, &login, None).await.unwrap(), None);
+    let recovered = wallet.snapshot().unwrap().last.unwrap();
+    assert!(!recovered.estimated);
+    assert_eq!(recovered.charge.compact(), "$0.014");
+    let second = reserve();
+    assert!(
+        launch::blocker(&account, &login, Some(stale))
+            .await
+            .is_err()
+    );
+    assert_eq!(wallet.snapshot().unwrap().pending.unwrap().number, second);
+    let current = missing().await;
+    assert_eq!(
+        launch::blocker(&account, &login, Some(current))
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(wallet.snapshot().unwrap().last.unwrap().estimated);
+    let third = reserve();
+    wallet
+        .update(|state| state.settle(third, amount.times(2).unwrap(), false))
+        .unwrap();
+    let Some(Preview::Resolve {
+        charge: Charge::Overrun { .. },
+        revision,
+    }) = launch::blocker(&account, &login, None).await.unwrap()
+    else {
+        panic!()
+    };
+    assert!(wallet.snapshot().unwrap().paused);
+    assert!(
+        launch::blocker(&account, &login, Some(current))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        launch::blocker(&account, &login, Some(revision))
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(!wallet.snapshot().unwrap().paused);
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
+}
+
 #[tokio::test]
 async fn exchange_and_launch_keep_the_upstream_grant_out_of_the_environment() {
     let root = tempfile::tempdir().unwrap();
@@ -1608,6 +1821,57 @@ async fn standalone_openrouter() {
     let final_state = wallet.read().unwrap();
     assert!(final_state.pending.is_none());
     assert_eq!(final_state.spent.precise(), "$0.003000000");
+
+    // [prompt.choice] [prompt.start] Home reviewed the price and folder.
+    // The driver supplies no input to the second pane before its first reply.
+    use super::super::{launch, task};
+    use vapor_home::openrouter::launch::Selection;
+    use vapor_providers::{host_identity, mission_receipts};
+    let login = Login::new(ID, GRANT.as_bytes()).unwrap();
+    let selection = Selection {
+        folder: std::env::current_dir().unwrap().to_str().unwrap().into(),
+        model: MODEL.to_owned().try_into().unwrap(),
+    };
+    let offers = launch::Offers::load(&account, &login, true).await.unwrap();
+    let restricted = json!({"permissions": "off", "retries": false});
+    let (quote, _) =
+        launch::current(&offers, &account, &login, &selection, Some(&restricted)).unwrap();
+    let now = now().unwrap();
+    let home = root.join("fixture-home");
+    std::fs::create_dir(&home).unwrap();
+    let task: vapor_proto::TaskRecord = serde_json::from_value(json!({
+        "id":ID, "prompt":"Show the project folder", "title":"", "provider":"claude",
+        "cwd":selection.folder, "project":"fixture", "rex_session":"", "state":"launching",
+        "host_id":host_identity::load_or_create_host_id(&home).unwrap(),
+        "headline":"", "created_at_secs":now, "updated_at_secs":now,
+        "facets":{"vapor.choice":{"family":"openrouter","release":MODEL}, (vapor_providers::session_options::FACET): restricted}
+    }))
+    .unwrap();
+    mission_receipts::prepare_openrouter(&home, &task, &quote.review).unwrap();
+    let claim = mission_receipts::claim_opencode(&home, ID, Some(ID), std::process::id())
+        .unwrap()
+        .unwrap();
+    let running = launch::start_with(
+        &home,
+        &task,
+        &claim,
+        task::conversation(&task).unwrap(),
+        account,
+        login,
+    )
+    .await
+    .unwrap();
+    // A Home quote authorizes only its reviewed model.
+    assert_eq!(
+        running
+            .session
+            .target
+            .discovery(&Method::GET, "/api/v1/models/user")
+            .unwrap()["data"],
+        json!([{"id": MODEL}])
+    );
+    assert_eq!(super::super::finish(Some(running)).await.unwrap(), 0);
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]

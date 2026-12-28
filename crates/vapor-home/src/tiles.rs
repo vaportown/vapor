@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! What a session did last: in a tile among the others, and in the preview.
 //!
@@ -111,7 +111,7 @@ pub(crate) fn in_group(
     whole(session, rows, height)
 }
 
-/// The age always fits. Keep space for the group in search and time order,
+/// The age always fits. Keep space for a custom group,
 /// and for the project if it leaves at least 16 cells for the title.
 pub(crate) fn label(
     session: &Session,
@@ -562,11 +562,6 @@ fn title(session: &Session, name: Vec<Piece>, home: &Home, cx: &Cx) -> Line {
     Line::new("", left).right(vec![Piece::new(tone, when)])
 }
 
-pub(crate) fn project_name(session: &Session) -> Option<&str> {
-    let name = Path::new(&session.folder).file_name()?.to_str()?.trim();
-    (!name.is_empty() && name != "~").then_some(name)
-}
-
 /// Hash the full name so a resize or a change of parent keeps its color.
 pub(crate) fn project_color(name: &str) -> Tone {
     let hash = name.to_lowercase().bytes().fold(2166136261_u32, |h, byte| {
@@ -590,7 +585,7 @@ fn middle(name: &str, limit: usize) -> String {
 
 /// Activity advances the visible age without moving a row, even in time
 /// order. Don't carry reports across a stop or a new working interval.
-fn reported(session: &Session, live: &[Live]) -> (Secs, u64) {
+pub(crate) fn reported(session: &Session, live: &[Live]) -> (Secs, u64) {
     if session.state == SessionState::Working {
         for item in live {
             if let Live::Output { at, count } = item

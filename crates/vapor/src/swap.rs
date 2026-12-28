@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! In-place PTY swap engine (`PtySessionRunner`) driving `portable-pty`,
 //! `vapor-vt`, `vapor-core::InPlaceRotation`, and `vapor-providers`.
@@ -1488,7 +1488,9 @@ impl LivePty {
                 && self.copier.copied_at().is_none()
                 && self.copier.left_to_person().is_none()
         });
-        let added = !self.adds.is_empty() && vapor_vt::read_added_folder(&self.screen).is_some();
+        let added = !self.looks.folder()
+            && !self.adds.is_empty()
+            && vapor_vt::read_added_folder(&self.screen).is_some();
         if self.settings.is_none() || (!folder && !added && copy.is_none()) {
             return true;
         }
@@ -1546,7 +1548,11 @@ impl LivePty {
         question: Option<&FolderQuestion>,
         selection: Option<MenuSelection<'_>>,
     ) {
-        self.answer_launch_question(now, answerer, question, selection, true);
+        // A clipped intermediate frame must not settle the folder decision
+        // while a newer read waits in the queue.
+        if self.output_current() && self.folder_stood(now) {
+            self.answer_launch_question(now, answerer, question, selection, true);
+        }
     }
 
     /// Closes Codex's startup recap overlay in a visible session with a single Escape via
@@ -1582,7 +1588,7 @@ impl LivePty {
     /// The person has said yes to these folders in this session. Says whether the question
     /// about one of them needs nobody else.
     fn answer_added(&mut self, now: Instant, selection: Option<MenuSelection<'_>>) -> bool {
-        if self.adds.is_empty() {
+        if self.looks.folder() || self.adds.is_empty() {
             return false;
         }
         let Some(question) = vapor_vt::read_added_folder(&self.screen) else {
@@ -5834,6 +5840,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 && approver.is_quiet()
                 && inbox.inbox.is_quiet()
                 && continuation.is_quiet()
+                // A new wrapper treats every earlier failure as history.
+                && !network.checking_route()
                 && followup.is_quiet()
             {
                 let retry_soon = handover_timing.check_every.min(Duration::from_secs(1));
@@ -5999,6 +6007,15 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
                 last_policy = policy;
             }
+            if active.fit_folder(
+                now,
+                &view,
+                &answerer,
+                policy.enabled,
+                Some(router.selection()),
+            ) {
+                view = ScreenView::read(&active);
+            }
             // Activate the judge under the mode for this request. A later
             // activation retires all tickets from the previous one.
             let mode = if active.settings.is_some()
@@ -6065,10 +6082,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             if view.recap_card {
                 recap_seen = true;
             }
-            let resume_q = (active.provider == ProviderKind::Claude)
+            let claude = active.provider == ProviderKind::Claude && !active.looks.folder();
+            let resume_q = claude
                 .then(|| vapor_vt::read_resume_question(&active.screen))
                 .flatten();
-            let imports_on_screen = (active.provider == ProviderKind::Claude)
+            let imports_on_screen = claude
                 .then(|| vapor_vt::read_imports_question(&active.screen))
                 .flatten();
             let imports_q = imports_on_screen.and_then(|asked| {
@@ -6587,6 +6605,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             }
             let answering = policy.enabled
                 && (answerer.answering(now)
+                    || active.looks.folder()
                     || approver.engaged()
                     || active.copier.answering(now)
                     || active.adds.iter().any(|adds| adds.answering(now))
@@ -6771,9 +6790,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 && active.screen.frame_complete()
                 && rotation.phase() == RotationPhase::Running;
             let now_ms = unix_ms(SystemTime::now());
-            let last_typed_ms = typed_ago.map(|ago| {
-                now_ms.saturating_sub(u64::try_from(ago.as_millis()).unwrap_or(u64::MAX))
-            });
+            let last_typed_ms = router.last_typed_ms();
             // Keep watching the current turn and its questions. Only the next
             // automatic turn needs room, including a side message while busy.
             let reserved = active.reserved();
@@ -6836,6 +6853,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 link.receive(&mut inbox);
             }
             let was_quiet = continuation.is_quiet();
+            let network_owner = (active.started, input_at_detection, policy.revision);
             if let Some(check) = self.check_network.as_deref()
                 && (view.network != network::Frame::Other || network.pending())
                 && active.screen.frame_complete()
@@ -6859,7 +6877,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     && view.inbox_open(&tracker, &approver)
                     && (view.network != network::Frame::Waiting || view.at_empty_working_composer);
                 if let Some(failure) = network.observe(
-                    (active.started, input_at_detection, policy.revision),
+                    network_owner,
                     view.network,
                     allowed,
                     seen,
@@ -6875,6 +6893,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         Some(Err(_)) => network.escaped(failure, false, Instant::now()),
                         Some(Ok(false)) | None => {}
                     }
+                }
+                if network.route_ready() {
+                    continuation.transcript_changed();
                 }
             }
             let next_action = if !policy.enabled || !turns.retry {
@@ -6907,6 +6928,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
             };
             match next_action {
+                ContinueAction::CheckNetwork(id) => {
+                    if self.check_network.is_some() && active.screen.drawn_since_resize() {
+                        network.check_route(network_owner, id, now, seen.now_ms);
+                    }
+                }
                 ContinueAction::Type(bytes) => {
                     let allows = active.allows(&mut pending_output, |s| s.continue_turns);
                     let sent = if allows == Allowed::Yes {
@@ -7415,10 +7441,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 && writer_recheck
                     .is_some_and(|retry| retry.misses <= 6 && now_for_limit < retry.next);
             tracker.turn_end(followup.turn_end(now));
-            if let Some(event) = tracker.poll(
+            if let Some(event) = tracker.poll_with_network(
                 now,
                 now_secs(),
                 checking_limit || (answering && active.blocked_handoff.is_none()),
+                network.checking_route(),
             ) {
                 if matches!(
                     &event,
@@ -10508,6 +10535,17 @@ impl ScreenView {
         }
         let lines = vapor_vt::client_rows(provider, &pty.screen);
         let cols = pty.screen.cols();
+        // A fragment of either repaint can mix old path rows with a new
+        // choice. Never let the private size admit a client or drive other menus.
+        let folder_question = (!pty.looks.tried_folder || pty.screen.redrawn())
+            .then(|| read_folder_question_lines(provider, &lines, cols))
+            .flatten();
+        if pty.looks.folder() {
+            return Self {
+                folder_question: folder_question.filter(|q| !pty.clipped_folder(q)),
+                ..unknown()
+            };
+        }
         let cursor = Some(pty.screen.cursor());
         let classification = if pty.opening_history.is_some() {
             pty.editor_state()
@@ -10533,7 +10571,7 @@ impl ScreenView {
             classification,
             dialog,
             working_question,
-            folder_question: read_folder_question_lines(provider, &lines, cols),
+            folder_question,
             model_change: pty.provider == ProviderKind::Codex
                 && vapor_vt::codex_model_change_lines(&lines),
             recap_card: editor.recap_card,
@@ -11684,7 +11722,7 @@ impl FailureReader {
     }
 
     fn fresh_failure(&self, failure: TurnFailure, len: u64) -> Option<TurnFailure> {
-        if failure.kind == FailureKind::Transient {
+        if failure.kind.is_transient() {
             return None;
         }
         // File modification time can change when a conversation is copied.

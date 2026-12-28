@@ -1,11 +1,12 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! The list of models under the prompt, which Tab opens and closes.
 //!
 //! Moving is choosing, so the heading above the prompt always says what Enter starts. No word
 //! changes its place while the choice changes.
 
+use crate::controls::ChoiceRows;
 use crate::ends;
 use crate::names::{Word, words};
 use crate::picker::{self, Hit, Pick, around, away, find, recent, room, space, thumb, width};
@@ -25,8 +26,8 @@ pub(crate) struct Chooser {
     /// What Esc goes back to.
     pub(crate) before: Pick,
     at: At,
-    /// The column that Up and Down keep to, also past a mission, which has none.
-    column: usize,
+    /// Keep the starting column through short rows until the layout changes.
+    column: Option<(u16, usize)>,
     /// Keep the opening order of recommended revisions until the list closes.
     /// A change of default must not move the next row under an arrow or a tap.
     first: Vec<Selection>,
@@ -43,24 +44,25 @@ enum At {
 /// The client's models, the strongest first.
 fn best_first(row: &ModelRow) -> Vec<&Model> {
     let strongest = strength::models(row.client);
-    let mut models: Vec<_> = row.models.iter().collect();
-    models.sort_by_key(|m| {
-        let at = strongest.iter().position(|family| *family == m.family);
-        at.unwrap_or(strongest.len())
-    });
+    // Only the short list of preferred families has an order of its own.
+    let mut models = Vec::with_capacity(row.models.len());
+    for family in strongest {
+        models.extend(row.models.iter().filter(|m| m.family == *family));
+    }
+    models.extend(row.models.iter().filter(|m| !strongest.contains(&m.family)));
     models
 }
 
-/// The row and the column of a target. A mission stands below the clients.
-fn place(target: Target, home: &Home) -> (usize, Option<usize>) {
-    if let Target::Model(family) = target {
-        for (r, row) in home.models.iter().enumerate() {
-            if let Some(c) = best_first(row).iter().position(|m| m.family == family) {
-                return (r, Some(c));
-            }
-        }
-    }
-    (home.models.len(), None)
+/// Left and Right follow the client's models even across a line break.
+fn model_row(target: Target, home: &Home) -> Option<(Vec<&Model>, usize)> {
+    let Target::Model(family) = target else {
+        return None;
+    };
+    home.models.iter().find_map(|row| {
+        let models = best_first(row);
+        let column = models.iter().position(|m| m.family == family)?;
+        Some((models, column))
+    })
 }
 
 /// The levels of the chosen model, and whether it offers Ultra.
@@ -94,7 +96,7 @@ impl Chooser {
         let mut list = Self {
             before: pick.clone(),
             at: At::Model,
-            column: 0,
+            column: None,
             first,
         };
         list.follow(pick, home);
@@ -127,11 +129,8 @@ impl Chooser {
     /// Keeps to the column of a choice that didn't come from an arrow.
     pub(crate) fn follow(&mut self, pick: &Pick, home: &Home) {
         let choice = pick.choice(home);
-        let target = choice.target;
-        if let Some(column) = place(target, home).1 {
-            self.column = column;
-        }
-        let (steps, ultra) = levels(target, home);
+        self.column = None;
+        let (steps, ultra) = levels(choice.target, home);
         if picker::connections_only(&choice, home)
             || steps.is_empty()
             || (self.at == At::Ultra && !ultra)
@@ -146,63 +145,54 @@ impl Chooser {
 
     /// An arrow moves to the neighbour that the person sees. Past the last model come the
     /// levels, and past the highest level comes Ultra. False for any other key.
-    pub(crate) fn step(&mut self, code: Code, pick: &mut Pick, home: &Home) -> bool {
+    pub(crate) fn step(&mut self, code: Code, pick: &mut Pick, home: &Home, cx: &Cx) -> bool {
         let choice = pick.choice(home);
         let (steps, ultra) = levels(choice.target, home);
         let right = code == Code::Right;
         match (self.at, code) {
             (At::Model, Code::Up | Code::Down) => {
-                let only = picker::connections_only(&choice, home);
-                let first = if only { 0 } else { home.models.len() };
-                let connections = self.connections(&choice, home);
-                let mission = first + connections.len();
-                let len = mission + usize::from(!only);
-                let down = code == Code::Down;
-                let row = match choice.target {
-                    _ if pick.unselected() => None,
-                    Target::Connection(_) => connections
-                        .iter()
-                        .position(|c| choice.login.as_ref() == Some(&c.token()))
-                        .map(|at| first + at),
-                    _ if only => None,
-                    Target::Mission => Some(mission),
-                    _ => Some(place(choice.target, home).0),
+                let lines = if picker::connections_only(&choice, home)
+                    || (!pick.unselected()
+                        && !home.choices.connections.is_empty()
+                        && picker::needs_connection(&choice, home))
+                {
+                    connection_rows(self, &choice, home, cx)
+                } else {
+                    self.models(pick, &choice, home, cx)
                 };
-                let to = match row {
-                    Some(row) => around(row, len, down),
-                    None if pick.unselected() && !only => {
-                        if down {
-                            0
-                        } else {
-                            mission
-                        }
-                    }
-                    None if connections.is_empty() => 0,
-                    None if down => first,
-                    None => mission - 1,
-                };
-                if (first..mission).contains(&to) {
-                    let choice = Choice::on_connection(connections[to - first]);
-                    pick.take(&Word::Again(choice), home);
-                } else if !only {
-                    self.go(to, pick, home);
+                let rows = ChoiceRows::new(&lines);
+                let mut column = self.column.filter(|(w, _)| *w == cx.width).map(|(_, x)| x);
+                if let Some(Hit::Pick(word)) = rows.cycle(code, &mut column).and_then(Hit::read) {
+                    pick.take(&word, home);
+                    self.column = column.map(|x| (cx.width, x));
                 }
             }
             (At::Model, Code::Left | Code::Right) if picker::connections_only(&choice, home) => {}
             (At::Model, Code::Left | Code::Right) => {
-                let (row, Some(column)) = place(choice.target, home) else {
+                let Some((models, column)) = model_row(choice.target, home) else {
                     return true;
                 };
-                let across = home.models[row].models.len();
-                if right && column + 1 == across && !steps.is_empty() {
+                self.column = None;
+                if right && column + 1 == models.len() && !steps.is_empty() {
                     self.at = At::Level;
                 } else {
-                    self.column = around(column, across, right);
-                    self.go(row, pick, home);
+                    let next = models[around(column, models.len(), right)];
+                    pick.take(&Word::Target(Target::Model(next.family)), home);
                 }
             }
-            (_, Code::Up) => self.at = At::Model,
-            (_, Code::Down) => {}
+            (_, Code::Up | Code::Down) => {
+                let lines = self.levels(&choice, home, cx);
+                let rows = ChoiceRows::new(&lines);
+                match rows.step(code).and_then(|i| Hit::read(rows.tap(i))) {
+                    Some(Hit::Pick(word)) => {
+                        self.at = At::Level;
+                        pick.take(&word, home);
+                    }
+                    Some(Hit::Ultra) => self.at = At::Ultra,
+                    _ if code == Code::Up => self.at = At::Model,
+                    _ => {}
+                }
+            }
             (At::Level, Code::Left | Code::Right) => {
                 let at = steps.iter().position(|level| Some(*level) == choice.effort);
                 // A level that has no place in the row stands above all of them.
@@ -221,15 +211,6 @@ impl Chooser {
             _ => return false,
         }
         true
-    }
-
-    /// Chooses the model of this row that stands nearest to the column.
-    fn go(&self, row: usize, pick: &mut Pick, home: &Home) {
-        let models = home.models.get(row).map_or_else(Vec::new, best_first);
-        let last = models.len().saturating_sub(1);
-        let model = models.get(self.column.min(last));
-        let target = model.map_or(Target::Mission, |m| Target::Model(m.family));
-        pick.take(&Word::Target(target), home);
     }
 }
 

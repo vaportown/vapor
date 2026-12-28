@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! What a running session tells the daemon. It all goes out from one task, in the order it
 //! happened, so a slow or absent daemon never holds up terminal output, and a registration
@@ -98,16 +98,19 @@ pub(super) enum Registration {
     Adopt(WithOptions<AdoptSessionRequest>),
 }
 
-/// Before starting the client, confirm that this wrapper owns the resume.
+/// Confirm the wrapper and its conversation together. If the daemon goes
+/// away after this reply, recovery must resume without repeating a prompt.
 /// The daemon may have accepted the first request and lost only the reply.
-pub(super) async fn register_resume(
+pub(super) async fn confirm_attachment(
     client: &VaporClient,
     id: &str,
-    request: &vapor_proto::AttachTaskRequest,
+    mut request: vapor_proto::AttachTaskRequest,
+    native: &str,
 ) -> Result<(), String> {
+    request.native_session_id = Some(native.to_owned());
     let confirm = async {
         loop {
-            match client.attach_task(id, request).await {
+            match client.attach_task(id, &request).await {
                 Ok(_) => return Ok(()),
                 Err(no) if no.later => tokio::time::sleep(START_PAUSE).await,
                 Err(no) => return Err(String::from(no)),
@@ -906,13 +909,14 @@ mod tests {
             session_id: SessionId("s".into()),
             account_id: AccountId("claude:a".into()),
             rex_block: Some("pane".into()),
-            native_session_id: Some("conversation".into()),
+            native_session_id: None,
         };
         let path = "POST /v1/tasks/task/attach ";
-        let register = || register_resume(&client, "task", &request);
+        let register = || confirm_attachment(&client, "task", request.clone(), "conversation");
         let (result, ()) = tokio::join!(register(), async {
             drop(connection(&listener).await);
             let first = answer(&listener, path, 503).await;
+            assert_eq!(first["native_session_id"], "conversation");
             assert_eq!(answer(&listener, path, 409).await, first);
             assert_eq!(answer(&listener, path, 200).await, first);
         });

@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! A numeric menu answer and a one-character request can have identical
 //! bytes. Associate Enter with the screen that was visible when it arrived.

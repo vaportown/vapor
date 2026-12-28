@@ -7,10 +7,19 @@ mission until its brief is met.
                        [--require-checks ID[,ID]]
                        [--every 6h [--next TIME] [--judge [--judge-model MODEL] [--judge-effort LEVEL]]]
                        [--github-run owner/repo#ID [--notify-only]]
+                       [--watch NAME=KIND:TARGET] [--wait NAME=KIND:TARGET]
+                       [--source NAME=KIND:TARGET] [--watches FILE|-] [--maintain]
                        [--target 500 [--flex 6h]] [--limit 650] [--for 5d]
                        [--until-done] [--max-checks N] [--until 6h] [--preview] [--json]
   vapor mission list [--all] [--json]          --all adds archived missions
   vapor mission show [MISSION] [--log N] [--json | --follow]
+
+  vapor mission watch|wait KEY [--mission ID] [--any A,B] [--all C,D] [--after 30m]
+                          [--every 1m] [--for 5m] [--absent 1h] [--debounce 2m]
+                          [--cooldown 30m] [--until TIME] [--reason TEXT] [--json]
+  vapor mission cancel KEY [--mission ID] [--json]
+  vapor mission signal NAME --key ID [--mission ID] [--json]
+  vapor mission track KEY --state STATE --evidence TEXT [--next TEXT] [--mission ID] [--json]
 
   vapor mission log "TEXT" [--result | --problem] [--to MISSION]
   vapor mission worker start "BRIEF" [--model NAME] [--effort LEVEL] [--mission MISSION]
@@ -36,10 +45,25 @@ workers. Add --judge for a manager check first, at low effort on Sonnet or Sol b
 Use --github-run instead of a schedule to wait for a workflow on github.com. Add --notify-only
 to report the outcome without a model turn. Use --for 5d to pause new work and report in five days.
 
+Repeat --watch for recurring changes or --wait for one result. Combine with --every.
+  vapor mission create "Review the second attempt." --wait 'ci=github_run:owner/repo#42@2' --preview
+  vapor mission create "Keep the examples current." --watch docs=directory:examples --maintain
+Use --source to make an input available to the manager without adding a rule.
+Use --maintain to keep checking after a repair. Use --watches for a JSON plan with sources,
+watch, and wait. Choose github_run, pull_request, release, file, directory, git, field, work,
+landing, calendar, signal, or capacity. Use signal and capacity without a target. From your
+terminal you can also set up http, command, event, session, idle, and mission sources.
+
+Use watch or wait with source names from the plan. Reuse a key to change a rule.
+--any needs one match and --all needs every match. --after sets a timer or timeout.
+On a rule, --for requires a continuous match. --until expires the rule at an RFC3339 time.
+On a signal, reuse --key for retries. Track states are open, working, blocked, uncertain,
+done, and dropped. Give --next for unfinished work. See docs/missions.md for examples.
+
 Set --target for weekly fuel pacing. --flex lets work wait when the forecast is high. Only
 a higher --limit permits increases, up to a tenth of the target for each new result and assignment.
 From your terminal, edit with --replace-plan and repeat any --judge, --github-run, --for,
---target, or related options to keep. The schedule and limit stay unless changed separately.
+--target, --source, --watches, --watch, --wait, --maintain, or related options to keep. The schedule and limit stay unless changed separately.
 
 Add --until-done to stop a mission automatically once its brief is met, with optional
 --max-checks N and --until 6h (or an RFC3339 timestamp). At a bound, Vapor pauses and asks

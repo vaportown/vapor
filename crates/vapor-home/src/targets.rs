@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Finds what a tap hit, and knows which rows have only just come to their place.
 //!
@@ -754,6 +754,7 @@ mod tests {
         let settings = on(screen.frame(), "Settings").unwrap();
         screen.input(settings, 500);
         screen.input(key(Code::End), 600);
+        screen.input(key(Code::Up), 650);
         screen.input(key(Code::Up), 700);
         screen.resize(40, 4);
         let frame = screen.frame();

@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Differential property-based parity suite between `vapor-core` (`ranking.rs`
 //! and `lease.rs`) and the compiled Lean 4 reference oracle (`vapor-proofs-oracle`).

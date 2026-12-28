@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! What the parts of the screen and the loop that runs them agree on.
 //!
@@ -59,7 +59,7 @@ pub enum Tone {
     Spin(crate::motion::Spinner),
     /// Text about active work, lit one letter at a time.
     Flow,
-    /// A count or sign that requires attention.
+    /// The count that lights once when a request arrives.
     Pulse,
     /// The microphone is open. This `●` is purple, and it stands still, because the level of the
     /// voice moves beside it.
@@ -708,6 +708,9 @@ pub trait Part {
 
     /// The terminal pane gained or lost OS window focus.
     fn focus(&mut self, _here: bool, _home: &Home, _cx: &Cx) {}
+
+    /// Change the microphone meter without interrupting dictation.
+    fn set_motion(&mut self, _enabled: bool) {}
 
     /// The highlight or the whole pane has gone to another place, so nobody speaks into this part
     /// any more. An open microphone closes, and the words stay. True when one was open.

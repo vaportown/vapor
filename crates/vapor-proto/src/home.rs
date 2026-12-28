@@ -1,9 +1,9 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! What Vapor's one screen shows, and what a person can ask it to do.
 //!
-//! `GET /v1/home/feed?format=10` answers with one JSON object per line: [`HomeEvent::All`]
+//! `GET /v1/home/feed?format=11` answers with one JSON object per line: [`HomeEvent::All`]
 //! first, then a [`HomeEvent::Change`] whenever something changes. A quiet feed sends
 //! nothing. `POST /v1/home/act` takes one [`HomeRequest`] and answers with a [`HomeReply`].
 //! Only the person's own token may use either route. A session never can.
@@ -13,13 +13,13 @@
 
 use crate::connection::Selection;
 use crate::session_input::{Availability, InputKey, Receipt, SendInput};
-use crate::settings::{Quality, Setting, Settings};
+use crate::settings::{LocalChoice, Quality, Setting, Settings};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// Raise this for an incompatible feed and in each release that changes the screen.
 /// Older screens rely on a 426 response to start the installed program.
-pub const FORMAT: u32 = 10;
+pub const FORMAT: u32 = 11;
 
 /// [queue.first] Minimum age of a request and of the last local input.
 pub const IDLE_MS: u64 = 6_000;
@@ -238,6 +238,17 @@ impl TryFrom<String> for OpenRouterModel {
         }
         Ok(Self(id.into_boxed_str()))
     }
+}
+
+/// Compares the terms shown on this computer with a fresh quote. This is
+/// neither a credential nor proof that the person pressed Enter.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenRouterReview {
+    pub model: OpenRouterModel,
+    /// The login shell in Rex may have different defaults from Home.
+    pub permissions: crate::session_approval::PermissionMode,
+    pub continue_turns: bool,
+    pub terms: [u8; 32],
 }
 
 pub fn valid_openrouter_model(id: &str) -> bool {
@@ -533,17 +544,16 @@ pub enum SessionState {
     Closed,
 }
 
-impl SessionState {
-    /// The count reads "9 working · 3 done". Anything unfinished counts as working.
-    pub const fn counts_as_working(self) -> bool {
-        matches!(
-            self,
-            Self::Working | Self::NeedsYou | Self::WaitingForUsage { .. }
-        )
-    }
+/// [sessions.count] The order of the sessions in Vapor and of their tabs in Rex.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SessionSection {
+    NeedsYou,
+    Done,
+    Working,
+    Closed,
 }
 
-/// Where a session's pane is. Rex decides, and Vapor follows.
+/// Where Rex last reported a session's pane.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "in", rename_all = "snake_case")]
 pub enum Place {
@@ -629,6 +639,60 @@ pub struct Session {
     /// The branch that is checked out in its folder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
+}
+
+impl Session {
+    /// A prompt can be idle while Vapor checks whether the turn should continue.
+    pub const fn section(&self) -> SessionSection {
+        match (self.state, self.turn_end) {
+            (SessionState::NeedsYou, _) => SessionSection::NeedsYou,
+            (SessionState::Done, Some(TurnEnd::Checking)) => SessionSection::Working,
+            (SessionState::Done, _) => SessionSection::Done,
+            (SessionState::Working | SessionState::WaitingForUsage { .. }, _) => {
+                SessionSection::Working
+            }
+            (SessionState::Closed, _) => SessionSection::Closed,
+        }
+    }
+
+    /// An explicit project or a known repository takes precedence over title guesses.
+    pub fn project(&self) -> Option<&str> {
+        let word = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '.');
+        if let Some((tag, _)) = self
+            .title
+            .trim_start()
+            .strip_prefix('[')
+            .and_then(|t| t.split_once(']'))
+            && tag.starts_with(char::is_alphanumeric)
+            && tag.chars().all(word)
+        {
+            return Some(tag);
+        }
+        self.repository.as_deref().filter(|name| !name.is_empty())
+    }
+
+    pub fn folder_name(&self) -> Option<&str> {
+        let name = std::path::Path::new(&self.folder)
+            .file_name()?
+            .to_str()?
+            .trim();
+        (!name.is_empty() && name != "~").then_some(name)
+    }
+
+    /// [sessions.count] [sessions.rex-untouched] The badge may guess from a changing title.
+    /// Only stable project names, start times, and IDs decide ties within a section.
+    pub fn list_key(&self) -> (SessionSection, String, Secs, &str) {
+        let project = self
+            .project()
+            .or_else(|| self.folder_name())
+            .unwrap_or_default();
+        (
+            self.section(),
+            project.to_lowercase(),
+            self.started,
+            &self.id,
+        )
+    }
 }
 
 /// One part of a session's work. A session's chapters are numbered from 1.
@@ -1786,6 +1850,15 @@ pub enum HomeRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         instead_of: Option<Choice>,
     },
+    /// A person reviewed a paid start on this screen. Without a review,
+    /// only check whether the same start reached the daemon before a restart.
+    StartOpenRouter {
+        key: String,
+        prompt: String,
+        choice: Choice,
+        project: Option<Box<ProjectMatch>>,
+        review: Option<OpenRouterReview>,
+    },
     /// Brings a session's pane forward, or reopens a closed session.
     Open {
         /// The ID of a session, or of a mission, which stands for its chat.
@@ -1832,6 +1905,8 @@ pub enum HomeRequest {
         to: BTreeMap<Setting, bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         quality: Option<Quality>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        local_model: Option<LocalChoice>,
         /// The person saw the whole list, so nobody asks again.
         #[serde(default, skip_serializing_if = "is_false")]
         confirm: bool,
@@ -2065,6 +2140,34 @@ mod tests {
         }
     }
 
+    // [sessions.count] [sessions.chapters]
+    #[test]
+    fn session_positions_ignore_output_and_title_guesses() {
+        let mut s = session("a", "Fix the build");
+        s.repository = Some("Orchard".into());
+        let mut other = s.clone();
+        other.id = "b".into();
+        other.repository = Some("orchard".into());
+        s.updated = 100;
+        s.title = "[../bad] New summary for Library".into();
+        assert!(s.list_key() < other.list_key());
+        s.title = "[Web] New summary".into();
+        assert!(s.list_key() > other.list_key());
+        s.state = SessionState::Done;
+        assert!(s.list_key() < other.list_key());
+        other.state = SessionState::NeedsYou;
+        assert!(s.list_key() > other.list_key());
+        s.turn_end = Some(TurnEnd::Checking);
+        assert_eq!(s.section(), SessionSection::Working);
+        s.turn_end = Some(TurnEnd::Input);
+        assert_eq!(s.section(), SessionSection::Done);
+        s.state = SessionState::WaitingForUsage { until: None };
+        assert_eq!(s.section(), SessionSection::Working);
+        s.repository = None;
+        s.title.clear();
+        assert_eq!(s.list_key().1, "api");
+    }
+
     fn chapter(session: &str, number: u32, title: &str) -> Chapter {
         Chapter {
             session: session.into(),
@@ -2219,6 +2322,7 @@ mod tests {
         let set = HomeRequest::Set {
             to: BTreeMap::from([(Setting::SwitchLogins, true), (Setting::ClaimResets, false)]),
             quality: None,
+            local_model: None,
             confirm: true,
         };
         let line =
@@ -2228,10 +2332,24 @@ mod tests {
         let set = HomeRequest::Set {
             to: BTreeMap::new(),
             quality: Some(Quality::Balanced),
+            local_model: None,
             confirm: false,
         };
         let line = r#"{"do":"set","to":{},"quality":"balanced"}"#;
         assert_eq!(serde_json::to_string(&set).unwrap(), line);
+        let set_local = HomeRequest::Set {
+            to: BTreeMap::new(),
+            quality: None,
+            local_model: Some(LocalChoice::Use("muse-glimmer-1.5:30b".into())),
+            confirm: false,
+        };
+        let line_local =
+            r#"{"do":"set","to":{},"local_model":{"set":"use","model":"muse-glimmer-1.5:30b"}}"#;
+        assert_eq!(serde_json::to_string(&set_local).unwrap(), line_local);
+        assert_eq!(
+            serde_json::from_str::<HomeRequest>(line_local).unwrap(),
+            set_local
+        );
         let run = HomeRequest::Run {
             client: Client::OpenCode,
             args: vec!["--model".into(), "a/b".into()],

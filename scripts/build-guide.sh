@@ -1,6 +1,6 @@
 #!/bin/sh
 # Copyright 2026 XTE Industries LLC
-# SPDX-License-Identifier: FSL-1.1-MIT
+# SPDX-License-Identifier: MIT
 
 # Compile the macOS floating setup guide helper. It needs a Mac with Xcode. Vapor carries it
 # inside when VAPOR_GUIDE names this file during the build.
