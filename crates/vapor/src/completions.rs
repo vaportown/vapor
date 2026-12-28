@@ -297,9 +297,10 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "mission",
-        description: "Keep a piece of work going until it is done",
+        description: "Keep work going after the session closes",
         subcommands: &[
-            "list", "show", "log", "edit", "worker", "pause", "resume", "archive", "reopen",
+            "create", "list", "show", "log", "edit", "worker", "pause", "resume", "archive",
+            "reopen",
         ],
         flags: &["-h", "--help"],
     },
@@ -363,7 +364,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "monitor",
-        description: "Watch a schedule or GitHub run across harness switches",
+        description: "Wake an open session on a timer or GitHub run",
         subcommands: &["add", "ls", "show", "done", "rm"],
         flags: &[
             "--in",
@@ -954,6 +955,7 @@ mod tests {
         "sessions",
         "daemon",
         "mission",
+        "monitor",
         "trail",
         "grid",
         "land",
@@ -970,6 +972,15 @@ mod tests {
         "update",
         "completions",
     ];
+
+    #[test]
+    fn completions_offer_a_mission_start_for_work_beyond_the_session() {
+        let spec = COMMANDS
+            .iter()
+            .find(|command| command.name == "mission")
+            .unwrap();
+        assert!(spec.subcommands.contains(&"create"));
+    }
 
     #[test]
     fn parse_valid_shells_and_help() {

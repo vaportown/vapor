@@ -889,6 +889,28 @@ fn a_dismissal_or_a_partial_reply_does_not_authorize_other_answers() {
 
 // [missions.turn]
 proptest::proptest! {
+    // [missions.stop] The review depends on the policy, even after retirement.
+    #[test]
+    fn retiring_a_scheduled_worker_preserves_result_review(
+        until_done in proptest::bool::ANY,
+        text in ".{1,80}",
+    ) {
+        let mut bed = Bed::new();
+        bed.mission.auto_stop = until_done.then(Default::default);
+        bed.mission.every_secs = Some(HOUR);
+        bed.mission.run_at = Some(T0);
+        bed.wait(0);
+        bed.open("w1");
+        bed.write_about(Author::Worker, EntryKind::Result, &text, Some(W1.into()));
+        proptest::prop_assert!(!Work::new(bed.view()).wakes(bed.last()));
+        bed.finishes(W1, "t1", &text);
+        proptest::prop_assert_eq!(Work::new(bed.view()).wakes(bed.last()), until_done);
+        bed.manager.workers.clear();
+        let seq = bed.last().seq;
+        bed.manager.scheduled_results.push(seq);
+        proptest::prop_assert_eq!(Work::new(bed.view()).wakes(bed.last()), until_done);
+    }
+
     #[test]
     fn a_worker_cannot_turn_a_log_message_into_a_personal_decision(
         key in ".{0,128}", words in ".{0,64}",
@@ -2225,6 +2247,131 @@ fn a_schedule_starts_workers_without_a_model() {
     bed.wait(HOUR);
     assert_eq!(bed.manager.hired, 2, "the last run still works");
     assert_eq!(bed.mission.run_at, Some(T0 + 7 * HOUR));
+}
+
+// [missions.stop] [missions.turn]
+#[test]
+fn a_scheduled_result_can_finish_a_mission_before_the_next_run() {
+    let mut bed = Bed::new();
+    bed.mission.auto_stop = Some(Default::default());
+    bed.mission.every_secs = Some(6 * HOUR);
+    bed.mission.run_at = Some(T0 + 6 * HOUR);
+    bed.mission.check_at = bed.mission.run_at;
+    bed.manager.look_at = bed.mission.run_at;
+    bed.wait(6 * HOUR);
+    bed.open("w1");
+    bed.write_about(
+        Author::Worker,
+        EntryKind::Result,
+        "Approved.",
+        Some(W1.into()),
+    );
+    let result = bed.last().seq;
+    bed.look();
+    assert!(bed.manager.turn.is_none(), "the worker is writing");
+    bed.finishes(W1, "t1", "Approved.");
+    bed.wait(20);
+    assert!(bed.turn().shown.contains(&result));
+    assert_eq!(bed.count(EntryKind::Result), 1);
+    assert!(!bed.mission.done, "the manager must verify the result");
+
+    // The daemon stopped after saving the turn but before receiving an answer.
+    bed.seen.turn = None;
+    bed.look();
+    assert!(bed.turn().shown.contains(&result));
+    bed.answer(bed.now + DAY, true, Vec::new());
+    assert_eq!(bed.manager.stop.outcome, Some(StopOutcome::Finished));
+    bed.wait(6 * HOUR);
+    assert_eq!(bed.mission.status, Status::Paused);
+    assert_eq!(bed.manager.hired, 1);
+}
+
+// [missions.stop] [missions.turn]
+#[test]
+fn a_scheduled_recount_during_pause_invalidates_the_earlier_verdict() {
+    for explicit in [true, false] {
+        let mut bed = Bed::checked();
+        bed.mission.auto_stop = Some(Default::default());
+        bed.mission.every_secs = Some(HOUR);
+        bed.mission.run_at = Some(T0 + HOUR);
+        bed.wait(T0 + HOUR - bed.now);
+        bed.open("w1");
+        bed.write(Author::Person, EntryKind::Message, "Count the reports.");
+        bed.wait(WRITING);
+        bed.answer(bed.now + DAY, true, Vec::new());
+        assert!(bed.mission.done);
+        assert_eq!(bed.mission.status, Status::Active);
+
+        bed.set(Status::Paused);
+        if explicit {
+            bed.write_about(
+                Author::Worker,
+                EntryKind::Result,
+                "Recount found zero.",
+                Some(W1.into()),
+            );
+        }
+        bed.finishes(W1, "recount", "Recount found zero.");
+        bed.wait(REST);
+        bed.set(Status::Active);
+        bed.wait(WRITING - 1);
+        assert_eq!(bed.mission.status, Status::Active);
+        assert!(bed.manager.turn.is_none());
+        assert!(!bed.mission.done, "the list must drop the earlier verdict");
+        assert_eq!(bed.manager.done, 0);
+        assert!(bed.mission.status_line.is_empty());
+        assert_eq!(bed.manager.stop.outcome, None);
+        assert_eq!(bed.count(EntryKind::Result), 1);
+        let seq = bed
+            .log
+            .iter()
+            .find(|e| e.kind == EntryKind::Result)
+            .unwrap()
+            .seq;
+        bed.wait(1);
+        assert!(bed.turn().shown.contains(&seq));
+        bed.answer(bed.now + DAY, true, Vec::new());
+        assert_eq!(bed.mission.status, Status::Paused);
+        assert_eq!(bed.manager.stop.outcome, Some(StopOutcome::Finished));
+        assert!(bed.mission.read_to >= seq);
+    }
+}
+
+// [missions.stop] [missions.turn]
+#[test]
+fn a_scheduled_result_withdraws_done_while_writing_without_spending_a_check() {
+    let mut bed = Bed::checked();
+    bed.mission.auto_stop = Some(vapor_proto::missions::StopPolicy {
+        max_checks: Some(1),
+        until: None,
+    });
+    bed.mission.every_secs = Some(HOUR);
+    bed.mission.run_at = Some(T0 + HOUR);
+    bed.wait(T0 + HOUR - bed.now);
+    bed.open("w1");
+    bed.write(Author::Person, EntryKind::Message, "Verify the count.");
+    bed.wait(WRITING);
+    bed.answer(bed.now + DAY, true, Vec::new());
+    assert!(bed.mission.done);
+    bed.write_about(
+        Author::Worker,
+        EntryKind::Result,
+        "Count differs.",
+        Some(W1.into()),
+    );
+    let result = bed.last().seq;
+    bed.look();
+    assert!(!bed.mission.done);
+    assert!(bed.manager.turn.is_none());
+    assert_eq!(bed.manager.stop.checks, 0);
+    bed.finishes(W1, "recount", "Count differs.");
+    bed.wait(REST);
+    assert!(bed.turn().shown.contains(&result));
+    bed.answer(bed.now + DAY, false, Vec::new());
+    assert_eq!(bed.manager.stop.checks, 1);
+    assert_eq!(bed.mission.status, Status::Paused);
+    assert_eq!(bed.manager.stop.outcome, None);
+    assert!(bed.manager.stop.asked.is_some());
 }
 
 #[test]

@@ -126,7 +126,7 @@ Run `vapor` to return to the screen in Rex. Use `vapor --here` for the current t
 - **Pick up a request.** Open the session or mission to see what’s blocking it and what to try next. [Keep the review when you hand off the work](docs/work.md).
 - **Find unfinished work.** [Vapor Shepherd](docs/missions.md#find-unfinished-work-with-vapor-shepherd) can flag a closed Rex pane with uncommitted changes. In a trusted project, run `vapor shepherd sweep --dir .` once without starting a mission.
 - **Check usage.** A forecast such as `Codex ~Sat 11am` estimates when you’ll run out. [At a limit](#at-a-usage-limit), Vapor can switch logins or wait in the same pane.
-- **Keep a job running.** Give a [mission](docs/missions.md) a brief. Its manager starts agents, checks their work, and tries another approach when a worker fails.
+- **Keep a job running.** A [mission](docs/missions.md) continues after you close the session. For a reminder in the open conversation, use a [monitor](docs/monitors.md).
 
 ### Choose a model and folder
 
@@ -242,15 +242,24 @@ Ask your agent in a session or a mission.
 
 Run `vapor work` to see open requests. A new commit needs a new review. You can [transfer the request](docs/work.md#change-who-follows-up) to a mission when you want its manager to keep it moving.
 
-### Leave the next decision with a mission
+### Choose a mission or a monitor
 
-Use a [mission](docs/missions.md#choose-what-wakes-the-mission) when work must continue after you close the session. With matching builds of the CLI and daemon from this source, preview a five-day assignment from the project folder.
+Should closing this conversation end the check? Suppose a beta build is waiting for review.
+
+| Ask your agent | Use | If you close the session |
+| --- | --- | --- |
+| Remind me here in 15 minutes to check the review. | [Monitor](docs/monitors.md) | The reminder ends. Switching logins keeps it. |
+| Check every six hours until the build passes. Report changes. | [Mission](docs/missions.md#choose-what-wakes-the-mission) | Workers can keep checking and recording results in the mission log. |
+
+For the second request, suppose your project has a read-only `./beta-status` command. Preview the assignment in that folder with matching builds of the CLI and daemon.
 
 ```sh
-vapor mission create "Check the example tests. Fix failures in a branch. Report the evidence. Leave publishing to me." --every 6h --judge --for 5d --preview
+vapor mission list
+vapor mission create "Run ./beta-status 42. Report changes or access errors. Finish only when the review says approved. Never submit a build." \
+  --every 6h --for 6d --until-done --preview
 ```
 
-Read the folder and schedule. Remove `--preview` to start. Every six hours the manager checks for a reason to assign work. At five days Vapor pauses new assignments and sends a progress report. For a timer that wakes your open session, use a monitor.
+Check the folder and schedule. If no mission covers this build, remove `--preview` to start. The manager can finish the mission on proof of approval. If review takes six days, Vapor pauses new assignments and reports progress.
 
 To [wait for one GitHub Actions attempt](docs/missions.md#wait-for-one-result-and-keep-other-work-moving) and keep checking a file independently, name each source. Use the run ID and attempt number from your workflow.
 
@@ -260,13 +269,10 @@ vapor mission create "Review attempt 2 and check the examples when the guide cha
 
 The manager can cancel a wait, follow another attempt of the same run, or set a timeout. Inspect pending conditions and the evidence for each objective with `vapor mission show ID --json`.
 
-### Watch a schedule or GitHub run across switches
-
-Client-side timers and loops stop when a session switches logins or clients at a usage limit. Register a workflow run or recurring check with [`vapor monitor`](docs/monitors.md) so `vapord` keeps watching across switches and restarts, then wakes whichever harness runs the session next.
+For the first request, set one reminder inside the session.
 
 ```sh
-vapor monitor add --github-run owner/repo#123456 "Report any failed job."
-vapor monitor add --every 10m --max-checks 24 --key release-review "Check release status."
+vapor monitor add --in 15m --key beta-reminder "Remind me here to check the beta review."
 ```
 
 ### Share a decision between agents
