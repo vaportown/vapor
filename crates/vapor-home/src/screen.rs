@@ -1072,17 +1072,12 @@ impl Screen {
             && !has_board
             && !self.first_run()
             && let Some(prompt) = head.iter_mut().find(|line| line.key == "prompt")
+            && let Some(notice) =
+                crate::ends::update_notice(&self.home.update, self.columns.main.width)
         {
             // Replace only the hint in an empty prompt. Short panes put the
             // folder and keys in the footer and have no spare message row.
-            let message = match &self.home.update {
-                Update::Quiet => None,
-                Update::Available { version, .. } => Some(format!("Vapor {version} available  ?")),
-                Update::Installed { version } => Some(format!("Vapor {version} installed")),
-            };
-            if let Some(message) = message.filter(|m| m.len() + 2 <= width) {
-                prompt.left = vec![Piece::new(Tone::Changed, message)];
-            }
+            prompt.left = notice;
         }
         // Before the daemon ever ran, setup says what to do about it.
         let setup = !self.known && !self.lines(Which::Setup).is_empty();
@@ -2318,7 +2313,11 @@ impl Screen {
         let Some(row) = now.map(|at| &self.frame.rows[at]) else {
             return;
         };
-        if hit.which == Which::Prompt && row.key.starts_with("connection/") && !settled {
+        if hit.which == Which::Prompt
+            && !settled
+            && (row.key.starts_with("connection/")
+                || row.key == "prompt" && hit.tap.0 == crate::picker::Hit::Keys.tap())
+        {
             return;
         }
         if row.form == Form::Rule && hit.tap.0 == controls::SETTINGS {

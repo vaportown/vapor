@@ -121,13 +121,15 @@ fn it_shows_only_the_next_thing() {
     let mut missing = found.clone();
     missing.rex = Rex::NotInstalled;
     assert_eq!(steps(&without(Rex::Connecting), missing), get);
-    // Vapor sees by itself when these are done.
-    for (rex, then) in [
-        (Rex::NotRunning, "Open Rex, and run `vapor` in it."),
-        (Rex::TooOld, "Update Rex, and open it again."),
-    ] {
-        assert_eq!(steps(&without(rex), found.clone()), (3, then.to_owned()));
-    }
+    assert_eq!(
+        steps(&without(Rex::TooOld), found.clone()),
+        (4, "> Open Rex download page".to_owned())
+    );
+    // When the installed copy only needs opening, there's nothing to download.
+    assert_eq!(
+        steps(&without(Rex::NotRunning), found.clone()),
+        (3, "Open Rex, and run `vapor` in it.".to_owned())
+    );
 
     // With a login, only the service can be missing.
     let quiet = sample::quiet();
@@ -139,6 +141,40 @@ fn it_shows_only_the_next_thing() {
     // A login that is there already, while the daemon doesn't run.
     done.login = true;
     assert_eq!(steps(&Home::empty(), done), (0, String::new()));
+}
+
+// [settings.first-run] [screen.tap] [screen.widths]
+#[test]
+fn rex_update_opens_its_page_by_key_or_tap_only_while_needed() {
+    let mut home = sample::first_run();
+    home.rex = Rex::TooOld;
+    let manual = rows(&FirstRun::default(), &home);
+    assert!(manual.iter().any(|line| line.contains("Update Rex")));
+    assert!(manual.iter().all(|line| !line.contains("download page")));
+
+    let mut stage = Stage::new(home, here(SignedIn, SignedOut, NotInstalled));
+    for width in [27, 40, 60, 80] {
+        let cx = Cx { width, ..WIDE };
+        let lines = stage.part.lines(&stage.home, &cx);
+        let button = lines.iter().find(|line| line.marked).unwrap();
+        assert!(button.text().contains("Open Rex download page"));
+        assert!(button.text().width() <= usize::from(width));
+    }
+    assert_eq!(stage.does(Ok(())), "page of Rex");
+    let narrow = Cx { width: 27, ..WIDE };
+    let lines = stage.part.lines(&stage.home, &narrow);
+    let button = lines.iter().find(|line| line.marked).unwrap();
+    let Piece::Text { tap: Some(tap), .. } = &button.left[0] else {
+        panic!("the download page needs a tap target");
+    };
+    stage.part.tap(tap, &stage.home, &narrow);
+    assert_eq!(stage.calls.recv_timeout(PATIENCE).unwrap(), "page of Rex");
+    stage.answers.send(Ok(())).unwrap();
+    stage.wait();
+    stage.home.rex = Rex::Connected;
+    stage.part.changed(&stage.home, &narrow);
+    stage.part.tap(tap, &stage.home, &narrow);
+    assert!(lock(&stage.part.local).running.is_none());
 }
 
 // [settings.first-run] [screen.widths] [prompt.choice]

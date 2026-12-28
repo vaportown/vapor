@@ -13,7 +13,9 @@ use vapor_core::choice;
 use vapor_core::usage_outlook::short;
 use vapor_proto::connection::Selection;
 use vapor_proto::dispatch::{Launched, Started};
-use vapor_proto::home::{Choice, Client, Effort, Family, Home, Login, LoginState, Room, Target};
+use vapor_proto::home::{
+    Choice, Client, Effort, Family, Home, Login, LoginState, Room, Target, Update,
+};
 
 /// From this width on, keys are words, such as `Shift+Tab`.
 const WORDS: u16 = 63;
@@ -536,6 +538,28 @@ pub(crate) fn keys_of(cx: &Cx, enter: Enter, open: bool) -> Vec<Token> {
 pub(crate) fn all_keys() -> Token {
     let words = Token::new(Tone::Dim, "? keys").tap(Hit::Keys.tap());
     words.or(1, "")
+}
+
+/// The installation method decides the instructions. A tap only opens the page that shows them.
+pub(crate) fn update_notice(update: &Update, width: u16) -> Option<Vec<Piece>> {
+    let version = match update {
+        Update::Quiet => return None,
+        Update::Installed { version } => {
+            let message = Piece::new(Tone::Changed, format!("Vapor {version} installed"));
+            return (message.width() + 2 <= usize::from(width)).then(|| vec![message]);
+        }
+        Update::Available { version, .. } => version,
+    };
+    let message = Token::new(Tone::Changed, format!("Vapor {version} available"))
+        .or(1, "Vapor update")
+        .or(2, "Update")
+        .or(3, "");
+    let details = Token::new(Tone::Title, " ? details ")
+        .gap(" ")
+        .tap(Hit::Keys.tap())
+        .or(3, "");
+    let words = fit::line(vec![message, details], vec![], width).left;
+    (!words.is_empty()).then_some(words)
 }
 
 /// The keys while somebody speaks, and what Enter starts, which the heading doesn't say then.

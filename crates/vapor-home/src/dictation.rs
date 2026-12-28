@@ -22,8 +22,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use crate::cursor::Field;
 use crate::fit::Token;
 use crate::guide;
-use crate::view::{Code, Key, Tone};
-use crate::voice::{Heard, MICROPHONE_DENIED, Now, State, Voice, fitted};
+use crate::view::{Code, Key, Line, Piece, Tap, Tone, wrap};
+use crate::voice::{Heard, MICROPHONE_DENIED, MICROPHONE_WHY, Now, State, Voice, fitted};
 
 /// Shared slot for a floating macOS Microphone guide, guarded by a generation counter so a
 /// background launch that completes after cancellation is closed immediately.
@@ -121,6 +121,47 @@ pub struct Taps {
     pub enter: String,
 }
 
+pub(crate) const MICROPHONE_TAP: &str = "microphone-settings";
+
+/// Keep the instructions when the terminal cannot open settings on this Mac.
+/// The caller supplies its row identity and tap so the action stays with its field.
+pub(crate) fn microphone_notice(width: u16, tap: &str, row: impl Fn(Piece) -> Line) -> Vec<Line> {
+    microphone_rows(
+        width,
+        guide::can_open_microphone_settings().then_some(tap),
+        row,
+    )
+}
+
+fn microphone_rows(width: u16, tap: Option<&str>, row: impl Fn(Piece) -> Line) -> Vec<Line> {
+    let mut rows = Vec::new();
+    for (tone, text) in [(Tone::Text, MICROPHONE_DENIED), (Tone::Dim, MICROPHONE_WHY)] {
+        for words in wrap(text, width.into(), 0) {
+            rows.push(row(Piece::new(tone, words)));
+        }
+    }
+    let mut cue = row(Piece::new(Tone::Text, "Rex Server  "));
+    cue.asks = false;
+    cue.tap = None;
+    if width >= 30 {
+        cue.left.insert(0, Piece::new(Tone::Dim, "Microphone  "));
+    }
+    cue.left.push(Piece::switch(true, Tone::Good));
+    rows.push(cue);
+    if let Some(tap) = tap {
+        let label = if width >= 30 {
+            "Open Microphone settings ↗"
+        } else {
+            "Microphone settings ↗"
+        };
+        let mut button = row(Piece::tap(Tone::Changed, label, tap));
+        button.tap = Some(Tap(tap.into()));
+        button.asks = false;
+        rows.push(button);
+    }
+    rows
+}
+
 impl Dictation {
     /// `motion` is off for somebody who wants a screen that keeps still.
     pub fn new(voice: Voice, motion: bool) -> Self {
@@ -146,6 +187,9 @@ impl Dictation {
     /// Opens macOS Microphone System Settings (and a floating guide beside it when available) on
     /// a background thread so the terminal loop never blocks.
     pub fn open_microphone_settings(&self) {
+        if !self.microphone_denied || !guide::can_open_microphone_settings() {
+            return;
+        }
         let generation = self
             .guide
             .lock()
@@ -552,6 +596,27 @@ mod tests {
     use super::*;
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
+
+    // [prompt.voice] [screen.tap] [screen.widths]
+    #[test]
+    fn microphone_denied_offers_only_the_supported_action() {
+        for width in [22, 27, 37, 56, 76] {
+            for action in [None, Some(MICROPHONE_TAP)] {
+                let lines = microphone_rows(width, action, |piece| Line::new("voice", vec![piece]));
+                assert!(lines.iter().all(|line| {
+                    line.left.iter().map(Piece::width).sum::<usize>() <= usize::from(width)
+                }));
+                let words = lines.iter().map(Line::text).collect::<Vec<_>>().join(" ");
+                assert!(words.contains(MICROPHONE_DENIED), "{width}: {words}");
+                assert!(words.contains(MICROPHONE_WHY), "{width}: {words}");
+                let taps = lines
+                    .iter()
+                    .filter_map(|line| line.tap.as_ref().map(|t| t.0.as_str()));
+                assert!(taps.eq(action));
+                assert_eq!(words.contains("Microphone settings"), action.is_some());
+            }
+        }
+    }
 
     #[test]
     fn stale_guide_launch_is_closed_immediately_after_cancellation() {

@@ -11,11 +11,19 @@ public final class MissionChecksModel: ObservableObject {
 
     @Published public private(set) var missions: [MissionSummary] = []
     @Published public private(set) var connection: DaemonConnectionState = .connecting
-    @Published public var folder: String = ""
+    @Published public var folder: String = "" {
+        didSet {
+            guard folder != oldValue else { return }
+            // A retry belongs to the folder that failed, including a late response.
+            if inspectTask != nil { cancelPending() }
+            errorMessage = nil
+        }
+    }
     @Published public private(set) var loading = false
     @Published public private(set) var report: FieldChecksReport?
     @Published public private(set) var errorMessage: String?
 
+    var recovery = FeedRecovery()
     private let fetcher: Fetcher
     private var requestID: UInt64 = 0
     private(set) var inspectTask: Task<Void, Never>?
@@ -116,31 +124,41 @@ public final class MissionChecksModel: ObservableObject {
         loading = false
     }
 
+    var hasLiveRequirements: Bool {
+        if case .connected = connection { return true }
+        return false
+    }
+
+    var inspectionTitle: String {
+        if errorMessage != nil && !folder.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return "Try again"
+        }
+        return report == nil ? "Inspect" : "Refresh"
+    }
+
     nonisolated static func describe(_ error: DaemonClientError) -> String {
         switch error {
-        case .missingToken, .connectFailed:
-            return "Vapor's daemon is not running. Start it with vapor daemon start."
-        case .httpMessage(401, _), .httpError(401):
-            return "The daemon refused the local token. Restart Vapor to reconnect."
+        case .missingToken:
+            return "Vapor couldn’t read the credentials for the local service."
+        case .httpMessage(401, _), .httpError(401), .httpError(403):
+            return "The local service denied access to Field checks."
         case .httpMessage(_, let message):
             let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty {
-                return "The daemon refused the Field checks request."
+                return "The local service declined the Field checks request."
             }
             if trimmed.hasSuffix(".") || trimmed.hasSuffix("?") {
                 return trimmed
             }
             return "\(trimmed)."
         case .httpError(404):
-            return "The running daemon does not support Field checks. Update Vapor and restart the daemon."
-        case .httpError(403):
-            return "The daemon refused the local token. Restart Vapor to reconnect."
+            return "Field checks are unavailable from the local service."
         case .httpError(let status):
-            return "The daemon refused the request (HTTP \(status))."
+            return "The local service couldn’t return Field checks (HTTP \(status))."
         case .decodeFailed:
             return "Vapor could not read the Field checks response."
-        case .invalidEndpoint, .ioFailed:
-            return "Could not reach Vapor's daemon."
+        case .invalidEndpoint, .ioFailed, .connectFailed:
+            return "Vapor couldn’t reach the local service."
         }
     }
 }
@@ -180,10 +198,7 @@ public struct MissionChecksView: View {
 
     public var body: some View {
         VStack(spacing: 0) {
-            if let notice = connectionNotice {
-                ConnectionBanner(notice: notice)
-                Divider()
-            }
+            ConnectionBanner(model: model, recovery: model.recovery)
             ScrollView(.vertical) {
                 VStack(alignment: .leading, spacing: 20) {
                     missionRequirementsSection
@@ -196,46 +211,6 @@ public struct MissionChecksView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(Color(nsColor: .windowBackgroundColor))
-    }
-
-    private var connectionNotice: ConnectionNotice? {
-        switch model.connection {
-        case .connected:
-            return nil
-        case .connecting:
-            return ConnectionNotice(
-                symbol: "arrow.triangle.2.circlepath",
-                tint: .secondary,
-                text: "Connecting to Vapor's daemon."
-            )
-        case .offline(let reason):
-            let trimmed = reason.trimmingCharacters(in: .whitespacesAndNewlines)
-            let text: String
-            if trimmed.isEmpty {
-                text = "Vapor's daemon is not running."
-            } else if trimmed.hasSuffix(".") || trimmed.hasSuffix("?") {
-                text = trimmed
-            } else {
-                text = "\(trimmed)."
-            }
-            return ConnectionNotice(
-                symbol: "exclamationmark.triangle.fill",
-                tint: .orange,
-                text: text
-            )
-        case .formatMismatch:
-            return ConnectionNotice(
-                symbol: "exclamationmark.triangle.fill",
-                tint: .orange,
-                text: "Update Vapor to sync live mission checks with the running daemon."
-            )
-        case .authRefused:
-            return ConnectionNotice(
-                symbol: "exclamationmark.triangle.fill",
-                tint: .orange,
-                text: "The daemon refused the local token. Restart Vapor to reconnect."
-            )
-        }
     }
 
     private var missionRequirementsSection: some View {
@@ -254,7 +229,14 @@ public struct MissionChecksView: View {
                 Spacer(minLength: 0)
             }
 
-            if model.checkedMissions.isEmpty {
+            if !model.hasLiveRequirements {
+                Text(model.checkedMissions.isEmpty
+                     ? "Waiting for mission requirements."
+                     : "These requirements reflect the last connection.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+            if model.checkedMissions.isEmpty && model.hasLiveRequirements {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("No active missions require Field checks.")
                         .foregroundStyle(.secondary)
@@ -376,7 +358,7 @@ public struct MissionChecksView: View {
     }
 
     private var inspectButton: some View {
-        Button(model.report == nil ? "Inspect" : "Refresh") {
+        Button(model.inspectionTitle) {
             model.inspect()
         }
         .disabled(model.loading || !hasFolderInput)
@@ -386,27 +368,37 @@ public struct MissionChecksView: View {
 
 // MARK: - Subviews
 
-private struct ConnectionNotice {
-    let symbol: String
-    let tint: Color
-    let text: String
-}
-
 private struct ConnectionBanner: View {
-    let notice: ConnectionNotice
+    @ObservedObject var model: MissionChecksModel
+    @ObservedObject var recovery: FeedRecovery
 
     var body: some View {
-        HStack(alignment: .top, spacing: 8) {
-            Image(systemName: notice.symbol)
-                .foregroundStyle(notice.tint)
-            Text(notice.text)
-                .font(.callout)
-                .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 0)
+        if let notice = FeedNotice(model.connection, for: .missions, offering: recovery.action) {
+            HStack(alignment: .top, spacing: 8) {
+                let connecting = notice.status == .connecting
+                Image(systemName: connecting ? "arrow.triangle.2.circlepath" : "exclamationmark.triangle.fill")
+                    .foregroundStyle(connecting ? Color.secondary : Color.orange)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(notice.title).font(.callout.weight(.semibold))
+                    if let detail = notice.detail {
+                        Text(detail).font(.callout).fixedSize(horizontal: false, vertical: true)
+                    }
+                    if let action = notice.action {
+                        Button(action.title) {
+                            recovery.recover(action, connection: model.connection)
+                        }
+                        .disabled(action == .busy)
+                        .fixedSize()
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .background(Color(nsColor: .controlBackgroundColor))
+            Divider()
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .background(Color(nsColor: .controlBackgroundColor))
     }
 }
 

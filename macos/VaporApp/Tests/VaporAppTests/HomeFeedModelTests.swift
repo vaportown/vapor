@@ -984,6 +984,14 @@ final class HomeFeedModelTests: XCTestCase {
     // of continuing to emit stale `needs` with `hasSnapshot == true`, and must ignore any
     // response body on the 426 status.
     func testFormatMismatchClearsStaleSnapshotAndIgnoresErrorBody() throws {
+        try assertRejectedFeed(status: "426 Upgrade Required", expected: .formatMismatch)
+    }
+
+    func testAccessRefusalClearsStaleSnapshotAndIgnoresErrorBody() throws {
+        try assertRejectedFeed(status: "403 Forbidden", expected: .authRefused)
+    }
+
+    private func assertRejectedFeed(status: String, expected: DaemonConnectionState) throws {
         let attempt = FeedLockedBox<Int>(0)
         let server = try FeedMockServer { _, fd in
             let n = attempt.withLock { $0 += 1; return $0 }
@@ -997,8 +1005,8 @@ final class HomeFeedModelTests: XCTestCase {
                 ) + "\n"
                 writeAll(fd, head + snap)
             } else {
-                // Incompatible daemon returns 426 with a decoy snapshot body that must be ignored.
-                let head = "HTTP/1.0 426 Upgrade Required\r\nContent-Type: application/x-ndjson\r\n\r\n"
+                // A rejected request can carry a decoy snapshot body.
+                let head = "HTTP/1.0 \(status)\r\nContent-Type: application/x-ndjson\r\n\r\n"
                 let decoy = FeedFixtureJSON.all(
                     version: 9,
                     rex: "connected",
@@ -1015,7 +1023,7 @@ final class HomeFeedModelTests: XCTestCase {
             tokenProvider: { "test-token" }
         )
         let gotInitial = XCTestExpectation(description: "Received initial connected snapshot")
-        let gotMismatch = XCTestExpectation(description: "Received formatMismatch with cleared state")
+        let gotMismatch = XCTestExpectation(description: "Received \(status) with cleared state")
         let mismatchState = FeedLockedBox<HomeFeedState?>(nil)
         let mismatchBadge = FeedLockedBox<BadgeState?>(nil)
         let deliverer = FeedRecordingDeliverer()
@@ -1033,7 +1041,7 @@ final class HomeFeedModelTests: XCTestCase {
             }
             if case .connected = conn, state.needs.first?.id == "q-old" {
                 gotInitial.fulfill()
-            } else if conn == .formatMismatch {
+            } else if conn == expected {
                 mismatchState.withLock {
                     if $0 == nil {
                         $0 = state
@@ -1049,10 +1057,10 @@ final class HomeFeedModelTests: XCTestCase {
         wait(for: [gotInitial, gotMismatch], timeout: 5.0)
         let observed = try XCTUnwrap(mismatchState.withLock { $0 })
         let badge = try XCTUnwrap(mismatchBadge.withLock { $0 })
-        XCTAssertFalse(observed.hasSnapshot, "Format mismatch must invalidate retained snapshot")
-        XCTAssertTrue(observed.needs.isEmpty, "Format mismatch must clear stale needs")
-        XCTAssertTrue(observed.missions.isEmpty, "Format mismatch must clear stale missions")
-        XCTAssertEqual(badge.blockingCount, 0, "Format mismatch badge must not show stale counts")
-        XCTAssertEqual(badge.connection, .formatMismatch)
+        XCTAssertFalse(observed.hasSnapshot)
+        XCTAssertTrue(observed.needs.isEmpty)
+        XCTAssertTrue(observed.missions.isEmpty)
+        XCTAssertEqual(badge.blockingCount, 0)
+        XCTAssertEqual(badge.connection, expected)
     }
 }

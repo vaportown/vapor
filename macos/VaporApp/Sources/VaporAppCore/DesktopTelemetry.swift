@@ -60,7 +60,7 @@ final class DesktopTelemetry {
 
     private let invoke: (Command) async -> String?
     private let ask: @MainActor (String) -> Bool
-    private let saveFailed: @MainActor () -> Void
+    private let retrySave: @MainActor (Bool) -> Bool
     private(set) var canRecord = false
     private var serviceReady = false
 
@@ -73,15 +73,19 @@ final class DesktopTelemetry {
              alert.addButton(withTitle: "Turn off sharing").keyEquivalent = "\u{1b}"
              NSApp.activate()
              return alert.runModal() == .alertFirstButtonReturn
-         }, saveFailed: @escaping @MainActor () -> Void = {
+         }, retrySave: @escaping @MainActor (Bool) -> Bool = { share in
              let alert = NSAlert()
-             alert.messageText = "Vapor couldn’t save your choice"
-             alert.informativeText = "Run vapor telemetry disable to turn off sharing, or reopen Vapor to try again."
-             alert.runModal()
+             alert.messageText = "Vapor couldn’t confirm your choice"
+             alert.informativeText = share
+                 ? "Try again to save “Share data” for usage and crash reports."
+                 : "Try again to turn off sharing. You can also run vapor telemetry disable in a terminal."
+             alert.addButton(withTitle: "Try again")
+             alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
+             return alert.runModal() == .alertFirstButtonReturn
          }) {
         self.invoke = invoke
         self.ask = ask
-        self.saveFailed = saveFailed
+        self.retrySave = retrySave
     }
 
     func start(interactive: Bool) async {
@@ -91,11 +95,7 @@ final class DesktopTelemetry {
             guard let notice = await invoke(.notice) else { return }
             if !notice.isEmpty {
                 let share = ask(notice)
-                guard await invoke(share ? .acknowledge : .disable) != nil else {
-                    saveFailed()
-                    return
-                }
-                guard share else { return }
+                guard await saveSharing(share), share else { return }
             }
         }
         canRecord = true
@@ -103,7 +103,14 @@ final class DesktopTelemetry {
 
     func disable() async {
         canRecord = false
-        if await invoke(.disable) == nil { saveFailed() }
+        _ = await saveSharing(false)
+    }
+
+    private func saveSharing(_ share: Bool) async -> Bool {
+        while await invoke(share ? .acknowledge : .disable) == nil {
+            guard retrySave(share) else { return false }
+        }
+        return true
     }
 
     func record(_ feature: DesktopFeature) {

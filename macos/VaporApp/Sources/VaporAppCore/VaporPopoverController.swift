@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 import AppKit
+import Combine
 import Sparkle
 import Foundation
 
@@ -42,46 +43,21 @@ public enum PopoverSizePreset: String, CaseIterable, Sendable {
 public final class VaporPopoverController: NSViewController {
     var onRequestSetup: (() -> Void)?
     weak var telemetry: DesktopTelemetry?
-    struct UpdateCheck {
-        var enabled: Bool
-        let perform: () -> Void
-    }
-
-    private var updateObservation: NSKeyValueObservation?
-    var updateCheck: UpdateCheck? { didSet { refreshHeader() } }
-    weak var updates: SPUStandardUpdaterController? {
-        didSet {
-            updateObservation = updates?.updater.observe(\.canCheckForUpdates) { [weak self] _, _ in
-                DispatchQueue.main.async { [weak self] in self?.refreshUpdateCheck() }
-            }
-            refreshUpdateCheck()
-        }
-    }
-    weak var pendingUpdate: IdleUpdate? {
-        didSet {
-            oldValue?.onChange = nil
-            pendingUpdate?.onChange = { [weak self] in self?.refreshHeader() }
-            refreshHeader()
-        }
-    }
-    var confirmRestart: (String) -> Bool = { version in
-        let alert = NSAlert()
-        alert.messageText = "Restart Vapor to install \(version)?"
-        alert.informativeText = "This closes the Vapor screen. Save any unsent text before restarting."
-        alert.addButton(withTitle: "Restart and install")
-        alert.addButton(withTitle: "Cancel")
-        return alert.runModal() == .alertFirstButtonReturn
-    }
+    let recovery = FeedRecovery()
+    private var recoveryChanges: AnyCancellable?
 
     private var automaticUpdates: Bool {
-        guard let updater = updates?.updater else { return false }
+        guard let updater = recovery.updates?.updater else { return false }
         return updater.automaticallyChecksForUpdates && updater.automaticallyDownloadsUpdates
     }
 
     var readyForUpdate: Bool {
         automaticUpdates && !isOpen && !isTerminalRunning && !changingWake
     }
-    public var onRequestOpenInRex: (() -> Void)?
+    public var onRequestOpenInRex: (() -> Void)? {
+        get { recovery.openRex }
+        set { recovery.openRex = newValue }
+    }
     public var onRequestMissionChecks: (() -> Void)?
     public var onRequestShow: (() -> Void)?
     public var onRequestClose: (() -> Void)?
@@ -156,7 +132,10 @@ public final class VaporPopoverController: NSViewController {
         self.view = root
         buildLayout(in: root)
         updateBannerAppearance()
-        refreshHeader()
+        recoveryChanges = recovery.$action.sink { [weak self] action in
+            guard let self else { return }
+            self.headerView.update(self.currentBadge, recoveryAction: action)
+        }
     }
 
     private func buildLayout(in root: NSView) {
@@ -285,35 +264,17 @@ public final class VaporPopoverController: NSViewController {
     public func updateBadge(_ badge: BadgeState) {
         guard currentBadge != badge else { return }
         currentBadge = badge
-        refreshHeader()
-    }
-
-    private func refreshUpdateCheck() {
-        guard let updates else { updateCheck = nil; return }
-        updateCheck = UpdateCheck(enabled: updates.updater.canCheckForUpdates) { [weak updates] in
-            guard let updates, updates.updater.canCheckForUpdates else { return }
-            updates.checkForUpdates(nil)
-        }
-    }
-
-    private var recoveryAction: ScreenHeader.Recovery {
-        if let version = pendingUpdate?.version { return .restart(version) }
-        guard let updateCheck else { return .openRex }
-        return updateCheck.enabled ? .check : .busy
-    }
-
-    private func refreshHeader() {
-        if isViewLoaded { headerView.update(currentBadge, recoveryAction: recoveryAction) }
+        if isViewLoaded { headerView.update(badge, recoveryAction: recovery.action) }
     }
 
     @objc private func recoverNotifications() {
-        guard currentBadge.connection == .formatMismatch else { return }
-        switch recoveryAction {
-        case .check: updateCheck?.perform()
-        case .busy: break
-        case .restart: pendingUpdate?.installIfConfirmed(confirmRestart)
-        case .openRex: onRequestOpenInRex?()
-        }
+        guard let action = headerView.action else { return }
+        recovery.recover(action, connection: currentBadge.connection)
+    }
+
+    @objc private func installUpdate(_ item: NSMenuItem) {
+        guard let action = item.representedObject as? FeedNotice.Action else { return }
+        recovery.perform(action)
     }
 
     public func updateMissionCheckProblems(_ count: Int) {
@@ -525,7 +486,7 @@ public final class VaporPopoverController: NSViewController {
     @objc private func setupClicked() { onRequestSetup?() }
 
     @objc private func toggleUpdates() {
-        guard let updater = updates?.updater else { return }
+        guard let updater = recovery.updates?.updater else { return }
         let enable = !automaticUpdates
         updater.automaticallyChecksForUpdates = enable
         updater.automaticallyDownloadsUpdates = enable
@@ -614,17 +575,22 @@ public final class VaporPopoverController: NSViewController {
             sharing.target = self
             menu.addItem(sharing)
         }
-        if let updates {
+        if let action = recovery.action, case .restart(let version, _) = action {
             menu.addItem(.separator())
-            if let version = pendingUpdate?.version {
-                let when = automaticUpdates ? "when idle" : "on quit"
-                menu.addItem(NSMenuItem(title: "Vapor \(version) will install \(when)", action: nil, keyEquivalent: ""))
-            } else {
-                let check = NSMenuItem(title: "Check for updates…",
-                                       action: #selector(SPUStandardUpdaterController.checkForUpdates(_:)), keyEquivalent: "")
-                check.target = updates
-                menu.addItem(check)
-            }
+            let when = automaticUpdates ? "when idle" : "on quit"
+            menu.addItem(NSMenuItem(title: "Vapor \(version) will install \(when)", action: nil, keyEquivalent: ""))
+            let restart = NSMenuItem(title: action.title, action: #selector(installUpdate(_:)), keyEquivalent: "")
+            restart.representedObject = action
+            restart.target = self
+            menu.addItem(restart)
+        } else if let updates = recovery.updates {
+            menu.addItem(.separator())
+            let check = NSMenuItem(title: FeedNotice.Action.check.title,
+                                   action: #selector(SPUStandardUpdaterController.checkForUpdates(_:)), keyEquivalent: "")
+            check.target = updates
+            menu.addItem(check)
+        }
+        if recovery.updates != nil {
             let automatic = NSMenuItem(title: "Automatic updates", action: #selector(toggleUpdates), keyEquivalent: "")
             automatic.target = self
             automatic.state = automaticUpdates ? .on : .off

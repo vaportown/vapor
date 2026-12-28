@@ -7,6 +7,28 @@ import XCTest
 
 @MainActor
 final class DesktopTelemetryTests: XCTestCase {
+    // [screen.tap] Only a click on Try again can repeat a failed save.
+    func testRetrySavesOnlyTheChoiceThePersonMade() async {
+        for share in [false, true] {
+            var commands = [DesktopTelemetry.Command]()
+            var offers = 0
+            let telemetry = DesktopTelemetry(invoke: { command in
+                commands.append(command)
+                if command == .notice { return "Disclosure" }
+                return commands.count == 2 ? nil : ""
+            }, ask: { _ in share }, retrySave: { choice in
+                XCTAssertEqual(choice, share)
+                offers += 1
+                return offers == 1
+            })
+            await telemetry.start(interactive: true)
+            let choice: DesktopTelemetry.Command = share ? .acknowledge : .disable
+            XCTAssertEqual(commands, [.notice, choice, choice])
+            XCTAssertEqual(offers, 1)
+            XCTAssertEqual(telemetry.canRecord, share)
+        }
+    }
+
     func testPendingNoticeRequiresAnExplicitChoiceBeforeEvents() async {
         for choice in [true, false] {
             for saved in [true, false] {
@@ -20,7 +42,7 @@ final class DesktopTelemetryTests: XCTestCase {
                 }, ask: { disclosure in
                     displayed.append(disclosure)
                     return choice
-                }, saveFailed: { errors += 1 })
+                }, retrySave: { _ in errors += 1; return false })
                 telemetry.record(.rexReady)
                 await telemetry.start(interactive: true)
                 XCTAssertEqual(commands, [.notice, choice ? .acknowledge : .disable])
@@ -29,6 +51,25 @@ final class DesktopTelemetryTests: XCTestCase {
                 XCTAssertEqual(telemetry.canRecord, choice && saved)
             }
         }
+    }
+
+    func testCancellingARetryKeepsThisAppFromSendingReports() async {
+        var commands = [DesktopTelemetry.Command]()
+        var offers = 0
+        let telemetry = DesktopTelemetry(invoke: { command in
+            commands.append(command)
+            return command == .notice ? "" : nil
+        }, retrySave: { share in
+            XCTAssertFalse(share)
+            offers += 1
+            return offers == 1
+        })
+        await telemetry.start(interactive: true)
+        await telemetry.disable()
+        telemetry.record(.launch)
+        XCTAssertEqual(commands, [.notice, .disable, .disable])
+        XCTAssertEqual(offers, 2)
+        XCTAssertFalse(telemetry.canRecord)
     }
 
     func testOnlyInteractiveLaunchCanShowTheSharingNotice() {
@@ -48,7 +89,7 @@ final class DesktopTelemetryTests: XCTestCase {
                     commands.append($0)
                     return response
                 }, ask: { _ in XCTFail("Unexpected notice"); return true },
-                saveFailed: { XCTFail("No preference changed") })
+                retrySave: { _ in XCTFail("No preference changed"); return false })
                 await telemetry.start(interactive: interactive)
                 XCTAssertEqual(commands, interactive ? [.notice] : [])
                 XCTAssertEqual(telemetry.canRecord, !interactive || response != nil)

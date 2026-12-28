@@ -680,7 +680,7 @@ final class MissionChecksTests: XCTestCase {
         XCTAssertEqual(unauthorizedResult, .failure(.httpMessage(401, "unauthorized")))
         XCTAssertEqual(
             MissionChecksModel.describe(.httpMessage(401, "unauthorized")),
-            "The daemon refused the local token. Restart Vapor to reconnect."
+            "The local service denied access to Field checks."
         )
         XCTAssertEqual(
             MissionChecksModel.describe(.httpMessage(403, "Use Field from a local terminal or a running Vapor session")),
@@ -706,6 +706,18 @@ final class MissionChecksTests: XCTestCase {
         // 8. Stopped server / closed socket returns .connectFailed.
         server.stop()
         XCTAssertEqual(client.fetchFieldChecks(folder: "/tmp/repo"), .failure(.connectFailed))
+    }
+
+    // [screen.restart] Failed inspections do not establish whether a service restart or update helps.
+    func testInspectionFailuresDescribeOnlyWhatTheRequestEstablished() {
+        for error: DaemonClientError in [.missingToken, .connectFailed, .httpError(401),
+                                         .httpMessage(401, "unauthorized"), .httpError(403), .httpError(404)] {
+            let message = MissionChecksModel.describe(error)
+            XCTAssertFalse(message.contains("not running"), message)
+            XCTAssertFalse(message.contains("Restart"), message)
+            XCTAssertFalse(message.contains("Update"), message)
+            XCTAssertFalse(message.contains("token"), message)
+        }
     }
 
     // MARK: MissionChecksModel Behavior
@@ -820,6 +832,10 @@ final class MissionChecksTests: XCTestCase {
         XCTAssertEqual(model.errorMessage, "Open a Git worktree with a .vapor/checks.json file.")
         XCTAssertNil(model.report)
         XCTAssertEqual(model.checkedMissions.map(\.id), ["m-z", "m-b"])
+        XCTAssertEqual(model.inspectionTitle, "Try again")
+        model.folder = "/tmp/good-repo"
+        XCTAssertNil(model.errorMessage)
+        XCTAssertEqual(model.inspectionTitle, "Inspect")
     }
 
     @MainActor
@@ -828,6 +844,7 @@ final class MissionChecksTests: XCTestCase {
         let startedFirst = expectation(description: "First inspect started")
         let startedSecond = expectation(description: "Second inspect started")
         let startedThird = expectation(description: "Third inspect started")
+        let startedFourth = expectation(description: "Inspection before path edit")
 
         let model = MissionChecksModel { folder in
             await withCheckedContinuation { continuation in
@@ -835,6 +852,7 @@ final class MissionChecksTests: XCTestCase {
                 if folder == "/repo/first" { startedFirst.fulfill() }
                 if folder == "/repo/second" { startedSecond.fulfill() }
                 if folder == "/repo/third" { startedThird.fulfill() }
+                if folder == "/repo/fourth" { startedFourth.fulfill() }
             }
         }
 
@@ -876,9 +894,60 @@ final class MissionChecksTests: XCTestCase {
         XCTAssertEqual(model.report, secondReport)
         XCTAssertNil(model.errorMessage)
         XCTAssertFalse(model.loading)
+
+        model.inspect(folder: "/repo/fourth")
+        await fulfillment(of: [startedFourth], timeout: 2.0)
+        let fourthTask = model.inspectTask
+        model.folder = "/repo/other"
+        pending.withLock { $0.removeValue(forKey: "/repo/fourth") }?.resume(returning: .failure(.httpError(404)))
+        await fourthTask?.value
+        XCTAssertFalse(model.loading)
+        XCTAssertNil(model.errorMessage)
+        XCTAssertNotEqual(model.inspectionTitle, "Try again")
     }
 
     // MARK: SwiftUI Narrow & Wide Rendering
+
+    // [screen.tap] [update.signed] The same update must stay actionable in each window.
+    @MainActor
+    func testFeedNoticesShareTheOfferAndRetireItOnRecovery() throws {
+        let model = MissionChecksModel { _ in .failure(.connectFailed) }
+        let screen = VaporPopoverController(daemonClient: DaemonClient(tokenProvider: { nil }))
+        model.recovery = screen.recovery
+        var checks = 0
+        var opens = 0
+        screen.onRequestOpenInRex = { opens += 1 }
+        model.apply(missions: [], connection: .formatMismatch)
+        XCTAssertFalse(model.hasLiveRequirements)
+        func banner() throws -> FeedNotice {
+            try XCTUnwrap(FeedNotice(model.connection, for: .missions, offering: model.recovery.action))
+        }
+        let fallback = try banner()
+        XCTAssertTrue(fallback.title.contains("mission checks"))
+        XCTAssertEqual(fallback.action, .openRex)
+        model.recovery.recover(.openRex, connection: model.connection)
+        XCTAssertEqual(opens, 1)
+        screen.recovery.updateCheck = .init(enabled: true) { checks += 1 }
+        let check = try XCTUnwrap(banner().action)
+        XCTAssertEqual(check, .check)
+        XCTAssertTrue(try banner().detail?.contains("Missions") == true)
+        model.recovery.recover(check, connection: model.connection)
+        XCTAssertEqual(checks, 1)
+        screen.recovery.updateCheck?.enabled = false
+        XCTAssertEqual(try banner().action, .busy)
+        model.recovery.recover(check, connection: model.connection)
+        screen.recovery.updateCheck?.enabled = true
+        for state: DaemonConnectionState in [.connecting, .offline("Disconnected"), .authRefused] {
+            model.apply(missions: [], connection: state)
+            XCTAssertFalse(model.hasLiveRequirements)
+            XCTAssertNil(try banner().action)
+        }
+        model.apply(missions: [], connection: .connected(rex: .connected))
+        XCTAssertTrue(model.hasLiveRequirements)
+        XCTAssertNil(FeedNotice(model.connection, for: .missions, offering: model.recovery.action))
+        model.recovery.recover(check, connection: model.connection)
+        XCTAssertEqual(checks, 1)
+    }
 
     @MainActor
     func testMissionChecksViewRendersAtNarrowAndWideSizes() async throws {
@@ -911,6 +980,10 @@ final class MissionChecksTests: XCTestCase {
         // Fresh start at narrow (360x480) and wide (860x640).
         let freshModel = MissionChecksModel { _ in .failure(.connectFailed) }
         for size in [NSSize(width: 360, height: 480), NSSize(width: 860, height: 640)] {
+            freshModel.apply(missions: [], connection: .connecting)
+            try render(freshModel, size: size)
+            freshModel.apply(missions: [], connection: .formatMismatch)
+            freshModel.recovery.updateCheck = .init(enabled: true) {}
             try render(freshModel, size: size)
         }
 

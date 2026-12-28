@@ -10,7 +10,7 @@
 //! page by page. The answers stay above the request and count once every row was in view.
 
 use crate::cursor::{Field, Typed};
-use crate::dictation::{Dictation, End, Taps};
+use crate::dictation::{self, Dictation, End, MICROPHONE_TAP, Taps};
 use crate::fit::{self, Token};
 use crate::tiles;
 use crate::view::{
@@ -63,8 +63,6 @@ const CLEAR: Secs = 2;
 const GOES_ON: &str = "The item goes away when it's done.";
 /// For an item that no single key may answer.
 const CHOOSE: &str = "Press ← or → to choose an answer first.";
-/// Tap key for opening macOS Microphone settings when dictation permission is denied.
-const MICROPHONE_TAP: &str = "microphone-settings";
 
 #[derive(Debug, Default)]
 pub struct Queue {
@@ -1126,46 +1124,17 @@ impl Queue {
         let spoken = self.voice.shown(field).filter(|_| hears);
         let field = spoken.as_ref().unwrap_or(field);
         // What the voice waits for, what it asks, or why it stopped.
-        let note = self.voice.now().filter(|_| hears).and_then(|now| now.note);
-        let note = note.or_else(|| self.unheard.clone()).filter(|_| writes);
-        let note = note
-            .iter()
-            .flat_map(|note| wrap(note, usize::from(cx.width), 0));
-        let mut note: Vec<Line> = note
-            .map(|words| row(need, Piece::new(Tone::Text, words)))
-            .collect();
-        if writes && self.unheard.is_some() && self.voice.microphone_denied() {
-            for words in wrap(crate::voice::MICROPHONE_WHY, usize::from(cx.width), 0) {
-                note.push(row(need, Piece::new(Tone::Dim, words)));
-            }
-            let cue = if cx.width >= 34 {
-                vec![
-                    Piece::new(Tone::Dim, "Microphone  "),
-                    Piece::new(Tone::Text, "Rex Server  "),
-                    Piece::switch(true, Tone::Good),
-                ]
-            } else {
-                vec![
-                    Piece::new(Tone::Text, "Rex Server  "),
-                    Piece::switch(true, Tone::Good),
-                ]
-            };
-            note.push(Line::new(key(need), cue));
-            if crate::guide::can_open_microphone_settings() {
-                let label = if cx.width >= 30 {
-                    "Open Microphone settings ↗"
-                } else {
-                    "Microphone settings ↗"
-                };
-                note.push(Line {
-                    tap: Some(Tap(MICROPHONE_TAP.into())),
-                    ..Line::new(
-                        key(need),
-                        vec![Piece::tap(Tone::Changed, label, MICROPHONE_TAP)],
-                    )
-                });
-            }
-        }
+        let note = if writes && self.unheard.is_some() && self.voice.microphone_denied() {
+            dictation::microphone_notice(cx.width, MICROPHONE_TAP, |piece| row(need, piece))
+        } else {
+            let note = self.voice.now().filter(|_| hears).and_then(|now| now.note);
+            note.or_else(|| self.unheard.clone())
+                .filter(|_| writes)
+                .iter()
+                .flat_map(|note| wrap(note, usize::from(cx.width), 0))
+                .map(|words| row(need, Piece::new(Tone::Text, words)))
+                .collect()
+        };
         let on = shown.on.filter(|_| here);
         let mut lines = pills(need, &shown.choices, on, self.ticks(need), cx);
         let takes = shown.choices.contains(&Choice::Write);
@@ -1720,7 +1689,9 @@ impl Part for Queue {
 
     fn tap(&mut self, tap: &Tap, home: &Home, cx: &Cx) -> Did {
         if tap.0 == MICROPHONE_TAP {
-            self.voice.open_microphone_settings();
+            if self.writing && self.unheard.is_some() {
+                self.voice.open_microphone_settings();
+            }
             return Did::Done;
         }
         if let Some((_, code)) = KEYS.iter().find(|(name, _)| tap.0 == *name) {
