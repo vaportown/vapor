@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Volatile question content, tied to the authenticated process holding the
 //! terminal. Only the long poll for this revision can take an answer.

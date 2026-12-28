@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! A login as the list at a limit takes it ([`vapor_core::order`]). The sessions and the daemon
 //! describe a login here alone, so they can't see two different ones.

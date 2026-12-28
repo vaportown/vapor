@@ -1,5 +1,5 @@
 # Copyright 2026 XTE Industries LLC
-# SPDX-License-Identifier: FSL-1.1-MIT
+# SPDX-License-Identifier: MIT
 
 """Exercise the CLI against an isolated legacy host and a recording service manager."""
 import errno

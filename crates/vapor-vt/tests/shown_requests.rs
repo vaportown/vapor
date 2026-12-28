@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! What a person reads before they answer a client's request from Vapor's own screen,
 //! for each recorded menu. `None` sends them to the client instead.

@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Prints one frame of the screen, from a made-up day, so that a person can review it.
 //!
@@ -51,7 +51,7 @@ const HELP: &str = "look [--width N] [--height N] [--dark | --light] [--plain] [
      [--state careful|queue|needs|twenty|long-request|spoken|download|offline|prompt]
      [--state started|uncounted|voice|voice-paused|voice-asks|voice-denied|used-up|instead]
      [--state first-run|sign-in|no-rex|defaults|key|remote-control]
-     [--state connections|mixed|bound|blocked]
+     [--state connections|mixed|bound|blocked|managed|managed-empty|managed-invalid|managed-stale|mixed-defaults]
      [--type TEXT] [--tap WORDS] [--keys \"tab right ctrl+f\"] [--point WORDS] [--svg FILE] [--overlay FILE]
 look --all FOLDER";
 
@@ -170,6 +170,13 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         ),
         ("bound", "bound", "", "tab", ""),
         ("blocked", "blocked", "", "tab", ""),
+        ("managed", "managed", "", "tab", ""),
+        ("managed-default", "managed", "", "tab down", ""),
+        ("managed-save", "managed", "", "tab down down down down", ""),
+        ("managed-empty", "managed-empty", "", "tab", ""),
+        ("managed-invalid", "managed-invalid", "", "tab", ""),
+        ("managed-stale", "managed-stale", "", "tab", ""),
+        ("mixed-defaults", "mixed-defaults", "", "tab", ""),
         ("used-up", "busy", "", "tab down down enter", ""),
         ("names", "busy", "", "space @ s", ""),
         ("folders", "busy", "", "space @ f o l d e r enter", ""),
@@ -207,6 +214,13 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         ),
         ("bound", "bound", "", "tab", ""),
         ("blocked", "blocked", "", "tab", ""),
+        ("managed", "managed", "", "tab", ""),
+        ("managed-default", "managed", "", "tab down", ""),
+        ("managed-save", "managed", "", "tab down down down down", ""),
+        ("managed-empty", "managed-empty", "", "tab", ""),
+        ("managed-invalid", "managed-invalid", "", "tab", ""),
+        ("managed-stale", "managed-stale", "", "tab", ""),
+        ("mixed-defaults", "mixed-defaults", "", "tab", ""),
         ("search", "busy", "", "ctrl+f l o c k", ""),
         ("tile", "busy", "", "ctrl+u right right down", ""),
         ("session", "busy", "", "", "Found the race"),
@@ -348,11 +362,10 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         ("list-crowd", "crowd", "", "", ""),
         ("list-stopped", "stopped", "", "", ""),
         ("list-old-daemon", "old-daemon", "", "", ""),
-        ("list-working", "busy", "9 work", "", ""),
+        ("list-projects", "projects", "", "", ""),
         ("list-closed", "busy", "closed in the last", "", ""),
         ("list-chapters", "busy", "Draft the 2.4", "right", ""),
-        ("list-folded", "busy", "Port the search", "left", ""),
-        ("list-newest", "busy", "Port the search", "shift+tab", ""),
+        ("list-outside", "busy", "Outside Rex", "", ""),
     ];
     let real = [
         (36, 20, false),
@@ -547,7 +560,16 @@ impl Shot {
             rex,
             startup: if matches!(
                 self.state.as_str(),
-                "defaults" | "update" | "key" | "remote-control" | "connections" | "blocked"
+                "defaults"
+                    | "update"
+                    | "key"
+                    | "remote-control"
+                    | "connections"
+                    | "blocked"
+                    | "managed"
+                    | "managed-empty"
+                    | "managed-invalid"
+                    | "managed-stale"
             ) {
                 Startup::Automatic
             } else {
@@ -594,6 +616,43 @@ impl Shot {
             "quiet" | "awake" | "unlocked" | "key" | "remote-control" => (sample::quiet(), ""),
             "first-run" | "sign-in" | "no-rex" => (sample::first_run(), ""),
             "connections" => (sample::connections(), "Check the build"),
+            "managed" | "managed-empty" | "managed-invalid" | "managed-stale"
+            | "mixed-defaults" => {
+                let mut home = match self.state.as_str() {
+                    "mixed-defaults" => {
+                        let mut home = sample::quiet();
+                        home.choices.connections = sample::connections().choices.connections;
+                        home
+                    }
+                    "managed-empty" | "managed-invalid" => sample::first_run(),
+                    _ => sample::connections(),
+                };
+                home.choices.connection_policy.managed = true;
+                home.choices.connection_policy.managed_preferences = true;
+                home.choices.connection_policy.connections_only = self.state != "mixed-defaults";
+                home.choices.connections_invalid = self.state == "managed-invalid";
+                if !home.choices.connections.is_empty() {
+                    for index in [1, 2] {
+                        let c = &home.choices.connections[index];
+                        let stale = self.state == "managed-stale" && index == 2;
+                        let default = vapor_proto::connection::ConnectionDefault {
+                            id: c.id.clone(),
+                            revision: if stale {
+                                "b".repeat(64)
+                            } else {
+                                c.revision.clone()
+                            },
+                            admin: index == 1,
+                            stale,
+                        };
+                        home.choices
+                            .connection_policy
+                            .defaults
+                            .insert(c.source.provider(), default);
+                    }
+                }
+                (home, "Check the build")
+            }
             "mixed" | "bound" => {
                 let mut home = sample::quiet();
                 home.choices.connections = sample::connections().choices.connections;

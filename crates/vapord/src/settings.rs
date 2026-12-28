@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! What Vapor does by itself, and where the person keeps each choice.
 
@@ -536,6 +536,23 @@ async fn change(
     quality: Option<Quality>,
     confirm: bool,
 ) -> Reply {
+    // A first-run answer can arrive from a screen opened before a policy
+    // change. Refuse the entire edit before writing any of its settings.
+    if to.iter().any(|(setting, on)| {
+        *on && matches!(
+            setting,
+            Setting::ClaimResets
+                | Setting::SwitchLogins
+                | Setting::OtherClients
+                | Setting::SummarizeSessions
+                | Setting::SummarizeWithClaudeCodexAntigravity
+                | Setting::RenewSignIns
+                | Setting::Shepherd
+                | Setting::ContinueTurns
+        )
+    }) {
+        crate::home::connections::logins(state)?;
+    }
     // Reject conflicting answers before writing any part of the list.
     // Older screens also send confirm, so that alone cannot add readers.
     let approved = match to.remove(&Setting::SummarizeWithClaudeCodexAntigravity) {
@@ -622,6 +639,27 @@ mod tests {
         DaemonState::load_or_new(Default::default(), Some(pool), None)
             .unwrap()
             .with_home_dir(home.to_owned())
+    }
+
+    // [settings.now] [settings.first-run]
+    #[tokio::test]
+    async fn a_stale_setup_cannot_enable_subscription_work() {
+        let dir = crate::TempDir::new("settings-connections");
+        let state = daemon(&dir);
+        let before = read(&state);
+        state.connections_only_for_test(true);
+        let accepted = Setting::FIRST_RUN.map(|setting| (setting, true));
+        assert!(set(&state, accepted.into(), true).await.is_err());
+        state.connections_only_for_test(false);
+        assert_eq!(read(&state), before);
+        assert!(
+            state
+                .vapor_store()
+                .unwrap()
+                .shepherd_missions()
+                .unwrap()
+                .is_empty()
+        );
     }
 
     // [settings.now] [settings.first-run]

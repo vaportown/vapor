@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Concurrent reads of the same verified chapter may share the Trail subprocess.
 //! Redaction and final source checks belong to each caller.

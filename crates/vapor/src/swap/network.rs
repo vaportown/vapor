@@ -1,8 +1,8 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
-//! Codex can keep a turn open while waiting for a network that has returned.
-//! Only the wrapper that sent Escape can treat its acknowledgement as retryable.
+//! A stuck Codex turn needs Escape. A failed workspace lookup already
+//! ended the turn. Both wait for two answers from the subscription host.
 
 use super::{
     CodexState, FailureKind, FailureRead, FailureReader, Observed, ScreenClassification,
@@ -81,11 +81,12 @@ pub(super) struct Recovery {
 enum Phase {
     #[default]
     Idle,
-    Checking {
-        next: Instant,
-        request: Option<(u64, Receiver<State>)>,
-        // First and most recent successful check in one uninterrupted run.
-        online_since: Option<(u64, u64)>,
+    Checking(Checks),
+    Routing {
+        id: String,
+        eligible_ms: u64,
+        checks: Checks,
+        verified_ms: Option<u64>,
     },
     Escaped {
         failure: TurnFailure,
@@ -99,6 +100,13 @@ enum Phase {
     Leave,
 }
 
+struct Checks {
+    next: Instant,
+    request: Option<(u64, Receiver<State>)>,
+    // First and most recent successful check in one uninterrupted run.
+    online_since: Option<(u64, u64)>,
+}
+
 fn confirmed_interrupt(records: &str) -> bool {
     // An abort also sets disputed_completion. It is expected only after our
     // Escape. A new turn, an open question, or a partial record vetoes retry.
@@ -109,6 +117,43 @@ fn confirmed_interrupt(records: &str) -> bool {
 impl Recovery {
     pub(super) fn pending(&self) -> bool {
         !matches!(self.phase, Phase::Idle)
+    }
+
+    pub(super) fn checking_route(&self) -> bool {
+        matches!(self.phase, Phase::Routing { .. })
+    }
+
+    pub(super) fn route_ready(&self) -> bool {
+        matches!(
+            self.phase,
+            Phase::Routing {
+                verified_ms: Some(_),
+                ..
+            }
+        )
+    }
+
+    // The ordinary idle reader has verified the writer, the turn, and the
+    // retry budget. Repeated reads must leave the same probe in flight.
+    pub(super) fn check_route(
+        &mut self,
+        owner: (Instant, u64, u64),
+        id: String,
+        now: Instant,
+        eligible_ms: u64,
+    ) {
+        if self.owner == Some(owner)
+            && matches!(&self.phase, Phase::Routing { id: pending, .. } if pending == &id)
+        {
+            return;
+        }
+        self.owner = Some(owner);
+        self.phase = Phase::Routing {
+            id,
+            eligible_ms,
+            checks: Checks::new(now),
+            verified_ms: None,
+        };
     }
 
     /// The input generation, client, and automatic-help revision must all
@@ -132,6 +177,27 @@ impl Recovery {
             }
             self.owner = Some(owner);
         }
+        if let Phase::Routing {
+            checks,
+            verified_ms,
+            ..
+        } = &mut self.phase
+        {
+            // After the paste, the ordinary Enter guard checks the exact
+            // echo. Before it, only the empty editor can keep the probe.
+            if !allowed
+                || frame != Frame::Other
+                || seen.working
+                || !seen.clear_to_submit
+                || (verified_ms.is_none() && !seen.at_empty_prompt)
+                || verified_ms.is_some_and(|at| !fresh(seen.now_ms, at))
+            {
+                self.phase = Phase::Idle;
+            } else if verified_ms.is_none() && checks.poll(seen, interval, check).is_some() {
+                *verified_ms = Some(seen.now_ms);
+            }
+            return None;
+        }
         if frame == Frame::Other {
             self.phase = Phase::Idle;
             return None;
@@ -141,7 +207,7 @@ impl Recovery {
             return None;
         }
         if frame == Frame::Interrupted {
-            if matches!(self.phase, Phase::Checking { .. }) {
+            if matches!(self.phase, Phase::Checking(_)) {
                 self.phase = Phase::Leave;
             }
             if let Phase::Escaped { failure, until } = &self.phase
@@ -160,45 +226,12 @@ impl Recovery {
             self.phase = Phase::Leave;
         }
         if matches!(self.phase, Phase::Idle) {
-            self.phase = Phase::Checking {
-                next: now + interval,
-                request: None,
-                online_since: None,
-            };
+            self.phase = Phase::Checking(Checks::new(now + interval));
         }
-        let Phase::Checking {
-            next,
-            request,
-            online_since,
-        } = &mut self.phase
-        else {
+        let Phase::Checking(checks) = &mut self.phase else {
             return None;
         };
-        let Some((sent, reply)) = request else {
-            if now >= *next {
-                *request = Some((seen.now_ms, check()));
-            }
-            return None;
-        };
-        let fresh = matches!(seen.now_ms.checked_sub(*sent), Some(0..=10_000));
-        let online = match reply.try_recv() {
-            Err(TryRecvError::Empty) if fresh => return None,
-            Ok(State::Online) => fresh,
-            _ => false,
-        };
-        *request = None;
-        *next = now + interval;
-        if !online {
-            *online_since = None;
-            return None;
-        }
-        // A successful check from before sleep doesn't count after wake.
-        let first = online_since.take().and_then(|(first, last)| {
-            let gap = Duration::from_millis(seen.now_ms.checked_sub(last)?);
-            (gap <= interval + Duration::from_secs(10)).then_some(first)
-        });
-        *online_since = Some((first.unwrap_or(seen.now_ms), seen.now_ms));
-        first.map(|at_ms| TurnFailure {
+        checks.poll(seen, interval, check).map(|at_ms| TurnFailure {
             id: format!("codex-network-{at_ms}"),
             at_ms,
             kind: FailureKind::Transient,
@@ -219,12 +252,36 @@ impl Recovery {
     }
 
     pub(super) fn read(
-        &self,
+        &mut self,
         now: Instant,
         reader: &mut FailureReader,
         output: Instant,
     ) -> FailureRead {
         let read = reader.continuation_failure(output);
+        if let Phase::Routing {
+            id,
+            eligible_ms,
+            verified_ms,
+            ..
+        } = &self.phase
+            && let FailureRead::Ready(latest) = &read
+        {
+            if let Some(failure) = latest
+                && failure.kind == FailureKind::CodexRouting
+                && &failure.id == id
+            {
+                return if verified_ms.is_some() {
+                    FailureRead::Reconnected {
+                        failure: failure.clone(),
+                        eligible_ms: *eligible_ms,
+                    }
+                } else {
+                    FailureRead::Ready(None)
+                };
+            } else {
+                self.phase = Phase::Idle;
+            }
+        }
         if let Phase::Interrupted { failure, until } = &self.phase
             && now <= *until
             && matches!(read, FailureRead::Ready(None))
@@ -242,6 +299,48 @@ impl Recovery {
             return FailureRead::Ready(Some(failure.clone()));
         }
         read
+    }
+}
+
+fn fresh(now: u64, sent: u64) -> bool {
+    matches!(now.checked_sub(sent), Some(0..=10_000))
+}
+
+impl Checks {
+    fn new(next: Instant) -> Self {
+        Self {
+            next,
+            request: None,
+            online_since: None,
+        }
+    }
+
+    fn poll(&mut self, seen: Observed, interval: Duration, check: &Probe) -> Option<u64> {
+        let Some((sent, reply)) = &self.request else {
+            if seen.now >= self.next {
+                self.request = Some((seen.now_ms, check()));
+            }
+            return None;
+        };
+        let fresh = fresh(seen.now_ms, *sent);
+        let online = match reply.try_recv() {
+            Err(TryRecvError::Empty) if fresh => return None,
+            Ok(State::Online) => fresh,
+            _ => false,
+        };
+        self.request = None;
+        self.next = seen.now + interval;
+        if !online {
+            self.online_since = None;
+            return None;
+        }
+        // A successful check from before sleep doesn't count after wake.
+        let first = self.online_since.take().and_then(|(first, last)| {
+            let gap = Duration::from_millis(seen.now_ms.checked_sub(last)?);
+            (gap <= interval + Duration::from_secs(10)).then_some(first)
+        });
+        self.online_since = Some((first.unwrap_or(seen.now_ms), seen.now_ms));
+        first
     }
 }
 
@@ -308,10 +407,10 @@ mod tests {
         let seen = Observed {
             now: owner.0 + Duration::from_secs(at),
             now_ms: at * 1000,
-            at_empty_prompt: frame == Interrupted,
+            at_empty_prompt: frame != Waiting,
             working: frame == Waiting,
             last_typed_ms: None,
-            clear_to_submit: frame == Interrupted,
+            clear_to_submit: frame != Waiting,
         };
         recovery.observe(
             owner,
@@ -325,6 +424,47 @@ mod tests {
                 rx
             },
         )
+    }
+
+    // [settings.now] Even the second success grants no permission to send
+    // Escape to an idle editor or to submit a different turn.
+    #[test]
+    fn lookup_checks_belong_to_one_untouched_turn() {
+        let start = Instant::now();
+        let owner = (start, 1, 1);
+        let in_flight = || {
+            let mut recovery = Recovery::default();
+            recovery.check_route(owner, "first".into(), start, 0);
+            for at in [0, 0, 20] {
+                assert!(observe(&mut recovery, owner, at, Other, true, Online).is_none());
+                assert!(!recovery.route_ready());
+            }
+            recovery
+        };
+        for (input, revision, allowed, frame) in [
+            (2, 1, true, Other),
+            (1, 2, true, Other),
+            (1, 1, false, Other),
+            (1, 1, true, Waiting),
+            (1, 1, true, Interrupted),
+        ] {
+            let mut recovery = in_flight();
+            let changed = (start, input, revision);
+            assert!(observe(&mut recovery, changed, 20, frame, allowed, Online).is_none());
+            assert!(!recovery.checking_route());
+        }
+        let mut recovery = in_flight();
+        recovery.check_route(owner, "first".into(), start, 20_000);
+        assert!(observe(&mut recovery, owner, 20, Other, true, Online).is_none());
+        assert!(recovery.route_ready());
+        recovery.check_route(owner, "second".into(), start, 20_000);
+        assert!(!recovery.route_ready());
+
+        let mut stale = in_flight();
+        assert!(observe(&mut stale, owner, 20, Other, true, Online).is_none());
+        assert!(stale.route_ready());
+        assert!(observe(&mut stale, owner, 31, Other, true, Online).is_none());
+        assert!(!stale.route_ready());
     }
 
     // [settings.now]

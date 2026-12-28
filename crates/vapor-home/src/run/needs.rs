@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! [queue.first] One status for the whole Needs you list in the pane that displays it.
 //! Rex decides which visits count as read. Keep the person's words out of its activity list.

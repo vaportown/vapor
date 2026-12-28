@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Finds a Claude conversation that was started outside Vapor, so `vapor sessions resume
 //! <conversation-id>` can open it under the wrapper.

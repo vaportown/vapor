@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! What the daemon's records and the panes in Rex say about each other: a pane shows its
 //! session's title, and a session knows when its pane was closed.
@@ -401,7 +401,7 @@ impl DaemonState {
                     state.sweep_panes(Self::now_secs()).await;
                 }
             };
-            tokio::join!(titles, sweep);
+            tokio::join!(titles, sweep, rex_link::keep_tabs(&state));
         })
     }
 

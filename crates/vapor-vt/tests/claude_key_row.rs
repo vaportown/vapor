@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Under a request, Claude Code 2.1.357 names only the keys that fit the choice with the
 //! pointer. "tab to amend" goes with "Yes" and "No", and is missing on the choices between

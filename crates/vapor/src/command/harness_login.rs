@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! `vapor harness login`: adds a login, or signs in to one again.
 //!
@@ -62,6 +62,7 @@ pub(super) fn parse(args: impl Iterator<Item = String>) -> Result<Who, String> {
 /// Returns 0 once the client confirms sign-in, even if the login is on hold.
 pub(super) async fn run(who: Who) -> Result<i32, String> {
     crate::client::require_person_context("Signing in")?;
+    vapor_providers::connections::allow_subscriptions()?;
     crate::client::local_endpoint().map_err(|_| ELSEWHERE)?;
     let home = vapor_os::paths::local_client_home().ok_or("Set HOME first.")?;
     let client = VaporClient::from_env()?;

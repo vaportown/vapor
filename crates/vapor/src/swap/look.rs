@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! A permission request can be longer than its pane. Vapor stands between the client and the
 //! terminal, so it can give the client alone a terminal that is large enough, for a moment.

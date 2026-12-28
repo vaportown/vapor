@@ -1,5 +1,5 @@
 # Copyright 2026 XTE Industries LLC
-# SPDX-License-Identifier: FSL-1.1-MIT
+# SPDX-License-Identifier: MIT
 
 """A stand-in for `claude`, `codex`, and `agy`. It draws the screens that Vapor recognizes, keeps the records that the real
 clients keep, and never talks to anybody.

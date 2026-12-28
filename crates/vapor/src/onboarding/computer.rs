@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! What the setup on the screen learns from this computer and does there: which clients are
 //! installed, who is signed in to them, and a service that keeps the daemon running.
@@ -187,17 +187,21 @@ impl ThisComputer {
 
     /// Looks at everything once, and returns what `report` said last.
     fn look_once(&self, report: &mut dyn FnMut(Here) -> bool) -> bool {
+        // A managed device or unreadable configuration must never trigger
+        // subscription discovery or import a login named by the shell.
+        let catalog = vapor_providers::connections::read(&self.home);
+        let may_sign_in = catalog.as_ref().is_ok_and(|c| !c.policy.connections_only);
         let programs = CLIENTS.map(|(client, kind)| {
             let program = logins::program(kind, &self.home);
             (client, Place::own(kind, &self.home), program)
         });
         let known = wait(async {
             let rex = crate::doctor::ask_rex(crate::rex::find_rex_binary());
-            Ok(tokio::join!(rex, self.has_login(), self.startup()))
+            let has_login = async { may_sign_in && self.has_login().await };
+            Ok(tokio::join!(rex, has_login, self.startup()))
         });
         let (rex, subscription, startup) = known.unwrap_or((None, true, Startup::Install));
-        let configured = vapor_providers::connections::list(&self.home)
-            .is_ok_and(|connections| !connections.is_empty());
+        let configured = !may_sign_in || catalog.is_ok_and(|c| !c.connections.is_empty());
         let login = subscription || configured;
         let mut here = Here {
             // A Rex that gives no answer may still start. The daemon says how that ends.
@@ -213,7 +217,7 @@ impl ThisComputer {
                 .collect(),
         };
         let goes_on = report(here.clone());
-        if subscription {
+        if subscription && may_sign_in {
             // Only this program sees the folder that the person's shell names.
             let _ = wait(async {
                 let client = VaporClient::from_env()?;
@@ -255,6 +259,7 @@ impl Computer for ThisComputer {
     }
 
     fn add(&self, clients: &[Client]) -> Result<(), String> {
+        vapor_providers::connections::allow_subscriptions()?;
         let found = self
             .found
             .lock()
@@ -272,6 +277,7 @@ impl Computer for ThisComputer {
     }
 
     fn sign_in(&self, client: Client) -> Result<(), String> {
+        vapor_providers::connections::allow_subscriptions()?;
         wait(async {
             let daemon = self.daemon().await?;
             let request = serde_json::to_vec(&HomeRequest::AddLogin { client })
@@ -428,6 +434,22 @@ mod tests {
                                  "payer":"Work", "credential_env":"WORK_API_KEY"}],
             });
             fs::write(dir.join("connections.json"), config.to_string()).unwrap();
+            let here = looks(&computer(&home));
+            assert_eq!(here.len(), 1);
+            assert!(here[0].login);
+            assert!(home.logins().is_empty());
+            assert_eq!(home.calls("claude auth status"), 0);
+            assert_eq!(home.calls("codex app-server"), 0);
+        });
+    }
+
+    // [settings.first-run] [usage.actions]
+    #[test]
+    fn unreadable_connection_settings_do_not_start_a_subscription_probe() {
+        alone(|home| async move {
+            let dir = home.0.join(".config/vapor");
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("connections.json"), "{").unwrap();
             let here = looks(&computer(&home));
             assert_eq!(here.len(), 1);
             assert!(here[0].login);

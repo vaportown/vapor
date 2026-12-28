@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! A week of missions in virtual time. Workers crash, panes open late or never, logins run
 //! empty, and the manager's answers come back broken. The person changes things. Rex, the

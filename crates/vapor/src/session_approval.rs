@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! The wrapper's commit boundary for automatic answers. A host acknowledgment is sent
 //! only after the write lock has excluded every previously admitted PTY write.

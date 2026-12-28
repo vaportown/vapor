@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! The board's rows, the defaults, and the choices made before.
 //!
@@ -614,6 +614,9 @@ async fn keep_logins(state: &DaemonState) {
     loop {
         let reader = state.clone();
         let changed = crate::blocking::run(move || {
+            if reader.allow_subscriptions().is_err() {
+                return false;
+            }
             let (home, now) = (reader.effective_home_dir(), DaemonState::now_secs());
             let logins = logins(&reader, now);
             model_cache::due(&home, &logins, now) && model_cache::refresh(&home, &logins, now)
@@ -900,11 +903,16 @@ pub(crate) fn last_folder(state: &DaemonState) -> String {
 
 pub(crate) async fn set_default(state: &DaemonState, choice: Choice) -> Reply {
     if matches!(choice.target, Target::Connection(_)) {
-        return Err(No::new(
-            Refusal::Failed,
-            "Choose a connection for each session.",
-        ));
+        return super::connections::set_default(state, choice).await;
     }
+    if choice
+        .login
+        .as_deref()
+        .is_some_and(|id| id.starts_with("connection/"))
+    {
+        return Err(super::connections::changed());
+    }
+    super::connections::logins(state)?;
     if paid(choice.target) {
         return Err(No::new(
             Refusal::Failed,

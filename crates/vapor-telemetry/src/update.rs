@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! A successful switch of the installer link and a ready daemon are separate
 //! observations. Only the former creates a receipt. No attempt ID goes on the wire.

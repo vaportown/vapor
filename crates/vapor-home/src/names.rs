@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Typed names such as `@sol` and `@max` in a prompt, and commands such as `/clear` at its
 //! start.
@@ -9,7 +9,7 @@
 
 use crate::cursor::Field;
 use crate::files::Found;
-use crate::picker::{has_connections, models, recent};
+use crate::picker::{has_connections, models, recent, restricted};
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
 use vapor_proto::home::{Choice, Client, Effort, Family, Home, Target};
@@ -251,7 +251,7 @@ fn known(home: &Home) -> impl Iterator<Item = Word> {
         .chain(folders)
         .chain([Word::Folders])
         .filter(move |word| {
-            !home.models.is_empty()
+            (!restricted(home) && !home.models.is_empty())
                 || (has_connections(home) && matches!(word, Word::Folder(_) | Word::Folders))
         })
 }
@@ -277,7 +277,7 @@ pub(crate) fn matches(word: &str, home: &Home) -> Vec<Word> {
         known(home).filter(level).collect()
     } else if word.starts_with('/') {
         let ready = |command: &Command| {
-            !home.models.is_empty()
+            (!restricted(home) && !home.models.is_empty())
                 || (has_connections(home)
                     && !matches!(
                         command,

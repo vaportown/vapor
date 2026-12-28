@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Unit tests the timed run leaves out, as libtest leaves out an ignored test. Each one
 //! waits on something outside the daemon's own code: a script runtime it starts, a timeout

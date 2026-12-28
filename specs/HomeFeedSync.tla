@@ -1,7 +1,7 @@
 -------------------------- MODULE HomeFeedSync --------------------------
 (*
  * Copyright 2026 XTE Industries LLC
- * SPDX-License-Identifier: FSL-1.1-MIT
+ * SPDX-License-Identifier: MIT
  *
  * Multi-client home feed coalescing and client state sync, modeling:
  * - Daemon `Feed` (`crates/vapord/src/home/feed.rs`): pull-based `sent: Option<Home>`,

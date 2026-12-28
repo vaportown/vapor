@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! What a prompt will start, the words for it, what the chosen model has left, and the lists
 //! of names and folders.
@@ -15,7 +15,7 @@ use std::sync::{Arc, OnceLock};
 use vapor_core::choice;
 use vapor_core::strength;
 use vapor_core::usage_outlook::{back, when};
-use vapor_proto::connection::{Selection, Source};
+use vapor_proto::connection::{ConnectionDefault, Selection, Source};
 use vapor_proto::dispatch::Started;
 use vapor_proto::home::{
     Choice, Client, Cost, Effort, Family, Home, Instead, Login, LoginState, Model, OpenRouterModel,
@@ -52,6 +52,8 @@ pub(crate) enum Hit {
     /// Shows the page with every key.
     Keys,
     MakeDefault,
+    /// A delayed tap must still name the selected revision and folder.
+    Remember(Choice),
     Pick(Word),
     OpenRouter(OpenRouterModel),
     Filters,
@@ -88,12 +90,130 @@ pub(crate) fn room(target: Target, home: &Home) -> Room {
     }
 }
 
+/// The machine policy is distinct from merely having no logins. A damaged
+/// catalog must also block starts until its folder requirements can be read.
+pub(crate) fn restricted(home: &Home) -> bool {
+    home.choices.connection_policy.connections_only || home.choices.connections_invalid
+}
+
 pub(crate) fn has_connections(home: &Home) -> bool {
-    !home.choices.connections.is_empty() || home.choices.connections_invalid
+    !home.choices.connections.is_empty()
+        || restricted(home)
+        || !home.choices.connection_policy.defaults.is_empty()
+}
+
+pub(crate) fn blocked(home: &Home) -> Option<&'static str> {
+    let team = home.choices.connection_policy.managed;
+    if home.choices.connections_invalid {
+        return Some(if team {
+            "Vapor couldn't read the team settings. Ask your administrator to check them."
+        } else {
+            "Vapor couldn't read the connections. In another terminal, run"
+        });
+    }
+    if !home.choices.connections.is_empty() || !has_connections(home) {
+        return None;
+    }
+    (restricted(home) || home.models.is_empty()).then_some(if team {
+        "No connections are available. Ask your administrator to add one."
+    } else {
+        "No connections are available. To add one, run"
+    })
+}
+
+pub(crate) fn check_command(home: &Home) -> &'static str {
+    if home.choices.connection_policy.managed {
+        CHECK_FOLDER
+    } else if home.choices.connections_invalid {
+        CHECK_CONNECTIONS
+    } else {
+        ADD_CONNECTION
+    }
+}
+
+/// The default is a recommendation in this picker. It never supplies a target.
+fn preference<'a>(home: &'a Home, c: &Selection) -> Option<&'a ConnectionDefault> {
+    home.choices
+        .connection_policy
+        .defaults
+        .get(&c.source.provider())
+}
+
+pub(crate) fn default_label(home: &Home, c: &Selection) -> Option<&'static str> {
+    let default = preference(home, c).filter(|d| d.matches(c))?;
+    Some(if default.admin {
+        "Team default"
+    } else {
+        "Your default"
+    })
+}
+
+/// One invitation to review the team's choices on an otherwise empty Home.
+/// Tapping it opens the picker without selecting a destination.
+pub(crate) fn team_hint(pick: &Pick, home: &Home, cx: &Cx) -> Option<Line> {
+    let policy = &home.choices.connection_policy;
+    if !restricted(home)
+        || !policy.managed
+        || !cx.focused
+        || home.rex != vapor_proto::home::Rex::Connected
+        || !home.sessions.is_empty()
+        || !home.needs.is_empty()
+        || !home.missions.is_empty()
+    {
+        return None;
+    }
+    let choice = pick.choice(home);
+    let words = if home.choices.connections_invalid {
+        "Vapor couldn't read team settings.".into()
+    } else if home.choices.connections.is_empty() {
+        "No team connections are available.".into()
+    } else if choice.connection_id().is_some() || binding(&choice, home).is_some() {
+        return None;
+    } else if policy.defaults.values().any(|d| d.stale) {
+        "A saved default changed. Press Tab.".into()
+    } else {
+        let names: Vec<_> = connections(&choice, home)
+            .filter(|c| default_label(home, c).is_some())
+            .map(|c| Client::for_connection(c).name())
+            .collect();
+        match names.as_slice() {
+            [] => return None,
+            [a] => format!("Review the {a} default"),
+            [a, b] => format!("Review defaults for {a} and {b}"),
+            _ => format!("Review {} client defaults", names.len()),
+        }
+    };
+    let width = usize::from(cx.width);
+    let label = if words.width() <= width {
+        words
+    } else {
+        "Tab to review".into()
+    };
+    Some(Line::new(
+        "team",
+        vec![Piece::tap(Tone::Dim, label, Hit::Models.tap())],
+    ))
+}
+
+pub(crate) fn can_remember(choice: &Choice, home: &Home) -> bool {
+    choice
+        .folder
+        .as_deref()
+        .is_some_and(|path| std::path::Path::new(path).is_absolute())
+        && binding(choice, home).is_none()
+        && selected(choice, home).is_some_and(|c| {
+            home.choices
+                .connection_policy
+                .can_remember(c.source.provider())
+                && default_label(home, c).is_none()
+        })
 }
 
 /// The same command on first run and when adding another login.
-pub(crate) fn setup_help(width: u16) -> Vec<Line> {
+pub(crate) fn setup_help(home: &Home, width: u16) -> Vec<Line> {
+    if home.choices.connection_policy.managed {
+        return command("Team API and cloud connections ·", CHECK_CONNECTIONS, width);
+    }
     let line = |tone, words| Line::new("setup", vec![Piece::new(tone, words)]);
     let title = "API or cloud (no subscription)";
     let mut lines = if usize::from(width) >= title.len() {
@@ -166,7 +286,7 @@ pub(crate) fn binding<'a>(choice: &Choice, home: &'a Home) -> Option<&'a str> {
 }
 
 pub(crate) fn connections_only(choice: &Choice, home: &Home) -> bool {
-    home.choices.connections_invalid
+    restricted(home)
         || (home.models.is_empty() && has_connections(home))
         || binding(choice, home).is_some()
 }
@@ -216,6 +336,10 @@ pub(crate) struct Pick {
     /// save the state of the logins. Enter checks them again.
     #[serde(skip_serializing_if = "Option::is_none")]
     draft: Option<Target>,
+    /// No client was chosen when this draft began. A refresh or restart
+    /// cannot turn a missing choice into a subscription or a paid default.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    unselected: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     substitute: Option<(Target, Option<Effort>, bool)>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -263,6 +387,9 @@ fn substitute(home: &Home) -> Option<(Target, Option<Effort>, bool)> {
 /// A command naming only a client uses the same model as its name in the
 /// prompt. A command pins the client, even when a different one has room.
 pub fn client_start(home: &Home, client: Client) -> Option<Started> {
+    if restricted(home) {
+        return None;
+    }
     let mut pick = Pick::default();
     pick.take(&Word::Client(client), home);
     let Target::Model(family) = pick.target? else {
@@ -278,6 +405,9 @@ pub fn client_start(home: &Home, client: Client) -> Option<Started> {
 /// The last different choices that can be made again, newest first. The default isn't one of
 /// them, because Enter alone makes it.
 pub(crate) fn recent(home: &Home) -> Vec<Choice> {
+    if restricted(home) {
+        return Vec::new();
+    }
     let default = Pick::default().wanted(home);
     let mut found: Vec<Choice> = Vec::new();
     for old in &home.choices.recent {
@@ -308,6 +438,7 @@ impl Pick {
         Self {
             target: Some(choice.target),
             draft: None,
+            unselected: false,
             substitute: None,
             openrouter_model: choice.openrouter_model.clone(),
             effort: choice.effort,
@@ -322,19 +453,19 @@ impl Pick {
         if !writing {
             self.draft = None;
             self.substitute = None;
-        } else if self.target.is_none() && self.draft.is_none() {
-            // If the first login appears during a draft, require a choice before sending.
+            self.unselected = false;
+        } else if self.target.is_none() && self.draft.is_none() && !self.unselected {
             if connections_only(&self.wanted(home), home) {
-                self.draft = home
-                    .choices
-                    .connections
-                    .first()
-                    .map(|c| Target::Connection(Client::for_connection(c)));
+                self.unselected = true;
             } else if !home.models.is_empty() {
                 self.draft = Some(home.choices.default.target);
                 self.substitute = substitute(home);
             }
         }
+    }
+
+    pub(crate) fn unselected(&self) -> bool {
+        self.unselected && self.target.is_none()
     }
 
     fn target(&self, home: &Home) -> Target {
@@ -478,7 +609,7 @@ impl Pick {
     /// What stands in for the default while that has no room, and why. Whoever names a model or
     /// a login gets that one or none.
     pub(crate) fn instead<'a>(&self, home: &'a Home) -> Option<(Choice, Option<&'a Instead>)> {
-        if self.target.is_some() || self.login.is_some() {
+        if self.target.is_some() || self.login.is_some() || self.unselected() || restricted(home) {
             return None;
         }
         let (target, effort, ultra) = match self.draft {
@@ -577,7 +708,8 @@ impl Pick {
 
     /// Whether Ctrl+S would change the default.
     pub(crate) fn differs(&self, home: &Home) -> bool {
-        if matches!(self.target(home), Target::Connection(_))
+        if self.unselected()
+            || matches!(self.target(home), Target::Connection(_))
             || connections_only(&self.wanted(home), home)
         {
             return false;
@@ -592,6 +724,9 @@ impl Pick {
 
     /// Cycle through the levels, persistent, and Ultra where offered.
     pub(crate) fn raise(&mut self, home: &Home) {
+        if self.unselected() || connections_only(&self.choice(home), home) {
+            return;
+        }
         let shown = |pick: &Self| {
             let choice = pick.choice(home);
             (choice.effort, choice.ultra)
@@ -729,7 +864,7 @@ pub(crate) fn full(family: Family, home: &Home) -> String {
 /// Why a start gets something else than usual: another model while the default has no room, an
 /// older release, or a lower level than the one that the person made its default.
 pub(crate) fn less(pick: &Pick, home: &Home) -> Option<String> {
-    if connections_only(&pick.choice(home), home) {
+    if pick.unselected() || connections_only(&pick.choice(home), home) {
         return None;
     }
     if let Some((_, Some(offer))) = pick.instead(home) {
@@ -872,9 +1007,10 @@ fn refuses(login: &Login, target: Target, model: &str) -> Option<String> {
 /// Why this choice can't start, if it can't. Vapor never picks another model by itself.
 pub(crate) fn refusal(pick: &Pick, home: &Home, cx: &Cx) -> Option<String> {
     let choice = pick.choice(home);
-    if home.choices.connections_invalid {
+    if blocked(home).is_some() {
         return Some(format!(
-            "Check your connections with `{CHECK_CONNECTIONS}`."
+            "Check your connections with `{}`.",
+            check_command(home)
         ));
     }
     if matches!(choice.target, Target::Connection(_)) && choice.login.is_some() {
@@ -961,15 +1097,25 @@ pub(crate) fn preview(pick: &Pick, home: &Home, cx: &Cx) -> Vec<Line> {
         let rows = wrap(text, cx.width.into(), 0).into_iter();
         rows.map(|row| Line::new("", vec![Piece::new(Tone::Dim, row)]))
     };
-    if home.choices.connections_invalid {
-        return about(
-            "Vapor couldn't read the connections. Check the settings in another terminal.",
-        )
-        .chain(about(CHECK_CONNECTIONS))
-        .collect();
+    if let Some(reason) = blocked(home) {
+        return about(reason).chain(about(check_command(home))).collect();
+    }
+    if pick.unselected() && !connections_only(&choice, home) {
+        return about("Choose where to send this draft. Your earlier choices changed.").collect();
     }
     if let Some(c) = selected(&choice, home) {
         lines.extend(about(&format!("{} · {}", source(c), c.model)));
+        if let Some(label) = default_label(home, c) {
+            lines.extend(about(&format!(
+                "{label} for {}.",
+                Client::for_connection(c).name()
+            )));
+        } else if can_remember(&choice, home) {
+            lines.extend(about(&format!(
+                "Ctrl+S saves this connection as your {} default without starting a session.",
+                Client::for_connection(c).name()
+            )));
+        }
         lines.extend(about(&format!("Payer label · {}", c.payer)));
         lines.extend(about("Only the provider or gateway can confirm billing."));
         lines.push(Line::blank());
@@ -1121,6 +1267,9 @@ fn about(name: &Word, choice: &Choice, home: &Home, me: Option<&str>) -> Vec<Str
         (Word::Folder(path), _) => vec![short(path, me)],
         (Word::Folders, _) => both(["lists your folders", "folders"]),
         (Word::File(_), _) => Vec::new(),
+        (Word::Command(crate::names::Command::Model), _) if connections_only(choice, home) => {
+            both(["choose a connection", "connections"])
+        }
         (Word::Command(command), _) => both(command.about()),
         (Word::Effort(Effort::Ultra), _) => {
             both(["splits large tasks among agents", "splits large tasks"])

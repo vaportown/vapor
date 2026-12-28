@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! What this session does at its limit. The list in [`vapor_core::order`] decides, both when the
 //! session looks for another login and while it waits. Here the session says what it runs, and

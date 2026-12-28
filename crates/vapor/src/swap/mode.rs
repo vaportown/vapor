@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! A session stays in the permission mode that the person gave it, on every login and in
 //! every client. One that only plans or reads never comes back as one that writes. The folders

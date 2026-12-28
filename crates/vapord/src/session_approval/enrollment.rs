@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! An idle wrapper may have missed the first report's answer or outlived
 //! the host. Recover the same roles without replaying a lifecycle event.

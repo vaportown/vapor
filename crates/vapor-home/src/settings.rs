@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! The list of what Vapor does by itself. The first run shows the part of it that a careful
 //! person may not want, and Settings under the logins shows all of it.

@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! How each tone looks: the terminal's own two colors, grays between them, and four more that
 //! each say one thing. Purple is where the person is and what they chose, green works or is

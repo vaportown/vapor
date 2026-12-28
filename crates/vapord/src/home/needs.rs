@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! What needs the person, and their answers.
 //!
@@ -101,6 +101,14 @@ pub(crate) fn read(state: &DaemonState) -> Vec<Need> {
         state.notifications().retry_read();
         return last.clone();
     };
+    // A sign-in request can outlive a change to the machine policy. Keep
+    // the question in the store, along with questions about active sessions.
+    let login_item = |row: &NotificationRow| {
+        row.content.refs.harness.is_some() && row.content.refs.session.is_none()
+    };
+    if rows.iter().any(login_item) && state.allow_subscriptions().is_err() {
+        rows.retain(|row| !login_item(row));
+    }
     // One item speaks for all of them when no login has room for hours.
     if rows.iter().any(|row| waits(&row.content)) && super::usage::all_empty(state) {
         rows.retain(|row| !waits(&row.content));
@@ -310,7 +318,15 @@ fn from(
 fn text(content: &Content) -> String {
     // The title of a prompt that Vapor saw only says what kind it is.
     let seen = content.origin.how == How::Detected && content.body.is_some();
-    let title = (!seen).then_some(&content.title);
+    // A manager's question stores the full text alongside a one-line preview.
+    let preview = content.need == Asks::Question
+        && content.origin.signal == "manager"
+        && content.refs.mission.is_some()
+        && content
+            .body
+            .as_deref()
+            .is_some_and(|body| vapor_store::missions::notification_title(body) == content.title);
+    let title = (!seen && !preview).then_some(&content.title);
     let words = title
         .into_iter()
         .chain(&content.body)

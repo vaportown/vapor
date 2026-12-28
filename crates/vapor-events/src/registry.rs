@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! The one list of built-in event types, grouped by family, with each family's
 //! append guarantee, and the feature list a daemon serves at `GET /v2/meta`.

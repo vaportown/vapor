@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! The test plays the Rex server. The `rex` program that the daemon starts prints what the test
 //! writes, and the test reads the commands that the daemon sends.
@@ -819,7 +819,16 @@ fn a_late_or_busy_review_leaves_the_rex_connection_alone() {
     assert!(link.now().commands.is_some());
     assert!(link.now().waiting.is_empty());
     drop(late);
+    link.now().report = "current".into();
+    assert!(matches!(
+        link.send(JUMP, "tabs", json!({"report":"stale"})),
+        Err(Miss::Unsent)
+    ));
     let other = link.send(JUMP, "focus", json!({})).unwrap();
+    assert!(matches!(
+        link.send(JUMP, "tabs", json!({"report":"current"})),
+        Err(Miss::Unsent)
+    ));
     assert!(matches!(
         link.send(JUMP, "review", json!({})),
         Err(Miss::Unsent)
@@ -833,4 +842,114 @@ fn a_late_or_busy_review_leaves_the_rex_connection_alone() {
     let _late = link.send(Duration::ZERO, "focus", json!({})).unwrap();
     link.now().check();
     assert!(link.now().commands.is_none());
+}
+
+// [sessions.count] [sessions.rex-untouched]
+#[tokio::test]
+async fn the_sessions_group_follows_the_list_without_an_open_screen() {
+    use crate::home::sessions::tests::task;
+    use vapor_proto::TaskState;
+    let fake = FakeRex::new();
+    let state = fake.daemon();
+    let id = "s-1";
+    let mut tabs = vec![];
+    for (index, (block, status)) in [
+        ("work", TaskState::Working),
+        ("manual", TaskState::Waiting),
+        ("zulu", TaskState::Idle),
+        ("alpha", TaskState::Idle),
+        ("ask", TaskState::Waiting),
+        ("split", TaskState::Idle),
+        ("moved", TaskState::Idle),
+        ("mission", TaskState::Idle),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut row = task(block);
+        row.state = status;
+        row.cwd = format!("/src/{block}");
+        row.rex_session = id.to_owned();
+        row.rex_block = Some(block.to_owned());
+        row.host_id = Some(state.host_id().clone());
+        if block == "mission" {
+            row.facets.insert(
+                vapor_proto::missions::FACET.into(),
+                json!({"mission_id": "daily"}),
+            );
+        }
+        if block == "zulu" {
+            row.facets.insert("vapor.opening".into(), json!(block));
+        } else if block != "manual" {
+            let group = if block == "moved" { "s-2" } else { id };
+            state
+                .rex_link()
+                .now()
+                .marks
+                .session_panes
+                .insert(block.into(), (group.into(), 10));
+        }
+        state.hold_tasks().upsert(row);
+        tabs.push(tab(&format!("tab-{index}"), block));
+    }
+    tabs[5]["panes"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"block": "shell"}));
+    let label = OurGroup::Sessions.label();
+    let rex = fake.serve(json!([{"id": id, "name": label, "tabs": tabs}]), willing);
+    until(&state, Rex::Connected).await;
+    let link = state.rex_link();
+    // A matching name alone never lets us move a tab.
+    order_tabs(&state).await;
+    assert!(list(&rex).is_empty());
+    link.now().marks.sessions = Made::is(id);
+    order_tabs(&state).await;
+    let sent = list(&rex);
+    assert_eq!(runs(&sent), ["tabs"]);
+    assert_eq!(sent[0]["group"], id);
+    assert_eq!(sent[0]["slots"], json!([4, 3, 2, 0]));
+    for (i, open) in [4, 3, 2, 0].into_iter().enumerate() {
+        tabs[[0, 2, 3, 4][i]] = tab(&format!("tab-{open}"), ["ask", "alpha", "zulu", "work"][i]);
+    }
+    let report = |name: &str| {
+        let groups = json!([{"id": id, "name": name, "tabs": tabs}]);
+        heard(
+            &state,
+            Said {
+                layout: Some(seen(groups)),
+                ..Said::default()
+            },
+            &mut Ended::default(),
+        );
+    };
+    report(&label);
+    order_tabs(&state).await;
+    assert_eq!(list(&rex).len(), 1, "no request for an ordered list");
+    state
+        .change_session("work", |t| t.state = TaskState::Waiting)
+        .await;
+    report("My own");
+    order_tabs(&state).await;
+    assert_eq!(list(&rex).len(), 1, "renaming the group opts it out");
+    report(&label);
+    order_tabs(&state).await;
+    assert_eq!(list(&rex)[1]["slots"], json!([0, 4, 2, 3]));
+
+    // The person's project tag in Rex overrides the checkout on both sides.
+    tabs[3]["name"] = json!("[a] Build");
+    let groups = json!([{"id": id, "name": label, "tabs": tabs}]);
+    heard(
+        &state,
+        Said {
+            layout: Some(seen(groups)),
+            ..Said::default()
+        },
+        &mut Ended::default(),
+    );
+    let (_, displayed, ..) = crate::home::sessions::read(&state, &[]);
+    let tagged = displayed.iter().find(|s| s.id == "zulu").unwrap();
+    assert_eq!(tagged.project(), Some("a"));
+    order_tabs(&state).await;
+    assert_eq!(list(&rex)[2]["slots"], json!([0, 4, 3, 2]));
 }

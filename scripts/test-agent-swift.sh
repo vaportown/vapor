@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Copyright 2026 XTE Industries LLC
-# SPDX-License-Identifier: FSL-1.1-MIT
+# SPDX-License-Identifier: MIT
 # Replay the Swift package imported by VaporCut and Vapor for Mac.
 set -euo pipefail
 cd "$(dirname "$0")/.."

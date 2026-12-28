@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Copyright 2026 XTE Industries LLC
-# SPDX-License-Identifier: FSL-1.1-MIT
+# SPDX-License-Identifier: MIT
 
 """Run check-clients.py over made-up clients: what it must find, and what it must keep to itself."""
 import contextlib, dataclasses, importlib.util, io, json, os, pathlib, sys, tempfile

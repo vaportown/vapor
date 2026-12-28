@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! OpenCode sessions in Vapor's list. Vapor's screen or a mission opened them in a Rex pane, or
 //! somebody started them by hand.
@@ -64,14 +64,17 @@ fn home() -> Result<PathBuf, String> {
 pub(super) async fn run(id: &str) -> Result<i32, String> {
     crate::client::require_person_context("OpenCode")?;
     let home = home()?;
-    crate::command::connection_session::check_unbound(&home, None, &[])?;
     let client = VaporClient::from_env()?;
     if !claim(&home, id, client.task_launch_failed(id)).await? {
         eprintln!("This session was closed or is already running.");
         return Ok(1);
     }
     let task = own_record(&client, id).await?;
-    let conversation = match crate::command::check_project(&task).and_then(|()| conversation(&task))
+    // A policy change after the tab was opened must finish the pending
+    // launch, but a second pane must leave the first one's claim alone.
+    let conversation = match crate::command::connection_session::check_unbound(&home, None, &[])
+        .and_then(|()| crate::command::check_project(&task))
+        .and_then(|()| conversation(&task))
     {
         Ok(conversation) => conversation,
         Err(why) => {

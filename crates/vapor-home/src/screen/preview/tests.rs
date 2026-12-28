@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 use super::*;
 use crate::{layout::What, paint::Canvas, sample, theme::Theme};
@@ -91,7 +91,7 @@ fn preview_cancel_and_commit_use_the_same_fitted_labels() {
             "{page}"
         );
         if width == 60 {
-            assert!(page.contains("Opus → 2/7"), "{page}");
+            assert!(page.contains("Opus high → 2/7"), "{page}");
         }
         if width == 92 {
             assert_eq!(report.hidden, 1);
@@ -270,10 +270,10 @@ fn tab_preserves_search_and_clicking_a_choice_is_equivalent_to_the_keyboard() {
 fn keep_model_allows_a_count_only_in_free_space_and_can_be_changed_alone() {
     let mut screen = busy(60, 30);
     step(&mut screen, ctrl('o'), 1000);
-    assert!(draw(&mut screen).contains("Opus → 2/7"));
+    assert!(draw(&mut screen).contains("Opus high → 2/7"));
     let hit = tap(&screen, "model");
     step(&mut screen, hit, 1600);
-    assert!(!draw(&mut screen).contains("Opus → 2/7"));
+    assert!(!draw(&mut screen).contains("Opus high → 2/7"));
     step(&mut screen, key(Code::Enter), 2200);
     assert_eq!(screen.take_layout(), Some((Style::Checks, true)));
     assert!(draw(&mut screen).contains("Opus"));
@@ -386,7 +386,7 @@ fn a_count_waiting_for_the_next_refresh_must_be_seen_before_acceptance() {
             };
             // The first delivery starts the word pacing timer without changing the review.
             s.daemon(update(2, 2), 2000);
-            assert!(draw(&mut s).contains("Opus → 2/7"));
+            assert!(draw(&mut s).contains("Opus high → 2/7"));
             s.daemon(update(3, if changed { 4 } else { 2 }), 2050);
             assert!(s.words_due.is_some());
             let apply = if click {
@@ -398,7 +398,7 @@ fn a_count_waiting_for_the_next_refresh_must_be_seen_before_acceptance() {
             if changed {
                 assert!(s.reviewing(), "accepted an unseen value on click={click}");
                 assert!(s.take_layout().is_none());
-                assert!(drawn.contains("Opus → 4/7"), "{drawn}");
+                assert!(drawn.contains("Opus high → 4/7"), "{drawn}");
                 step(&mut s, apply.clone(), 2459);
                 assert!(s.reviewing());
                 step(&mut s, apply, 2460);

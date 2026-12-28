@@ -1,5 +1,5 @@
 # Copyright 2026 XTE Industries LLC
-# SPDX-License-Identifier: FSL-1.1-MIT
+# SPDX-License-Identifier: MIT
 
 """Reads what a program wrote to its terminal, as `tap.py` recorded it, and draws the screen as text or as a picture."""
 import html, re, struct, unicodedata

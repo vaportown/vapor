@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! How this copy of Vapor was installed: the receipt the installer writes, and the
 //! signs a package manager leaves. Only an installer copy updates itself; every other

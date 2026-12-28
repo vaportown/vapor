@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Person-owned control for a live local wrapper. A desired change and its actual
 //! application at the PTY are separate until the same enrolled process acknowledges it.

@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Installed Ollama weights only. A cloud alias is not a local model even
 //! when the server answering /api/tags is on the loopback interface.

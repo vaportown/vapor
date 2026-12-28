@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! One made-up mission, in files of the shape that Claude Code 2.1.357, Codex 0.180.0, and
 //! Antigravity 1.6.3 write.

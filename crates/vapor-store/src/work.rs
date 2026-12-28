@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! A request, its edit history, and any change to a mission's open work
 //! commit together. The daemon authorizes the caller and prepares Field

@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! One local watch, off until the person chooses a folder and thresholds.
 //! The saved watch and Needs you change in one transaction. Only a fresh

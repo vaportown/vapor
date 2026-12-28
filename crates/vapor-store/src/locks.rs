@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! The daemon's blocking locks. A release has the standard library's own. A build with debug
 //! assertions, which every test uses, also finds what could stop the daemon for good, even when

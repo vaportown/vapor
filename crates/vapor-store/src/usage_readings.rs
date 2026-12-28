@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! What each login's limits read over time. The daemon reads them every three minutes and
 //! they rarely change, so a row covers a whole run of equal readings. Ten busy logins fill

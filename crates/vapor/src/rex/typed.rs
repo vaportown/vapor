@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! What the person types opens in Rex, also when they type it in another terminal.
 //!
@@ -291,10 +291,18 @@ fn read(file: &Path) -> Option<HomeRequest> {
 /// With `--here`, so that the command never opens another tab.
 fn command(vapor: &Path, client: Client, args: &[String]) -> Command {
     let mut command = Command::new(vapor);
-    command
-        .arg(client.name().to_lowercase())
-        .arg(HERE)
-        .args(args);
+    command.arg(client.name().to_lowercase()).arg(HERE);
+    // Connection starts never enter Rex through this path. Keep the
+    // original ordinary choice if the tab opens after a default changed.
+    if client != Client::OpenCode
+        && !args
+            .iter()
+            .take_while(|arg| *arg != "--")
+            .any(|arg| arg == "--subscription")
+    {
+        command.arg("--subscription");
+    }
+    command.args(args);
     command
 }
 
@@ -417,15 +425,25 @@ mod tests {
             vapor_telemetry::fsutil::write_private_atomic(&file, &json).unwrap();
             assert_eq!(read(&file), Some(typed));
 
-            let command = command(Path::new("/bin/vapor"), client, &args);
-            assert_eq!(command.get_program(), "/bin/vapor");
-            let got: Vec<_> = command
-                .get_args()
-                .map(|arg| arg.to_str().unwrap())
-                .collect();
+            let tab = command(Path::new("/bin/vapor"), client, &args);
+            assert_eq!(tab.get_program(), "/bin/vapor");
+            let got: Vec<_> = tab.get_args().map(|arg| arg.to_str().unwrap()).collect();
             assert_eq!(got[0], client.name().to_lowercase());
             assert_eq!(got[1], "--here");
-            assert_eq!(got[2..], args);
+            // [sessions.by-hand] A subscription forwarded to a tab stays a
+            // subscription even if a paid default appears before the tab opens.
+            if client == OpenCode {
+                assert_eq!(got[2..], args);
+            } else {
+                assert_eq!(got[2], "--subscription");
+                assert_eq!(got[3..], args);
+                for args in [words(&["--subscription"]), words(&["--", "--subscription"])] {
+                    let tab = command(Path::new("/bin/vapor"), client, &args);
+                    let mut words = tab.get_args().skip(2);
+                    assert_eq!(words.next().unwrap(), "--subscription");
+                    assert_ne!(words.next(), Some(std::ffi::OsStr::new("--subscription")));
+                }
+            }
         }
         // Nothing starts from a file that says something else, and the file goes all the same.
         vapor_telemetry::fsutil::write_private_atomic(&file, br#"{"do":"show"}"#).unwrap();

@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! [missions.chat] The notification and its single-use edit share a transaction.
 //! A notification's words, including words supplied by a session, never become an edit.

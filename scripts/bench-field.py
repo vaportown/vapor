@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Copyright 2026 XTE Industries LLC
-# SPDX-License-Identifier: FSL-1.1-MIT
+# SPDX-License-Identifier: MIT
 """Replay one offline handoff against the standalone executable and Vapor.
 
 Build with cargo build --locked --bin vapor-field --bin vapor --bin vapord.

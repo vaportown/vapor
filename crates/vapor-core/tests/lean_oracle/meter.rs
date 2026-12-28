@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Lean returns one exclusive end per reading. Probe both Rust answers around
 //! every input boundary, including ones the reference says have no effect.

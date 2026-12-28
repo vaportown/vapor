@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Accept one complete turn. A tool, a second answer, an uncorrelated frame
 //! or a different final transcript invalidates the result.

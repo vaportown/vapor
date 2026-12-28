@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Fits the words of a row into its cells. Nothing is ever cut inside a word.
 //!
@@ -192,9 +192,7 @@ pub fn line(mut left: Vec<Token>, right: Vec<Token>, width: u16) -> Line {
         && token.first.title
         && token.later.is_empty()
     {
-        let (least, all) = (token.first.cells, token.first.piece.width());
-        let spare = usize::from(width).saturating_sub(least);
-        let cells = least + all.saturating_sub(least).min(spare);
+        let cells = token.first.cells.max(usize::from(width));
         let piece = left.pop().map(|token| token.piece(0, cells));
         let piece = piece.filter(|piece| piece.width() > 0);
         return Line::new("", piece.into_iter().collect());
@@ -210,37 +208,37 @@ pub fn table(rows: Vec<Ends>, width: u16) -> Vec<Line> {
 
 fn fit(rows: Vec<Ends>, width: u16, table: bool) -> Vec<Line> {
     let width = usize::from(width);
-    // At the level of a rank, everything up to that rank has given way.
-    let at = |level| {
-        let left = End::of(rows.iter().map(|row| row.0.as_slice()), level, table);
-        let right = End::of(rows.iter().map(|row| row.1.as_slice()), level, table);
+    // Rank zero is always available, even when there are no words.
+    let mut ranks = [false; 256];
+    for (left, right) in &rows {
+        for token in left.iter().chain(right) {
+            for form in &token.later {
+                ranks[usize::from(form.rank)] = true;
+            }
+        }
+    }
+    let mut levels = (1..=u8::MAX).filter(|level| ranks[usize::from(*level)]);
+    let mut level = 0;
+    let (mut left, mut right, cells) = loop {
+        let left = End::of(&rows, false, level, table);
+        let right = End::of(&rows, true, level, table);
         // The loop wants two cells between the two ends. Without them it drops words.
         let gap = 2 * usize::from(left.cells > 0 && right.cells > 0);
         let cells = left.cells + gap + right.cells;
-        (left, right, cells)
-    };
-    let tokens = rows
-        .iter()
-        .flat_map(|(left, right)| left.iter().chain(right));
-    let mut ranks = [false; 256];
-    for form in tokens.flat_map(|token| token.later.iter().chain([&token.first])) {
-        ranks[usize::from(form.rank)] = true;
-    }
-    let mut levels = (0..=u8::MAX).filter(|level| ranks[usize::from(*level)]);
-    let mut level = levels.next().unwrap_or(0);
-    let (mut left, mut right, cells) = loop {
-        let plan = at(level);
-        if plan.2 <= width {
-            break plan;
+        if cells <= width {
+            break (left, right, cells);
         }
         let Some(next) = levels.next() else {
-            break plan;
+            break (left, right, cells);
         };
         level = next;
     };
     let mut spare = width.saturating_sub(cells);
-    left.expand(rows.iter().map(|row| row.0.as_slice()), level, &mut spare);
-    right.expand(rows.iter().map(|row| row.1.as_slice()), level, &mut spare);
+    for column in left.columns.iter_mut().chain(&mut right.columns) {
+        let more = column.title.saturating_sub(column.cells).min(spare);
+        column.cells += more;
+        spare -= more;
+    }
     let lines = rows.into_iter().map(|row| {
         let (start, _, _) = left.pieces(row.0, level, table);
         let (mut end, blank, metadata) = right.pieces(row.1, level, table);
@@ -270,11 +268,18 @@ struct Column {
     /// The space before it. The first one that shows has none.
     gap: usize,
     cells: usize,
-    has_title: bool,
+    title: usize,
 }
 
 impl End {
-    fn of<'a>(rows: impl Iterator<Item = &'a [Token]> + Clone, level: u8, table: bool) -> Self {
+    fn of(rows: &[Ends], right: bool, level: u8, table: bool) -> Self {
+        let rows = rows.iter().map(|row| {
+            if right {
+                row.1.as_slice()
+            } else {
+                row.0.as_slice()
+            }
+        });
         let count = rows.clone().map(<[Token]>::len).max().unwrap_or(0);
         let mut end = Self {
             columns: Vec::with_capacity(count),
@@ -284,19 +289,18 @@ impl End {
             let mut column = Column {
                 gap: 0,
                 cells: 0,
-                has_title: false,
+                title: 0,
             };
             for token in rows.clone().filter_map(|row| row.get(nth)) {
                 let form = token.at(level);
-                let gap = match token.before(table) {
-                    " " => 1,
-                    "" => 0,
-                    " · " => 3,
-                    other => other.width(),
-                };
+                let gap = token
+                    .gap
+                    .map_or(if table { 1 } else { 3 }, CellWidth::width);
                 column.gap = column.gap.max(gap);
                 column.cells = column.cells.max(form.cells);
-                column.has_title |= form.title;
+                if form.title {
+                    column.title = column.title.max(form.piece.width());
+                }
             }
             if end.cells == 0 || column.cells == 0 {
                 column.gap = 0;
@@ -305,34 +309,6 @@ impl End {
             end.columns.push(column);
         }
         end
-    }
-
-    // Only titles in the chosen layout can use the space left over.
-    fn expand<'a>(
-        &mut self,
-        rows: impl Iterator<Item = &'a [Token]> + Clone,
-        level: u8,
-        spare: &mut usize,
-    ) {
-        for (nth, column) in self.columns.iter_mut().enumerate() {
-            if *spare == 0 {
-                break;
-            }
-            if !column.has_title {
-                continue;
-            }
-            let widest = rows
-                .clone()
-                .filter_map(|row| row.get(nth))
-                .map(|token| token.at(level))
-                .filter(|form| form.title)
-                .map(|form| form.piece.width())
-                .max()
-                .unwrap_or(0);
-            let more = widest.saturating_sub(column.cells).min(*spare);
-            column.cells += more;
-            *spare -= more;
-        }
     }
 
     /// The words of one row, and the empty cells after the last one. In a table, spaces put
@@ -491,6 +467,19 @@ mod tests {
         assert_eq!(shown(60), whole);
         assert_eq!(shown(26), whole);
         assert_eq!(shown(20), ["Move t… web  Sat 11a", "Trim    api  Sat 11a"]);
+    }
+
+    #[test]
+    fn a_title_alone_keeps_the_same_text_and_tap_as_the_general_layout() {
+        for text in ["", "鍵", "A short note", "e\u{301} 界"] {
+            for least in [0, 2, 8] {
+                let words = vec![Token::title(Tone::Title, text, least).tap("open")];
+                for width in 0..=16 {
+                    let expected = fit(vec![(words.clone(), Vec::new())], width, false);
+                    assert_eq!(line(words.clone(), Vec::new(), width), expected[0]);
+                }
+            }
+        }
     }
 
     #[test]

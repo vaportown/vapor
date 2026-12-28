@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Record a fixed observation from the currently enrolled local wrapper. These
 //! receipts describe an existing key decision and grant no permission to send one.

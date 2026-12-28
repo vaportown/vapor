@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Read-only layout inspection. A preview never opens a saved screen or a socket.
 //! The screen owns the only way to apply a choice.
@@ -361,14 +361,17 @@ mod tests {
         let pr = compare(&home, Style::Pull, (60, 30), false, false);
         assert!(pr.behavior_unchanged);
         assert!(pr.changes.iter().any(|r| r.after == "#418"));
-        let search = compare(&home, Style::Pull, (144, 40), true, false);
-        assert!(search.behavior_unchanged);
-        assert!(
-            search
-                .changes
-                .iter()
-                .any(|r| r.after == "#402" && r.tap_session.as_deref() == Some("s5"))
-        );
+        // In a narrower column, the project and login leave less room for the number.
+        for (width, number, id) in [(144, "#421", "s10"), (156, "#402", "s5")] {
+            let search = compare(&home, Style::Pull, (width, 40), true, false);
+            assert!(search.behavior_unchanged);
+            assert!(
+                search
+                    .changes
+                    .iter()
+                    .any(|r| r.after == number && r.tap_session.as_deref() == Some(id))
+            );
+        }
     }
     #[test]
     fn optional_model_can_be_kept_at_both_sizes() {
