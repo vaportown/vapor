@@ -1947,6 +1947,9 @@ pub enum HomeRequest {
         subject: crate::views::Subject,
         edit: Option<(u64, crate::views::Edit)>,
     },
+    Reclaim {
+        action: crate::reclaim::Action,
+    },
     /// Only the person on this host can set or inspect a disk watch.
     DiskWatch {
         action: DiskAction,
@@ -2133,6 +2136,9 @@ pub enum HomeReply {
     },
     View {
         item: Box<crate::views::View>,
+    },
+    Reclaim {
+        report: Box<crate::reclaim::Report>,
     },
     DiskWatch {
         watch: Option<DiskReport>,

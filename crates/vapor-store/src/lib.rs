@@ -18,6 +18,7 @@ pub mod locks;
 pub mod missions;
 pub mod monitors;
 pub mod notifications;
+pub mod reclaim;
 mod schema;
 pub mod scrub;
 pub mod session_approval;

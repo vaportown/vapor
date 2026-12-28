@@ -18,6 +18,7 @@ pub mod missions;
 pub mod monitors;
 pub mod network;
 pub mod pool_governor;
+pub mod reclaim;
 pub mod selection_effects;
 pub mod session_approval;
 pub mod session_input;
