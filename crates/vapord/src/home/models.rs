@@ -678,6 +678,23 @@ impl Drop for OpenCodeWatch {
     }
 }
 
+/// Refresh cached OpenCode offers immediately after a local model change.
+pub(crate) async fn refresh_opencode(state: &DaemonState) {
+    let home = state.effective_home_dir();
+    let read_home = home.clone();
+    let Ok(offers) = crate::blocking::run(move || opencode_offers(&read_home)).await else {
+        return;
+    };
+    let mut rows = OpenCodeWatch::snapshots();
+    if let Some(slot) = rows.get_mut(&home)
+        && *slot != offers
+    {
+        *slot = offers;
+        drop(rows);
+        super::touch(state);
+    }
+}
+
 fn opencode_offers(home: &Path) -> Vec<Offer> {
     // Vapor starts OpenCode with its own provider profile. The standalone CLI lists
     // a different catalog, so use the wrapper's releases and the person's preferences.

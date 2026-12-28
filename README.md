@@ -47,7 +47,7 @@ Both commands use the same installer. It checks the release against the withdraw
 
 The default install directory is `~/.local/bin`. If your shell cannot find Vapor, run `export PATH="$HOME/.local/bin:$PATH"` and try `vapor --version`.
 
-For [OpenCode](docs/opencode.md), run `vapor opencode` to set up Ollama or OpenRouter. If the installer printed a path to Vapor, add `opencode` after that path. Then run `vapor`, press Tab to choose your OpenCode model, and [start a session](#start-a-session).
+For [OpenCode](docs/opencode.md), run `vapor opencode` to set up Ollama or OpenRouter. If the installer printed a path to Vapor, add `opencode` after that path. For guided setup of [local open models](docs/local-models.md) in Ollama, run `vapor local setup`. Then run `vapor`, press Tab to choose your OpenCode model, and [start a session](#start-a-session).
 
 ## Use an API or cloud account
 
@@ -148,7 +148,7 @@ In a Rex pane, the session runs right there. In another terminal, it opens in a 
 
 For a subscription session, your login pays for Claude Code even if your shell has `ANTHROPIC_API_KEY` or another key set. Claude Code, its hooks, and its MCP servers start without the key, and the commands that the agent runs get it. If `CLAUDE_CODE_OAUTH_TOKEN` is your only sign-in, run `vapor harness login claude` once. If you set `ANTHROPIC_BASE_URL` to another service or use a cloud provider, Vapor changes nothing.
 
-Use `vapor codex` for Codex or `vapor agy` for Antigravity. [OpenCode](docs/opencode.md) uses Ollama or OpenRouter in place of a subscription. `vapor harness status` shows which logins have room.
+Use `vapor codex` for Codex or `vapor agy` for Antigravity. [OpenCode](docs/opencode.md) uses Ollama or OpenRouter in place of a subscription, and `vapor local setup` configures an [offline Ollama model](docs/local-models.md) for OpenCode, question hints, and zero-cost session summaries. `vapor harness status` shows which logins have room.
 
 ### Logins and setup without the screen
 

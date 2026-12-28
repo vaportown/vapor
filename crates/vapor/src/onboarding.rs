@@ -4,6 +4,7 @@
 //! What the first run needs to know and do on the person's own computer.
 pub(crate) mod computer;
 pub(crate) mod logins;
+pub(crate) mod ollama;
 #[cfg(test)]
 pub(crate) mod stand_in;
 

@@ -46,6 +46,7 @@ pub enum Setting {
     RenewSignIns,
     FocusNeeds,
     QuestionHints,
+    LocalSummaries,
     /// Default local Shepherd health and session-sweep mission.
     Shepherd,
     /// Only in a Set request. An older screen sends SummarizeSessions
@@ -54,12 +55,13 @@ pub enum Setting {
 }
 
 impl Setting {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::ClaimResets,
         Self::ApprovePermissions,
         Self::ContinueTurns,
         Self::SwitchLogins,
         Self::SummarizeSessions,
+        Self::LocalSummaries,
         Self::OtherClients,
         Self::RenewSignIns,
         Self::FocusNeeds,
@@ -104,6 +106,7 @@ impl Setting {
             Self::RenewSignIns => "renew-sign-ins",
             Self::FocusNeeds => "focus-needs",
             Self::QuestionHints => "question-hints",
+            Self::LocalSummaries => "local-summaries",
             Self::Shepherd => "shepherd",
             Self::SummarizeWithClaudeCodexAntigravity => "summarize-with-claude-codex-antigravity",
         }
@@ -125,7 +128,8 @@ impl Setting {
             Self::OtherClients => "Also switch to another client",
             Self::RenewSignIns => "Renew sign-ins",
             Self::FocusNeeds => "Focus Needs you when idle",
-            Self::QuestionHints => "Muse Glimmer hints",
+            Self::QuestionHints => "Local question hints",
+            Self::LocalSummaries => "Local session summaries",
             Self::Shepherd => "Run Vapor Shepherd",
         }
     }
@@ -149,7 +153,10 @@ impl Setting {
             }
             Self::FocusNeeds => "Rex on macOS waits six seconds.",
             Self::QuestionHints => {
-                "Send question lines to local Ollama. Needs Muse Glimmer 1.5 running (19 GB)."
+                "Send question lines to local Ollama. Uses Muse Glimmer 1.5 or your chosen local model."
+            }
+            Self::LocalSummaries => {
+                "Write titles and chapters in local Ollama. Uses your local model first at zero plan cost."
             }
             Self::Shepherd => {
                 "Checks health and lost work every 2h. Uses low effort on an available login."
@@ -269,6 +276,14 @@ impl Row {
     }
 }
 
+/// A change to the person's chosen local Ollama model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "set", content = "model", rename_all = "kebab-case")]
+pub enum LocalChoice {
+    Use(String),
+    Clear,
+}
+
 /// All of them, for the screen.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
@@ -280,6 +295,9 @@ pub struct Settings {
     /// It stands above the rows. An earlier daemon doesn't know it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quality: Option<QualityRow>,
+    /// The person's chosen local Ollama model tag (for example `muse-glimmer-1.5:30b`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_model: Option<String>,
 }
 
 impl Default for Settings {
@@ -289,6 +307,7 @@ impl Default for Settings {
             confirmed: true,
             rows: Vec::new(),
             quality: None,
+            local_model: None,
         }
     }
 }
@@ -320,6 +339,12 @@ pub struct Saved {
     /// An explicit choice takes precedence over the service's launch default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub question_hints: Option<bool>,
+    /// Prefer the chosen local Ollama model for automatic titles and chapter summaries.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_summaries: Option<bool>,
+    /// Chosen local Ollama model tag (for example `muse-glimmer-1.5:30b`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_model: Option<String>,
     /// Before setup there may be no mission whose pause can record this choice.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub shepherd_declined: bool,
@@ -376,6 +401,7 @@ impl Saved {
             Setting::RenewSignIns => self.renew_sign_ins,
             Setting::FocusNeeds => self.focus_needs,
             Setting::QuestionHints => return Some(self.question_hints.unwrap_or(false)),
+            Setting::LocalSummaries => return Some(self.local_summaries.unwrap_or(false)),
             Setting::ApprovePermissions
             | Setting::SummarizeSessions
             | Setting::SummarizeWithClaudeCodexAntigravity
@@ -396,6 +422,7 @@ impl Saved {
             Setting::RenewSignIns => &mut self.renew_sign_ins,
             Setting::FocusNeeds => &mut self.focus_needs,
             Setting::QuestionHints => &mut self.question_hints,
+            Setting::LocalSummaries => &mut self.local_summaries,
             Setting::ApprovePermissions
             | Setting::SummarizeSessions
             | Setting::SummarizeWithClaudeCodexAntigravity
@@ -469,17 +496,36 @@ mod tests {
     }
 
     #[test]
-    fn local_question_hints_are_the_only_opt_in() {
+    fn local_model_switches_default_off() {
         let none = Saved::read(None).unwrap();
         assert_eq!(none, Saved::read(Some("{}")).unwrap());
         assert_eq!(none.confirmed, None);
         for setting in Setting::ALL {
             assert_eq!(
                 none.is_on(setting) == Some(false),
-                setting == Setting::QuestionHints
+                matches!(setting, Setting::QuestionHints | Setting::LocalSummaries)
             );
             assert_ne!(Saved::careful().is_on(setting), Some(true));
         }
+    }
+
+    #[test]
+    fn local_choice_and_local_model_round_trip() {
+        for choice in [
+            LocalChoice::Use("muse-glimmer-1.5:30b".into()),
+            LocalChoice::Clear,
+        ] {
+            let wire = serde_json::to_string(&choice).unwrap();
+            assert_eq!(serde_json::from_str::<LocalChoice>(&wire).unwrap(), choice);
+        }
+        let saved = Saved {
+            local_model: Some("muse-glimmer-1.5:30b".into()),
+            local_summaries: Some(true),
+            question_hints: Some(true),
+            ..Saved::default()
+        };
+        let text = serde_json::to_string(&saved).unwrap();
+        assert_eq!(Saved::read(Some(&text)).unwrap(), saved);
     }
 
     #[test]

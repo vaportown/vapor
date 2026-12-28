@@ -1398,15 +1398,27 @@ impl Usage {
         if let Some(at) = rows.at.get(self.item(&list.items)) {
             rows.lines[*at].marked = cx.focused;
         }
-        let review = Piece::tap(Tone::Title, "R  Review setup", settings::REVIEW);
+        let (review_label, local_label) = if cx.width < 34 {
+            ("R Setup", "L Local")
+        } else {
+            ("R  Review setup", "L  Local models")
+        };
+        let review = Piece::tap(Tone::Title, review_label, settings::REVIEW);
+        let gap = Piece::new(Tone::Dim, "   ");
+        let local = Piece::tap(Tone::Title, local_label, settings::LOCAL_MODELS);
         rows.lines
-            .insert(0, Line::new(settings::REVIEW, vec![review]));
+            .insert(0, Line::new(settings::REVIEW, vec![review, gap, local]));
         rows.lines
     }
 
     fn review(&mut self) -> Did {
         self.leave_settings();
         Did::And(Then::Tap(Which::Setup, Tap(settings::REVIEW.into())))
+    }
+
+    fn local_models(&mut self) -> Did {
+        self.leave_settings();
+        Did::And(Then::Tap(Which::Setup, Tap(settings::LOCAL_MODELS.into())))
     }
 
     /// Asks for the other value of a switch, or for this quality. The row shows it when the
@@ -1426,6 +1438,7 @@ impl Usage {
         let at = self.item(&items);
         let to = match code {
             Code::Char('r' | 'R') => return self.review(),
+            Code::Char('l' | 'L') => return self.local_models(),
             Code::Enter | Code::Char(' ') => {
                 return items.get(at).map_or(Did::Done, |item| self.turn(item));
             }
@@ -1773,6 +1786,9 @@ impl Part for Usage {
                 return self.carry_out(Act::Show(Step::Settings), home, cx);
             }
             settings::REVIEW if self.step == Some(Step::Settings) => return self.review(),
+            settings::LOCAL_MODELS if self.step == Some(Step::Settings) => {
+                return self.local_models();
+            }
             "close" if self.step == Some(Step::Settings) => self.leave_settings(),
             "close" => self.close(),
             "separate" => {

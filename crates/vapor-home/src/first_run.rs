@@ -14,13 +14,15 @@ use crate::layout::is_blank;
 use crate::settings::{self, Chosen, Item, List, What};
 use crate::view::{
     CellWidth, Code, Cx, Did, Foot, From, Head, Key, Line, Part, Piece, Tap, Then, Tone, Which,
-    wrap,
+    cut, wrap,
 };
+use std::collections::BTreeMap;
 use std::fmt::{self, Debug};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
-use vapor_proto::home::{Client, Home, HomeReply, Outlook, Rex, Secs};
-use vapor_proto::settings::Setting;
+use vapor_proto::home::{Client, Home, HomeReply, HomeRequest, Outlook, Rex, Secs};
+use vapor_proto::settings::{LocalChoice, Setting};
 
 /// What this computer has.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,7 +64,132 @@ pub enum Found {
 pub enum Program {
     Rex,
     Client(Client),
+    Ollama,
     BugReport,
+}
+
+/// Reachability of the local Ollama service on this machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OllamaStatus {
+    #[default]
+    Checking,
+    NotInstalled,
+    Stopped,
+    Running,
+}
+
+/// One offline Ollama model installed on this machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalModelInfo {
+    pub id: String,
+    pub size_bytes: u64,
+    pub loaded: bool,
+}
+
+/// Local Ollama availability, host capacity, and installed models.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LocalState {
+    pub status: OllamaStatus,
+    pub ram_bytes: Option<u64>,
+    pub free_disk_bytes: Option<u64>,
+    pub installed: Vec<LocalModelInfo>,
+    pub can_brew: bool,
+    pub brew_installed: bool,
+}
+
+/// One streaming download progress update from local Ollama.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullProgress {
+    pub status: String,
+    pub completed: u64,
+    pub total: u64,
+}
+
+const GIB: u64 = 1024 * 1024 * 1024;
+const DISK_RESERVE_BYTES: u64 = 4 * GIB;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CuratedLocal {
+    id: &'static str,
+    ram_label: &'static str,
+    disk_label: &'static str,
+    download_bytes: u64,
+    min_ram_bytes: u64,
+    min_disk_bytes: u64,
+}
+
+/// Curated open models matching `vapor_providers::opencode::local::CURATED`.
+const CURATED_LOCAL: [CuratedLocal; 3] = [
+    CuratedLocal {
+        id: "muse-glimmer-1.5:30b",
+        ram_label: "32 GB RAM",
+        disk_label: "24 GB free",
+        download_bytes: 19_234_564_765,
+        min_ram_bytes: 30 * GIB,
+        min_disk_bytes: 24 * GIB,
+    },
+    CuratedLocal {
+        id: "qwen3.5:9b",
+        ram_label: "16 GB RAM",
+        disk_label: "11 GB free",
+        download_bytes: 6_550_825_550,
+        min_ram_bytes: 14 * GIB,
+        min_disk_bytes: 11 * GIB,
+    },
+    CuratedLocal {
+        id: "qwen3.5:4b",
+        ram_label: "8 GB RAM",
+        disk_label: "8 GB free",
+        download_bytes: 3_324_173_934,
+        min_ram_bytes: 7 * GIB,
+        min_disk_bytes: 8 * GIB,
+    },
+];
+
+fn recommended_local(
+    ram_bytes: Option<u64>,
+    free_disk_bytes: Option<u64>,
+) -> Option<&'static CuratedLocal> {
+    let disk_ok =
+        |model: &CuratedLocal| free_disk_bytes.is_none_or(|free| free >= model.min_disk_bytes);
+    match ram_bytes {
+        Some(ram) => CURATED_LOCAL
+            .iter()
+            .find(|model| ram >= model.min_ram_bytes && disk_ok(model)),
+        None => CURATED_LOCAL[1..].iter().find(|model| disk_ok(model)),
+    }
+}
+
+fn required_disk_bytes(tag: &str) -> u64 {
+    CURATED_LOCAL
+        .iter()
+        .find(|model| model.id == tag)
+        .map_or(DISK_RESERVE_BYTES, |model| model.min_disk_bytes)
+}
+
+fn format_gb(bytes: u64) -> String {
+    const GB: f64 = 1_000_000_000.0;
+    const MB: f64 = 1_000_000.0;
+    if bytes >= 100_000_000 {
+        format!("{:.1} GB", bytes as f64 / GB)
+    } else if bytes >= 1_000_000 {
+        format!("{:.0} MB", bytes as f64 / MB)
+    } else if bytes > 0 {
+        "<1 MB".into()
+    } else {
+        "0 GB".into()
+    }
+}
+
+fn format_ram(bytes: u64) -> String {
+    const GIB_F64: f64 = 1_073_741_824.0;
+    let gib = bytes as f64 / GIB_F64;
+    let rounded = gib.round();
+    if (gib - rounded).abs() < 0.05 && rounded >= 1.0 {
+        format!("{rounded:.0} GB")
+    } else {
+        format!("{gib:.1} GB")
+    }
 }
 
 /// What only a program on this computer can find out or do. Each call may take a while.
@@ -93,6 +220,35 @@ pub trait Computer: Debug + Send + Sync {
     /// Opens a non-blocking floating setup guide for `topic`.
     fn open_guide(&self, _topic: GuideTopic) -> Result<Option<guide::Handle>, String> {
         Ok(None)
+    }
+    /// Probes local Ollama status, host memory, free disk space, and installed models.
+    fn probe_local(&self) -> LocalState {
+        LocalState {
+            status: OllamaStatus::NotInstalled,
+            ..LocalState::default()
+        }
+    }
+    /// Installs Ollama via Homebrew on this machine.
+    fn install_ollama(&self) -> Result<(), String> {
+        Err("Install Ollama from ollama.com/download.".into())
+    }
+    /// Starts local Ollama on this machine.
+    fn start_ollama(&self) -> Result<(), String> {
+        Err("Start Ollama and check again.".into())
+    }
+    /// Streams `POST /api/pull` for `model`. Stops promptly when `cancel` becomes true
+    /// or `on_progress` returns `false`.
+    fn pull_ollama(
+        &self,
+        _model: &str,
+        _cancel: &std::sync::atomic::AtomicBool,
+        _on_progress: &mut dyn FnMut(PullProgress) -> bool,
+    ) -> Result<(), String> {
+        Err("Ollama pull is unavailable here.".into())
+    }
+    /// Loads a local Ollama model into memory.
+    fn warm_ollama(&self, _model: &str) -> Result<(), String> {
+        Err("Ollama warm-up is unavailable here.".into())
     }
 }
 
@@ -128,6 +284,15 @@ enum Act {
     Key(bool),
     ShowGuide,
     RemoteControl(bool),
+    ProbeOllama,
+    InstallOllama,
+    StartOllama,
+    PullOllama(String),
+    CancelPull,
+    UseLocal(String),
+    ClearLocal,
+    WarmOllama(String),
+    CloseLocal,
 }
 
 impl Act {
@@ -142,6 +307,9 @@ impl Act {
             }),
             Self::Install(program) => computer.show_page(*program).map(|()| match program {
                 Program::Rex | Program::BugReport => None,
+                Program::Ollama => {
+                    Some("Install Ollama from its page, then press Check again.".into())
+                }
                 Program::Client(client) => Some(format!(
                     "Install {} as its page says, then come back here.",
                     name(*client)
@@ -161,7 +329,16 @@ impl Act {
             | Self::RemoteControl(false)
             | Self::Turn(_)
             | Self::Keep
-            | Self::Review => Ok(None),
+            | Self::Review
+            | Self::ProbeOllama
+            | Self::InstallOllama
+            | Self::StartOllama
+            | Self::PullOllama(_)
+            | Self::CancelPull
+            | Self::UseLocal(_)
+            | Self::ClearLocal
+            | Self::WarmOllama(_)
+            | Self::CloseLocal => Ok(None),
         }
     }
 
@@ -176,8 +353,18 @@ impl Act {
             Self::Service => "Installing the service…".into(),
             Self::Key(_) => "Adding the key…".into(),
             Self::ShowGuide => "Opening guide…".into(),
-            Self::RemoteControl(_) => "Checking…".into(),
-            Self::Turn(_) | Self::Keep | Self::Review => words.into(),
+            Self::RemoteControl(_) | Self::ProbeOllama => "Checking…".into(),
+            Self::InstallOllama => "Installing Ollama…".into(),
+            Self::StartOllama => "Starting Ollama…".into(),
+            Self::PullOllama(_) => "Downloading…".into(),
+            Self::WarmOllama(_) => "Loading model…".into(),
+            Self::Turn(_)
+            | Self::Keep
+            | Self::Review
+            | Self::CancelPull
+            | Self::UseLocal(_)
+            | Self::ClearLocal
+            | Self::CloseLocal => words.into(),
         }
     }
 
@@ -194,8 +381,16 @@ impl Act {
             Self::Key(true) => ("add the key", "add"),
             Self::Key(false) => ("leave Rex as it is", "no"),
             Self::ShowGuide => ("show floating guide", "guide"),
-            Self::RemoteControl(true) => ("check again", "check"),
+            Self::RemoteControl(true) | Self::ProbeOllama => ("check again", "check"),
             Self::RemoteControl(false) => ("skip for now", "skip"),
+            Self::InstallOllama => ("install Ollama with Homebrew", "install"),
+            Self::StartOllama => ("start Ollama", "start"),
+            Self::PullOllama(_) => ("download model", "download"),
+            Self::CancelPull => ("cancel download", "cancel"),
+            Self::UseLocal(_) => ("use this model", "use"),
+            Self::ClearLocal => ("clear local model", "clear"),
+            Self::WarmOllama(_) => ("load model into memory", "warm up"),
+            Self::CloseLocal => ("close", "done"),
         };
         let later = Token::new(Tone::Dim, "Change them here, or later in Settings.")
             .or(20, "Change them later in Settings.")
@@ -257,6 +452,14 @@ struct Local {
     guide_gen: u64,
     /// Active floating guide panel, closed automatically when the step ends or Vapor exits.
     guide: Option<guide::Handle>,
+    /// Last known local Ollama status, host resources, and installed models.
+    ollama: Option<LocalState>,
+    /// Active download of an Ollama model tag and its latest progress.
+    pulling: Option<(String, PullProgress)>,
+    /// Cancellation flag shared with the active download thread.
+    pull_cancel: Option<Arc<AtomicBool>>,
+    /// Generation counter for local Ollama probes and actions, independent of `looks`.
+    ollama_gen: u64,
 }
 
 impl Local {
@@ -272,6 +475,26 @@ impl Local {
         if let Some(mut handle) = self.guide.take() {
             handle.finish(summary);
         }
+    }
+
+    fn stop_ollama_work(&mut self) {
+        if let Some(cancel) = self.pull_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.pulling = None;
+        if matches!(
+            self.running,
+            Some(
+                Act::ProbeOllama
+                    | Act::InstallOllama
+                    | Act::StartOllama
+                    | Act::WarmOllama(_)
+                    | Act::Install(Program::Ollama)
+            )
+        ) {
+            self.running = None;
+        }
+        self.ollama_gen += 1;
     }
 
     /// Takes in what a look found. A client that hasn't answered so far is what it was before.
@@ -326,6 +549,19 @@ fn note(local: &Weak<Mutex<Local>>, look: u64, with: impl FnOnce(&mut Local)) ->
     newest
 }
 
+/// Runs `with`, unless the screen closed or a newer Ollama action superseded `ollama_gen`.
+fn note_ollama(local: &Weak<Mutex<Local>>, ollama_gen: u64, with: impl FnOnce(&mut Local)) -> bool {
+    let Some(local) = local.upgrade() else {
+        return false;
+    };
+    let mut now = lock(&local);
+    let current = now.ollama_gen == ollama_gen;
+    if current {
+        with(&mut now);
+    }
+    current
+}
+
 /// The computer, and the call that draws the screen again.
 #[derive(Clone)]
 struct Setup(Arc<dyn Computer>, Arc<dyn Fn() + Send + Sync>);
@@ -370,6 +606,7 @@ impl Default for Facts {
 
 /// The one thing that is next.
 enum Next<'a> {
+    LocalModel,
     Rex(Rex),
     Login(&'a Here),
     Service,
@@ -405,6 +642,12 @@ pub struct FirstRun {
     /// Settings reopened setup. `Some(true)` means setup was already confirmed, so only edits
     /// are saved; `Some(false)` confirms setup on Keep these.
     review: Option<bool>,
+    /// Local models setup page is open.
+    local_setup: bool,
+    /// The person dismissed local models setup, so auto-entry does not reopen it.
+    skipped_local: bool,
+    /// Local model choice confirmed by the daemon before the next feed snapshot arrives.
+    saved_local_model: Option<(Option<String>, Option<String>)>,
     /// The person doesn't want the key in Rex.
     no_key: bool,
     /// The person dismissed the Remote Control reminder.
@@ -419,6 +662,7 @@ impl Drop for FirstRun {
     fn drop(&mut self) {
         let mut local = lock(&self.local);
         local.looks += 1;
+        local.stop_ollama_work();
         local.close_guide();
     }
 }
@@ -460,6 +704,287 @@ impl FirstRun {
         let part = Self::showing(here);
         lock(&part.local).lacks_remote_control = true;
         part
+    }
+
+    /// Shows pre-seeded local Ollama state for screen and unit tests.
+    #[cfg(test)]
+    pub(crate) fn showing_local(here: Here, ollama: LocalState) -> Self {
+        let part = Self::showing(here);
+        lock(&part.local).ollama = Some(ollama);
+        part
+    }
+
+    fn active_local_model<'a>(&'a self, home: &'a Home) -> Option<&'a str> {
+        if let Some((was, now)) = &self.saved_local_model
+            && *was == home.settings.local_model
+        {
+            return now.as_deref();
+        }
+        home.settings.local_model.as_deref()
+    }
+
+    fn open_local_setup(&mut self) {
+        self.local_setup = true;
+        self.skipped_local = false;
+        self.at = 0;
+        self.on = None;
+        lock(&self.local).said = None;
+        self.start_ollama_probe(false);
+    }
+
+    fn start_ollama_probe(&self, explicit: bool) {
+        let (computer, wake, ollama_gen) = {
+            let mut now = lock(&self.local);
+            if now.running.is_some() || now.pulling.is_some() {
+                return;
+            }
+            if now.ollama.is_none() {
+                now.ollama = Some(LocalState {
+                    status: OllamaStatus::Checking,
+                    ..LocalState::default()
+                });
+            }
+            let Some(Setup(computer, wake)) = self.setup.clone() else {
+                return;
+            };
+            now.ollama_gen += 1;
+            let ollama_gen = now.ollama_gen;
+            if explicit {
+                now.running = Some(Act::ProbeOllama);
+                now.said = None;
+            }
+            (computer, wake, ollama_gen)
+        };
+        let local = Arc::downgrade(&self.local);
+        std::thread::spawn(move || {
+            let state = computer.probe_local();
+            if note_ollama(&local, ollama_gen, |now| {
+                if now.running == Some(Act::ProbeOllama) {
+                    now.running = None;
+                }
+                now.ollama = Some(state);
+            }) {
+                wake();
+            }
+        });
+    }
+
+    fn start_ollama_probe_silent(&self) {
+        let (computer, wake, ollama_gen) = {
+            let now = lock(&self.local);
+            if now.running.is_some() || now.pulling.is_some() {
+                return;
+            }
+            let Some(Setup(computer, wake)) = self.setup.clone() else {
+                return;
+            };
+            (computer, wake, now.ollama_gen)
+        };
+        let local = Arc::downgrade(&self.local);
+        std::thread::spawn(move || {
+            let state = computer.probe_local();
+            let mut changed = false;
+            if note_ollama(&local, ollama_gen, |now| {
+                if now.running.is_some() || now.pulling.is_some() {
+                    return;
+                }
+                if now.ollama.as_ref() != Some(&state) {
+                    now.ollama = Some(state);
+                    now.said = None;
+                    changed = true;
+                }
+            }) && changed
+            {
+                wake();
+            }
+        });
+    }
+
+    fn start_ollama_action(&self, act: Act) {
+        let (computer, wake, ollama_gen) = {
+            let mut now = lock(&self.local);
+            if now.running.is_some() || now.pulling.is_some() {
+                return;
+            }
+            let Some(Setup(computer, wake)) = self.setup.clone() else {
+                return;
+            };
+            now.ollama_gen += 1;
+            let ollama_gen = now.ollama_gen;
+            now.running = Some(act.clone());
+            now.said = None;
+            (computer, wake, ollama_gen)
+        };
+        let local = Arc::downgrade(&self.local);
+        std::thread::spawn(move || {
+            type OllamaOutcome = (Option<LocalState>, Option<(Tone, String)>);
+            let outcome: Result<OllamaOutcome, String> = match &act {
+                Act::InstallOllama => computer.install_ollama().map(|()| {
+                    let state = computer.probe_local();
+                    let note = match state.status {
+                        OllamaStatus::Running => {
+                            (Tone::Good, "Ollama is installed and running.".into())
+                        }
+                        OllamaStatus::Stopped => (
+                            Tone::Good,
+                            "Ollama is installed. Choose Start Ollama to launch it.".into(),
+                        ),
+                        _ => (Tone::Text, "Finished installing Ollama.".into()),
+                    };
+                    (Some(state), Some(note))
+                }),
+                Act::StartOllama => computer.start_ollama().map(|()| {
+                    let state = computer.probe_local();
+                    let note = if state.status == OllamaStatus::Running {
+                        (Tone::Good, "Ollama is running.".into())
+                    } else {
+                        (
+                            Tone::Low,
+                            "Ollama did not respond after starting. Check Ollama and try again."
+                                .into(),
+                        )
+                    };
+                    (Some(state), Some(note))
+                }),
+                Act::WarmOllama(model) => computer.warm_ollama(model).map(|()| {
+                    let state = computer.probe_local();
+                    (
+                        Some(state),
+                        Some((Tone::Good, format!("{model} is loaded in memory."))),
+                    )
+                }),
+                Act::Install(Program::Ollama) => computer.show_page(Program::Ollama).map(|()| {
+                    (
+                        None,
+                        Some((
+                            Tone::Text,
+                            "Install Ollama from its page, then press Check again.".into(),
+                        )),
+                    )
+                }),
+                _ => Ok((None, None)),
+            };
+            if note_ollama(&local, ollama_gen, |now| {
+                if now.running.as_ref() == Some(&act) {
+                    now.running = None;
+                }
+                match outcome {
+                    Ok((state, said)) => {
+                        if let Some(state) = state {
+                            now.ollama = Some(state);
+                        }
+                        now.said = said;
+                    }
+                    Err(why) => {
+                        now.said = Some((Tone::Low, why));
+                    }
+                }
+            }) {
+                wake();
+            }
+        });
+    }
+
+    fn start_pull(&self, model: String) {
+        let (computer, wake, ollama_gen, cancel) = {
+            let mut now = lock(&self.local);
+            if now.running.is_some() || now.pulling.is_some() {
+                return;
+            }
+            let needed = required_disk_bytes(&model);
+            if let Some(free) = now.ollama.as_ref().and_then(|state| state.free_disk_bytes)
+                && free < needed
+            {
+                now.said = Some((
+                    Tone::Low,
+                    format!(
+                        "Not enough free disk space to download {model}. Need {}, but only {} is available.",
+                        format_gb(needed),
+                        format_gb(free),
+                    ),
+                ));
+                return;
+            }
+            let Some(Setup(computer, wake)) = self.setup.clone() else {
+                return;
+            };
+            let cancel = Arc::new(AtomicBool::new(false));
+            now.ollama_gen += 1;
+            let ollama_gen = now.ollama_gen;
+            now.said = None;
+            now.pull_cancel = Some(cancel.clone());
+            now.pulling = Some((
+                model.clone(),
+                PullProgress {
+                    status: "Starting download…".into(),
+                    completed: 0,
+                    total: 0,
+                },
+            ));
+            (computer, wake, ollama_gen, cancel)
+        };
+        let local = Arc::downgrade(&self.local);
+        std::thread::spawn(move || {
+            let result = computer.pull_ollama(&model, cancel.as_ref(), &mut |progress| {
+                if cancel.load(Ordering::Relaxed) {
+                    return false;
+                }
+                let updated = note_ollama(&local, ollama_gen, |now| {
+                    now.pulling = Some((model.clone(), progress));
+                });
+                if updated {
+                    wake();
+                }
+                updated && !cancel.load(Ordering::Relaxed)
+            });
+            let cancelled = cancel.load(Ordering::Relaxed);
+            match result {
+                Ok(()) => {
+                    let state = computer.probe_local();
+                    if note_ollama(&local, ollama_gen, |now| {
+                        now.pulling = None;
+                        now.pull_cancel = None;
+                        now.ollama = Some(state);
+                        now.said = Some((
+                            Tone::Good,
+                            format!("Downloaded {model}. Choose Use {model} below to activate it."),
+                        ));
+                    }) {
+                        wake();
+                    }
+                }
+                Err(why) => {
+                    let is_cancelled = cancelled || why.to_ascii_lowercase().contains("cancel");
+                    let note = if is_cancelled {
+                        (Tone::Dim, "Download cancelled.".into())
+                    } else {
+                        (Tone::Low, why)
+                    };
+                    if note_ollama(&local, ollama_gen, |now| {
+                        now.pulling = None;
+                        now.pull_cancel = None;
+                        now.said = Some(note);
+                    }) {
+                        wake();
+                    }
+                }
+            }
+        });
+    }
+
+    fn cancel_active_pull(&self) -> bool {
+        let mut local = lock(&self.local);
+        if local.pulling.is_none() {
+            return false;
+        }
+        if let Some(cancel) = &local.pull_cancel {
+            cancel.store(true, Ordering::Relaxed);
+            local.said = Some((Tone::Dim, "Cancelling download…".into()));
+        } else {
+            local.pulling = None;
+            local.said = Some((Tone::Dim, "Download cancelled.".into()));
+        }
+        true
     }
 
     /// Does this, and looks at the computer again. Both take a while, so they get a thread.
@@ -699,6 +1224,44 @@ impl FirstRun {
                 }
                 local.said = None;
             }
+            Act::ProbeOllama => self.start_ollama_probe(true),
+            Act::InstallOllama
+            | Act::StartOllama
+            | Act::WarmOllama(_)
+            | Act::Install(Program::Ollama) => self.start_ollama_action(act),
+            Act::PullOllama(model) => self.start_pull(model),
+            Act::CancelPull => {
+                self.cancel_active_pull();
+            }
+            Act::UseLocal(model) => {
+                return Did::And(Then::Ask(HomeRequest::Set {
+                    to: BTreeMap::new(),
+                    quality: None,
+                    local_model: Some(LocalChoice::Use(model)),
+                    confirm: false,
+                }));
+            }
+            Act::ClearLocal => {
+                return Did::And(Then::Ask(HomeRequest::Set {
+                    to: BTreeMap::new(),
+                    quality: None,
+                    local_model: Some(LocalChoice::Clear),
+                    confirm: false,
+                }));
+            }
+            Act::CloseLocal => {
+                if self.cancel_active_pull() {
+                    return Did::Done;
+                }
+                self.local_setup = false;
+                self.skipped_local = true;
+                self.at = 0;
+                self.on = None;
+                let mut local = lock(&self.local);
+                local.stop_ollama_work();
+                local.said = None;
+                return Did::And(Then::Focus(Which::Prompt));
+            }
             act => self.start(Some(act)),
         }
         Did::Done
@@ -717,6 +1280,7 @@ impl FirstRun {
         // These make the service run, and look at the computer again when they are done.
         let starts = matches!(local.running, Some(Act::Add(_) | Act::SignIn(_)));
         match here {
+            _ if self.local_setup && facts.has_settings => Next::LocalModel,
             _ if self.review.is_some() && facts.has_settings => Next::List,
             _ if rex_trouble(rex).is_some() => Next::Rex(rex),
             // Before the daemon answers, its empty state says that no login is set up.
@@ -750,6 +1314,7 @@ impl FirstRun {
         };
         let next = self.next(&local, facts);
         match next {
+            Next::LocalModel => page.local_models(&local, self.active_local_model(home)),
             Next::Rex(rex) => {
                 if !facts.set_up
                     && !home.choices.connection_policy.managed
@@ -827,7 +1392,7 @@ impl FirstRun {
         let manual = |here: &Here| here.startup == Startup::Manual;
         if !self.saw_manual
             && local.here.as_ref().is_some_and(manual)
-            && !matches!(next, Next::Rex(_) | Next::List)
+            && !matches!(next, Next::Rex(_) | Next::List | Next::LocalModel)
             && (matches!(next, Next::Login(_)) || cx.focused)
         {
             page.gap();
@@ -963,8 +1528,14 @@ impl Page<'_> {
                 };
             }
             let pill = Piece::tap(Tone::Text, format!(" {words} "), key.clone());
+            let used = self
+                .lines
+                .last()
+                .map_or(0, |line| line.left.iter().map(Piece::width).sum::<usize>());
+            let fits_row =
+                n > 0 && !self.cx.narrow() && used + 2 + pill.width() <= usize::from(self.cx.width);
             match self.lines.last_mut() {
-                Some(line) if n > 0 && !self.cx.narrow() => {
+                Some(line) if fits_row => {
                     line.left.extend([Piece::new(Tone::Text, "  "), pill]);
                 }
                 _ => {
@@ -981,6 +1552,295 @@ impl Page<'_> {
                 button: Some(self.lines[line].left.len() - 1),
                 row: None,
             });
+        }
+    }
+
+    fn local_row(
+        &mut self,
+        row_key: String,
+        id: &str,
+        (detail, detail_tone): (&str, Tone),
+        (action, action_tone): (&str, Tone),
+        act: Act,
+    ) {
+        let width = usize::from(self.cx.width);
+        let detail_width = if detail.is_empty() {
+            0
+        } else {
+            2 + detail.width()
+        };
+        let right_reserved = if action.is_empty() {
+            0
+        } else {
+            2 + action.width()
+        };
+        let fits_one_line =
+            !self.cx.narrow() && id.width() + detail_width + right_reserved <= width;
+        let tap = Tap(act.key());
+        let stop_line = self.lines.len();
+        if fits_one_line {
+            let mut left = vec![Piece::new(Tone::Text, id)];
+            if !detail.is_empty() {
+                left.push(Piece::new(Tone::Dim, "  "));
+                left.push(Piece::new(detail_tone, detail));
+            }
+            let mut line = Line::new(row_key.as_str(), left);
+            line.right = vec![Piece::new(action_tone, action)];
+            line.tap = Some(tap);
+            self.lines.push(line);
+        } else {
+            let shown_id = cut(id, width.saturating_sub(right_reserved));
+            let mut line = Line::new(row_key.as_str(), vec![Piece::new(Tone::Text, shown_id)]);
+            line.right = vec![Piece::new(action_tone, action)];
+            line.tap = Some(tap.clone());
+            self.lines.push(line);
+            if !detail.is_empty() {
+                for wrapped in wrap(detail, width.saturating_sub(2).max(1), 0) {
+                    let mut sub =
+                        Line::new(row_key.as_str(), vec![Piece::new(detail_tone, wrapped)]);
+                    sub.indent = 2;
+                    sub.tap = Some(tap.clone());
+                    self.lines.push(sub);
+                }
+            }
+        }
+        self.stops.push(Stop {
+            act,
+            line: stop_line,
+            button: None,
+            row: Some(row_key),
+        });
+        if self.cx.narrow() {
+            self.gap();
+        }
+    }
+
+    fn local_models(&mut self, local: &Local, active_model: Option<&str>) {
+        let fallback = LocalState {
+            status: OllamaStatus::Checking,
+            ..LocalState::default()
+        };
+        let state = local.ollama.as_ref().unwrap_or(&fallback);
+
+        let mut specs = Vec::new();
+        if let Some(ram) = state.ram_bytes {
+            specs.push(format!("{} RAM", format_ram(ram)));
+        }
+        if let Some(free) = state.free_disk_bytes {
+            specs.push(format!("{} free", format_gb(free)));
+        }
+        if !specs.is_empty() {
+            let prefix = if self.cx.width < 36 {
+                "Machine: "
+            } else {
+                "This machine: "
+            };
+            self.words(Tone::Dim, &format!("{prefix}{}", specs.join(", ")));
+        }
+        if let Some(active) = active_model {
+            let status = match state.installed.iter().find(|info| info.id == active) {
+                Some(info) if info.loaded => "warm",
+                Some(_) => "idle",
+                None if state.status == OllamaStatus::Running => "not installed",
+                None => "saved",
+            };
+            let tone = match status {
+                "warm" => Tone::Good,
+                "not installed" => Tone::Caution,
+                _ => Tone::Text,
+            };
+            self.words(tone, &format!("Active local model: {active} ({status})"));
+        }
+        if !self.lines.is_empty() {
+            self.gap();
+        }
+
+        match state.status {
+            OllamaStatus::Checking => {
+                self.words(Tone::Text, "Checking local Ollama…");
+                self.gap();
+                self.buttons(&[
+                    (Act::ProbeOllama, "Check again"),
+                    (Act::CloseLocal, "Skip for now"),
+                ]);
+            }
+            OllamaStatus::NotInstalled => {
+                self.words(Tone::Text, "Ollama is not installed on this machine.");
+                let about = match recommended_local(state.ram_bytes, state.free_disk_bytes) {
+                    Some(rec) => format!(
+                        "Install Ollama to run local models offline for question hints and \
+                         session summaries. Recommended for this machine: {} ({}).",
+                        rec.id,
+                        format_gb(rec.download_bytes),
+                    ),
+                    None => "Install Ollama to run local models offline for question hints and \
+                             session summaries. This machine may have limited memory or free disk \
+                             space for the curated models."
+                        .into(),
+                };
+                self.words(Tone::Dim, &about);
+                self.gap();
+                if state.can_brew {
+                    self.buttons(&[
+                        (Act::InstallOllama, "Install with Homebrew"),
+                        (Act::Install(Program::Ollama), "Open ollama.com"),
+                        (Act::ProbeOllama, "Check again"),
+                        (Act::CloseLocal, "Skip for now"),
+                    ]);
+                } else {
+                    self.buttons(&[
+                        (Act::Install(Program::Ollama), "Open ollama.com"),
+                        (Act::ProbeOllama, "Check again"),
+                        (Act::CloseLocal, "Skip for now"),
+                    ]);
+                }
+            }
+            OllamaStatus::Stopped => {
+                self.words(Tone::Text, "Ollama is installed, but not running.");
+                self.words(
+                    Tone::Dim,
+                    "Start Ollama to view installed models or download one for local hints and \
+                     summaries.",
+                );
+                self.gap();
+                self.buttons(&[
+                    (Act::StartOllama, "Start Ollama"),
+                    (Act::ProbeOllama, "Check again"),
+                    (Act::CloseLocal, "Skip for now"),
+                ]);
+            }
+            OllamaStatus::Running => {
+                if let Some((tag, progress)) = &local.pulling {
+                    self.words(Tone::Title, &format!("Downloading {tag}"));
+                    let bar_cells = self
+                        .cx
+                        .width
+                        .saturating_sub(4)
+                        .clamp(8, 32)
+                        .min(self.cx.width);
+                    if progress.total > 0 {
+                        let completed = progress.completed.min(progress.total);
+                        let raw_pct = u8::try_from(
+                            (u128::from(completed) * 100 + u128::from(progress.total) / 2)
+                                / u128::from(progress.total),
+                        )
+                        .unwrap_or(100);
+                        let pct = if completed < progress.total {
+                            raw_pct.min(99)
+                        } else {
+                            100
+                        };
+                        if bar_cells > 0 {
+                            self.lines.push(Line::new(
+                                "pull-bar",
+                                vec![Piece::Bar {
+                                    left: pct,
+                                    cells: bar_cells,
+                                    tone: Tone::Good,
+                                }],
+                            ));
+                        }
+                        self.words(
+                            Tone::Dim,
+                            &format!(
+                                "{pct}%  {} / {}",
+                                format_gb(completed),
+                                format_gb(progress.total),
+                            ),
+                        );
+                        if !progress.status.is_empty() {
+                            self.words(Tone::Dim, &progress.status);
+                        }
+                    } else {
+                        let status = if progress.status.is_empty() {
+                            "Starting download…"
+                        } else {
+                            progress.status.as_str()
+                        };
+                        self.words(Tone::Dim, status);
+                    }
+                    self.gap();
+                    self.buttons(&[(Act::CancelPull, "Cancel pull")]);
+                    return;
+                }
+
+                if !state.installed.is_empty() {
+                    self.words(Tone::Title, "Installed models");
+                    for info in &state.installed {
+                        let is_active = active_model == Some(info.id.as_str());
+                        let tag = match (is_active, info.loaded) {
+                            (true, true) => " (active, warm)",
+                            (true, false) => " (active)",
+                            (false, true) => " (warm)",
+                            (false, false) => "",
+                        };
+                        let detail = format!("{}{tag}", format_gb(info.size_bytes));
+                        let detail_tone = if info.loaded { Tone::Good } else { Tone::Dim };
+                        let (action, action_tone) = if is_active {
+                            ("Active", Tone::Good)
+                        } else {
+                            ("Use", Tone::Text)
+                        };
+                        self.local_row(
+                            format!("installed:{}", info.id),
+                            &info.id,
+                            (&detail, detail_tone),
+                            (action, action_tone),
+                            Act::UseLocal(info.id.clone()),
+                        );
+                    }
+                }
+
+                let missing: Vec<&CuratedLocal> = CURATED_LOCAL
+                    .iter()
+                    .filter(|curated| !state.installed.iter().any(|info| info.id == curated.id))
+                    .collect();
+                if !missing.is_empty() {
+                    self.gap();
+                    self.words(Tone::Title, "Download a model");
+                    let rec_id =
+                        recommended_local(state.ram_bytes, state.free_disk_bytes).map(|m| m.id);
+                    for model in missing {
+                        let ram_ok = state.ram_bytes.is_none_or(|ram| ram >= model.min_ram_bytes);
+                        let disk_ok = state
+                            .free_disk_bytes
+                            .is_none_or(|free| free >= model.min_disk_bytes);
+                        let (badge, badge_tone) = if !ram_ok {
+                            (format!("needs {}", model.ram_label), Tone::Caution)
+                        } else if !disk_ok {
+                            (format!("needs {}", model.disk_label), Tone::Caution)
+                        } else if rec_id == Some(model.id) {
+                            ("recommended".to_owned(), Tone::Good)
+                        } else {
+                            ("fits".to_owned(), Tone::Dim)
+                        };
+                        let detail = format!("{}  {badge}", format_gb(model.download_bytes));
+                        self.local_row(
+                            format!("curated:{}", model.id),
+                            model.id,
+                            (&detail, badge_tone),
+                            ("Download", Tone::Text),
+                            Act::PullOllama(model.id.into()),
+                        );
+                    }
+                }
+
+                let mut buttons: Vec<(Act, &str)> = Vec::new();
+                if let Some(active) = active_model {
+                    let installed_cold = state
+                        .installed
+                        .iter()
+                        .any(|info| info.id == active && !info.loaded);
+                    if installed_cold {
+                        buttons.push((Act::WarmOllama(active.to_owned()), "Warm up now"));
+                    }
+                    buttons.push((Act::ClearLocal, "Clear choice"));
+                }
+                buttons.push((Act::ProbeOllama, "Check again"));
+                buttons.push((Act::CloseLocal, "Done"));
+                self.gap();
+                self.buttons(&buttons);
+            }
         }
     }
 
@@ -1114,9 +1974,27 @@ impl Page<'_> {
 
 impl Part for FirstRun {
     fn head(&self, home: &Home, cx: &Cx) -> Option<Head> {
+        let local = lock(&self.local);
+        let facts = Facts {
+            asks: self.facts.asks && !crate::picker::restricted(home),
+            ..Facts::of(home)
+        };
+        if matches!(self.next(&local, facts), Next::LocalModel) {
+            let esc = if local.pulling.is_some() {
+                "Esc  Cancel"
+            } else {
+                "Esc  Done"
+            };
+            return Some(settings::head("Local models", esc));
+        }
+        drop(local);
         self.page(home, cx, |page| {
             is_list(&page.stops).then(|| settings::head("Vapor defaults", "Esc later"))
         })
+    }
+
+    fn is_busy(&self) -> bool {
+        lock(&self.local).pulling.is_some()
     }
 
     fn foot(&self, home: &Home, cx: &Cx) -> Foot {
@@ -1151,11 +2029,16 @@ impl Part for FirstRun {
     }
 
     fn key(&mut self, key: Key, home: &Home, cx: &Cx) -> Did {
+        let local_modal = self.local_setup && Facts::of(home).has_settings;
+        if local_modal && !key.ctrl && !key.alt && key.code == Code::Esc {
+            return self.act(Act::CloseLocal, home);
+        }
         let (mut stops, at) = self.stops(home, cx);
         let Some(last) = stops.len().checked_sub(1) else {
             return Did::Pass;
         };
         let list = is_list(&stops);
+        let modal = list || local_modal;
         self.at = match key.code {
             _ if key.ctrl || key.alt => return Did::Pass,
             Code::Enter => return self.act(stops.swap_remove(at).act, home),
@@ -1164,15 +2047,16 @@ impl Part for FirstRun {
                 return self.act(stops.swap_remove(at).act, home);
             }
             Code::Char(' ') | Code::Left | Code::Right if list => return Did::Done,
-            // Tab goes around. A single button leaves it to the prompt.
+            // Tab goes around. A single button leaves it to the prompt unless local setup is open.
             Code::Tab if last > 0 && key.shift => at.checked_sub(1).unwrap_or(last),
             Code::Tab if last > 0 => (at + 1) % (last + 1),
+            Code::Tab if local_modal => at,
             Code::Up | Code::Left if at > 0 => at - 1,
             Code::Down | Code::Right if at < last => at + 1,
-            Code::Home if list => 0,
-            Code::End if list => last,
-            // An arrow too many doesn't leave the list, because that closes it.
-            Code::Up | Code::Down if list => at,
+            Code::Home if modal => 0,
+            Code::End if modal => last,
+            // An arrow too many doesn't leave the list or local setup, because that closes it.
+            Code::Up | Code::Down if modal => at,
             Code::Left | Code::Right => at,
             _ => return Did::Pass,
         };
@@ -1181,8 +2065,21 @@ impl Part for FirstRun {
     }
 
     fn tap(&mut self, tap: &Tap, home: &Home, cx: &Cx) -> Did {
+        if tap.0 == settings::LOCAL_MODELS && Facts::of(home).has_settings {
+            self.facts = Facts::of(home);
+            self.review = None;
+            self.chosen = Chosen::default();
+            self.open_local_setup();
+            return Did::And(Then::Focus(Which::Setup));
+        }
         if tap.0 == settings::REVIEW && !self.sent && Facts::of(home).has_settings {
             self.facts = Facts::of(home);
+            if self.local_setup {
+                self.local_setup = false;
+                let mut local = lock(&self.local);
+                local.stop_ollama_work();
+                local.said = None;
+            }
             self.review = Some(home.settings.confirmed);
             self.closed = false;
             self.kept = false;
@@ -1198,6 +2095,9 @@ impl Part for FirstRun {
             return Did::And(Then::Keys);
         }
         if tap.0 == "close" {
+            if self.local_setup {
+                return self.act(Act::CloseLocal, home);
+            }
             // The same as Esc: the list waits as a single row.
             return Did::And(Then::Focus(Which::Prompt));
         }
@@ -1225,14 +2125,20 @@ impl Part for FirstRun {
         }
     }
 
-    /// The list covers what is below it, until somebody goes on without it.
+    /// The list or local models page covers what is below it, until somebody goes on without it.
     fn open(&self) -> bool {
-        !self.closed && matches!(self.next(&lock(&self.local), self.facts), Next::List)
+        (self.local_setup && self.facts.has_settings)
+            || (!self.closed && matches!(self.next(&lock(&self.local), self.facts), Next::List))
     }
 
     fn leave(&mut self) {
         if self.review.take().is_some() {
             self.chosen = Chosen::default();
+        }
+        if self.local_setup {
+            self.local_setup = false;
+            self.skipped_local = true;
+            lock(&self.local).stop_ollama_work();
         }
         self.closed |= self.open();
         let mut local = lock(&self.local);
@@ -1261,20 +2167,30 @@ impl Part for FirstRun {
             asks: self.facts.asks && !crate::picker::restricted(home),
             ..Facts::of(home)
         };
+        enum FocusCheck {
+            Ollama,
+            Remote,
+            Look,
+        }
         let action = {
             let local = lock(&self.local);
             match self.next(&local, facts) {
-                Next::RemoteControl => Some(true),
-                Next::Rex(_) | Next::Login(_) | Next::Service => Some(false),
+                Next::LocalModel => Some(FocusCheck::Ollama),
+                Next::RemoteControl => Some(FocusCheck::Remote),
+                Next::Rex(_) | Next::Login(_) | Next::Service => Some(FocusCheck::Look),
                 _ => None,
             }
         };
         match action {
-            Some(true) => {
+            Some(FocusCheck::Ollama) => {
+                self.last_focus_check = Some(cx.now);
+                self.start_ollama_probe_silent();
+            }
+            Some(FocusCheck::Remote) => {
                 self.last_focus_check = Some(cx.now);
                 self.check_remote_silently();
             }
-            Some(false) => {
+            Some(FocusCheck::Look) => {
                 self.last_focus_check = Some(cx.now);
                 self.start(None);
             }
@@ -1284,6 +2200,8 @@ impl Part for FirstRun {
 
     fn changed(&mut self, home: &Home, _cx: &Cx) {
         let before = std::mem::replace(&mut self.facts, Facts::of(home));
+        self.saved_local_model
+            .take_if(|(was, _)| *was != home.settings.local_model);
         if before.set_up != self.facts.set_up {
             // The last words were about the first login.
             lock(&self.local).said = None;
@@ -1294,6 +2212,12 @@ impl Part for FirstRun {
         }
         if !self.facts.has_settings {
             self.review = None;
+            if self.local_setup {
+                self.local_setup = false;
+                let mut local = lock(&self.local);
+                local.stop_ollama_work();
+                local.said = None;
+            }
         } else if let Some(confirmed) = &mut self.review {
             *confirmed |= home.settings.confirmed;
         }
@@ -1315,6 +2239,56 @@ impl Part for FirstRun {
                 }
                 Did::Done
             }
+        }
+    }
+
+    fn reply_to(&mut self, to: &HomeRequest, reply: HomeReply, home: &Home, cx: &Cx) -> Did {
+        match to {
+            HomeRequest::Set {
+                local_model: Some(choice),
+                ..
+            } => {
+                self.sent = false;
+                match reply {
+                    HomeReply::Refused { say, .. } => Did::And(Then::Say(say)),
+                    _ => {
+                        let next = match choice {
+                            LocalChoice::Use(model) => Some(model.clone()),
+                            LocalChoice::Clear => None,
+                        };
+                        self.saved_local_model = Some((home.settings.local_model.clone(), next));
+                        let note = match choice {
+                            LocalChoice::Use(model) => {
+                                (Tone::Good, format!("Active local model set to {model}."))
+                            }
+                            LocalChoice::Clear => (Tone::Dim, "Cleared active local model.".into()),
+                        };
+                        lock(&self.local).said = Some(note);
+                        Did::Done
+                    }
+                }
+            }
+            HomeRequest::Set { to: changed, .. } => {
+                let enabled_local = changed.get(&Setting::QuestionHints) == Some(&true)
+                    || changed.get(&Setting::LocalSummaries) == Some(&true);
+                if matches!(reply, HomeReply::Done)
+                    && enabled_local
+                    && !crate::picker::restricted(home)
+                    && !home.settings.rows.is_empty()
+                    && self.active_local_model(home).is_none()
+                    && !self.skipped_local
+                    && !self.local_setup
+                {
+                    self.sent = false;
+                    self.kept = self.facts.asks;
+                    self.review = None;
+                    self.chosen = Chosen::default();
+                    self.open_local_setup();
+                    return Did::Done;
+                }
+                self.reply(reply, home, cx)
+            }
+            _ => self.reply(reply, home, cx),
         }
     }
 

@@ -180,6 +180,7 @@ impl Row {
             && self.asks
             && [
                 vapor_proto::settings::Setting::SummarizeSessions,
+                vapor_proto::settings::Setting::LocalSummaries,
                 vapor_proto::settings::Setting::QuestionHints,
             ]
             .iter()

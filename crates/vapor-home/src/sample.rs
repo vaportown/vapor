@@ -425,7 +425,7 @@ pub fn connections() -> Home {
 fn settings() -> Settings {
     let on = |setting| Row {
         setting,
-        on: setting != Setting::QuestionHints,
+        on: !matches!(setting, Setting::QuestionHints | Setting::LocalSummaries),
         note: None,
         fixed: None,
     };
@@ -440,6 +440,7 @@ fn settings() -> Settings {
             saved: None,
             note: None,
         }),
+        local_model: None,
     }
 }
 

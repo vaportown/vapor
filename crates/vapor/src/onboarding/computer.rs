@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
-use vapor_home::first_run::{Computer, Found, Here, Program, Startup};
+use vapor_home::first_run::{Computer, Found, Here, LocalState, Program, PullProgress, Startup};
 use vapor_os::paths::Platform;
 use vapor_proto::ProviderKind;
 use vapor_proto::home::{self as wire, Client, HomeReply, HomeRequest, Rex};
@@ -308,6 +308,7 @@ impl Computer for ThisComputer {
                 issue.issue_url.as_str()
             }
             Program::Rex => REX_PAGE,
+            Program::Ollama => vapor_providers::opencode::local::OLLAMA_DOWNLOAD_URL,
             Program::Client(client) => CLIENTS
                 .iter()
                 .find(|(known, _)| *known == client)
@@ -365,6 +366,31 @@ impl Computer for ThisComputer {
         topic: vapor_home::guide::Topic,
     ) -> Result<Option<vapor_home::guide::Handle>, String> {
         vapor_home::guide::show(topic).map(Some)
+    }
+
+    fn probe_local(&self) -> LocalState {
+        super::ollama::probe_local_at(&self.home, super::ollama::PORT)
+    }
+
+    fn install_ollama(&self) -> Result<(), String> {
+        super::ollama::install_with_brew()
+    }
+
+    fn start_ollama(&self) -> Result<(), String> {
+        super::ollama::start_ollama_at(super::ollama::PORT)
+    }
+
+    fn pull_ollama(
+        &self,
+        model: &str,
+        cancel: &std::sync::atomic::AtomicBool,
+        on_progress: &mut dyn FnMut(PullProgress) -> bool,
+    ) -> Result<(), String> {
+        super::ollama::pull_model_at(&self.home, super::ollama::PORT, model, cancel, on_progress)
+    }
+
+    fn warm_ollama(&self, model: &str) -> Result<(), String> {
+        super::ollama::warm_model_at(super::ollama::PORT, model)
     }
 }
 
@@ -667,8 +693,16 @@ mod tests {
             assert_eq!(apart(|| computer.show_page(Program::BugReport)), Ok(()));
             assert_eq!(home.calls(&format!("opened {issue}")), 1);
             assert_eq!(apart(|| computer.show_page(Program::Rex)), Ok(()));
+            assert_eq!(apart(|| computer.show_page(Program::Ollama)), Ok(()));
             assert_eq!(apart(|| computer.show_page(codex)), Ok(()));
             assert_eq!(home.calls(&format!("opened {REX_PAGE}")), 1);
+            assert_eq!(
+                home.calls(&format!(
+                    "opened {}",
+                    vapor_providers::opencode::local::OLLAMA_DOWNLOAD_URL
+                )),
+                1
+            );
             let page = logins::install_page(ProviderKind::Codex);
             assert_eq!(home.calls(&format!("opened {page}")), 1);
             fs::write(home.0.join("no-browser"), "").unwrap();

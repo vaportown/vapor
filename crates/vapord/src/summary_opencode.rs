@@ -13,7 +13,7 @@ use tokio::net::TcpStream;
 use tokio::time::{Instant, timeout, timeout_at};
 use vapor_providers::{
     digest::{self, Attempt, Input, Usage},
-    opencode::local::{Device, Installed},
+    opencode::local::{DEFAULT_KEEP_ALIVE, Device, Installed, summary_request, valid},
 };
 
 #[path = "question_model.rs"]
@@ -85,7 +85,12 @@ async fn exchange(
     }
 }
 
-async fn check(port: u16, item: &Installed) -> Option<LocalModel> {
+async fn check(
+    port: u16,
+    item: &Installed,
+    allow_large: bool,
+    resident_context: Option<u64>,
+) -> Option<LocalModel> {
     // The settlement identity also contains the "ollama:" prefix.
     if item.id.len() > 128 {
         return None;
@@ -98,21 +103,53 @@ async fn check(port: u16, item: &Installed) -> Option<LocalModel> {
     )
     .await?;
     // Background work must not load a large or unknown model without a
-    // separate foreground choice. Use the same device checks as the terminal.
+    // separate foreground choice or a model already resident in VRAM.
     let count = show["model_info"]["general.parameter_count"].as_u64()?;
-    if !(1..=8_000_000_000).contains(&count) {
+    let size_ok = if allow_large {
+        count >= 1
+    } else {
+        (1..=8_000_000_000).contains(&count)
+    };
+    if !size_ok {
         return None;
     }
-    let device = item.checked(&show).ok()?;
+    let mut device = item.checked(&show).ok()?;
+    if count > 8_000_000_000
+        && let Some(cap) = resident_context
+    {
+        if cap < 16_384 {
+            return None;
+        }
+        device.context = device.context.min(cap);
+    }
     Some(LocalModel {
         id: item.id.clone(),
         device,
     })
 }
 
+async fn resident_models(port: u16, deadline: Instant) -> Vec<(Installed, Option<u64>)> {
+    let Ok(Some(status)) = timeout_at(deadline, request(port, "/api/ps", None, 64 * 1024)).await
+    else {
+        return Vec::new();
+    };
+    let Some(entries) = status["models"].as_array() else {
+        return Vec::new();
+    };
+    entries
+        .iter()
+        .filter(|entry| entry["size_vram"].as_u64().is_some_and(|vram| vram > 0))
+        .filter_map(|entry| {
+            let weights = Installed::parse(entry)?;
+            Some((weights, entry["context_length"].as_u64()))
+        })
+        .collect()
+}
+
 async fn available(
     port: u16,
     expected: Option<&LocalModel>,
+    preferred: Option<&str>,
     prompt: &str,
     shorter: Option<&str>,
 ) -> Option<LocalModel> {
@@ -133,22 +170,57 @@ async fn available(
     }
     let mut candidates: Vec<_> = entries.iter().filter_map(Installed::parse).collect();
     candidates.sort_by(|a, b| a.id.cmp(&b.id));
+    let resident = resident_models(port, deadline).await;
     if let Some(selected) = expected {
         let weights = candidates
             .iter()
             .find(|item| **item == selected.device.weights)?;
-        return timeout_at(deadline, check(port, weights))
-            .await
-            .ok()?
-            .filter(|model| model == selected);
+        let is_preferred = preferred == Some(selected.id.as_str());
+        let resident_entry = resident
+            .iter()
+            .find(|(item, _)| *item == selected.device.weights);
+        let allow_large = is_preferred || resident_entry.is_some();
+        let resident_context = if is_preferred {
+            None
+        } else {
+            resident_entry.and_then(|(_, ctx)| *ctx)
+        };
+        return timeout_at(
+            deadline,
+            check(port, weights, allow_large, resident_context),
+        )
+        .await
+        .ok()?
+        .filter(|model| model == selected);
     }
+    // Check the person's chosen local model first (with the size ceiling
+    // lifted), then up to 4 remaining installed models.
+    let preferred_item = preferred
+        .filter(|tag| valid(tag))
+        .and_then(|tag| candidates.iter().find(|item| item.id == tag));
+    let remaining = candidates
+        .iter()
+        .filter(|item| preferred_item.is_none_or(|chosen| chosen != *item))
+        .take(4);
     // Prefer the full excerpt anywhere in the bounded search. Remember
     // the first shorter fit without requesting another list or sending text.
     let mut backup = None;
-    for weights in candidates.iter().take(4) {
+    for (weights, allow_large, resident_context) in preferred_item
+        .into_iter()
+        .map(|item| (item, true, None))
+        .chain(remaining.map(|item| {
+            let loaded = resident.iter().find(|(w, _)| w == item);
+            (item, loaded.is_some(), loaded.and_then(|(_, ctx)| *ctx))
+        }))
+    {
         // A slow later model cannot invalidate an earlier verified fit.
         // No candidate gets a separate time budget.
-        let Ok(checked) = timeout_at(deadline, check(port, weights)).await else {
+        let Ok(checked) = timeout_at(
+            deadline,
+            check(port, weights, allow_large, resident_context),
+        )
+        .await
+        else {
             break;
         };
         let Some(model) = checked else {
@@ -165,20 +237,22 @@ async fn available(
 }
 
 pub(crate) async fn probe<'i>(
+    preferred: Option<&str>,
     input: &'i Input<'i>,
     abbreviated: Option<&'i Input<'i>>,
 ) -> Option<(LocalModel, &'i Input<'i>)> {
-    probe_at(PORT, input, abbreviated).await
+    probe_at(PORT, preferred, input, abbreviated).await
 }
 
 async fn probe_at<'i>(
     port: u16,
+    preferred: Option<&str>,
     input: &'i Input<'i>,
     abbreviated: Option<&'i Input<'i>>,
 ) -> Option<(LocalModel, &'i Input<'i>)> {
     let prompt = digest::prompt(input).ok()?;
     let shorter = abbreviated.and_then(|part| digest::prompt(part).ok());
-    let model = available(port, None, &prompt, shorter.as_deref()).await?;
+    let model = available(port, None, preferred, &prompt, shorter.as_deref()).await?;
     let chosen = if model.context(&prompt).is_some() {
         input
     } else {
@@ -208,7 +282,6 @@ fn completion(
     context: u64,
     input: &Input<'_>,
 ) -> Result<Attempt, &'static str> {
-    let data = &value["message"];
     let prompt = value["prompt_eval_count"]
         .as_u64()
         .filter(|v| *v > 0 && *v < context)
@@ -226,12 +299,21 @@ fn completion(
     {
         return Err(FAILED);
     }
-    let complete = value["done_reason"] == "stop"
-        && data["role"] == "assistant"
-        && (data["tool_calls"].is_null()
-            || data["tool_calls"].as_array().is_some_and(Vec::is_empty));
-    let (digest, turn_only) = data["content"]
-        .as_str()
+    let (complete, content) = if model.device.weights.is_glimmer_1_5() {
+        if value.get("message").is_some() || value.get("tool_calls").is_some() {
+            return Err(FAILED);
+        }
+        (value["done_reason"] == "stop", value["response"].as_str())
+    } else {
+        let data = &value["message"];
+        let complete = value["done_reason"] == "stop"
+            && value["tool_calls"].is_null()
+            && data["role"] == "assistant"
+            && (data["tool_calls"].is_null()
+                || data["tool_calls"].as_array().is_some_and(Vec::is_empty));
+        (complete, data["content"].as_str())
+    };
+    let (digest, turn_only) = content
         .filter(|_| complete)
         .map(|answer| digest::parse_answer(answer, input))
         .unwrap_or_default();
@@ -263,6 +345,7 @@ impl LocalModel {
 pub(crate) struct Prepared<'a> {
     socket: TcpStream,
     port: u16,
+    path: &'static str,
     model: &'a LocalModel,
     input: &'a Input<'a>,
     context: u64,
@@ -270,15 +353,17 @@ pub(crate) struct Prepared<'a> {
 }
 
 pub(crate) async fn prepare<'a>(
+    preferred: Option<&str>,
     model: &'a LocalModel,
     max_microfuel: u64,
     input: &'a Input<'a>,
 ) -> Result<Prepared<'a>, &'static str> {
-    prepare_at(PORT, model, max_microfuel, input).await
+    prepare_at(PORT, preferred, model, max_microfuel, input).await
 }
 
 async fn prepare_at<'a>(
     port: u16,
+    preferred: Option<&str>,
     model: &'a LocalModel,
     max_microfuel: u64,
     input: &'a Input<'a>,
@@ -289,7 +374,7 @@ async fn prepare_at<'a>(
     let prompt = digest::prompt(input)?;
     let context = model.context(&prompt).ok_or(UNAVAILABLE)?;
     let deadline = Instant::now() + CHECK;
-    available(port, Some(model), &prompt, None)
+    available(port, Some(model), preferred, &prompt, None)
         .await
         .ok_or(UNAVAILABLE)?;
     let socket = timeout_at(deadline, TcpStream::connect((Ipv4Addr::LOCALHOST, port)))
@@ -297,16 +382,23 @@ async fn prepare_at<'a>(
         .ok()
         .and_then(Result::ok)
         .ok_or(UNAVAILABLE)?;
-    let payload = json!({"model":model.id,"stream":false,"think":false,"format":answer_format(),
-        "options":{"num_ctx": context, "num_predict":OUTPUT,"temperature":0},
-        "messages":[{"role":"user","content":prompt}]});
+    let req = summary_request(
+        &model.id,
+        model.device.weights.is_glimmer_1_5(),
+        &prompt,
+        answer_format(),
+        context,
+        OUTPUT,
+        DEFAULT_KEEP_ALIVE,
+    );
     Ok(Prepared {
         socket,
         port,
+        path: req.path,
         model,
         input,
         context,
-        payload,
+        payload: req.body,
     })
 }
 
@@ -317,7 +409,7 @@ impl Prepared<'_> {
             exchange(
                 self.socket,
                 self.port,
-                "/api/chat",
+                self.path,
                 Some(self.payload),
                 128 * 1024,
             ),
