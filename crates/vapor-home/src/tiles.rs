@@ -201,7 +201,7 @@ pub(crate) fn low(session: &Session, mut rows: Vec<Line>, cx: &Cx) -> Vec<Line> 
 }
 
 /// Every row of a tile is one thing to point at and to open.
-fn whole(session: &Session, mut rows: Vec<Line>, height: usize) -> Vec<Line> {
+pub(crate) fn whole(session: &Session, mut rows: Vec<Line>, height: usize) -> Vec<Line> {
     rows.truncate(height);
     for row in &mut rows {
         row.key.clone_from(&session.id);
