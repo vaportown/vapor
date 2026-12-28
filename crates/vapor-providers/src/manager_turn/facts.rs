@@ -403,15 +403,16 @@ Track up to 16 objectives by key. Use open, working, blocked, uncertain, done, o
                 at(run_at)
             ),
             (Some(every), Some(run_at)) => {
-                let leave = if mission.auto_stop.is_some() {
-                    ""
+                let follow_up = if mission.auto_stop.is_some() {
+                    "Check each scheduled result against the brief. If the condition is pending, \
+                     leave the next check to the schedule. Do not start a duplicate worker."
                 } else {
-                    " Leave `done` false."
+                    "Routine results wait in the log. Handle failures, answers, and messages. \
+                     Leave `done` false."
                 };
                 format!(
                     "- This mission runs on a schedule. Vapor starts a worker with the brief every \
-                     {}, next at {}, and logs its result. You look after what the schedule can't: \
-                     failures, answers, and messages.{leave}\n",
+                     {}, next at {}, and logs its result. {follow_up}\n",
                     span(every),
                     at(run_at)
                 )
@@ -548,7 +549,7 @@ Your answer is one JSON object and nothing else:
 {{"status": "The parser is merged. One worker fixes two screen tests.", "next_check": "{example}", "done": false, "actions": []}}
 
 - `status` is one line for the person. Give the verified outcome, remaining blocker, and next action or wake. Record routine updates here without asking a question.
-- `next_check` is when to look again if nothing happens before, from 5 minutes to {longest} from now. You are woken anyway when a worker finishes, fails, or is silent for 20 minutes, when a check or merge fails, and when the person or another mission writes. So choose a late time while workers work.
+- `next_check` is when to look again if nothing happens before, from 5 minutes to {longest} from now. You wake for results from workers you assign, failures, 20 minutes of worker silence, and messages from the person or another mission. So choose a late time while workers work.
 - `done` is true when the brief is met and you checked it. {done_line}
 - `actions` happen in this order. Leave the list empty when nothing has to change.
 
