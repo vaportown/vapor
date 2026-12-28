@@ -536,6 +536,13 @@ fn answer(message: &str) -> Result<(ManagerAnswer, Secs), String> {
     let object = message.get(from..=to).unwrap_or_default();
     let answer: ManagerAnswer = serde_json::from_str(object)
         .map_err(|e| format!("The answer doesn't have the right shape: {e}"))?;
+    if answer
+        .actions
+        .iter()
+        .any(|act| matches!(act, vapor_proto::missions::Act::Signal { .. }))
+    {
+        return Err("A manager cannot send a signal.".into());
+    }
     match parse_rfc3339_to_unix_secs(answer.next_check.trim()) {
         Some(at) => Ok((answer, at)),
         None => Err("next_check isn't a time such as 2026-12-23T09:00:00Z".into()),

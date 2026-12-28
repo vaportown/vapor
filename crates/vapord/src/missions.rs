@@ -23,6 +23,7 @@ mod desk;
 mod git;
 mod hands;
 mod keep;
+mod observe;
 mod seen;
 #[cfg(test)]
 pub(crate) use desk::stored;

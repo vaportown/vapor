@@ -2933,3 +2933,6 @@ fn old_workers_leave_the_record() {
     assert_eq!(bed.manager.workers.len(), REMEMBERED);
     assert_eq!(bed.manager.hired, 20);
 }
+
+#[path = "missions/watch_tests.rs"]
+mod watch_tests;

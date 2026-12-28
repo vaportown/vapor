@@ -297,3 +297,12 @@ pub fn statement(
     ))
     .map_err(|_| "Vapor could not prepare the runner statement.".into())
 }
+
+/// [missions.turn] Observers return only comparison results, safe summaries and opaque cursors.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sample {
+    pub matched: Option<bool>,
+    pub stamp: String,
+    pub summary: String,
+    pub cursor: Option<String>,
+}

@@ -23,7 +23,9 @@ pub mod session_approval;
 pub mod session_input;
 pub mod settings;
 pub mod shepherd_sweep;
+pub mod targets;
 pub mod views;
+pub mod watches;
 pub mod work;
 
 pub use messaging_shepherd::{

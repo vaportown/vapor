@@ -182,9 +182,54 @@ fn normalize_github_host(raw: &str) -> String {
     }
 }
 
+fn github_target(
+    host: &str,
+    repo: &str,
+    run_id: u64,
+    attempt: Option<u32>,
+) -> Result<MonitorTarget, String> {
+    if !host.is_empty() && !crate::forge::valid_forge_host(host) {
+        return Err(format!("invalid GitHub host `{host}`"));
+    }
+    if !crate::landing::valid_repo(repo) {
+        return Err(format!("invalid GitHub repository `{repo}`"));
+    }
+    if run_id == 0 {
+        return Err("GitHub run ID must be greater than zero".to_owned());
+    }
+    let host = normalize_github_host(host);
+    let display_host = if host.is_empty() { "github.com" } else { &host };
+    let repo = repo.to_ascii_lowercase();
+    let url = format!("https://{display_host}/{repo}/actions/runs/{run_id}");
+    match attempt {
+        None => Ok(MonitorTarget::GithubRun {
+            host,
+            repo,
+            run_id,
+            url,
+        }),
+        Some(0) => Err("Choose a positive GitHub attempt number.".into()),
+        Some(attempt) => Ok(MonitorTarget::GithubAttempt {
+            host,
+            repo,
+            run_id,
+            attempt,
+            url: format!("{url}/attempts/{attempt}"),
+        }),
+    }
+}
+
+fn attempt_number(raw: &str) -> Result<u32, String> {
+    raw.parse::<u32>()
+        .ok()
+        .filter(|n| *n > 0 && raw.bytes().all(|b| b.is_ascii_digit()))
+        .ok_or_else(|| "Choose a positive GitHub attempt number.".into())
+}
+
 /// Parses a GitHub Actions workflow run target:
 /// - `https://github.com/<owner>/<repo>/actions/runs/<run_id>` (or a validated GitHub Enterprise host)
 /// - `<owner>/<repo>#<run_id>` (defaults to `github.com`)
+/// - Add `/attempts/2` to a run URL or `@2` to a short target to pin an attempt.
 pub fn parse_github_run_target(raw: &str) -> Result<MonitorTarget, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
@@ -201,6 +246,7 @@ pub fn parse_github_run_target(raw: &str) -> Result<MonitorTarget, String> {
         let runs = parts.next().unwrap_or("");
         let run_str = parts.next().unwrap_or("");
         // Allow optional `/attempts/<n>` or `/job/<n>` suffix, reject anything malformed.
+        let mut attempt = None;
         if let Some(next) = parts.next() {
             let extra = parts.next().unwrap_or("");
             if !matches!(next, "attempts" | "job" | "jobs")
@@ -209,6 +255,9 @@ pub fn parse_github_run_target(raw: &str) -> Result<MonitorTarget, String> {
                 || parts.next().is_some()
             {
                 return Err(format!("invalid GitHub Actions run URL `{raw}`"));
+            }
+            if next == "attempts" {
+                attempt = Some(attempt_number(extra)?);
             }
         }
         if !crate::forge::valid_forge_host(host)
@@ -222,34 +271,19 @@ pub fn parse_github_run_target(raw: &str) -> Result<MonitorTarget, String> {
             ));
         }
         let repo = format!("{owner}/{repo_name}");
-        if !crate::landing::valid_repo(&repo) {
-            return Err(format!("invalid GitHub repository `{repo}` in `{raw}`"));
-        }
         let run_id = run_str
             .parse::<u64>()
             .ok()
             .filter(|id| *id > 0)
             .ok_or_else(|| format!("invalid GitHub run ID `{run_str}`"))?;
-        let stored_host = normalize_github_host(host);
-        let display_host = if stored_host.is_empty() {
-            "github.com"
-        } else {
-            stored_host.as_str()
-        };
-        let repo_lower = repo.to_ascii_lowercase();
-        let url = format!("https://{display_host}/{repo_lower}/actions/runs/{run_id}");
-        return Ok(MonitorTarget::GithubRun {
-            host: stored_host,
-            repo: repo_lower,
-            run_id,
-            url,
-        });
+        return github_target(host, &repo, run_id, attempt);
     }
 
     if let Some((repo_raw, id_raw)) = trimmed.split_once('#') {
-        if !crate::landing::valid_repo(repo_raw) {
-            return Err(format!("invalid GitHub repository `{repo_raw}`"));
-        }
+        let (id_raw, attempt) = match id_raw.split_once('@') {
+            Some((id, attempt)) => (id, Some(attempt_number(attempt)?)),
+            None => (id_raw, None),
+        };
         if id_raw.is_empty() || !id_raw.bytes().all(|b| b.is_ascii_digit()) {
             return Err(format!("invalid GitHub run ID `{id_raw}`"));
         }
@@ -258,14 +292,7 @@ pub fn parse_github_run_target(raw: &str) -> Result<MonitorTarget, String> {
             .ok()
             .filter(|id| *id > 0)
             .ok_or_else(|| format!("invalid GitHub run ID `{id_raw}`"))?;
-        let repo = repo_raw.to_ascii_lowercase();
-        let url = format!("https://github.com/{repo}/actions/runs/{run_id}");
-        return Ok(MonitorTarget::GithubRun {
-            host: String::new(),
-            repo,
-            run_id,
-            url,
-        });
+        return github_target("", repo_raw, run_id, attempt);
     }
 
     Err(format!(
@@ -333,31 +360,27 @@ pub fn validate_create_request(req: &CreateMonitorRequest) -> Result<ValidatedCr
     let target = match &req.target {
         MonitorTarget::Timer => MonitorTarget::Timer,
         MonitorTarget::GithubRun {
-            host, repo, run_id, ..
+            host,
+            repo,
+            run_id,
+            url,
+        }
+        | MonitorTarget::GithubAttempt {
+            host,
+            repo,
+            run_id,
+            url,
+            ..
         } => {
-            if !host.is_empty() && !crate::forge::valid_forge_host(host) {
-                return Err(format!("invalid GitHub host `{host}`"));
+            let attempt = req.target.attempt();
+            let canonical = github_target(host, repo, *run_id, attempt)?;
+            if !url.is_empty()
+                && (attempt.is_some() || url.contains("/attempts/"))
+                && parse_github_run_target(url)? != canonical
+            {
+                return Err("The GitHub attempt must match the run URL.".into());
             }
-            if !crate::landing::valid_repo(repo) {
-                return Err(format!("invalid GitHub repository `{repo}`"));
-            }
-            if *run_id == 0 {
-                return Err("GitHub run ID must be greater than zero".to_owned());
-            }
-            let stored_host = normalize_github_host(host);
-            let display_host = if stored_host.is_empty() {
-                "github.com"
-            } else {
-                stored_host.as_str()
-            };
-            let repo_lower = repo.trim().to_ascii_lowercase();
-            let url = format!("https://{display_host}/{repo_lower}/actions/runs/{run_id}");
-            MonitorTarget::GithubRun {
-                host: stored_host,
-                repo: repo_lower,
-                run_id: *run_id,
-                url,
-            }
+            canonical
         }
     };
 
@@ -371,7 +394,7 @@ pub fn validate_create_request(req: &CreateMonitorRequest) -> Result<ValidatedCr
             }
             checks
         }
-        MonitorTarget::GithubRun { .. } => 1,
+        MonitorTarget::GithubRun { .. } | MonitorTarget::GithubAttempt { .. } => 1,
     };
 
     let default_ttl = match &target {
@@ -442,12 +465,11 @@ pub fn validate_create_request(req: &CreateMonitorRequest) -> Result<ValidatedCr
                 ));
             }
         }
-        MonitorTarget::GithubRun { repo, run_id, .. } => {
-            worst_lines.push(github_run_completed_line(
+        MonitorTarget::GithubRun { .. } | MonitorTarget::GithubAttempt { .. } => {
+            worst_lines.push(completed_line(
                 MAX_ID_SAMPLE,
                 &label,
-                repo,
-                *run_id,
+                &inbox_run(&target).unwrap_or_default(),
                 &"x".repeat(32),
                 &prompt,
             ));
@@ -511,6 +533,24 @@ pub fn github_run_completed_line(
     conclusion: &str,
     prompt: &str,
 ) -> String {
+    completed_line(id, label, &format!("{repo}#{run_id}"), conclusion, prompt)
+}
+
+// The inbox removes '@' and an expiry can trim long repository names.
+// Use the same identity for completion, both expiry paths, and preflight.
+fn inbox_run(target: &MonitorTarget) -> Option<String> {
+    match target {
+        MonitorTarget::GithubAttempt {
+            run_id,
+            attempt,
+            repo,
+            ..
+        } => Some(format!("#{run_id} attempt {attempt} in {repo}")),
+        _ => target.github_label(),
+    }
+}
+
+fn completed_line(id: &str, label: &str, run: &str, conclusion: &str, prompt: &str) -> String {
     let concl = sanitize_token(conclusion, 32);
     let concl = if concl.is_empty() {
         "completed".to_owned()
@@ -523,9 +563,9 @@ pub fn github_run_completed_line(
         format!("Monitor {id} ({label}):")
     };
     if prompt.is_empty() {
-        format!("{header} GitHub run {repo}#{run_id} completed ({concl}).")
+        format!("{header} GitHub run {run} completed ({concl}).")
     } else {
-        format!("{header} GitHub run {repo}#{run_id} completed ({concl}). {prompt}")
+        format!("{header} GitHub run {run} completed ({concl}). {prompt}")
     }
 }
 
@@ -634,11 +674,9 @@ pub fn step_github_run(
     if record.phase.is_terminal() {
         return Vec::new();
     }
-    let MonitorTarget::GithubRun { repo, run_id, .. } = &record.target else {
+    let Some(run) = inbox_run(&record.target) else {
         return Vec::new();
     };
-    let repo = repo.clone();
-    let run_id = *run_id;
 
     record.last_checked_at_secs = Some(now);
     record.updated_at_secs = now;
@@ -662,14 +700,7 @@ pub fn step_github_run(
                 record.detail = Some(format!("completed ({concl})"));
                 let message_id = format!("{MESSAGE_SOURCE}/{}/completed", record.id);
                 record.pending_message_id = Some(message_id.clone());
-                let text = github_run_completed_line(
-                    &record.id,
-                    &record.label,
-                    &repo,
-                    run_id,
-                    concl,
-                    &record.prompt,
-                );
+                let text = completed_line(&record.id, &record.label, &run, concl, &record.prompt);
                 return vec![MonitorEffect::QueueWake { message_id, text }];
             }
 
@@ -681,7 +712,7 @@ pub fn step_github_run(
                 } else {
                     status.as_str()
                 };
-                let detail = format!("GitHub run {repo}#{run_id} still {state}");
+                let detail = format!("GitHub run {run} still {state}");
                 record.detail = Some(detail.clone());
                 let message_id = format!("{MESSAGE_SOURCE}/{}/expired", record.id);
                 record.pending_message_id = Some(message_id.clone());
@@ -702,9 +733,9 @@ pub fn step_github_run(
                 record.phase = MonitorPhase::Expired;
                 record.next_check_at_secs = None;
                 let detail = if clean_err.is_empty() {
-                    format!("could not read GitHub run {repo}#{run_id}")
+                    format!("could not read GitHub run {run}")
                 } else {
-                    format!("GitHub run {repo}#{run_id} unreadable: {clean_err}")
+                    format!("GitHub run {run} unreadable: {clean_err}")
                 };
                 record.detail = Some(detail.clone());
                 let message_id = format!("{MESSAGE_SOURCE}/{}/expired", record.id);
@@ -820,11 +851,12 @@ mod tests {
                 "https://ghe.example.com:443/team/app/actions/runs/42/attempts/2?check=1"
             )
             .unwrap(),
-            MonitorTarget::GithubRun {
+            MonitorTarget::GithubAttempt {
                 host: "ghe.example.com".into(),
                 repo: "team/app".into(),
                 run_id: 42,
-                url: "https://ghe.example.com/team/app/actions/runs/42".into(),
+                attempt: 2,
+                url: "https://ghe.example.com/team/app/actions/runs/42/attempts/2".into(),
             }
         );
         assert_eq!(
@@ -843,10 +875,117 @@ mod tests {
             "https://github.com/a/b/actions/runs/0",
             "https://github.com/a/b/actions/runs/abc",
             "vaportown/vapor#0",
+            "a/b#7@0",
+            "a/b#7@+2",
+            "a/b#7@2@3",
+            "a/b#7@4294967296",
+            "https://github.com/a/b/actions/runs/7/attempts/0",
+            "https://github.com/a/b/actions/runs/7/attempts/2/other",
             "not-a-run",
         ] {
             assert!(parse_github_run_target(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn an_attempt_stays_in_the_target_and_wake_message() {
+        let mut record = sample_github_run(60, 10_000);
+        record.target = parse_github_run_target("Example/Project#42@2").unwrap();
+        assert_eq!(
+            record.target,
+            parse_github_run_target(
+                "https://github.com/example/project/actions/runs/42/attempts/2"
+            )
+            .unwrap()
+        );
+        let done = step_github_run(
+            &mut record,
+            10,
+            GithubRunObservation::Poll {
+                status: "completed".into(),
+                conclusion: Some("failure".into()),
+            },
+        );
+        let [MonitorEffect::QueueWake { text, .. }] = done.as_slice() else {
+            panic!("expected one wake for the pinned attempt");
+        };
+        let limit = crate::messaging::max_inbox_text_chars(MessageDeliveryMode::MainTurn);
+        let delivered = inbox_line_exact(text, limit).unwrap();
+        assert!(delivered.contains("#42 attempt 2 in example/project completed (failure)"));
+        assert_eq!(
+            record.target.github_label().as_deref(),
+            Some("example/project#42@2")
+        );
+        assert!(
+            crate::missions::wake::target("example/project#42@2")
+                .unwrap_err()
+                .contains("--wait")
+        );
+    }
+
+    #[test]
+    fn an_expired_attempt_never_looks_like_a_different_run() {
+        for observation in [
+            GithubRunObservation::Poll {
+                status: "in_progress".into(),
+                conclusion: None,
+            },
+            GithubRunObservation::Error("Unavailable".into()),
+            GithubRunObservation::Error(String::new()),
+        ] {
+            for repo in [
+                "example/project".to_string(),
+                format!("{}/{}", "x".repeat(39), "y".repeat(100)),
+            ] {
+                let mut record = sample_github_run(60, 160);
+                record.target = parse_github_run_target(&format!("{repo}#42@2")).unwrap();
+                let result = step_github_run(&mut record, 160, observation.clone());
+                let [MonitorEffect::QueueWake { text, .. }] = result.as_slice() else {
+                    panic!("missing expiry")
+                };
+                let line = inbox_line_exact(
+                    text,
+                    crate::messaging::max_inbox_text_chars(MessageDeliveryMode::MainTurn),
+                )
+                .unwrap();
+                assert!(line.contains("expired"));
+                assert!(line.contains("#42 attempt 2"));
+                assert!(!line.contains("#422"));
+                assert_eq!(record.target.github_label(), Some(format!("{repo}#42@2")));
+            }
+        }
+    }
+
+    #[test]
+    fn reject_a_pin_that_disagrees_with_the_request_or_names_a_different_run() {
+        let mut request = CreateMonitorRequest {
+            target: parse_github_run_target("org/tool#7@2").unwrap(),
+            interval_secs: 60,
+            max_checks: None,
+            ttl_secs: None,
+            label: String::new(),
+            prompt: String::new(),
+            key: None,
+            session_id: None,
+        };
+        assert!(validate_create_request(&request).is_ok());
+        for url in [
+            "https://github.com/org/tool/actions/runs/77/attempts/2",
+            "https://github.com/org/tool/actions/runs/7/attempts/3",
+            "https://github.com/org/tool/actions/runs/7",
+        ] {
+            if let MonitorTarget::GithubAttempt { url: actual, .. } = &mut request.target {
+                *actual = url.to_owned();
+            }
+            assert!(validate_create_request(&request).is_err());
+        }
+        request.target = MonitorTarget::GithubRun {
+            host: String::new(),
+            repo: "org/tool".into(),
+            run_id: 7,
+            url: "https://github.com/org/tool/actions/runs/7/attempts/2".into(),
+        };
+        assert!(validate_create_request(&request).is_err());
     }
 
     #[test]
@@ -1026,6 +1165,14 @@ mod tests {
     }
 
     proptest! {
+        #[test]
+        fn attempts_round_trip_across_short_and_url_forms(id in 1u64..=u64::MAX,attempt in 1u32..=u32::MAX) {
+            let short=parse_github_run_target(&format!("Example/Project#{id}@{attempt}")).unwrap();
+            let url=parse_github_run_target(&format!("https://github.com/example/project/actions/runs/{id}/attempts/{attempt}")).unwrap();
+            prop_assert_eq!(short.attempt(),Some(attempt));
+            prop_assert_eq!(short,url);
+        }
+
         #[test]
         fn duration_format_round_trips(secs in 1u64..=MAX_TTL_SECS) {
             let formatted = format_duration_secs(secs);

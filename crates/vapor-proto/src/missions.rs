@@ -282,6 +282,25 @@ impl Entry {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "do", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Act {
+    Watch {
+        rule: Box<crate::watches::Rule>,
+    },
+    Wait {
+        rule: Box<crate::watches::Rule>,
+    },
+    Cancel {
+        key: String,
+    },
+    Track {
+        key: String,
+        state: String,
+        evidence: String,
+        next: String,
+    },
+    Signal {
+        name: String,
+        key: String,
+    },
     /// Starts a worker. It waits while the mission has as many as it may.
     Start {
         client: Client,
@@ -524,12 +543,13 @@ pub const PROGRESS_REPORT: &str = "progress-report";
 pub enum TurnCount {
     Ordinary(u64),
     Planned { planned: u64 },
+    Watched { watched: u64 },
 }
 
 impl TurnCount {
     pub fn read<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
         Ok(match Self::deserialize(d)? {
-            Self::Ordinary(n) | Self::Planned { planned: n } => n,
+            Self::Ordinary(n) | Self::Planned { planned: n } | Self::Watched { watched: n } => n,
         })
     }
 }
@@ -538,6 +558,8 @@ impl TurnCount {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Plan {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub watches: Option<Box<crate::watches::Watches>>,
     pub target: Option<u32>,
     pub flex_secs: u64,
     pub report_at: Option<Secs>,
@@ -577,8 +599,18 @@ impl Launch {
 }
 
 impl Plan {
+    pub fn quiet_start(&self) -> bool {
+        self.notify_only
+            || self
+                .watches
+                .as_deref()
+                .is_some_and(|w| !w.watch.is_empty() || !w.wait.is_empty())
+    }
+
     pub fn turns(&self, count: u64) -> TurnCount {
-        if *self == Self::default() {
+        if self.watches.is_some() {
+            TurnCount::Watched { watched: count }
+        } else if *self == Self::default() {
             TurnCount::Ordinary(count)
         } else {
             TurnCount::Planned { planned: count }
@@ -586,6 +618,20 @@ impl Plan {
     }
 
     pub fn check(&self, now: Secs, scheduled: bool, limit: Option<u32>) -> Result<(), String> {
+        if let Some(watches) = &self.watches {
+            watches.check()?;
+            if self.github_run.is_some() || self.notify_only {
+                return Err("Use a named GitHub watch alongside other sources. Leave out --github-run and --notify-only.".into());
+            }
+            if watches
+                .watch
+                .iter()
+                .chain(&watches.wait)
+                .any(|r| r.until != 0 && r.until <= now)
+            {
+                return Err("Choose a future expiry for each watch.".into());
+            }
+        }
         if self.target == Some(0)
             || limit == Some(0)
             || self.target.zip(limit).is_some_and(|(t, l)| t > l)
@@ -722,6 +768,10 @@ impl Shepherd {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "do", rename_all = "snake_case")]
 pub enum Request {
+    Arrange {
+        mission: Option<String>,
+        action: Act,
+    },
     /// A separate verb makes older daemons refuse the whole start. They could
     /// otherwise ignore the schedule and start at the person's default effort.
     Shepherd {

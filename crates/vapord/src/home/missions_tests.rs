@@ -713,6 +713,47 @@ fn look(db: &VaporStore, id: &str, now: Secs, mut answer: Option<Secs>) -> u64 {
     }
 }
 
+// [missions.wait] [missions.turn] The person can ask for a review between timer ticks.
+#[tokio::test]
+async fn check_now_does_not_spend_a_watch_or_move_the_worker() {
+    let (_home, state) = state();
+    let run = DaemonState::now_secs() + 7200;
+    let create = Request::CreatePlanned {
+        brief: "Check a report.".into(),
+        folder: folder(&state),
+        key: None,
+        auto_stop: None,
+        require_checks: vec![],
+        launch: wire::Launch {
+            plan: serde_json::from_value(json!({"watches": {
+                "wait": [{"key": "report", "after_secs": 3600}]
+            }}))
+            .unwrap(),
+            schedule: Some(Schedule::Every {
+                secs: 7200,
+                next: run,
+            }),
+            ..Default::default()
+        },
+    };
+    let Said::Mission { mission } = ask(&state, "person", &create).await else {
+        panic!("could not start the timer")
+    };
+    let db = state.vapor_store().unwrap();
+    let id = &mission.mission.id;
+    let start = mission.mission.created;
+    assert_eq!(look(&db, id, start, None), 0);
+    let now = start + 60;
+    check_now(&db, id, now).unwrap();
+    check_now(&db, id, now).unwrap();
+    assert_eq!(look(&db, id, now, None), 1);
+    assert_eq!(look(&db, id, now, Some(now + 86400)), 1);
+    let saved = db.mission_record(id).unwrap().unwrap();
+    assert_eq!(saved.run_at, Some(run));
+    assert_eq!(saved.check_at, Some(start + 3600));
+    assert_eq!(look(&db, id, start + 3600, None), 2);
+}
+
 // [missions.wait]
 #[tokio::test]
 async fn asking_twice_for_a_check_is_one_check() {
@@ -2118,4 +2159,122 @@ async fn planned_retries_cannot_silently_ignore_a_stricter_bound_or_changed_anch
     assert!(!refused(
         &ask(&state, "person", &create(100, 7201, 3600)).await
     ));
+}
+
+// [missions.turn] A signal is an observation. Its sender cannot dispatch a worker or
+// change a watch in another mission through the same request.
+#[tokio::test]
+async fn waits_and_signals_share_the_mission_without_sharing_control() {
+    let (_home, state) = state();
+    let launch = wire::Launch {
+        plan: serde_json::from_value(json!({"watches":{
+            "sources":{"build":{"kind":"signal"}},"wait":[{"key":"release","any":["build"]}]
+        }}))
+        .unwrap(),
+        ..Default::default()
+    };
+    let create = Request::CreatePlanned {
+        brief: "Watch a release.".into(),
+        folder: folder(&state),
+        key: None,
+        auto_stop: None,
+        require_checks: vec![],
+        launch,
+    };
+    let Said::Mission { mission } = ask(&state, "person", &create).await else {
+        panic!()
+    };
+    assert!(mission.mission.chat.is_none());
+    let id = mission.mission.id;
+    let (_, worker) = session(&state, "watch-worker", Some((&id, Role::Worker))).await;
+    let (_, outside) = session(&state, "watch-other", None).await;
+    let arrange = |action| Request::Arrange {
+        mission: Some(id.clone()),
+        action,
+    };
+    let send = arrange(Act::Signal {
+        name: "build".into(),
+        key: "run-7".into(),
+    });
+    assert!(refused(&ask(&state, &outside, &send).await));
+    assert!(refused(
+        &ask(
+            &state,
+            &worker,
+            &arrange(Act::Cancel {
+                key: "release".into()
+            })
+        )
+        .await
+    ));
+    assert!(refused(
+        &ask(
+            &state,
+            "person",
+            &arrange(Act::Ask {
+                key: "ask".into(),
+                question: "No?".into(),
+                choices: vec![]
+            })
+        )
+        .await
+    ));
+    assert!(!refused(&ask(&state, &worker, &send).await));
+    let count = log(&state, &id).len();
+    assert!(!refused(&ask(&state, &worker, &send).await));
+    assert_eq!(log(&state, &id).len(), count);
+    let cancel = arrange(Act::Cancel {
+        key: "release".into(),
+    });
+    let Said::Mission { mission } = ask(&state, "person", &cancel).await else {
+        panic!()
+    };
+    assert!(mission.progress.as_ref().unwrap()["watches"]["rules"]["release"].is_null());
+}
+
+// [missions.reads-only] A stale script must fail setup even without the CLI.
+#[tokio::test]
+async fn scripts_are_verified_on_creation_and_replacement_without_running_them() {
+    use sha2::{Digest, Sha256};
+    let (home, state) = state();
+    let text = "touch executed";
+    let path = home.path().join("probe.sh");
+    let plan:wire::Plan=serde_json::from_value(json!({"watches":{
+        "sources":{"probe":{"kind":"command","target":"probe.sh","sha256":format!("{:x}",Sha256::digest(text))}},
+        "watch":[{"key":"health","any":["probe"]}]
+    }})).unwrap();
+    let create = Request::CreatePlanned {
+        brief: "Check the queue.".into(),
+        folder: folder(&state),
+        key: None,
+        auto_stop: None,
+        require_checks: vec![],
+        launch: wire::Launch {
+            plan: plan.clone(),
+            ..Default::default()
+        },
+    };
+    assert!(refused(&ask(&state, "person", &create).await));
+    std::fs::write(&path, text).unwrap();
+    let Said::Mission { mission } = ask(&state, "person", &create).await else {
+        panic!()
+    };
+    assert_eq!(
+        std::path::Path::new(&mission.mission.folder),
+        home.path().canonicalize().unwrap()
+    );
+    assert!(!home.path().join("executed").exists());
+    std::fs::write(&path, "other").unwrap();
+    let edit = Request::Edit {
+        mission: Some(mission.mission.id),
+        edit: Edit {
+            plan: Some(wire::Plan {
+                report_at: Some(DaemonState::now_secs() + 3600),
+                ..plan
+            }),
+            ..Default::default()
+        },
+    };
+    assert!(refused(&ask(&state, "person", &edit).await));
+    assert!(!home.path().join("executed").exists());
 }

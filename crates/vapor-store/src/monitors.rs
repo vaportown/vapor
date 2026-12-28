@@ -12,8 +12,9 @@ use crate::sqlite_ffi::{SqlRow, SqlVal, SqliteConn};
 
 const COLS: &str = "id, session_id, target_json, phase, label, prompt, dedup_key, \
     interval_secs, checks_fired, max_checks, created_at_secs, updated_at_secs, \
-    next_check_at_secs, expires_at_secs, last_checked_at_secs, last_status, \
-    last_conclusion, last_error, consecutive_errors, pending_message_id, detail";
+    CASE WHEN kind='github_attempt' AND phase='active' THEN json_extract(target_json,'$.next') \
+         ELSE next_check_at_secs END AS due_at, expires_at_secs, last_checked_at_secs, last_status, \
+    last_conclusion, last_error, consecutive_errors, pending_message_id, detail, kind";
 
 /// Outcome of attempting to register a new session monitor.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,10 +58,61 @@ fn opt_u64(value: Option<u64>) -> SqlVal {
     }
 }
 
+// A service without attempt support must never poll the latest run, nor
+// fail to read the other rows in a batch. It can list this marker and cancel
+// it on a session reset, but sees no due time and rejects run zero before
+// calling GitHub. The exact target is the only one exposed on the wire.
+fn pinned(target: &MonitorTarget, next: Option<u64>) -> Result<serde_json::Value, String> {
+    let MonitorTarget::GithubAttempt {
+        host,
+        repo,
+        run_id,
+        attempt,
+        url,
+    } = target
+    else {
+        return Err("Missing pinned monitor target".into());
+    };
+    let site = if host.is_empty() { "github.com" } else { host };
+    if *attempt == 0
+        || *run_id == 0
+        || *url != format!("https://{site}/{repo}/actions/runs/{run_id}/attempts/{attempt}")
+    {
+        return Err("Inconsistent pinned monitor target".into());
+    }
+    Ok(serde_json::json!({
+        "kind":"github_run","host":host,"repo":repo,"run_id":0,"url":url,
+        "exact":target,"next":next,
+    }))
+}
+
+fn read_target(kind: &str, encoded: &str) -> Result<MonitorTarget, String> {
+    let corrupt = |err: serde_json::Error| format!("corrupt monitor target JSON: {err}");
+    if kind == "github_attempt" {
+        let envelope: serde_json::Value = serde_json::from_str(encoded).map_err(corrupt)?;
+        let exact = serde_json::from_value(envelope["exact"].clone()).map_err(corrupt)?;
+        if envelope != pinned(&exact, envelope["next"].as_u64())? {
+            return Err("Inconsistent monitor attempt marker".into());
+        }
+        return Ok(exact);
+    }
+    let target: MonitorTarget = serde_json::from_str(encoded).map_err(corrupt)?;
+    if target.kind().as_str() != kind {
+        return Err("Inconsistent monitor target".into());
+    }
+    if let MonitorTarget::GithubRun { run_id, url, .. } = &target
+        && (*run_id == 0
+            || url
+                .split_once("/actions/runs/")
+                .is_some_and(|(_, run)| run.contains("/attempts/")))
+    {
+        return Err("Unpinned monitor has an invalid run or an attempt URL".into());
+    }
+    Ok(target)
+}
+
 fn parse_row(row: &SqlRow) -> Result<MonitorRecord, String> {
-    let target_json = row.get_string(2);
-    let target: MonitorTarget = serde_json::from_str(&target_json)
-        .map_err(|err| format!("corrupt monitor target JSON: {err}"))?;
+    let target = read_target(row.text(21), row.text(2))?;
     let phase = MonitorPhase::parse(&row.get_string(3)).unwrap_or(MonitorPhase::Cancelled);
     Ok(MonitorRecord {
         id: row.get_string(0),
@@ -99,7 +151,9 @@ fn update_active(conn: &SqliteConn, host: &str, rec: &MonitorRecord) -> Result<u
             phase = ?3,
             checks_fired = ?4,
             updated_at_secs = ?5,
-            next_check_at_secs = ?6,
+            next_check_at_secs = CASE WHEN kind='github_attempt' THEN NULL ELSE ?6 END,
+            target_json = CASE WHEN kind='github_attempt' THEN json_set(target_json,'$.next',?6)
+                               ELSE target_json END,
             last_checked_at_secs = ?7,
             last_status = ?8,
             last_conclusion = ?9,
@@ -135,8 +189,18 @@ impl VaporStore {
         rec: &MonitorRecord,
         max_active: usize,
     ) -> Result<MonitorInsert, String> {
-        let target_json = serde_json::to_string(&rec.target)
-            .map_err(|err| format!("serialize monitor target: {err}"))?;
+        let (target_json, next) = if rec.target.attempt().is_some() {
+            (
+                pinned(&rec.target, rec.next_check_at_secs)?.to_string(),
+                None,
+            )
+        } else {
+            (
+                serde_json::to_string(&rec.target)
+                    .map_err(|err| format!("serialize monitor target: {err}"))?,
+                rec.next_check_at_secs,
+            )
+        };
         let host = self.device_hex16();
         self.write_tx(|conn| {
             if let Some(key) = rec.key.as_deref() {
@@ -196,7 +260,7 @@ impl VaporStore {
                     u64::from(rec.max_checks).into(),
                     rec.created_at_secs.into(),
                     rec.updated_at_secs.into(),
-                    opt_u64(rec.next_check_at_secs),
+                    opt_u64(next),
                     rec.expires_at_secs.into(),
                     opt_u64(rec.last_checked_at_secs),
                     opt_text(rec.last_status.as_deref()),
@@ -258,10 +322,8 @@ impl VaporStore {
         let host = self.device_hex16();
         let limit = i64::try_from(limit.max(1)).unwrap_or(32);
         let sql = format!(
-            "SELECT {COLS} FROM session_monitors \
-             WHERE host = ?1 AND phase = 'active' AND next_check_at_secs IS NOT NULL \
-             AND next_check_at_secs <= ?2 \
-             ORDER BY next_check_at_secs ASC LIMIT ?3"
+            "SELECT * FROM (SELECT {COLS} FROM session_monitors WHERE host=?1 AND phase='active') \
+             WHERE due_at <= ?2 ORDER BY due_at ASC LIMIT ?3"
         );
         self.read(|conn| {
             let rows = conn.query(&sql, &[host.into(), now.into(), limit.into()])?;
@@ -274,8 +336,7 @@ impl VaporStore {
         let host = self.device_hex16();
         self.read(|conn| {
             let rows = conn.query(
-                "SELECT MIN(next_check_at_secs) FROM session_monitors \
-                 WHERE host = ?1 AND phase = 'active' AND next_check_at_secs IS NOT NULL",
+                &format!("SELECT MIN(due_at) FROM (SELECT {COLS} FROM session_monitors WHERE host=?1 AND phase='active')"),
                 &[host.into()],
             )?;
             Ok(rows
@@ -469,6 +530,124 @@ mod tests {
             pending_message_id: None,
             detail: None,
         }
+    }
+
+    #[test]
+    fn pinned_attempt_survives_storage_and_cannot_reuse_a_different_attempts_key() {
+        let db = VaporStore::open_in_memory("host-1").unwrap();
+        let make = |attempt| {
+            let mut rec = sample("mon-1", "s-1", Some("verify"), 700);
+            rec.target = MonitorTarget::GithubAttempt {
+                host: String::new(),
+                repo: "example/demo".into(),
+                run_id: 7,
+                attempt,
+                url: format!("https://github.com/example/demo/actions/runs/7/attempts/{attempt}"),
+            };
+            rec
+        };
+        let exact = make(2);
+        let mut mixed = pinned(&exact.target, Some(700)).unwrap();
+        assert!(read_target("github_run", &mixed.to_string()).is_err());
+        mixed["run_id"] = 7.into();
+        assert!(read_target("github_attempt", &mixed.to_string()).is_err());
+        let old = r#"{"kind":"github_run","repo":"example/demo","run_id":7,"url":"https://github.com/example/demo/actions/runs/7/attempts/2"}"#;
+        assert!(read_target("github_run", old).is_err());
+        let ordinary = r#"{"kind":"github_run","repo":"example/attempts","run_id":7,"url":"https://github.com/example/attempts/actions/runs/7"}"#;
+        assert!(read_target("github_run", ordinary).is_ok());
+        assert_eq!(
+            db.monitor_insert(&exact, 2).unwrap(),
+            MonitorInsert::Created(exact.clone())
+        );
+        assert_eq!(
+            db.monitor_insert(&make(2), 2).unwrap(),
+            MonitorInsert::Existing(exact.clone())
+        );
+        assert_eq!(
+            db.monitor_insert(&make(3), 2).unwrap(),
+            MonitorInsert::Conflict(exact.clone())
+        );
+        assert_eq!(db.monitor_due(700, 10).unwrap(), vec![exact]);
+    }
+
+    #[test]
+    fn old_schedulers_skip_attempts_and_can_cancel_them_without_losing_other_wakes() {
+        let db = VaporStore::open_in_memory("host-1").unwrap();
+        let mut pin = sample("mon-pin", "session-p", Some("one"), 200);
+        pin.target = MonitorTarget::GithubAttempt {
+            host: String::new(),
+            repo: "a/b".into(),
+            run_id: 7,
+            attempt: 2,
+            url: "https://github.com/a/b/actions/runs/7/attempts/2".into(),
+        };
+        let timer = sample("mon-timer", "session-t", None, 300);
+        db.monitor_insert(&pin, 3).unwrap();
+        db.monitor_insert(&timer, 3).unwrap();
+
+        // Previous releases select by host, phase and the physical deadline only.
+        #[derive(serde::Deserialize)]
+        #[serde(tag = "kind", rename_all = "snake_case")]
+        enum Legacy {
+            GithubRun {
+                repo: String,
+                run_id: u64,
+                url: String,
+            },
+        }
+
+        let old = || {
+            db.read(|conn| {
+                let due = conn.query(
+                    "SELECT id FROM session_monitors WHERE host=?1 AND phase='active' \
+                     AND next_check_at_secs IS NOT NULL AND next_check_at_secs<=?2 \
+                     ORDER BY next_check_at_secs ASC",
+                    &[db.device_hex16().into(), i64::MAX.into()],
+                )?;
+                assert_eq!(due.len(), 1);
+                assert_eq!(due[0].text(0), timer.id);
+                let at = conn.query(
+                    "SELECT MIN(next_check_at_secs) FROM session_monitors \
+                     WHERE host=?1 AND phase='active' AND next_check_at_secs IS NOT NULL",
+                    &[db.device_hex16().into()],
+                )?;
+                assert_eq!(at[0].get_i64(0), 300);
+                let rows = conn.query(
+                    "SELECT target_json FROM session_monitors WHERE id='mon-pin'",
+                    &[],
+                )?;
+                let Legacy::GithubRun { repo, run_id, url } =
+                    serde_json::from_str(rows[0].text(0)).unwrap();
+                assert_eq!(repo, "a/b");
+                assert_eq!(run_id, 0);
+                assert!(url.ends_with("/7/attempts/2"));
+                Ok(())
+            })
+            .unwrap()
+        };
+        old();
+        assert_eq!(db.monitor_next_due().unwrap(), Some(200));
+        assert_eq!(db.monitor_due(300, 1).unwrap(), vec![pin.clone()]);
+        pin.next_check_at_secs = Some(400);
+        db.monitor_commit_step(&pin, &[], 201).unwrap();
+        old();
+        assert_eq!(db.monitor_next_due().unwrap(), Some(300));
+        assert_eq!(
+            db.monitor_due(400, 2).unwrap(),
+            vec![timer.clone(), pin.clone()]
+        );
+        assert_eq!(
+            db.monitor_close_session("session-p", "reset", 301).unwrap(),
+            1
+        );
+        let closed = db.monitor_get(&pin.id).unwrap().unwrap();
+        assert_eq!(closed.next_check_at_secs, None);
+        assert_eq!(closed.phase, MonitorPhase::SessionClosed);
+        assert_eq!(
+            db.monitor_commit_step(&pin, &[], 401).unwrap(),
+            MonitorCommit::Stale
+        );
+        assert_eq!(db.monitor_due(500, 2).unwrap(), vec![timer]);
     }
 
     #[test]
