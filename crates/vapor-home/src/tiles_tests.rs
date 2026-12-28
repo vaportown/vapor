@@ -1700,6 +1700,14 @@ fn opencode_shows_a_local_summary_only_for_the_current_turn() {
         home.recent = vec![recent];
         let cx = cx(width, 10);
         assert_eq!(doing(&session, &home, &cx), "Two tests passed.");
+        let line = doing::line(&session, &[], &home, &cx, width);
+        assert_eq!(line.text(), "Two tests passed.");
+        let inline = activity::inline(&session, &home.recent[0].moments, width.into(), 4);
+        let shown = text(&inline).join("\n");
+        assert!(
+            shown.contains("Two tests passed.") && !shown.contains("No summary yet"),
+            "{shown}"
+        );
         home.recent[0]
             .moments
             .push(moment(MomentKind::Asked, "Repeat"));
@@ -1707,6 +1715,14 @@ fn opencode_shows_a_local_summary_only_for_the_current_turn() {
         home.recent[0]
             .moments
             .push(moment(MomentKind::Update, "Turn interrupted."));
+        assert_eq!(doing(&session, &home, &cx), "Turn interrupted.");
+        let preview = preview(&session, Some(&home.recent[0]), &[], &home, &cx);
+        let shown = text(&preview).join("\n");
+        assert!(
+            shown.contains("Turn interrupted.") && !shown.contains("Two tests passed."),
+            "{shown}"
+        );
+        session.state = SessionState::Closed;
         assert_eq!(doing(&session, &home, &cx), "Turn interrupted.");
         session.summary = "A saved summary.".into();
         assert_eq!(doing(&session, &home, &cx), session.summary);

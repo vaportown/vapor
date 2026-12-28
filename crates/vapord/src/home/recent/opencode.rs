@@ -23,6 +23,11 @@ pub(super) enum Source {
 pub(super) fn read(home: &Path, place: &Place, detail: bool) -> Option<Vec<Moment>> {
     let home = home.canonicalize().ok()?;
     let source = place.opencode?;
+    let folder = Path::new(&place.folder).canonicalize().ok();
+    let actual = folder
+        .as_deref()
+        .and_then(Path::to_str)
+        .unwrap_or(&place.folder);
     let mut found = None;
     for local in [true, false] {
         if (local && source == Source::OpenRouter) || (!local && source == Source::Local) {
@@ -32,7 +37,7 @@ pub(super) fn read(home: &Path, place: &Place, detail: bool) -> Option<Vec<Momen
             continue;
         };
         let path = path.join("opencode/opencode.db");
-        if !path.exists() {
+        if !path.try_exists().ok()? {
             continue;
         }
         // Refuse aliases below the managed root, including links to a
@@ -46,11 +51,6 @@ pub(super) fn read(home: &Path, place: &Place, detail: bool) -> Option<Vec<Momen
         db.set_busy_timeout(Duration::ZERO).ok()?;
         db.exec_batch("PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY; BEGIN")
             .ok()?;
-        let folder = Path::new(&place.folder).canonicalize().ok();
-        let actual = folder
-            .as_deref()
-            .and_then(Path::to_str)
-            .unwrap_or(&place.folder);
         let rows = db.query(
             "SELECT 1 FROM session_v2 WHERE id=?1 AND directory IN (?2,?3) AND parent_id IS NULL AND revert IS NULL LIMIT 1",
             &[place.id.as_str().into(), place.folder.as_str().into(), actual.into()],
@@ -61,9 +61,9 @@ pub(super) fn read(home: &Path, place: &Place, detail: bool) -> Option<Vec<Momen
         if found.is_some() {
             return None;
         }
-        found = Some(exchanges(db, &place.id, detail)?);
+        found = Some(db);
     }
-    found
+    exchanges(found?, &place.id, detail)
 }
 
 // Read the last request and result even when hundreds of tool calls stand
@@ -101,7 +101,8 @@ fn exchanges(db: SqliteConn, id: &str, detail: bool) -> Option<Vec<Moment>> {
             remaining -= data.len();
             serde_json::from_str::<serde_json::Value>(data).ok()
         };
-        let Some(data) = json(row.get_ref(2).ok()?.as_str().ok()?) else {
+        let field = |column: usize| row.get_ref(column).ok()?.as_str().ok();
+        let Some(data) = field(2).and_then(&mut json) else {
             continue;
         };
         let at = |column: usize| {
@@ -109,9 +110,14 @@ fn exchanges(db: SqliteConn, id: &str, detail: bool) -> Option<Vec<Moment>> {
                 .ok()
                 .map(|millis| millis / 1000)
         };
-        if row.get_ref(0).ok()?.as_str().ok()? == "user" {
-            if let Some(text) = data["text"].as_str() {
-                words.push((at(1)?, MomentKind::Asked, text.to_owned()));
+        if field(0) == Some("user") {
+            if let (Some(at), Some(text)) = (at(1), data["text"].as_str()) {
+                words.push((at, MomentKind::Asked, text.to_owned()));
+            }
+            // Rows and previews need only the current turn. History opens
+            // the selected session with the full window.
+            if !detail {
+                break;
             }
             continue;
         }
@@ -124,22 +130,26 @@ fn exchanges(db: SqliteConn, id: &str, detail: bool) -> Option<Vec<Moment>> {
             _ => continue,
         };
         if !status.is_empty() {
-            words.push((at(1)?, MomentKind::Update, status.to_owned()));
+            if let Some(at) = at(1) {
+                words.push((at, MomentKind::Update, status.to_owned()));
+            }
             continue;
         }
-        let Some(answer) = row.get_ref(5).ok()?.as_str().ok().and_then(&mut json) else {
+        let Some(answer) = field(5).and_then(&mut json) else {
             continue;
         };
         if answer["finish"] != "stop" {
             continue;
         }
-        let message = row.get_ref(3).ok()?.as_str().ok()?;
+        let (Some(message), Some(at)) = (field(3), at(4)) else {
+            continue;
+        };
         let mut text = String::new();
         let mut blocks = parts.query([id, message]).ok()?;
         let mut count = 0;
         while let Some(block) = blocks.next().ok()? {
             count += 1;
-            let part = json(block.get_ref(0).ok()?.as_str().ok()?);
+            let part = block.get_ref(0).ok()?.as_str().ok().and_then(&mut json);
             let Some(part) = part.filter(|p| p["type"] == "text" && p["text"].is_string()) else {
                 text.clear();
                 break;
@@ -147,7 +157,7 @@ fn exchanges(db: SqliteConn, id: &str, detail: bool) -> Option<Vec<Moment>> {
             text.push_str(part["text"].as_str()?);
         }
         if count <= 64 && !text.is_empty() {
-            words.push((at(4)?, MomentKind::Said, text));
+            words.push((at, MomentKind::Said, text));
         }
     }
     Some(vapor_providers::recent::opencode(

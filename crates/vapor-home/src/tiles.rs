@@ -481,28 +481,47 @@ pub fn doing(session: &Session, home: &Home, cx: &Cx) -> String {
             }
             None => "No usage left.".into(),
         },
-        SessionState::Done => session
-            .turn_end
-            .map_or_else(|| summary(session, home), |end| end.label().into()),
-        _ => session.summary.clone(),
+        SessionState::Done => session.turn_end.map_or_else(
+            || summary(session, home).into_owned(),
+            |end| end.label().into(),
+        ),
+        _ => summary(session, home).into_owned(),
     }
 }
 
-/// [sessions.chapters] OpenCode text stays on the screen. Use the first
-/// paragraph of the latest answer while the conversation is in view.
-pub(crate) fn summary(session: &Session, home: &Home) -> String {
-    if session.client == Client::OpenCode
+/// [sessions.live] Only visible rows that need a local summary request words.
+pub(crate) fn needs_excerpt(session: &Session) -> bool {
+    session.client == Client::OpenCode
+        && matches!(session.state, SessionState::Done | SessionState::Closed)
+        && session.turn_end.is_none()
         && session.summary.is_empty()
-        && let Some(last) = past(session, home.recent(&session.id)).last()
+}
+
+/// [sessions.chapters] Keep the excerpt out of the saved session and search index.
+pub(crate) fn summary<'a>(session: &'a Session, home: &Home) -> Cow<'a, str> {
+    if needs_excerpt(session)
+        && let Some(last) = home.recent(&session.id).and_then(|r| r.moments.last())
         && matches!(last.kind, MomentKind::Said | MomentKind::Update)
     {
-        return vapor_core::activity::shorten_message(&last.text);
+        return Cow::Owned(vapor_core::activity::shorten_message(&last.text));
     }
-    session.summary.clone()
+    Cow::Borrowed(&session.summary)
+}
+
+/// The full history can outlive the reader while the preview request travels.
+/// Keep an older OpenCode answer out of the current turn's preview.
+pub(crate) fn past<'a>(session: &Session, recent: Option<&'a Recent>) -> &'a [Moment] {
+    let moments = conversation(session, recent);
+    if session.client == Client::OpenCode
+        && let Some(at) = moments.iter().rposition(|m| m.kind == MomentKind::Asked)
+    {
+        return &moments[at..];
+    }
+    moments
 }
 
 /// A finished step can have no output. Only the open step at the end can be waiting for leave.
-pub(crate) fn past<'a>(session: &Session, recent: Option<&'a Recent>) -> &'a [Moment] {
+pub(crate) fn conversation<'a>(session: &Session, recent: Option<&'a Recent>) -> &'a [Moment] {
     let moments = recent.map_or(&[][..], |recent| &recent.moments[..]);
     match moments.split_last() {
         Some((last, before))
