@@ -16,6 +16,7 @@
 mod head;
 mod rows;
 
+use crate::controls::ChoiceRows;
 use crate::curve;
 use crate::fit::{self, Token};
 use crate::forecast::{self, Lasts, until, when};
@@ -1237,6 +1238,26 @@ impl Usage {
         acts.iter().enumerate().map(pill).collect()
     }
 
+    fn menu_indent(cx: &Cx) -> u16 {
+        let width = if cx.width >= WIDE { TABLE } else { cx.width };
+        let indent = rows::indent(width);
+        if cx.narrow() { indent.min(2) } else { indent }
+    }
+
+    fn button_rows(&self, acts: &[Act], login: Option<&str>, cx: &Cx) -> Vec<Line> {
+        let (tone, width, thumbs) = if login.is_some() {
+            (
+                Tone::Text,
+                cx.width.saturating_sub(Self::menu_indent(cx)),
+                cx.narrow(),
+            )
+        } else {
+            let thumbs = cx.narrow() && (self.whole || cx.room.is_none());
+            (Tone::Dim, cx.width, thumbs)
+        };
+        in_rows(self.buttons(acts, login, tone, cx), width.into(), thumbs)
+    }
+
     /// What the highlighted login shows under its row.
     fn under(&self, login: &Login, width: u16, home: &Home, cx: &Cx) -> Vec<Line> {
         let Some(step) = &self.step else {
@@ -1254,8 +1275,7 @@ impl Usage {
             lines.extend(words(Tone::Text, &question(step, login, home), room));
         }
         let id = Some(login.id.as_str());
-        let pills = self.buttons(&self.pills(home, cx), id, Tone::Text, cx);
-        lines.extend(in_rows(pills, room, cx.narrow()));
+        lines.extend(self.button_rows(&self.pills(home, cx), id, cx));
         for line in &mut lines {
             line.asks = !menu;
         }
@@ -1323,8 +1343,7 @@ impl Usage {
             if !unfolds {
                 under(shares(login, cells + 2, cx), indent);
             } else {
-                // On a phone, the words need these cells.
-                let indent = if cx.narrow() { indent.min(2) } else { indent };
+                let indent = Self::menu_indent(cx);
                 let width = cx.width.saturating_sub(indent);
                 under(self.under(login, width, home, cx), indent);
             }
@@ -1345,9 +1364,7 @@ impl Usage {
 
     /// The row that adds a login and opens the settings.
     fn last_rows(&self, home: &Home, cx: &Cx) -> Vec<Line> {
-        let pills = self.buttons(&self.last(home), None, Tone::Dim, cx);
-        let thumbs = cx.narrow() && (self.whole || cx.room.is_none());
-        let mut lines = in_rows(pills, cx.width.into(), thumbs);
+        let mut lines = self.button_rows(&self.last(home), None, cx);
         for line in &mut lines {
             line.key = "last".into();
         }
@@ -1699,6 +1716,17 @@ impl Part for Usage {
         let last = self.shown(home, cx).0.len();
         let pills = self.pills(home, cx);
         let on = self.on(&pills);
+        if !key.shift && matches!(key.code, Code::Up | Code::Down) && pills.len() > 1 {
+            let id = match &self.at {
+                Row::Login(id) => Some(id.as_str()),
+                Row::Last => None,
+            };
+            let lines = self.button_rows(&pills, id, cx);
+            if let Some(next) = ChoiceRows::new(&lines).step(key.code) {
+                self.on = pills.get(next).cloned();
+                return Did::Done;
+            }
+        }
         // A question goes back to the pill that asked it.
         let asks = !matches!(self.step, None | Some(Step::Menu | Step::Add));
         match key.code {

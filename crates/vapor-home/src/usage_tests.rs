@@ -1317,6 +1317,32 @@ fn an_open_login_says_everything_about_it() {
     assert!(under.iter().all(|line| line.text().contains("again")));
 }
 
+// [screen.rows] [usage.actions]
+#[test]
+fn wrapped_choices_follow_the_login_menu_and_the_add_buttons() {
+    let (mut part, home, pane) = (Usage::default(), one(|_| {}), cx(30));
+    part.enter(From::Above, &home, &pane);
+    press(&mut part, &home, &pane, &[Code::Enter, Code::Enter]);
+    let mut key = |code| press(&mut part, &home, &pane, &[code]);
+    assert_eq!(key(Code::Down), Did::Done);
+    assert_eq!(key(Code::Up), Did::Done);
+    assert_eq!(
+        pills(&part, &home, &pane).first().map(String::as_str),
+        Some(">For an hour")
+    );
+    part.close();
+    part.enter(From::Below, &home, &pane);
+    press(&mut part, &home, &pane, &[Code::Enter]);
+    // At 30 cells the three names fit on one row. At 28 the last wraps.
+    assert_eq!(press(&mut part, &home, &pane, &[Code::Down]), Did::Pass);
+    let pane = cx(28);
+    assert_eq!(press(&mut part, &home, &pane, &[Code::Down]), Did::Done);
+    assert_eq!(part.on, Some(Act::Add(Client::Antigravity)));
+    assert_eq!(press(&mut part, &home, &pane, &[Code::Down]), Did::Pass);
+    assert_eq!(press(&mut part, &home, &pane, &[Code::Up]), Did::Done);
+    assert_eq!(part.on, Some(Act::Add(Client::Claude)));
+}
+
 #[test]
 fn a_hold_lasts_an_hour_until_the_morning_or_until_someone_ends_it() {
     let (mut part, home, pane) = (Usage::default(), one(|_| {}), cx(76));

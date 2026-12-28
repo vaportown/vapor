@@ -13,6 +13,7 @@
 //! The preview tells the whole story: the brief, the manager's last word, what each worker
 //! does, and the log.
 
+use crate::controls::ChoiceRows;
 use crate::fit::{self, Token};
 use crate::view::{
     CellWidth, Code, Cx, Did, Foot, From, Head, Key, Line, Part, Piece, Tap, Then, Tone, Which,
@@ -827,16 +828,20 @@ impl Missions {
         lines
     }
 
+    fn detail_width(cx: &Cx) -> usize {
+        usize::from(cx.width).saturating_sub(2).min(LONGEST)
+    }
+
     fn details(&self, mission: &Mission, home: &Home, cx: &Cx) -> Vec<Line> {
         let id = mission.id.as_str();
-        let width = usize::from(cx.width).saturating_sub(2).min(LONGEST);
+        let width = Self::detail_width(cx);
         let status = status(mission);
         let mut lines: Vec<_> = words_in(Tone::Text, wrap(&status, width, 0)).collect();
         // Keep every action within reach even with several long work descriptions.
         let work = work(mission, home, width);
         let has_work = !work.is_empty();
         if has_work {
-            lines.extend(self.actions(mission, width, cx, home));
+            lines.extend(self.actions(mission, cx, home));
             lines.extend(work);
         }
         // Its first line stands above as long as the manager has said nothing.
@@ -886,14 +891,15 @@ impl Missions {
             lines.push(under(vec![Piece::new(Tone::Dim, head), text]));
         }
         if !has_work {
-            lines.extend(self.actions(mission, width, cx, home));
+            lines.extend(self.actions(mission, cx, home));
         }
         lines
     }
 
     /// The pills, in as many rows as they need.
-    fn actions(&self, mission: &Mission, width: usize, cx: &Cx, home: &Home) -> Vec<Line> {
+    fn actions(&self, mission: &Mission, cx: &Cx, home: &Home) -> Vec<Line> {
         let id = mission.id.as_str();
+        let width = Self::detail_width(cx);
         let marked = cx.focused && self.at == Row::Mission(id.into());
         let mut rows: Vec<Vec<Piece>> = Vec::new();
         for action in Action::available(mission, home) {
@@ -1062,6 +1068,17 @@ impl Part for Missions {
         }
         // The pane may have another size since the last key.
         self.find(home, cx);
+        if self.more
+            && !key.shift
+            && matches!(key.code, Code::Up | Code::Down)
+            && let Row::Mission(id) = &self.at
+            && let Some(mission) = by_id(home, id)
+            && let Some(next) = ChoiceRows::new(&self.actions(mission, cx, home)).step(key.code)
+            && let Some(action) = Action::available(mission, home).nth(next)
+        {
+            self.action = action;
+            return Did::Done;
+        }
         let last = self.rows(home, cx).len() - 1;
         let (each, _) = self.shown(&in_order(home, false), cx);
         let page = (usize::from(cx.rows) / each).max(1);

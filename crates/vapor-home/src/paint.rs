@@ -223,7 +223,7 @@ impl Canvas {
                 }
                 if *tone == Tone::On
                     && let Some(Paint::Rgb(color)) = look.paper
-                    && is_pill(text)
+                    && is_pill(text.as_str())
                     && spot.width > 2
                 {
                     // Round ends take the place of the space on both sides.

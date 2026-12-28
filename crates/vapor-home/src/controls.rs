@@ -1,11 +1,124 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! Controls for the row above the footer. Every host draws and hits the same cells.
+//! Controls shared by every host. The keys follow the same cells as a tap.
 
 use crate::layout::Scroll;
-use crate::view::{Line, Piece, Tap, Tone};
+use crate::view::{Code, Line, Piece, Tap, Tone};
 use vapor_proto::home::{HomeRequest, Wake, WakeMode, WakeSupport};
+
+/// A group of choices in reading order. A label can take several lines, and a
+/// narrow pane can leave a blank line between rows for a thumb.
+pub(crate) struct ChoiceRows<'a> {
+    buttons: Vec<Button<'a>>,
+    on: Option<usize>,
+}
+
+struct Button<'a> {
+    tap: &'a Tap,
+    row: usize,
+    left: usize,
+    right: usize,
+}
+
+impl<'a> ChoiceRows<'a> {
+    pub fn new(lines: impl IntoIterator<Item = &'a Line>) -> Self {
+        let mut buttons: Vec<Button<'_>> = Vec::new();
+        let mut on = None;
+        for (row, line) in lines.into_iter().enumerate() {
+            // The first pill borrows a cell from the left margin.
+            let mut x = usize::from(line.indent) + 1;
+            for (i, piece) in line.left.iter().enumerate() {
+                let width = piece.width();
+                if let Piece::Text {
+                    text,
+                    tone,
+                    tap: Some(tap),
+                } = piece
+                    && crate::layout::is_pill(text)
+                {
+                    x -= usize::from(i == 0);
+                    if buttons.last().is_none_or(|last| last.tap != tap) {
+                        if *tone == Tone::On {
+                            on = Some(buttons.len());
+                        }
+                        buttons.push(Button {
+                            tap,
+                            row,
+                            left: x,
+                            right: x + width,
+                        });
+                    }
+                }
+                x += width;
+            }
+        }
+        Self { buttons, on }
+    }
+
+    pub fn tap(&self, index: usize) -> &'a Tap {
+        self.buttons[index].tap
+    }
+
+    /// A newly opened detail starts at its title, even when its first action
+    /// is far below. Once scrolled down, follow the highlight back up too.
+    pub fn row_to_show(&self, at_top: bool) -> Option<usize> {
+        let on = self.on?;
+        (on > 0 || !at_top).then_some(self.buttons[on].row)
+    }
+
+    /// Follow the center of the current choice to the nearest span on the next
+    /// row. At an edge the surrounding list gets the key.
+    pub fn step(&self, code: Code) -> Option<usize> {
+        self.neighbor(code, None, false)
+    }
+
+    /// The model list cycles and keeps its column past a short row or Mission.
+    pub fn cycle(&self, code: Code, column: &mut Option<usize>) -> Option<&'a Tap> {
+        let to = self.neighbor(code, *column, true)?;
+        if let Some(on) = self.on {
+            let here = &self.buttons[on];
+            column.get_or_insert(here.left + here.right);
+        }
+        Some(self.tap(to))
+    }
+
+    fn neighbor(&self, code: Code, column: Option<usize>, cycle: bool) -> Option<usize> {
+        let down = match code {
+            Code::Down => true,
+            Code::Up => false,
+            _ => return None,
+        };
+        let first = self.buttons.first()?;
+        let last = self.buttons.last()?;
+        let Some(on) = self.on else {
+            // A sensitive request starts without a selection. Down can enter a
+            // wrapped group, and single-row groups keep their usual shortcuts.
+            return match (cycle, down) {
+                (true, false) => Some(self.buttons.len() - 1),
+                (true, true) => Some(0),
+                (false, _) => (down && first.row != last.row).then_some(0),
+            };
+        };
+        let here = &self.buttons[on];
+        let row = if down {
+            self.buttons.iter().find(|b| b.row > here.row)
+        } else {
+            self.buttons.iter().rfind(|b| b.row < here.row)
+        };
+        let row = row
+            .or_else(|| cycle.then_some(if down { first } else { last }))?
+            .row;
+        // Doubled coordinates keep half-cell centers exact. Ties go left.
+        let x = column.unwrap_or(here.left + here.right);
+        self.buttons
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.row == row)
+            .min_by_key(|(_, b)| x.abs_diff(x.clamp(2 * b.left, 2 * b.right)))
+            .map(|(i, _)| i)
+    }
+}
 
 pub(crate) const PAGES: &str = "pages";
 
