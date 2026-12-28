@@ -393,7 +393,9 @@ async fn run(mut cfg: CliConfig) -> Result<bool, String> {
     if probe_interval_secs > 0 {
         let initial_probe_state = state.clone();
         crate::spawn_background(async move {
-            if let Err(err) = initial_probe_state.probe_local_usage().await {
+            if initial_probe_state.allow_subscriptions().is_ok()
+                && let Err(err) = initial_probe_state.probe_local_usage().await
+            {
                 eprintln!("vapord: initial background usage probe failed: {err}");
             }
         });

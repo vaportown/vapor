@@ -1113,6 +1113,7 @@ impl Desk {
         let call = self.ready(&mut known, &turn, &dir, clock, stop);
         let outcome = call.map(|call| {
             let call = call?;
+            super::unbound(&self.state, &known.managed.mission.folder).ok()?;
             let client = call.provider;
             let ran = call.run(Duration::from_secs(vapor_core::missions::TURN), &stopped);
             let when = (mission, turn.id, clock.now);

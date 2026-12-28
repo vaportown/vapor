@@ -767,6 +767,30 @@ async fn asking_twice_for_a_check_is_one_check() {
     assert_eq!(look(&db, &id, run, None), 4);
 }
 
+// [missions.wait] [missions.stop]
+#[tokio::test]
+async fn a_policy_change_keeps_mission_inspection_pause_and_archive_available() {
+    let (_home, state) = state();
+    let id = new_mission(&state, "uploads").await;
+    state.connections_only_for_test(true);
+    let act_on = async |action| act(&state, id.clone(), action).await;
+    assert!(act_on(MissionAct::CheckNow).await.is_err());
+    act_on(MissionAct::Pause).await.unwrap();
+    assert!(act_on(MissionAct::Resume).await.is_err());
+    act_on(MissionAct::Archive).await.unwrap();
+    assert!(act_on(MissionAct::Reopen).await.is_err());
+    assert_eq!(
+        state
+            .vapor_store()
+            .unwrap()
+            .mission_record(&id)
+            .unwrap()
+            .unwrap()
+            .status,
+        Status::Archived
+    );
+}
+
 // [missions.wait]
 #[tokio::test]
 async fn only_the_person_asks_for_a_check_and_only_while_the_mission_is_active() {

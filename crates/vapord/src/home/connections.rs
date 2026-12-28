@@ -8,19 +8,25 @@ use crate::state::DaemonState;
 use serde_json::{Value, json};
 use std::path::Path;
 use vapor_core::contracts::connection_matches;
-use vapor_proto::connection::{Bound, CONNECTION_FACET, FOLDER_FACET, SPACE_FACET, Selection};
+use vapor_proto::connection::{
+    Bound, CONNECTION_FACET, FOLDER_FACET, Policy, SPACE_FACET, Selection,
+};
 use vapor_proto::home::{Choice, Choices, Client, Refusal, Target};
 use vapor_proto::{
     NATIVE_SESSION_FACET, ProviderKind, RESUME_FACET, TaskRecord, is_conversation_id,
 };
-use vapor_providers::connections::{Projects, list_with_projects, project_id, select};
+use vapor_providers::connections::{Projects, project_id, select};
 
-pub(super) fn catalog(state: &DaemonState) -> Result<(Vec<Selection>, Projects), String> {
-    let Some(home) = state.clients_home() else {
+/// The project watcher compares this entire view, including default-only edits.
+pub(super) fn catalog(state: &DaemonState) -> Result<(Vec<Selection>, Projects, Policy), String> {
+    let Some(catalog) = state.connection_catalog()? else {
         return Ok(Default::default());
     };
-    let (connections, projects) = list_with_projects(&home)?;
-    Ok((connections.iter().map(Bound::selection).collect(), projects))
+    Ok((
+        catalog.connections.iter().map(Bound::selection).collect(),
+        catalog.projects,
+        catalog.policy,
+    ))
 }
 
 pub(super) fn offer(state: &DaemonState, choices: &mut Choices) {
@@ -28,7 +34,11 @@ pub(super) fn offer(state: &DaemonState, choices: &mut Choices) {
     // travel to the screen. A stale copy in choices.json cannot grant a launch.
     let catalog = catalog(state);
     choices.connections_invalid = catalog.is_err();
-    let (connections, projects) = catalog.unwrap_or_default();
+    let (connections, projects, mut policy) = catalog.unwrap_or_default();
+    if choices.connections_invalid {
+        policy.managed = vapor_providers::connections::managed_file_present();
+    }
+    choices.connection_policy = policy;
     choices.connections = connections;
     choices.connection_projects = projects
         .into_iter()
@@ -48,12 +58,12 @@ fn refused(say: String) -> No {
 }
 
 /// A project binding must also stop a subscription, mission, or OpenCode request.
-pub(super) fn unbound(state: &DaemonState, folder: &str) -> Result<(), No> {
-    let Some(home) = state.clients_home() else {
+pub(crate) fn unbound(state: &DaemonState, folder: &str) -> Result<(), No> {
+    let Some(catalog) = state.connection_catalog().map_err(refused)? else {
         return Ok(());
     };
-    let (_, projects) = list_with_projects(&home).map_err(refused)?;
-    if let Some(id) = project_id(&projects, Path::new(folder)).map_err(refused)? {
+    catalog.allow_logins().map_err(refused)?;
+    if let Some(id) = project_id(&catalog.projects, Path::new(folder)).map_err(refused)? {
         return Err(refused(format!(
             "Choose {id} for this folder. Press Tab to review connections."
         )));
@@ -61,7 +71,7 @@ pub(super) fn unbound(state: &DaemonState, folder: &str) -> Result<(), No> {
     Ok(())
 }
 
-pub(super) async fn ordinary(state: &DaemonState, folder: &str) -> Result<(), No> {
+pub(crate) async fn ordinary(state: &DaemonState, folder: &str) -> Result<(), No> {
     let (reader, folder) = (state.clone(), folder.to_owned());
     crate::blocking::run(move || unbound(&reader, &folder))
         .await
@@ -109,6 +119,42 @@ pub(super) async fn selected(
     Ok((selection, key))
 }
 
+/// [prompt.default] The screen records an explicit choice for this client.
+pub(super) async fn set_default(state: &DaemonState, choice: Choice) -> super::Reply {
+    let folder = choice
+        .folder
+        .as_deref()
+        .filter(|folder| Path::new(folder).is_absolute())
+        .ok_or_else(changed)?;
+    let (selection, key) = selected(state, folder, &choice).await?;
+    let home = state.clients_home().ok_or_else(changed)?;
+    let folder = folder.to_owned();
+    crate::blocking::run(move || {
+        let folder = Path::new(&folder);
+        let catalog = vapor_providers::connections::read(&home).map_err(refused)?;
+        if vapor_providers::trail::profile_key(folder).as_ref() != Some(&key) {
+            return Err(super::projects::changed());
+        }
+        if project_id(&catalog.projects, folder)
+            .map_err(refused)?
+            .is_some()
+        {
+            return Err(refused(
+                "Choose a folder without a connection rule to set a default.".into(),
+            ));
+        }
+        vapor_providers::connections::set_default(&home, &selection).map_err(refused)
+    })
+    .await
+    .map_err(|_| changed())??;
+    super::touch(state);
+    Ok(vapor_proto::home::HomeReply::Done)
+}
+
+pub(crate) fn logins(state: &DaemonState) -> Result<(), No> {
+    state.allow_subscriptions().map_err(refused)
+}
+
 /// A damaged record must never be interpreted as an ordinary subscription.
 pub(super) fn saved(task: &TaskRecord) -> Result<Option<Selection>, No> {
     let Some(value) = task.facets.get(CONNECTION_FACET) else {
@@ -143,6 +189,33 @@ pub(super) fn unreported(task: &TaskRecord) -> bool {
         && !task.facets.contains_key(RESUME_FACET)
 }
 
+/// A pending start can cross a daemon restart. Apply the same checks as a
+/// new start to its recorded choice. Never reinterpret it using a default.
+pub(super) async fn before_launch(state: &DaemonState, task: &TaskRecord) -> Result<(), No> {
+    if let Some(saved) = saved(task)? {
+        current(state, task, &saved).await?;
+        return Ok(());
+    }
+    ordinary(state, &task.cwd).await?;
+    if let Some(root) = vapor_proto::missions::mission_folder(task)
+        && root != task.cwd
+    {
+        ordinary(state, root).await?;
+    }
+    Ok(())
+}
+
+async fn current(state: &DaemonState, task: &TaskRecord, saved: &Selection) -> Result<Bound, No> {
+    let (bound, key) = resolve(state, &task.cwd, task.provider, saved.id.clone()).await?;
+    if task.facets.get(FOLDER_FACET).and_then(|v| v.as_str()) != Some(key.as_str()) {
+        return Err(super::projects::changed());
+    }
+    if !connection_matches(saved, &bound) {
+        return Err(changed());
+    }
+    Ok(bound)
+}
+
 /// Return a missing native ID only on an explicit open. Save it with the opening
 /// under the turn lock, never as a separate write that might win a race.
 pub(super) async fn reopen(
@@ -152,7 +225,7 @@ pub(super) async fn reopen(
     explicit: bool,
 ) -> Result<Option<Value>, No> {
     let Some(saved) = saved(task)? else {
-        return ordinary(state, &task.cwd).await.map(|()| None);
+        return before_launch(state, task).await.map(|()| None);
     };
     // Recovery can only resume an identified native conversation. A new prompt,
     // including a replay of the original one, requires a separate start.
@@ -171,13 +244,7 @@ pub(super) async fn reopen(
         .and_then(Value::as_str)
         .filter(|space| is_conversation_id(space))
         .ok_or_else(changed)?;
-    let (bound, key) = resolve(state, &task.cwd, task.provider, saved.id.clone()).await?;
-    if task.facets.get(FOLDER_FACET).and_then(|v| v.as_str()) != Some(key.as_str()) {
-        return Err(super::projects::changed());
-    }
-    if !connection_matches(&saved, &bound) {
-        return Err(changed());
-    }
+    let bound = current(state, task, &saved).await?;
     if !recover {
         return Ok(None);
     }

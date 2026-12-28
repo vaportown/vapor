@@ -893,3 +893,35 @@ fn the_folder_chosen_before_enter_survives_a_correction() {
         [HomeRequest::StartInProject { prompt, project, .. }]
             if prompt.contains("here") && project.folder == projects::ORCHARD));
 }
+
+// [prompt.voice] [prompt.choice] [screen.widths]
+#[test]
+fn dictation_waits_for_a_destination_when_the_team_requires_a_connection() {
+    for cols in [40, 80, 120] {
+        let (mut t, voice) = heard("Check the build");
+        t.cx.width = Margins::of(cols).width;
+        t.home.choices.connection_policy.connections_only = true;
+        t.home.choices.connections = crate::sample::connections().choices.connections;
+        t.prompt.changed(&t.home, &t.cx);
+        t.press("f2");
+        t.hear(&voice, LISTENS);
+        let shown = t.drawn(cols);
+        for word in ["Opus", "opus", "clb", "start"] {
+            assert!(!shown.contains(word), "{cols} leaked {word}\n{shown}");
+        }
+        if cols >= 80 {
+            assert!(shown.contains("review"), "{shown}");
+        }
+        t.press("enter");
+        t.words(&voice, "today.");
+        t.hear(&voice, OVER);
+        assert!(t.sent.is_empty());
+        assert!(t.text().contains("today."));
+        assert!(t.drawn(cols).contains("payments"));
+        t.press("down tab f2");
+        t.hear(&voice, LISTENS);
+        assert!(t.foot().contains("Payments"), "{}", t.foot());
+        t.press("esc");
+        assert!(t.sent.is_empty());
+    }
+}

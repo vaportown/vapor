@@ -2973,7 +2973,10 @@ fn judge_with_accounts(
 ) -> Option<ReviewResult> {
     // Admit the call under the policy lock. A running judge must never delay
     // the switch, and the reader checks the revision again on its verdict.
-    let current = || gate.if_current(policy, &pending) == Some(true);
+    let current = || {
+        gate.if_current(policy, &pending) == Some(true)
+            && vapor_providers::connections::allow_subscriptions().is_ok()
+    };
     if !current() {
         return None;
     }
@@ -6007,7 +6010,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 {
                     if policy.enabled && terminal {
                         let control = self.approval_control.clone();
-                        approver.standby.enable(move || control.current() == policy);
+                        approver.standby.enable(move || {
+                            control.current() == policy
+                                && vapor_providers::connections::allow_subscriptions().is_ok()
+                        });
                     } else {
                         approver.standby.disable();
                     }
@@ -7173,7 +7179,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         let gate = self.approval_control.clone();
                         let wake = active.wake_tx.clone();
                         let current = followup_typing.while_current(move || {
-                            !cancel.load(Ordering::Acquire) && gate.current() == judged_policy
+                            !cancel.load(Ordering::Acquire)
+                                && gate.current() == judged_policy
+                                && vapor_providers::connections::allow_subscriptions().is_ok()
                         });
                         std::thread::spawn(move || {
                             let result = if !current() {
@@ -9443,7 +9451,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             token: token.map(vapor_os::secrets::Zeroizing::new),
             link,
         };
-        let mut pty = LivePty::spawn(&spec, account, lease.provider, self.size.get(), identity)
+        // [sessions.by-hand] A new policy can arrive after the lease.
+        let mut pty = vapor_providers::connections::allow_subscriptions()
+            .and_then(|()| {
+                LivePty::spawn(&spec, account, lease.provider, self.size.get(), identity)
+            })
             .inspect_err(|_| {
                 // A resumed conversation is already claimed under the wrapper
                 // PID. No child exited. Let host liveness mark the claim lost so

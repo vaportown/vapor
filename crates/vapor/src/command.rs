@@ -448,7 +448,11 @@ where
 }
 
 fn client(provider: ProviderKind, extra_args: Vec<String>) -> Command {
-    let named = connection_session::named(&extra_args);
+    let named = connection_session::named(&extra_args)
+        || extra_args
+            .iter()
+            .take_while(|a| *a != "--")
+            .any(|a| a == "--subscription");
     if named && asks_for_help(&extra_args) {
         Command::Connections(vec!["--help".to_owned()])
     } else if !named && crate::rex::typed::asks_the_client(&extra_args) {
@@ -1029,6 +1033,13 @@ fn extract_task_flag(args: &mut Vec<String>) -> Result<Option<String>, String> {
     Ok(task_id)
 }
 
+// A running subscription already has a destination and an opening in
+// the handover pipe. Remove Vapor selectors before a later replacement.
+fn handed_options(args: &mut Vec<String>) {
+    let _ = connection_session::take_subscription(args);
+    let _ = extract_task_flag(args);
+}
+
 /// What `vapor <provider>` does without being asked, each of which can be switched off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Autopilot {
@@ -1213,8 +1224,7 @@ pub async fn run_from_env() -> ExitCode {
                     provider,
                     mut extra_args,
                 }) => {
-                    // The opening in the pipe owns the task. Never pass its flag to the client.
-                    let _ = extract_task_flag(&mut extra_args);
+                    handed_options(&mut extra_args);
                     (provider, extra_args)
                 }
                 _ => (handed.client.provider, Vec::new()),
@@ -1257,7 +1267,7 @@ pub async fn run_from_env() -> ExitCode {
         .as_ref()
         .map_or_else(|_| crate::telemetry::command_name(&args), Command::label);
     let telemetry = crate::telemetry::begin(label);
-    let cmd = match parsed {
+    let mut cmd = match parsed {
         Ok(c) => c,
         Err(err) => {
             eprintln!("error: {err}");
@@ -1274,16 +1284,28 @@ pub async fn run_from_env() -> ExitCode {
         && let Command::RunProvider {
             provider,
             extra_args,
-        } = &cmd
+        } = &mut cmd
         && let Some(result) = connection_session::by_hand(*provider, extra_args).await
     {
         return finish(telemetry, result);
     }
+    if cmd.session() == Some(Client::OpenCode)
+        && let Err(why) = vapor_providers::connections::allow_subscriptions()
+    {
+        return finish(telemetry, Err(why));
+    }
     if handed.is_none()
         && let Some(client) = cmd.session()
-        && let Some(opened) = crate::rex::typed::start(client, &args[1..]).await
     {
-        return finish(telemetry, opened.map(|()| 0));
+        // Use the client arguments after removing Vapor's one-time selection.
+        // In particular, --subscription takes no value before a native subcommand.
+        let tab_args = match &cmd {
+            Command::RunProvider { extra_args, .. } => extra_args.as_slice(),
+            _ => args.get(1..).unwrap_or_default(),
+        };
+        if let Some(opened) = crate::rex::typed::start(client, tab_args).await {
+            return finish(telemetry, opened.map(|()| 0));
+        }
     }
 
     if !telemetry.is_trail_wait_report()
@@ -1366,6 +1388,10 @@ fn exit_code(result: Result<i32, String>) -> ExitCode {
 
 /// Becomes the client, which answers without a login.
 fn ask_client(provider: ProviderKind, mut words: Vec<String>) -> Result<i32, String> {
+    // A prompt or a native option may itself include a help flag.
+    if words.len() != 1 {
+        vapor_providers::connections::allow_subscriptions()?;
+    }
     // It doesn't know Vapor's own flags.
     extract_task_flag(&mut words)?;
     extract_autopilot_flags(&mut words, |_| None)?;
@@ -2077,6 +2103,13 @@ https://vapor.town/docs/grid#host
             json,
         } => {
             use std::io::Read;
+            if !request
+                .receipt
+                .as_ref()
+                .is_some_and(|r| r.action == vapor_proto::dispatch::ReceiptAction::Check)
+            {
+                vapor_providers::connections::allow_subscriptions()?;
+            }
             if prompt_stdin {
                 const MAX_PROMPT_BYTES: usize = 1024 * 1024;
                 let mut bytes = Vec::new();
@@ -2108,6 +2141,7 @@ https://vapor.town/docs/grid#host
             host_id,
             prompt,
         } => {
+            vapor_providers::connections::allow_subscriptions()?;
             let client = VaporClient::from_env()?;
             let here = start_here(&cwd, &project, &host_id, &prompt);
             let req = DispatchRequest {
@@ -2268,6 +2302,11 @@ async fn run_session_command(
         SessionLaunch::Handed(handed) => Some(crate::host_tty::hold_handed(&handed.host)),
         _ => None,
     };
+    // A handover retains an active process. A named task checks after
+    // claiming its opening so only the winning pane reports a refusal.
+    if task_id.is_none() && !matches!(&launch, SessionLaunch::Handed(_)) {
+        vapor_providers::connections::allow_subscriptions()?;
+    }
     let _release = crate::update_cli::hold_release();
     let client = match &launch {
         SessionLaunch::Rex(_) => VaporClient::local_from_env()?,
