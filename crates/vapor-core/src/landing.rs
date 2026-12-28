@@ -1395,26 +1395,7 @@ pub fn sanitize_check_name(name: &str) -> String {
     }
 }
 
-/// Whether `repo` is an `owner/name` the forge accepts: the owner is up to 39
-/// ASCII letters, digits, and `-`, the name up to 100 of those with `.` and `_`,
-/// neither starts with `-`, and the name is not `.` or `..`. Nothing that passes
-/// reads as a flag or a path that leaves its folder.
-#[must_use]
-pub fn valid_repo(repo: &str) -> bool {
-    let Some((owner, name)) = repo.split_once('/') else {
-        return false;
-    };
-    let plain = |b: u8| b.is_ascii_alphanumeric() || b == b'-';
-    !owner.is_empty()
-        && owner.len() <= 39
-        && !owner.starts_with('-')
-        && owner.bytes().all(plain)
-        && !name.is_empty()
-        && name.len() <= 100
-        && !name.starts_with('-')
-        && !matches!(name, "." | "..")
-        && name.bytes().all(|b| plain(b) || b == b'.' || b == b'_')
-}
+pub use vapor_proto::targets::valid_repo;
 
 /// The saved stopping point describes the person's request. It never queues a merge.
 pub const LANDING_PREFERENCES: &[&str] = &["local", "draft", "review", "checks", "merge"];

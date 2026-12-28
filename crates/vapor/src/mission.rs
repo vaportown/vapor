@@ -6,6 +6,8 @@
 //! The daemon decides who may do what. This file turns words into a request, and its answer
 //! into words.
 
+mod watch;
+
 use crate::VaporClient;
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -42,11 +44,13 @@ enum Plan {
 struct Args<'a> {
     words: Vec<&'a str>,
     options: BTreeMap<&'a str, &'a str>,
+    named: Vec<(&'a str, &'a str)>,
 }
 
 impl<'a> Args<'a> {
     fn read(args: &'a [String], switches: &[&str], values: &[&str]) -> Result<Self, String> {
         let (mut words, mut options) = (Vec::new(), BTreeMap::new());
+        let mut named = Vec::new();
         let mut args = args.iter().map(String::as_str);
         while let Some(arg) = args.next() {
             if arg == "-" || !arg.starts_with('-') {
@@ -61,11 +65,19 @@ impl<'a> Args<'a> {
             } else {
                 return Err(format!("Unknown option {arg}. See vapor mission --help."));
             };
+            if matches!(arg, "--watch" | "--wait" | "--source") {
+                named.push((arg, value));
+                continue;
+            }
             if options.insert(arg, value).is_some() {
                 return Err(format!("Write {arg} once."));
             }
         }
-        Ok(Self { words, options })
+        Ok(Self {
+            words,
+            options,
+            named,
+        })
     }
 
     fn has(&self, option: &str) -> bool {
@@ -115,6 +127,7 @@ fn parse(
                     "--until-done",
                     "--judge",
                     "--notify-only",
+                    "--maintain",
                     "--preview",
                 ],
                 &[
@@ -129,6 +142,10 @@ fn parse(
                     "--judge-model",
                     "--judge-effort",
                     "--github-run",
+                    "--watch",
+                    "--wait",
+                    "--watches",
+                    "--source",
                     "--max-checks",
                     "--until",
                     "--require-checks",
@@ -157,11 +174,14 @@ fn parse(
             let require_checks = requirements(&args)?;
             let launch = Launch {
                 relative_start: args.has("--every") && !args.has("--next"),
-                plan: mission_plan(&args, now)?,
+                plan: mission_plan(&args, now, &read)?,
                 schedule: schedule(&args, now)?,
                 limit: fuel_limit(&args)?.and_then(Limit::fuel),
             };
             launch.check(now)?;
+            if auto_stop.is_some() && launch.plan.watches.as_ref().is_some_and(|w| w.maintain) {
+                return Err("Choose --maintain for recurring work or automatic completion for a single outcome.".into());
+            }
             if args.has("--preview") {
                 let root = std::path::Path::new(&folder);
                 if !root.is_dir() || root.read_dir().is_err() {
@@ -174,6 +194,25 @@ fn parse(
                     return Err("Remove possible secrets before previewing a mission.".into());
                 }
                 let mut review = Vec::<String>::new();
+                if let Some(watches) = &launch.plan.watches {
+                    watch::verify_scripts(root, watches)?;
+                    if watches.sources.values().any(|s| s.person_only()) {
+                        review.push("Start these sources from your own terminal. Review network destinations and the contents and digest of each script.".into());
+                    }
+                    for source in watches
+                        .sources
+                        .values()
+                        .filter(|s| s.kind == vapor_proto::watches::Kind::GithubRun)
+                    {
+                        if let Some((repo, id)) = source.target.split_once('#') {
+                            let run = id.replace('@', "/attempts/");
+                            review.push(format!("Verify access with gh api repos/{repo}/actions/runs/{run} --hostname github.com --jq .status"));
+                        }
+                    }
+                    if !watches.watch.is_empty() || !watches.wait.is_empty() {
+                        review.push("Watches can wake the manager while unrelated work continues. The preview does not run observers.".into());
+                    }
+                }
                 if !launch.plan.notify_only {
                     review.extend([
                         "Confirm the outcome and evidence.".into(),
@@ -206,7 +245,11 @@ fn parse(
                         .chain(until)
                         .any(|at| at <= next)
                 {
-                    review.push("The deadline falls on or before the first scheduled wake. Choose an earlier start to run work.".into());
+                    review.push(if launch.plan.watches.is_some() {
+                        "The deadline falls on or before the first scheduled wake. A watch or wait can wake the manager earlier."
+                    } else {
+                        "The deadline falls on or before the first scheduled wake. Choose an earlier start to run work."
+                    }.into());
                 }
                 let preview = serde_json::json!({
                     "brief": brief, "folder": folder, "launch": launch, "auto_stop": auto_stop,
@@ -291,6 +334,7 @@ fn parse(
                     "--replace-plan",
                     "--judge",
                     "--notify-only",
+                    "--maintain",
                     "--json",
                 ],
                 &[
@@ -302,6 +346,10 @@ fn parse(
                     "--judge-model",
                     "--judge-effort",
                     "--github-run",
+                    "--watch",
+                    "--wait",
+                    "--watches",
+                    "--source",
                     "--folder",
                     "--every",
                     "--next",
@@ -316,8 +364,15 @@ fn parse(
             let brief = args.has("--brief-stdin").then(&read).transpose()?;
             Request::Edit {
                 mission: args.mission(),
-                edit: edit(&args, brief, now)?,
+                edit: edit(&args, brief, now, &read)?,
             }
+        }
+        "watch" | "wait" | "cancel" | "track" | "signal"
+            if !rest.iter().any(|arg| arg == "--json-stdin") =>
+        {
+            let (request, wants_json) = watch::arrange(verb, rest)?;
+            json = wants_json;
+            request
         }
         "worker" => worker(rest, text)?,
         "pause" | "resume" | "archive" | "reopen" => Request::Set {
@@ -427,7 +482,11 @@ fn fuel_limit(args: &Args<'_>) -> Result<Option<Limit>, String> {
     Ok(limit.transpose()?)
 }
 
-fn mission_plan(args: &Args<'_>, now: Secs) -> Result<MissionPlan, String> {
+fn mission_plan(
+    args: &Args<'_>,
+    now: Secs,
+    read: &impl Fn() -> Result<String, String>,
+) -> Result<MissionPlan, String> {
     let duration = |v: &str| {
         interval(v)
             .filter(|n| *n > 0)
@@ -447,6 +506,7 @@ fn mission_plan(args: &Args<'_>, now: Secs) -> Result<MissionPlan, String> {
         .map(vapor_core::missions::wake::target)
         .transpose()?;
     Ok(MissionPlan {
+        watches: watch::settings(args, read)?,
         target,
         report_at,
         github_run,
@@ -462,15 +522,20 @@ fn mission_plan(args: &Args<'_>, now: Secs) -> Result<MissionPlan, String> {
     })
 }
 
-fn edit(args: &Args<'_>, brief: Option<String>, now: Secs) -> Result<Edit, String> {
-    if args.options.is_empty() {
+fn edit(
+    args: &Args<'_>,
+    brief: Option<String>,
+    now: Secs,
+    read: &impl Fn() -> Result<String, String>,
+) -> Result<Edit, String> {
+    if args.options.is_empty() && args.named.is_empty() {
         return Err("Say what to change. See vapor mission --help.".into());
     }
     if let Some(text) = &brief {
         check_brief(text)?;
     }
     let schedule = schedule(args, now)?;
-    let plan = mission_plan(args, now)?;
+    let plan = mission_plan(args, now, read)?;
     if plan != MissionPlan::default() && !args.has("--replace-plan") {
         return Err(
             "Use --replace-plan and list every wake, report, and pacing option to keep.".into(),
@@ -999,6 +1064,25 @@ fn show(shown: &Shown, now: Secs, offset: i32) -> String {
         }
     }
     if let Some(progress) = &shown.progress {
+        if let Some(rules) = progress["watches"]["rules"].as_object() {
+            for (name, record) in rules {
+                let message = record["message"].as_str().unwrap_or_default();
+                let next = record["next"]
+                    .as_u64()
+                    .filter(|t| *t > 0)
+                    .map_or(String::new(), |t| format!(" · {}", when(t, now, offset)));
+                lines.push(format!("  {name}{next}  {message}"));
+            }
+        }
+        if let Some(objectives) = progress["watches"]["objectives"].as_object() {
+            for (key, item) in objectives {
+                lines.push(format!(
+                    "  {key}  {}  {}",
+                    item["state"].as_str().unwrap_or_default(),
+                    item["next"].as_str().unwrap_or_default()
+                ));
+            }
+        }
         for line in [&progress["wake"]["reason"], &progress["pace"]["reason"]] {
             if let Some(why) = line.as_str().filter(|s| !s.is_empty()) {
                 lines.push(why.into());

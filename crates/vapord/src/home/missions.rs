@@ -411,6 +411,40 @@ fn pin_folder(folder: &str) -> Result<String, String> {
         .ok_or_else(|| "Choose a mission folder that exists and has a UTF-8 path.".into())
 }
 
+// [missions.reads-only] Resolve the trusted root at setup. Preflight only reads
+// the approved script. The observer verifies the exact bytes again before use.
+fn watch_folder(
+    folder: &str,
+    watches: Option<&vapor_proto::watches::Watches>,
+) -> Result<Option<String>, String> {
+    use vapor_proto::watches::Kind;
+    let Some(watches) = watches else {
+        return Ok(None);
+    };
+    if !watches.sources.values().any(|s| {
+        matches!(
+            s.kind,
+            Kind::File | Kind::Directory | Kind::Git | Kind::Command
+        )
+    }) {
+        return Ok(None);
+    }
+    let root = pin_folder(folder)?;
+    for (name, source) in watches
+        .sources
+        .iter()
+        .filter(|(_, s)| s.kind == Kind::Command)
+    {
+        vapor_os::private_file::verified_script(
+            std::path::Path::new(&root),
+            std::path::Path::new(&source.target),
+            &source.sha256,
+        )
+        .map_err(|_| format!("Check the script for {name} and its SHA-256 digest."))?;
+    }
+    Ok(Some(root))
+}
+
 #[derive(Default)]
 struct Settings {
     auto_stop: Option<StopPolicy>,
@@ -493,7 +527,10 @@ async fn create(
     settings: Settings,
 ) -> Result<String, No> {
     let schedule = settings.schedule;
-    let notify_only = settings.launch.as_ref().is_some_and(|l| l.plan.notify_only);
+    let quiet = settings
+        .launch
+        .as_ref()
+        .is_some_and(|l| l.plan.quiet_start());
     if let Err(missing) = actions::exists(&folder) {
         return db(state, move |db, _| {
             let mission = db.mission_started_by(&key)?;
@@ -521,11 +558,21 @@ async fn create(
     let mission = db(state, move |db, now| {
         // A mission can wake a manager before its first session opens.
         super::connections::unbound(&daemon, &new.folder).map_err(|no| no.1)?;
-        let pins = if settings.require_checks.is_empty() {
-            Vec::new()
-        } else if let Some(original) = db.mission_started_by(&new.key)? {
+        let watches = settings
+            .launch
+            .as_ref()
+            .and_then(|l| l.plan.watches.as_deref());
+        if (watches.is_some() || !settings.require_checks.is_empty())
+            && let Some(original) = db.mission_started_by(&new.key)?
+        {
             settings.same_requirements(db, &original)?;
             return Ok(original);
+        }
+        if let Some(root) = watch_folder(&new.folder, watches)? {
+            new.folder = root;
+        }
+        let pins = if settings.require_checks.is_empty() {
+            Vec::new()
         } else {
             new.folder = pin_folder(&new.folder)?;
             vapor_field::pin_checks(&new.folder, &settings.require_checks)?
@@ -550,7 +597,7 @@ async fn create(
         Ok(mission)
     })
     .await?;
-    if !notify_only
+    if !quiet
         && mission.status == Status::Active
         && mission.chat.is_none()
         && let Err(No(_, why)) = open_chat(state, &mission).await
@@ -622,17 +669,15 @@ async fn set(state: &DaemonState, id: String, act: MissionAct) -> Result<(), No>
 fn check_now(db: &VaporStore, id: &str, now: Secs) -> Result<(), String> {
     for _ in 0..32 {
         let found = db.managed_mission(id)?.ok_or("This mission is gone.")?;
-        let manager = Manager::decode(&found.manager)?;
+        let mut manager = Manager::decode(&found.manager)?;
         match found.mission.status {
             Status::Active if manager.turn.is_none() => {}
             Status::Active => return Err("A check is already running.".into()),
             Status::Paused => return Err("This mission is paused.".into()),
             Status::Archived => return Err("This mission is archived.".into()),
         }
-        // The manager takes over a time that it didn't write itself.
-        let its = [manager.check_at, found.mission.run_at];
-        let at = (0..=now).rev().find(|at| !its.contains(&Some(*at)));
-        if db.check_mission(id, found.mission.revision, at.unwrap_or(now))? {
+        manager.request_check(&found.mission, now);
+        if db.check_mission(id, found.mission.revision, now, &manager.json())? {
             return Ok(());
         }
     }
@@ -1027,6 +1072,21 @@ async fn answer(
     request: wire::Request,
 ) -> Result<wire::Reply, No> {
     use wire::Request;
+    let watch_plan = match &request {
+        Request::CreatePlanned { launch, .. } => Some(&launch.plan),
+        Request::Edit { edit, .. } => edit.plan.as_ref(),
+        _ => None,
+    };
+    if let Some(config) = watch_plan.and_then(|p| p.watches.as_ref()) {
+        vapor_core::missions::watches::check_inputs(config)
+            .map_err(|why| No::new(Refusal::Failed, why))?;
+        if *caller != Caller::Person && config.sources.values().any(|s| s.person_only()) {
+            return Err(No::new(
+                Refusal::Failed,
+                "Set up these observations from your own terminal.",
+            ));
+        }
+    }
     let launch = if let Request::CreatePlanned { launch, .. } = &request {
         let mut launch = launch.clone();
         if let Some(run) = &mut launch.plan.github_run {
@@ -1248,6 +1308,12 @@ async fn answer(
             edit.folder.as_deref().map(actions::exists).transpose()?;
             let (at, by, session) = (id.clone(), caller.author(), caller.session());
             let mission = db(state, move |db, now| {
+                if let Some(root) = watch_folder(
+                    edit.folder.as_deref().unwrap_or(&mission.folder),
+                    edit.plan.as_ref().and_then(|p| p.watches.as_deref()),
+                )? {
+                    edit.folder = Some(root);
+                }
                 if let Some(ids) = &edit.require_checks {
                     let pins = if ids.is_empty() {
                         Vec::new()
@@ -1304,6 +1370,35 @@ async fn answer(
                 }
             }
             set(state, id.clone(), act).await?;
+            show(state, caller, id, 0).await
+        }
+        Request::Arrange { mission, action } => {
+            let id = find(state, caller, mission, NAME_FOR).await?.id;
+            match &action {
+                Act::Signal { .. } if matches!(caller,Caller::Member{mission,..} if *mission==id) =>
+                    {}
+                Act::Watch { .. }
+                | Act::Wait { .. }
+                | Act::Track { .. }
+                | Act::Signal { .. }
+                | Act::Cancel { .. } => caller.may_change(&id)?,
+                _ => {
+                    return Err(No::new(
+                        Refusal::Failed,
+                        "Choose a watch, wait, cancellation, signal, or objective.",
+                    ));
+                }
+            }
+            let (daemon, mission, by) = (state.clone(), id.clone(), caller.author());
+            let result =
+                crate::blocking::run(move || crate::missions::act(&daemon, &mission, &by, &action))
+                    .await
+                    .map_err(|e| No::new(Refusal::Failed, e.to_string()))?;
+            if let Err(why) = result
+                && why != vapor_core::missions::NO_CHANGE
+            {
+                return Err(No::new(Refusal::Failed, why));
+            }
             show(state, caller, id, 0).await
         }
         Request::StartWorker {
@@ -1462,6 +1557,10 @@ async fn look(state: &DaemonState, id: Option<String>, log: usize) -> Result<Vec
                     progress: Some(serde_json::json!({
                         "wake": manager.wake,
                         "pace": manager.pace,
+                        "watches":{
+                            "rules": manager.watches.rules,
+                            "objectives": manager.watches.objectives,
+                        },
                         "look_at": manager.look_at,
                         "turns": manager.turns,
                         "read_through": mission.read_to,

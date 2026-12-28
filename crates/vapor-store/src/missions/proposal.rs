@@ -120,6 +120,10 @@ fn preview(conn: &SqliteConn, m: &MissionRecord, edit: &Edit) -> Result<String, 
     if let Some(change) = auto_stop {
         let next = change.apply(m.auto_stop);
         if next != m.auto_stop {
+            if next.is_some() {
+                let (_, plan) = saved_plan(conn, &m.id)?;
+                check_plan_stop(&plan, next)?;
+            }
             lines.push(format!(
                 "Auto-stop {} → {}",
                 stop(conn, m.auto_stop)?,

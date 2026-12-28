@@ -289,6 +289,14 @@ pub(super) fn manager(
     const DELIVERY: &str =
         "Vapor can't read this mission's delivery records. Vapor will keep trying.";
     let mut manager = Manager::decode(&found.manager)?;
+    // [missions.reads-only] An older release could move the mission without reading its plan.
+    if manager.plan.watches.is_some()
+        && manager.watches.approved_folder.as_deref() != Some(found.mission.folder.as_str())
+    {
+        return Err(
+            "This mission moved. Replace the plan from your terminal to approve the folder.",
+        );
+    }
     // If a settled archive needs attention again, the person reopened and
     // archived it between looks. The old close no longer covers its chat.
     if found.busy && !manager.busy(found.mission.status) {

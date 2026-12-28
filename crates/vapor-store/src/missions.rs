@@ -675,6 +675,34 @@ fn notice_key(mission: &str, key: &str) -> String {
     format!("mission/{mission}/notice/{key}")
 }
 
+fn saved_plan(conn: &SqliteConn, id: &str) -> Result<(serde_json::Value, Plan), String> {
+    let rows = conn.query_cached(
+        "SELECT CAST(manager AS BLOB) FROM missions WHERE id=?1",
+        &[id.into()],
+    )?;
+    let row = rows.first().ok_or("Unreadable mission plan.")?;
+    let saved: serde_json::Value =
+        serde_json::from_str(manager_text(row, 0)).map_err(|e| e.to_string())?;
+    let plan = saved
+        .as_object()
+        .ok_or("Unreadable mission plan.")?
+        .get("plan")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|e| e.to_string())?
+        .unwrap_or_default();
+    Ok((saved, plan))
+}
+
+// [missions.chat] Offer only stop policies that the approved plan permits.
+fn check_plan_stop(plan: &Plan, policy: Option<StopPolicy>) -> Result<(), String> {
+    if policy.is_some() && plan.watches.as_ref().is_some_and(|w| w.maintain) {
+        return Err("Choose a standing mission or automatic completion.".into());
+    }
+    Ok(())
+}
+
 fn check_stop_policy(policy: StopPolicy, now: Secs) -> Result<(), String> {
     if policy.max_checks == Some(0) {
         return Err("An auto-stop check limit must be at least 1.".into());
@@ -1122,6 +1150,13 @@ impl VaporStore {
     ) -> Result<(MissionRecord, bool), String> {
         if let Some(settings) = launch {
             settings.check(now)?;
+            check_plan_stop(&settings.plan, new.auto_stop)?;
+            if let Some(watches) = &settings.plan.watches
+                && new.by != Author::Person
+                && watches.sources.values().any(|source| source.person_only())
+            {
+                return Err("Set up these observations from your own terminal.".into());
+            }
             if schedule.is_some() {
                 return Err("Choose one schedule for a mission.".into());
             }
@@ -1190,7 +1225,10 @@ impl VaporStore {
                 let look = run_at.unwrap_or(first_check);
                 let check = settings.plan.report_at.into_iter()
                     .chain(new.auto_stop.and_then(|p| p.until)).fold(look, Secs::min);
-                let saved = serde_json::json!({"turns": settings.plan.turns(0),"plan":settings.plan,"look_at":look,"check_at":check});
+                let mut saved = serde_json::json!({"turns": settings.plan.turns(0),"plan":settings.plan,"look_at":look,"check_at":check});
+                if settings.plan.watches.is_some(){
+                    saved["watches"]=serde_json::json!({"approved_folder":new.folder});
+                }
                 conn.execute_cached(
                     "UPDATE missions SET manager=?2,check_at=?3,every_secs=?4,run_at=?5 WHERE id=?1",
                     &[id.as_str().into(), saved.to_string().into(), check.into(), or_null(every), or_null(run_at)],
@@ -1461,49 +1499,86 @@ impl VaporStore {
         // A retry reads the new revision. The log tells it which decisions
         // came after the manager started, even if someone undid an edit.
         let mut changes = Vec::new();
-        if edit.plan.is_some() || edit.schedule.is_some() || edit.limit.is_some() {
-            let rows = conn.query_cached(
-                "SELECT CAST(manager AS BLOB) FROM missions WHERE id=?1",
-                &[id.into()],
-            )?;
-            let mut saved: serde_json::Value =
-                serde_json::from_str(manager_text(&rows[0], 0)).map_err(|e| e.to_string())?;
+        let moved = folder != old.folder;
+        let scope_changed = moved || brief.is_some();
+        let mut plan_changed = false;
+        if edit.plan.is_some()
+            || edit.schedule.is_some()
+            || edit.limit.is_some()
+            || edit.auto_stop.is_some()
+            || scope_changed
+        {
+            let (mut saved, prior) = saved_plan(conn, id)?;
             let object = saved.as_object_mut().ok_or("Unreadable mission plan.")?;
-            let prior: Plan = object
-                .get("plan")
-                .cloned()
-                .map(serde_json::from_value)
-                .transpose()
-                .map_err(|e| e.to_string())?
-                .unwrap_or_default();
+            let needs_binding = prior.watches.is_some()
+                && object
+                    .get("watches")
+                    .and_then(|w| w["approved_folder"].as_str())
+                    != Some(old.folder.as_str());
+            if (moved || needs_binding) && prior.watches.is_some() && edit.plan.is_none() {
+                return Err(
+                    "When moving a watched mission, replace the plan for its new folder.".into(),
+                );
+            }
+            let next = edit.plan.as_ref().unwrap_or(&prior);
+            plan_changed = next != &prior || needs_binding;
+            let reset_watches = needs_binding
+                || next.watches != prior.watches
+                || scope_changed && (object.contains_key("watches") || next.watches.is_some());
+            check_plan_stop(next, auto_stop)?;
             if let Some(plan) = &edit.plan {
                 if by != Author::Person || session.is_some() {
                     return Err("Only the person can replace a mission plan.".into());
                 }
                 plan.check(now, every.is_some(), limit)?;
-                if plan != &prior {
-                    let turns = match object.get("turns") {
-                        Some(value) => vapor_proto::missions::TurnCount::read(value)
-                            .map_err(|e| e.to_string())?,
-                        None => 0,
-                    };
-                    object.insert("turns".into(), serde_json::json!(plan.turns(turns)));
+                if plan_changed {
                     object.insert("plan".into(), serde_json::json!(plan));
                     object.remove("pace");
                     object.remove("wake");
-                    object.remove("turn");
-                    object.remove("queued");
-                    object.remove("look_at");
-                    conn.execute_cached(
-                        "UPDATE missions SET manager=?2 WHERE id=?1",
-                        &[id.into(), saved.to_string().into()],
-                    )?;
                     changes.push("Replaced the mission plan.");
                 }
             } else if edit.schedule.is_some()
                 && (prior.judge && every.is_none() || prior.github_run.is_some() && every.is_some())
             {
                 return Err("Replace the mission plan before changing its wake source.".into());
+            }
+            // [missions.turn] Reset observations with their scope. Pacing and deadline
+            // changes alone must preserve pending waits and consumed signals.
+            if plan_changed || reset_watches {
+                object.remove("turn");
+                object.remove("queued");
+                object.remove("look_at");
+                if reset_watches {
+                    if prior.watches.is_some() {
+                        object.remove("wake");
+                    }
+                    object.remove("watches");
+                    let mut state = serde_json::json!({"ignore_through":old.last_line});
+                    if next.watches.is_some() {
+                        state["armed_at"] = now.into();
+                        state["approved_folder"] = folder.into();
+                    }
+                    object.insert("watches".into(), state);
+                }
+                let count = match object.get("turns") {
+                    Some(value) => {
+                        vapor_proto::missions::TurnCount::read(value).map_err(|e| e.to_string())?
+                    }
+                    None => 0,
+                };
+                let previous_watched = object
+                    .get("turns")
+                    .is_some_and(|t| t.get("watched").is_some());
+                let turns = if !reset_watches && previous_watched {
+                    vapor_proto::missions::TurnCount::Watched { watched: count }
+                } else {
+                    next.turns(count)
+                };
+                object.insert("turns".into(), serde_json::json!(turns));
+                conn.execute_cached(
+                    "UPDATE missions SET manager=?2 WHERE id=?1",
+                    &[id.into(), saved.to_string().into()],
+                )?;
             }
         }
         let previous = old
@@ -1577,7 +1652,7 @@ impl VaporStore {
         if let Some(brief) = brief {
             log(EntryKind::Brief, brief.clone())?;
         }
-        let reconsider = brief.is_some() || checks_changed || edit.plan.is_some();
+        let reconsider = scope_changed || checks_changed || plan_changed;
         let check_at = old.check_at.map(|at| {
             let at = if reconsider { now } else { at };
             let at = run_at.map_or(at, |run| at.min(run));
@@ -1836,12 +1911,18 @@ impl VaporStore {
 
     /// Moves the next check of an active mission that is still as the caller read it. Says
     /// whether it was. A step of the manager from before can't undo this.
-    pub fn check_mission(&self, id: &str, revision: u64, at: Secs) -> Result<bool, String> {
+    pub fn check_mission(
+        &self,
+        id: &str,
+        revision: u64,
+        at: Secs,
+        manager: &str,
+    ) -> Result<bool, String> {
         self.write_missions(|conn| {
             let changed = conn.execute_cached(
-                "UPDATE missions SET check_at=?3,revision=revision+1
+                "UPDATE missions SET check_at=?3,manager=?4,revision=revision+1
                  WHERE id=?1 AND revision=?2 AND status='active'",
-                &[id.into(), revision.into(), at.into()],
+                &[id.into(), revision.into(), at.into(), manager.into()],
             )?;
             Ok(changed > 0)
         })

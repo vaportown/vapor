@@ -17,22 +17,49 @@ fn measure_hot_path_budgets() {
         payload.extend_from_slice(line);
     }
 
-    // One warm-up parse, then the best of five on fresh screens: a single cold
-    // sample swung the metric below its floor on slower hosted runners.
-    let mut best_s = f64::INFINITY;
-    for round in 0..6 {
+    let expected =
+        ["[vapor] Claude Code streaming output chunk OK 0123456789abcdef"; 40].join("\n");
+    let parse = || {
         let mut screen = VtScreen::new(40, 120, 2000);
         let t0 = Instant::now();
         screen.feed(black_box(&payload));
         let elapsed_s = t0.elapsed().as_secs_f64().max(1e-6);
-        black_box(screen.tail_text(40));
-        if round > 0 {
-            best_s = best_s.min(elapsed_s);
-        }
-    }
-    let mb_per_sec = (payload.len() as f64 / (1024.0 * 1024.0)) / best_s;
+        assert_eq!(screen.scrollback_len(), 2000);
+        assert_eq!(screen.tail_text(40), expected);
+        (payload.len() as f64 / (1024.0 * 1024.0)) / elapsed_s
+    };
 
-    println!("PERF_METRIC vt_parse_mb_per_sec={mb_per_sec:.2}");
+    let samples = vt_samples(parse, measure_approvals_and_events);
+    eprintln!("VT parse MB/s (two before approvals and events, three after) {samples:.2?}");
+    let best = samples.into_iter().fold(0.0, f64::max);
+    println!("PERF_METRIC vt_parse_mb_per_sec={best:.2}");
+}
+
+// Keep one warmup and five fresh screens. Separate the measured parses so
+// one brief slowdown after compilation cannot affect every sample.
+fn vt_samples(mut parse: impl FnMut() -> f64, other_work: impl FnOnce()) -> [f64; 5] {
+    parse();
+    let first = parse();
+    let second = parse();
+    other_work();
+    [first, second, parse(), parse(), parse()]
+}
+
+#[test]
+fn five_vt_samples_span_the_other_work_and_exclude_warmup() {
+    let calls = std::cell::Cell::new(0);
+    let samples = vt_samples(
+        || {
+            calls.set(calls.get() + 1);
+            f64::from(calls.get())
+        },
+        || assert_eq!(calls.get(), 3),
+    );
+    assert_eq!(samples, [2., 3., 4., 5., 6.]);
+    assert_eq!(calls.get(), 6);
+}
+
+fn measure_approvals_and_events() {
     // The workspace suite runs this test unoptimized, where no figure is judged:
     // there a few appends check the path, and nothing is measured.
     if cfg!(debug_assertions) {

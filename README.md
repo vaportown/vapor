@@ -234,6 +234,14 @@ vapor mission create "Check the example tests. Fix failures in a branch. Report 
 
 Read the folder and schedule. Remove `--preview` to start. Every six hours the manager checks for a reason to assign work. At five days Vapor pauses new assignments and sends a progress report. For a timer that wakes your open session, use a monitor.
 
+To [wait for one GitHub Actions attempt](docs/missions.md#wait-for-one-result-and-keep-other-work-moving) and keep checking a file independently, name each source. Use the run ID and attempt number from your workflow.
+
+```sh
+vapor mission create "Review attempt 2 and check the examples when the guide changes." --wait 'build=github_run:owner/repo#42@2' --watch guide=file:README.md --for 5d --preview
+```
+
+The manager can cancel a wait, follow another attempt of the same run, or set a timeout. Inspect pending conditions and the evidence for each objective with `vapor mission show ID --json`.
+
 ### Watch a schedule or GitHub run across switches
 
 Client-side timers and loops stop when a session switches logins or clients at a usage limit. Register a workflow run or recurring check with [`vapor monitor`](docs/monitors.md) so `vapord` keeps watching across switches and restarts, then wakes whichever harness runs the session next.

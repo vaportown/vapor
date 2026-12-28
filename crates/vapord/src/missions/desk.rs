@@ -60,6 +60,11 @@ pub(super) enum Task {
     /// Read Field in a background task. A large worktree must not stall
     /// the scheduler when the screen needs a refresh.
     InspectChecks(String),
+    Sample {
+        mission: String,
+        revision: u64,
+        key: String,
+    },
     PollRun {
         mission: String,
         revision: u64,
@@ -80,6 +85,12 @@ pub(super) enum Task {
 /// What came of a task.
 #[derive(Debug)]
 pub(super) enum News {
+    Sampled {
+        mission: String,
+        revision: u64,
+        key: String,
+        samples: BTreeMap<String, vapor_core::contracts::Sample>,
+    },
     Observed {
         mission: String,
         revision: u64,
@@ -115,6 +126,7 @@ impl Task {
     pub(super) fn key(&self) -> String {
         match self {
             Self::PollRun { mission, .. } => format!("{mission}/github-run"),
+            Self::Sample { mission, .. } => format!("{mission}/observations"),
             Self::InspectChecks(mission) => format!("{mission}/checks"),
             Self::Clear(session) => format!("close/{session}"),
             Self::Tidy => "tidy".into(),
@@ -266,6 +278,13 @@ impl Desk {
                 self.tell_chat(&known, clock);
             }
             sessions.extend(known.seen.sessions.keys().cloned());
+            if !held && let Some(key) = known.view(clock).watch_due() {
+                tasks.push(Task::Sample {
+                    mission: mission.clone(),
+                    revision: known.managed.mission.revision,
+                    key,
+                });
+            }
             if let Some(run) = known.view(clock).poll_due() {
                 tasks.push(Task::PollRun {
                     mission: mission.clone(),
@@ -710,6 +729,78 @@ impl Desk {
 
     pub(super) fn carry_out(&self, task: &Task, clock: Clock) -> News {
         match task {
+            Task::Sample {
+                mission,
+                revision,
+                key,
+            } => {
+                let Ok(db) = self.db() else {
+                    return News::Again;
+                };
+                let Ok(Some(latest)) = db.managed_mission(mission) else {
+                    return News::Again;
+                };
+                if latest.mission.status != Status::Active || latest.mission.revision != *revision {
+                    return News::Nothing;
+                }
+                let Ok(manager) = Manager::decode(&latest.manager) else {
+                    return News::Nothing;
+                };
+                if manager.watches.approved_folder.as_deref()
+                    != Some(latest.mission.folder.as_str())
+                {
+                    return News::Nothing;
+                }
+                let (Some(watches), Some(rule)) =
+                    (manager.plan.watches.as_deref(), manager.watches.rule(key))
+                else {
+                    return News::Nothing;
+                };
+                let mut samples = BTreeMap::new();
+                // [missions.stop] A rule can have several remote inputs. Recheck
+                // scope and time before each read, and revision again at commit.
+                for name in rule.names() {
+                    let Some(source) = watches.resolve(name) else {
+                        return News::Nothing;
+                    };
+                    if matches!(
+                        source.kind,
+                        vapor_proto::watches::Kind::Capacity | vapor_proto::watches::Kind::Signal
+                    ) {
+                        continue;
+                    }
+                    let now = self.hands.now();
+                    if manager.blocks_assignments(now)
+                        || !manager.watches.accepts_sample(key, now)
+                        || super::unbound(&self.state, &latest.mission.folder).is_err()
+                        || latest
+                            .mission
+                            .auto_stop
+                            .and_then(|p| p.until)
+                            .is_some_and(|at| now >= at)
+                        || !db.mission_record(mission).is_ok_and(|m| {
+                            m.is_some_and(|m| m.status == Status::Active && m.revision == *revision)
+                        })
+                    {
+                        return News::Nothing;
+                    }
+                    let sample = super::observe::sample(
+                        &self.state,
+                        &db,
+                        &latest.mission,
+                        &source,
+                        manager.watches.cursor(key, name),
+                        now,
+                    );
+                    samples.insert(name.into(), sample);
+                }
+                News::Sampled {
+                    mission: mission.clone(),
+                    revision: *revision,
+                    key: key.clone(),
+                    samples,
+                }
+            }
             Task::PollRun {
                 mission,
                 revision,
@@ -1287,6 +1378,17 @@ impl Desk {
     pub(super) fn hear(&self, news: News, clock: Clock) {
         match news {
             News::Nothing | News::Again => {}
+            News::Sampled {
+                mission,
+                revision,
+                key,
+                samples,
+            } => {
+                self.changes(&mission, clock, false, |view| {
+                    super::unbound(&self.state, &view.mission.folder).ok()?;
+                    view.sampled(revision, &key, &samples)
+                });
+            }
             News::Observed {
                 mission,
                 revision,

@@ -68,6 +68,20 @@ pub type PollFuture<'a> = Pin<Box<dyn Future<Output = GithubRunObservation> + Se
 /// that runs no `gh` commands.
 pub trait MonitorPoller: Send + Sync {
     fn poll_github_run<'a>(&'a self, host: &'a str, repo: &'a str, run_id: u64) -> PollFuture<'a>;
+    /// A pinned attempt cannot fall back to the latest run.
+    fn poll_github_attempt<'a>(
+        &'a self,
+        _host: &'a str,
+        _repo: &'a str,
+        _run_id: u64,
+        _attempt: u32,
+    ) -> PollFuture<'a> {
+        Box::pin(async {
+            GithubRunObservation::Error(
+                "This reader cannot observe a numbered GitHub attempt.".into(),
+            )
+        })
+    }
 }
 
 /// In-memory coordination state for the session monitor supervisor.
@@ -125,14 +139,64 @@ fn gh_command(bin: &Path, host: &str, args: &[&str]) -> tokio::process::Command 
     command
 }
 
+/// [missions.turn] Other read-only GitHub observations use the monitor's
+/// executable, host, noninteractive environment, and bounded process group.
+pub(crate) async fn github_observation(endpoint: &str, deadline: Instant) -> Option<String> {
+    github_api("github.com", endpoint, deadline).await.ok()
+}
+
+async fn github_api(
+    host: &str,
+    endpoint: &str,
+    deadline: Instant,
+) -> Result<String, GithubRunObservation> {
+    let bin = find_gh().ok_or_else(|| {
+        GithubRunObservation::Error(
+            "the gh command is not installed where vapord can find it".into(),
+        )
+    })?;
+    let mut child = gh_command(&bin, host, &["api", endpoint])
+        .spawn()
+        .map_err(|err| {
+            GithubRunObservation::Error(format!("gh could not start: {}", err.kind()))
+        })?;
+    let out = collect_output(&mut child, "", deadline, "gh", Keep::Truncate(MAX_JSON + 1))
+        .await
+        .map_err(|error| {
+            GithubRunObservation::Error(match error {
+                Stopped::TimedOut(_) => format!("gh did not answer within {GH_SECS} seconds"),
+                Stopped::Failed(reason) => brief(&reason),
+            })
+        })?;
+    if !out.status.success() {
+        return Err(GithubRunObservation::Error(gh_failure(&out)));
+    }
+    if out.stdout.len() as u64 > MAX_JSON {
+        return Err(GithubRunObservation::Error(
+            "GitHub response exceeds the size limit.".into(),
+        ));
+    }
+    Ok(out.stdout)
+}
+
 /// Parses the JSON returned by `gh api repos/<owner>/<repo>/actions/runs/<id>`.
 pub(crate) fn parse_github_run_json(raw: &str) -> GithubRunObservation {
+    parse_run(raw, None)
+}
+
+fn parse_run(raw: &str, expected: Option<(u64, u32)>) -> GithubRunObservation {
     let value: Value = match serde_json::from_str(raw.trim()) {
         Ok(v) => v,
         Err(_) => {
             return GithubRunObservation::Error("gh printed run data that is not JSON".into());
         }
     };
+    if let Some((run, attempt)) = expected
+        && (value["id"].as_u64() != Some(run)
+            || value["run_attempt"].as_u64() != Some(u64::from(attempt)))
+    {
+        return GithubRunObservation::Error("GitHub returned a different run or attempt.".into());
+    }
     let Some(status) = value
         .get("status")
         .and_then(Value::as_str)
@@ -155,50 +219,42 @@ pub(crate) fn parse_github_run_json(raw: &str) -> GithubRunObservation {
 
 impl MonitorPoller for GhRunPoller {
     fn poll_github_run<'a>(&'a self, host: &'a str, repo: &'a str, run_id: u64) -> PollFuture<'a> {
-        let host = host.to_owned();
-        let repo = repo.to_owned();
-        Box::pin(async move {
-            if (!host.is_empty() && !vapor_core::forge::valid_forge_host(&host))
-                || !vapor_core::landing::valid_repo(&repo)
-                || run_id == 0
-            {
-                return GithubRunObservation::Error("stored GitHub run target is invalid".into());
-            }
-            let Some(bin) = find_gh() else {
-                return GithubRunObservation::Error(
-                    "the gh command is not installed where vapord can find it".into(),
-                );
-            };
-            let endpoint = format!("repos/{repo}/actions/runs/{run_id}");
-            let mut child = match gh_command(&bin, &host, &["api", &endpoint]).spawn() {
-                Ok(child) => child,
-                Err(err) => {
-                    return GithubRunObservation::Error(format!(
-                        "gh could not start: {}",
-                        err.kind()
-                    ));
-                }
-            };
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(GH_SECS);
-            let out = match collect_output(&mut child, "", deadline, "gh", Keep::Truncate(MAX_JSON))
-                .await
-            {
-                Ok(out) => out,
-                Err(Stopped::TimedOut(_)) => {
-                    return GithubRunObservation::Error(format!(
-                        "gh did not answer within {GH_SECS} seconds"
-                    ));
-                }
-                Err(Stopped::Failed(reason)) => {
-                    return GithubRunObservation::Error(brief(&reason));
-                }
-            };
-            if !out.status.success() {
-                return GithubRunObservation::Error(gh_failure(&out));
-            }
-            parse_github_run_json(&out.stdout)
-        })
+        poll_run(host, repo, run_id, None)
     }
+    fn poll_github_attempt<'a>(
+        &'a self,
+        host: &'a str,
+        repo: &'a str,
+        run_id: u64,
+        attempt: u32,
+    ) -> PollFuture<'a> {
+        poll_run(host, repo, run_id, Some(attempt))
+    }
+}
+
+fn poll_run<'a>(host: &'a str, repo: &'a str, run_id: u64, attempt: Option<u32>) -> PollFuture<'a> {
+    Box::pin(async move {
+        if (!host.is_empty() && !vapor_core::forge::valid_forge_host(host))
+            || !vapor_core::landing::valid_repo(repo)
+            || run_id == 0
+            || attempt == Some(0)
+        {
+            return GithubRunObservation::Error("stored GitHub run target is invalid".into());
+        }
+        let mut endpoint = format!("repos/{repo}/actions/runs/{run_id}");
+        if let Some(attempt) = attempt {
+            endpoint.push_str(&format!("/attempts/{attempt}"));
+        }
+        let deadline = Instant::now() + Duration::from_secs(GH_SECS);
+        let raw = match github_api(host, &endpoint, deadline).await {
+            Ok(raw) => raw,
+            Err(error) => return error,
+        };
+        match attempt {
+            Some(attempt) => parse_run(&raw, Some((run_id, attempt))),
+            None => parse_github_run_json(&raw),
+        }
+    })
 }
 
 /// One wall-clock sample per tick. Include time spent waiting for a poll slot,
@@ -419,8 +475,18 @@ impl DaemonState {
             }
             MonitorTarget::GithubRun {
                 host, repo, run_id, ..
+            }
+            | MonitorTarget::GithubAttempt {
+                host, repo, run_id, ..
             } => {
-                let obs = poller.poll_github_run(host, repo, *run_id).await;
+                let obs = match mon.target.attempt() {
+                    Some(attempt) => {
+                        poller
+                            .poll_github_attempt(host, repo, *run_id, attempt)
+                            .await
+                    }
+                    None => poller.poll_github_run(host, repo, *run_id).await,
+                };
                 let step_now = clock.now();
                 // Re-resolve live task in case the session switched harnesses while polling.
                 if let Some((latest_rec, latest_wrap)) = self.resolve_live_session(&mon.session_id)
@@ -590,7 +656,7 @@ async fn create_monitor(
         let now = DaemonState::now_secs();
         let next_check = match validated.target {
             MonitorTarget::Timer => now.saturating_add(validated.interval_secs),
-            MonitorTarget::GithubRun { .. } => now,
+            MonitorTarget::GithubRun { .. } | MonitorTarget::GithubAttempt{..} => now,
         };
         let record = MonitorRecord {
             id: next_monitor_id(now),
@@ -1097,6 +1163,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_pinned_monitor_does_not_poll_the_latest_run() {
+        struct Pinned;
+        impl MonitorPoller for Pinned {
+            fn poll_github_run<'a>(&'a self, _: &'a str, _: &'a str, _: u64) -> PollFuture<'a> {
+                panic!("attempt lost")
+            }
+            fn poll_github_attempt<'a>(
+                &'a self,
+                host: &'a str,
+                repo: &'a str,
+                id: u64,
+                attempt: u32,
+            ) -> PollFuture<'a> {
+                assert_eq!((host, repo, id, attempt), ("", "example/project", 42, 2));
+                Box::pin(async {
+                    GithubRunObservation::Poll {
+                        status: "completed".into(),
+                        conclusion: Some("failure".into()),
+                    }
+                })
+            }
+        }
+        let state = DaemonState::new(Default::default(), None, None);
+        state.set_local_token("person-token".into());
+        let token = setup_session(&state, "vapor-a", "claude:a", ProviderKind::Claude).await;
+        state.set_monitor_poller(Arc::new(Pinned));
+        let router = crate::http::router(state.clone());
+        let create=serde_json::json!({
+            "target":{"kind":"github_attempt","repo":"Example/Project","run_id":42,"attempt":2,"url":""},
+            "interval_secs":60,
+        }).to_string();
+        let (status, body) = call(&router, post_json("/v1/monitors", &create, &token)).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let mon: MonitorRecord = serde_json::from_str(&body).unwrap();
+        assert!(
+            matches!(&mon.target, MonitorTarget::GithubAttempt{url,..} if url.ends_with("/runs/42/attempts/2"))
+        );
+        let at = mon.next_check_at_secs.unwrap();
+        assert_eq!(state.run_monitor_tick(at).await.unwrap(), 1);
+        let message = state
+            .claim_session_message("vapor-a", SessionDeliveryState::IdlePrompt, true)
+            .unwrap()
+            .unwrap();
+        assert!(
+            message
+                .text
+                .contains("#42 attempt 2 in example/project completed (failure)")
+        );
+        assert_eq!(state.run_monitor_tick(at + 60).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
     async fn github_run_monitor_wakes_new_harness_only_on_completion_and_enforces_isolation() {
         let state = DaemonState::new(Default::default(), None, None);
         state.set_local_token("person-token".into());
@@ -1367,6 +1485,28 @@ mod tests {
 
         let due = loaded.next_check_at_secs.unwrap();
         assert_eq!(restarted.run_monitor_tick(due).await.unwrap(), 0);
+    }
+
+    #[test]
+    fn a_github_attempt_must_identify_the_requested_run_and_attempt() {
+        let raw = r#"{"id":77,"run_attempt":2,"status":"completed","conclusion":"failure"}"#;
+        assert!(matches!(
+            parse_run(raw, Some((77, 2))),
+            GithubRunObservation::Poll { .. }
+        ));
+        for requested in [(78, 2), (77, 3)] {
+            assert!(matches!(
+                parse_run(raw, Some(requested)),
+                GithubRunObservation::Error(_)
+            ));
+        }
+        assert!(matches!(
+            parse_run(
+                r#"{"id":77,"status":"completed","conclusion":"success"}"#,
+                Some((77, 2))
+            ),
+            GithubRunObservation::Error(_)
+        ));
     }
 
     #[test]

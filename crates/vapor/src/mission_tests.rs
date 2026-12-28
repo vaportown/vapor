@@ -842,3 +842,153 @@ fn preview_calls_out_early_stops_and_dependencies_without_running_them() {
     assert!(watch.contains("gh api repos/example/project/actions/runs/42"));
     assert!(!watch.contains("worker folder"));
 }
+
+// [missions.start-once]
+#[test]
+fn preview_compares_a_retry_signal_and_regular_checks_in_one_mission() {
+    let args = [
+        "create",
+        "Keep the upload tests passing.",
+        "--wait",
+        "build=github_run:sample/api#42@2",
+        "--watch",
+        "publish=signal",
+        "--watch",
+        "files=directory:inputs",
+        "--every",
+        "6h",
+        "--for",
+        "5d",
+        "--preview",
+    ];
+    let Plan::Preview(s) = plan(&args, "").unwrap() else {
+        panic!()
+    };
+    let json: serde_json::Value = serde_json::from_str(&s).unwrap();
+    let observations = &json["launch"]["plan"]["watches"];
+    assert!(s.contains("gh api repos/sample/api/actions/runs/42/attempts/2"));
+    assert_eq!(observations["wait"][0]["key"], "build");
+    assert_eq!(observations["watch"].as_array().unwrap().len(), 2);
+    assert_eq!(observations["sources"]["files"]["test"], "changed");
+    assert_eq!(
+        observations["sources"]["build"]["target"],
+        "sample/api#42@2"
+    );
+    assert_eq!(json["launch"]["plan"]["report_at"], NOW + 5 * 86400);
+    assert!(plan(&["create", "Build", "--watch", "a=file:../outside"], "").is_err());
+    assert!(
+        plan(
+            &[
+                "create",
+                "Build",
+                "--wait",
+                "a=signal",
+                "--watch",
+                "a=capacity"
+            ],
+            ""
+        )
+        .is_err()
+    );
+    assert!(plan(&["create", "Build", "--maintain", "--until-done"], "").is_err());
+    assert!(
+        plan(
+            &["create", "Build", "--watches", "-"],
+            r#"{"wait":[{"key":"a","any":["bad"]}]}"#
+        )
+        .is_err()
+    );
+    assert!(
+        plan(
+            &["create", "Build", "--watches", "-"],
+            r#"{"sources":{"a":{"kind":"command","target":"script"}}}"#
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn a_wait_preserves_the_mission_and_all_of_its_conditions() {
+    use vapor_proto::missions::Act;
+    let Request::Arrange {
+        mission,
+        action: Act::Wait { rule },
+    } = request(&[
+        "wait",
+        "verify",
+        "--mission",
+        "m-42",
+        "--any",
+        "build@2,publish",
+        "--all",
+        "room",
+        "--after",
+        "30m",
+        "--debounce",
+        "2m",
+    ])
+    else {
+        panic!()
+    };
+    assert_eq!(mission.as_deref(), Some("m-42"));
+    assert_eq!(rule.key, "verify");
+    assert_eq!(rule.any, ["build@2", "publish"]);
+    assert_eq!(rule.all, ["room"]);
+    assert_eq!((rule.after_secs, rule.debounce_secs), (1800, 120));
+    assert!(plan(&["cancel", "verify", "--any", "build"], "").is_err());
+    assert!(plan(&["signal", "build"], "").is_err());
+    assert!(plan(&["watch", "build", "--after", "0m"], "").is_err());
+}
+
+// [missions.reads-only] Preview verifies but never executes a script.
+#[test]
+fn only_the_reviewed_script_can_pass_preview() {
+    use sha2::{Digest, Sha256};
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("read.sh");
+    let text = "printf ok > ran";
+    std::fs::write(&path, text).unwrap();
+    let digest = format!("{:x}", Sha256::digest(text));
+    let settings=serde_json::json!({"sources":{"probe":{"kind":"command","target":"read.sh","sha256":digest}}}).to_string();
+    let args = [
+        "create",
+        "Read a sample.",
+        "--folder",
+        root.path().to_str().unwrap(),
+        "--watches",
+        "-",
+        "--source",
+        "capacity=capacity",
+        "--preview",
+    ];
+    let Plan::Preview(plan_text) = plan(&args, &settings).unwrap() else {
+        panic!()
+    };
+    let json: serde_json::Value = serde_json::from_str(&plan_text).unwrap();
+    let watches = &json["launch"]["plan"]["watches"];
+    assert_eq!(watches["sources"]["capacity"]["kind"], "capacity");
+    assert_eq!(watches["watch"], serde_json::json!([]));
+    assert!(!root.path().join("ran").exists());
+    std::fs::write(&path, "echo updated").unwrap();
+    assert!(plan(&args, &settings).unwrap_err().contains("SHA-256"));
+}
+
+#[test]
+fn maintaining_a_service_precludes_all_automatic_completion_bounds() {
+    for flags in [&["--until", "1d"], &["--max-checks", "2"]] {
+        assert!(
+            plan(
+                &[
+                    "create",
+                    "Maintain",
+                    "--maintain",
+                    flags[0],
+                    flags[1],
+                    "--preview"
+                ],
+                ""
+            )
+            .is_err()
+        );
+    }
+}
