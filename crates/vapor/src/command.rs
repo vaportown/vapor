@@ -5481,6 +5481,9 @@ mod tests {
         assert!(guide.contains("`vapor work`") && guide.contains("vapor work show"));
         assert!(guide.contains("vapor ask \"<question>\""));
         assert!(guide.contains("vapor msg send"));
+        assert!(guide.contains("vapor --version"));
+        assert!(guide.contains("https://github.com/vaportown/vapor/blob/main/CHANGELOG.md"));
+        assert!(guide.contains("vapor bug --json"));
         assert!(!guide.contains("Forum") && !guide.contains("vapor files"));
         assert!(guide.contains("--no-primer"));
         assert!(!guide.contains('\u{2014}'), "no em dashes");

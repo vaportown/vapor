@@ -1587,14 +1587,29 @@ impl StatusTracker {
     /// The event to send now, if the status changed. `answering` is true while the
     /// wrapper is itself answering what is on screen.
     pub fn poll(&mut self, now: Instant, now_secs: u64, answering: bool) -> Option<PoolEvent> {
+        self.poll_with_network(now, now_secs, answering, false)
+    }
+
+    pub(crate) fn poll_with_network(
+        &mut self,
+        now: Instant,
+        now_secs: u64,
+        answering: bool,
+        checking_route: bool,
+    ) -> Option<PoolEvent> {
         let switching = self.switching.then(Status::switching);
         let notice = self.notice.as_ref().filter(|_| self.is_idle());
         let question = self.working_question.as_ref().filter(|_| self.is_working());
+        // Shepherd sees a pending retry. The client itself is idle and can
+        // accept input, including a message that cancels this retry.
+        let network =
+            (checking_route && self.is_idle()).then(|| Status::working().waiting_for_network());
         let desired = switching
             .as_ref()
             .or(self.hold.as_ref())
             .or(notice)
             .or(question)
+            .or(network.as_ref())
             .or(self.base.as_ref());
         if desired != self.desired.as_ref() {
             self.desired = desired.cloned();
@@ -1678,6 +1693,11 @@ const TYPED_SLACK_MS: u64 = 5;
 pub(crate) enum FailureRead {
     Pending,
     Ready(Option<TurnFailure>),
+    /// The same eligible lookup remained under supervision through the outage.
+    Reconnected {
+        failure: TurnFailure,
+        eligible_ms: u64,
+    },
 }
 
 /// What the session loop saw at one instant.
@@ -1701,6 +1721,8 @@ pub struct Observed {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContinueAction {
     Nothing,
+    /// Verify connectivity for this failure without charging an attempt.
+    CheckNetwork(String),
     /// Write these bytes to the client.
     Type(Vec<u8>),
     /// Retrying stopped; tell the person, with this summary of the last failure.
@@ -1946,6 +1968,10 @@ impl Continuation {
                 FailureRead::Ready(Some(latest))
                     if latest.id == *expected
                         && latest.kind == vapor_providers::interrupted::FailureKind::Transient => {}
+                FailureRead::Reconnected { failure, .. }
+                    if failure.id == *expected
+                        && failure.kind
+                            == vapor_providers::interrupted::FailureKind::CodexRouting => {}
                 _ => {
                     self.withheld();
                     return ContinueAction::Nothing;
@@ -1976,8 +2002,23 @@ impl Continuation {
         }
         // Always a fresh read. An unfinished probe keeps the original
         // deadline and failure identity, and wakes this loop on completion.
-        let FailureRead::Ready(read) = read_failure() else {
-            return ContinueAction::Nothing;
+        let (read, policy_ms) = match read_failure() {
+            FailureRead::Pending => return ContinueAction::Nothing,
+            FailureRead::Ready(read) => (read, now_ms),
+            // Freeze the age of an already eligible retry, not the time of
+            // the failure, the last keystroke, or an actual attempt.
+            FailureRead::Reconnected {
+                mut failure,
+                eligible_ms,
+            } => {
+                if eligible_ms > now_ms
+                    || failure.kind != vapor_providers::interrupted::FailureKind::CodexRouting
+                {
+                    return ContinueAction::Nothing;
+                }
+                failure.kind = vapor_providers::interrupted::FailureKind::Transient;
+                (Some(failure), eligible_ms)
+            }
         };
         self.next_read = Some(now + self.pace.idle_recheck);
         let waited_for = self.waiting.take().map(|(id, _)| id);
@@ -1989,12 +2030,13 @@ impl Continuation {
             self.client_started_ms,
             &self.attempts_ms,
             last_typed_ms,
-            now_ms,
+            policy_ms,
         ) {
             ContinuationDecision::WaitUntil(due_ms) => {
                 self.waiting = Some((failure.id, due_ms));
                 ContinueAction::Nothing
             }
+            ContinuationDecision::CheckNetwork => ContinueAction::CheckNetwork(failure.id),
             ContinuationDecision::Continue => {
                 if waited_for.is_some_and(|id| id != failure.id) {
                     // A different failure than the one waited for: give it its own look.
@@ -4323,6 +4365,58 @@ mod tests {
             ContinueAction::Type(CONTINUE_PROMPT.as_bytes().to_vec())
         );
         (c, typed_at, typed_ms)
+    }
+
+    // [sessions.by-hand] Age a failure past the retry window while the
+    // same wrapper waits offline. A fresh reader cannot start that wait.
+    #[test]
+    fn only_an_outstanding_lookup_survives_an_overnight_outage() {
+        let start = Instant::now();
+        let mut lookup = failure("lookup", STARTED_MS + 1000, 1);
+        lookup.kind = FailureKind::CodexRouting;
+        let eligible_ms = STARTED_MS + 30_000;
+        let morning = eligible_ms + 8 * 3_600_000;
+        for (supervised, typed, expect) in [
+            (false, false, false),
+            (true, true, false),
+            (true, false, true),
+        ] {
+            let mut c = Continuation::new(true, STARTED_MS);
+            c.turn_seen = true;
+            c.idle_since = Some(start);
+            let modes = TermModes::default();
+            let mut seen = Observed {
+                now: start + IDLE_SETTLE,
+                now_ms: eligible_ms,
+                at_empty_prompt: true,
+                working: false,
+                last_typed_ms: Some(STARTED_MS),
+                clear_to_submit: true,
+            };
+            if supervised {
+                let check = c.tick(seen, &modes, &mut || Some(lookup.clone()));
+                assert_eq!(check, ContinueAction::CheckNetwork(lookup.id.clone()));
+                assert!(c.attempts_ms.is_empty());
+                c.transcript_changed();
+            }
+            seen.now_ms = morning;
+            if typed {
+                seen.last_typed_ms = Some(morning - 1000);
+            }
+            let mut read = || {
+                if supervised {
+                    FailureRead::Reconnected {
+                        failure: lookup.clone(),
+                        eligible_ms,
+                    }
+                } else {
+                    FailureRead::Ready(Some(lookup.clone()))
+                }
+            };
+            let action = c.tick_in_editor(seen, &modes, &mut read, |_| false);
+            assert_eq!(matches!(action, ContinueAction::Type(_)), expect);
+            assert_eq!(c.attempts_ms.len(), usize::from(expect));
+        }
     }
 
     #[test]

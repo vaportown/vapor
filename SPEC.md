@@ -23,7 +23,7 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 
 - Unless you turn them off, Vapor claims free usage resets, approves routine permissions, continues incomplete turns, switches logins at usage limits, runs Vapor Shepherd, and summarizes sessions. An update keeps what you turned off. `[settings.on]`
 - Under the prompt, the first run shows one step at a time, such as getting Rex or adding a login. Then a list shows Model quality, these six choices, and optional Muse Glimmer hints. Enter keeps them, and Vapor neither writes summaries nor starts Shepherd before that. In Settings, Review setup lets you revisit these choices. Keeping the list again saves only your edits. `[settings.first-run]`
-- Vapor saves a change on the screen or with `vapor settings` and applies it at once, including in open sessions. With “Continue incomplete turns” off, Vapor types nothing on its own to continue a session you started. `[settings.now]`
+- Vapor saves a change on the screen or with `vapor settings` and applies it at once, including in open sessions. With “Continue incomplete turns” off, Vapor types nothing on its own to continue a session you started. With it on, a Codex subscription session that ended a turn with “workspace routing discovery failed” waits for two successful connections to the service. Vapor skips Esc and continues only if the same turn needs a reply and the prompt is empty. `[settings.now]`
 
 ## Prompt
 

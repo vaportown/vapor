@@ -1042,6 +1042,73 @@ fn codex_failures_that_asking_again_can_get_past() {
     );
 }
 
+// [sessions.by-hand] The editor can be idle for hours after the connection drops.
+#[test]
+fn codex_workspace_routing_failure_requires_an_unanswered_completion() {
+    let error = json!({"message":"workspace routing discovery failed","codex_error_info":"other"});
+    let completion = |error: Value| {
+        codex(
+            5_000,
+            json!({"type":"task_complete","turn_id":"t1",
+            "last_agent_message":null,"error":error}),
+        )
+    };
+    let end = completion(error.clone());
+    let tail = lines(&[started(9_000), end.clone()]);
+    let failure = codex_turn_failure(&tail).expect("retry the failed workspace lookup");
+    assert_eq!(failure.kind, FailureKind::CodexRouting);
+    assert_eq!(failure.at_ms, NOW_MS - 5_000);
+    assert_eq!(failure.recent, 1);
+    assert!(failure.summary.contains("routing"));
+    assert!(!failure.kind.can_move());
+    let policy = ContinuationPolicy::default();
+    let due = failure.at_ms + policy.first_wait_ms;
+    assert_eq!(
+        policy.decide(&failure, 0, &[], None, NOW_MS),
+        WaitUntil(due)
+    );
+    assert_eq!(
+        policy.decide(&failure, 0, &[], None, due),
+        ContinuationDecision::CheckNetwork
+    );
+    for decision in [
+        policy.decide(&failure, 0, &[], Some(failure.at_ms), due),
+        policy.decide(&failure, failure.at_ms, &[], None, due),
+        policy.decide(&failure, 0, &[due], None, due),
+        policy.decide(&failure, 0, &[], None, due + policy.window_ms),
+    ] {
+        assert!(matches!(decision, LeaveToPerson(_)));
+    }
+    assert_eq!(codex_turn_failure(tail.trim_end()), None);
+    for later in [
+        started(0),
+        codex(0, json!({"type":"turn_aborted","turn_id":"t1"})),
+        codex(0, json!({"type":"user_message","message":"stop"})),
+        codex(
+            0,
+            json!({"type":"task_complete","last_agent_message":"done"}),
+        ),
+    ] {
+        assert_eq!(codex_turn_failure(&lines(&[end.clone(), later])), None);
+    }
+    for event in ["error", "stream_error", "agent_message", "exec_command_end"] {
+        let mut quoted = error.clone();
+        quoted["type"] = json!(event);
+        assert_eq!(codex_turn_failure(&lines(&[codex(0, quoted)])), None);
+    }
+    let mut replied = end;
+    replied["payload"]["last_agent_message"] = json!("done");
+    assert_eq!(codex_turn_failure(&lines(&[replied])), None);
+    for other in [
+        json!({"message":"workspace routing discovery failed: access denied","codex_error_info":"other"}),
+        json!({"message":"workspace routing discovery failed","codex_error_info":"bad_request"}),
+        json!({"message":"workspace routing discovery failed"}),
+        json!({"message":"another error","codex_error_info":"other"}),
+    ] {
+        assert_eq!(codex_turn_failure(&lines(&[completion(other)])), None);
+    }
+}
+
 // [limit.switch] Codex 0.179 retries brief refusals itself before ending the turn.
 #[test]
 fn codex_spend_limits_and_short_refusals_are_told_apart() {
@@ -3437,7 +3504,7 @@ fn check(failure: Option<TurnFailure>, now_ms: u64) {
     };
     well_formed(&failure);
     let decision = ContinuationPolicy::default().decide(&failure, 0, &[], None, now_ms);
-    if failure.kind != FailureKind::Transient {
+    if !failure.kind.is_transient() {
         assert!(matches!(decision, LeaveToPerson(_)));
     }
 }
@@ -3472,6 +3539,14 @@ proptest! {
         // The screen notice predates every generated exit. A command
         // already finished when the notice appears cannot supersede it.
         prop_assert_eq!(codex_limit_still_current(&tail, NOW_MS - 2_101, None), expected);
+
+        rows[0]["payload"]["error"] = json!({"message":"workspace routing discovery failed","codex_error_info":"other"});
+        let mut routing = lines(&rows);
+        if !complete {
+            routing.pop();
+        }
+        prop_assert_eq!(codex_turn_failure(&routing).is_some(), expected);
+        prop_assert!(!codex_limit_still_current(&routing, NOW_MS - 2_101, None));
     }
 
     #[test]
@@ -3587,7 +3662,19 @@ proptest! {
         }
         let at_ms = failure.at_ms;
         let policy = ContinuationPolicy::default();
-        match policy.decide(&failure, started, &attempts, typed, now_ms) {
+        let decision = policy.decide(&failure, started, &attempts, typed, now_ms);
+        if !limit {
+            let mut lookup = failure.clone();
+            lookup.kind = FailureKind::CodexRouting;
+            let expected = if decision == Continue {
+                ContinuationDecision::CheckNetwork
+            } else {
+                decision
+            };
+            prop_assert_eq!(policy.decide(&lookup, started, &attempts, typed, now_ms), expected);
+        }
+        match decision {
+            ContinuationDecision::CheckNetwork => prop_assert!(false, "unexpected connection check"),
             Continue => {
                 prop_assert!(!limit && at_ms > started && at_ms <= now_ms);
                 prop_assert!(now_ms - at_ms >= FIRST_WAIT_MS && now_ms - at_ms < WINDOW_MS);
