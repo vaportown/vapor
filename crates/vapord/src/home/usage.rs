@@ -6,6 +6,7 @@
 mod acts;
 mod files;
 pub(crate) mod items;
+pub(crate) mod plans;
 mod rows;
 
 pub(crate) use acts::{act, add};
@@ -42,6 +43,7 @@ const LOOK: Secs = 7 * 24 * 3_600;
 /// What the daemon remembers about usage from one read to the next.
 #[derive(Debug, Default)]
 pub(crate) struct Notes {
+    pub(crate) plans: plans::Plans,
     same_client: AtomicBool,
     pub(crate) settings: crate::settings::Notes,
     /// Only writers wait here. A lease reads the reserve while holding the ledger.
@@ -258,6 +260,7 @@ fn display(
             .collect();
         let switches = crate::settings::is_on(state, Setting::SwitchLogins);
         Facts {
+            plans: notes.plans.snapshot(now),
             trouble: state.login_trouble(&rows),
             rows,
             cooldowns,
@@ -280,7 +283,8 @@ fn display(
             let db = state.vapor_store().map_err(|e| e.to_string());
             let history = db.and_then(|db| db.usage_readings(now.saturating_sub(LOOK), now));
             let mut usage = facts.read(&history.unwrap_or_default(), now);
-            keep_times(last.as_ref().map(|last| &last.usage), &mut usage, now);
+            let prior = last.as_ref().filter(|last| last.facts.plans == facts.plans);
+            keep_times(prior.map(|last| &last.usage), &mut usage, now);
             // Ten minutes are hardly a pixel of a curve, and a screen draws and sends each new
             // one. So the ones before stay that long while only the readings change.
             let same = |last: &Shown| {

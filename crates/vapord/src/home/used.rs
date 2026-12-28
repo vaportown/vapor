@@ -38,7 +38,7 @@ const PART: u64 = 4 << 20;
 const COUNT_USED_BATCH: usize = 200;
 /// A client may write its last lines after its mission was archived.
 const QUIET: Duration = Duration::from_secs(60);
-/// A session that nothing happened in for so long has no new file.
+/// Look less often for the files of sessions that have been quiet this long.
 const SEARCH: Secs = 600;
 const DAY: Secs = 86_400;
 /// So many looks in a row that came to nothing are no moment's trouble.
@@ -187,9 +187,14 @@ pub(crate) fn add_turn(
         tokens,
     };
     let answers: Vec<_> = match used {
+        // A login that refused the turn at its limit reports an empty list.
+        // No model ran. A missing receipt for a turn that ran is unknown.
         Some(used) => {
             let each = used.iter();
-            let each = each.map(|(model, tokens)| answer(model, Some(numbers(tokens))));
+            let each = each.map(|(model, tokens)| {
+                let known = *tokens != used::Tokens::default();
+                answer(model, known.then(|| numbers(tokens)))
+            });
             each.collect()
         }
         None => vec![answer("", None)],
@@ -275,10 +280,17 @@ struct Books {
 /// answer away from the accounting for a mission.
 #[derive(Default)]
 struct Sources {
-    /// The conversations whose file is found, and when a session last changed whose isn't.
+    /// For missing files, remember the session's last change and the last search.
     found: HashSet<(String, AccountId)>,
-    missing: HashMap<(String, AccountId), Secs>,
+    missing: HashMap<(String, AccountId), (Secs, Secs)>,
     helpers: Helpers,
+}
+
+/// Only a quiet scan can finish counting an archived mission.
+enum Scan {
+    Quiet,
+    Active,
+    Partial,
 }
 
 impl Books {
@@ -394,10 +406,12 @@ impl Books {
         let mut partly = HashSet::new();
         let open = |m: &&Counted| !m.settled;
         for mission in missions.iter().filter(open) {
-            if let Err(e) = self.sessions(db, mission, began, at) {
-                why = Some(e);
-                partly.insert(&mission.id);
+            match self.sessions(db, mission, began, at) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(e) => why = Some(e),
             }
+            partly.insert(&mission.id);
         }
         let files = missions
             .iter()
@@ -412,9 +426,12 @@ impl Books {
                 .missions
                 .count(db, Some(&mission.id), files, at, &mut left)
             {
-                Ok(true) if mission.archived => {
+                Ok(Scan::Quiet) if mission.archived && !partly.contains(&mission.id) => {
                     db.settle_used(&mission.id, mission.revision)?;
                     self.files.remove(&mission.id);
+                }
+                Ok(Scan::Partial) => {
+                    partly.insert(&mission.id);
                 }
                 Ok(_) => {}
                 Err(e) => {
@@ -452,14 +469,14 @@ impl Books {
         }
     }
 
-    /// Finds the files of a mission's sessions.
+    /// Finds the files of a mission's sessions. A missing file can arrive later.
     fn sessions(
         &mut self,
         db: &VaporStore,
         mission: &Counted,
         began: Secs,
         at: &At<'_>,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         if !self.files.contains_key(&mission.id) {
             let files = db.used_files(&mission.id)?.into_iter().filter_map(|file| {
                 Some(Followed {
@@ -484,6 +501,7 @@ impl Books {
             // Nobody wrote down which conversations it had before that, or its manager's turns.
             gaps.push(unknown("vapor", &mission.id, began));
         }
+        let mut complete = true;
         for task in db.mission_sessions(&mission.id)? {
             if super::sessions::client(&task) == Client::OpenCode {
                 // Vapor reads no numbers from it, so the days on which it worked are unknown.
@@ -493,24 +511,24 @@ impl Books {
                 continue;
             }
             let files = self.files.entry(mission.id.clone()).or_default();
-            self.missions.watch(&task, at, files);
+            complete &= self.missions.watch(&task, at, files);
         }
-        if gaps.is_empty() {
-            return Ok(());
+        if !gaps.is_empty() {
+            db.count_used(&mission.id, None, &gaps, at.now)?;
         }
-        db.count_used(&mission.id, None, &gaps, at.now)
+        Ok(complete)
     }
 }
 
 impl Sources {
-    fn watch(&mut self, task: &TaskRecord, at: &At<'_>, files: &mut Vec<Followed>) {
+    fn watch(&mut self, task: &TaskRecord, at: &At<'_>, files: &mut Vec<Followed>) -> bool {
+        let mut complete = true;
         let now = task.facets.get(NATIVE_SESSION_FACET);
         let earlier = task.facets.get(EARLIER).and_then(|all| all.as_array());
         for its in now.into_iter().chain(earlier.into_iter().flatten()) {
-            if let Some((path, writer, id)) = self.conversation(task, its, at) {
-                Self::follow(files, path, Reader::new(writer, &id), task.created_at_secs);
-            }
+            complete &= self.conversation(task, its, at, files);
         }
+        complete
     }
 
     /// The file of one of a session's conversations, once for each login that has it.
@@ -519,34 +537,47 @@ impl Sources {
         task: &TaskRecord,
         its: &serde_json::Value,
         at: &At<'_>,
-    ) -> Option<(PathBuf, Writer, String)> {
-        let id = its["id"].as_str()?;
+        files: &mut Vec<Followed>,
+    ) -> bool {
+        let Some(id) = its["id"].as_str() else {
+            return false;
+        };
         let login = its["account_id"].as_str().map(|id| AccountId(id.into()));
-        let key = (id.to_owned(), login.or_else(|| task.account_id.clone())?);
-        if key.1.0 == super::models::OPENCODE {
-            return None;
+        let Some(account) = login.or_else(|| task.account_id.clone()) else {
+            return false;
+        };
+        let key = (id.to_owned(), account);
+        if key.1.0 == super::models::OPENCODE || self.found.contains(&key) {
+            return true;
         }
         let changed = task.updated_at_secs;
-        let silent = at.now > changed + SEARCH && self.missing.get(&key) == Some(&changed);
-        if silent || self.found.contains(&key) {
-            return None;
+        if at.now.saturating_sub(changed) > SEARCH
+            && let Some(&(before, searched)) = self.missing.get(&key)
+            && before == changed
+            && searched <= at.now
+            && at.now - searched < SEARCH
+        {
+            return false;
         }
         let login = at.logins.iter().find(|login| login.id == key.1);
         // Older records don't name the client.
         let client = its["provider"].as_str().unwrap_or(task.provider.as_str());
         let login = login.filter(|login| login.provider.as_str() == client);
-        let Some(path) = login.and_then(|login| transcript(login, at.home, &task.cwd, id)) else {
-            self.missing.insert(key, changed);
-            return None;
+        let Some((provider, path)) = login
+            .and_then(|login| Some((login.provider, transcript(login, at.home, &task.cwd, id)?)))
+        else {
+            self.missing.insert(key, (changed, at.now));
+            return false;
         };
-        let writer = match login?.provider {
+        let writer = match provider {
             ProviderKind::Claude => Writer::Claude,
             ProviderKind::Codex => Writer::Codex,
             ProviderKind::Antigravity => Writer::Antigravity,
         };
         self.missing.remove(&key);
         self.found.insert(key);
-        Some((path, writer, id.to_owned()))
+        Self::follow(files, path, Reader::new(writer, id), task.created_at_secs);
+        true
     }
 
     fn follow(files: &mut Vec<Followed>, path: PathBuf, reader: Reader, since: Secs) {
@@ -577,8 +608,8 @@ impl Sources {
         }
     }
 
-    /// Reads what is new in a mission's files. Says whether that was all, and nobody writes
-    /// any more.
+    /// Keep counting other files if one disappears. Retry the missing file from
+    /// its saved cursor so its return can restore the exact total.
     fn count(
         &mut self,
         db: &VaporStore,
@@ -586,9 +617,10 @@ impl Sources {
         files: &mut Vec<Followed>,
         at: &At<'_>,
         left: &mut u64,
-    ) -> Result<bool, String> {
+    ) -> Result<Scan, String> {
         let mut next = 0;
         let mut quiet = true;
+        let mut partial = false;
         while let Some(file) = files.get(next) {
             let since = file.since;
             for (path, reader) in self.helpers.of(&file.path, &file.reader) {
@@ -606,7 +638,8 @@ impl Sources {
                 file.reader = reader;
             }
             next += 1;
-            let Ok(meta) = file.path.metadata() else {
+            let Some(meta) = file.path.metadata().ok().filter(|m| m.is_file()) else {
+                partial = true;
                 continue;
             };
             let changed = meta.modified().ok();
@@ -615,10 +648,10 @@ impl Sources {
             let whole = Some((meta.len(), changed));
             while file.done != whole {
                 if *left == 0 {
-                    return Ok(false);
+                    return Ok(Scan::Partial);
                 }
                 let Ok(rest) = part(db, mission, file, at, left)? else {
-                    quiet = false;
+                    partial = true;
                     break;
                 };
                 if !rest {
@@ -626,7 +659,13 @@ impl Sources {
                 }
             }
         }
-        Ok(quiet)
+        Ok(if partial {
+            Scan::Partial
+        } else if quiet {
+            Scan::Quiet
+        } else {
+            Scan::Active
+        })
     }
 }
 

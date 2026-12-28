@@ -531,6 +531,7 @@ async fn headroom(
     }
     let limit = SummaryLimit {
         usage: account.usage.as_ref().ok_or("meter")?,
+        plan: meter.identity.plan.as_deref().ok_or("meter")?,
         windows: meter.windows,
         max,
     };
@@ -558,7 +559,7 @@ async fn headroom(
     let now = DaemonState::now_secs();
     let fits = match account.provider {
         ProviderKind::Claude => helper_fits(&fit, quote, now, &limit),
-        _ => fallback::matches_report(account, &fit, quote, max, now),
+        _ => fallback::matches_report(account, limit.plan, &fit, quote, max, now),
     };
     let fits = fits
         && state
@@ -576,6 +577,7 @@ async fn headroom(
 
 struct SummaryLimit<'a> {
     usage: &'a vapor_proto::UsageSnapshot,
+    plan: &'a str,
     windows: Option<SummaryWindows>,
     max: u64,
 }
@@ -595,7 +597,7 @@ impl SummaryLimit<'_> {
             && self.usage.weekly.as_ref().is_none_or(|w| w.used.0 <= 9_500)
     }
 
-    fn permits(&self, buckets: &[&Value], quote: CapacityQuote) -> bool {
+    fn permits_sparse(&self, buckets: &[&Value], quote: CapacityQuote) -> bool {
         const TWO_FUEL: u64 = 2_000_000;
         match self.windows {
             Some(SummaryWindows::SessionAndWeek) if self.usage.five_hour.is_some() => {}
@@ -616,6 +618,14 @@ impl SummaryLimit<'_> {
             return false;
         }
         let required = (2 * self.max + quote.charged_since) as f64 / 1_000_000.0;
+        self.covers(buckets, |b| {
+            b["fit"] == "yes" || (b["fit"] == "unknown" && enough_fuel(b, required))
+        })
+    }
+
+    // Trail can omit a window whose reset is missing. Even a calibrated fit
+    // needs to cover every shared limit on the login's current plan.
+    fn covers(&self, buckets: &[&Value], fits: impl Fn(&Value) -> bool) -> bool {
         let matches = |name: &str, meter: &vapor_proto::QuotaWindow| {
             buckets.iter().any(|b| {
                 b["provider"] == "anthropic"
@@ -625,7 +635,7 @@ impl SummaryLimit<'_> {
                     && b["conflicting_plan"] == false
                     && b["used_percent"].as_f64() == Some(f64::from(meter.used.0) / 100.0)
                     && b["resets_at"].as_u64() == meter.resets_at_secs
-                    && (b["fit"] == "yes" || (b["fit"] == "unknown" && enough_fuel(b, required)))
+                    && fits(b)
             })
         };
         buckets.len() == 1 + usize::from(self.usage.five_hour.is_some())
@@ -657,20 +667,25 @@ fn enough_fuel(bucket: &Value, required: f64) -> bool {
 }
 
 fn helper_fits(fit: &Value, quote: CapacityQuote, now: u64, limit: &SummaryLimit<'_>) -> bool {
-    let Some(applicable) = current_buckets(fit, quote, now) else {
+    let Some(applicable) = current_buckets(fit, limit.plan, quote, now) else {
         return false;
     };
     if !limit.has_room(quote) {
         return false;
     }
     match fit["fit"].as_str() {
-        Some("yes") => applicable.iter().all(|b| b["fit"] == "yes"),
-        Some("unknown") => limit.permits(&applicable, quote),
+        Some("yes") => limit.covers(&applicable, |b| b["fit"] == "yes"),
+        Some("unknown") => limit.permits_sparse(&applicable, quote),
         _ => false,
     }
 }
 
-fn current_buckets(fit: &Value, quote: CapacityQuote, now: u64) -> Option<Vec<&Value>> {
+fn current_buckets<'a>(
+    fit: &'a Value,
+    plan: &str,
+    quote: CapacityQuote,
+    now: u64,
+) -> Option<Vec<&'a Value>> {
     let buckets = fit["buckets"].as_array()?;
     let applicable: Vec<_> = buckets
         .iter()
@@ -681,6 +696,7 @@ fn current_buckets(fit: &Value, quote: CapacityQuote, now: u64) -> Option<Vec<&V
         || fit["conflicting_observations"] != 0
         || !applicable.iter().all(|b| {
             b["stale"] == false
+                && b["plan"] == plan
                 && b["observed_at"].as_u64() == Some(quote.observed_at)
                 && b["resets_at"].as_u64().is_some_and(|n| n > now)
         })
@@ -712,7 +728,7 @@ fn automatic_summaries_can_start_with_native_headroom_before_calibration() {
     };
     let bucket = |name: &str, window: &QuotaWindow| {
         json!({
-            "provider":"anthropic", "bucket":name, "used_percent":window.used.0 / 100,
+            "provider":"anthropic", "bucket":name, "plan":"max_20x", "used_percent":window.used.0 / 100,
             "resets_at":window.resets_at_secs, "historical_plan":false, "model_scope":"shared",
             "observed_at":observed, "fit":"unknown", "conflicting_plan":false, "stale":false,
             "fuel_range_at_observation":null, "validation":{"spans":0,"held_out":0},
@@ -734,6 +750,7 @@ fn automatic_summaries_can_start_with_native_headroom_before_calibration() {
             observed + 1,
             &SummaryLimit {
                 usage,
+                plan: "max_20x",
                 windows,
                 max,
             },
@@ -771,6 +788,7 @@ fn automatic_summaries_can_start_with_native_headroom_before_calibration() {
             usage.observed_at_secs + 1,
             &SummaryLimit {
                 usage,
+                plan: "max_20x",
                 windows: parsed.summary_windows,
                 max: 2_000_000,
             },
@@ -791,6 +809,7 @@ fn automatic_summaries_can_start_with_native_headroom_before_calibration() {
         ("/has_reference_price", json!(false)),
         ("/conflicting_observations", json!(1)),
         ("/buckets/0/fit", json!("no")),
+        ("/buckets/0/plan", json!("max_5x")),
         ("/buckets/0/stale", json!(true)),
         ("/buckets/0/model_scope", json!("unknown")),
         ("/buckets/0/observed_at", json!(observed - 1)),
@@ -807,8 +826,47 @@ fn automatic_summaries_can_start_with_native_headroom_before_calibration() {
     }
     let mut short = report.clone();
     short["buckets"].as_array_mut().unwrap().remove(0);
+    let calibrated = |mut report: Value| {
+        report["fit"] = json!("yes");
+        for bucket in report["buckets"].as_array_mut().unwrap() {
+            bucket["fit"] = json!("yes");
+        }
+        report
+    };
+    let complete = calibrated(report.clone());
+    assert!(fits(&complete, &meter, both, 3_000_000, 0));
+    let only_week = calibrated(short.clone());
+    assert!(
+        !permitted(&only_week),
+        "an estimate for the week alone cannot cover the session limit"
+    );
+    let mut extra = complete.clone();
+    let mut previous = complete["buckets"][0].clone();
+    previous["plan"] = json!("max_5x");
+    previous["fit"] = json!("no");
+    previous["historical_plan"] = json!(true);
+    extra["buckets"].as_array_mut().unwrap().push(previous);
+    assert!(permitted(&extra));
+    extra["buckets"][2] = complete["buckets"][0].clone();
+    assert!(!permitted(&extra), "a shared meter appears twice");
+    for (field, value) in [
+        ("plan", json!("max_5x")),
+        ("conflicting_plan", json!(true)),
+        ("historical_plan", json!(true)),
+        ("provider", json!("openai")),
+        ("model_scope", json!("unknown")),
+        ("bucket", json!("weekly")),
+        ("used_percent", json!(31)),
+        ("resets_at", json!(observed + 100)),
+        ("fit", json!("unknown")),
+    ] {
+        let mut bad = complete.clone();
+        bad["buckets"][0][field] = value;
+        assert!(!permitted(&bad), "{field}");
+    }
     let mut weekly = meter.clone();
     weekly.five_hour = None;
+    assert!(fits(&only_week, &weekly, week, 3_000_000, 0));
     assert!(
         !permitted(&short),
         "a partial report cannot replace the native reading"

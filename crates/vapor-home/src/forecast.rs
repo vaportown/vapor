@@ -91,19 +91,20 @@ pub fn lasts(login: &Login, family: Option<Family>, now: Secs) -> Option<Limit<'
                 .iter()
                 .any(|window| window.families.contains(&f))
     });
-    let (short, long): (Vec<_>, Vec<_>) = login
-        .windows
-        .iter()
-        .filter(|window| {
-            if use_own_pool {
-                family.is_some_and(|f| window.families.contains(&f))
-            } else {
-                window.families.is_empty() && (window.only.is_none() || window.only == family)
-            }
-        })
-        .partition(|window| window.is_five_hours());
-    let week = long.into_iter().min_by_key(|window| window.left);
-    let limits = week.into_iter().chain(short);
+    let windows = login.windows.iter().filter(|window| {
+        if use_own_pool {
+            family.is_some_and(|f| window.families.contains(&f))
+        } else {
+            window.families.is_empty() && (window.only.is_none() || window.only == family)
+        }
+    });
+    // When the model and the login have the same share left, both resets matter.
+    let least = windows
+        .clone()
+        .filter(|w| !w.is_five_hours())
+        .map(|w| w.left)
+        .min();
+    let limits = windows.filter(|w| w.is_five_hours() || Some(w.left) == least);
     let limits = limits.map(|window| limit(login, window, now));
     limits.min_by_key(|limit| match limit.lasts {
         // With two empty ones, work goes on after the later reset.
@@ -442,6 +443,41 @@ mod tests {
 
         login.windows.clear();
         assert_eq!(lasts(&login, None, NOW), None, "it is paid by use");
+    }
+
+    // [usage.login]
+    #[test]
+    fn a_model_waits_for_both_weeks_to_reset() {
+        let model = Some(Family::Fable);
+        let mut login = login(&[0], Some(NOW + HOUR));
+        login.client = vapor_proto::home::Client::Claude;
+        let mut own = login.windows[0].clone();
+        own.only = model;
+        login.windows.push(own);
+        let first = |login: &Login| lasts(login, model, NOW).unwrap().lasts;
+        for reset in [Some(NOW + 4 * HOUR), None] {
+            login.windows[1].resets = reset;
+            assert_eq!(first(&login), Lasts::Empty(reset));
+            login.windows.reverse();
+            assert_eq!(first(&login), Lasts::Empty(reset));
+            login.windows.reverse();
+        }
+    }
+
+    // [usage.login]
+    #[test]
+    fn equal_weekly_shares_keep_the_shared_run_out_in_either_order() {
+        let model = Some(Family::Fable);
+        let mut login = login(&[210, 90, 0], Some(NOW + DAY));
+        login.client = vapor_proto::home::Client::Claude;
+        let mut own = login.windows[0].clone();
+        own.only = model;
+        login.windows.push(own);
+        for _ in 0..2 {
+            login.windows.reverse();
+            let first = lasts(&login, model, NOW).unwrap();
+            assert_eq!(first.lasts, Lasts::Until(NOW + 105 * 60));
+        }
     }
 
     #[test]
