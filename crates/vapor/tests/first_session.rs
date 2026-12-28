@@ -29,8 +29,8 @@ mod stand_in;
 use stand_in::{Asked, Home, serve};
 
 const PROMPT: &str = "Fix the flaky upload test";
-// The usage list also has an “Add a login…” button.
-const FIRST_RUN: &str = "Add a login to start";
+// The setup command appears before sign-in and disappears when setup finishes.
+const FIRST_RUN: &str = "vapor connections add";
 
 /// A terminal that runs the program.
 struct Window {

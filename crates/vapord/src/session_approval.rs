@@ -661,6 +661,8 @@ mod tests {
 
     #[tokio::test]
     async fn only_the_serving_wrapper_can_ack_the_actual_revision_and_binding() {
+        use crate::inbox::Queued;
+
         let state = DaemonState::new(RoutingPolicy::default(), None, None);
         let pid = std::process::id();
         let task = adopted(&state, "fixture-wrapper").await;
@@ -694,20 +696,22 @@ mod tests {
             delivery_mode: vapor_proto::MessageDeliveryMode::BtwSideChat,
             ..Default::default()
         };
-        assert!(
+        assert_eq!(
             state
                 .queue_session_message_with_meta(&task.id, "msg/q", "Status?", question.clone())
-                .is_ok()
+                .unwrap(),
+            Queued::Queued
         );
         assert!(
             wake.has_changed().unwrap(),
             "a new side question must wake the recipient"
         );
         wake.borrow_and_update();
-        assert!(
+        assert_eq!(
             state
                 .queue_session_message_with_meta(&task.id, "msg/q", "Status?", question)
-                .is_ok()
+                .unwrap(),
+            Queued::AlreadyQueued
         );
         assert!(
             !wake.has_changed().unwrap(),

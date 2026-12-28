@@ -695,6 +695,13 @@ struct NativeProgress {
     at: SystemTime,
 }
 
+enum KeyWrite {
+    Written,
+    Cancelled,
+    /// Nothing was written. Read the queued output and decide again from the new frame.
+    ReadAgain,
+}
+
 struct LivePty {
     cwd: String,
     agy: Option<agy_opus::Client>,
@@ -2006,19 +2013,13 @@ impl LivePty {
         {
             return Ok(false);
         }
-        // A completed read can precede its channel notification. Check it
-        // under the writer lock, after the caller's input and policy guards.
-        if !self.write_bytes_if(bytes, || {
-            if !allowed() || self.eof_seen {
-                return false;
-            }
-            if !self.output_current() {
+        match self.write_key_if_current(bytes, allowed)? {
+            KeyWrite::Written => {}
+            KeyWrite::Cancelled => return Ok(false),
+            KeyWrite::ReadAgain => {
                 unread_output();
-                return false;
+                return Ok(false);
             }
-            true
-        })? {
-            return Ok(false);
         }
         #[cfg(test)]
         if let Some(written) = key_hooks::KEYS_WRITTEN.with(|path| path.borrow().clone()) {
@@ -2090,6 +2091,28 @@ impl LivePty {
 
     fn write_bytes(&self, bytes: &[u8]) -> io::Result<()> {
         self.write_bytes_if(bytes, || true).map(|_| ())
+    }
+
+    // [queue.changed] A completed read can precede its channel notification.
+    // Check it under the writer lock, after input and policy. An I/O error may
+    // follow a partial write, so it can never result in ReadAgain.
+    fn write_key_if_current(
+        &self,
+        bytes: &[u8],
+        allowed: impl FnOnce() -> bool,
+    ) -> io::Result<KeyWrite> {
+        let mut withheld = KeyWrite::Cancelled;
+        let sent = self.write_bytes_if(bytes, || {
+            if !allowed() || self.eof_seen {
+                return false;
+            }
+            if !self.output_current() {
+                withheld = KeyWrite::ReadAgain;
+                return false;
+            }
+            true
+        })?;
+        Ok(if sent { KeyWrite::Written } else { withheld })
     }
 
     fn write_bytes_if(&self, bytes: &[u8], allowed: impl FnOnce() -> bool) -> io::Result<bool> {

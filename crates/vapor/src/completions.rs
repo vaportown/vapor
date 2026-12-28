@@ -132,6 +132,7 @@ const SETTING_NAMES: &[&str] = &[
     "renew-sign-ins",
     "focus-needs",
     "shepherd",
+    "question-hints",
 ];
 
 pub(super) fn switches() -> &'static [&'static str] {
@@ -160,7 +161,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "connections",
         description: "Set up local API and cloud connections",
-        subcommands: &["list", "show", "add", "remove", "bind", "unbind"],
+        subcommands: &["here", "list", "show", "add", "remove", "bind", "unbind"],
         flags: &[
             "--json",
             "--source",

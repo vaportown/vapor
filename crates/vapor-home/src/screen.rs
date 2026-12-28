@@ -582,7 +582,7 @@ impl Screen {
 
     // ---- The parts ----
 
-    /// No login is set up, so there is nothing to choose and no usage to show.
+    /// Neither a subscription login nor a connection is set up.
     fn first_run(&self) -> bool {
         self.home.usage.outlook == Outlook::NotSetUp
             && !crate::picker::has_connections(&self.home)
@@ -633,7 +633,7 @@ impl Screen {
         let hidden = match which {
             Which::Prompt | Which::Setup => false,
             Which::Queue if self.focus == Which::Queue => false,
-            Which::Usage if self.home.usage.outlook == Outlook::NotSetUp => true,
+            Which::Usage if self.first_run() => true,
             Which::Sessions if self.has_tiles() => true,
             _ => !self.known,
         };
@@ -757,6 +757,11 @@ impl Screen {
     /// needs the person. That it does makes no difference here, and neither does what anything
     /// says, so headings keep their shape.
     fn has_tall_headings(&self) -> bool {
+        // Give the setup list the four extra rows on phones. The disclosure
+        // about local hints and the Keep button should fit together.
+        if self.parts[Which::Setup as usize].open() && self.cx(Which::Setup).narrow() {
+            return false;
+        }
         // An empty row, two lines, and the name between them.
         const HEADING: usize = 4;
         let logins = self.home.usage.logins.len();
@@ -1237,7 +1242,11 @@ impl Screen {
             let controls = if detail {
                 self.frame.pages.and_then(|pages| pages.controls(room))
             } else if self.known && self.connected() && !self.starting() {
-                controls::wake(self.home.wake, room)
+                controls::home(
+                    self.home.wake,
+                    room,
+                    !self.replies.open() && !self.home.settings.rows.is_empty(),
+                )
             } else {
                 None
             };
@@ -1275,7 +1284,7 @@ impl Screen {
         let dim = |words: &str| vec![Token::title(Tone::Dim, words, 8)];
         if self.focus == Which::Prompt {
             let (left, right) = match self.first_run() {
-                true => ("", "↵ add a login"),
+                true => ("", "↵ setup"),
                 false => ("⇥ models · ⇧⇥ effort", "↵ start"),
             };
             return Foot {
@@ -1930,8 +1939,10 @@ impl Screen {
     }
 
     fn key(&mut self, key: Key, arrived: u64) {
-        if key.code == Code::F12 && !key.alt && !key.ctrl {
-            let action = if key.shift {
+        if key == Key::plain(Code::F4) || key.code == Code::F12 && !key.alt && !key.ctrl {
+            let action = if key.code == Code::F4 {
+                controls::SETTINGS
+            } else if key.shift {
                 controls::UNLOCKED
             } else {
                 controls::AWAKE
@@ -1962,13 +1973,13 @@ impl Screen {
         let accepts_shift = matches!(self.focus, Which::Setup | Which::Missions | Which::Usage);
         let enter =
             key.code == Code::Enter && !key.ctrl && !key.alt && (!key.shift || accepts_shift);
-        // Space on the summary switch also sends a yes, even if the wheel hid the price.
+        // A Space on a switch can also agree to send text. Require its notice in view.
         let space = self.focus == Which::Usage
             && key.code == Code::Char(' ')
             && self
                 .frame
                 .target()
-                .is_none_or(|at| self.frame.rows[at].is_summary_offer());
+                .is_none_or(|at| self.frame.rows[at].is_settings_offer());
         let again = self.pressed_again(arrived);
         self.pressed = enter.then_some(arrived);
         self.still_until = self.ms + HOLD;
@@ -2308,6 +2319,12 @@ impl Screen {
             return;
         };
         if hit.which == Which::Prompt && row.key.starts_with("connection/") && !settled {
+            return;
+        }
+        if row.form == Form::Rule && hit.tap.0 == controls::SETTINGS {
+            if settled && !again && self.connected() {
+                self.done(Which::Prompt, Did::And(Then::Tap(Which::Usage, hit.tap)));
+            }
             return;
         }
         if row.form == Form::Rule && row.key.starts_with("wake-") && hit.tap.0 != HIDDEN_COUNT {

@@ -8,36 +8,47 @@ import Foundation
 final class IdleUpdate {
     private let defaults: UserDefaults
     private let relaunchKey = "town.vapor.app.backgroundUpdateBuild"
-    private var install: (() -> Void)?
     private var idleSince: TimeInterval?
-    private(set) var version: String?
+    private var pending: (version: String, build: String, install: () -> Void)? {
+        didSet {
+            idleSince = nil
+            onChange?()
+        }
+    }
+    var onChange: (() -> Void)?
+    var version: String? { pending?.version }
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
     }
 
     func schedule(version: String, build: String, install: @escaping () -> Void) {
-        self.version = version
-        idleSince = nil
-        self.install = { [defaults, relaunchKey] in
-            defaults.set(build, forKey: relaunchKey)
-            install()
-        }
+        pending = (version, build, install)
     }
 
     func check(at now: TimeInterval, idle: Bool) {
-        guard let install else { return }
+        guard pending != nil else { return }
         guard idle else { idleSince = nil; return }
         guard let idleSince else { self.idleSince = now; return }
         guard now - idleSince >= 60 else { return }
+        installPending()
+    }
+
+    func installIfConfirmed(_ confirm: (String) -> Bool) {
+        // Sparkle can withdraw or replace the download during the confirmation.
+        guard let offer = pending, confirm(offer.version), pending?.build == offer.build else { return }
+        installPending()
+    }
+
+    private func installPending() {
+        guard let pending else { return }
         cancel()
-        install()
+        defaults.set(pending.build, forKey: relaunchKey)
+        pending.install()
     }
 
     func cancel() {
-        install = nil
-        version = nil
-        idleSince = nil
+        pending = nil
     }
 
     /// Sparkle can abort after the immediate installer has run. A later copy

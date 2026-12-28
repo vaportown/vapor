@@ -81,7 +81,7 @@ const PARTS: [(Which, &[Does]); 5] = [
         &[
             ("↵", "Enter", "start a session"),
             ("⇧↵", "Shift+Enter", "begin a new line"),
-            ("⇥", "Tab", "choose a model"),
+            ("⇥", "Tab", "model or connection"),
             ("⇧⇥", "Shift+Tab", "raise the effort"),
             ("↑", "↑", "earlier prompts"),
             ("/", "/", "commands"),

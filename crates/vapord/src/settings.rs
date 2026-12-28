@@ -24,6 +24,7 @@ use vapor_store::locks::Mutex;
 #[derive(Debug, Default)]
 pub(crate) struct Notes {
     writer: tokio::sync::Mutex<()>,
+    pub(crate) hints_changed: tokio::sync::Notify,
     /// None before the first screen, empty after a successful read.
     reported: Mutex<Option<String>>,
 }
@@ -192,6 +193,9 @@ impl<'a> Current<'a> {
     fn stored(&self, setting: Setting) -> Result<(Option<bool>, Option<String>), String> {
         let on = match setting {
             Setting::ApprovePermissions => self.approvals()?.0,
+            Setting::QuestionHints => self.saved()?.question_hints.unwrap_or_else(|| {
+                (self.env)("VAPOR_QUESTION_MODEL").as_deref() == Some("muse-glimmer-1.5")
+            }),
             Setting::SummarizeSessions => {
                 let state = self.state;
                 let unreadable = "Vapor couldn't read the summary setting in vapor.db.";
@@ -437,7 +441,11 @@ fn prepare(
             continue;
         }
         let stored = current.stored(setting).map_err(failed)?.0;
-        if stored == Some(on) {
+        // An explicit choice must survive changes to the service environment.
+        if stored == Some(on)
+            && (setting != Setting::QuestionHints
+                || current.saved().map_err(failed)?.question_hints.is_some())
+        {
             continue;
         }
         match setting {
@@ -536,6 +544,7 @@ async fn change(
         Some(_) => return Err(failed("Check the summary setting and try again.")),
     };
     let _writer = state.usage_notes().settings.writer.lock().await;
+    let hints = to.contains_key(&Setting::QuestionHints);
     let reader = state.clone();
     let changes =
         crate::blocking::run(move || prepare(&Current::new(&reader), to, quality, confirm))
@@ -561,6 +570,9 @@ async fn change(
         crate::blocking::run(move || save(&path, &saved))
             .await
             .map_err(|_| failed("Vapor couldn't save the settings. Try again."))??;
+        if hints {
+            state.usage_notes().settings.hints_changed.notify_waiters();
+        }
     }
     if quality.is_some() {
         // Last, so that a refusal above leaves the saved models alone.
@@ -612,6 +624,37 @@ mod tests {
             .with_home_dir(home.to_owned())
     }
 
+    // [settings.now] [settings.first-run]
+    #[tokio::test]
+    async fn question_hints_require_an_explicit_choice_and_survive_a_restart() {
+        let dir = crate::TempDir::new("question-hints");
+        let setting = Setting::named("question-hints").expect("optional setting");
+        let state = daemon(&dir);
+        assert!(!read(&state).row(setting).unwrap().on);
+        assert!(Setting::FIRST_RUN.contains(&setting));
+        let from_env = || {
+            let mut current = Current::new(&state);
+            current.env = |key| (key == "VAPOR_QUESTION_MODEL").then(|| "muse-glimmer-1.5".into());
+            current.stored(setting).unwrap().0
+        };
+        assert_eq!(from_env(), Some(true));
+        set(&state, [(setting, false)].into(), false).await.unwrap();
+        assert_eq!(from_env(), Some(false));
+        set(&state, [(setting, true)].into(), false).await.unwrap();
+        let again = daemon(&dir);
+        assert!(is_on(&again, setting));
+        assert!(!read(&again).confirmed);
+        let cancelled = again.usage_notes().settings.hints_changed.notified();
+        set(&again, [(setting, false)].into(), false).await.unwrap();
+        tokio::select! {
+            biased;
+            () = cancelled => (),
+            () = std::future::ready(()) => panic!("outstanding hints should be cancelled"),
+        }
+        assert_eq!(from_env(), Some(false));
+        assert!(!is_on(&daemon(&dir), setting));
+    }
+
     #[tokio::test]
     async fn settings_on_but_summaries_wait_for_the_person() {
         let dir = crate::TempDir::new("settings");
@@ -621,10 +664,14 @@ mod tests {
         assert_eq!(first.rows.len(), Setting::ALL.len());
         for (row, setting) in first.rows.iter().zip(Setting::ALL) {
             assert_eq!(row.setting, setting);
-            assert!(row.on && row.fixed.is_none());
+            assert!(row.fixed.is_none());
+            assert_eq!(row.on, setting != Setting::QuestionHints);
             assert_eq!(
                 is_on(&state, setting),
-                !matches!(setting, SummarizeSessions | Shepherd)
+                !matches!(
+                    setting,
+                    SummarizeSessions | Shepherd | Setting::QuestionHints
+                )
             );
         }
 
@@ -1541,6 +1588,9 @@ mod tests {
         let changes = prepare(&current, keep.into(), None, true).unwrap();
         let mut file = changes.saved.unwrap();
         assert!(file.confirmed.take().is_some());
+        // Hints have a launch default, not a fixed service override. Save
+        // the choice shown at confirmation even when it matches the default.
+        assert_eq!(file.question_hints.take(), Some(false));
         assert_eq!(file, Saved::read(Some(saved)).unwrap());
         assert_eq!(fs::read_to_string(approvals).unwrap(), r#"{"mode":"auto"}"#);
         current.env = |_| Some("on".into());

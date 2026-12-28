@@ -268,9 +268,10 @@ pub(crate) async fn report(
         if let Some((revision, original)) = preview {
             let state = state.clone();
             crate::spawn_background(async move {
-                let Some(hint) =
-                    crate::prompt_history::automatic::opencode::question_model::hint(&original)
-                        .await
+                let Some(hint) = crate::prompt_history::automatic::opencode::question_model::hint(
+                    &state, &original,
+                )
+                .await
                 else {
                     return;
                 };
