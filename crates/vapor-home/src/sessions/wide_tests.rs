@@ -91,11 +91,11 @@ fn closed(words: &str) -> HomeRequest {
 }
 
 #[test]
-fn every_session_stands_under_the_name_of_its_group() {
+fn one_grid_places_project_neighbors_together_across_rex_groups() {
     let home = busy();
     let part = Sessions::default();
     let wall = part.tiles(&home, &cx(0));
-    let counts = "◎ Sessions · 9 working · 3 done  Rex · / find";
+    let counts = "◎ Sessions · 4 need you · 3 done · 5 working";
     assert_eq!(
         (heading(&part, &home).as_str(), wall.field),
         (counts, vec![])
@@ -108,9 +108,7 @@ fn every_session_stands_under_the_name_of_its_group() {
     assert_eq!(
         groups.collect::<Vec<_>>(),
         [
-            is("Vapor", 7, false, false),
-            is("api", 4, false, false),
-            is("site", 1, false, false),
+            is("", 12, false, false),
             is("Outside Rex  1", 1, false, true),
             // The row that leads to the closed ones.
             is("", 1, true, true),
@@ -127,7 +125,7 @@ fn every_session_stands_under_the_name_of_its_group() {
 fn a_search_shows_where_it_found_each_session() {
     let home = busy();
     let part = searching(&home, "");
-    let counts = "◎ Sessions · 9 working · 3 done  Rex order";
+    let counts = "◎ Sessions · 4 need you · 3 done · 5 working";
     assert_eq!(heading(&part, &home), counts);
     let field = text(&part.tiles(&home, &cx(0)).field);
     assert_eq!(field, ["Find in titles and chapters"]);
@@ -212,28 +210,26 @@ fn a_letter_belongs_to_the_prompt_until_the_search_is_open() {
 }
 
 #[test]
-fn a_filter_and_the_order_work_as_in_the_list() {
+fn the_grid_keeps_its_order_across_tabs_and_shows_custom_groups() {
     let home = busy();
     let mut part = Sessions::default();
-    let count = |part: &Sessions| heading(part, &home);
-    let first = |part: &Sessions| part.tiles(&home, &cx(0)).groups[0].items.clone();
-    press(&mut part, &home, Code::Tab);
-    assert_eq!(count(&part), "◎ Sessions · 9 working · 3 done · closed");
-    assert_eq!(first(&part), ["s0", "s1", "s2", "s3", "s4"]);
-    press(&mut part, &home, Code::Tab);
-    assert_eq!(first(&part), ["s5", "s6"]);
-    press(&mut part, &home, Code::Esc);
-    let sorts = Key {
-        shift: true,
-        ..Key::plain(Code::Tab)
-    };
-    part.key(sorts, &home, &cx(0));
-    let wall = part.tiles(&home, &cx(0));
-    let counts = "◎ Sessions · 9 work · 3 done  newest · / find";
-    assert_eq!(count(&part), counts);
-    assert_eq!(wall.groups[0].name, None);
-    assert_eq!(wall.groups[0].items[..2], ["s4", "s7"]);
-    // Each one names its group.
+    for shift in [false, true] {
+        part.key(
+            Key {
+                shift,
+                ..Key::plain(Code::Tab)
+            },
+            &home,
+            &cx(0),
+        );
+        let wall = part.tiles(&home, &cx(0));
+        assert_eq!(
+            wall.groups[0].items,
+            [
+                "s1", "s2", "s3", "s4", "s11", "s6", "s5", "s10", "s9", "s8", "s7", "s0"
+            ]
+        );
+    }
     let title = &text(&part.tile("s7", &home, &cx(7)))[0];
     assert_eq!(title, "● Split billing into its own service  api   1m");
 }
@@ -258,9 +254,9 @@ fn the_last_rows_show_the_sessions_outside_rex_and_the_closed_ones() {
         // Those outside Rex unfold where they are, and the first one gets the highlight.
         let part = act("head outside");
         let wall = part.tiles(&home, &cx(0));
-        assert_eq!((wall.groups.len(), wall.at.as_deref()), (5, Some("s12")));
+        assert_eq!((wall.groups.len(), wall.at.as_deref()), (3, Some("s12")));
         assert_eq!(
-            (&*wall.groups[3].items, wall.groups[3].last),
+            (&*wall.groups[1].items, wall.groups[1].last),
             (&["s12".to_owned()][..], false)
         );
 
@@ -268,8 +264,8 @@ fn the_last_rows_show_the_sessions_outside_rex_and_the_closed_ones() {
         let wall = part.tiles(&home, &cx(0));
         assert_eq!((wall.groups.len(), &wall.groups[0].name), (1, &None));
         assert_eq!(wall.groups[0].items, ["s13", "s14"]);
-        press(&mut part, &home, Code::Tab);
-        assert_eq!(part.tiles(&home, &cx(0)).groups.len(), 5);
+        press(&mut part, &home, Code::Esc);
+        assert_eq!(part.tiles(&home, &cx(0)).groups.len(), 3);
     }
 }
 
@@ -289,13 +285,15 @@ fn enter_opens_the_details_of_a_tile() {
 fn enter_opens_only_what_is_in_view() {
     let mut home = busy();
     home.sessions.truncate(1);
-    // The only one that works ends, under the filter for those.
+    // Completing a turn keeps its tile available.
     let mut part = Sessions::default();
-    press(&mut part, &home, Code::Tab);
     part.go_to("s0", &home, &cx(0));
     home.sessions[0].state = SessionState::Done;
     part.changed(&home, &cx(0));
-    assert_eq!(press(&mut part, &home, Code::Enter), Did::Done);
+    assert_eq!(
+        press(&mut part, &home, Code::Enter),
+        Did::And(Then::Detail("s0".into()))
+    );
     // Then its pane closes.
     let mut part = Sessions::default();
     part.go_to("s0", &home, &cx(0));
@@ -316,10 +314,10 @@ fn enter_opens_only_what_is_in_view() {
         .collect();
     assert_eq!(
         marked.iter().map(|row| &*row.key).collect::<Vec<_>>(),
-        ["s0"]
+        ["s1"]
     );
     let did = part.key(Key::plain(Code::Enter), &home, &narrow());
-    assert_eq!(did, Did::And(Then::Detail("s0".into())));
+    assert_eq!(did, Did::And(Then::Detail("s1".into())));
 }
 
 #[test]
@@ -371,7 +369,7 @@ fn the_highlight_survives_another_width() {
     let mut part = searching(&home, "");
     part.go_to("s5", &home, &cx(0));
     part.key(Key::plain(Code::Down), &home, &narrow());
-    assert_eq!(part.at, Item::Session("s6".into()));
+    assert_eq!(part.at, Item::Session("s10".into()));
 }
 
 #[test]
@@ -425,11 +423,11 @@ proptest! {
         words in r"[a-zロック再鍵👩‍🚀/ ]{0,9}",
         width in 10_u16..70,
         rows in 1_u16..16,
-        by_time in any::<bool>(),
+        outside_open in any::<bool>(),
     ) {
         let home = rough();
         let cx = Cx { width, ..cx(rows) };
-        let mut part = Sessions { by_time, ..Sessions::default() };
+        let mut part = Sessions { outside_open, ..Sessions::default() };
         part.key(FIND, &home, &cx);
         part.paste(&words, &home, &cx);
         let wall = part.tiles(&home, &cx);
@@ -479,7 +477,7 @@ fn matching_prefixes_keep_their_endings_in_the_list_and_tiles() {
         }
     }
     assert_eq!(part.key(Key::plain(Code::Down), &home, &small), Did::Done);
-    assert_eq!(part.at, Item::Session("s1".into()));
+    assert_eq!(part.at, Item::Session("s0".into()));
     let part = searching(&home, "production");
     assert_eq!(bold(&part.tile("s1", &home, &cx(3))), ["production"]);
     assert_eq!(bold(&part.lines(&home, &small)), ["production"]);
@@ -527,14 +525,7 @@ fn activity_review_input_and_finish_agree_in_both_views() {
         let session = &mut home.sessions[0];
         session.state = state;
         session.turn_end = end;
-        assert_eq!(tally(open_in_rex(&home)), count);
-        for (show, expected) in [(Show::Working, count.0), (Show::Done, count.1)] {
-            let filtered = Sessions {
-                show,
-                ..Sessions::default()
-            };
-            assert_eq!(filtered.shows(&home.sessions[0]), expected == 1);
-        }
+        assert_eq!(tally(open_in_rex(&home)), (0, count.1, count.0));
         for lines in [part.lines(&home, &small), part.tile("s0", &home, &wide)] {
             let rows: Vec<_> = lines
                 .iter()
@@ -558,14 +549,14 @@ fn project_color_survives_resizing_search_and_different_parent_folders() {
     let mut home = busy();
     let s = &mut home.sessions[0];
     s.folder = "/tmp/Lib-東京-render-worker".into();
-    let (color, name) = tiles::project(tiles::project_name(s).unwrap(), 12);
+    let (color, name) = tiles::project(s.folder_name().unwrap(), 12);
     assert!(name.width() <= 12 && name.ends_with("orker") && name.starts_with("Lib-"));
     s.folder = "/another/lib-東京-render-worker/".into();
-    assert_eq!(tiles::project(tiles::project_name(s).unwrap(), 12).0, color);
+    assert_eq!(tiles::project(s.folder_name().unwrap(), 12).0, color);
     s.folder = "/".into();
-    assert!(tiles::project_name(s).is_none());
+    assert!(s.folder_name().is_none());
     s.folder = "/src/api".into();
-    let (tone, _) = tiles::project(tiles::project_name(s).unwrap(), 12);
+    let (tone, _) = tiles::project(s.folder_name().unwrap(), 12);
     let part = searching(&home, "upload");
     for lines in [part.lines(&home, &narrow()), part.tile("s0", &home, &cx(3))] {
         assert!(
@@ -587,6 +578,9 @@ fn the_last_detail_row_explains_who_should_act() {
     home.sessions.truncate(2);
     home.recently_closed = 0;
     home.needs.clear();
+    // The session waiting for input comes second even with done sessions first.
+    home.sessions[0].state = SessionState::Done;
+    home.sessions[0].started = 0;
     home.sessions[0].title = "Start the build".into();
     home.sessions[1].title = "Package the app".into();
     home.sessions[1].state = SessionState::Done;

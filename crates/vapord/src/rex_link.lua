@@ -65,7 +65,7 @@ local function read_tabs(group)
     end
     tabs[#tabs + 1] = { id = window.window_id, name = window.label, panes = list(panes) }
   end
-  return tabs
+  return tabs, nil, view.session_id == group and view.label
 end
 
 -- `fresh` marks the groups that haven't changed since they were read.
@@ -136,6 +136,7 @@ local function read()
   return groups, now
 end
 
+local reports, reported, stamp = 0, {}, nil
 local function report()
   waiting = false
   local groups, now = read()
@@ -160,7 +161,9 @@ local function report()
   local text = rex.json.encode(groups)
   if text ~= last then
     last = text
-    say({ layout = { groups = list(groups) } })
+    reports, reported = reports + 1, groups
+    stamp = (rex.args.link or "") .. "/" .. reports
+    say({ layout = { groups = list(groups), report = stamp } })
   end
 end
 
@@ -330,6 +333,104 @@ local function by_name(name)
   for _, group in ipairs(managed) do
     if group.name == name then return group end
   end
+end
+
+-- [sessions.rex-untouched] Keep the longest run already in relative order
+-- between each pair of fixed tabs. A single status change needs one move.
+local function keep_tabs(want)
+  local keep, start = {}, 1
+  while start <= #want do
+    local stop = start
+    while want[stop] and want[stop] ~= stop do stop = stop + 1 end
+    local ends, previous = {}, {}
+    for i = start, stop - 1 do
+      local old = want[i]
+      if old >= start and old < stop then
+        local n = 1
+        while ends[n] and want[ends[n]] < old do n = n + 1 end
+        previous[i], ends[n] = ends[n - 1], i
+      end
+    end
+    local at = ends[#ends]
+    while at do keep[at], at = true, previous[at] end
+    keep[stop], start = true, stop + 1
+  end
+  return keep
+end
+
+-- A slot counts panes, including every pane in a split. Only a tab
+-- with one pane can take another tab's slot. Others keep their places.
+local function tab_order(tabs, slots)
+  local at, want, n = {}, {}, 0
+  for i, tab in ipairs(tabs) do
+    local count = #(tab.panes or {})
+    if count == 1 then at[n] = i end
+    n = n + count
+    want[i] = i
+  end
+  local eligible = {}
+  for _, slot in ipairs(slots) do
+    local i = at[slot]
+    if not i or eligible[i] then return end
+    eligible[i] = true
+  end
+  local next_slot = 1
+  for i = 1, #tabs do
+    if eligible[i] then
+      want[i] = at[slots[next_slot]]
+      next_slot = next_slot + 1
+    end
+  end
+  return want
+end
+
+function run.tabs(ask)
+  local group = by_name("Sessions")
+  if not group or not group.id or ask.group ~= group.id or ask.report ~= stamp then return {} end
+  local tabs
+  for _, known in ipairs(reported) do
+    if known.id == group.id and known.name == group.label then tabs = known.tabs end
+  end
+  if not tabs or type(ask.slots) ~= "table" then return {} end
+  local want = tab_order(tabs, ask.slots)
+  if not want then return {} end
+  local keep = keep_tabs(want)
+  local current = {}
+  for i, tab in ipairs(tabs) do current[i] = tab end
+  local before
+  for i = #tabs, 1, -1 do
+    local tab = tabs[want[i]]
+    if not keep[i] then
+      -- Rex can change between the request and each move. Recheck the
+      -- group name, tab order, and panes before using a position.
+      local live, _, name = read_tabs(group.id)
+      if name ~= group.label or not live or #live ~= #current then return { again = true } end
+      local from
+      for j, old in ipairs(current) do
+        local panes, seen = old.panes or {}, live[j].panes or {}
+        if old.id ~= live[j].id or #panes ~= #seen then return { again = true } end
+        if #panes == 1 and panes[1].block ~= seen[1].block then return { again = true } end
+        if old == tab then from = j end
+      end
+      local ok, why = rex.call("session.move_window", {
+        session_id = group.id, window_id = tab.id, before_window_id = before,
+      })
+      if not ok then
+        if (why or ""):find("code=method_not_found", 1, true) then
+          -- Older servers can answer every other command.
+          run.tabs = function() return {} end
+          return {}
+        end
+        return { again = true }
+      end
+      table.remove(current, from)
+      local pos = #current + 1
+      for j, other in ipairs(current) do if other.id == before then pos = j break end end
+      table.insert(current, pos, tab)
+    end
+    before = tab.id
+  end
+  return {}
 end
 
 -- An empty group. Its tabs come one by one, so that a repeated key can't bring back a tab that

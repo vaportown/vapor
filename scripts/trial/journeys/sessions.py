@@ -1,7 +1,7 @@
 # Copyright 2026 XTE Industries LLC
 # SPDX-License-Identifier: FSL-1.1-MIT
 
-"""The list of sessions: its counts, filters, and search, what it leaves alone in Rex, and the chapters."""
+"""The list of sessions: its counts, order, search, Rex tabs, and chapters."""
 import json, sqlite3, time
 
 from home import Miss, choice, comes, until
@@ -10,38 +10,54 @@ from journeys import journey
 
 @journey("sessions.count", "sessions.search", "sessions.rex-untouched", "sessions.open", limit=200)
 def in_the_list(home):
-    """Two sessions are done and one works, beside a group of the person's own."""
+    """A working session asks for permission and moves from last to first on both screens."""
     home.login("claude")
     home.login("codex")
+    home.approvals("off")
     home.begin()
     home.plan(**{"Sort the photos": [["work", 900]]})
     me = home.screen()
+    home.wait_for_logins(2)
     home.app.open("groceries", ["sh"], home.root / "work", group="Notes")
 
     def own():
         return [(name, [tab for _, tab, _ in tabs]) for _, name, tabs in home.app.tree() if name in ("Mine", "Notes")]
     before = own()
-    for prompt, model in (("Sort the photos", "opus"), ("Name the page", "sol"), ("Rotate the keys", "sonnet")):
-        home.start_session(prompt, model)
+    for prompt, model, folder in (("Sort the photos", "opus", "atlas"), ("Name the page", "sol", "zoo"),
+                                  ("Rotate the keys", "sonnet", "atlas")):
+        home.start_session(prompt, model, folder=folder)
     me.sees("1 working", "2 done")
-    home.check("4 " not in me.text().split("1 working")[1][:12], "it counts a pane that holds no agent")
     me.key("ctrl+f")
-    me.sees("Sort the photos", "Name the page", "Rotate the keys")
+    titles = ["Rotate the keys", "Name the page", "Sort the photos"]
+
+    def tabs():
+        return [title for _, name, group in home.app.tree() if name == "◎ Sessions"
+                for _, title, _ in group]
+
+    def shown():
+        # A permission card above the list repeats the session title.
+        rows = iter(me.rows())
+        next((row for row in rows if "SESSIONS" in row[:52]), None)
+        return [title for line in rows for title in titles if title in line[:52]]
+
+    def ordered(expected):
+        until(lambda: shown() == tabs() == expected,
+              lambda: f"Vapor shows {shown()} and Rex shows {tabs()}, expected {expected}")
+
+    ordered(titles)
     me.picture("all")
-    me.key("tab")
-    me.misses("Name the page", "Rotate the keys")
-    me.sees("Sort the photos")
-    me.picture("working")
-    me.key("tab")
-    me.sees("Name the page", "Rotate the keys")
-    me.misses("Sort the photos")
-    me.picture("done")
-    me.key("tab")  # Nothing is closed, so all of them come next.
-    me.sees("Sort the photos", "Name the page", "Rotate the keys")
+    me.key("tab", "shift+tab")
+    home.check(shown() == titles, "Tab or Shift+Tab changed the session list")
+    home.tell("Sort the photos", "steps", steps=[["run", "ls photos", "List the photos"]])
+    pending = ["Sort the photos", "Rotate the keys", "Name the page"]
+    ordered(pending)
+    me.picture("needs-you")
+    me.key("ctrl+f")
     me.type("keys")
-    me.misses("Name the page", "Sort the photos")
+    until(lambda: shown() == ["Rotate the keys"], lambda: f"Search shows {shown()}")
+    home.check(tabs() == pending, "Search moved the tabs in Rex")
     me.picture("found")
-    me.key("enter")
+    me.key("enter", "ctrl+r")
     home.front("Rotate the keys", "Done.")
     home.check(own() == before, f"the person's own groups were {before} and are {own()}")
     home.check(len(home.app.tree()) <= 5, f"Vapor made more than three groups: {[name for _, name, _ in home.app.tree()]}")

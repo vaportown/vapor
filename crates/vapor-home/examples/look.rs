@@ -325,11 +325,10 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         ("list-crowd", "crowd", "", "", ""),
         ("list-stopped", "stopped", "", "", ""),
         ("list-old-daemon", "old-daemon", "", "", ""),
-        ("list-working", "busy", "9 work", "", ""),
+        ("list-projects", "projects", "", "", ""),
         ("list-closed", "busy", "closed in the last", "", ""),
         ("list-chapters", "busy", "Draft the 2.4", "right", ""),
-        ("list-folded", "busy", "Port the search", "left", ""),
-        ("list-newest", "busy", "Port the search", "shift+tab", ""),
+        ("list-outside", "busy", "Outside Rex", "", ""),
     ];
     let real = [
         (36, 20, false),

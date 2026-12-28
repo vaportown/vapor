@@ -103,8 +103,7 @@ const PARTS: [(Which, &[Does]); 5] = [
     (
         Which::Sessions,
         &[
-            ("⇥", "Tab", "show only some"),
-            ("⇧⇥", "Shift+Tab", "change the order"),
+            ("/", "/", "find a session"),
             ("→", "→", "show the chapters"),
             ("↵", "Enter", "read and reply"),
         ],

@@ -1096,7 +1096,7 @@ fn a_late_start_leaves_the_preview_where_the_person_put_it() {
         let (number, key) = start_from_prompt(&mut screen, 1_000);
         let keypress = |code| Input::Key(Key::plain(code));
         if pointer {
-            point_at_session(&mut screen, "s5", 2_000);
+            point_at_session(&mut screen, "s0", 2_000);
             screen.input(keypress(Code::Char('a')), 2_100);
         } else {
             screen.input(keypress(Code::Right), 2_000);
@@ -1112,7 +1112,7 @@ fn a_late_start_leaves_the_preview_where_the_person_put_it() {
         home.version += 1;
         home.sessions.push(session);
         screen.daemon(feed(home), 4_000);
-        preview_of(&mut screen, if pointer { "s5" } else { "s0" });
+        preview_of(&mut screen, if pointer { "s0" } else { "s5" });
     }
 }
 
@@ -1612,7 +1612,7 @@ fn narrow_preview_requests_words_before_the_first_chapter() {
         let mut recent = home
             .recent
             .iter()
-            .find(|r| r.session == "s0")
+            .find(|r| r.session == "s1")
             .unwrap()
             .clone();
         home.recent.clear();
@@ -1625,7 +1625,7 @@ fn narrow_preview_requests_words_before_the_first_chapter() {
         assert_eq!(screen.focus, Which::Sessions);
         press(&mut screen, Code::Right, 1_100);
         let (words, rows) = asks(&mut screen, 2_000);
-        assert_eq!(words, ["s0"]);
+        assert_eq!(words, ["s1"]);
         assert!(!rows.contains(&id));
         let mut answer = recent.moments.pop().unwrap();
         answer.kind = vapor_proto::home::MomentKind::Said;
@@ -1674,8 +1674,8 @@ fn enter_never_opens_what_took_the_place_of_a_session_that_ended() {
         press(&mut screen, Code::Esc, ms + 1500);
         now
     };
-    assert_eq!(ended(&mut home, 0, 2_000), Some("s1".into()));
-    assert_eq!(ended(&mut home, 1, 5_000), Some("s2".into()));
+    assert_eq!(ended(&mut home, 1, 2_000), Some("s2".into()));
+    assert_eq!(ended(&mut home, 2, 5_000), Some("s3".into()));
 }
 
 // [screen.fast]
@@ -2220,14 +2220,24 @@ fn four_hundred_lines_on_a_phone_are_read_before_they_are_answered() {
     // Enter shows all of it, and each Down after that goes on by a page.
     let sent = (3..200).find(|n| {
         let words = text(&mut screen);
-        let words = words.split_whitespace();
-        let parts = words.filter_map(|word| word.strip_prefix("part-"));
-        read.extend(parts.map(str::to_owned));
+        // Only the request counts. The session can repeat a clipped copy below it.
+        let rows = &screen.frame().rows;
+        for (y, line) in words.lines().enumerate() {
+            if rows
+                .iter()
+                .any(|r| r.which == Which::Queue && usize::from(r.y) == y)
+            {
+                let parts = line
+                    .split_whitespace()
+                    .filter_map(|word| word.strip_prefix("part-"));
+                read.extend(parts.map(str::to_owned));
+            }
+        }
         let code = if n % 2 == 0 { Code::Down } else { Code::Enter };
         !answered(&press(&mut screen, code, 1_000 * n)).is_empty()
     });
     assert!(sent.is_some(), "it never gets to the answers");
-    assert_eq!(read.len(), 400);
+    assert_eq!(read, (0..400).map(|n| n.to_string()).collect());
 }
 
 // [screen.guard]
@@ -2284,6 +2294,44 @@ fn what_stands_below_the_last_request_moves_up_once_after_the_answer() {
     }
 }
 
+// [sessions.count] [sessions.open] [screen.tap]
+#[test]
+fn a_status_change_moves_the_highlight_and_guards_the_old_position() {
+    for cols in [40, 60, 80, 240] {
+        let mut home = sample::busy();
+        home.sessions.truncate(3);
+        home.needs.clear();
+        home.recently_closed = 0;
+        let mut screen = on_a_day(home.clone(), cols, 40);
+        screen.input(
+            Input::Key(Key {
+                ctrl: true,
+                ..Key::plain(Code::Char('f'))
+            }),
+            1_000,
+        );
+        let position = |screen: &mut Screen, id: &str| {
+            let frame = screen.frame();
+            let row = frame
+                .rows
+                .iter()
+                .find(|r| r.which == Which::Sessions && r.region != Region::Side && r.key == id)
+                .unwrap();
+            (row.margins.left + 4, row.y)
+        };
+        let (col, row) = position(&mut screen, "s1");
+        home.sessions[1].state = SessionState::Done;
+        home.version += 1;
+        screen.daemon(all(home), 2_000);
+        assert_eq!(position(&mut screen, "s2"), (col, row), "{cols}");
+        assert_ne!(position(&mut screen, "s1"), (col, row), "{cols}");
+        screen.input(Input::Tap { col, row }, 2_001);
+        assert_eq!(screen.reading_session(), None, "{cols}");
+        press(&mut screen, Code::Enter, 3_000);
+        assert_eq!(screen.reading_session(), Some("s1"), "{cols}");
+    }
+}
+
 // [screen.tap]
 #[test]
 fn a_tap_counts_although_a_new_second_moves_its_row_away() {
@@ -2293,8 +2341,9 @@ fn a_tap_counts_although_a_new_second_moves_its_row_away() {
     press(&mut screen, Code::Down, 1_000);
     press(&mut screen, Code::Enter, 2_000);
     let session = |screen: &mut Screen| {
-        let rows = screen.frame().rows.iter();
-        let mut rows = rows.filter(|row| row.which == Which::Sessions && row.key == "s0");
+        // Aim at the last line so the next session moves into its place.
+        let rows = screen.frame().rows.iter().rev();
+        let mut rows = rows.filter(|row| row.which == Which::Sessions && row.key == "s1");
         rows.next().map(|row| (row.margins.left + 4, row.y))
     };
     assert!(text(&mut screen).contains("✓ All clear"));
@@ -2302,14 +2351,14 @@ fn a_tap_counts_although_a_new_second_moves_its_row_away() {
     screen.clock(sample::NOW + 2, 0);
     screen.input(Input::Tap { col, row }, 4_000);
     screen.frame();
-    assert_eq!(screen.reading_session(), Some("s0"));
+    assert_eq!(screen.reading_session(), Some("s1"));
     // A second click must not act on the newly pinned controls.
     screen.input(Input::Tap { col, row }, 4_150);
-    assert_eq!(screen.reading_session(), Some("s0"));
+    assert_eq!(screen.reading_session(), Some("s1"));
     press(&mut screen, Code::Esc, 4_600);
     assert!(session(&mut screen).unwrap().1 < row, "it has moved by now");
     screen.input(Input::Tap { col, row }, 5_500);
-    assert!(screen.reading_session().is_some_and(|other| other != "s0"));
+    assert!(screen.reading_session().is_some_and(|other| other != "s1"));
 }
 
 /// The requests of a tap, and where the highlight stands after it.
@@ -2629,6 +2678,10 @@ fn tapping_the_request_count_closes_the_list_like_esc_and_highlights_the_request
     });
     for cols in [40, 60, 80] {
         let mut home = sample::many(40);
+        // Keep enough matches to cover the queue. Make the first session the
+        // best match so moving up doesn't also scroll through other projects.
+        home.sessions[1].title = "Test the signing keys".into();
+        home.sessions[1].updated = sample::NOW;
         let mut needs = std::mem::take(&mut home.needs);
         needs.truncate(1);
         let feed = |home| FromDaemon::Event(HomeEvent::All(Box::new(home)));
@@ -2667,12 +2720,9 @@ fn tapping_the_request_count_closes_the_list_like_esc_and_highlights_the_request
         // The same rows, including the gaps, as closing the list and moving up.
         screen.input(find.clone(), 4_000);
         screen.input(key(Code::Esc), 5_000);
-        for ms in (6_000..).step_by(1_000).take(9) {
-            screen.frame();
-            if screen.focus != Which::Queue {
-                screen.input(key(Code::Up), ms);
-            }
-        }
+        screen.frame();
+        screen.input(key(Code::Up), 6_000);
+        assert_eq!(screen.focus, Which::Queue, "{cols} columns");
         assert_eq!(&after, screen.frame(), "{cols} columns");
     }
 }
@@ -2799,7 +2849,7 @@ fn a_command_leads_from_the_prompt_to_the_closed_sessions() {
             |effect: &Effect| matches!(effect, Effect::Ask(_, HomeRequest::FindClosed { .. }));
         assert!(asked.iter().any(closed), "{cols}: {asked:?}");
         assert_eq!((screen.focus, draft(&screen)), (Which::Sessions, "".into()));
-        assert!(text(&mut screen).contains("closed"), "{cols}");
+        assert!(text(&mut screen).contains("Closed"), "{cols}");
         for ms in [4_000, 5_000] {
             press(&mut screen, Code::Esc, ms);
         }

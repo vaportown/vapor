@@ -401,7 +401,7 @@ impl DaemonState {
                     state.sweep_panes(Self::now_secs()).await;
                 }
             };
-            tokio::join!(titles, sweep);
+            tokio::join!(titles, sweep, rex_link::keep_tabs(&state));
         })
     }
 
