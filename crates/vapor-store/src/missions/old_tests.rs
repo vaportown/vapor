@@ -816,6 +816,46 @@ fn a_failed_forum_export_after_rollback_keeps_the_edited_report() {
 }
 
 #[test]
+fn a_keyed_export_failure_does_not_hide_an_older_failure_after_rollback() {
+    let dir = TestDir::new("forum-mixed");
+    let db = forum_reports("news", "Posted to thr-1-a.");
+    let folder = dir.join("news");
+    let import = || db.move_old_missions(HOST, Some(&dir), NOW).unwrap();
+    std::fs::write(&folder, "Occupied").unwrap();
+    import();
+    // An earlier importer recorded the failure without a request ID.
+    sql(&db, "UPDATE mission_log SET request_id=NULL", &[]);
+    pass(&db, "news", 2, Some("Posted to thr-2-b."));
+    sql(
+        &db,
+        "UPDATE mission_records SET data=json_set(data,'$.mission.revision',7)",
+        &[],
+    );
+    import();
+    let blocked = get(&db, "news");
+    assert_eq!(
+        blocked
+            .log
+            .iter()
+            .filter(|e| e.text.contains("couldn't be saved"))
+            .count(),
+        2
+    );
+    std::fs::remove_file(&folder).unwrap();
+    import();
+    let restored = get(&db, "news");
+    for thread in ["thr-1-a", "thr-2-b"] {
+        let file = folder.join(format!("{thread}.md"));
+        assert!(std::fs::read_to_string(file).unwrap().ends_with("Page 2\n"));
+    }
+    assert!(restored.log.starts_with(&blocked.log));
+    assert_eq!(restored.log.len(), blocked.log.len() + 2);
+    import();
+    assert_eq!(get(&db, "news"), restored);
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2);
+}
+
+#[test]
 fn a_newer_forum_export_during_rollback_closes_all_failures_for_its_thread() {
     for keyed in [true, false] {
         let dir = TestDir::new("forum-downgrade");

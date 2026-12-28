@@ -982,22 +982,21 @@ fn saved_thread(text: &str) -> Option<&str> {
 /// Older failures named only the title. An import wrote one note per distinct thread,
 /// in checkpoint order, before logging the results. Reconstruct that order only when
 /// the whole batch agrees with the saved links. Titles can change or repeat.
-fn earlier_reports(
-    conn: &SqliteConn,
-    host: &str,
-    id: &str,
-) -> Result<BTreeMap<u64, String>, String> {
+/// Keep newer failure notes in the sequence so results from a later import
+/// cannot join the previous batch. Their keys establish their own identities.
+fn earlier_reports(conn: &SqliteConn, host: &str, id: &str) -> Result<Vec<(u64, String)>, String> {
     let rows = conn.query_cached(
-        "SELECT l.seq,l.text,r.checkpoint FROM mission_log l
+        "SELECT l.seq,l.text,r.checkpoint,l.request_id FROM mission_log l
          LEFT JOIN mission_runs r ON r.id=l.session_id AND r.mission_id=l.mission_id AND r.host=?2
          WHERE l.mission_id=?1 AND (
              (l.author='vapor' AND l.kind='note' AND l.session_id IS NULL
-              AND l.request_id IS NULL AND l.text GLOB 'What it wrote in Vapor Forum[,:]*')
+              AND (l.request_id IS NULL OR l.request_id GLOB 'forum-export/*')
+              AND l.text GLOB 'What it wrote in Vapor Forum[,:]*')
              OR (l.kind IN ('result','problem') AND r.checkpoint IS NOT NULL))
          ORDER BY l.seq",
         &[id.into(), host.into()],
     )?;
-    let mut failed = BTreeMap::new();
+    let mut failed = Vec::new();
     let mut rest = rows.as_slice();
     while !rest.is_empty() {
         let (notes, tail) = rest.split_at(rest.iter().take_while(|r| r.text(2).is_empty()).count());
@@ -1019,8 +1018,9 @@ fn earlier_reports(
             continue;
         }
         for (note, thread) in notes.iter().zip(ids) {
-            if note.text(1).starts_with("What it wrote in Vapor Forum,") {
-                failed.insert(note.get_u64(0), thread.to_owned());
+            if note.text(3).is_empty() && note.text(1).starts_with("What it wrote in Vapor Forum,")
+            {
+                failed.push((note.get_u64(0), thread.to_owned()));
             }
         }
     }
@@ -1072,7 +1072,7 @@ fn retries(conn: &SqliteConn, host: &str) -> Result<BTreeMap<(String, String), u
         let mut earlier = if failures.iter().any(|row| row.text(2).is_empty()) {
             earlier_reports(conn, host, id)?
         } else {
-            BTreeMap::new()
+            Vec::new()
         };
         // An older binary can save the report after a rollback without naming
         // the failure it resolved. A later save closes all earlier attempts,
@@ -1091,7 +1091,12 @@ fn retries(conn: &SqliteConn, host: &str) -> Result<BTreeMap<(String, String), u
         for row in failures {
             let seq = row.get_u64(1);
             let thread = if row.text(2).is_empty() {
-                earlier.remove(&seq)
+                // The log is ordered by sequence. Already recovered entries may
+                // be absent from the retry list, so look up the exact note.
+                earlier
+                    .binary_search_by_key(&seq, |entry| entry.0)
+                    .ok()
+                    .map(|index| std::mem::take(&mut earlier[index].1))
             } else {
                 keyed_thread(conn, host, id, row.text(2))?
             };
@@ -1107,14 +1112,15 @@ fn retries(conn: &SqliteConn, host: &str) -> Result<BTreeMap<(String, String), u
 
 fn reports(conn: &SqliteConn, host: &str, folder: &Path) -> Result<Reports, String> {
     let mut reports = Reports::default();
-    let mut seen = BTreeSet::new();
-    for ((id, thread), seq) in retries(conn, host)? {
-        if let Some(Report::Saved(text)) = report(conn, &folder.join(safe(&id)), &thread)? {
+    let mut seen = retries(conn, host)?;
+    for ((id, thread), seq) in &seen {
+        if let Some(Report::Saved(text)) = report(conn, &folder.join(safe(id)), thread)? {
             let note = report_note(text, Some(format!("forum-recovered/{seq}")));
             reports.recovered.push((id.clone(), note));
         }
-        seen.insert((id, thread));
     }
+    // The retry notes are complete. Keep the keys to avoid exporting a
+    // thread twice when a new pass also mentions it.
     for run in conn.query(
         "SELECT mission_id,checkpoint,id FROM mission_runs r WHERE host=?1 AND checkpoint IS NOT NULL
            AND r.id NOT IN (SELECT session_id FROM mission_log
@@ -1124,7 +1130,7 @@ fn reports(conn: &SqliteConn, host: &str, folder: &Path) -> Result<Reports, Stri
     )? {
         let mission = run.get_string(0);
         for thread in threads(run.text(1)) {
-            if seen.insert((mission.clone(), thread.to_owned()))
+            if seen.insert((mission.clone(), thread.to_owned()), 0).is_none()
                 && let Some(line) = report(conn, &folder.join(safe(&mission)), thread)?
             {
                 let note = match line {
