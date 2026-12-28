@@ -10,7 +10,7 @@ use super::*;
 use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use vapor_os::private_file;
 use vapor_proto::home::Family;
@@ -465,12 +465,22 @@ fn move_later_results(
          ORDER BY started,rowid",
         &[id.into()],
     )? {
-        move_result(conn, id, &run)?;
+        // If every report is already pending, only the result is new.
+        // Keep it out of the previous import's title-only report batch.
+        let key = files
+            .is_empty()
+            .then(|| format!("import-result/{}", run.text(0)));
+        move_result(conn, id, &run, key)?;
     }
     Ok(())
 }
 
-fn move_result(conn: &SqliteConn, id: &str, run: &SqlRow) -> Result<(), String> {
+fn move_result(
+    conn: &SqliteConn,
+    id: &str,
+    run: &SqlRow,
+    key: Option<String>,
+) -> Result<(), String> {
     let Some(mut text) = run.get_opt_string(2) else {
         return Ok(());
     };
@@ -490,7 +500,7 @@ fn move_result(conn: &SqliteConn, id: &str, run: &SqlRow) -> Result<(), String> 
         kind,
         text,
         session: Some(run.get_string(0)),
-        key: None,
+        key,
     };
     append(conn, id, &result, run.get_u64(1)).map(drop)
 }
@@ -612,7 +622,7 @@ fn move_one(
     let text = brief.instructions.clone();
     write(Author::Person, EntryKind::Brief, text, None, None, created)?;
     for run in &runs {
-        move_result(conn, id, run)?;
+        move_result(conn, id, run, None)?;
     }
     if !old.goals.is_empty() {
         let mut text = String::from("Its goals:");
@@ -957,7 +967,7 @@ fn review(
 
 #[derive(Default)]
 struct Reports {
-    new: BTreeMap<String, Vec<NewEntry>>,
+    new: HashMap<String, Vec<NewEntry>>,
     recovered: Vec<(String, NewEntry)>,
 }
 
@@ -992,7 +1002,7 @@ fn earlier_reports(conn: &SqliteConn, host: &str, id: &str) -> Result<Vec<(u64, 
              (l.author='vapor' AND l.kind='note' AND l.session_id IS NULL
               AND (l.request_id IS NULL OR l.request_id GLOB 'forum-export/*')
               AND l.text GLOB 'What it wrote in Vapor Forum[,:]*')
-             OR (l.kind IN ('result','problem') AND r.checkpoint IS NOT NULL))
+             OR (l.kind IN ('result','problem') AND l.request_id IS NULL AND r.checkpoint IS NOT NULL))
          ORDER BY l.seq",
         &[id.into(), host.into()],
     )?;
@@ -1002,7 +1012,7 @@ fn earlier_reports(conn: &SqliteConn, host: &str, id: &str) -> Result<Vec<(u64, 
         let (notes, tail) = rest.split_at(rest.iter().take_while(|r| r.text(2).is_empty()).count());
         let (runs, tail) = tail.split_at(tail.iter().take_while(|r| !r.text(2).is_empty()).count());
         rest = tail;
-        let mut seen = BTreeSet::new();
+        let mut seen = HashSet::new();
         let ids: Vec<_> = runs
             .iter()
             .flat_map(|r| threads(r.text(2)))
@@ -1077,15 +1087,16 @@ fn retries(conn: &SqliteConn, host: &str) -> Result<BTreeMap<(String, String), u
         // An older binary can save the report after a rollback without naming
         // the failure it resolved. A later save closes all earlier attempts,
         // even if the person has since removed that file.
-        let mut saved = BTreeMap::new();
-        for link in conn.query_cached(
+        let links = conn.query_cached(
             "SELECT seq,text FROM mission_log WHERE mission_id=?1 AND seq>?2
              AND author='vapor' AND kind='note' AND session_id IS NULL
              AND text GLOB 'What it wrote in Vapor Forum: *' ORDER BY seq",
             &[id.into(), failures[0].get_u64(1).into()],
-        )? {
+        )?;
+        let mut saved = HashMap::new();
+        for link in &links {
             if let Some(thread) = saved_thread(link.text(1)) {
-                saved.insert(thread.to_owned(), link.get_u64(0));
+                saved.insert(thread, link.get_u64(0));
             }
         }
         for row in failures {
@@ -1101,7 +1112,7 @@ fn retries(conn: &SqliteConn, host: &str) -> Result<BTreeMap<(String, String), u
                 keyed_thread(conn, host, id, row.text(2))?
             };
             if let Some(thread) = thread
-                && saved.get(&thread).is_none_or(|&at| at < seq)
+                && saved.get(thread.as_str()).is_none_or(|&at| at < seq)
             {
                 retry.insert((id.to_owned(), thread), seq);
             }
@@ -1159,10 +1170,11 @@ fn report_note(mut text: String, key: Option<String>) -> NewEntry {
 
 /// The Forum threads that a text names, such as `thr-1766448000000-0000-0123456789abcdef`.
 fn threads(text: &str) -> impl Iterator<Item = &str> {
-    text.match_indices("thr-").map(move |(at, _)| {
+    text.match_indices("thr-").filter_map(move |(at, _)| {
         let id = &text[at..];
         let end = id.find(|c: char| !c.is_ascii_alphanumeric() && c != '-');
-        id[..end.unwrap_or(id.len())].trim_end_matches('-')
+        let thread = id[..end.unwrap_or(id.len())].trim_end_matches('-');
+        (thread.len() > "thr-".len()).then_some(thread)
     })
 }
 
@@ -1235,6 +1247,8 @@ fn safe(id: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     include!("old_tests.rs");
 
     fn ask_day(db: &VaporStore, key: &str) {

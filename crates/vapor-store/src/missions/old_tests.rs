@@ -743,7 +743,7 @@ fn a_failed_forum_export_recovers_once_even_if_its_log_write_is_interrupted() {
 #[test]
 fn a_failed_forum_export_logged_by_an_earlier_release_retries_only_the_failed_thread() {
     let dir = TestDir::new("forum-earlier");
-    let db = forum_reports("news", "Posted to thr-1-a and thr-2-b.");
+    let db = forum_reports("news", "IDs use thr-*. Posted to thr-1-a and thr-2-b.");
     moved(&db);
     // Earlier versions recorded the title and error, without the thread ID.
     sql(&db, "UPDATE mission_log SET seq=seq+100", &[]);
@@ -850,6 +850,53 @@ fn a_keyed_export_failure_does_not_hide_an_older_failure_after_rollback() {
     }
     assert!(restored.log.starts_with(&blocked.log));
     assert_eq!(restored.log.len(), blocked.log.len() + 2);
+    import();
+    assert_eq!(get(&db, "news"), restored);
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2);
+}
+
+#[test]
+fn an_import_without_report_notes_cannot_hide_a_pending_export() {
+    let dir = TestDir::new("forum-repeat");
+    let db = forum_reports("news", "Posted to thr-1-a.");
+    let folder = dir.join("news");
+    let import = || db.move_old_missions(HOST, Some(&dir), NOW).unwrap();
+    std::fs::write(&folder, "Occupied").unwrap();
+    import();
+
+    // A rollback adds a title-only failure for a different thread.
+    pass(&db, "news", 2, Some("Posted to thr-2-b."));
+    let failed = report_note(
+        "What it wrote in Vapor Forum, News, couldn't be saved: Busy".into(),
+        None,
+    );
+    db.write_missions(|conn| move_later_results(conn, "news", &[failed], NOW))
+        .unwrap();
+    let blocked = get(&db, "news");
+
+    // Both exports are pending, so a later pass naming A adds only its result.
+    pass(&db, "news", 3, Some("Updated thr-1-a."));
+    sql(
+        &db,
+        "UPDATE mission_records SET data=json_set(data,'$.mission.revision',9)",
+        &[],
+    );
+    import();
+    let again = get(&db, "news");
+    assert!(again.log.starts_with(&blocked.log));
+    let added = &again.log[blocked.log.len()..];
+    assert!(added.iter().any(|e| e.text == "Updated thr-1-a."));
+    assert!(!added.iter().any(|e| e.text.contains("Vapor Forum")));
+    std::fs::remove_file(&folder).unwrap();
+    import();
+    for thread in ["thr-1-a", "thr-2-b"] {
+        let file = folder.join(format!("{thread}.md"));
+        assert!(file.exists(), "missing {thread}");
+        assert!(std::fs::read_to_string(file).unwrap().ends_with("Page 2\n"));
+    }
+    let restored = get(&db, "news");
+    assert!(restored.log.starts_with(&again.log));
+    assert_eq!(restored.log.len(), again.log.len() + 2);
     import();
     assert_eq!(get(&db, "news"), restored);
     assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2);
