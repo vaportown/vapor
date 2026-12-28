@@ -44,8 +44,6 @@ const LAST_WORDS: Duration = Duration::from_millis(1_500);
 /// After this long, someone may have signed in to another account in a profile.
 const SEAT_FOR: u64 = 6 * HOUR;
 
-const NOT_LOADED: Problem = Problem::Unclear("Claude's usage page didn't load");
-
 /// The address of Vapor Browser.
 pub fn resolve_browser_url() -> String {
     let set = std::env::var("VAPOR_BROWSER_URL").unwrap_or_default();
@@ -106,6 +104,8 @@ pub fn pending_since(journal: &Path, login: &str, ends: Option<u64>) -> Option<u
 pub enum Problem {
     /// Vapor Browser isn't there.
     NoBrowser,
+    /// The account or offer list didn't load. No press was attempted.
+    NotLoaded,
     /// No profile in Vapor Browser is signed in to this login's organization.
     SignedOut,
     NoOffer,
@@ -122,6 +122,7 @@ impl fmt::Display for Problem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match *self {
             Self::NoBrowser => "Vapor Browser isn't running",
+            Self::NotLoaded => "Claude's usage page didn't load",
             Self::SignedOut => "Vapor Browser isn't signed in to this login on claude.ai",
             Self::NoOffer => "Claude has no reset for this login",
             Self::Blocked(_) => "Claude isn't letting Vapor use the reset yet",
@@ -247,7 +248,7 @@ impl<'a> Visit<'a> {
         // The settings frame can load before the list. Only an offer can have unfamiliar words.
         let page = self
             .read_until(&tab, PAGE_WITHIN, listed)
-            .map_err(|_| NOT_LOADED)?;
+            .map_err(|_| Problem::NotLoaded)?;
         let known = |page: &Page| {
             let offers = page.offers(self.now, self.utc_offset);
             !page.at_limit() && offers.first().is_some_and(|(offer, _)| offer.known)
@@ -256,9 +257,9 @@ impl<'a> Visit<'a> {
             return Ok((tab, page));
         }
         let later = self.read_until(&tab, LIST_WITHIN, known);
-        let page = later.or_else(|last| last.map(|page| *page).ok_or(NOT_LOADED))?;
+        let page = later.or_else(|last| last.map(|page| *page).ok_or(Problem::NotLoaded))?;
         if !listed(&page) {
-            return Err(NOT_LOADED);
+            return Err(Problem::NotLoaded);
         }
         if page.at_limit() || (page.disabled && !known(&page)) {
             let ends = page
@@ -293,7 +294,7 @@ impl<'a> Visit<'a> {
             let tab = self.open(ACCOUNT_PAGE, &profile);
             let read = |tab| {
                 self.read_until(&tab, PAGE_WITHIN, says)
-                    .map_err(|_| NOT_LOADED)
+                    .map_err(|_| Problem::NotLoaded)
             };
             let page = match tab.and_then(read) {
                 Ok(page) => page,
@@ -319,7 +320,7 @@ impl<'a> Visit<'a> {
 
     fn open(&self, url: &str, profile: &str) -> Result<Tab<'a>, Problem> {
         let id = self.browser.open_tab(url, profile, self.until);
-        let id = id.map_err(|_| NOT_LOADED)?;
+        let id = id.map_err(|_| Problem::NotLoaded)?;
         Ok(Tab {
             _closes: TabGuard::new(self.browser, id.clone()),
             id,

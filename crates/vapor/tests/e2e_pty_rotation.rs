@@ -7038,6 +7038,96 @@ dd bs=1 count={size} of=$name-words 2>/dev/null
         }
     }
 
+    // [settings.now] Codex may keep drawing its timer indefinitely without
+    // ending the turn or writing a terminal API failure to its conversation.
+    fn real_pty_recovers_a_codex_network_wait_once() {
+        let dir = unique_temp_dir("codex-network");
+        let cfg = dir.join("cfg");
+        fs::create_dir_all(&cfg).unwrap();
+        let screen = |status: &str, draft: &str| {
+            format!(
+                "\x1b[2J\x1b[H{status}\r\n\r\n» {draft}\r\n\r\n  GPT-6.3 Astra max · ~/work · Review build · Main [default]\r\n  ← for agents · ? for shortcuts · ⌃/ for side"
+            )
+        };
+        let empty = "Ask Codex to do anything";
+        let wait = screen(
+            "• Reconnecting... waiting for network (1h 09m 19s • esc to interrupt)\r\n  └ Connection failed: error sending request",
+            empty,
+        );
+        let stopped = "■ Conversation interrupted - tell the model what to do differently.";
+        const ID: &str = "01a29d9f-6a00-7222-8333-444455556666";
+        let meta = serde_json::json!({"type":"session_meta",
+            "payload":{"id":ID,"cwd":dir.to_string_lossy(),"source":"cli","model_provider":"openai"}});
+        let script = dir.join("codex");
+        write_executable_script(
+            &script,
+            &format!(
+                r#"#!/bin/sh
+{WATCHDOG}
+stty raw -echo min 0 time 40
+day=$CODEX_HOME/sessions/2026/12/22
+mkdir -p "$day"
+exec 3>>"$day/rollout-2026-12-22T12-00-00-{ID}.jsonl"
+printf '%s\n' '{meta}' '{{"type":"event_msg","payload":{{"type":"task_started","turn_id":"t1"}}}}' >&3
+cat '{waiting}'
+{esc}
+[ "$esc" = 1b ] || exit 2
+printf '%s\n' '{{"type":"event_msg","payload":{{"type":"turn_aborted","turn_id":"t1"}}}}' >&3
+cat '{idle}'
+{READ_TEXT}
+[ "$text" = '{CONTINUE_PROMPT}' ] || exit 3
+cat '{draft}'
+{READ_ENTER}
+cat '{working}'
+stty raw -echo min 0 time 3
+{READ_TEXT}
+test -z "$text"
+"#,
+                waiting = frame_file(&dir, "wait", &wait),
+                esc = read_key("esc"),
+                idle = frame_file(&dir, "idle", &screen(stopped, empty)),
+                draft = frame_file(&dir, "draft", &screen(stopped, CONTINUE_PROMPT)),
+                working = frame_file(&dir, "working", samples::CODEX_WORKING),
+            ),
+        );
+        let store = LocalPoolStore::in_memory();
+        let mut login = make_claude_account("codex:a", "Account A", &cfg);
+        login.provider = ProviderKind::Codex;
+        store.upsert_account(login).unwrap();
+        let mut config = RunnerConfig::new(ProviderKind::Codex, dir.to_string_lossy());
+        config.cols = 160;
+        config.pace = fast_pace();
+        config.pace.idle_settle = Duration::from_millis(60);
+        config.pace.idle_recheck = Duration::from_millis(80);
+        config.continue_policy.first_wait_ms = 0;
+        let (events, sink) = event_log();
+        let host = SharedBuf::default();
+        let probes = AtomicU64::new(0);
+        let outcome = PtySessionRunner::new(config, store)
+            .with_network_check(move || {
+                use vapor_proto::network::State;
+                let (tx, rx) = mpsc::channel();
+                let sample = match probes.fetch_add(1, Ordering::Relaxed) {
+                    0 => State::Offline,
+                    _ => State::Online,
+                };
+                tx.send(sample).unwrap();
+                rx
+            })
+            .with_event_callback(sink)
+            .with_spawn_customizer(move |_, mut spec| {
+                spec.program = script.to_string_lossy().into_owned();
+                spec
+            })
+            .run_with_writer(host.clone(), None)
+            .unwrap();
+        assert_eq!(outcome.exit_code, 0, "{}", host.as_string());
+        assert!(events.lock().unwrap().iter().any(|event| matches!(event,
+            PoolEvent::SessionStatus { detail: Some(label), .. }
+                if label == vapor_proto::LiveActivity::WaitingForNetwork.label()
+        )));
+    }
+
     fn real_pty_continues_a_turn_that_failed_transiently_and_only_once() {
         check_continuation(true, false, false);
     }
@@ -18252,6 +18342,7 @@ exec perl -e '
     /// same required CI jobs, slowest first. A test listed here is a test this file has,
     /// like any other.
     pub(crate) const LONG_RUN: &[crate::harness::Trial] = trials![
+        real_pty_recovers_a_codex_network_wait_once,
         real_pty_claude_idle_session_on_a_full_login_goes_on_with_the_next_message,
         real_pty_claude_opened_again_by_hand_runs_what_it_ran_before,
         real_pty_codex_resume_by_id_starts_the_login_that_holds_the_conversation,

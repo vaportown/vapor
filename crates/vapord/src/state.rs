@@ -236,6 +236,7 @@ struct RuntimeNotes {
     local_logins: RwLock<crate::signins::Logins>,
     /// Each local Claude harness's sign-in expiry, and its renewals.
     claude_logins: crate::claude_login::LoginNotes,
+    network: crate::presence::Network,
     resets: crate::resets::Notes,
     trouble: crate::probe::Trouble,
     usage_payers: crate::probe::Payers,
@@ -299,6 +300,7 @@ impl Default for RuntimeNotes {
             native_login: RwLock::default(),
             local_logins: RwLock::default(),
             claude_logins: crate::claude_login::LoginNotes::default(),
+            network: crate::presence::Network::default(),
             resets: crate::resets::Notes::default(),
             trouble: crate::probe::Trouble::default(),
             usage_payers: crate::probe::Payers::default(),
@@ -915,6 +917,10 @@ impl DaemonState {
     /// Each local Claude harness's sign-in expiry, and its renewals.
     pub(crate) fn claude_logins(&self) -> &crate::claude_login::LoginNotes {
         &self.inner.runtime.claude_logins
+    }
+
+    pub(crate) fn network(&self) -> &crate::presence::Network {
+        &self.inner.runtime.network
     }
 
     pub(crate) fn resets(&self) -> &crate::resets::Notes {
