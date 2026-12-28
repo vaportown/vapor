@@ -108,24 +108,33 @@ fn the_installer_checks_both_the_latest_and_a_named_release_for_withdrawal() {
     let computer = Computer::new();
     let home = computer.home.path();
     let tools = computer.other();
-    // Only the release and reply change. Probe the machine once for all fifteen installs.
+    // Only the release and reply change. Probe the machine once for all installs.
     let functions = installer_functions();
     let target = computer.shell(&[], &format!("{functions}\ndetect_target"));
     let mocks = r#"
 detect_target() { printf '%s' "$TARGET"; }
 sleep() { :; }
 curl() (
+accept=""
 while [ "$#" -gt 0 ]; do
     case "$1" in
         -o) out="$2"; shift ;;
+        -H) accept="$2"; shift ;;
         https://*) url="$1" ;;
     esac
     shift
 done
 case "$url" in
     https://github.com/vaportown/vapor/releases/latest)
+        if [ ! -e "$HOME/retried" ]; then
+            : > "$HOME/retried"
+            printf 'https://github.com/vaportown/vapor/releases/tag/v0.7.9\n'
+            exit 22
+        fi
         echo https://github.com/vaportown/vapor/releases/tag/v0.8.0 ;;
     "https://vapor.town/api/update/check?product=vapor&version=0.8.0&channel=stable&os="*"&arch="*"&install=script")
+        # A cold Worker cannot look up releases, but it can serve withdrawals.
+        [ "$accept" = "Accept: application/vnd.vapor.withdrawals+json" ] || exit 22
         [ "$ANSWER" != offline ] || exit 22
         printf '%s' "$ANSWER" > "$out" ;;
     *) echo "$url" >> "$HOME/downloads"; : > "$out" ;;
@@ -177,7 +186,9 @@ esac
         "this one\n"
     );
 
-    // A later attempt can proceed. Stop it at the empty checksum file.
+    // The short response and the full reply from an older Worker both allow
+    // an eligible release to reach the checksum check.
+    assert!(install("", r#"{"blocked":[]}"#).contains("SHA256SUMS"));
     let why = install(
         "v0.8.0",
         r#"{"latest":{"version":"0.8.0","critical":false},
