@@ -1097,6 +1097,7 @@ async fn another_model_starts_for_the_default_only_as_the_person_saw_it() {
     assert_eq!(task.facets[FIRST_LOGIN], "codex:a");
     assert_eq!(task.facets[ONE_CLIENT], false);
     assert!(opened_here(&task));
+    check_stand_in_preview(&state, &task.id);
     let recent = &models::choices(&state).recent;
     assert!(vapor_core::choice::same(&recent[0], &opus), "{recent:?}");
     assert_eq!(recent.len(), 1);
@@ -1105,13 +1106,94 @@ async fn another_model_starts_for_the_default_only_as_the_person_saw_it() {
     task.state = TaskState::Exited;
     let id = task.id.clone();
     state.hold_tasks().upsert(task);
-    let HomeReply::Draft { choice, .. } = open(&state, id, None).await.unwrap() else {
+    let HomeReply::Draft { choice: draft, .. } = open(&state, id, None).await.unwrap() else {
         panic!("expected the prompt")
     };
-    assert!(vapor_core::choice::same(&choice, &opus), "{choice:?}");
+    assert!(vapor_core::choice::same(&draft, &opus), "{draft:?}");
 
     week("codex:a", 10_000).await;
     assert_eq!(ask('d', astra).await, (changed(other), None));
+
+    // In the other direction, Codex's persistent mode must not follow the session to Opus.
+    week("claude:a", 4_000).await;
+    let default = Some(choice(Family::Astra, Effort::Persistent));
+    let prompt = "Review the build".into();
+    let key = "e".repeat(32);
+    start(&state, key.clone(), prompt, opus, None, default, None)
+        .await
+        .unwrap();
+    let row = crate::home::sessions::read(&state, &[]).1.pop().unwrap();
+    assert_eq!(row.id, key);
+    assert_eq!(
+        (row.client, row.family, row.effort),
+        (Client::Claude, Some(Family::Opus), Some(Effort::Max))
+    );
+}
+
+// [sessions.live] [sessions.options]
+fn check_stand_in_preview(state: &DaemonState, id: &str) {
+    use vapor_proto::dispatch::Launched;
+    use vapor_proto::{AttachTaskRequest, SessionId};
+
+    // The pane can outlive a restart between dispatch and the first registration.
+    let next = state.restarted();
+    next.reload_tasks();
+    let row = |state| crate::home::sessions::read(state, &[]).1.pop().unwrap();
+    let first = row(state);
+    let identity = |s: &vapor_proto::home::Session| (s.client, s.family, s.effort, s.ultra);
+    let astra = (Client::Codex, Some(Family::Astra), Some(Effort::Max), false);
+    assert_eq!(identity(&first), astra);
+    assert_eq!((first.login, first.launch), (None, None));
+    assert_eq!(identity(&row(&next)), astra);
+
+    // The wrapper registers the login before it reports what the client ran.
+    let register = |provider, login: &str, launch| {
+        let request = AttachTaskRequest {
+            pid: 1,
+            host_id: None,
+            session_id: SessionId("first".into()),
+            account_id: AccountId(login.into()),
+            rex_block: None,
+            native_session_id: None,
+        };
+        next.hold_tasks()
+            .attach_registered(id, &request, None, Some((provider, None)), 30, launch)
+            .unwrap();
+        row(&next)
+    };
+    let claimed = register(ProviderKind::Codex, "codex:a", None);
+    assert_eq!(identity(&claimed), astra);
+    assert_eq!(claimed.login.as_deref(), Some("codex:a"));
+    assert_eq!(claimed.launch, None);
+
+    let ran = Launched {
+        client: Client::Codex,
+        model: "gpt-6.2-sol".into(),
+        effort: Some(Effort::High),
+        changed: true,
+    };
+    let actual = register(ProviderKind::Codex, "codex:a", Some(&ran));
+    assert_eq!(
+        identity(&actual),
+        (Client::Codex, Some(Family::Sol), Some(Effort::High), false)
+    );
+    assert_eq!(actual.launch.as_ref(), Some(&ran));
+
+    // A different login can win before the client starts, even on the same client.
+    next.reload_tasks();
+    let unknown = register(ProviderKind::Codex, "codex:b", None);
+    assert_eq!((unknown.client, unknown.family), (Client::Codex, None));
+    next.reload_tasks();
+    let other = register(ProviderKind::Claude, "claude:a", None);
+    assert_eq!(
+        (other.client, other.family),
+        (Client::Claude, Some(Family::Opus))
+    );
+
+    let mut reopened = next.get_task(id).unwrap();
+    open_again(&mut reopened, "second", None);
+    next.hold_tasks().upsert(reopened);
+    assert_eq!(identity(&row(&next)), identity(&other));
 }
 
 #[tokio::test]

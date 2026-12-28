@@ -481,10 +481,12 @@ async fn begin_from(
                 let mut task = record(&state, id, new)?;
                 connections::ordinary(&state, &task.cwd).await?;
                 if let Some((default, shown)) = &stands_in {
-                    let login = models::stands_in(&state, default, shown)?;
-                    if shown.target != Target::Model(family) {
+                    let (runs, login) = models::stands_in(&state, default, shown)?;
+                    if runs.family != family {
                         task.facets.insert(ONE_CLIENT.into(), false.into());
                         task.facets.insert(FIRST_LOGIN.into(), login.0.into());
+                        task.facets
+                            .insert(crate::tasks::STAND_IN.into(), json!(runs));
                     }
                 } else {
                     // A model that is used up or signed out must not start as another one.
@@ -1446,6 +1448,7 @@ fn open_again(task: &mut TaskRecord, key: &str, prompt: Option<String>) {
         RESUME_FACET,
         ENDED,
         MISSION_KEY,
+        crate::tasks::STAND_IN,
         vapor_proto::dispatch::Launched::FACET,
     ] {
         task.facets.remove(facet);
