@@ -1159,6 +1159,11 @@ impl Screen {
         let parts = match only {
             None if self.first_run() => all(self),
             None if let Some(page) = self.tab => self.tab_parts(page),
+            // A focused inline grid can hide the queue and usage to keep its
+            // selection visible. The cached row counts cannot express that.
+            None if self.in_grid(self.focus) && !self.has_tiles() => {
+                self.share(rows, &head, &board)
+            }
             None => match self.closed.filter(|_| self.open.is_some()) {
                 Some(rooms) => {
                     self.rooms = rooms;
