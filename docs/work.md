@@ -20,7 +20,7 @@ You can read closed requests, too. For earlier edits, append the oldest revision
 
 ## Change who follows up
 
-Use a [monitor](monitors.md) to wake a session when a build finishes. Choose a mission if you want a manager to decide what to do while you’re away.
+Use a [monitor](monitors.md) to wake this conversation when a build finishes. Use a [mission](missions.md) if the follow-up must survive closing the conversation. Transferring a request leaves its monitors in the original session.
 
 From your terminal outside a session, find a destination in the same project.
 

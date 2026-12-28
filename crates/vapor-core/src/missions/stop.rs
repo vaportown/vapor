@@ -185,6 +185,12 @@ fn worker_busy(worker: &Worker, seen: Option<&SeenSession>) -> bool {
 }
 
 impl Work<'_> {
+    fn unread_for_stop(&self) -> impl Iterator<Item = &Entry> {
+        self.view.unread.iter().filter(|entry| {
+            entry.seq > self.step.read_to && !self.step.manager.read_ahead.contains(&entry.seq)
+        })
+    }
+
     fn clear_stop_status(&mut self) {
         if is_stop_status(&self.step.status_line) {
             self.step.status_line.clear();
@@ -351,6 +357,25 @@ impl Work<'_> {
             }
         }
 
+        // [missions.stop] A result can arrive during a pause, while a
+        // worker is writing, or after a turn chose its entries. Withdraw
+        // the provisional verdict before the manager can take another turn.
+        if self.step.done
+            && self.step.manager.stop.outcome.is_none()
+            && (self.step.lines.iter().any(|line| {
+                line.author != Author::Manager
+                    && matches!(line.kind, EntryKind::Result | EntryKind::Problem)
+            }) || self.unread_for_stop().any(|entry| {
+                entry.author != Author::Manager
+                    && matches!(entry.kind, EntryKind::Result | EntryKind::Problem)
+                    && !self.step.manager.watches.obsolete(entry)
+            }))
+        {
+            self.step.done = false;
+            self.step.manager.done = 0;
+            self.step.status_line.clear();
+        }
+
         if self.step.status != Status::Active || self.step.manager.turn.is_some() {
             return;
         }
@@ -365,15 +390,7 @@ impl Work<'_> {
                 .and_then(|id| self.view.seen.sessions.get(id));
             worker_busy(w, seen)
         });
-        let pending_news = self.step.lines.iter().any(|line| {
-            line.author != Author::Manager
-                && matches!(line.kind, EntryKind::Result | EntryKind::Problem)
-        }) || self.view.unread.iter().any(|entry| {
-            entry.seq > self.step.read_to
-                && !self.step.manager.read_ahead.contains(&entry.seq)
-                && self.wakes(entry)
-        });
-        if self.step.done && !workers_busy && !pending_news {
+        if self.step.done && !workers_busy && !self.unread_for_stop().any(|e| self.wakes(e)) {
             self.step.status = Status::Paused;
             self.step.manager.stop.outcome = Some(StopOutcome::Finished);
             if self.step.manager.stop.asked.take().is_some() {
