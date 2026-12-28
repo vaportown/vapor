@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use vapor_core::find::{CLOSED, Found, Query};
 use vapor_core::naming::title_from_intent;
+use vapor_proto::dispatch::Launched;
 use vapor_proto::home::{
     Chapter, Client, Effort, Family, Group, HomeReply, Need, NeedKind, Place, Refusal, Role,
     SUMMARY_FUEL, Secs, Session, SessionState,
@@ -1114,9 +1115,13 @@ pub(crate) fn current_source(task: &TaskRecord, source: &str) -> bool {
         && conversation(task).as_deref() == Some(source)
 }
 
-/// The client that a session runs.
+/// The client for the wrapper command, including the way back to the preferred model.
 pub(crate) fn client(task: &TaskRecord) -> Client {
-    started(task).map_or_else(|| runs(task), |started| started.family.client())
+    client_for(task, started(task).as_ref())
+}
+
+fn client_for(task: &TaskRecord, model: Option<&Started>) -> Client {
+    model.map_or_else(|| runs(task), |model| model.family.client())
 }
 
 /// The client that the record names. For an OpenCode session it names the one that Vapor wraps
@@ -1160,10 +1165,30 @@ fn updated(task: &TaskRecord, closed: bool) -> Secs {
     }
 }
 
+/// The first registration can name the login before the wrapper reports the model.
+/// Keep the preview only while that login and client agree with the launch plan.
+fn stand_in(task: &TaskRecord) -> Option<Started> {
+    let value = task.facets.get(crate::tasks::STAND_IN)?;
+    if task.uses_connection() || task.facets.contains_key(Launched::FACET) {
+        return None;
+    }
+    let shown = serde_json::from_value::<Started>(value.clone()).ok()?;
+    match task.state {
+        TaskState::Launching if task.session_id.is_none() && task.account_id.is_none() => {
+            Some(shown)
+        }
+        TaskState::Working if runs(task) == shown.family.client() => {
+            let first = task.facets.get(vapor_proto::FIRST_LOGIN)?.as_str()?;
+            (task.account_id.as_ref()?.0 == first).then_some(shown)
+        }
+        _ => None,
+    }
+}
+
 fn session(task: &TaskRecord, panes: &Panes) -> Session {
-    use vapor_proto::dispatch::Launched;
     use vapor_proto::home::TurnEnd;
-    let (client, started) = (client(task), started(task));
+    let started = stand_in(task).or_else(|| started(task));
+    let client = client_for(task, started.as_ref());
     let launch = task
         .facets
         .get(Launched::FACET)

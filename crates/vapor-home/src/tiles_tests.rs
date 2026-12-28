@@ -128,6 +128,36 @@ fn a_tile_says_what_a_session_does_what_it_said_and_what_it_did_since() {
 
 // [sessions.live] [sessions.options] [screen.widths]
 #[test]
+fn the_tile_and_preview_show_the_dispatched_model_before_the_login_arrives() {
+    let home = busy();
+    let mut s = home.session("s9").unwrap().clone();
+    s.effort = Some(Effort::Max);
+    let login = s.login.take();
+    for width in [40, 60, 80] {
+        for pictures in [false, true] {
+            let cx = Cx {
+                pictures,
+                ..cx(width, 12)
+            };
+            let client = if pictures { "(Codex)" } else { "Cdx" };
+            for claimed in [None, login.clone()] {
+                s.login = claimed;
+                let tile = tile(&s, None, &home, &cx);
+                let preview = preview(&s, None, &[], &home, &cx);
+                for line in [tile.last().unwrap(), &preview[1]] {
+                    let text = line.text();
+                    assert!(
+                        text.contains(client) && text.contains("Astra max"),
+                        "{text}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+// [sessions.live] [sessions.options] [screen.widths]
+#[test]
 fn session_column_uses_one_muted_label_with_or_without_a_branch() {
     use Effort::{Max, Ultra, Xhigh};
     let home = busy();
