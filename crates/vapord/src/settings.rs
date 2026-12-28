@@ -14,7 +14,7 @@ use std::path::Path;
 use vapor_core::strength;
 use vapor_notify::{Need, Reason};
 use vapor_proto::dispatch::Started;
-use vapor_proto::home::{HomeReply, ModelRow, Refusal};
+use vapor_proto::home::{HomeReply, ModelRow, Personal, Refusal};
 use vapor_proto::settings::{
     LocalChoice, Quality, QualityRow, Row, Saved, Setting, Settings, SummaryReaders, Word,
 };
@@ -388,38 +388,56 @@ pub(crate) fn restore_client_limit(state: &DaemonState) {
 
 #[cfg(test)]
 pub(crate) fn read(state: &DaemonState) -> Settings {
-    for_models(state, &models::read(state))
+    for_models(state, &models::read(state), &models::preferences(state))
 }
 
-/// How strong new sessions start. A file that can't be read, or a word from a later Vapor,
-/// means the usual one, because no quality is off.
-pub(crate) fn quality(state: &DaemonState) -> Quality {
+/// Older versions stored the global effort in settings.json.
+pub(crate) fn legacy_quality(state: &DaemonState) -> Option<Quality> {
     let current = Current::new(state);
-    let saved = current.saved().ok().and_then(Saved::quality);
-    saved.unwrap_or_default()
+    current.saved().ok().and_then(Saved::quality)
 }
 
-pub(crate) fn for_models(state: &DaemonState, rows: &[ModelRow]) -> Settings {
-    list(&Current::new(state), rows)
+pub(crate) fn for_models(state: &DaemonState, rows: &[ModelRow], personal: &Personal) -> Settings {
+    list(&Current::new(state), rows, personal)
 }
 
-fn list(current: &Current<'_>, rows: &[ModelRow]) -> Settings {
-    let (confirmed, value, later, fixed, local_model) = match current.saved() {
+fn list(current: &Current<'_>, rows: &[ModelRow], personal: &Personal) -> Settings {
+    let saved = personal
+        .models
+        .iter()
+        .find(|model| Some(model.client()) == personal.home)
+        .map(|&model| {
+            let effort = personal
+                .efforts
+                .iter()
+                .find_map(|(f, e)| (*f == model).then_some(*e));
+            let mut start = Started::new(model, effort);
+            start.ultra = personal.ultra.contains(&model).then_some(true);
+            start
+        });
+    let value = personal.quality.unwrap_or_default();
+    let (confirmed, later, fixed, local_model) = match current.saved() {
         Ok(file) => (
             file.confirmed.is_some(),
-            file.quality().unwrap_or_default(),
-            matches!(file.model_quality, Some(Word::Later(_))),
-            None,
+            personal.revision.is_empty() && matches!(file.model_quality, Some(Word::Later(_))),
+            personal
+                .error
+                .as_ref()
+                .or_else(|| personal.problems.values().next())
+                .cloned(),
             file.local_model
                 .clone()
                 .filter(|m| vapor_providers::opencode::local::valid(m)),
         ),
-        Err(why) => (false, Quality::default(), false, Some(why), None),
+        Err(why) => (false, false, Some(why), None),
     };
     let means = |quality| {
         let starts = rows.iter().filter_map(|row| {
-            let model = strength::models(row.client)
+            let model = personal
+                .models
                 .iter()
+                .filter(|f| f.client() == row.client)
+                .chain(strength::models(row.client))
                 .find_map(|f| row.models.iter().find(|m| m.family == *f))?;
             let level = strength::initial(row.client, quality, &model.efforts);
             Some(Started::new(model.family, level))
@@ -431,7 +449,7 @@ fn list(current: &Current<'_>, rows: &[ModelRow]) -> Settings {
         fixed,
         best: means(Quality::Best),
         balanced: means(Quality::Balanced),
-        saved: models::saved_start(current.state).map(|start| start.words()),
+        saved: saved.map(|start| start.words()),
         note: later.then(|| LATER.to_owned()),
     };
     let rows = Setting::ALL
@@ -473,6 +491,7 @@ fn save(path: &Path, data: &impl serde::Serialize) -> Result<(), No> {
 #[derive(Default)]
 struct Changes {
     saved: Option<Saved>,
+    effort: Option<(String, Quality)>,
     summaries: Option<bool>,
     local_summaries: Option<bool>,
     other_clients: Option<bool>,
@@ -595,12 +614,18 @@ fn prepare(
     if confirm || quality.is_some() {
         let before = current.saved().map_err(failed)?;
         if let Some(value) = quality {
-            let word = Some(Word::Known(value));
-            // Best is there from the beginning, so choosing it writes nothing.
-            let usual = before.model_quality.is_none() && value == Quality::default();
-            if !usual && before.model_quality != word {
-                let file = changes.saved.get_or_insert_with(|| before.clone());
-                file.model_quality = word;
+            let p = models::preferences(state);
+            if let Some(why) = p.error.or_else(|| p.problems.into_values().next()) {
+                return Err(failed(why));
+            }
+            if value != p.quality.unwrap_or_default() {
+                changes.effort = Some((p.revision, value));
+            }
+            if before.model_quality.is_some() {
+                changes
+                    .saved
+                    .get_or_insert_with(|| before.clone())
+                    .model_quality = None;
             }
         }
         if confirm && before.confirmed.is_none() {
@@ -699,6 +724,13 @@ async fn change(
     if let Some(on) = changes.shepherd {
         crate::home::missions::set_shepherd(state, on).await?;
     }
+    // A failed config edit must not mark setup complete.
+    if let Some((revision, quality)) = changes.effort {
+        let edit = vapor_proto::home::DefaultEdit::Effort { quality };
+        models::change_default(state, revision, edit)
+            .await
+            .map_err(|no| failed(no.1))?;
+    }
     // If anything failed, ask again on the next visit.
     if let Some(saved) = changes.saved {
         let path = state.effective_home_dir().join(Saved::FILE);
@@ -711,16 +743,6 @@ async fn change(
     }
     if local_requested {
         models::refresh_opencode(state).await;
-    }
-    if quality.is_some() {
-        // Last, so that a refusal above leaves the saved models alone.
-        let writer = state.clone();
-        let forgot = crate::blocking::run(move || models::forget_levels(&writer)).await;
-        if !matches!(forgot, Ok(Ok(()))) {
-            return Err(failed(
-                "Vapor saved the setting but couldn't let go of the models saved before. Try again.",
-            ));
-        }
     }
     Ok(HomeReply::Done)
 }
@@ -1092,7 +1114,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn choosing_a_quality_forgets_the_models_saved_before() {
+    async fn choosing_default_effort_keeps_saved_models_and_explicit_levels() {
         use vapor_proto::home::{Choice, Client, Effort, Family, HomeRequest, Target};
 
         let dir = crate::TempDir::new("settings-saved-model");
@@ -1114,7 +1136,7 @@ mod tests {
         assert_eq!(row.saved.as_deref(), Some("Astra high"));
         assert_eq!(models::usual(&state, Family::Sonnet), Some(Effort::Low));
 
-        // The same word again also counts, because the saved models went before it.
+        // [prompt.default] A setting can never erase a personal choice.
         let best = HomeRequest::Set {
             to: BTreeMap::new(),
             quality: Some(Quality::Best),
@@ -1122,16 +1144,19 @@ mod tests {
             confirm: false,
         };
         assert_eq!(home::carry_out(&state, best).await, HomeReply::Done);
-        assert_eq!(read(&state).quality.unwrap().saved, None);
-        assert_eq!(models::usual(&state, Family::Sonnet), Some(Effort::Max));
+        assert_eq!(
+            read(&state).quality.unwrap().saved.as_deref(),
+            Some("Astra high")
+        );
+        assert_eq!(models::usual(&state, Family::Sonnet), Some(Effort::Low));
         let choices = models::choices(&state);
-        // Codex stays the person's client. Only its model and level follow the setting.
+        // The last saved model and its own effort stay together.
         assert_eq!(
             choices.default,
-            start(Target::Model(Family::Astra), Some(Effort::Max))
+            start(Target::Model(Family::Astra), Some(Effort::High))
         );
         let first = |client| vapor_core::choice::first_model(&choices, client);
-        assert_eq!(first(Client::Claude), Family::Opus);
+        assert_eq!(first(Client::Claude), Family::Sonnet);
 
         // A change of other settings keeps what was saved.
         let mission = start(Target::Mission, None);
@@ -1189,7 +1214,8 @@ mod tests {
         let saved: Saved = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(saved.rest["later"], 42);
 
-        // A word from a later Vapor changes nothing else, and it goes when they choose again.
+        // A word from a later Vapor is only relevant without a defaults section.
+        fs::write(dir.join(".config/vapor/config.toml"), "[update]\n").unwrap();
         fs::write(&path, r#"{"model-quality":"deepest","claim-resets":false}"#).unwrap();
         let row = read(&state).quality.unwrap();
         assert_eq!((row.value, row.fixed), (Quality::Best, None));
@@ -1611,18 +1637,20 @@ mod tests {
             panic!("accepted choices the daemon could not save");
         };
         assert_eq!(why, Refusal::Failed);
-        assert!(say.contains("couldn't save settings.json"), "{say}");
+        assert!(say.contains("couldn't save config.toml"), "{say}");
         assert!(!path.exists());
         assert!(folder.is_symlink());
 
-        fs::create_dir(folder.with_file_name("shared")).unwrap();
+        fs::remove_file(folder).unwrap();
+        fs::create_dir(folder).unwrap();
         let pending = read(&state);
         assert!(!pending.confirmed);
         assert!(pending.row(ClaimResets).unwrap().on);
         assert_eq!(pending.quality.unwrap().value, Quality::Best);
         assert_eq!(home::carry_out(&state, change).await, HomeReply::Done);
         let saved: Saved = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        assert_eq!(saved.model_quality, Some(Word::Known(Quality::Balanced)));
+        assert_eq!(saved.model_quality, None);
+        assert_eq!(read(&state).quality.unwrap().value, Quality::Balanced);
         assert_eq!(saved.claim_resets, Some(false));
         assert!(saved.confirmed.is_some());
     }
@@ -1737,7 +1765,7 @@ mod tests {
             "VAPOR_APPROVALS" => Some("review".into()),
             _ => Some("0".into()),
         };
-        let settings = list(&current, &[]);
+        let settings = list(&current, &[], &Personal::default());
         let overrides = [
             (ClaimResets, "VAPOR_AUTO_CLAIM_RESET"),
             (SwitchLogins, "VAPOR_AUTO_SWITCH_SLOT"),
@@ -1767,7 +1795,7 @@ mod tests {
         assert_eq!(file, Saved::read(Some(saved)).unwrap());
         assert_eq!(fs::read_to_string(approvals).unwrap(), r#"{"mode":"auto"}"#);
         current.env = |_| Some("on".into());
-        let restored = list(&current, &[]);
+        let restored = list(&current, &[], &Personal::default());
         for (setting, _) in overrides {
             let row = restored.row(setting).unwrap();
             assert!(row.on && row.fixed.is_none());
@@ -1952,6 +1980,54 @@ mod tests {
         assert_eq!(missions.len(), 1);
         assert_eq!(missions[0].models, vec![vapor_proto::home::Family::Sonnet]);
         assert_eq!(missions[0].effort, Some(vapor_proto::home::Effort::Low));
+    }
+
+    // [prompt.default] [settings.now] Local tasks do not use a subscription model.
+    #[tokio::test]
+    async fn local_model_setup_and_subscription_defaults_survive_each_other() {
+        use vapor_proto::home::Family;
+        let dir = crate::TempDir::new("settings-local-defaults");
+        let state = daemon(&dir);
+        let file = dir.join(".config/vapor/config.toml");
+        fs::write(
+            &file,
+            "[defaults]\nhome='codex'\ncodex='sol'\nclaude='sonnet'\n",
+        )
+        .unwrap();
+        let local = "muse-glimmer-1.5:30b";
+        set_choices(
+            &state,
+            BTreeMap::new(),
+            None,
+            Some(LocalChoice::Use(local.into())),
+            false,
+        )
+        .await
+        .unwrap();
+        set_choices(
+            &state,
+            BTreeMap::new(),
+            Some(Quality::Balanced),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        let again = daemon(&dir);
+        assert_eq!(local_model(&again).as_deref(), Some(local));
+        let p = models::preferences(&again);
+        assert_eq!(p.models, [Family::Sonnet, Family::Sol]);
+        assert_eq!(p.quality, Some(Quality::Balanced));
+        set_choices(
+            &again,
+            BTreeMap::new(),
+            None,
+            Some(LocalChoice::Clear),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(models::preferences(&again), p);
     }
 
     #[tokio::test]

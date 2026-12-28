@@ -41,7 +41,13 @@ pub fn effort(
     requested: Option<Effort>,
     offered: Option<&[Effort]>,
 ) -> Option<Effort> {
-    let want = requested.or_else(|| saved_level(choices, family));
+    let want = requested
+        .or_else(|| saved_level(choices, family))
+        .or_else(|| {
+            (choices.personal.ultra.contains(&family)
+                && offered.is_none_or(|levels| levels.contains(&Effort::Ultra)))
+            .then_some(Effort::Max)
+        });
     let client = family.client();
     match offered {
         Some(levels) => match want {
@@ -285,6 +291,32 @@ mod tests {
         assert_eq!(fit(&astra, Persistent), Some(Persistent), "its own name");
         assert_eq!(fit(&[Low, Persistent, Ultra], High), Some(Low));
         assert_eq!(fit(&[], High), None, "the model sets its own");
+    }
+
+    // [prompt.default] Ultra is explicit, and needs a compatible numeric level.
+    #[test]
+    fn ultra_without_an_explicit_level_uses_the_highest_numeric_offer() {
+        let mut choices = Home::empty().choices;
+        choices.personal.ultra.push(Family::Sol);
+        choices.quality = vapor_proto::settings::Quality::Balanced;
+        let levels = [
+            Effort::Medium,
+            Effort::Xhigh,
+            Effort::Persistent,
+            Effort::Ultra,
+        ];
+        assert_eq!(
+            effort(&choices, Family::Sol, None, Some(&levels)),
+            Some(Effort::Xhigh)
+        );
+        assert_eq!(
+            effort(&choices, Family::Sol, Some(Effort::Medium), Some(&levels)),
+            Some(Effort::Medium)
+        );
+        assert_eq!(
+            effort(&choices, Family::Sol, None, Some(&levels[..2])),
+            Some(Effort::Medium)
+        );
     }
 
     // [prompt.default]

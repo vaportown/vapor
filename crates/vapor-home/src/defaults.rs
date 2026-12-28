@@ -1,0 +1,852 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+//! Personal choices for new sessions. The picker and Settings use the same
+//! confirmation and send the exact revision the person reviewed.
+
+use crate::fit::Token;
+use crate::picker::{self, Pick};
+use crate::view::{Code, Cx, Did, Foot, Line, Piece, Tap, Then, Tone, wrap};
+use vapor_core::strength;
+use vapor_proto::ProviderKind;
+use vapor_proto::connection::{ConnectionDefault, Selection};
+use vapor_proto::home::{Client, DefaultEdit, Family, Home, HomeRequest, Target};
+use vapor_proto::settings::Quality;
+
+pub(crate) const OPEN: &str = "new-sessions";
+
+fn name(client: Client) -> &'static str {
+    match client {
+        Client::Claude => "Claude Code",
+        other => other.name(),
+    }
+}
+
+fn client(home: &Home) -> Option<Client> {
+    let personal = &home.choices.personal;
+    match home.choices.default.target {
+        Target::Mission | Target::Model(Family::Local) => None,
+        Target::Model(_) if home.models.is_empty() => personal.home,
+        Target::Model(f) => personal.home.or(Some(f.client())),
+        Target::Connection(c) => Some(c),
+    }
+}
+
+fn provider(client: Client) -> Option<ProviderKind> {
+    Some(match client {
+        Client::Claude => ProviderKind::Claude,
+        Client::Codex => ProviderKind::Codex,
+        Client::Antigravity => ProviderKind::Antigravity,
+        Client::OpenCode => return None,
+    })
+}
+
+pub(crate) fn paid(home: &Home, client: Client) -> Option<&ConnectionDefault> {
+    home.choices
+        .connection_policy
+        .defaults
+        .get(&provider(client)?)
+}
+
+fn saved(home: &Home, client: Client) -> Option<Family> {
+    home.choices
+        .personal
+        .models
+        .iter()
+        .copied()
+        .find(|f| f.client() == client)
+}
+
+fn automatic(home: &Home, client: Client) -> Option<Family> {
+    strength::models(client)
+        .iter()
+        .copied()
+        .find(|f| picker::find(home, *f).is_some())
+}
+
+fn only_connections(home: &Home, client: Client) -> bool {
+    connections(home, client).next().is_some()
+        && !home
+            .models
+            .iter()
+            .any(|r| r.client == client && !r.models.is_empty())
+}
+
+/// If the requested client has no row, or its logins have no room,
+/// the substitute's own source must be safe to use too.
+fn review_client(home: &Home) -> Option<Client> {
+    let p = &home.choices.personal;
+    let requested = client(home)?;
+    let model_client = |target| match target {
+        Target::Model(family) => Some(family.client()),
+        _ => None,
+    };
+    [
+        Some(requested),
+        model_client(home.choices.default.target),
+        home.choices
+            .instead
+            .as_ref()
+            .and_then(|offer| model_client(offer.choice.target)),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|&c| {
+        paid(home, c).is_some()
+            || p.problems.contains_key(&c)
+            || p.home == Some(c) && only_connections(home, c)
+    })
+}
+
+pub(crate) fn needs_choice(home: &Home) -> bool {
+    review_client(home).is_some() || home.choices.personal.error.is_some() && client(home).is_some()
+}
+
+/// A saved connection is a suggestion, never consent to use it. The person
+/// can choose a subscription from the same list for one start.
+pub(crate) fn notice(pick: &Pick, home: &Home) -> Option<String> {
+    let choice = pick.choice(home);
+    if picker::restricted(home) || picker::binding(&choice, home).is_some() {
+        return None;
+    }
+    let prefs = &home.choices.personal;
+    let client = match choice.target {
+        Target::Connection(c) if pick.unselected(home) => c,
+        _ if pick.explicit() => return None,
+        _ => review_client(home).or_else(|| client(home))?,
+    };
+    if let Some(d) = paid(home, client)
+        && (pick.unselected(home) || home.models.is_empty())
+    {
+        return Some(if d.stale {
+            format!("{} changed. Press Tab to review.", d.id)
+        } else {
+            format!("{} default · {} · Tab to choose", name(client), d.id)
+        });
+    }
+    if let Some(why) = prefs.error.as_ref().or_else(|| prefs.problems.get(&client)) {
+        return Some(why.clone());
+    }
+    if prefs.home == Some(client) && only_connections(home, client) && pick.unselected(home) {
+        return Some(format!("Tab to choose a {} connection.", name(client)));
+    }
+    let Target::Model(shown) = choice.target else {
+        return None;
+    };
+    if pick.instead(home).is_some() {
+        return None;
+    }
+    if let Some(wish) = saved(home, client)
+        && wish != shown
+        && picker::find(home, wish).is_none()
+    {
+        return Some(format!(
+            "{} unavailable. Using {}.",
+            wish.name(),
+            shown.name()
+        ));
+    }
+    (prefs.home.is_some()
+        && client != shown.client()
+        && !home.models.iter().any(|row| row.client == client))
+    .then(|| {
+        format!(
+            "{} unavailable. Using {}.",
+            name(client),
+            name(shown.client())
+        )
+    })
+}
+
+pub(crate) fn request(home: &Home, edit: DefaultEdit) -> HomeRequest {
+    HomeRequest::ChangeDefault {
+        revision: home.choices.personal.revision.clone(),
+        edit,
+    }
+}
+
+pub(crate) fn result(home: &Home, edit: &DefaultEdit) -> String {
+    let (which, what) = match edit {
+        DefaultEdit::Model { client, model, .. } => {
+            (*client, model.map_or("Automatic", Family::name))
+        }
+        DefaultEdit::Connection { selection, .. } => {
+            (Client::for_connection(selection), selection.id.as_str())
+        }
+        DefaultEdit::ForgetConnection { client, .. } => {
+            return format!("{} connection default removed.", name(*client));
+        }
+        DefaultEdit::ResetEffort { family } => {
+            return format!("{} uses the default effort.", family.name());
+        }
+        DefaultEdit::Effort { quality } => {
+            return format!("Default effort set to {}.", quality.label());
+        }
+        DefaultEdit::Home { client } => {
+            return client.map_or_else(
+                || "Home chooses automatically.".into(),
+                |c| format!("Home starts with {}.", name(c)),
+            );
+        }
+    };
+    if home.models.is_empty() {
+        return format!(
+            "{what} saved for {}. Use Tab to choose a connection.",
+            name(which)
+        );
+    }
+    let starts = match home.choices.default.target {
+        Target::Model(Family::Local) => "Local",
+        _ => client(home).map_or("a mission", name),
+    };
+    format!(
+        "{what} saved for {}. Home starts with {starts}.",
+        name(which)
+    )
+}
+
+fn lines(text: &str, tone: Tone, cx: &Cx) -> Vec<Line> {
+    wrap(text, cx.width.into(), 0)
+        .into_iter()
+        .map(|row| Line::new(OPEN, vec![Piece::new(tone, row)]))
+        .collect()
+}
+
+pub(crate) const REVIEW: &str = "connection/review/";
+pub(crate) const ACCEPT: &str = "save-default";
+pub(crate) const CANCEL: &str = "cancel-default";
+
+/// Keep the proposed change separate from the current highlight and draft.
+/// Losing the feed discards the confirmation together with its tap targets.
+#[derive(Debug, Clone)]
+pub(crate) struct Review {
+    revision: String,
+    edit: DefaultEdit,
+}
+
+impl Review {
+    pub(crate) fn needed(edit: &DefaultEdit) -> bool {
+        matches!(
+            edit,
+            DefaultEdit::Connection { .. }
+                | DefaultEdit::Model {
+                    previous: Some(_),
+                    ..
+                }
+                | DefaultEdit::ForgetConnection { .. }
+        )
+    }
+
+    pub(crate) fn new(home: &Home, edit: DefaultEdit) -> Self {
+        Self {
+            revision: home.choices.personal.revision.clone(),
+            edit,
+        }
+    }
+
+    pub(crate) fn confirm(self, home: &Home) -> Result<DefaultEdit, String> {
+        let available = match &self.edit {
+            DefaultEdit::Connection {
+                selection,
+                previous,
+                ..
+            } => {
+                home.choices.connections.contains(selection)
+                    && paid(home, Client::for_connection(selection)) == previous.as_ref()
+                    && home
+                        .choices
+                        .connection_policy
+                        .can_remember(selection.source.provider())
+            }
+            DefaultEdit::Model {
+                client,
+                model,
+                previous,
+                ..
+            } => {
+                !picker::restricted(home)
+                    && paid(home, *client) == previous.as_ref()
+                    && model.is_none_or(|f| picker::find(home, f).is_some())
+            }
+            DefaultEdit::ForgetConnection { client, previous } => {
+                paid(home, *client) == Some(previous)
+            }
+            _ => false,
+        };
+        if !available
+            || home.choices.connections_invalid
+            || home.choices.personal.revision != self.revision
+        {
+            return Err("Your choices changed. Review the default again.".into());
+        }
+        Ok(self.edit)
+    }
+
+    pub(crate) fn foot(cx: &Cx) -> Foot {
+        Foot {
+            left: vec![Token::new(Tone::Dim, "Esc cancel").tap(CANCEL)],
+            right: vec![
+                Token::new(
+                    Tone::Text,
+                    if cx.narrow() {
+                        "↵ save"
+                    } else {
+                        "Enter save default"
+                    },
+                )
+                .tap(ACCEPT),
+            ],
+        }
+    }
+
+    pub(crate) fn lines(&self, cx: &Cx) -> Vec<Line> {
+        let (title, detail, button) = match &self.edit {
+            DefaultEdit::Connection { selection: c, .. } => (
+                format!(
+                    "Use {} for new {} sessions?",
+                    c.id,
+                    name(Client::for_connection(c))
+                ),
+                format!(
+                    "{} · {}\nPayer label · {}\nAPI or cloud charges may apply.",
+                    picker::source(c),
+                    c.model,
+                    c.payer
+                ),
+                "Use connection",
+            ),
+            DefaultEdit::Model {
+                client,
+                model,
+                previous: Some(old),
+                ..
+            } => (
+                format!("Use your {} subscription?", name(*client)),
+                format!(
+                    "New sessions use {}. You can choose {} for one start.",
+                    model.map_or("the automatic model", Family::name),
+                    old.id
+                ),
+                "Use subscription",
+            ),
+            DefaultEdit::ForgetConnection { client, previous } => (
+                format!("Remove the {} default?", name(*client)),
+                format!("You can choose {} for one start.", previous.id),
+                "Remove default",
+            ),
+            _ => return Vec::new(),
+        };
+        let mut rows = lines(&title, Tone::Title, cx);
+        for part in detail.lines() {
+            rows.extend(lines(part, Tone::Text, cx));
+        }
+        rows.push(Line::new(
+            OPEN,
+            vec![
+                Piece::tap(Tone::Changed, button, ACCEPT),
+                Piece::tap(Tone::Dim, "   Cancel", CANCEL),
+            ],
+        ));
+        // Use the same movement guard as the connection picker. Even an
+        // identical name needs a fresh review after an endpoint change.
+        let key = format!(
+            "{REVIEW}{}",
+            serde_json::to_string(&self.edit).unwrap_or_default()
+        );
+        for line in &mut rows {
+            line.key.clone_from(&key);
+            line.asks = true;
+        }
+        rows[0].marked = cx.focused;
+        rows
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Page {
+    #[default]
+    Main,
+    Home,
+    Client(Client),
+    Effort,
+}
+
+impl Page {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Main => "New sessions",
+            Self::Home => "Home starts with",
+            Self::Client(c) => name(c),
+            Self::Effort => Quality::LABEL,
+        }
+    }
+}
+
+#[derive(Debug)]
+enum Action {
+    Open(Page),
+    Save(DefaultEdit),
+}
+
+struct Row {
+    key: String,
+    text: String,
+    action: Action,
+    on: bool,
+    group: Option<&'static str>,
+}
+
+impl Row {
+    fn open(page: Page, value: &str) -> Self {
+        let label = page.title();
+        Self {
+            key: label.into(),
+            text: format!("{label:<17}  {value}"),
+            action: Action::Open(page),
+            on: false,
+            group: None,
+        }
+    }
+
+    fn save(label: impl Into<String>, edit: DefaultEdit, on: bool) -> Self {
+        let text = label.into();
+        let key = match &edit {
+            DefaultEdit::Connection { selection, .. } => selection.token(),
+            _ => serde_json::to_string(&edit).unwrap_or_default(),
+        };
+        Self {
+            key,
+            text,
+            action: Action::Save(edit),
+            on,
+            group: None,
+        }
+    }
+}
+
+fn connections(home: &Home, client: Client) -> impl Iterator<Item = &Selection> {
+    home.choices
+        .connections
+        .iter()
+        .filter(move |c| Client::for_connection(c) == client)
+}
+
+fn clients(home: &Home) -> Vec<Client> {
+    Client::ALL
+        .into_iter()
+        .filter(|&c| {
+            c != Client::OpenCode
+                && (home
+                    .models
+                    .iter()
+                    .any(|r| r.client == c && !r.models.is_empty())
+                    || connections(home, c).next().is_some()
+                    || paid(home, c).is_some())
+        })
+        .collect()
+}
+
+fn summary(home: &Home, c: Client) -> String {
+    if let Some(d) = paid(home, c) {
+        return if d.stale {
+            format!("{} · changed", d.id)
+        } else {
+            format!("{} · connection", d.id)
+        };
+    }
+    if let Some(f) = saved(home, c) {
+        return if picker::find(home, f).is_some() {
+            f.name().into()
+        } else {
+            format!("{} · unavailable", f.name())
+        };
+    }
+    if let Some(f) = automatic(home, c) {
+        format!("Automatic · {}", f.name())
+    } else {
+        "Choose each time".into()
+    }
+}
+
+fn client_options(home: &Home, c: Client) -> Vec<Row> {
+    let mut rows = Vec::new();
+    let policy = &home.choices.connection_policy;
+    let previous = paid(home, c);
+    let choices = connections(home, c);
+    let mixed = connections(home, c).next().is_some() || previous.is_some();
+    if let Some(row) = home
+        .models
+        .iter()
+        .find(|r| r.client == c && !r.models.is_empty())
+        && !previous.is_some_and(|d| d.admin)
+    {
+        let mut model = |family: Option<Family>, label: String| {
+            let edit = DefaultEdit::Model {
+                client: c,
+                model: family,
+                effort: None,
+                ultra: false,
+                previous: previous.cloned(),
+            };
+            rows.push(Row::save(
+                label,
+                edit,
+                previous.is_none() && saved(home, c) == family,
+            ));
+        };
+        let auto = automatic(home, c).map_or("unavailable", Family::name);
+        model(None, format!("Automatic · {auto}"));
+        for m in crate::chooser::best_first(row) {
+            model(Some(m.family), m.family.name().to_owned());
+        }
+        if mixed {
+            rows[0].group = Some("Subscription");
+        }
+    }
+    let first = rows.len();
+    if let Some(provider) = provider(c)
+        && policy.can_remember(provider)
+    {
+        for selection in choices {
+            let text = format!(
+                "{} · {}\nPayer label · {}",
+                selection.id, selection.model, selection.payer
+            );
+            let edit = DefaultEdit::Connection {
+                selection: selection.clone(),
+                previous: previous.cloned(),
+                folder: None,
+            };
+            rows.push(Row::save(
+                text,
+                edit,
+                previous.is_some_and(|d| d.matches(selection)),
+            ));
+        }
+        if let Some(previous) = previous.filter(|p| first == 0 || p.stale) {
+            let edit = DefaultEdit::ForgetConnection {
+                client: c,
+                previous: previous.clone(),
+            };
+            rows.push(Row::save(
+                format!("Remove {} default", previous.id),
+                edit,
+                false,
+            ));
+        }
+    }
+    if let Some(row) = rows.get_mut(first) {
+        row.group = Some("API or cloud");
+    }
+    rows
+}
+
+fn main_options(home: &Home) -> Vec<Row> {
+    let p = &home.choices.personal;
+    let clients = clients(home);
+    let mut rows = Vec::new();
+    if clients.len() > 1
+        || p.home.is_some_and(|c| !clients.contains(&c))
+        || matches!(
+            home.choices.default.target,
+            Target::Mission | Target::Model(Family::Local)
+        )
+    {
+        let value = match home.choices.default.target {
+            Target::Mission => "Mission",
+            Target::Model(Family::Local) => "Local",
+            _ => p.home.map_or("Automatic", name),
+        };
+        rows.push(Row::open(Page::Home, value));
+    }
+    for c in clients {
+        rows.push(Row::open(Page::Client(c), &summary(home, c)));
+    }
+    if home
+        .models
+        .iter()
+        .any(|r| r.client != Client::OpenCode && !r.models.is_empty())
+    {
+        if let Some(row) = &home.settings.quality {
+            rows.push(Row::open(Page::Effort, row.value.label()));
+        }
+        let first = rows.len();
+        for f in Family::ALL {
+            let effort = p
+                .efforts
+                .iter()
+                .find(|(family, _)| *family == f)
+                .map(|(_, e)| e.name());
+            let ultra = p.ultra.contains(&f);
+            if effort.is_some() || ultra {
+                let label = format!(
+                    "Reset {} · {}{}",
+                    f.name(),
+                    effort.unwrap_or_default(),
+                    if ultra { " Ultra" } else { "" }
+                );
+                rows.push(Row::save(
+                    label,
+                    DefaultEdit::ResetEffort { family: f },
+                    false,
+                ));
+            }
+        }
+        if let Some(row) = rows.get_mut(first) {
+            row.group = Some("Saved effort · reset to follow the default");
+        }
+    }
+    rows
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Menu {
+    page: Page,
+    selected: Option<String>,
+    review: Option<Review>,
+}
+
+impl Menu {
+    fn rows(&self, home: &Home) -> Vec<Row> {
+        match self.page {
+            Page::Main => main_options(home),
+            Page::Client(c) => client_options(home, c),
+            Page::Home => std::iter::once(None)
+                .chain(clients(home).into_iter().map(Some))
+                .map(|c| {
+                    let chosen = home.choices.personal.home == c
+                        && !matches!(
+                            home.choices.default.target,
+                            Target::Mission | Target::Model(Family::Local)
+                        );
+                    Row::save(
+                        c.map_or("Automatic", name),
+                        DefaultEdit::Home { client: c },
+                        chosen,
+                    )
+                })
+                .collect(),
+            Page::Effort => Quality::ALL
+                .into_iter()
+                .map(|q| {
+                    Row::save(
+                        format!("{} · {}", q.label(), q.says()),
+                        DefaultEdit::Effort { quality: q },
+                        home.settings.quality.as_ref().is_some_and(|r| r.value == q),
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    fn index(&self, rows: &[Row]) -> Option<usize> {
+        if let Some(key) = &self.selected {
+            return rows.iter().position(|r| r.key == *key);
+        }
+        rows.iter().position(|r| r.on).or(Some(0))
+    }
+
+    pub(crate) fn title(&self) -> &'static str {
+        if self.review.is_some() {
+            "Save default"
+        } else {
+            self.page.title()
+        }
+    }
+
+    pub(crate) fn foot(&self, home: &Home, cx: &Cx) -> Foot {
+        if self.review.is_some() {
+            return Review::foot(cx);
+        }
+        let rows = self.rows(home);
+        let Some(row) = self.index(&rows).and_then(|i| rows.get(i)) else {
+            return Foot::default();
+        };
+        let action = match &row.action {
+            _ if row.on => "keep",
+            Action::Open(_) => "open",
+            Action::Save(DefaultEdit::ResetEffort { .. }) => "reset",
+            Action::Save(edit) if Review::needed(edit) => "review",
+            Action::Save(_) => "save",
+        };
+        Foot {
+            left: vec![Token::new(Tone::Dim, "↑↓ choose")],
+            right: crate::settings::enter(action, action, cx)
+                .into_iter()
+                .map(|token| token.tap(row.key.clone()))
+                .collect(),
+        }
+    }
+
+    pub(crate) fn lines(&self, home: &Home, cx: &Cx) -> Vec<Line> {
+        if let Some(review) = &self.review {
+            return review.lines(cx);
+        }
+        let rows = self.rows(home);
+        let index = self.index(&rows);
+        let mut out = Vec::new();
+        let p = &home.choices.personal;
+        for why in p.error.iter().chain(p.problems.values()) {
+            out.extend(lines(why, Tone::Caution, cx));
+        }
+        if rows.is_empty() {
+            out.extend(lines(
+                "No choices are available. Press Esc to go back.",
+                Tone::Dim,
+                cx,
+            ));
+        } else if index.is_none() {
+            out.extend(lines(
+                "That choice changed. Use ↑↓ to choose again.",
+                Tone::Caution,
+                cx,
+            ));
+        }
+        if self.page == Page::Home {
+            out.extend(lines(
+                "Choose the client for an empty prompt. Saving a model keeps this choice.",
+                Tone::Dim,
+                cx,
+            ));
+        }
+        if let Page::Client(c) = self.page
+            && paid(home, c).is_some()
+            && p.error.is_none()
+            && !p.problems.contains_key(&c)
+            && rows
+                .iter()
+                .any(|r| matches!(r.action, Action::Save(DefaultEdit::Model { .. })))
+            && let Some(family) = saved(home, c).or_else(|| automatic(home, c))
+        {
+            let title = family.name();
+            let ready = picker::room(Target::Model(family), home) == vapor_proto::home::Room::Ready;
+            let hint = if ready {
+                format!("Use --subscription for one start with {title}.")
+            } else {
+                format!("{title} unavailable. Choose another model in Home for one session.")
+            };
+            out.extend(lines(
+                &hint,
+                if ready { Tone::Dim } else { Tone::Caution },
+                cx,
+            ));
+        }
+        for (i, row) in rows.into_iter().enumerate() {
+            if let Some(group) = row.group {
+                out.extend(lines(group, Tone::Dim, cx));
+            }
+            let start = out.len();
+            let mark = if self.page == Page::Main {
+                ""
+            } else if row.on {
+                "(•) "
+            } else {
+                "( ) "
+            };
+            for (line, text) in row.text.lines().enumerate() {
+                let prefix = if line == 0 { mark } else { "    " };
+                let text = format!("{prefix}{text}");
+                for part in wrap(&text, cx.width.into(), 4) {
+                    let tone = if line > 0 {
+                        Tone::Dim
+                    } else if row.on {
+                        Tone::Good
+                    } else {
+                        Tone::Text
+                    };
+                    out.push(Line {
+                        marked: cx.focused && Some(i) == index && out.len() == start,
+                        tap: Some(Tap(row.key.clone())),
+                        ..Line::new(&row.key, vec![Piece::new(tone, part)])
+                    });
+                }
+            }
+            out.extend(picker::thumb(cx));
+        }
+        if self.page == Page::Main {
+            if home.models.iter().any(|row| row.client != Client::OpenCode) {
+                out.extend(lines(
+                    "You can also edit [defaults] in Vapor's config.toml.",
+                    Tone::Dim,
+                    cx,
+                ));
+            }
+            if !home.choices.connections.is_empty() {
+                out.extend(lines("Each connection supplies its own model. Press Tab on Home to choose one for a session.", Tone::Dim, cx));
+            }
+        } else if self.page == Page::Effort {
+            out.extend(lines("Each model keeps its saved effort.", Tone::Dim, cx));
+        }
+        out
+    }
+
+    fn back(&mut self) {
+        self.selected = Some(self.page.title().into());
+        self.page = Page::Main;
+    }
+
+    /// None takes the caller back to Settings.
+    pub(crate) fn input(&mut self, home: &Home, code: Code, tap: Option<&str>) -> Option<Did> {
+        if let Some(review) = self.review.take() {
+            if code == Code::Enter && tap.is_none_or(|key| key == ACCEPT) {
+                return Some(match review.confirm(home) {
+                    Ok(edit) => self.send(home, edit),
+                    Err(why) => Did::And(Then::Say(why)),
+                });
+            }
+            if code != Code::Esc && tap != Some(CANCEL) {
+                self.review = Some(review);
+            }
+            return Some(Did::Done);
+        }
+        let rows = self.rows(home);
+        let at = self.index(&rows);
+        let to = match code {
+            Code::Esc | Code::Left => {
+                if self.page == Page::Main {
+                    return None;
+                }
+                self.back();
+                return Some(Did::Done);
+            }
+            Code::Home | Code::PageUp => 0,
+            Code::End | Code::PageDown => rows.len().saturating_sub(1),
+            Code::Up => at.unwrap_or(0).saturating_sub(1),
+            Code::Down => at.map_or(0, |i| i + 1),
+            Code::Enter | Code::Char(' ') | Code::Right => {
+                let index = tap.map_or(at, |key| rows.iter().position(|r| r.key == key));
+                let Some(row) = index.and_then(|i| rows.into_iter().nth(i)) else {
+                    return Some(Did::Done);
+                };
+                self.selected = Some(row.key);
+                match row.action {
+                    Action::Open(page) => {
+                        self.page = page;
+                        self.selected = None;
+                    }
+                    Action::Save(_) if code == Code::Right => {}
+                    Action::Save(_) if row.on => self.back(),
+                    Action::Save(edit) if Review::needed(&edit) => {
+                        self.review = Some(Review::new(home, edit))
+                    }
+                    Action::Save(edit) => return Some(self.send(home, edit)),
+                }
+                return Some(Did::Done);
+            }
+            _ => return Some(Did::Pass),
+        };
+        if let Some(row) = rows.get(to).or(rows.last()) {
+            self.selected = Some(row.key.clone());
+        }
+        Some(Did::Done)
+    }
+
+    fn send(&mut self, home: &Home, edit: DefaultEdit) -> Did {
+        if self.page != Page::Main {
+            self.back();
+        } else {
+            self.selected = None;
+        }
+        Did::And(Then::Ask(request(home, edit)))
+    }
+}
