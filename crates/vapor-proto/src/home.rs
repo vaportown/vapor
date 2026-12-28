@@ -544,7 +544,7 @@ pub enum SessionState {
     Closed,
 }
 
-/// [sessions.count] The order of the sessions in Vapor and of their tabs in Rex.
+/// [sessions.count] The order of sessions in Vapor’s list and counts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SessionSection {
     NeedsYou,
@@ -679,7 +679,7 @@ impl Session {
         (!name.is_empty() && name != "~").then_some(name)
     }
 
-    /// [sessions.count] [sessions.rex-untouched] The badge may guess from a changing title.
+    /// [sessions.count] The badge may guess from a changing title.
     /// Only stable project names, start times, and IDs decide ties within a section.
     pub fn list_key(&self) -> (SessionSection, String, Secs, &str) {
         let project = self
