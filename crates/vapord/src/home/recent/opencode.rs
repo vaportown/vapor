@@ -102,18 +102,20 @@ fn exchanges(db: SqliteConn, id: &str, detail: bool) -> Option<Vec<Moment>> {
             serde_json::from_str::<serde_json::Value>(data).ok()
         };
         let field = |column: usize| row.get_ref(column).ok()?.as_str().ok();
-        let Some(data) = field(2).and_then(&mut json) else {
-            continue;
-        };
+        let data = field(2).and_then(&mut json);
         let at = |column: usize| {
             Secs::try_from(row.get::<_, i64>(column).ok()?)
                 .ok()
                 .map(|millis| millis / 1000)
         };
         if field(0) == Some("user") {
-            if let (Some(at), Some(text)) = (at(1), data["text"].as_str()) {
-                words.push((at, MomentKind::Asked, text.to_owned()));
-            }
+            // A damaged request separates turns too. Keep newer results,
+            // but never attribute an older success to this request.
+            let text = data.as_ref().and_then(|d| d["text"].as_str());
+            let Some((at, text)) = at(1).zip(text.filter(|t| !t.trim().is_empty())) else {
+                break;
+            };
+            words.push((at, MomentKind::Asked, text.to_owned()));
             // Rows and previews need only the current turn. History opens
             // the selected session with the full window.
             if !detail {
@@ -121,7 +123,7 @@ fn exchanges(db: SqliteConn, id: &str, detail: bool) -> Option<Vec<Moment>> {
             }
             continue;
         }
-        let status = match data["outcome"].as_str() {
+        let status = match data.as_ref().and_then(|d| d["outcome"].as_str()) {
             Some("interrupted") => "OpenCode was interrupted before it finished.",
             Some("failed") => {
                 "OpenCode failed to finish this turn. Open the pane in Rex for details."
