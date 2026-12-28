@@ -6483,6 +6483,31 @@ printf '{"type":"result","structured_output":{"decision":"approve","rationale":"
     const REVIEW_ID: &str = "22222222-3333-4444-8555-666666666666";
     const OTHER_ID: &str = "11111111-2222-4333-8444-555555555555";
 
+    // Prepare the mock before the parent starts timing the separate wrapper.
+    fn agy_reviewer_home() -> PrivateTempDir {
+        let tmp = PrivateTempDir::create().unwrap();
+        let script = format!(
+            r#"#!/bin/sh
+set -eu
+test "$HOME/agy" = "$0"
+test "$AGY_CLI_DISABLE_AUTO_UPDATE" = true
+if [ "$1" = conversations ]; then
+    # Like 1.6.3, write to the wrapper's pipe before removing anything.
+    echo "Matched 1 conversation(s) to delete"
+    printf '%s\n' "$*" >> "$HOME/removed"
+    exit 0
+fi
+brain="$HOME/.gemini/antigravity-cli/brain"
+mkdir -p "$brain/{REVIEW_ID}" "$brain/{OTHER_ID}"
+cat "$HOME/first"
+printf x >&2
+IFS= read -r line && cat "$HOME/answer"
+"#
+        );
+        vapor_test_support::write_ready_script(tmp.path().join("agy"), &script, 0o700);
+        tmp
+    }
+
     fn agy_reviewer(home: &Path, edit: impl FnOnce(&mut Value), answer: &str) -> StandbyWorker {
         let dir = PrivateTempDir::create().unwrap();
         let work = dir.path().canonicalize().unwrap().join("work");
@@ -6510,30 +6535,10 @@ printf '{"type":"result","structured_output":{"decision":"approve","rationale":"
             "step_update": {"step_type":"agent_response", "state":"DONE", "text_delta":answer}
         });
         fs::write(home.join("answer"), format!("{step}\n")).unwrap();
-        let program = home.join("agy");
-        let script = format!(
-            r#"#!/bin/sh
-set -eu
-test "$HOME/agy" = "$0"
-test "$AGY_CLI_DISABLE_AUTO_UPDATE" = true
-if [ "$1" = conversations ]; then
-    # Like 1.6.3, write to the wrapper's pipe before removing anything.
-    echo "Matched 1 conversation(s) to delete"
-    printf '%s\n' "$*" >> "$HOME/removed"
-    exit 0
-fi
-brain="$HOME/.gemini/antigravity-cli/brain"
-mkdir -p "$brain/{REVIEW_ID}" "$brain/{OTHER_ID}"
-cat "$HOME/first"
-printf x >&2
-IFS= read -r line && cat "$HOME/answer"
-"#
-        );
-        vapor_test_support::write_executable(&program, script, 0o700);
         let mut spec = adapter_for(choice.provider)
             .build_spawn_spec(&acc, &work.to_string_lossy(), None, &[])
             .unwrap();
-        spec.program = program.to_string_lossy().into_owned();
+        spec.program = home.join("agy").to_string_lossy().into_owned();
         let mut worker =
             spawn_standby_with(&choice, &acc, dir, &work, &spec, Stdio::piped()).unwrap();
         worker
@@ -6563,7 +6568,7 @@ IFS= read -r line && cat "$HOME/answer"
 
     #[test]
     fn agy_review_process_removes_ephemeral_judge_brain_directory_on_drop() {
-        let tmp = PrivateTempDir::create().unwrap();
+        let tmp = agy_reviewer_home();
         let mut worker = agy_reviewer(
             tmp.path(),
             |_| {},
@@ -6582,7 +6587,7 @@ IFS= read -r line && cat "$HOME/answer"
 
     #[test]
     fn second_look_a_reviewer_on_antigravity_1_6_3_leaves_no_conversation() {
-        let tmp = PrivateTempDir::create().unwrap();
+        let tmp = agy_reviewer_home();
         let unused = agy_reviewer(tmp.path(), |_| {}, "");
         check_review_cleanup(tmp.path(), unused);
     }
@@ -6603,7 +6608,7 @@ IFS= read -r line && cat "$HOME/answer"
             assert!(brain.join(OTHER_ID).is_dir());
             return;
         }
-        let tmp = PrivateTempDir::create().unwrap();
+        let tmp = agy_reviewer_home();
         let home = tmp.path().canonicalize().unwrap();
         let mut session = Command::new(std::env::current_exe().unwrap());
         session
@@ -6630,7 +6635,7 @@ IFS= read -r line && cat "$HOME/answer"
 
     #[test]
     fn cancelled_review_still_cleans_up_its_own_conversation() {
-        let tmp = PrivateTempDir::create().unwrap();
+        let tmp = agy_reviewer_home();
         let mut worker = agy_reviewer(tmp.path(), |_| {}, "");
         assert!(
             worker
@@ -6647,7 +6652,7 @@ IFS= read -r line && cat "$HOME/answer"
     #[test]
     fn agy_reviewer_cannot_use_a_foreign_or_later_init() {
         for field in ["cwd", "model", "conversation_id"] {
-            let tmp = PrivateTempDir::create().unwrap();
+            let tmp = agy_reviewer_home();
             let worker = agy_reviewer(
                 tmp.path(),
                 |frame| {
@@ -6825,7 +6830,7 @@ IFS= read -r line && cat "$HOME/answer"
             })
         );
 
-        let tmp = PrivateTempDir::create().unwrap();
+        let tmp = agy_reviewer_home();
         let mut worker = agy_reviewer(
             tmp.path(),
             |_| {},

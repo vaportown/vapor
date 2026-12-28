@@ -11744,6 +11744,12 @@ printf '{{"pid":%s,"cwd":"{cwd}","sessionId":"{BRANCH}","status":"idle"}}\n' "$$
         check_rollout_limit(RolloutLimit::Append);
     }
 
+    // [limit.switch] [limit.safe] The earlier turn's command exits after the
+    // next refusal, while the hidden client is opening the conversation.
+    fn real_pty_codex_retries_after_a_late_exit_from_the_previous_refused_turn() {
+        check_rollout_limit(RolloutLimit::LateExit);
+    }
+
     fn real_pty_goes_on_after_a_rewrite_with_the_same_size_and_mtime() {
         check_rollout_limit(RolloutLimit::Rewritten);
     }
@@ -11820,6 +11826,7 @@ printf '{{"pid":%s,"cwd":"{cwd}","sessionId":"{BRANCH}","status":"idle"}}\n' "$$
         Truncated,
         Replaced,
         Append,
+        LateExit,
         UnknownScreen,
         SignInExpired,
         AccountHeld,
@@ -11950,7 +11957,8 @@ printf '{{"pid":%s,"cwd":"{cwd}","sessionId":"{BRANCH}","status":"idle"}}\n' "$$
                 | RolloutLimit::Truncated
                 | RolloutLimit::Replaced
         );
-        let appended = case == RolloutLimit::Append;
+        let late_exit = case == RolloutLimit::LateExit;
+        let appended = case == RolloutLimit::Append || late_exit;
         let clipped = matches!(
             case,
             RolloutLimit::ClippedAbort | RolloutLimit::ClippedWrong
@@ -12055,7 +12063,7 @@ printf '{{"pid":%s,"cwd":"{cwd}","sessionId":"{BRANCH}","status":"idle"}}\n' "$$
                     if case == RolloutLimit::CleanExit { 0 } else { 3 }
                 )
             }
-            RolloutLimit::ForeignUser | RolloutLimit::RetryRewrite | RolloutLimit::Rewritten | RolloutLimit::Grown | RolloutLimit::Truncated | RolloutLimit::Replaced | RolloutLimit::Append => format!(
+            RolloutLimit::ForeignUser | RolloutLimit::RetryRewrite | RolloutLimit::Rewritten | RolloutLimit::Grown | RolloutLimit::Truncated | RolloutLimit::Replaced | RolloutLimit::Append | RolloutLimit::LateExit => format!(
                 "cat '{}'",
                 frame_file(&dir, "limit", samples::CODEX_USAGE_LIMIT)
             ),
@@ -12202,7 +12210,13 @@ exec perl -0777 -MTime::HiRes=time,sleep -MPOSIX=strftime -e '
         } else {
             r#""last_agent_message":null,"error":{"message":"You hit your usage limit.","codex_error_info":"usage_limit_exceeded"}"#
         };
-        let begin = if closed_echo {
+        let old = vapor_os::time::now_secs() - 5;
+        let begin = if late_exit {
+            let at = vapor_os::time::rfc3339(old).replace('Z', ".000Z");
+            format!(
+                r#"printf '{{"timestamp":"{at}","type":"event_msg","payload":{{"type":"task_started","turn_id":"old"}}}}\n' >&3"#
+            )
+        } else if closed_echo {
             format!(
                 r#"printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete","turn_id":"old","last_agent_message":"First build passed."}}}}\n' "$now" >&3
 {start_turn}
@@ -12214,7 +12228,16 @@ printf '%s\n' "$new_turn" >&3"#
             String::new()
         };
         let large_result = r#"perl -MJSON::PP -e 'print encode_json({type=>"response_item",timestamp=>$ARGV[0],payload=>{type=>"function_call_output",call_id=>"build",output=>("x" x 2120000)}}),"\n"' "$now" >&3"#;
-        let last_row = if stale {
+        let last_row = if late_exit {
+            // Codex can open the queued turn in the same millisecond.
+            format!(
+                r#"printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete","turn_id":"old",{result}}}}}\n' "$now" >&3
+printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_started","turn_id":"new"}}}}\n' "$now" >&3
+printf '{{"timestamp":"%s","type":"response_item","payload":{{"type":"message","role":"user","content":[{{"type":"input_text","text":"Vapor: Pull request example/repo#7 merged."}}]}}}}\n' "$now" >&3
+printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"item_completed","turn_id":"new","item":{{"type":"UserMessage","content":[{{"type":"text","text":"Vapor: Pull request example/repo#7 merged."}}]}}}}}}\n' "$now" >&3
+printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete","turn_id":"new",{result}}}}}\n' "$({STAMP})" >&3"#
+            )
+        } else if stale {
             let cancel = if matches!(case, RolloutLimit::Aborted | RolloutLimit::ClippedAbort) {
                 r#"printf '{"timestamp":"%s","type":"event_msg","payload":{"type":"turn_aborted","turn_id":"new"}}\n' "$now" >&3"#
             } else {
@@ -12395,14 +12418,22 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
                             .append(true)
                             .open(&root_rollout)
                             .unwrap();
-                        writeln!(
-                            original,
-                            "{}",
+                        let row = if late_exit {
+                            let done = vapor_os::time::now_secs() + 1;
+                            serde_json::json!({
+                                "type":"event_msg",
+                                "timestamp":vapor_os::time::rfc3339(done).replace('Z', ".000Z"),
+                                "payload":{"type":"item_completed","turn_id":"old",
+                                    "started_at_ms":(old + 1) * 1000, "completed_at_ms":done * 1000,
+                                    "item":{"type":"CommandExecution","id":"cmd","process_id":"42",
+                                        "source":"unified_exec_startup","status":"completed"}}
+                            })
+                        } else {
                             serde_json::json!({
                                 "type":"event_msg","payload":{"type":"token_count"}
                             })
-                        )
-                        .unwrap();
+                        };
+                        writeln!(original, "{row}").unwrap();
                     }
                     if resumed {
                         let mut original = fs::OpenOptions::new()
@@ -18707,6 +18738,7 @@ exec perl -e '
         real_pty_rechecks_a_shorter_rewrite_during_admission,
         real_pty_rechecks_a_replacement_file_during_admission,
         real_pty_rechecks_a_genuine_append_during_admission,
+        real_pty_codex_retries_after_a_late_exit_from_the_previous_refused_turn,
         real_pty_goes_on_after_a_rewrite_with_the_same_size_and_mtime,
         real_pty_preserves_a_confirmed_refusal_if_the_original_fails_during_admission,
         real_pty_message_only_error_can_confirm_a_visible_refusal_during_admission,
