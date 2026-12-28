@@ -2,6 +2,18 @@
 
 The [release page](https://github.com/vaportown/vapor/releases) describes the versions before 0.8.0.
 
+## 0.8.19 (prerelease)
+
+- **Ask where a project lives without switching folders.** In Home, “Where did I put the Orchard checkout?” keeps your current folder. “Fix the path parser in Orchard” can select a trusted Orchard checkout.
+- **Recall a prompt without repeating a folder switch.** Press Esc to undo an automatic folder choice. After you start the session, press Up in an empty prompt to recall it. Home keeps your folder until you edit the text.
+- **Navigate wrapped choices in Home.** Up and Down move to the nearest choice in the row above or below. Left and Right follow the choices in order.
+- **Review OpenRouter costs before starting a session.** Home shows the model, folder, costs, and permissions before Enter can start paid work.
+- **Check which local models fit.** Run `vapor local models --json` to inspect Ollama, installed models, memory, and free disk space before downloading weights.
+- **Get a fresh forecast after a plan change.** When a client reports a new plan, Vapor starts measuring that login’s usage rate again.
+- **Keep tabs in your preferred order.** Arrange tabs in Rex. Changes to session status leave the tabs in place.
+- **Spot new output in Home.** With motion enabled, fresh output can highlight the selected session title.
+- **Find sessions stalled at a usage limit.** With switching on, Shepherd can flag an idle session with `stalled_limit`. Vapor can retry a Codex switch when a late command result follows a usage limit.
+
 ## 0.8.18 (prerelease)
 
 - **Wait for a specific GitHub Actions attempt.** Add `@2` to a run ID in a session monitor or a [mission wait](docs/missions.md#wait-for-one-result-and-keep-other-work-moving). Keep other work running while you wait.
