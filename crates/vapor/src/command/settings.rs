@@ -208,30 +208,36 @@ fn show(settings: &Settings, action: Action) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) async fn fetch_settings() -> Result<Settings, String> {
+async fn fetch_home() -> Result<Box<wire::Home>, String> {
     client::require_person_context("Settings").map_err(|_| PERSON)?;
     let token = client::local_actor_token(Some(PERSON))?;
     let daemon = VaporClient::local_from_env()?;
-    let home = tokio::time::timeout(WAIT, read(&daemon, &token))
+    tokio::time::timeout(WAIT, read(&daemon, &token))
         .await
-        .map_err(|_| LOST)??;
-    Ok(home.settings)
+        .map_err(|_| LOST)?
+}
+
+pub(super) async fn fetch_settings() -> Result<Settings, String> {
+    Ok(fetch_home().await?.settings)
 }
 
 pub(super) async fn apply_home_set(
     to: std::collections::BTreeMap<Setting, bool>,
-    quality: Option<Quality>,
     local_model: Option<LocalChoice>,
 ) -> Result<Settings, String> {
+    save(HomeRequest::Set {
+        to,
+        quality: None,
+        local_model,
+        confirm: false,
+    })
+    .await
+}
+
+async fn save(change: HomeRequest) -> Result<Settings, String> {
     client::require_person_context("Settings").map_err(|_| PERSON)?;
     let token = client::local_actor_token(Some(PERSON))?;
     let daemon = VaporClient::local_from_env()?;
-    let change = HomeRequest::Set {
-        to,
-        quality,
-        local_model,
-        confirm: false,
-    };
     let body = serde_json::to_vec(&change).map_err(|e| e.to_string())?;
     let (status, reply) = daemon
         .v2_send("POST", wire::ACT, Some(&body), Some(&token), WAIT)
@@ -256,13 +262,25 @@ pub(super) async fn run(args: &[String]) -> Result<i32, String> {
     client::require_person_context("Settings").map_err(|_| PERSON)?;
     let (action, json) = parse(args)?;
     let settings = match action {
-        Action::Switch(setting, on) => apply_home_set([(setting, on)].into(), None, None).await?,
-        Action::Quality(Some(value)) => {
-            apply_home_set(Default::default(), Some(value), None).await?
+        Action::Switch(setting, on) => apply_home_set([(setting, on)].into(), None).await?,
+        Action::Quality(Some(quality)) => {
+            // An older service accepts Set but clears saved models. Read the
+            // current format first and send only the revision we saw. A service
+            // replaced between requests cannot mistake this edit for Set.
+            let home = fetch_home().await?;
+            let row = home.settings.quality.as_ref().ok_or(OLD)?;
+            if let Some(why) = &row.fixed {
+                return Err(label(why));
+            }
+            save(HomeRequest::ChangeDefault {
+                revision: home.choices.personal.revision,
+                edit: wire::DefaultEdit::Effort { quality },
+            })
+            .await?
         }
         _ => fetch_settings().await?,
     };
-    // An earlier service can accept Set while ignoring the new field.
+    // Verify the value the service reports after the edit.
     if let Action::Quality(requested) = action {
         let row = settings.quality.as_ref().ok_or(OLD)?;
         if requested.is_some_and(|value| value != row.value) {

@@ -115,6 +115,12 @@ pub struct OpenCodeClaim {
 }
 
 impl OpenCodeClaim {
+    /// End the claim immediately, even if a fork copied the descriptor.
+    /// The receipt keeps its process ID so the review cannot be reused.
+    pub fn release(self) -> io::Result<()> {
+        release(&self._lock)
+    }
+
     pub fn reviewed(&self) -> bool {
         self.review.is_some()
     }
@@ -475,7 +481,12 @@ mod tests {
             .insert(vapor_proto::RESUME_FACET.into(), true.into());
         assert!(!start.matches(&resumed, &review, 43));
         assert!(!fence(home, &task.id));
-        drop(start);
+        // A concurrent fork can keep a copy of the descriptor until exec.
+        let inherited = start._lock.try_clone().unwrap();
+        assert!(runs(home, &task.id));
+        start.release().unwrap();
+        assert!(!runs(home, &task.id));
+        drop(inherited);
         assert!(
             claim_opencode(home, &task.id, Some(&task.id), 23)
                 .unwrap()

@@ -146,8 +146,34 @@ fn feed_with_quality(quality: Option<QualityRow>) -> String {
         note: None,
     });
     home.settings.quality = quality;
+    home.choices.personal.revision = "reviewed".into();
     let line = serde_json::to_string(&HomeEvent::All(Box::new(home))).unwrap();
     format!("{line}\n")
+}
+
+// [prompt.default] Earlier services accept Set and erase saved subscription models.
+#[test]
+fn changing_effort_never_writes_to_an_older_service() {
+    let dir = tempfile::tempdir().unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let seen = requests.clone();
+    let at = stand_in::serve(move |asked| {
+        seen.lock().unwrap().push(asked.what.clone());
+        if asked.what.starts_with("POST ") {
+            asked.answer(200, &serde_json::to_string(&HomeReply::Done).unwrap());
+        } else {
+            asked.answer(426, "");
+        }
+    });
+    let out = command(&dir, at, "model-quality balanced")
+        .output()
+        .unwrap();
+    assert!(!out.status.success() && out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("vapor daemon restart"));
+    assert_eq!(
+        *requests.lock().unwrap(),
+        [format!("GET {}?format={}", wire::FEED, wire::FORMAT)]
+    );
 }
 
 #[test]
@@ -166,11 +192,11 @@ fn quality_checks_the_returned_value_even_when_the_service_reports_success() {
             if asked.what == format!("POST {}", wire::ACT) {
                 assert_eq!(
                     serde_json::from_slice::<HomeRequest>(&asked.body).unwrap(),
-                    HomeRequest::Set {
-                        to: Default::default(),
-                        quality: Some(Quality::Balanced),
-                        local_model: None,
-                        confirm: false,
+                    HomeRequest::ChangeDefault {
+                        revision: "reviewed".into(),
+                        edit: wire::DefaultEdit::Effort {
+                            quality: Quality::Balanced,
+                        },
                     }
                 );
                 asked.answer(200, &serde_json::to_string(&HomeReply::Done).unwrap());

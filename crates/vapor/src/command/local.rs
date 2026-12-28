@@ -694,7 +694,7 @@ async fn run_use_at(
         to.insert(Setting::LocalSummaries, true);
     }
     let updated =
-        super::settings::apply_home_set(to, None, Some(LocalChoice::Use(model.to_owned()))).await?;
+        super::settings::apply_home_set(to, Some(LocalChoice::Use(model.to_owned()))).await?;
     if updated.local_model.as_deref() != Some(model) {
         return Err(OLD_DAEMON.into());
     }
@@ -743,7 +743,7 @@ async fn run_off() -> Result<i32, String> {
     let mut to = BTreeMap::new();
     to.insert(Setting::QuestionHints, false);
     to.insert(Setting::LocalSummaries, false);
-    let updated = super::settings::apply_home_set(to, None, Some(LocalChoice::Clear)).await?;
+    let updated = super::settings::apply_home_set(to, Some(LocalChoice::Clear)).await?;
     if updated.local_model.is_some() {
         return Err(OLD_DAEMON.into());
     }
@@ -1064,7 +1064,7 @@ async fn run_setup(requested_model: Option<String>, yes: bool) -> Result<i32, St
         to.insert(Setting::SummarizeSessions, true);
     }
     let updated =
-        super::settings::apply_home_set(to, None, Some(LocalChoice::Use(chosen.clone()))).await?;
+        super::settings::apply_home_set(to, Some(LocalChoice::Use(chosen.clone()))).await?;
     if updated.local_model.as_deref() != Some(chosen.as_str()) {
         return Err(OLD_DAEMON.into());
     }
