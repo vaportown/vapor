@@ -5,20 +5,31 @@
 
 use crate::completions::Shell;
 
+const REFERENCE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/reference.z"));
+const REFERENCE_SIZE: usize = include!(concat!(env!("OUT_DIR"), "/reference.len"));
+
+fn unreadable() -> String {
+    "Cannot read an embedded Vapor resource. Reinstall Vapor.".into()
+}
+
 fn decode(bytes: &[u8], size: usize) -> Result<String, String> {
     miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(bytes, size)
         .ok()
         .filter(|text| text.len() == size)
         .and_then(|text| String::from_utf8(text).ok())
-        .ok_or_else(|| "Cannot read an embedded Vapor resource. Reinstall Vapor.".into())
+        .ok_or_else(unreadable)
+}
+
+fn section(range: std::ops::Range<usize>) -> Result<String, String> {
+    decode(REFERENCE, REFERENCE_SIZE)?
+        .get(range)
+        .map(str::to_owned)
+        .ok_or_else(unreadable)
 }
 
 macro_rules! generated_text {
     ($name:literal) => {
-        decode(
-            include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".z")),
-            include!(concat!(env!("OUT_DIR"), "/", $name, ".len")),
-        )
+        section(include!(concat!(env!("OUT_DIR"), "/", $name, ".range")))
     };
 }
 
@@ -39,7 +50,11 @@ pub(crate) fn shepherd_help() -> Result<String, String> {
 }
 
 pub(crate) fn session_sample() -> Result<vapor_proto::home::Home, String> {
-    serde_json::from_slice(generated_text!("sessions")?.as_bytes())
+    let sample = decode(
+        include_bytes!(concat!(env!("OUT_DIR"), "/sessions.z")),
+        include!(concat!(env!("OUT_DIR"), "/sessions.len")),
+    )?;
+    serde_json::from_slice(sample.as_bytes())
         .map_err(|_| "Cannot read the sample sessions. Reinstall Vapor.".into())
 }
 
@@ -52,8 +67,7 @@ pub(crate) fn completion(shell: Shell) -> Result<String, String> {
 }
 
 pub(crate) fn guide() -> Result<String, String> {
-    const SIZE: usize = include_bytes!("guide.md").len();
-    decode(include_bytes!(concat!(env!("OUT_DIR"), "/guide.z")), SIZE)
+    generated_text!("guide")
 }
 
 #[cfg(test)]
@@ -84,9 +98,30 @@ mod tests {
     }
 
     #[test]
+    fn the_reference_shares_compression_across_commands() {
+        let parts = [
+            guide().unwrap(),
+            mission_help().unwrap(),
+            work_help().unwrap(),
+            shepherd_help().unwrap(),
+            help().unwrap(),
+            completion(Shell::Bash).unwrap(),
+            completion(Shell::Zsh).unwrap(),
+            completion(Shell::Fish).unwrap(),
+        ];
+        let separate: usize = parts
+            .iter()
+            .map(|text| miniz_oxide::deflate::compress_to_vec_zlib(text.as_bytes(), 9).len())
+            .sum();
+        assert_eq!(REFERENCE_SIZE, parts.iter().map(String::len).sum::<usize>());
+        assert!(REFERENCE.len() < separate);
+        assert!(section(0..REFERENCE_SIZE + 1).is_err());
+    }
+
+    #[test]
     fn reject_truncation_invalid_utf8_and_either_size_mismatch() {
-        let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/guide.z"));
-        let size = include_bytes!("guide.md").len();
+        let bytes = REFERENCE;
+        let size = REFERENCE_SIZE;
         assert!(decode(&bytes[..bytes.len() - 1], size).is_err());
         assert!(decode(bytes, size + 1).is_err());
         assert!(decode(bytes, size - 1).is_err());

@@ -16,34 +16,42 @@ fn main() {
     // Generate static CLI output once. Ship the scripts without the command
     // table and its per-string relocations in the release executable.
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    let pack = |asset: &str, text: &str| {
+    let pack = |name: &str, text: &str| {
         let bytes = miniz_oxide::deflate::compress_to_vec_zlib(text.as_bytes(), 9);
-        fs::write(out.join(asset), bytes).unwrap();
+        fs::write(out.join(format!("{name}.z")), bytes).unwrap();
+        fs::write(out.join(format!("{name}.len")), text.len().to_string()).unwrap();
     };
     println!("cargo:rerun-if-changed=src/help.rs");
     println!("cargo:rerun-if-changed=src/completions.rs");
     // The sample is data. Keep the day generator and all its constructors out
     // of the installed binary, and keep the UI and the CLI on one fixture.
     println!("cargo:rerun-if-changed=../vapor-home/src/sample.rs");
+    pack("sessions", &serde_json::to_string(&sample::busy()).unwrap());
+
+    // The guide, help, and completions repeat commands and flags. Compress
+    // them together and compile each command's byte range into its reader.
+    let mut reference = String::new();
     for (name, text) in [
-        ("sessions", serde_json::to_string(&sample::busy()).unwrap()),
-        ("help", help::help_text()),
-        ("bash", generate(Shell::Bash)),
-        ("zsh", generate(Shell::Zsh)),
-        ("fish", generate(Shell::Fish)),
-        ("work_help", include_str!("src/work_help.txt").into()),
+        ("guide", include_str!("src/guide.md").into()),
         ("mission_help", include_str!("src/mission_help.txt").into()),
+        ("work_help", include_str!("src/work_help.txt").into()),
         (
             "shepherd_help",
             include_str!("src/shepherd_help.txt").into(),
         ),
+        ("help", help::help_text()),
+        ("bash", generate(Shell::Bash)),
+        ("zsh", generate(Shell::Zsh)),
+        ("fish", generate(Shell::Fish)),
     ] {
-        pack(&format!("{name}.z"), &text);
-        fs::write(out.join(format!("{name}.len")), text.len().to_string()).unwrap();
+        let start = reference.len();
+        reference.push_str(&text);
+        let range = format!("{start}..{}", reference.len());
+        fs::write(out.join(format!("{name}.range")), range).unwrap();
     }
     println!("cargo:rerun-if-changed=src/work_help.txt");
     println!("cargo:rerun-if-changed=src/mission_help.txt");
     println!("cargo:rerun-if-changed=src/shepherd_help.txt");
     println!("cargo:rerun-if-changed=src/guide.md");
-    pack("guide.z", &fs::read_to_string("src/guide.md").unwrap());
+    pack("reference", &reference);
 }
