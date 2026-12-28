@@ -255,11 +255,25 @@ fn session_detail_scrolls_through_the_answer_and_keeps_the_composer_on_resize() 
         first.contains("Start here") && !first.contains("Final command"),
         "{first}"
     );
-    screen.input(Input::Wheel { by: 1000, col: 4 }, 1300);
+    screen.input(
+        Input::Wheel {
+            by: 1000,
+            col: 4,
+            row: 0,
+        },
+        1300,
+    );
     for (cols, rows) in [(30, 20), (40, 23), (60, 24), (80, 24), (120, 40), (240, 48)] {
         screen.resize(cols, rows);
         let col = Columns::of(cols).conversation().left + 4;
-        screen.input(Input::Wheel { by: 1000, col }, 1600);
+        screen.input(
+            Input::Wheel {
+                by: 1000,
+                col,
+                row: 0,
+            },
+            1600,
+        );
         let shown = text(&mut screen);
         assert!(
             shown.contains("Final command")
@@ -616,6 +630,7 @@ fn a_lost_queue_receipt_has_a_bounded_wait_and_can_recover() {
 fn session_column_shows_the_first_answer_on_arrival() {
     let mut home = sample::busy();
     home.needs.clear();
+    home.sessions.truncate(2);
     home.recent.clear();
     home.sessions[0].summary.clear();
     let mut screen = opened(home, true, 120, 40);
@@ -721,6 +736,7 @@ fn session_column_keeps_the_list_and_switches_drafts_by_id() {
     for width in [40, 60, 80, 91, 92, 120, 176, 240] {
         let mut home = sample::busy();
         home.needs.clear();
+        home.sessions.truncate(2);
         let mut screen = opened(home, true, width, 42);
         screen.input(Input::Paste("Start something else".into()), 500);
         let tap = session_tap(&mut screen, "s0");
@@ -745,10 +761,23 @@ fn session_column_keeps_the_list_and_switches_drafts_by_id() {
                 .find(|r| r.key == "reply")
                 .unwrap();
             assert_eq!((reply.region, reply.margins), (Region::Side, side));
+            if width < 219 {
+                assert!(
+                    !screen
+                        .frame()
+                        .rows
+                        .iter()
+                        .any(|row| row.region == Region::Tiles)
+                );
+                press(&mut screen, Code::Esc, 1500);
+            }
             let tap = session_tap(&mut screen, "s1");
             screen.input(tap, 2000);
             assert_eq!(screen.reading_session(), Some("s1"));
             assert!(!text(&mut screen).contains("First draft"));
+            if width < 219 {
+                press(&mut screen, Code::Esc, 2500);
+            }
             let tap = session_tap(&mut screen, "s0");
             screen.input(tap, 3000);
             assert!(text(&mut screen).contains("First draft"));

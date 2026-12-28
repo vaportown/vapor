@@ -1763,10 +1763,8 @@ fn the_settings_take_the_place_of_the_logins() {
     // In a pane of 24 rows, each has one, and two sentences that nobody may miss.
     assert_eq!(
         text(&part.lines(&home, &alone)),
-        " R  Review setup   L  Local models
- Model quality for new sessions
->(•) Best   Opus max, Astra persistent, Neon xhigh.
- ( ) Balanced  Opus, Astra, and Neon at medium.
+        ">N   New sessions
+ R  Review setup   L  Local models
 
  Vapor does these without asking.
  [✓] Claim usage resets
@@ -1801,7 +1799,7 @@ fn the_settings_take_the_place_of_the_logins() {
     assert_eq!(heading(50), words);
     assert_eq!(heading(37), "Settings  Esc close");
     let foot = |part: &Usage, cx: &Cx| crate::settings::tests::foot(part.foot(&home, cx), cx.width);
-    assert_eq!(foot(&part, &alone), "The models think as long as they can.");
+    assert_eq!(foot(&part, &alone), "Choose models and effort.  ↵ open");
     press(&mut part, &home, &pane, &[Code::Down, Code::Down]);
     assert_eq!(
         foot(&part, &alone),
@@ -1913,26 +1911,6 @@ fn a_change_is_sent_at_once_and_shows_when_the_daemon_has_it() {
     part.changed(&home, &pane);
     assert_eq!(row(&part, &home, 2), "[ ] Claim usage resets");
 
-    // One of the qualities is always chosen, and only the other one has something to send.
-    let quality = |quality| HomeRequest::Set {
-        to: Default::default(),
-        quality: Some(quality),
-        local_model: None,
-        confirm: false,
-    };
-    for code in [Code::Enter, Code::Char(' ')] {
-        let mut part = settings(&home, &pane);
-        assert_eq!(press(&mut part, &home, &pane, &[code]), Did::Done);
-        let balanced = asks(press(&mut part, &home, &pane, &[Code::Down, code]));
-        assert_eq!(balanced, quality(Quality::Balanced));
-        part.reply_to(&balanced, HomeReply::Done, &home, &pane);
-        assert_eq!(listed(&part, &home)[..2], ["( ) Best", "> (•) Balanced"]);
-        let best = asks(press(&mut part, &home, &pane, &[Code::Up, code]));
-        assert_eq!(best, quality(Quality::Best));
-    }
-    let tap = |tap: &str| settings(&home, &pane).tap(&Tap(tap.into()), &home, &pane);
-    assert_eq!(asks(tap("balanced")), quality(Quality::Balanced));
-    assert_eq!(tap("best"), Did::Done);
     // There is nothing to the sides of a row.
     for code in [Code::Left, Code::Right] {
         let did = press(&mut settings(&home, &pane), &home, &pane, &[code]);
@@ -1981,7 +1959,7 @@ fn the_highlight_stays_in_the_settings_and_with_its_item() {
         assert_eq!(marked.len(), 1);
         marked.concat()
     };
-    let (first, last) = ("> (•) Best", "> [✓] Renew sign-ins");
+    let (first, last) = ("> N   New sessions", "> [✓] Renew sign-ins");
     // An arrow too many doesn't leave them.
     assert_eq!(press(&mut part, &home, &pane, &[Code::Up]), Did::Done);
     assert_eq!(at(&part, &home), first);
@@ -2003,7 +1981,8 @@ fn the_highlight_stays_in_the_settings_and_with_its_item() {
     let rows = &mut home.settings.rows;
     rows.retain(|row| row.setting != Setting::SummarizeSessions);
     part.changed(&home, &pane);
-    assert_eq!(at(&part, &home), "> [✓] Approve routine permissions");
+    assert_eq!(at(&part, &home), first);
+    press(&mut part, &home, &pane, &[Code::Down, Code::Down]);
     assert_eq!(
         asks(press(&mut part, &home, &pane, &[Code::Enter])),
         set(Setting::ApprovePermissions, false)
@@ -2054,8 +2033,8 @@ fn settings_have_space_between_them_for_a_thumb_or_where_there_is_room() {
         let blank = lines.iter().filter(|line| is_blank(line)).count();
         (lines.len(), blank)
     };
-    // One after the quality, one under the words above the switches, and one between them.
-    let (all, close, short) = ((42, 12), (31, 1), (23, 1));
+    // One after the shortcuts, one under the words above the switches, and one between them.
+    let (all, close, short) = ((39, 12), (28, 1), (21, 1));
     let alone = |rows, width| Cx {
         rows,
         room: None,
@@ -2064,18 +2043,18 @@ fn settings_have_space_between_them_for_a_thumb_or_where_there_is_room() {
     let low = |rows| alone(rows, 48);
     for (pane, shown) in [
         (low(60), all),
-        (low(42), all),
-        (low(41), close),
-        (low(31), close),
-        (low(30), short),
+        (low(39), all),
+        (low(38), close),
+        (low(28), close),
+        (low(27), short),
         // Beside other parts, all of the sentences show. The others give way first.
-        (tall(48, 42), all),
-        (tall(48, 41), close),
+        (tall(48, 39), all),
+        (tall(48, 38), close),
         (tall(48, 5), close),
     ] {
         assert_eq!(rows(&pane), shown, "{pane:?}");
     }
-    // On a phone, each quality has space above it, too.
+    // On a phone, each shortcut has space above it, too.
     assert_eq!(rows(&alone(20, 37)).1, 14);
 }
 
@@ -2104,7 +2083,9 @@ fn local_models_shortcut_and_tap_open_setup_and_fit_all_widths() {
         let mut part = Usage::default();
         part.tap(&Tap(crate::controls::SETTINGS.into()), &home, &pane);
         assert!(part.open());
-        let top = &part.lines(&home, &pane)[0];
+        let rows = part.lines(&home, &pane);
+        let top = rows.iter().find(|row| row.key == settings::REVIEW).unwrap();
+        assert!(rows.iter().any(|row| row.key == defaults::OPEN));
         let cells: usize = top.left.iter().map(Piece::width).sum();
         assert!(cells <= usize::from(width), "{width}: {}", top.text());
         if width < 34 {
@@ -2512,13 +2493,9 @@ fn usage_groups_keep_their_marks_and_their_remaining_capacity() {
     }
 }
 
-// [usage.line] Depletion and reset dates take priority. Each rate takes
-// one row and stays beside the curve when a live update changes its width.
-#[test]
-fn rates_fit_below_the_forecast_without_displacing_a_login() {
+fn metered() -> Home {
     use vapor_proto::home::{TokenRate, Trend::*};
     let mut home = busy();
-    let before = Usage::default().lines(&home, &tall(48, 20));
     home.usage.rates = Some([
         TokenRate {
             tokens: 84_200,
@@ -2533,6 +2510,106 @@ fn rates_fit_below_the_forecast_without_displacing_a_login() {
             trend: Some(Record),
         },
     ]);
+    home
+}
+
+// [usage.line]
+#[test]
+fn compact_usage_keeps_the_daily_total_as_rows_run_out() {
+    let part = Usage::default();
+    let mut home = metered();
+    for width in [24, 36, 40, 60, 80] {
+        for rows in 1..=3 {
+            let pane = Cx { rows, ..cx(width) };
+            let lines = part.compact(&home, &pane);
+            let shown = text(&lines);
+            assert!(!lines.is_empty() && lines.len() <= usize::from(rows));
+            assert!(shown.contains("▼ 1.73M tok/day"), "{shown}");
+            if rows == 3 && width >= 36 {
+                assert_eq!(curves(&lines), 2, "{shown}");
+                for words in ["tok/hr", "tok/wk", "now"] {
+                    assert!(shown.contains(words), "{shown}");
+                }
+            }
+            if rows == 1 {
+                assert!(
+                    !shown.contains("tok/hr") && !shown.contains("tok/wk"),
+                    "{shown}"
+                );
+            }
+            for (n, line) in lines.iter().enumerate() {
+                assert_eq!(line.marked, n == 0);
+                assert_eq!(line.tap, Some(Tap("compact-usage".into())));
+                let cells = line.left.iter().chain(&line.right).map(Piece::width);
+                let gap = if line.left.is_empty() || line.right.is_empty() {
+                    0
+                } else {
+                    2
+                };
+                assert!(cells.sum::<usize>() + gap <= usize::from(width), "{shown}");
+            }
+        }
+    }
+    let pane = Cx {
+        rows: 1,
+        focused: false,
+        ..cx(24)
+    };
+    home.usage.rates.as_mut().unwrap()[1].tokens = u64::MAX;
+    let lines = part.compact(&home, &pane);
+    assert!(!lines[0].marked);
+    assert!(text(&lines).contains("18.4E tok/day"));
+}
+
+// [usage.line] [usage.actions]
+#[test]
+fn compact_usage_opens_all_logins_even_if_the_forecast_went_away() {
+    let mut home = metered();
+    let mut part = Usage::default();
+    let pane = Cx { rows: 3, ..cx(50) };
+    let full = Cx {
+        room: None,
+        rows: 36,
+        ..pane
+    };
+    let lines = part.compact(&home, &pane);
+    let tap = lines.last().unwrap().tap.as_ref().unwrap();
+    assert_eq!(part.tap(tap, &home, &pane), Did::Done);
+    assert!(part.open());
+    let lines = part.lines(&home, &full);
+    assert!(curves(&lines) >= 2 && text(&lines).contains("tok/wk"));
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.marked && l.key == home.usage.logins[0].id)
+    );
+    assert_eq!(press(&mut part, &home, &full, &[Code::Enter]), Did::Done);
+    assert!(!pills(&part, &home, &full).is_empty());
+    assert_eq!(press(&mut part, &home, &full, &[Code::Esc]), Did::Done);
+    assert!(part.open());
+    home.usage.curve = None;
+    part.changed(&home, &full);
+    assert_eq!(press(&mut part, &home, &full, &[Code::Esc]), Did::Done);
+    assert!(!part.open());
+    let lines = part.compact(&home, &pane);
+    assert!(text(&lines).contains("tok/day") && curves(&lines) == 0);
+    home.usage.rates = None;
+    let lines = part.compact(&home, &pane);
+    assert!(!text(&lines).contains("tok/"));
+    assert!(lines.iter().any(|line| !line.text().trim().is_empty()));
+    assert_eq!(
+        part.tap(lines[0].tap.as_ref().unwrap(), &home, &pane),
+        Did::Done
+    );
+    assert!(part.open());
+}
+
+// [usage.line] Depletion and reset dates take priority. Each rate takes
+// one row and stays beside the curve when a live update changes its width.
+#[test]
+fn rates_fit_below_the_forecast_without_displacing_a_login() {
+    let before = Usage::default().lines(&busy(), &tall(48, 20));
+    let mut home = metered();
     let lines = Usage::default().lines(&home, &tall(48, 20));
     let keys = |rows: &[Line]| rows.iter().map(|l| l.key.clone()).collect::<Vec<_>>();
     assert_eq!(keys(&lines), keys(&before));
@@ -2610,12 +2687,179 @@ fn a_team_policy_closes_login_settings_and_rejects_old_taps() {
     part.changed(&home, &pane);
     assert!(!part.open());
     assert!(part.lines(&home, &pane).is_empty());
+    assert!(part.compact(&home, &pane).is_empty());
     assert_eq!(part.key(Key::plain(Code::Enter), &home, &pane), Did::Pass);
-    for tap in ["pill 0 ", "login claude-b", "pill 1 claude-b"] {
+    for tap in [COMPACT, "pill 0 ", "login claude-b", "pill 1 claude-b"] {
         assert_eq!(part.tap(&Tap(tap.into()), &home, &pane), Did::Pass);
     }
     home.choices.connection_policy.connections_only = false;
     part.changed(&home, &pane);
     assert!(!part.open());
     assert!(!part.lines(&home, &pane).is_empty());
+}
+
+// [settings.now] [prompt.default] [screen.widths]
+#[test]
+fn home_and_each_subscription_have_independent_choices() {
+    use vapor_proto::home::{DefaultEdit, Effort, Family};
+    for width in [40, 60, 80] {
+        let pane = cx(width);
+        let mut home = busy();
+        home.choices.personal.revision = "before".into();
+        home.choices.personal.models = vec![Family::Sol, Family::Opus];
+        home.choices.personal.efforts = vec![(Family::Opus, Effort::Low)];
+        let mut part = settings(&home, &pane);
+        let click = |part: &mut Usage, label: &str| {
+            let lines = part.lines(&home, &pane);
+            let tap = lines
+                .iter()
+                .find(|l| l.text().contains(label))
+                .and_then(|l| l.tap.as_ref())
+                .unwrap_or_else(|| panic!("missing {label}\n{}", text(&lines)));
+            part.tap(tap, &home, &pane)
+        };
+        assert_eq!(click(&mut part, "New sessions"), Did::Done);
+        let shown = text(&part.lines(&home, &pane));
+        for word in [
+            "Home starts with",
+            "Claude Code",
+            "Opus",
+            "Sol",
+            "Default effort",
+        ] {
+            assert!(shown.contains(word), "{word}\n{shown}");
+        }
+        let change = |edit| HomeRequest::ChangeDefault {
+            revision: "before".into(),
+            edit,
+        };
+        click(&mut part, "Home starts with");
+        assert_eq!(
+            asks(click(&mut part, "Codex")),
+            change(DefaultEdit::Home {
+                client: Some(Client::Codex)
+            })
+        );
+        click(&mut part, "Claude Code");
+        assert_eq!(
+            asks(click(&mut part, "Sonnet")),
+            change(DefaultEdit::Model {
+                client: Client::Claude,
+                model: Some(Family::Sonnet),
+                effort: None,
+                ultra: false,
+                previous: None
+            })
+        );
+        click(&mut part, "Codex");
+        assert_eq!(
+            asks(click(&mut part, "Automatic")),
+            change(DefaultEdit::Model {
+                client: Client::Codex,
+                model: None,
+                effort: None,
+                ultra: false,
+                previous: None
+            })
+        );
+        click(&mut part, "Default effort");
+        assert_eq!(
+            asks(click(&mut part, "Balanced")),
+            change(DefaultEdit::Effort {
+                quality: Quality::Balanced
+            })
+        );
+        assert_eq!(
+            asks(click(&mut part, "Reset Opus")),
+            change(DefaultEdit::ResetEffort {
+                family: Family::Opus
+            })
+        );
+    }
+}
+
+// [settings.now] [prompt.default] [screen.tap]
+#[test]
+fn a_single_connection_skips_the_home_and_effort_selectors_and_checks_the_revision() {
+    let mut home = crate::sample::connections();
+    home.settings = busy().settings;
+    home.choices.connections.truncate(1);
+    let pane = cx(40);
+    let mut part = settings(&home, &pane);
+    press(&mut part, &home, &pane, &[Code::Char('n')]);
+    let shown = text(&part.lines(&home, &pane));
+    assert!(shown.contains("Codex"), "{shown}");
+    for word in ["Home starts", "effort", "Subscription", "Opus"] {
+        assert!(!shown.contains(word), "{word}\n{shown}");
+    }
+    press(&mut part, &home, &pane, &[Code::Enter, Code::Enter]);
+    let shown = text(&part.lines(&home, &pane));
+    for word in ["Payments", "code-eu", "Cancel"] {
+        assert!(shown.contains(word), "{word}\n{shown}");
+    }
+    home.choices.connections[0].revision = "new".into();
+    part.changed(&home, &pane);
+    let old = press(&mut part, &home, &pane, &[Code::Enter]);
+    assert!(!matches!(old, Did::And(Then::Ask(_))), "{old:?}");
+}
+
+// [settings.now] [prompt.default]
+#[test]
+fn the_subscription_hint_never_promises_a_substitute_for_a_saved_model() {
+    use vapor_proto::connection::ConnectionDefault;
+    use vapor_proto::home::{Family, Room};
+    let mut home = busy();
+    home.choices.connections = crate::sample::connections().choices.connections;
+    let c = &home.choices.connections[0];
+    home.choices.connection_policy.defaults.insert(
+        c.source.provider(),
+        ConnectionDefault {
+            id: c.id.clone(),
+            revision: c.revision.clone(),
+            stale: false,
+            admin: false,
+        },
+    );
+    home.choices.personal.models = vec![Family::Sol];
+    home.choices.models = vec![Family::Sol];
+    let pane = cx(80);
+    let mut part = settings(&home, &pane);
+    press(&mut part, &home, &pane, &[Code::Char('n')]);
+    let key = part
+        .lines(&home, &pane)
+        .into_iter()
+        .find(|row| row.text().contains("Codex"))
+        .unwrap()
+        .tap
+        .unwrap();
+    part.tap(&key, &home, &pane);
+    for status in [Some(Room::Ready), Some(Room::NoLogin), None] {
+        let row = home
+            .models
+            .iter_mut()
+            .find(|r| r.client == Client::Codex)
+            .unwrap();
+        if let Some(room) = status {
+            row.models
+                .iter_mut()
+                .find(|m| m.family == Family::Sol)
+                .unwrap()
+                .room = room;
+        } else {
+            row.models.retain(|m| m.family != Family::Sol);
+        }
+        part.changed(&home, &pane);
+        let shown = text(&part.lines(&home, &pane));
+        if status == Some(Room::Ready) {
+            assert!(
+                shown.contains("--subscription") && shown.contains("with Sol"),
+                "{shown}"
+            );
+        } else {
+            assert!(
+                shown.contains("Sol unavailable") && !shown.contains("--subscription"),
+                "{shown}"
+            );
+        }
+    }
 }

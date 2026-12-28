@@ -625,6 +625,7 @@ fn home_observation(request: &HomeRequest, reply: &HomeReply) -> Option<Event> {
         HomeRequest::Login { .. } => Feature::HomeLogin,
         HomeRequest::SetWake { .. }
         | HomeRequest::SetDefault { .. }
+        | HomeRequest::ChangeDefault { .. }
         | HomeRequest::Set { .. }
         | HomeRequest::DiskWatch {
             action: wire::DiskAction::Watch { .. } | wire::DiskAction::Pause,

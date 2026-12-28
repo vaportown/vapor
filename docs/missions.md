@@ -200,11 +200,11 @@ The Vapor screen lists your missions. First comes what needs you, then what work
     api ━━━━━━──  92f · Eleven updates merged.
 ```
 
-Beside the title stands what the mission does, or when Vapor checks it next. The row below ends with what the manager said last. In a low pane, each mission takes one row, without the manager’s words.
+Scroll **Missions** to see more missions without moving **Sessions**. Each card shows what the mission does or when Vapor checks it next. The second row shows the latest update and fuel use.
 
 The three letters name the repository. The bar compares [what your active missions used](#see-what-a-mission-used) in the last seven days, and the one that used the most fills it. `118f` stands for 118 fuel. A single active mission has nothing to compare with, so its row shows the number alone. From 80% of [its limit](#see-what-a-mission-used) on, the row says how much of the limit the mission has used.
 
-Press ↓ until a row has the highlight. The line at the bottom shows the mission’s folder, its schedule, its models, and its fuel, as far as they fit. Press Enter to open the chat. Press → to see the brief, the workers, and the newest lines of the log, with **Pause**, **Check now**, and **Archive** below them. Press ← to go back to the row.
+Tap a mission or select it with the arrow keys and press Enter to read its brief, workers, and latest log entries. The details fill the pane below 92 columns, replace the grids at 92 through 218 columns, and open in the middle from 219 columns. Choose **Open chat** to talk to the manager. You can also choose **Pause**, **Check now**, or **Archive**. Press Esc to return to the list.
 
 ## Change the brief or stop work
 
@@ -230,7 +230,7 @@ vapor mission resume "Tutorial"
 
 Pausing stops new starts. Check the log for work already in progress. Archive a mission with `vapor mission archive "Tutorial"` and bring it back with `vapor mission reopen "Tutorial"`.
 
-The heading of the list counts the archived missions. Select that number to see them. After you archive the last mission, the heading stays on the screen for seven days. Press Enter on an archived mission to read its chat while the mission stays paused, or press → and choose **Resume** to start work again.
+The heading of the list counts the archived missions. Select that number to see them. After you archive the last mission, the heading stays on the screen for seven days. Select the archived mission and choose **Open chat** to read its chat while the mission stays paused. Choose **Resume** to start work again.
 
 ## Require a passing test before a mission finishes
 
@@ -276,7 +276,7 @@ To change the requirements, review the definitions again and run `vapor mission 
 
 The manager runs in `vapord`. Outside scheduled judgments, it uses Opus on Claude Code or Astra on Codex at your chosen effort. Each turn takes a login with room, so a mission goes on with Codex when all your logins for Claude Code are full, and with Claude Code when those for Codex are. It runs on a login that is billed per token only if you have no other login for these two. After two unsuccessful repairs, it tries the next repair at `max` on the same model. It wakes when a worker finishes, something goes wrong, you answer, or a check is due. Each turn lasts at most ten minutes. When the manager finds the brief met, it checks again after one day. Repeated successes extend the interval to two, four, then seven days.
 
-Vapor looks for your chosen model or a stronger one for each new worker. Workers inherit the effort you chose in the mission chat, then your saved default or Model quality. The manager can raise that level. On another client, it picks that client's first model at medium effort or higher. Workers use Ultra only if you turn it on in the mission chat. You can limit workers to specific models with `vapor mission edit "Tutorial" --models opus,astra`. When its login is full, a worker moves to another client only if you allow the model that it would use there. OpenCode requires an OpenCode model on the mission's list, even if you saved one as your default.
+Vapor looks for your chosen model or a stronger one for each new worker. Workers inherit the effort you chose in the mission chat, then your saved effort for the model or [Default effort](settings.md#choose-how-much-effort-to-use). The manager can raise that level. On another client, it picks that client's first model at medium effort or higher. Workers use Ultra only if you turn it on in the mission chat. You can limit workers to specific models with `vapor mission edit "Tutorial" --models opus,astra`. When its login is full, a worker moves to another client only if you allow the model that it would use there. OpenCode requires an OpenCode model on the mission's list, even if you saved one as your default.
 
 In a mission's chat and its workers, Claude Code doesn't suggest your next prompt, because each suggestion costs a request to the model. In other sessions, your Claude Code setting decides.
 
@@ -308,7 +308,7 @@ An archived mission closes its tabs. After a restart of Rex, the tab of a finish
 
 ## See what a mission used
 
-Press → on a mission to see how much fuel it used in the last seven days and in all. One fuel is one US cent at the price of the API. Vapor counts the mission’s chat, its manager, all its workers, and the agents that they start, on every login. The numbers come from the files that Claude Code, Codex, and Antigravity keep on this computer, and they can be half a minute behind.
+Press Enter on a mission to see how much fuel it used in the last seven days and in all. One fuel is one US cent at the price of the API. Vapor counts the mission’s chat, its manager, all its workers, and the agents that they start, on every login. The numbers come from the files that Claude Code, Codex, and Antigravity keep on this computer, and they can be half a minute behind.
 
 The details say “at least” when Vapor can’t read or price a part of the work, or hasn’t been able to count for two minutes. Codex’s automatic review has no price, fast mode costs more than Vapor counts, and Vapor reads no numbers from OpenCode. For a mission that began before Vapor counted, the total stays “at least,” and the seven days are complete after a week.
 

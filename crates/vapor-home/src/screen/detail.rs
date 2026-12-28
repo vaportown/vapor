@@ -590,7 +590,7 @@ impl Screen {
                 self.detail_key(key, arrived);
             }
             Input::Point { .. } => {}
-            Input::Wheel { by, col } => {
+            Input::Wheel { by, col, .. } => {
                 if self.columns.side.is_some() && self.columns.region(col) != Region::Side {
                     return false;
                 }

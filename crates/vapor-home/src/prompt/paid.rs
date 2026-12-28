@@ -287,7 +287,7 @@ impl Prompt {
         if Cost::for_family(family) != Cost::PerRequest
             || picker::retired(choice)
             || choice.searches_openrouter()
-            || self.pick.unselected()
+            || self.pick.unselected(home)
             || self.from.is_some()
             || self.pick.instead(home).is_some()
             || picker::needs_connection(choice, home)

@@ -132,6 +132,7 @@ impl Screen {
         self.idle.quiet_until = self.ms.saturating_add(60_000);
         self.side.pointed = None;
         self.scroll.follow();
+        self.set_fold(Which::Queue, false);
         self.move_to(Which::Queue);
         let cx = self.cx(Which::Queue);
         self.parts[Which::Queue as usize].go_to(id, &self.home, &cx);

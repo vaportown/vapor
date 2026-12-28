@@ -49,6 +49,18 @@ The default install directory is `~/.local/bin`. If your shell cannot find Vapor
 
 For [OpenCode](docs/opencode.md), run `vapor opencode` to set up Ollama or OpenRouter. If the installer printed a path to Vapor, add `opencode` after that path. For guided setup of [local open models](docs/local-models.md) in Ollama, run `vapor local setup`. Then run `vapor`, press Tab to choose your OpenCode model, and [start a session](#start-a-session).
 
+## Choose a model for each client
+
+To start with Astra in Codex and Opus in Claude Code, run `vapor`, press F4, and open **New sessions**. Pick each model, then choose which client Home starts with. Saving Sonnet for Claude Code leaves your Codex choice alone. You can also [set the same defaults in one file](docs/settings.md#use-a-file-instead).
+
+Check what a new session would use in the current folder without sending a prompt.
+
+```sh
+vapor connections here
+```
+
+A subscription uses your model preference. A connection uses its own model and payer. If your download lacks **New sessions**, [build from source](#build-from-source).
+
 ## Use an API or cloud account
 
 Keep your subscription for personal work and use a work API key for one session. You can also use connections without any subscription. A connection is a name for one client, model, and payer label on this computer.
@@ -79,7 +91,7 @@ With no rule or default, `vapor codex` uses a login unless your administrator re
 
 At a limit, a subscription can switch logins. It never switches to a connection. A connection stays on its selected source. The payer label is a reminder. Only your provider or gateway can confirm billing.
 
-[Set up Codex, Claude Code, or Antigravity](docs/connections.md) with flags, a gateway, cloud credentials, or an administrator’s configuration. On Home, press Tab and choose the connection by name. Tab again keeps the choice. Esc in the picker restores the previous one. With a draft, Enter starts the session. Ctrl+S [remembers your choice](docs/connections.md#remember-a-connection-for-one-client) without sending.
+[Set up Codex, Claude Code, or Antigravity](docs/connections.md) with flags, a gateway, cloud credentials, or an administrator’s configuration. On Home, press Tab and choose the connection by name. Tab again keeps the choice. Esc in the picker restores the previous one. With a draft, Enter starts the session. Press Ctrl+S to [remember your choice](docs/connections.md#remember-a-connection-for-one-client). Review the payer and confirm without sending.
 
 **Ask your agent**
 
@@ -186,7 +198,13 @@ On a Mac with [Vapor Browser](https://vapor.town/browser#example), choose **Open
 
 ### Read the screen
 
-At 92 columns, a preview opens on the right for the row you point at. For a session, it shows what the agent is doing, its chapters, and its last steps. For a login, it shows the curves of its limits and the sessions that use it. At 219 columns, two sessions fit side by side, and taller panes also show their recent activity.
+Scroll **Sessions** and **Missions** separately. Each card shows a title and a second line with session details, a request, or a mission update. Tap a card or press Enter on it to read more. Esc brings you back to that card.
+
+- **Below 92 columns**, both grids share the space under the prompt. Open a card to fill the pane. Tap the usage chart or the daily token count to see the logins. Press Esc to close the list.
+- **From 92 columns**, both grids move to the right. Press → from an empty prompt to reach them. Opening a card replaces the grids with its details.
+- **From 219 columns**, the middle column shows the item you point at. The grids stay on the right.
+
+Tap the arrow beside a heading or press Ctrl+L to fold or expand that list. On a phone, tap **Sessions**, **Missions**, or **Usage** at the bottom to give that list the space under the prompt.
 
 The [usage guide](https://vapor.town/docs#usage) explains the forecast, reset times, and how much of a weekly allowance may expire unused. [Vapor Trail](https://vapor.town/trail) shows what past sessions used at reference API prices.
 

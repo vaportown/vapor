@@ -808,6 +808,119 @@ mod unix_e2e {
         }
     }
 
+    // [sessions.by-hand] [prompt.default] A saved model reaches each native
+    // client, including a one-time login when a connection is the default.
+    fn real_pty_each_fresh_subscription_uses_its_own_model() {
+        use std::io::{BufRead, BufReader};
+        use vapor_proto::home::{self, Family, HomeEvent, Room};
+        use vapor_providers::{connections, defaults, model_cache};
+
+        for (command, provider, family) in [
+            ("codex", ProviderKind::Codex, Family::Sol),
+            ("claude", ProviderKind::Claude, Family::Sonnet),
+            ("agy", ProviderKind::Antigravity, Family::Carbon),
+        ] {
+            let dir = unique_temp_dir("personal-model");
+            let store = LocalPoolStore::open(dir.join(".config/vapor/pool.json")).unwrap();
+            let mut login = make_claude_account("fixture", "Fixture", &dir);
+            login.provider = provider;
+            store.upsert_account(login).unwrap();
+            let config = dir.join(".config/vapor/config.toml");
+            let raw = "[defaults]\ncodex='sol'\nclaude='sonnet'\nagy='carbon'\neffort='balanced'\n";
+            vapor_telemetry::fsutil::write_private_atomic(&config, raw.as_bytes()).unwrap();
+            let mut board = vapor_home::sample::quiet();
+            let personal = defaults::read(&dir).unwrap().unwrap();
+            board.choices.models = personal.models.clone();
+            board.choices.quality = personal.quality.unwrap();
+            board.choices.personal = personal;
+            for model in board.models.iter_mut().flat_map(|row| &mut row.models) {
+                model.room = Room::Ready;
+            }
+            let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_vapor"));
+            cmd.arg(command);
+            if provider == ProviderKind::Codex {
+                let connection = serde_json::from_value(serde_json::json!({
+                    "id":"team", "source":"codex-api", "model":"paid-model",
+                    "payer":"Team", "credential_env":"TEAM_KEY"
+                }))
+                .unwrap();
+                let selected = connections::edit(&dir, connections::Edit::Add(connection))
+                    .unwrap()
+                    .unwrap();
+                connections::set_default(&dir, &selected).unwrap();
+                board.choices.connection_policy = connections::read(&dir).unwrap().policy;
+                board.choices.connections.push(selected);
+                cmd.arg("--subscription");
+            }
+            // Serve the first feed only. The wrapper uses its local pool to lease the login.
+            let body = serde_json::to_string(&HomeEvent::All(Box::new(board))).unwrap();
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let daemon = format!("http://{}", listener.local_addr().unwrap());
+            let feed = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                drop(listener);
+                let mut lines = BufReader::new(&stream).lines();
+                let request = lines.next().unwrap().unwrap();
+                assert!(
+                    request.starts_with(&format!("GET {}?format={} ", home::FEED, home::FORMAT)),
+                    "{request}"
+                );
+                for line in lines {
+                    if line.unwrap().is_empty() {
+                        break;
+                    }
+                }
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{body}\n"
+                )
+                .unwrap();
+            });
+            let mock = dir.join(command);
+            write_executable_script(
+                &mock,
+                "#!/bin/sh\n[ -t 0 ] || exit 0\nprintf '%s\\n' \"$@\" > started\n",
+            );
+            let out = cmd
+                .current_dir(&*dir)
+                .env_clear()
+                .env("HOME", &*dir)
+                .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+                .env("VAPOR_AGY_BIN", &mock)
+                .env("VAPOR_DAEMON_URL", daemon)
+                .env("VAPOR_AUTH_TOKEN", "fixture")
+                .env("DO_NOT_TRACK", "1")
+                .args(["--here", "--no-primer", "--approvals", "off", "one request"])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{command}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let args = fs::read_to_string(dir.join("started")).unwrap();
+            feed.join().unwrap();
+            let model = args.lines().skip_while(|a| *a != "--model").nth(1).unwrap();
+            assert_eq!(
+                vapor_core::choice::family_for(model_cache::client(provider), model),
+                Some(family),
+                "{args}"
+            );
+            assert!(
+                args.contains("medium") && args.contains("one request"),
+                "{args}"
+            );
+            assert!(!args.contains("paid-model") && !args.contains("--subscription"));
+            assert_eq!(fs::read_to_string(&config).unwrap(), raw);
+            if provider == ProviderKind::Codex {
+                assert_eq!(
+                    connections::read(&dir).unwrap().policy.defaults[&provider].id,
+                    "team"
+                );
+            }
+        }
+    }
+
     fn real_pty_codex_starts_without_retired_notice_settings() {
         let home = unique_temp_dir("codex-options");
         let store = LocalPoolStore::open(home.join(".config/vapor/pool.json")).unwrap();
@@ -18488,6 +18601,7 @@ exec perl -e '
         real_pty_claude_whose_rows_moved_goes_on_after_its_opus_limit,
         real_pty_claude_whose_rows_moved_goes_on_after_the_five_hour_limit,
         real_pty_claude_menu_that_comes_late_costs_no_second_start,
+        real_pty_each_fresh_subscription_uses_its_own_model,
         real_pty_codex_starts_without_retired_notice_settings,
         real_pty_turning_off_continue_turns_cancels_a_retry_in_wait,
         real_pty_a_later_client_follows_the_switch_of_that_time,
