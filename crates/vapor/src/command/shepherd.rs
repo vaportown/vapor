@@ -445,6 +445,9 @@ fn format_reason(reason: &SweepReason) -> String {
         SweepReason::MissingNeedsNotification => "waiting without Needs you item".into(),
         SweepReason::WaitingTooLong { age_secs } => format!("waiting for {age_secs}s"),
         SweepReason::WorkingWithoutUpdate { age_secs } => format!("no update for {age_secs}s"),
+        SweepReason::UnresolvedLimit { age_secs } => {
+            format!("idle after a usage limit {age_secs}s ago with no recorded switch or reply")
+        }
         SweepReason::Upgrade { work, age_secs } => format!("work {work} · {age_secs}s"),
         SweepReason::MissionWorkerNoReport => "worker ended without mission log entry".into(),
         SweepReason::MissionNotActive { status } => format!("mission is {status}"),

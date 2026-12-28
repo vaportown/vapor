@@ -137,6 +137,7 @@ pub enum SweepKind {
     IdleWithUnmergedWork,
     StalledWaiting,
     StalledWorking,
+    StalledLimit,
     OrphanedWorktree,
     OrphanedPr,
     StalledLanding,
@@ -157,6 +158,7 @@ impl SweepKind {
             Self::IdleWithUnmergedWork => "idle_with_unmerged_work",
             Self::StalledWaiting => "stalled_waiting",
             Self::StalledWorking => "stalled_working",
+            Self::StalledLimit => "stalled_limit",
             Self::OrphanedWorktree => "orphaned_worktree",
             Self::OrphanedPr => "orphaned_pr",
             Self::StalledLanding => "stalled_landing",
@@ -239,6 +241,9 @@ pub enum SweepReason {
     WorkingWithoutUpdate {
         age_secs: u64,
     },
+    UnresolvedLimit {
+        age_secs: u64,
+    },
     Upgrade {
         work: u64,
         age_secs: u64,
@@ -276,6 +281,7 @@ enum SweepReasonCode {
     MissingNeedsNotification,
     WaitingTooLong,
     WorkingWithoutUpdate,
+    UnresolvedLimit,
     Upgrade,
     MissionWorkerNoReport,
     MissionNotActive,
@@ -426,6 +432,10 @@ impl Serialize for SweepReason {
                 w.code = Some(SweepReasonCode::WorkingWithoutUpdate);
                 w.age_secs = Some(*age_secs);
             }
+            Self::UnresolvedLimit { age_secs } => {
+                w.code = Some(SweepReasonCode::UnresolvedLimit);
+                w.age_secs = Some(*age_secs);
+            }
             Self::Upgrade { work, age_secs } => {
                 w.code = Some(SweepReasonCode::Upgrade);
                 w.work = Some(*work);
@@ -515,6 +525,9 @@ impl<'de> Deserialize<'de> for SweepReason {
                 age_secs: w.age_secs.ok_or_else(|| req("age_secs"))?,
             },
             SweepReasonCode::WorkingWithoutUpdate => Self::WorkingWithoutUpdate {
+                age_secs: w.age_secs.ok_or_else(|| req("age_secs"))?,
+            },
+            SweepReasonCode::UnresolvedLimit => Self::UnresolvedLimit {
                 age_secs: w.age_secs.ok_or_else(|| req("age_secs"))?,
             },
             SweepReasonCode::Upgrade => Self::Upgrade {
@@ -768,6 +781,7 @@ mod tests {
             SweepReason::MissingNeedsNotification,
             SweepReason::WaitingTooLong { age_secs: 1800 },
             SweepReason::WorkingWithoutUpdate { age_secs: 7200 },
+            SweepReason::UnresolvedLimit { age_secs: 1800 },
             SweepReason::Upgrade {
                 work: 10,
                 age_secs: 1800,

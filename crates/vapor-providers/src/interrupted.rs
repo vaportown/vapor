@@ -40,6 +40,7 @@ use crate::antigravity::{QUOTA_ERROR_PATTERNS, parse_rfc3339_to_unix_secs};
 use crate::stage::HandoffHistory;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
@@ -911,18 +912,71 @@ pub(crate) fn codex_failure_candidate(tail: &str) -> bool {
     scan_codex_failure(tail, true).is_some()
 }
 
-/// A background command can exit after Codex has closed its turn. Ignore
-/// only a contiguous suffix of those exits directly after a structured
-/// refusal or failed lookup on that turn. Every command must predate it. Keep the
-/// records for activity, replay, and completion checks everywhere else.
+/// [limit.switch] A queued message can hit the same limit before the
+/// previous commands exit. Trace each owner back through consecutive
+/// refused turns. The start of each later turn must separate the two ends.
+fn verify_earlier_codex_refusals(
+    before: &str,
+    latest: &str,
+    mut at: u64,
+    mut starts: HashMap<String, u64>,
+) -> Option<()> {
+    let mut turn = latest.to_owned();
+    let mut opened = None;
+    for line in before.lines().rev() {
+        let row: Value = serde_json::from_str(line).ok()?;
+        let event = &row["payload"];
+        match (row["type"].as_str(), event["type"].as_str()) {
+            (Some("event_msg"), Some("task_started" | "turn_started")) => {
+                let start = record_interval(&row["timestamp"])?;
+                if opened.is_some() || event["turn_id"] != turn || start.end - 1 > at {
+                    return None;
+                }
+                opened = Some(start);
+            }
+            (Some("event_msg"), Some("task_complete" | "turn_complete")) => {
+                let id = event["turn_id"].as_str()?;
+                let end = record_interval(&row["timestamp"])?;
+                let next = opened.take()?;
+                // Log order breaks a tie between precise markers. Overlapping
+                // ranges from lower-precision clocks cannot establish the order.
+                let tied = end == next && end.end - end.start == 1;
+                if id.trim().is_empty()
+                    || id == turn
+                    || (end.end > next.start && !tied)
+                    || event.get("last_agent_message") != Some(&Value::Null)
+                    || !codex_usage_limit(&event["error"])
+                    || event["error"]
+                        .get("turn_id")
+                        .is_some_and(|owner| owner != id)
+                    || starts.remove(id).is_some_and(|start| start >= end.start)
+                {
+                    return None;
+                }
+                if starts.is_empty() {
+                    return Some(());
+                }
+                at = end.start;
+                turn = id.to_owned();
+            }
+            (Some("event_msg"), Some("turn_aborted" | "task_aborted" | "error")) => return None,
+            _ if opened.is_some() && codex_turn_activity(&row) => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Ignore late command exits after a refusal or failed lookup on the same turn.
+/// Cross turn boundaries only for consecutive usage limits. Keep the latest
+/// failure for the retry and the original records for activity checks.
 fn before_late_codex_exits(tail: &str) -> Option<&str> {
-    let mut turn = None::<String>;
-    let mut latest_start = 0;
+    let mut starts = HashMap::<String, u64>::new();
     let mut earliest_exit = u64::MAX;
     let mut earliest_completed = u64::MAX;
     let mut prefix = tail;
     for line in tail.split_inclusive('\n').rev() {
-        if turn.is_none() && !line.contains("item_completed") {
+        if starts.is_empty() && !line.contains("item_completed") {
             return None;
         }
         let row: Value = serde_json::from_str(line.strip_suffix('\n')?).ok()?;
@@ -932,7 +986,6 @@ fn before_late_codex_exits(tail: &str) -> Option<&str> {
         let at = stamp.start;
         if row["type"] != "event_msg"
             || id.trim().is_empty()
-            || turn.as_deref().is_some_and(|t| t != id)
             || stamp.end - at != 1
             || at > earliest_exit
         {
@@ -942,12 +995,21 @@ fn before_late_codex_exits(tail: &str) -> Option<&str> {
             event["type"].as_str(),
             Some("task_complete" | "turn_complete")
         ) {
-            return (turn.is_some()
-                && latest_start < at
-                && at < earliest_completed
-                && event.get("last_agent_message") == Some(&Value::Null)
-                && (codex_refusal(&event["error"]).is_some() || codex_routing_failed(event)))
-            .then_some(prefix);
+            if starts.is_empty()
+                || at >= earliest_completed
+                || event.get("last_agent_message") != Some(&Value::Null)
+                || (codex_refusal(&event["error"]).is_none() && !codex_routing_failed(event))
+                || starts.remove(id).is_some_and(|start| start >= at)
+            {
+                return None;
+            }
+            if !starts.is_empty() {
+                if !codex_usage_limit(&event["error"]) {
+                    return None;
+                }
+                verify_earlier_codex_refusals(prefix.strip_suffix(line)?, id, at, starts)?;
+            }
+            return Some(prefix);
         }
         let item = &event["item"];
         let start = event["started_at_ms"].as_u64()?;
@@ -964,8 +1026,8 @@ fn before_late_codex_exits(tail: &str) -> Option<&str> {
         {
             return None;
         }
-        turn.get_or_insert_with(|| id.to_owned());
-        latest_start = latest_start.max(start);
+        let latest = starts.entry(id.to_owned()).or_default();
+        *latest = (*latest).max(start);
         earliest_exit = at;
         earliest_completed = earliest_completed.min(completed);
         prefix = &prefix[..prefix.len() - line.len()];
