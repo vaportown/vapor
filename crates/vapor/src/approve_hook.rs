@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! `vapor approve-hook`: native `PreToolUse` (Antigravity) and `PermissionRequest`
 //! (Claude Code) hook runner.

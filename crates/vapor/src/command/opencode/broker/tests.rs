@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 use super::*;
 use hyper::service::service_fn;
@@ -16,6 +16,33 @@ const SESSION: &str = "disposable-local-capability";
 const GRANT: &str = "synthetic-upstream-credential";
 const ID: &str = "0123456789abcdef0123456789abcdef";
 const MODEL: &str = "mistralai/mistral-5-flash";
+
+const SECOND: &str = "z-ai/glm-5.3-flash";
+
+fn with_second(mut catalog: Value) -> Value {
+    let mut second = catalog["data"][0].clone();
+    second["id"] = json!(SECOND);
+    second["name"] = json!("GLM 5.3 Flash");
+    second["canonical_slug"] = json!("z-ai/glm-5.3-flash-20260826");
+    second["pricing"]["prompt"] = json!("0.0000002");
+    catalog["data"].as_array_mut().unwrap().push(second);
+    catalog
+}
+
+fn second_zdr(mut directory: Value) -> Value {
+    let mut second = directory["data"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()
+        .clone();
+    second["name"] = json!("GLM | z-ai/glm-5.3-flash");
+    second["model_id"] = json!(SECOND);
+    second["tag"] = json!("glm/zdr");
+    second["pricing"]["prompt"] = json!("0.0000002");
+    directory["data"].as_array_mut().unwrap().push(second);
+    directory
+}
 
 fn models() -> Value {
     json!({"data":[{"id":MODEL,"name":"Mistral 5 Flash","canonical_slug":"mistralai/mistral-5-flash-20261217","is_open_weight":true,
@@ -82,6 +109,7 @@ enum Outcome {
     SummaryReceipt,
     NoZdr,
     ZdrDropped,
+    Picker,
 }
 
 struct Fixture {
@@ -135,6 +163,8 @@ impl Fixture {
                                         && count.load(Ordering::SeqCst) > 0)
                                 {
                                     summary::listing()
+                                } else if matches!(mode, Outcome::Picker) {
+                                    second_zdr(zdr_listing())
                                 } else {
                                     zdr_listing()
                                 };
@@ -162,6 +192,9 @@ impl Fixture {
                             ),
                             "/api/v1/models/user" => {
                                 let mut catalog = models();
+                                if matches!(mode, Outcome::Picker) {
+                                    catalog = with_second(catalog);
+                                }
                                 if matches!(mode, Outcome::Changed) {
                                     catalog["data"][0]["canonical_slug"] =
                                         json!("mistralai/unreviewed");
@@ -246,10 +279,20 @@ impl Fixture {
                                         .body(Full::new(Bytes::from(wire)).boxed_unsync())
                                         .unwrap());
                                 }
-                                let (expected, price, answer, charge) =
-                                    (MODEL, "0.100", "fixture-result", 0.003);
+                                let charge = 0.003;
+                                let answer = if matches!(mode, Outcome::Picker) && step == 1 {
+                                    "switched-result"
+                                } else {
+                                    "fixture-result"
+                                };
+                                let (expected, price, hold, tag) =
+                                    if matches!(mode, Outcome::Picker) && step == 1 {
+                                        (SECOND, "0.200", "$0.028262400", "glm/zdr")
+                                    } else {
+                                        (MODEL, "0.100", "$0.015155200", "mistral/zdr")
+                                    };
                                 assert_eq!(body["model"], expected);
-                                assert_eq!(held.maximum.precise(), "$0.015155200");
+                                assert_eq!(held.maximum.precise(), hold);
                                 assert_eq!(body["provider"]["max_price"]["prompt"], price);
                                 assert_eq!(body["provider"]["allow_fallbacks"], false);
                                 if matches!(mode, Outcome::NoZdr) {
@@ -259,7 +302,7 @@ impl Fixture {
                                 } else {
                                     assert_eq!(body["provider"]["zdr"], true);
                                     assert_eq!(body["provider"]["data_collection"], "deny");
-                                    assert_eq!(body["provider"]["only"], json!(["mistral/zdr"]));
+                                    assert_eq!(body["provider"]["only"], json!([tag]));
                                 }
                                 assert_eq!(body["max_tokens"], 4096);
                                 let private = json!({"error":{"message":GRANT}});
@@ -369,6 +412,7 @@ impl Fixture {
             login: Login::new(ID, GRANT.as_bytes()).unwrap(),
             catalog: catalog(),
             model: MODEL.into(),
+            switches: Vec::new(),
             zdr: true,
         }
     }
@@ -390,8 +434,28 @@ async fn request_prompt(
     extra: &str,
     prompt: &str,
 ) -> String {
+    request_model(
+        session,
+        listener,
+        token,
+        extra,
+        prompt,
+        session.target.model(),
+    )
+    .await
+}
+
+async fn request_model(
+    session: &Arc<Session>,
+    listener: &TcpListener,
+    token: &str,
+    extra: &str,
+    prompt: &str,
+    model: &str,
+) -> String {
     let addr = listener.local_addr().unwrap();
-    let query = json!({"model":session.target.model(),"stream":true,"messages":[{"role":"user","content":prompt}]}).to_string();
+    let query = json!({"model":model,"stream":true,"messages":[{"role":"user","content":prompt}]})
+        .to_string();
     let ((), reply) = tokio::join!(
         async {
             let (socket, peer) = timeout(Duration::from_secs(10), listener.accept())
@@ -428,6 +492,7 @@ async fn session_with(target: Target, policy: SessionPolicy) -> (Arc<Session>, T
     let client = Client::new(std::process::id(), SESSION, listener.local_addr().unwrap()).unwrap();
     (
         Arc::new(Session {
+            selected: watch::Sender::new(target.model().into()),
             target,
             client,
             policy,
@@ -437,6 +502,35 @@ async fn session_with(target: Target, policy: SessionPolicy) -> (Arc<Session>, T
         }),
         listener,
     )
+}
+
+// [prompt.choice] [usage.actions]
+#[test]
+fn a_folder_bound_during_model_startup_blocks_the_prepared_prompt() {
+    use vapor_providers::connections::{Edit, edit};
+
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path();
+    let connection = serde_json::from_value(json!({
+        "id": "work", "source": "codex-api", "model": "team", "payer": "Team",
+        "credential_env": "EXAMPLE_API_KEY"
+    }))
+    .unwrap();
+    edit(home, Edit::Add(connection)).unwrap();
+    check_unbound(home, None, &[]).unwrap();
+    let mut tui = Command::new(home.join("missing-opencode"));
+    tui.arg("--prompt=Check the build");
+    // A folder rule arrives while the server loads the selected model.
+    edit(
+        home,
+        Edit::Bind {
+            id: "work".into(),
+            path: std::env::current_dir().unwrap(),
+        },
+    )
+    .unwrap();
+    let refused = check_unbound(home, None, &[]).unwrap_err();
+    assert_eq!(spawn_tui(home, tui).unwrap_err(), refused);
 }
 
 #[tokio::test]
@@ -736,7 +830,7 @@ async fn a_zero_credit_charge_can_exceed_the_hold_and_pause_routing() {
     assert!(state.pending.is_none());
     assert_eq!(state.spent, Usd::budget("0.03").unwrap());
     assert!(state.paused);
-    assert!(matches!(cloud.reserve().await, Err(PAUSED)));
+    assert!(matches!(cloud.reserve(MODEL).await, Err(PAUSED)));
     check_review_before_checkout(&wallet, &fixture).await;
     assert_eq!(fixture.calls.load(Ordering::SeqCst), 1);
 }
@@ -754,17 +848,17 @@ async fn two_terminals_cannot_both_reserve_the_final_cents() {
     let fixture = Fixture::serve(wallet.clone(), Outcome::Complete).await;
     let left = fixture.cloud(wallet.clone());
     let right = fixture.cloud(wallet.clone());
-    let (a, b) = tokio::join!(left.reserve(), right.reserve());
+    let (a, b) = tokio::join!(left.reserve(MODEL), right.reserve(MODEL));
     assert_ne!(a.is_ok(), b.is_ok());
     let held = a.or(b).unwrap();
     assert_eq!(wallet.read().unwrap().pending.unwrap().number, held.number);
     let n = held.number;
     drop(held);
-    assert_eq!(right.reserve().await.err(), Some(PENDING));
+    assert_eq!(right.reserve(MODEL).await.err(), Some(PENDING));
     wallet
         .update(|l| l.settle(n, Usd::budget("0.01").unwrap(), false))
         .unwrap();
-    assert!(matches!(left.reserve().await, Err(EXHAUSTED)));
+    assert!(matches!(left.reserve(MODEL).await, Err(EXHAUSTED)));
     assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
 }
 
@@ -1239,6 +1333,190 @@ async fn openrouter_search_reads_the_catalog_without_starting_or_spending() {
     }
 }
 
+// [prompt.choice] The local screen has the same prices and permissions as
+// the pane, and checking them never reserves a request.
+#[tokio::test]
+async fn openrouter_reviews_the_exact_offer_without_spending() {
+    use super::super::{Account, launch};
+    use vapor_home::openrouter::launch::Selection;
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path().join("project");
+    std::fs::create_dir(&folder).unwrap();
+    let selection = Selection {
+        model: MODEL.to_owned().try_into().unwrap(),
+        folder: folder.to_str().unwrap().into(),
+    };
+    let wallet = ledger(root.path());
+    let fixture = Fixture::serve(wallet.clone(), Outcome::Complete).await;
+    let account = Account {
+        wallet: wallet.clone(),
+        router: Router::Fixture(fixture.host),
+    };
+    let login = Login::new(ID, GRANT.as_bytes()).unwrap();
+    let before = wallet.snapshot().unwrap();
+    let offers = launch::Offers::load(&account, &login, true).await.unwrap();
+    let policy = SessionPolicy::default();
+    let quote = offers.quote(&selection, &before, policy).unwrap();
+    assert_eq!(quote.review.model, selection.model);
+    assert_eq!(quote.weekly_left.as_deref(), Some("$1.00"));
+    assert_eq!(
+        quote.review.permissions,
+        vapor_proto::session_approval::PermissionMode::Auto
+    );
+    assert!(quote.strict_zdr && quote.review.continue_turns);
+    assert_eq!(quote.steps, 24);
+    assert_eq!(quote.input_per_million, "$0.1");
+    assert_eq!(quote.output_per_million, "$0.5");
+    let offer = offers.catalog.get(MODEL).unwrap();
+    assert_eq!(quote.hold, offer.maximum.compact());
+    let different = |offers: &launch::Offers, state: &Ledger, policy| {
+        let other = offers.quote(&selection, state, policy).unwrap();
+        assert_ne!(quote.review, other.review);
+    };
+    different(
+        &offers,
+        &before,
+        SessionPolicy {
+            automation: Automation::MANUAL,
+            ..policy
+        },
+    );
+    let mut state = before.clone();
+    state.connection = Some("a".repeat(32));
+    different(&offers, &state, policy);
+    state = before.clone();
+    state.limit = None;
+    different(&offers, &state, policy);
+    let changed = Fixture::serve(wallet.clone(), Outcome::Changed).await;
+    let other = Account {
+        wallet: wallet.clone(),
+        router: Router::Fixture(changed.host),
+    };
+    let updated = launch::Offers::load(&other, &login, true).await.unwrap();
+    different(&updated, &before, policy);
+    let mut changed = launch::Offers::load(&account, &login, true).await.unwrap();
+    for (field, value) in [
+        (
+            "pricing",
+            json!({"prompt":"0.0000002","completion":"0.0000005","discount":0}),
+        ),
+        ("safety_retention", json!(true)),
+    ] {
+        let mut listing = zdr_listing();
+        let last = listing["data"].as_array_mut().unwrap().last_mut().unwrap();
+        last[field] = value;
+        changed.catalog = Catalog::parse(&models())
+            .unwrap()
+            .apply_zdr(&ZdrDirectory::parse(&listing).unwrap(), true);
+        different(&changed, &before, policy);
+    }
+    let mut tight = before.clone();
+    tight.limit = Usd::budget("0.01");
+    assert!(
+        offers
+            .quote(&selection, &tight, policy)
+            .unwrap_err()
+            .contains("allowance")
+    );
+    std::fs::rename(&folder, root.path().join("old")).unwrap();
+    std::fs::create_dir(&folder).unwrap();
+    different(&offers, &before, policy);
+    assert_eq!(wallet.snapshot().unwrap(), before);
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
+}
+
+// [prompt.start] Looking up an old charge and settling an estimate are
+// separate from the next start. A stale answer cannot close a newer hold.
+#[tokio::test]
+async fn openrouter_reconciles_known_receipts_and_requires_each_other_decision() {
+    use super::super::{Account, launch};
+    use vapor_home::openrouter::launch::{Charge, Preview};
+    let root = tempfile::tempdir().unwrap();
+    let wallet = ledger(root.path());
+    let fixture = Fixture::serve(wallet.clone(), Outcome::Complete).await;
+    let account = Account {
+        wallet: wallet.clone(),
+        router: Router::Fixture(fixture.host),
+    };
+    let login = Login::new(ID, GRANT.as_bytes()).unwrap();
+    let amount = Usd::budget("0.10").unwrap();
+    let reserve = || {
+        wallet
+            .update(|state| state.reserve(ID, MODEL, amount, amount, Usd::ZERO, now()?))
+            .unwrap()
+    };
+    let first = reserve();
+    let active = wallet.exclusive().unwrap();
+    assert_eq!(
+        launch::blocker(&account, &login, None).await.unwrap(),
+        Some(Preview::Busy)
+    );
+    drop(active);
+    let missing = || async {
+        let Some(Preview::Resolve {
+            charge: Charge::MissingReceipt { hold, .. },
+            revision,
+        }) = launch::blocker(&account, &login, None).await.unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(hold, "$0.10");
+        revision
+    };
+    let stale = missing().await;
+    assert_eq!(wallet.snapshot().unwrap().spent, Usd::ZERO);
+    wallet
+        .update(|state| {
+            state.hold(first)?.generation = Some("gen-fixture-0".into());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(launch::blocker(&account, &login, None).await.unwrap(), None);
+    let recovered = wallet.snapshot().unwrap().last.unwrap();
+    assert!(!recovered.estimated);
+    assert_eq!(recovered.charge.compact(), "$0.014");
+    let second = reserve();
+    assert!(
+        launch::blocker(&account, &login, Some(stale))
+            .await
+            .is_err()
+    );
+    assert_eq!(wallet.snapshot().unwrap().pending.unwrap().number, second);
+    let current = missing().await;
+    assert_eq!(
+        launch::blocker(&account, &login, Some(current))
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(wallet.snapshot().unwrap().last.unwrap().estimated);
+    let third = reserve();
+    wallet
+        .update(|state| state.settle(third, amount.times(2).unwrap(), false))
+        .unwrap();
+    let Some(Preview::Resolve {
+        charge: Charge::Overrun { .. },
+        revision,
+    }) = launch::blocker(&account, &login, None).await.unwrap()
+    else {
+        panic!()
+    };
+    assert!(wallet.snapshot().unwrap().paused);
+    assert!(
+        launch::blocker(&account, &login, Some(current))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        launch::blocker(&account, &login, Some(revision))
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(!wallet.snapshot().unwrap().paused);
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
+}
+
 #[tokio::test]
 async fn exchange_and_launch_keep_the_upstream_grant_out_of_the_environment() {
     let root = tempfile::tempdir().unwrap();
@@ -1256,6 +1534,8 @@ async fn exchange_and_launch_keep_the_upstream_grant_out_of_the_environment() {
         binary: "opencode".into(),
         root: root.path().join("managed"),
         conversation: Some(crate::command::opencode::Conversation {
+            resumed: false,
+            mission: false,
             id: "ses_12345678901234567890123456".into(),
             prompt: Some("--help me".into()),
         }),
@@ -1396,6 +1676,50 @@ async fn standalone_openrouter() {
         .unwrap()
         .unwrap();
     let wallet = ledger(&root);
+    // [prompt.models] Exercise the production server, broker, and terminal together.
+    // A declined list, two requests in one conversation, then a resume with
+    // only the original model. The resume must not send a third request.
+    if std::env::var_os("VAPOR_TEST_OPENCODE_PICKER").is_some() {
+        let fixture = Fixture::serve(wallet.clone(), Outcome::Picker).await;
+        let account = super::super::Account {
+            wallet: wallet.clone(),
+            router: Router::Fixture(fixture.host),
+        };
+        for (attempt, resumed) in [false, false, true].into_iter().enumerate() {
+            let conversation = super::super::Conversation {
+                id: "ses_abcdefghijklmnopqrstuvwxyz".into(),
+                resumed,
+                mission: false,
+                prompt: (!resumed).then(|| "First".into()),
+            };
+            let running = super::super::start_cloud(
+                &root,
+                &account,
+                Login::new(ID, GRANT.as_bytes()).unwrap(),
+                Some(MODEL.into()),
+                Some(conversation),
+                SessionPolicy::default(),
+                true,
+                false,
+            )
+            .await
+            .unwrap();
+            if attempt == 0 {
+                assert!(running.is_none());
+                assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
+                continue;
+            }
+            let mut updates = running.as_ref().unwrap().selections();
+            assert_eq!(super::super::finish(running).await.unwrap(), 0);
+            assert_eq!(fixture.calls.load(Ordering::SeqCst), 2);
+            assert_eq!(
+                *updates.borrow_and_update(),
+                if resumed { MODEL } else { SECOND }
+            );
+            assert_eq!(wallet.read().unwrap().last.unwrap().model, SECOND);
+        }
+        return;
+    }
     let fixture = Fixture::serve(wallet.clone(), Outcome::Complete).await;
     let account = super::super::Account {
         wallet: wallet.clone(),
@@ -1468,11 +1792,19 @@ async fn standalone_openrouter() {
         Ok(())
     };
     timeout(Duration::from_secs(120), async {
+        // As in task::by_hand, the conversation exists before the person types.
+        // Without an ID this would exercise --standalone and skip server readiness.
+        let conversation = super::super::Conversation {
+            id: "ses_abcdefghijklmnopqrstuvwxyz".into(),
+            resumed: false,
+            mission: false,
+            prompt: None,
+        };
         let running = super::super::connected(
             &root,
             &account,
             login,
-            None,
+            Some(conversation),
             SessionPolicy::default(),
             true,
             false,
@@ -1489,6 +1821,57 @@ async fn standalone_openrouter() {
     let final_state = wallet.read().unwrap();
     assert!(final_state.pending.is_none());
     assert_eq!(final_state.spent.precise(), "$0.003000000");
+
+    // [prompt.choice] [prompt.start] Home reviewed the price and folder.
+    // The driver supplies no input to the second pane before its first reply.
+    use super::super::{launch, task};
+    use vapor_home::openrouter::launch::Selection;
+    use vapor_providers::{host_identity, mission_receipts};
+    let login = Login::new(ID, GRANT.as_bytes()).unwrap();
+    let selection = Selection {
+        folder: std::env::current_dir().unwrap().to_str().unwrap().into(),
+        model: MODEL.to_owned().try_into().unwrap(),
+    };
+    let offers = launch::Offers::load(&account, &login, true).await.unwrap();
+    let restricted = json!({"permissions": "off", "retries": false});
+    let (quote, _) =
+        launch::current(&offers, &account, &login, &selection, Some(&restricted)).unwrap();
+    let now = now().unwrap();
+    let home = root.join("fixture-home");
+    std::fs::create_dir(&home).unwrap();
+    let task: vapor_proto::TaskRecord = serde_json::from_value(json!({
+        "id":ID, "prompt":"Show the project folder", "title":"", "provider":"claude",
+        "cwd":selection.folder, "project":"fixture", "rex_session":"", "state":"launching",
+        "host_id":host_identity::load_or_create_host_id(&home).unwrap(),
+        "headline":"", "created_at_secs":now, "updated_at_secs":now,
+        "facets":{"vapor.choice":{"family":"openrouter","release":MODEL}, (vapor_providers::session_options::FACET): restricted}
+    }))
+    .unwrap();
+    mission_receipts::prepare_openrouter(&home, &task, &quote.review).unwrap();
+    let claim = mission_receipts::claim_opencode(&home, ID, Some(ID), std::process::id())
+        .unwrap()
+        .unwrap();
+    let running = launch::start_with(
+        &home,
+        &task,
+        &claim,
+        task::conversation(&task).unwrap(),
+        account,
+        login,
+    )
+    .await
+    .unwrap();
+    // A Home quote authorizes only its reviewed model.
+    assert_eq!(
+        running
+            .session
+            .target
+            .discovery(&Method::GET, "/api/v1/models/user")
+            .unwrap()["data"],
+        json!([{"id": MODEL}])
+    );
+    assert_eq!(super::super::finish(Some(running)).await.unwrap(), 0);
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]
@@ -1528,6 +1911,7 @@ async fn no_zdr_opt_out_omits_zdr_routing_and_allows_non_zdr_models() {
         login,
         catalog: non_zdr,
         model: MODEL.into(),
+        switches: Vec::new(),
         zdr: false,
     };
     let (s, l) = session(Target::Cloud(cloud)).await;
@@ -1590,4 +1974,80 @@ fn glimmer_suggestion_is_pinned_and_keeps_interactive_review() {
     );
     offer.canonical.push_str("-different");
     assert!(offer.reviewed().is_none());
+}
+
+// [prompt.models] The native picker, discovery, routing, and receipts
+// must agree about the model, even after switching back.
+#[tokio::test]
+async fn opencode_picker_switches_within_the_reviewed_models() {
+    let root = tempfile::tempdir().unwrap();
+    let wallet = ledger(root.path());
+    let fixture = Fixture::serve(wallet.clone(), Outcome::Picker).await;
+    let mut cloud = fixture.cloud(wallet.clone());
+    cloud.catalog = cloud.router.catalog(&cloud.login, true).await.unwrap();
+    let mut pinned = fixture.cloud(wallet.clone());
+    pinned.catalog = cloud.catalog.clone();
+    let pinned = Target::Cloud(pinned);
+    assert_eq!(
+        pinned
+            .discovery(&Method::GET, "/api/v1/models/user")
+            .unwrap()["data"],
+        json!([{"id":MODEL}])
+    );
+    let (one, listener) = session(pinned).await;
+    assert!(
+        !request_model(&one, &listener, SESSION, "", "Not approved", SECOND)
+            .await
+            .contains("[DONE]")
+    );
+    assert!(wallet.read().unwrap().pending.is_none());
+
+    let first = cloud.catalog.get(MODEL).unwrap();
+    let policy = SessionPolicy::default();
+    let choices =
+        super::super::models::alternatives(&cloud.catalog, first, Usd::MAX, policy, false);
+    assert_eq!(choices.len(), 1);
+    assert!(
+        super::super::models::alternatives(&cloud.catalog, first, Usd::ZERO, policy, false)
+            .is_empty()
+    );
+    cloud.switches = choices.iter().map(|o| o.id.clone()).collect();
+    let target = Target::Cloud(cloud);
+    let listing = target
+        .discovery(&Method::GET, "/api/v1/models/user")
+        .unwrap();
+    let ids = listing["data"].as_array().unwrap();
+    assert_eq!(ids.len(), 2);
+    let profile = Profile {
+        binary: "opencode".into(),
+        root: root.path().join("managed"),
+        conversation: None,
+    };
+    let cmd = profile.configured(&target, fixture.host, SESSION, Automation::default());
+    let cfg = cmd
+        .get_envs()
+        .find(|(k, _)| *k == "OPENCODE_CONFIG_CONTENT")
+        .unwrap()
+        .1
+        .unwrap();
+    let cfg: Value = serde_json::from_str(cfg.to_str().unwrap()).unwrap();
+    assert_eq!(cfg["model"], format!("openrouter/{MODEL}"));
+    assert_eq!(cfg["agents"]["build"]["model"], cfg["model"]);
+    let models = &cfg["provider"]["openrouter"]["models"];
+    assert_eq!(models.as_object().unwrap().len(), 2);
+    for m in ids {
+        assert_eq!(models[m["id"].as_str().unwrap()]["limit"]["output"], 4096);
+    }
+    let (s, l) = session(target).await;
+    let send = |model, text| request_model(&s, &l, SESSION, "", text, model);
+    assert!(!send("other/model", "Unlisted").await.contains("[DONE]"));
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
+    for (model, text) in [(MODEL, "One"), (SECOND, "Two"), (MODEL, "Three")] {
+        let reply = send(model, text).await;
+        assert!(reply.contains("[DONE]") && reply.contains(model), "{reply}");
+        assert_eq!(wallet.read().unwrap().last.unwrap().model, model);
+        assert_eq!(*s.selected.borrow(), model);
+    }
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 3);
+    assert!(wallet.read().unwrap().pending.is_none());
 }

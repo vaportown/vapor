@@ -1,5 +1,5 @@
 # Copyright 2026 XTE Industries LLC
-# SPDX-License-Identifier: FSL-1.1-MIT
+# SPDX-License-Identifier: MIT
 
 """A person who has Vapor 0.7.85, or a later release, and updates it, in a home of the trial.
 

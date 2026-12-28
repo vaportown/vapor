@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! The daemon's event log in `vapor.db`: append, page by cursor, prune, and the
 //! latest state per subject that reconciliation compares with.

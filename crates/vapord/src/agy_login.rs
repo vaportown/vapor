@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! The native status line identifies the Google account behind this host's shared login.
 
@@ -86,6 +86,15 @@ pub(crate) struct CachedLogin {
 }
 
 impl CachedLogin {
+    pub(crate) fn subscription(&self) -> Option<String> {
+        let login = self.login.as_ref()?;
+        Some(crate::home::usage::plans::fingerprint(
+            ProviderKind::Antigravity,
+            &login.email.to_ascii_lowercase(),
+            login.plan.as_deref(),
+        ))
+    }
+
     pub fn new(
         row: &AccountRecord,
         login: Option<NativeLogin>,
@@ -405,9 +414,10 @@ pub(crate) fn assign_meter(
 }
 
 pub(crate) async fn observe(binary: &str, home: &Path) -> Option<NativeLogin> {
+    let script = crate::embedded_scripts::AGY_LOGIN.text().ok()?;
     // The helper owns and reaps its isolated PTY process, including on its internal deadline.
     let output = Command::new("python3")
-        .args(["-I", "-c", include_str!("agy_login.py"), binary])
+        .args(["-I", "-c", script, binary])
         .env("HOME", home)
         .stdin(Stdio::null())
         .stderr(Stdio::null())

@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 use super::*;
 use crate::dictation::Taps;
@@ -125,7 +125,7 @@ impl Cache {
                     self.words("", branch, width);
                 }
                 if session.state != SessionState::NeedsYou {
-                    self.words("Summary", &session.summary, width);
+                    self.words("Summary", &tiles::summary(session, home), width);
                 }
                 for chapter in home
                     .chapters

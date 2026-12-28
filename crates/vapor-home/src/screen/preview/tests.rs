@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 use super::*;
 use crate::{layout::What, paint::Canvas, sample, theme::Theme};
@@ -290,7 +290,7 @@ fn keep_model_allows_a_count_only_in_free_space_and_can_be_changed_alone() {
 // [screen.tap] [screen.guard]
 #[test]
 fn a_trial_tap_in_both_views_names_the_same_session_without_opening_it() {
-    let mut s = busy(144, 40);
+    let mut s = busy(218, 60);
     let mut styled = s.frame().clone();
     let report = fit(&mut styled, &s.home, Style::Checks, false);
     let label = report.changes.iter().find(|r| r.session == "s2").unwrap();
@@ -327,9 +327,11 @@ fn a_trial_tap_in_both_views_names_the_same_session_without_opening_it() {
 fn samples_distinguish_a_model_hidden_by_the_layout_from_one_hidden_by_the_width() {
     for (cols, rows, original_model, with_count, kept_count) in [
         (60, 30, true, true, false),
-        (80, 30, true, true, true),
+        (74, 30, true, true, true),
+        (80, 30, false, false, false),
         (92, 30, false, false, false),
-        (144, 40, false, true, true),
+        (144, 40, false, false, false),
+        (218, 60, false, true, true),
     ] {
         let mut s = busy(cols, rows);
         let title = |s: &mut Screen| {
@@ -347,7 +349,7 @@ fn samples_distinguish_a_model_hidden_by_the_layout_from_one_hidden_by_the_width
         step(&mut s, key(Code::Tab), 2000);
         let after = title(&mut s);
         assert_eq!(after.contains("2/7"), with_count, "{cols} {after}");
-        assert_eq!(after.contains("Opus"), cols == 80, "{cols} {after}");
+        assert_eq!(after.contains("Opus"), cols == 74, "{cols} {after}");
         step(&mut s, key(Code::Tab), 2500);
         step(&mut s, key(Code::Char('m')), 3000);
         step(&mut s, key(Code::Tab), 3500);

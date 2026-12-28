@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! [usage.line] Reported tokens in equal rolling intervals. All times use
 //! UTC seconds. The five-minute buckets end at the same instant for all

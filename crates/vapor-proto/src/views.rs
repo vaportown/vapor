@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Portable, non-executable views. The source supplies measurements or choices.
 //! The person owns edits. No terminal geometry, callbacks, or paths cross this API.

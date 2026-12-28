@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! A local, single-use reference for a Rex terminal. A synced session, a
 //! transcript, and a terminal's saved command cannot grant a restart alone.

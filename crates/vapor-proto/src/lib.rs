@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Canonical wire and domain types shared across Vapor crates (`vapor-core`,
 //! `vapor-providers`, `vapord`, `vapor`, and `vapor-sim`).
@@ -16,13 +16,16 @@ pub use login::{FIRST_LOGIN, NATIVE_LOGIN, SHARING, Sharing, login_address, logi
 pub mod messaging_shepherd;
 pub mod missions;
 pub mod monitors;
+pub mod network;
 pub mod pool_governor;
 pub mod selection_effects;
 pub mod session_approval;
 pub mod session_input;
 pub mod settings;
 pub mod shepherd_sweep;
+pub mod targets;
 pub mod views;
+pub mod watches;
 pub mod work;
 
 pub use messaging_shepherd::{
@@ -165,6 +168,17 @@ pub struct UsageSnapshot {
     pub weekly: Option<QuotaWindow>,
     pub groups: Vec<QuotaGroup>,
     pub earned_reset_available: bool,
+}
+
+impl UsageSnapshot {
+    /// Long and short limits for the forecast. A single monthly limit can occupy
+    /// the same slot as a five-hour limit in the provider's reply.
+    pub fn shared_limits(&self) -> (Option<&QuotaWindow>, Option<&QuotaWindow>) {
+        match (&self.weekly, &self.five_hour) {
+            (None, Some(month)) if month.window_secs > 7 * 86_400 => (Some(month), None),
+            (long, short) => (long.as_ref(), short.as_ref()),
+        }
+    }
 }
 
 /// Current operational readiness of an account in the pool.
@@ -885,6 +899,7 @@ pub enum LiveActivity {
     RunningCommands,
     Searching,
     CallingTools,
+    WaitingForNetwork,
     Compacting,
     Switching,
 }
@@ -900,6 +915,7 @@ impl LiveActivity {
             Self::RunningCommands => "Running commands",
             Self::Searching => "Searching",
             Self::CallingTools => "Calling tools",
+            Self::WaitingForNetwork => "Waiting for network",
             Self::Compacting => "Compacting the conversation",
             Self::Switching => SWITCHING_LOGIN,
         }

@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! The words around the prompt: above it what Enter starts and on which login, below it the
 //! folder and the keys, and at the bottom of the screen everything that had to be shortened.
@@ -11,6 +11,7 @@ use crate::picker::{self, Hit, Pick};
 use crate::view::{CHOICE, CellWidth, Cx, Foot, Head, LIST, Line, Piece, Tone, Which};
 use vapor_core::choice;
 use vapor_core::usage_outlook::short;
+use vapor_proto::connection::Selection;
 use vapor_proto::dispatch::{Launched, Started};
 use vapor_proto::home::{Choice, Client, Effort, Family, Home, Login, LoginState, Room, Target};
 
@@ -102,15 +103,14 @@ fn what(pick: &Pick, home: &Home, cx: &Cx) -> Vec<Token> {
 
 /// `alx 43% ~14h`: who takes it, what is left there, and how long that lasts.
 fn left_on(login: &Login, family: Family, cx: &Cx) -> Vec<Token> {
-    let mut words = vec![Token::new(Tone::Dim, code(login)).or(50, "")];
+    let mut words = vec![Token::new(Tone::Text, code(login)).or(50, "")];
     let Some(limit) = forecast::lasts(login, Some(family), cx.now) else {
         return words;
     };
     let left = limit.window.left;
-    let tone = Tone::Remaining(left);
-    words.push(Token::new(tone, format!("{left}%")).gap(" "));
-    if let Some(lasts) = limit.lasts.word(cx.now) {
-        words.push(Token::new(Tone::Dim, lasts).or(40, "").gap(" "));
+    words.push(Token::new(Tone::Text, format!("{left}%")).gap(" "));
+    if let Some((lasts, tone)) = limit.lasts.estimate(cx.now) {
+        words.push(Token::new(tone, lasts).or(40, "").gap(" "));
     }
     words
 }
@@ -196,6 +196,9 @@ pub(crate) fn column(choices: &[Choice], room: usize, home: &Home, cx: &Cx) -> V
 }
 
 fn who_starts(pick: &Pick, home: &Home, cx: &Cx) -> Vec<Token> {
+    if pick.unselected(home) {
+        return Vec::new();
+    }
     if let Some(choice) = pick.shown(home) {
         if let Some(c) = picker::selected(&choice, home) {
             return vec![Token::title(Tone::Changed, &c.id, 8)];
@@ -215,18 +218,28 @@ fn who_starts(pick: &Pick, home: &Home, cx: &Cx) -> Vec<Token> {
 pub(crate) fn head(pick: &Pick, home: &Home, cx: &Cx) -> Head {
     let choice = pick.choice(home);
     if let Some(c) = picker::selected(&choice, home) {
+        let client = Client::for_connection(c);
         return Head::of(Which::Prompt)
             .left(vec![
-                Token::new(Tone::Title, Client::for_connection(c).name()).or(10, ""),
+                Token::new(Tone::Title, client.name())
+                    .or(5, crate::tiles::brief(client))
+                    .or(10, ""),
                 Token::title(Tone::Changed, &c.id, c.id.width().min(12)),
                 Token::title(Tone::Title, &c.model, c.model.width().min(9)),
             ])
             .right(vec![Token::new(Tone::Changed, "Pinned")])
             .tap(Hit::Models.tap());
     }
-    if picker::connections_only(&choice, home) || matches!(choice.target, Target::Connection(_)) {
-        let action = if home.choices.connections_invalid {
+    let only = picker::connections_only(&choice, home);
+    if only || pick.unselected(home) || matches!(choice.target, Target::Connection(_)) {
+        let action = if picker::blocked(home).is_some() {
             "Check connections"
+        } else if pick.unselected(home) && !only {
+            "Choose a destination"
+        } else if let Some(id) = picker::binding(&choice, home)
+            && choice.connection_id() != Some(id)
+        {
+            "Folder requires"
         } else if choice.connection_id().is_some() {
             "Connection changed"
         } else {
@@ -297,8 +310,8 @@ fn refusal(pick: &Pick, home: &Home, cx: &Cx) -> Option<Token> {
     let why = picker::refusal(pick, home, cx)?;
     let choice = pick.choice(home);
     if picker::connections_only(&choice, home) || matches!(choice.target, Target::Connection(_)) {
-        let short = if home.choices.connections_invalid {
-            "vapor connections list"
+        let short = if picker::blocked(home).is_some() {
+            picker::check_command(home)
         } else {
             "Tab connections"
         };
@@ -384,11 +397,16 @@ pub(crate) fn of_prompt(cx: &Cx, voice: bool) -> Vec<(&'static str, Hit)> {
 pub(crate) fn of_pick(pick: &Pick, home: &Home, cx: &Cx, voice: bool) -> Vec<(&'static str, Hit)> {
     let choice = pick.choice(home);
     let mut keys = of_prompt(cx, voice);
-    if picker::connections_only(&choice, home) || matches!(choice.target, Target::Connection(_)) {
+    let only = picker::connections_only(&choice, home);
+    if only || pick.unselected(home) || matches!(choice.target, Target::Connection(_)) {
         keys.retain(|(_, hit)| *hit != Hit::Raise);
+    }
+    if picker::blocked(home).is_some() {
+        keys[0].0 = "Tab review";
+    } else if only {
         keys[0].0 = key(cx, "Tab connections", "⇥ connections");
     } else if !home.choices.connections.is_empty() {
-        keys[0].0 = key(cx, "Tab models and connections", "⇥ choices");
+        keys[0].0 = key(cx, "Tab models and connections", "⇥ models + API");
     }
     keys
 }
@@ -401,7 +419,8 @@ pub(crate) fn place(
     words: &[(&str, Hit)],
     me: Option<&str>,
 ) -> Line {
-    if let Some(left) = project(pick, home, cx, !words.is_empty()) {
+    let can_undo = words.iter().any(|(_, hit)| *hit == Hit::Models);
+    if let Some(left) = project(pick, home, cx, can_undo) {
         return Line {
             key: CHOICE.into(),
             ..fit::line(left, giving_way(words), cx.width)
@@ -528,6 +547,25 @@ pub(crate) fn all_keys() -> Token {
 /// The keys while somebody speaks, and what Enter starts, which the heading doesn't say then.
 pub(crate) fn foot_of_voice(keys: Vec<Token>, pick: &Pick, home: &Home, cx: &Cx) -> Foot {
     let choice = pick.choice(home);
+    if let Some(c) = picker::selected(&choice, home) {
+        return Foot {
+            left: payer(c, cx.width.saturating_sub(24)),
+            right: keys,
+        };
+    }
+    if pick.unselected(home) || picker::needs_connection(&choice, home) {
+        let action = if picker::blocked(home).is_some() {
+            "Check connections"
+        } else if picker::connections_only(&choice, home) {
+            "Choose a connection"
+        } else {
+            "Choose a destination"
+        };
+        return Foot {
+            left: vec![Token::new(Tone::Dim, action).or(20, "")],
+            right: keys,
+        };
+    }
     let words = match choice.target {
         Target::Mission => Token::new(Tone::Dim, "a mission").or(40, ""),
         Target::Connection(_) => Token::title(Tone::Dim, said(&choice, home), 5),
@@ -564,25 +602,55 @@ pub(crate) fn about_ultra(cx: &Cx, enter: Enter) -> Foot {
 
 /// The exact release and the login code from Usage.
 pub(crate) fn foot(pick: &Pick, home: &Home, cx: &Cx, enter: Enter, open: bool) -> Foot {
+    let choice = pick.choice(home);
     if matches!(enter, Enter::Start | Enter::Choose)
-        && picker::needs_connection(&pick.choice(home), home)
+        && (pick.unselected(home) || picker::needs_connection(&choice, home))
     {
-        if home.choices.connections_invalid {
+        if picker::blocked(home).is_some() {
             return Foot {
-                left: vec![Token::new(Tone::Caution, "vapor connections list")],
-                right: Vec::new(),
+                left: vec![Token::new(Tone::Caution, picker::check_command(home))],
+                right: vec![if open {
+                    Token::new(Tone::Dim, "Esc undo")
+                        .or(1, "Esc")
+                        .tap(Hit::Undo.tap())
+                } else {
+                    Token::new(Tone::Dim, "Tab review")
+                        .or(1, "Tab")
+                        .tap(Hit::Models.tap())
+                }],
             };
         }
         if open {
             return Foot {
-                left: vec![Token::new(Tone::Dim, "↑↓ pick a connection")],
+                left: vec![
+                    Token::new(
+                        Tone::Dim,
+                        if home.choices.connections.is_empty() {
+                            "↑↓ pick a model"
+                        } else if picker::connections_only(&choice, home) {
+                            "↑↓ pick a connection"
+                        } else {
+                            "↑↓ model or connection"
+                        },
+                    )
+                    .or(5, "↑↓ pick"),
+                ],
                 right: vec![Token::new(Tone::Dim, "Esc undo").tap(Hit::Undo.tap())],
             };
         }
         return Foot {
             left: vec![
-                Token::new(Tone::Dim, key(cx, "Tab connections", "⇥ connections"))
-                    .tap(Hit::Models.tap()),
+                Token::new(
+                    Tone::Dim,
+                    if home.choices.connections.is_empty() {
+                        key(cx, "Tab models", "⇥ models")
+                    } else if picker::connections_only(&choice, home) {
+                        key(cx, "Tab connections", "⇥ connections")
+                    } else {
+                        key(cx, "Tab models and connections", "⇥ models + API")
+                    },
+                )
+                .tap(Hit::Models.tap()),
             ],
             right: keys_of(cx, Enter::Choose, false),
         };
@@ -602,24 +670,44 @@ pub(crate) fn foot(pick: &Pick, home: &Home, cx: &Cx, enter: Enter, open: bool) 
     }
 }
 
+/// Keep all three choices below the list, even when its heading scrolls away.
+pub(crate) fn on_connection(c: &Selection, cx: &Cx, enter: Enter) -> Foot {
+    let keep = Token::new(Tone::Dim, "Tab keep")
+        .or(45, "⇥ keep")
+        .or(70, "⇥")
+        .tap(Hit::Models.tap());
+    let undo = Token::new(Tone::Dim, "Esc undo")
+        .or(50, "Esc")
+        .tap(Hit::Undo.tap());
+    let mut right = vec![keep, undo];
+    right.extend(keys_of(cx, enter, false));
+    // Room for "⇥ keep · Esc · ↵ choose" and the gap before the keys.
+    Foot {
+        left: payer(c, cx.width.saturating_sub(25)),
+        right,
+    }
+}
+
+fn payer(c: &Selection, room: u16) -> Vec<Token> {
+    vec![
+        Token::new(Tone::Dim, picker::source(c)).or(30, ""),
+        Token::new(Tone::Dim, "Payer label")
+            .or(20, "Payer")
+            .or(40, ""),
+        Token::title(
+            Tone::Title,
+            &c.payer,
+            c.payer.width().min(usize::from(room)),
+        ),
+    ]
+}
+
 fn written_out(choice: &Choice, home: &Home, cx: &Cx) -> Vec<Token> {
     if matches!(choice.target, Target::Connection(_)) {
         let Some(c) = picker::selected(choice, home) else {
             return vec![Token::new(Tone::Caution, "Connection changed")];
         };
-        return vec![
-            Token::new(Tone::Dim, picker::source(c)).or(30, ""),
-            Token::new(Tone::Dim, "Configured payer")
-                .or(20, "Payer")
-                .or(40, ""),
-            Token::title(
-                Tone::Title,
-                &c.payer,
-                c.payer
-                    .width()
-                    .min(usize::from(cx.width.saturating_sub(13))),
-            ),
-        ];
+        return payer(c, cx.width.saturating_sub(13));
     }
     let Target::Model(family) = choice.target else {
         return vec![Token::new(Tone::Dim, "a manager picks the models")];

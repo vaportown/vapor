@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Finds what a tap hit, and knows which rows have only just come to their place.
 //!
@@ -267,7 +267,7 @@ impl Targets {
 /// Titles and ages can change without changing the action. Button labels count
 /// everywhere, even when dim, as does what the person says yes to.
 fn words(row: &Row) -> String {
-    let offer = row.which == Which::Setup && row.asks || row.is_summary_offer();
+    let offer = row.which == Which::Setup && row.asks || row.is_settings_offer();
     // In the last row, the time and the meter of a recording change all the time beside the keys.
     let asks = row.which == Which::Queue && row.key != "foot";
     row.spots
@@ -754,6 +754,7 @@ mod tests {
         let settings = on(screen.frame(), "Settings").unwrap();
         screen.input(settings, 500);
         screen.input(key(Code::End), 600);
+        screen.input(key(Code::Up), 650);
         screen.input(key(Code::Up), 700);
         screen.resize(40, 4);
         let frame = screen.frame();
@@ -795,7 +796,14 @@ mod tests {
             screen.resize(cols, 14);
             // The wheel stops where the switch comes into view. Its sentence ends below the edge.
             let tap = (0..60).find_map(|_| {
-                screen.input(Input::Wheel { by: 1, col: 4 }, 600);
+                screen.input(
+                    Input::Wheel {
+                        by: 1,
+                        col: 4,
+                        row: 0,
+                    },
+                    600,
+                );
                 on(screen.frame(), "[ ] Summarize sessions")
             });
             assert!(on(screen.frame(), "day.").is_none(), "{cols}");
@@ -825,7 +833,14 @@ mod tests {
             screen.daemon(all(sample::defaults()), 0);
             // The wheel stops where the last switch comes into view. Its price is below the edge.
             let tap = (0..40).find_map(|_| {
-                screen.input(Input::Wheel { by: 1, col: 4 }, 100);
+                screen.input(
+                    Input::Wheel {
+                        by: 1,
+                        col: 4,
+                        row: 0,
+                    },
+                    100,
+                );
                 on(screen.frame(), "[✓] Summarize sessions")
             });
             let frame = screen.frame();
@@ -958,7 +973,14 @@ mod tests {
         let key = tile.key.clone();
 
         let col = tile.margins.left;
-        screen.input(Input::Wheel { col, by: -100 }, 1_950);
+        screen.input(
+            Input::Wheel {
+                col,
+                by: -100,
+                row: 0,
+            },
+            1_950,
+        );
         let frame = screen.frame();
         assert!(
             frame

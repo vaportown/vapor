@@ -1,5 +1,5 @@
 # Copyright 2026 XTE Industries LLC
-# SPDX-License-Identifier: FSL-1.1-MIT
+# SPDX-License-Identifier: MIT
 
 """The update from 0.7.85, the way back, and what can go wrong on the way."""
 import json, os, re, time

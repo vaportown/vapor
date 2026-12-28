@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Personal OpenCode sessions. The funding source never joins the subscription
 //! pool. The pinned client receives a session-only loopback capability.
@@ -11,9 +11,11 @@ mod broker;
 pub use broker::summary::SummaryRoute;
 mod checkout;
 mod install;
+pub(crate) mod launch;
 mod local;
 mod login;
 mod loopback;
+mod models;
 mod prompt;
 mod task;
 mod wallet;
@@ -288,6 +290,14 @@ pub(super) fn parse(args: Vec<String>) -> Result<Action, String> {
             "local" => assist::Page::Local,
             _ => return Err(USAGE.into()),
         }),
+        [flag, id]
+            if matches!(flag.as_str(), "--model" | "--local")
+                && vapor_core::choice::deepseek_flash(id) =>
+        {
+            return Err(
+                "DeepSeek Flash is unavailable. Run vapor opencode to choose another model.".into(),
+            );
+        }
         [flag, id] if flag == "--model" && valid_model(id) => Action::Start {
             model: Some(id.clone()),
             openrouter: true,
@@ -439,6 +449,8 @@ fn choose(
 
 struct Conversation {
     id: String,
+    resumed: bool,
+    mission: bool,
     prompt: Option<String>,
 }
 
@@ -456,15 +468,16 @@ impl Profile {
         token: &str,
         automation: Automation,
     ) -> Command {
-        let (provider, base, context, output) = match target {
+        let provider = target.provider();
+        let (base, context, output) = match target {
             Target::Cloud(cloud) => {
                 let (context, output) = cloud
                     .catalog
                     .get(&cloud.model)
                     .map_or((CONTEXT, OUTPUT), |o| (o.context, o.max_output));
-                ("openrouter", "api/v1", context, output)
+                ("api/v1", context, output)
             }
-            Target::Local(device) => ("ollama", "v1", device.context, OUTPUT),
+            Target::Local(device) => ("v1", device.context, OUTPUT),
         };
         // A replacement authorization gets fresh conversations and caches.
         // Switching models on the same connection preserves the profile.
@@ -480,9 +493,16 @@ impl Profile {
         config["compaction"]["auto"] = json!(automation.continue_turns);
         config["compaction"]["background"] = json!(false);
         config["enabled_providers"] = json!([provider]);
+        let mut models = json!({(id):{"name":id,"limit":{"context":context,"output":output}}});
+        if let Target::Cloud(cloud) = target {
+            for offer in cloud.offers() {
+                models[&offer.id] = json!({"name":offer.id,
+                    "limit":{"context":offer.context,"output":offer.max_output}});
+            }
+        }
         config["provider"][provider] = json!({
             "options":{"baseURL":format!("http://{address}/{base}"),"apiKey":token},
-            "models":{(id):{"name":id,"limit":{"context":context,"output":output}}}
+            "models":models
         });
         config["permissions"] = target.review().permissions_with(automation.auto_approve);
         config["policies"][1]["resource"] = json!(provider);
@@ -561,12 +581,30 @@ impl Profile {
     }
 }
 
-fn profile_path() -> Result<PathBuf, String> {
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
+/// Only the active managed profile can supply a conversation. Reading
+/// the allowance snapshot neither opens the password store nor locks a turn.
+pub fn opencode_data(home: &Path, local: bool) -> Option<PathBuf> {
+    let root = home.join(".local/share/vapor-opencode");
+    let wallet = assist::inspect_wallet(&root).ok()?;
+    let profiles = root.join("managed");
+    let profile = if local {
+        profiles.join("ollama")
+    } else {
+        profiles
+            .join("openrouter")
+            .join(wallet.snapshot().ok()?.connection?)
+    };
+    Some(profile.join("data"))
+}
+
+fn home() -> Result<PathBuf, String> {
+    vapor_os::paths::local_client_home()
         .filter(|p| p.is_absolute())
-        .ok_or("Set HOME to an absolute path before running vapor opencode.")?;
-    Ok(home.join(".local/share/vapor-opencode"))
+        .ok_or_else(|| "Set HOME to an absolute path before running vapor opencode.".into())
+}
+
+fn profile_path() -> Result<PathBuf, String> {
+    Ok(home()?.join(".local/share/vapor-opencode"))
 }
 
 fn root() -> Result<PathBuf, String> {
@@ -581,13 +619,20 @@ fn root() -> Result<PathBuf, String> {
     Ok(root)
 }
 
-fn profile(root: &Path, installing: bool) -> Result<Option<Profile>, String> {
+enum MissingBinary {
+    Stop,
+    Ask,
+    Install,
+}
+
+fn profile(root: &Path, missing: MissingBinary) -> Result<Option<Profile>, String> {
     let release = install::release()?;
     let paths = std::env::var_os("PATH").unwrap_or_default();
     let binary = match release.find(root, &paths)? {
         Some(path) => path,
+        None if matches!(missing, MissingBinary::Stop) => return Ok(None),
         None => {
-            if !installing
+            if matches!(missing, MissingBinary::Ask)
                 && !confirm(&format!(
                     "Install OpenCode {} from GitHub? [y/N]",
                     install::VERSION
@@ -677,11 +722,13 @@ async fn start_local(
     if !confirm("Start in this folder? [y/N]")? {
         return Ok(None);
     }
-    let Some(mut profile) = profile(root, false)? else {
+    let Some(mut profile) = profile(root, MissingBinary::Ask)? else {
         return Ok(None);
     };
     profile.conversation = conversation;
-    broker::start(profile, target, policy).await.map(Some)
+    broker::start(&home()?, profile, target, policy)
+        .await
+        .map(Some)
 }
 
 /// Suggesting Glimmer in search keeps its prior requirement for interactive
@@ -720,60 +767,31 @@ async fn start_cloud(
         ledger = wallet.read()?;
     }
     broker::ready(&ledger, login.id())?;
-    let ((catalog, raw), usage, balance) = tokio::try_join!(
-        router.catalog_with_raw(&login, zdr),
-        router.usage(&login),
-        router.balance(&login)
-    )?;
-    let funds = broker::available(&ledger, usage, balance);
+    let offers = launch::Offers::load(account, &login, zdr).await?;
     let id = match pin {
         Some(id) => id,
         None => {
             let signals = router.search_signals(&login).await;
-            let Some(id) = account::choose_model(&catalog, &signals, zdr, model_query)? else {
+            let Some(id) = account::choose_model(&offers.catalog, &signals, zdr, model_query)?
+            else {
                 return Ok(None);
             };
             id
         }
     };
-    account::print_usage(usage, balance, &ledger);
-    let offer = match catalog.get(&id) {
-        Some(offer) => offer,
-        None if zdr && raw.get(&id).is_some() => {
-            return Err(
-                "That model has no OpenRouter Zero Data Retention endpoint. Pass --no-zdr to allow providers that may retain prompts."
-                    .into(),
-            );
-        }
-        None => {
-            return Err(
-                "That model is unavailable. Run vapor opencode models --all to search eligible IDs."
-                    .into(),
-            );
-        }
-    };
+    account::print_usage(offers.usage, offers.balance, &ledger);
+    let offer = offers.offer(&id)?;
     account::print_offer(offer);
-    let minimum = offer.maximum;
-    if minimum > funds {
-        let reason = if ledger.remaining(usage.weekly).is_some_and(|v| v < minimum) {
-            "The hold exceeds this week’s allowance. Choose a lower-cost model or wait for the reset."
-        } else if usage.remaining.is_some_and(|v| v < minimum) {
-            "The hold exceeds an OpenRouter spending limit. Review the limit on OpenRouter."
-        } else {
-            "The hold exceeds the OpenRouter balance. Run vapor opencode credits or choose a lower-cost model."
-        };
-        return Err(reason.into());
-    }
+    offers.check_funds(offer, &ledger)?;
     let policy = effective_cloud_policy(policy, offer, explicit_auto);
     let uncurated_manual = offer.reviewed().is_none() && !policy.automation.auto_approve;
-    let target = Target::Cloud(Cloud {
-        router,
-        wallet,
-        login,
-        catalog,
-        model: id,
-        zdr,
-    });
+    // [missions.any-client] A worker keeps the model assigned by its mission.
+    let funds = broker::available(&ledger, offers.usage, offers.balance);
+    let others = if conversation.as_ref().is_some_and(|c| c.mission) {
+        Vec::new()
+    } else {
+        models::alternatives(&offers.catalog, offer, funds, policy, explicit_auto)
+    };
     if zdr {
         eprintln!(
             "Final charges can exceed the hold.\n\nOpenRouter bills per request.\nLinked providers can also bill you directly.\nZero Data Retention is on: upstream providers are asked not to retain prompts, while OpenRouter safety checks apply."
@@ -792,15 +810,26 @@ async fn start_cloud(
             "Non-curated OpenRouter model: review edits, commands, and web access in OpenCode (pass --auto to auto-approve)."
         );
     }
-    describe(target.review(), policy.automation);
-    if !confirm("Start in this folder? [y/N]")? {
+    describe(offers.catalog.review(&id), policy.automation);
+    let Some(switches) = models::review(&others)? else {
         return Ok(None);
-    }
-    let Some(mut profile) = profile(root, false)? else {
+    };
+    let target = Target::Cloud(Cloud {
+        router,
+        wallet,
+        login,
+        catalog: offers.catalog,
+        model: id,
+        switches,
+        zdr,
+    });
+    let Some(mut profile) = profile(root, MissingBinary::Ask)? else {
         return Ok(None);
     };
     profile.conversation = conversation;
-    broker::start(profile, target, policy).await.map(Some)
+    broker::start(&home()?, profile, target, policy)
+        .await
+        .map(Some)
 }
 
 async fn setup(
@@ -944,47 +973,17 @@ pub(super) async fn finish(running: Option<Running>) -> Result<i32, String> {
 }
 
 pub(super) async fn run(action: Action) -> Result<i32, String> {
+    if !matches!(
+        action,
+        Action::Help | Action::Status { .. } | Action::Version | Action::Logout | Action::Task(_)
+    ) {
+        vapor_providers::connections::allow_subscriptions()?;
+    }
     if action != Action::Help {
         install::require_host(Platform::current())?;
     }
     if action == Action::Help {
-        println!(
-            "{USAGE}
-On macOS or Linux, run vapor opencode for guided setup.
-Choose l for local Ollama or o for OpenRouter.
-OpenRouter bills per request.
-OpenCode starts in auto mode by default, honoring Vapor's approval, continuation, and weekly allowance settings. These sessions run outside the subscription pool.
-  status       Check installation and OpenRouter setup offline, with --json
-  setup local  Let the person choose an Ollama model in a separate terminal
-  setup        Install OpenCode and offer OpenRouter sign-in
-  setup PAGE   Open login or credits for the person to review
-  setup --json         Request the source chooser from a local app
-  setup local --json   Request the Ollama terminal from a local app
-  setup auto --json    Request the paid OpenRouter terminal from a local app
-  models [QUERY] Search OpenRouter models (defaults: ZDR, <=$15/M out, active traffic/benchmarks)
-  models effort:high  Find models that list high effort on OpenRouter
-  models persistent   Find models that list persistent mode
-  These filters show OpenRouter capabilities. They leave OpenCode settings alone.
-  Vapor skips models when it can't bound the cost of a request.
-  models --all Show all eligible OpenRouter IDs without default traffic/price filters
-  models --max-price USD|off  Override the output price ceiling in USD per million tokens
-  models --min-bench N  Require a coding benchmark score of at least N (0-100)
-  models --open-weight  Show open-weight models only
-  --model ID   Start with an eligible OpenRouter model by ID (ZDR enabled by default)
-  --no-zdr     Allow OpenRouter providers without Zero Data Retention
-  --local [ID] Choose installed Ollama weights or pin one by ID
-  --auto       Launch OpenCode in auto-approval mode
-  --approvals MODE  Override approvals for this session (auto, review, or off)
-  --no-auto-approve Ask for each tool request in OpenCode
-  --no-auto-continue Stop automatic continuation on output limits
-  login        Connect OpenRouter in your browser
-  credits      Add OpenRouter credits in a private payment window
-  budget USD   Set a weekly allowance on this computer, or use off
-  usage        Refresh spending, credits, and pending receipts
-  resolve      Review an interrupted request or an unexpected charge
-  logout       Disconnect this computer
-  install      Install the pinned OpenCode release"
-        );
+        print!("{USAGE}\n{}", crate::embedded_text::opencode_help()?);
         return Ok(0);
     }
     match action {
@@ -999,7 +998,7 @@ OpenCode starts in auto mode by default, honoring Vapor's approval, continuation
         Action::Task(id) => return task::run(&id).await,
         Action::Start { .. } | Action::Local { .. } => return task::by_hand(action).await,
         Action::Install => {
-            profile(&root()?, true)?;
+            profile(&root()?, MissingBinary::Install)?;
             println!(
                 "OpenCode {} is ready. Run vapor opencode.",
                 install::VERSION
@@ -1015,15 +1014,7 @@ OpenCode starts in auto mode by default, honoring Vapor's approval, continuation
 /// the login nor a way to start a session from a search query.
 pub(crate) async fn openrouter_models() -> Result<Box<dyn vapor_home::openrouter::Catalog>, String>
 {
-    crate::client::require_person_context("OpenCode")?;
-    let _ = secrets::protect_process();
-    let account = Account {
-        wallet: assist::inspect_wallet(&profile_path()?)?,
-        router: Router::OpenRouter,
-    };
-    let login = account
-        .load()?
-        .ok_or("OpenRouter is disconnected. Run vapor opencode login.")?;
+    let (account, login) = launch::connected(vapor_home::openrouter::launch::Check::Refresh)?;
     let models = account.models(&login, true).await?;
     if models.catalog.offers().next().is_none() {
         return Err(
@@ -1034,16 +1025,22 @@ pub(crate) async fn openrouter_models() -> Result<Box<dyn vapor_home::openrouter
     Ok(Box::new(models))
 }
 
+fn require_terminal() -> Result<(), String> {
+    if io::stdin().is_terminal() && io::stdout().is_terminal() && io::stderr().is_terminal() {
+        Ok(())
+    } else {
+        Err("Run vapor opencode in an interactive terminal.".into())
+    }
+}
+
 async fn personal(
     action: Action,
     conversation: Option<Conversation>,
     saved_options: Option<&Value>,
 ) -> Result<Option<Running>, String> {
     crate::client::require_person_context("OpenCode")?;
-    if !matches!(action, Action::Models { .. } | Action::Usage)
-        && !(io::stdin().is_terminal() && io::stdout().is_terminal() && io::stderr().is_terminal())
-    {
-        return Err("Run vapor opencode in an interactive terminal.".into());
+    if !matches!(action, Action::Models { .. } | Action::Usage) {
+        require_terminal()?;
     }
     let account = Account {
         wallet: match action {
@@ -1053,9 +1050,7 @@ async fn personal(
         router: Router::OpenRouter,
     };
     let root = account.wallet.0.as_path();
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute());
+    let home = home()?;
     let _ = secrets::protect_process();
     vapor_os::process::adopt_orphans();
     match action {
@@ -1068,7 +1063,7 @@ async fn personal(
         | Action::Install => unreachable!(),
         Action::Local { model, flags } => {
             let policy = resolve_policy(
-                home.as_deref(),
+                Some(&home),
                 |key| std::env::var(key).ok(),
                 flags,
                 saved_options,
@@ -1088,7 +1083,7 @@ async fn personal(
             flags,
         } => {
             let policy = resolve_policy(
-                home.as_deref(),
+                Some(&home),
                 |key| std::env::var(key).ok(),
                 flags,
                 saved_options,
@@ -1169,7 +1164,7 @@ async fn personal(
                 }
                 Action::Start { model, flags, .. } => {
                     let policy = resolve_policy(
-                        home.as_deref(),
+                        Some(&home),
                         |key| std::env::var(key).ok(),
                         flags,
                         saved_options,
@@ -1213,6 +1208,19 @@ mod tests {
                 assert!(parse(more).is_err());
             }
         }
+    }
+
+    // [prompt.models]
+    #[test]
+    fn deepseek_flash_is_unavailable_for_direct_starts() {
+        for (flag, id) in [
+            ("--model", "deepseek/deepseek-v4.1-flash-1214"),
+            ("--model", "deepseek/deepseek-v4-flash:free"),
+            ("--local", "DeepSeek-V4.1-Flash:q4"),
+        ] {
+            assert!(parse(vec![flag.into(), id.into()]).is_err(), "{id}");
+        }
+        assert!(parse(vec!["--model".into(), "deepseek/deepseek-v4-pro".into()]).is_ok());
     }
 
     #[test]

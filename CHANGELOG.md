@@ -2,6 +2,12 @@
 
 The [release page](https://github.com/vaportown/vapor/releases) describes the versions before 0.8.0.
 
+## 0.8.18 (prerelease)
+
+- **Wait for a specific GitHub Actions attempt.** Add `@2` to a run ID in a session monitor or a [mission wait](docs/missions.md#wait-for-one-result-and-keep-other-work-moving). Keep other work running while you wait.
+- **Combine checks in a mission.** Watch files, Git refs, releases, project activity, signals, and timers. Require a sustained condition, allow time for changes to settle, or wake on a missing heartbeat. Inspect the rules with `vapor mission show ID --json`.
+- **Keep a service healthy.** Use `--maintain` to keep checking after a repair. The manager can revise waits within the plan, record evidence per objective, and investigate a missing reading.
+
 ## 0.8.17 (prerelease)
 
 - **Read a clipped Codex question in Needs you.** Choose **Expand question** to request a larger view. Close a history search or return to the choices without sending the draft. Pick an answer in a separate step.

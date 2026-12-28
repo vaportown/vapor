@@ -1,12 +1,12 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 use super::*;
 use crate::openrouter::{Catalog, Matches, Model};
 use std::sync::{Arc, OnceLock};
 
 #[derive(Debug)]
-struct Offers;
+pub(super) struct Offers;
 
 impl Catalog for Offers {
     fn search(&self, query: &str, all: bool) -> Matches {
@@ -37,7 +37,7 @@ fn choosing_openrouter_opens_search_before_sending_any_work() {
         let before = t.head();
         let answer = Arc::default();
         t.prompt.openrouter.pending = Arc::downgrade(&answer);
-        t.press("tab down down down right right right right");
+        t.press("tab down down down right right right");
         assert!(t.head().contains("Search OpenRouter"), "{}", t.drawn(54));
         t.press("enter");
         assert!(t.sent.is_empty(), "{:?}", t.sent);

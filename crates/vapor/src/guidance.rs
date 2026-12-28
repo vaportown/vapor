@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 use crate::{VaporClient, client, shared};
 use std::time::Duration;
@@ -101,8 +101,8 @@ pub(crate) async fn run(args: &[String]) -> Result<i32, String> {
         return Err("The running daemon does not support vapor guidance.".into());
     }
     let text = shared::answer(status, &bytes)?;
-    let entries: Vec<Entry> =
-        serde_json::from_str(&text).map_err(|_| "Vapor could not read the guidance reply.")?;
+    let entries: Vec<Entry> = serde_json::from_slice(text.as_bytes())
+        .map_err(|_| "Vapor could not read the guidance reply.")?;
     if json {
         println!("{}", shared::terminal_safe(&text));
     } else if entries.is_empty() {

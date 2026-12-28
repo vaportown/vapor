@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! What a conversation did last, from the end of its client's own record.
 //!
@@ -46,7 +46,33 @@ const WORDS: usize = 48 << 10;
 const TELLING: &str = "subject summary description query pattern url title skill reason message \
                        Message path file_path Role prompt Prompt Action";
 
-/// The record of one conversation. OpenCode's isn't here: it is a database.
+/// OpenCode stores messages in SQLite. The daemon supplies the selected
+/// exchanges in transcript order. Apply the same limits and redaction as
+/// for the file-backed clients, after joining each answer's text parts.
+pub fn opencode(
+    messages: impl Iterator<Item = (Secs, MomentKind, String)>,
+    detail: bool,
+) -> Vec<Moment> {
+    let mut shelf = Shelf {
+        detail,
+        ..Shelf::default()
+    };
+    for (at, kind, text) in messages {
+        shelf.now = at;
+        shelf.words(kind, &text);
+    }
+    shelf.trim();
+    shelf
+        .entries
+        .into_iter()
+        .map(|mut entry| {
+            hide_secrets(&mut entry.moment);
+            entry.moment
+        })
+        .collect()
+}
+
+/// The record of one file-backed conversation.
 pub struct Record {
     tail: Tail,
     take: Take,

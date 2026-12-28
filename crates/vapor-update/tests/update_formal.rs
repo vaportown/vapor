@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Property-based, differential, and crash-consistency tests for `vapor-update`.
 
@@ -109,6 +109,7 @@ fn make_context(root: &Path, running: &str) -> Context {
             data_dir: root.join("share/vapor"),
             bin_dir: root.join("bin"),
         },
+        receipt_dir: config_dir.clone(),
         config_dir,
         state_dir: root.join("state"),
         target: "test".into(),

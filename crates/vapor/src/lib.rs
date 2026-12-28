@@ -1,12 +1,12 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! CLI and in-place PTY swap wrapper for `vapor`.
 
 mod command;
 mod compat;
-pub use command::SummaryRoute;
 pub use command::run_from_env;
+pub use command::{SummaryRoute, opencode_data};
 
 // A test never asks the person's password store. See the dev-dependencies.
 #[cfg(test)]

@@ -1,5 +1,5 @@
 # Copyright 2026 XTE Industries LLC
-# SPDX-License-Identifier: FSL-1.1-MIT
+# SPDX-License-Identifier: MIT
 
 """The prompt and what it starts: the list of models, names, earlier prompts, a login without room, two Enters, and a restart of the screen."""
 import sys

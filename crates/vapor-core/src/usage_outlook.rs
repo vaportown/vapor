@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! When the person's logins run out, worked out from their own meters.
 //!
@@ -154,7 +154,7 @@ fn say(
     let left: f64 = pool.iter().map(|t| t.left).sum();
     let full: f64 = pool.iter().map(|t| t.full).sum();
     let too_soon = Outlook::TooSoon {
-        left: whole(left / full * 100.0),
+        left: remaining(left, full),
     };
     let Some(walk) = walk else {
         return too_soon;
@@ -202,8 +202,11 @@ pub fn left<'a>(meters: impl IntoIterator<Item = &'a Meter>, now: u64) -> Option
     let pool = pool(meters, now);
     let left: f64 = pool.iter().map(|tank| tank.left).sum();
     let full: f64 = pool.iter().map(|tank| tank.full).sum();
-    let least = u8::from(left > NOTHING);
-    (full > 0.0).then(|| whole(left / full * 100.0).max(least))
+    (full > 0.0).then(|| remaining(left, full))
+}
+
+fn remaining(left: f64, full: f64) -> u8 {
+    whole(left / full * 100.0).max(u8::from(left > NOTHING))
 }
 
 /// Include the managers' reserve in the total. Only sessions have to leave it alone.
@@ -566,7 +569,9 @@ impl<'a> Tank<'a> {
         if let Some(at) = reset.filter(|at| *at <= now) {
             // It has started over since the last reading.
             left = 100.0;
-            reset = Some(at + period * (1 + (now - at) / period));
+            // A provider can return a duration whose next reset won't fit on the clock.
+            let elapsed = (now - at) % period;
+            reset = now.checked_add(period - elapsed);
         }
         if meter.slides && left >= 100.0 {
             reset = None;
@@ -668,7 +673,11 @@ impl<'a> Tank<'a> {
         if let Some(at) = self.reset.filter(|at| *at <= t) {
             lost.get_or_insert((self.left, at));
             self.left = self.full;
-            self.reset = (!self.slides).then_some(at + self.period);
+            self.reset = if self.slides {
+                None
+            } else {
+                at.checked_add(self.period)
+            };
         }
         if let Some(five) = self
             .five
@@ -682,8 +691,8 @@ impl<'a> Tank<'a> {
 
     /// Spend points that both limits allow.
     fn take(&mut self, taken: f64, t: u64) {
-        if self.slides {
-            self.reset.get_or_insert(t + self.period);
+        if self.slides && self.reset.is_none() {
+            self.reset = t.checked_add(self.period);
         }
         if let Some(five) = &mut self.five {
             five.reset.get_or_insert(t + FIVE_HOURS);
@@ -711,9 +720,8 @@ impl<'a> Tank<'a> {
         self.limited_until = 0;
         // Claude's week keeps the reset that it had.
         if self.slides {
-            let next = t + self.period;
-            self.claim_after = self.claim_after.max(next);
-            self.reset = Some(next);
+            self.reset = t.checked_add(self.period);
+            self.claim_after = self.claim_after.max(self.reset.unwrap_or(u64::MAX));
         }
         self.left = self.full;
         if let Some(five) = &mut self.five {
@@ -961,7 +969,7 @@ pub fn when(at: Secs, now: Secs, utc_offset: i32) -> String {
 
 /// `in 44m`. Nothing from the moment when the minutes round up to an hour.
 fn countdown(at: Secs, now: Secs) -> Option<String> {
-    let minutes = (at.saturating_sub(now) + 30) / 60;
+    let minutes = at.saturating_sub(now).saturating_add(30) / 60;
     (minutes < 60).then(|| format!("in {}m", minutes.max(1)))
 }
 

@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! An older Vapor listed the Antigravity login of this host without a name. Beside the named
 //! login that is in use, the old entry must never get a lease.

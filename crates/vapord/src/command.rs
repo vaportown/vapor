@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Starts and stops `vapord`, the Vapor daemon.
 
@@ -342,6 +342,10 @@ async fn run(mut cfg: CliConfig) -> Result<bool, String> {
     let mut state =
         DaemonState::load_for_host(RoutingPolicy::default(), cfg.state, cfg.reset_hook, host_id)
             .map_err(|err| format!("failed to initialize daemon state: {err}"))?;
+    let reader = state.clone();
+    if let Ok(Err(why)) = crate::blocking::run(move || crate::home::models::import(&reader)).await {
+        eprintln!("vapord: could not import new session defaults. {why}");
+    }
     state.find_claude_folder().await;
     if let Some(url) = custom_daemon_url {
         state = state.with_rex_client(Arc::new(CliRexClient::new().with_daemon_url(url)));
@@ -369,6 +373,7 @@ async fn run(mut cfg: CliConfig) -> Result<bool, String> {
     let wal_checkpoint = crate::events_v2::spawn_wal_checkpoint(state.clone());
     let notification_clock = state.start_notifications();
     let disk_watch = crate::spawn_background(crate::home::disk::run(state.clone()));
+    let network_watch = crate::spawn_background(crate::presence::watch(state.clone()));
     // Sessions that ended with a machine restart left tasks whose process ids now belong
     // to other programs; settle those before anything reads the task list.
     if let Err(err) = state.reap_reused_pids().await {
@@ -393,7 +398,9 @@ async fn run(mut cfg: CliConfig) -> Result<bool, String> {
     if probe_interval_secs > 0 {
         let initial_probe_state = state.clone();
         crate::spawn_background(async move {
-            if let Err(err) = initial_probe_state.probe_local_usage().await {
+            if initial_probe_state.allow_subscriptions().is_ok()
+                && let Err(err) = initial_probe_state.probe_local_usage().await
+            {
                 eprintln!("vapord: initial background usage probe failed: {err}");
             }
         });
@@ -473,6 +480,7 @@ async fn run(mut cfg: CliConfig) -> Result<bool, String> {
         sender.abort();
     }
     disk_watch.abort();
+    network_watch.abort();
     notification_clock.abort();
     reaper.abort();
     panes.abort();

@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Files and folders only the person running Vapor can read.
 //!
@@ -425,6 +425,83 @@ pub fn open_regular_below(root: &Path, relative: &Path) -> io::Result<File> {
     }
 }
 
+/// [missions.reads-only] Return the approved bytes to pass to the shell on
+/// stdin. Reopening the path after verification could run a replacement.
+pub fn verified_script(root: &Path, relative: &Path, sha256: &str) -> io::Result<Vec<u8>> {
+    use sha2::{Digest as _, Sha256};
+    use std::io::Read;
+
+    const MAX: u64 = 64 * 1024;
+    let file = open_regular_below(root, relative)?;
+    let before = file.metadata()?;
+    if !(1..=MAX).contains(&before.len()) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut bytes = Vec::with_capacity(before.len() as usize);
+    (&file).take(MAX + 1).read_to_end(&mut bytes)?;
+    let after = file.metadata()?;
+    if bytes.len() as u64 != before.len()
+        || after.len() != before.len()
+        || after.modified()? != before.modified()?
+        || file_change_time(&after) != file_change_time(&before)
+        || bytes.contains(&0)
+        || format!("{:x}", Sha256::digest(&bytes)) != sha256
+    {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(bytes)
+}
+
+/// [missions.reads-only] Lists immediate names from a pinned directory. The
+/// configured root can be an alias. No descendant component can be a link.
+/// Returns an error on overflow so a partial list cannot pass a comparison.
+pub fn entries_below(root: &Path, relative: &Path, max: usize) -> io::Result<Vec<Vec<u8>>> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Dir, Mode, OFlags, open, openat};
+        use std::path::Component;
+
+        if relative.as_os_str().is_empty() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::DIRECTORY;
+        let mut dir = open(root, flags, Mode::empty())?;
+        for part in relative.components() {
+            let Component::Normal(name) = part else {
+                return Err(io::ErrorKind::InvalidInput.into());
+            };
+            dir = openat(&dir, name, flags | OFlags::NOFOLLOW, Mode::empty())?;
+        }
+        let mut names = Vec::new();
+        for entry in Dir::read_from(&dir)? {
+            let entry = entry?;
+            let name = entry.file_name().to_bytes();
+            if matches!(name, b"." | b"..") {
+                continue;
+            }
+            if names.len() == max {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            names.push(name.to_vec());
+        }
+        Ok(names)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (root, relative, max);
+        Err(crate::unsupported(
+            "listing a directory without following links",
+        ))
+    }
+}
+
+/// Serialize edits to config.toml across the updater and the defaults editor.
+/// Hold a separate file because both writers rename over the settings file.
+pub fn lock_config(dir: &Path) -> io::Result<File> {
+    create_dir(dir, true)?;
+    lock(&dir.join("config.lock"))
+}
+
 /// Opens (creating, owner-only) the lock file `path` and takes an exclusive lock on
 /// it, waiting for other holders. The lock is released when the returned file is dropped.
 pub fn lock(path: &Path) -> io::Result<File> {
@@ -553,6 +630,68 @@ mod tests {
             .permissions()
             .mode()
             & 0o777
+    }
+
+    // [missions.reads-only]
+    #[test]
+    fn script_verification_rejects_invalid_bytes_even_with_a_matching_digest() {
+        use sha2::{Digest as _, Sha256};
+        let Temp(ref root) = temp("script-bytes");
+        let relative = Path::new("probe");
+        let check = |bytes: &[u8]| {
+            std::fs::write(root.join(relative), bytes).unwrap();
+            verified_script(root, relative, &format!("{:x}", Sha256::digest(bytes)))
+        };
+        assert!(check(b"").is_err());
+        assert!(check(b"echo true\0echo false").is_err());
+        let mut full = vec![b'#'; 64 * 1024];
+        assert_eq!(check(&full).unwrap(), full);
+        full.push(b'\n');
+        assert!(check(&full).is_err());
+    }
+
+    // [missions.reads-only]
+    #[test]
+    fn a_verified_script_is_a_snapshot_and_rejects_links_at_any_depth() {
+        use sha2::{Digest as _, Sha256};
+        let Temp(ref root) = temp("script-snapshot");
+        let relative = Path::new("checks/probe");
+        let bytes = b"printf true";
+        let digest = format!("{:x}", Sha256::digest(bytes));
+        let verify = |path: &Path| verified_script(root, path, &digest);
+        std::fs::create_dir(root.join("checks")).unwrap();
+        assert!(verify(relative).is_err());
+        std::fs::write(root.join(relative), bytes).unwrap();
+        link(Path::new("checks"), &root.join("alias")).unwrap();
+        link(relative, &root.join("link")).unwrap();
+        for bad in ["alias/probe", "link", "checks/../checks/probe", "checks"] {
+            assert!(verify(Path::new(bad)).is_err());
+        }
+        assert!(verify(&root.join(relative)).is_err());
+        let snapshot = verify(relative).unwrap();
+        std::fs::write(root.join(relative), b"printf fake").unwrap();
+        assert!(verify(relative).is_err());
+        assert_eq!(snapshot, bytes);
+    }
+
+    // [missions.reads-only]
+    #[test]
+    fn a_listing_stays_below_the_root_and_refuses_partial_results() {
+        use std::os::unix::fs::symlink;
+        let Temp(ref dir) = temp("listing");
+        std::fs::create_dir_all(dir.join("a/b")).unwrap();
+        std::fs::write(dir.join("a/b/one"), b"").unwrap();
+        symlink("a", dir.join("link")).unwrap();
+        symlink("a/b", dir.join("last")).unwrap();
+        assert_eq!(
+            entries_below(dir, Path::new("a/b"), 1).unwrap(),
+            vec![b"one".to_vec()]
+        );
+        for bad in ["link/b", "last", "a/../a/b", "/a/b", "", "a/b/one"] {
+            assert!(entries_below(dir, Path::new(bad), 1).is_err());
+        }
+        std::fs::write(dir.join("a/b/two"), b"").unwrap();
+        assert!(entries_below(dir, Path::new("a/b"), 1).is_err());
     }
 
     #[test]
@@ -778,5 +917,21 @@ mod tests {
         drop(held);
         rx.recv().unwrap();
         waiter.join().unwrap();
+    }
+
+    #[test]
+    fn config_lock_survives_replacing_config_and_rejects_a_link() {
+        let root = temp("config-lock");
+        let dir = root.0.join("vapor");
+        let held = lock_config(&dir).unwrap();
+        assert_eq!(mode(&dir), 0o700);
+        let path = dir.join("config.lock");
+        assert_eq!(mode(&path), 0o600);
+        std::fs::write(dir.join("config.toml"), b"[defaults]").unwrap();
+        assert!(File::open(&path).unwrap().try_lock().is_err());
+        drop(held);
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(dir.join("config.toml"), &path).unwrap();
+        assert!(lock_config(&dir).is_err());
     }
 }

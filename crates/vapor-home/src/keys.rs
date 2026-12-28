@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! What a terminal sends: keys, pasted text, taps, the wheel, and its own colors.
 //!
@@ -28,10 +28,11 @@ pub enum Input {
         col: u16,
         row: u16,
     },
-    /// The wheel or a finger moved the rows in this column by one. Down is positive.
+    /// The wheel or a finger moved the rows under this cell by one. Down is positive.
     Wheel {
         by: i16,
         col: u16,
+        row: u16,
     },
     /// The person works in this terminal, or somewhere else.
     Focus(bool),
@@ -331,6 +332,7 @@ fn arrow(last: u8, mods: u16) -> Option<Input> {
         b'H' => Code::Home,
         b'F' => Code::End,
         b'Q' => Code::F2,
+        b'S' => Code::F4,
         _ => return None,
     };
     key(code, mods)
@@ -390,6 +392,7 @@ fn csi(rest: &[u8]) -> Step {
             Some(5) => key(Code::PageUp, mods & 0x3f),
             Some(6) => key(Code::PageDown, mods & 0x3f),
             Some(12) => key(Code::F2, mods & 0x3f),
+            Some(14) => key(Code::F4, mods & 0x3f),
             Some(24) => key(Code::F12, mods & 0x3f),
             // Another way to send a key with its modifiers.
             Some(27) => named(field(2, 0).unwrap_or(0), None, None, mods & 0x3f),
@@ -405,6 +408,7 @@ fn csi(rest: &[u8]) -> Step {
 fn named(code: u32, shifted: Option<u32>, base: Option<u32>, mods: u16) -> Option<Input> {
     let code = match code {
         27 => Code::Esc,
+        57367 => Code::F4,
         57375 => Code::F12,
         13 | 57414 => Code::Enter,
         9 => Code::Tab,
@@ -454,8 +458,8 @@ fn click(button: Option<u32>, col: Option<u32>, row: Option<u32>) -> Option<Inpu
     match (button, button & !0b1_1100) {
         (0, _) => Some(Input::Tap { col, row }),
         (_, 35) => Some(Input::Point { col, row }),
-        (_, 64) => Some(Input::Wheel { by: -1, col }),
-        (_, 65) => Some(Input::Wheel { by: 1, col }),
+        (_, 64) => Some(Input::Wheel { by: -1, col, row }),
+        (_, 65) => Some(Input::Wheel { by: 1, col, row }),
         _ => None,
     }
 }
@@ -532,6 +536,8 @@ mod tests {
             (b"\x1b[5~", b"\x1b[57421u", PageUp, 0),
             (b"\x1bOQ", b"\x1b[12~", F2, 0),
             (b"\x1b[Q", b"\x1b[1;1:1Q", F2, 0),
+            (b"\x1bOS", b"\x1b[14~", F4, 0),
+            (b"\x1b[S", b"\x1b[57367u", F4, 0),
             (b"\x1b[24~", b"\x1b[57375u", F12, 0),
             (b"\x1b[24;2~", b"\x1b[57375;2u", F12, SHIFT),
             (b"@", b"\x1b[50:64;2u", Char('@'), 0),
@@ -583,15 +589,23 @@ mod tests {
     #[test]
     fn a_tap_is_a_plain_press_of_the_left_button() {
         assert_eq!(one(b"\x1b[<0;12;3M"), Input::Tap { col: 11, row: 2 });
-        let wheel = |by, col| Input::Wheel { by, col };
-        assert_eq!(one(b"\x1b[<64;1;1M"), wheel(-1, 0));
-        assert_eq!(one(b"\x1b[<65;9;1M"), wheel(1, 8));
+        let wheel = |by, col, row| Input::Wheel { by, col, row };
+        assert_eq!(one(b"\x1b[<64;1;1M"), wheel(-1, 0, 0));
+        assert_eq!(one(b"\x1b[<65;9;14M"), wheel(1, 8, 13));
         // The pointer moved, also with Shift held.
         for bytes in [b"\x1b[<35;12;3M", b"\x1b[<39;12;3M"] {
             assert_eq!(one(bytes), Input::Point { col: 11, row: 2 });
         }
         // Let go, the right button, with Shift, a drag, and outside the pane.
-        for bytes in ["<0;12;3m", "<2;1;1M", "<4;1;1M", "<32;1;1M", "<0;0;0M"] {
+        for bytes in [
+            "<0;12;3m",
+            "<2;1;1M",
+            "<4;1;1M",
+            "<32;1;1M",
+            "<0;0;0M",
+            "<65;1;0M",
+            "<65;1;999999M",
+        ] {
             assert_eq!(read(format!("\x1b[{bytes}").as_bytes()), [], "{bytes}");
         }
         assert_eq!(read(b"\x1b[M !!x"), [pressed(Code::Char('x'), 0)]);

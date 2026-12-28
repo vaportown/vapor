@@ -1,9 +1,9 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Recordings of the three clients' screens, replayed byte for byte.
 //!
-//! Each `.raw` file in `fixtures/` is what a client wrote to a 120x40 terminal, up to the
+//! Each `.raw` file in `fixtures/` is what a client wrote at the size in its name, up to the
 //! moment it waited. Only names were changed (a folder's path, a marker word in a prompt),
 //! each to a neutral one of the same length, so every cursor position in a recording still
 //! holds.
@@ -12,6 +12,8 @@
 //!   "No, exit".
 //! - `antigravity-folder-question-120x40.raw`: Antigravity asks, pointer on the accepting
 //!   choice.
+//! - `antigravity-folder-question-40x44.raw`: Antigravity 1.6.4 wraps the folder at the
+//!   right edge and after a hyphen, and splits the question across two rows.
 //! - `codex-idle-120x40.raw`: Codex 0.174 asked nothing and reached its empty editor.
 //! - `codex-folder-question-120x40.raw`, `codex-folder-question-moved-120x40.raw`: Codex
 //!   0.169 asks about the folder, and the same after Down moved its pointer.
@@ -147,6 +149,39 @@ fn antigravitys_folder_question_is_read_and_takes_enter() {
         classify(ProviderKind::Antigravity, &screen),
         ScreenClassification::Antigravity(AntigravityState::WorkspaceTrustDialog)
     );
+}
+
+#[test]
+// [approvals.judge]
+fn antigravity_wraps_the_launch_folder_and_its_question() {
+    let provider = ProviderKind::Antigravity;
+    let recording = include_bytes!("fixtures/antigravity-folder-question-40x44.raw");
+    let folder = concat!(
+        "/private/tmp/vapor-test1/.local/share/vapor/mission-worktrees/",
+        "a-project-with-a-long-name/background-checks/w6",
+    );
+    let mut screen = VtScreen::new(44, 40, 0);
+    screen.feed(b"\x1b[?2026h");
+    for chunk in recording.chunks(7) {
+        screen.feed(chunk);
+        assert_eq!(read_folder_question(provider, &screen), None);
+    }
+    screen.feed(b"\x1b[?2026l");
+    let question = read_folder_question(provider, &screen).expect("the complete question");
+    assert_eq!(question.folder.as_deref(), Some(folder));
+    assert_eq!(question.names_only(&[folder], &[]), Some(true));
+    assert_eq!(question.names_only(&[&folder[..40]], &[]), Some(false));
+    assert_eq!(
+        question.names_only(&[&folder.replace("w6", "w7")], &[]),
+        Some(false)
+    );
+    assert_eq!(question.next_step(), FolderStep::Confirm);
+    assert_eq!(
+        classify(provider, &screen),
+        ScreenClassification::Antigravity(AntigravityState::WorkspaceTrustDialog)
+    );
+    screen.resize(44, 35);
+    assert_eq!(read_folder_question(provider, &screen), None);
 }
 
 #[test]

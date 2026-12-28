@@ -15,8 +15,8 @@ USAGE:
         [--no-auto-followup] [--no-primer] [--approvals <auto|review|off>] [args...]
   vapor agy [--here] [--session <session-id>] [--no-auto-approve] [--no-auto-continue]
         [--no-auto-followup] [--no-primer] [--approvals <auto|review|off>] [args...]
-      Start a session in this Rex pane or, from another local terminal, in a
-      new Rex tab in the same folder. Use --here to stay in this terminal or
+      Start a subscription session in this Rex pane or, from another local
+      terminal, in a new Rex tab in the same folder. Use --here to stay here or
       to work over SSH. Commands such as `vapor claude -p` run where you type them.
       Run `vapor harness ls` to see which logins are ready. At a usage limit, Vapor
       can claim a free reset or switch logins in the same pane. With switching off,
@@ -34,30 +34,45 @@ USAGE:
       To keep retries and skip follow-ups after a finished answer, use
       --no-auto-followup or VAPOR_AUTO_FOLLOWUP=0.
       Use --no-primer or VAPOR_PRIMER=0 to omit the note pointing to `vapor guide`.
-  vapor connections [list | show <name>] [--json]
+  vapor connections [here | list | show <name>] [--json]
+  vapor connections add                   Set up an API or cloud connection
   vapor connections add <name> --source <source> --payer <label> --model <id> [options]
+  vapor connections default <name>        Remember a connection for its client
+  vapor connections forget <codex|claude|agy>  Remove your choice for one client
   vapor connections bind <name> [folder] | unbind [folder] | remove <name>
-  vapor codex --connection <name> [prompt]
-  vapor claude --connection <name> [prompt]
-  vapor agy --connection <name> [prompt]
-      Run a model without a subscription. Use 'vapor connections --help' for
-      source options. Pass the variable name to --credential-env. Keep the key
-      outside Vapor. A binding applies to this folder and its subfolders.
-      A connection runs in this terminal and stays on its configured payer.
-      The provider may bill each request. You handle approvals and retries.
+  vapor codex [--connection <name> | --subscription] [prompt]
+  vapor claude [--connection <name> | --subscription] [prompt]
+  vapor agy [--connection <name> | --subscription] [prompt]
+      Run 'vapor connections here' to check each client offline. Use 'add'
+      for guided setup or 'vapor connections --help' for source options.
+      Enter a variable name only. Keep the key outside Vapor.
+      A connection runs in this terminal. You handle approvals and retries.
+      Your provider may bill each request. A default applies across folders.
+      For one start, choose a connection or use --subscription for a login.
+      A folder rule or your administrator can require a connection.
   vapor settings [--json]
   vapor settings model-quality [<best|balanced>] [--json]
   vapor settings claim-resets|approve-permissions [<on|off>] [--json]
   vapor settings continue-turns|switch-logins [<on|off>] [--json]
-  vapor settings summarize-sessions|other-clients [<on|off>] [--json]
-  vapor settings renew-sign-ins|focus-needs [<on|off>] [--json]
-  vapor settings shepherd [<on|off>] [--json]
+  vapor settings summarize-sessions|local-summaries [<on|off>] [--json]
+  vapor settings other-clients|renew-sign-ins [<on|off>] [--json]
+  vapor settings focus-needs|shepherd [<on|off>] [--json]
+  vapor settings question-hints [<on|off>] [--json]
       See or change what Vapor does by itself. Run outside an agent session.
       Read one setting with `vapor settings claim-resets`. To leave free resets
       for you to claim, run `vapor settings claim-resets off`.
       Switches apply to open sessions too. A client that already runs its own
-      reviewer keeps it until it exits. Model quality sets the default for new
-      sessions. --json prints the whole list.
+      reviewer keeps it until it exits. Default effort applies to new sessions
+      unless you saved an effort for that model. --json prints the whole list.
+      Choose subscription models in Settings > New sessions or under [defaults]
+      in ~/.config/vapor/config.toml. Connections use their own models.
+  vapor local [status [--json]]           Check Ollama, host memory, disk, and local models
+  vapor local setup [--model <tag>] [--yes]  Guided Ollama and open model setup
+  vapor local models [--json]             List curated and installed local Ollama models
+  vapor local pull <model>                Download an offline Ollama model
+  vapor local use <model> [--hints] [--summaries]  Save an installed local Ollama model
+  vapor local warm [<model>]              Load the local model into Ollama memory
+  vapor local off                         Turn off local model hints and summaries
   vapor opencode [--here] [--no-zdr] [--auto | --approvals <auto|review|off>] [--no-auto-approve] [--no-auto-continue]
         [--model <organization/model> | --local [model]]
       On macOS or Linux, choose local Ollama or OpenRouter.
@@ -182,6 +197,7 @@ USAGE:
   vapor shepherd sweep [--since 7d] [--stale 30m] [--dir <folder>] [--no-missions] [--json]
       Sweep sessions, Rex panes, worktrees, pull requests, and landings for lost or unmerged work.
   vapor bug [--json]                      Print a link to a GitHub issue draft
+  vapor presence network [--json]         Check the local network route
   vapor doctor [--json]                   Check services, logins, and settings files
   vapor doctor codex [--json]              Check for the Codex helper without running it
   vapor telemetry [status | enable | disable | reset]

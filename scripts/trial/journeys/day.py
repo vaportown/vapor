@@ -1,5 +1,5 @@
 # Copyright 2026 XTE Industries LLC
-# SPDX-License-Identifier: FSL-1.1-MIT
+# SPDX-License-Identifier: MIT
 
 """Days with several usage limits. Nobody touches a session after its first prompt, and every one of them finishes."""
 import json

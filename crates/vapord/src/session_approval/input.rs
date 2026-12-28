@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Exchange a person's next turn only with the enrolled process. Keep this path
 //! separate from generic RPC, message and terminal interfaces.

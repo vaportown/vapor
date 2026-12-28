@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Helpers shared by the workspace's tests. Nothing here is built into a shipped binary.
 #![cfg(unix)]

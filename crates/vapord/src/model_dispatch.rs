@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Starts and resumes a session for a command or an app. Vapor's screen asks
 //! [`actions`] itself.
@@ -337,7 +337,20 @@ mod tests {
         }
         assert!(state.list_tasks().is_empty());
 
+        // [prompt.start] Old and current callers cannot start work. A receipt
+        // for an accepted request stays available across a policy edit.
+        state.connections_only_for_test(true);
+        assert_eq!(ask(&start).await.0, 422);
+        let legacy = json!({"prompt":"Fix the build", "cwd":"/"});
+        assert_eq!(
+            send(&app, "/v1/dispatch", Some("person"), &legacy).await.0,
+            400
+        );
+        assert!(state.list_tasks().is_empty());
+        assert!(opens(&rex.lock().unwrap()).is_empty());
+        state.connections_only_for_test(false);
         let (one, two) = tokio::join!(ask(&start), ask(&start));
+        state.connections_only_for_test(true);
         for (status, reply) in [one, two, ask(&start).await, ask(&check).await] {
             assert_eq!(status, 200, "{reply}");
             assert_eq!(reply["task"]["id"], KEY);

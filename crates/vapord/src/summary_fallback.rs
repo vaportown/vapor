@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Choose one authorized route before the durable reservation. There is no
 //! path from a launch, timeout, parse failure or charge back to selection.
@@ -51,6 +51,35 @@ impl Job<'_> {
         input: &'i Input<'i>,
         abbreviated: Option<&'i Input<'i>>,
     ) -> Result<Selection<'i>, &'static str> {
+        let reader = self.state.clone();
+        let (local_summaries_on, preferred_local) = crate::blocking::run(move || {
+            let on =
+                crate::settings::is_on(&reader, vapor_proto::settings::Setting::LocalSummaries);
+            let preferred = crate::settings::local_model(&reader);
+            (on, preferred)
+        })
+        .await
+        .unwrap_or((false, None));
+
+        // When the person enabled local summaries and the source login allows
+        // sharing, try local Ollama before spending subscription usage.
+        let tried_local_first = local_summaries_on
+            && self.fallbacks().contains(&Fallback::Opencode)
+            && self.can_share();
+        if tried_local_first {
+            if !automatic::current(self.state, &self.approval).await {
+                return Err("withdrawn");
+            }
+            if let Some((model, input)) =
+                opencode::probe(preferred_local.as_deref(), input, abbreviated).await
+            {
+                return Ok(Selection {
+                    helper: Helper::Local(model),
+                    input,
+                });
+            }
+        }
+
         let choice = &self.approval.job.policy.choice;
         let own = self.login();
         let first = qualified(
@@ -100,8 +129,11 @@ impl Job<'_> {
                     blocked = deferral(blocked, "capacity");
                     continue;
                 }
+                Fallback::Opencode if tried_local_first => continue,
                 Fallback::Opencode => {
-                    if let Some((model, input)) = opencode::probe(input, abbreviated).await {
+                    if let Some((model, input)) =
+                        opencode::probe(preferred_local.as_deref(), input, abbreviated).await
+                    {
                         return Ok(Selection {
                             helper: Helper::Local(model),
                             input,
@@ -229,8 +261,19 @@ impl Job<'_> {
                 // Discovery can outlive the grant. Avoid another model probe
                 // if it changed, without repeating the Trail context read.
                 self.check_local_approval().await?;
+                let reader = self.state.clone();
+                let preferred = crate::blocking::run(move || crate::settings::local_model(&reader))
+                    .await
+                    .ok()
+                    .flatten();
                 let name = format!("ollama:{}", model.id);
-                let prepared = opencode::prepare(&model, self.grant.max_microfuel, input).await?;
+                let prepared = opencode::prepare(
+                    preferred.as_deref(),
+                    &model,
+                    self.grant.max_microfuel,
+                    input,
+                )
+                .await?;
                 // Recheck source and permission after all model discovery.
                 // A refusal here cannot select another helper.
                 verify.await?;
@@ -447,6 +490,7 @@ pub(super) fn can_meter(account: &AccountRecord, meter: &crate::trail::Capacity)
 // For Gemini the host alone knows the unique group that funds this model.
 pub(super) fn matches_report(
     account: &AccountRecord,
+    plan: &str,
     fit: &Value,
     quote: CapacityQuote,
     max: u64,
@@ -455,7 +499,7 @@ pub(super) fn matches_report(
     let Some(usage) = &account.usage else {
         return false;
     };
-    let Some(mut buckets) = current_buckets(fit, quote, now) else {
+    let Some(mut buckets) = current_buckets(fit, plan, quote, now) else {
         return false;
     };
     // AGY reports Gemini and third-party quotas separately. The account's
@@ -1073,6 +1117,7 @@ mod tests {
         let bucket = |name: &str, w: &QuotaWindow| {
             json!({
                 "provider":vapor_providers::trail::provider(provider),
+                "plan":if agy{"Google AI Pro"}else{"pro"},
                 "bucket":if agy{format!("group-gemini-{name}")}else{name.to_owned()},
                 "model_scope":if agy{"unknown"}else{"shared"},
                 "used_percent":20.5,"resets_at":w.resets_at_secs,"historical_plan":false,
@@ -1096,12 +1141,20 @@ mod tests {
     fn only_complete_matching_codex_windows_can_back_a_small_estimate() {
         for primary in [true, false] {
             let (a, report) = fixture(ProviderKind::Codex, primary);
-            let ok = |r: &Value| matches_report(&a, r, QUOTE, 2_000_000, NOW + 1);
+            let ok = |r: &Value| matches_report(&a, "pro", r, QUOTE, 2_000_000, NOW + 1);
             assert!(ok(&report));
-            assert!(!matches_report(&a, &report, QUOTE, 2_000_001, NOW));
-            assert!(!matches_report(&a, &report, QUOTE, 2_000_000, NOW + 301));
+            assert!(!matches_report(&a, "pro", &report, QUOTE, 2_000_001, NOW));
             assert!(!matches_report(
                 &a,
+                "pro",
+                &report,
+                QUOTE,
+                2_000_000,
+                NOW + 301
+            ));
+            assert!(!matches_report(
+                &a,
+                "pro",
                 &report,
                 CapacityQuote {
                     charged_since: 2_000_001,
@@ -1113,6 +1166,8 @@ mod tests {
             for (key, value) in [
                 ("stale", json!(true)),
                 ("provider", json!("google")),
+                ("plan", json!("promax")),
+                ("plan", Value::Null),
                 ("bucket", json!("unknown")),
                 ("conflicting_plan", json!(true)),
                 ("used_percent", json!(20.4)),
@@ -1138,21 +1193,30 @@ mod tests {
                 .as_mut()
                 .unwrap()
                 .used = BasisPoints(9501);
-            assert!(!matches_report(&limited, &report, QUOTE, 2_000_000, NOW));
+            assert!(!matches_report(
+                &limited, "pro", &report, QUOTE, 2_000_000, NOW
+            ));
             let mut clear = report;
             clear["fit"] = json!("yes");
             for b in clear["buckets"].as_array_mut().unwrap() {
                 b["fit"] = json!("yes");
             }
-            assert!(matches_report(&a, &clear, QUOTE, 3_000_000, NOW));
+            assert!(matches_report(&a, "pro", &clear, QUOTE, 3_000_000, NOW));
+            clear["buckets"][0]["plan"] = json!("promax");
+            assert!(!ok(&clear));
         }
     }
 
     #[test]
     fn a_known_disjoint_meter_does_not_hide_gemini_or_authorize_a_mixed_limit() {
         let (mut a, mut report) = fixture(ProviderKind::Antigravity, true);
-        let ok = |a: &AccountRecord, r: &Value| matches_report(a, r, QUOTE, 2_000_000, NOW);
+        let ok = |a: &AccountRecord, r: &Value| {
+            matches_report(a, "Google AI Pro", r, QUOTE, 2_000_000, NOW)
+        };
         assert!(ok(&a, &report));
+        let mut old = report.clone();
+        old["buckets"][0]["plan"] = json!("Google AI Ultra");
+        assert!(!ok(&a, &old));
         let group = QuotaGroup {
             name: "3p".into(),
             models: vec!["claude".into()],

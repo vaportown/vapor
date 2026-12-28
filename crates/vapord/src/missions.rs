@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! The program that keeps missions going. What the screen and `vapor mission` ask for is in
 //! `crate::home::missions`.
@@ -23,6 +23,7 @@ mod desk;
 mod git;
 mod hands;
 mod keep;
+mod observe;
 mod seen;
 #[cfg(test)]
 pub(crate) use desk::stored;
@@ -32,10 +33,10 @@ pub(crate) use keep::{Memory, act, any_active, hold, turns, wish};
 /// A mission can predate the binding. Check its project even when the
 /// next worker would run in a separate worktree.
 fn unbound(state: &DaemonState, folder: &str) -> Result<(), String> {
-    let Some(home) = state.clients_home() else {
+    let Some(catalog) = state.connection_catalog()? else {
         return Ok(());
     };
-    let catalog = connections::read(&home)?;
+    catalog.allow_logins()?;
     if connections::project_id(&catalog.projects, Path::new(folder))?.is_some() {
         return Err("This mission is waiting because its folder requires a connection. Run `vapor connections list` to review the binding.".into());
     }

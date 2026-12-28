@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 use super::*;
 use crate::keys::{Input, Parser};
@@ -97,6 +97,17 @@ fn store() -> Need {
     need("store", "Add rate limits", text, reply)
 }
 
+fn branches() -> Need {
+    let reply = Reply::One {
+        answers: answers(&[
+            ("apply", "Apply these changes to the shared branch"),
+            ("keep", "Keep the current branch as it is"),
+            ("other", "Other…"),
+        ]),
+    };
+    need("branch", "Pick a branch", "Which branch?", reply)
+}
+
 fn name() -> Need {
     let text = "What should the page be called?";
     need("name", "Name the new page", text, Reply::Text)
@@ -157,6 +168,135 @@ fn drawn(lines: Vec<Line>) -> String {
 
 fn draw(queue: &Queue, home: &Home, width: u16) -> String {
     drawn(queue.lines(home, &cx(width)))
+}
+
+// [screen.rows] [queue.person-answers]
+#[test]
+fn wrapped_choices_follow_the_displayed_rows_before_the_next_request() {
+    let home = home([branches(), store()]);
+    let mut queue = entered(&home);
+    let pane = cx(46);
+    for (code, selected) in [
+        (Code::Down, "[Keep the current branch as it is]"),
+        (Code::Right, "[Other…]"),
+        (Code::Up, "[Apply these changes to the shared branch]"),
+        (Code::Down, "[Keep the current branch as it is]"),
+        (Code::Right, "[Other…]"),
+        (Code::Down, "[Open]"),
+        (Code::Left, "[Later]"),
+        (Code::Up, "[Keep the current branch as it is]"),
+    ] {
+        assert_eq!(press_in(&mut queue, &home, &[code], &pane), Did::Done);
+        let rows = draw(&queue, &home, pane.width);
+        assert!(
+            rows.contains(selected),
+            "{code:?} expected {selected}\n{rows}"
+        );
+    }
+    press_in(&mut queue, &home, &[Code::Down, Code::Down], &pane);
+    assert!(draw(&queue, &home, pane.width).contains("[Redis]"));
+}
+
+// [screen.rows] [queue.changed] [queue.person-answers]
+#[test]
+fn wrapped_choices_need_a_fresh_selection_after_the_question_changes() {
+    let mut home = home([Need {
+        care: true,
+        ..branches()
+    }]);
+    let mut queue = entered(&home);
+    let pane = cx(46);
+    assert_eq!(
+        press_in(&mut queue, &home, &[Code::Enter], &pane),
+        say(CHOOSE)
+    );
+    assert_eq!(press_in(&mut queue, &home, &[Code::Down], &pane), Did::Done);
+    assert_eq!(queue.on, Some(Choice::Answer(0)));
+    assert_eq!(press_in(&mut queue, &home, &[Code::Down], &pane), Did::Done);
+    assert_eq!(queue.on, Some(Choice::Answer(1)));
+    home.needs[0].seen = "2".into();
+    queue.changed(&home, &pane);
+    assert_eq!(
+        press_in(&mut queue, &home, &[Code::Enter], &pane),
+        say(CHOOSE)
+    );
+}
+
+// [screen.rows] [queue.changed]
+#[test]
+fn wrapped_choices_reflow_after_a_resize_and_stay_with_their_request() {
+    let mut home = home([branches(), store()]);
+    let mut queue = entered(&home);
+    let small = cx(PHONE);
+    press_in(&mut queue, &home, &[Code::Down], &small);
+    assert_eq!(queue.on, Some(Choice::Answer(1)));
+    // The first answer takes two lines on a phone. Going back skips both.
+    press_in(&mut queue, &home, &[Code::Up], &small);
+    assert_eq!(queue.on, Some(Choice::Answer(0)));
+    assert_eq!(press_in(&mut queue, &home, &[Code::Up], &small), Did::Pass);
+    home.needs.swap(0, 1);
+    queue.changed(&home, &small);
+    press_in(&mut queue, &home, &[Code::Down], &small);
+    assert_eq!(queue.on, Some(Choice::Answer(1)));
+    let wide = cx(110);
+    assert_eq!(press_in(&mut queue, &home, &[Code::Down], &wide), Did::Pass);
+    assert_eq!(
+        press_in(&mut queue, &home, &[Code::Enter], &wide),
+        answer("branch", Given::One("keep".into()))
+    );
+}
+
+// [screen.rows] [queue.show-all]
+#[test]
+fn wrapped_choices_above_a_hidden_editor_keep_its_draft() {
+    let narrow = cx(30);
+    for mut request in [name(), store()] {
+        let text_only = request.reply == Reply::Text;
+        request.text = "Please compare these. ".repeat(10);
+        let home = home([request, keys()]);
+        let mut queue = entered(&home);
+        if !text_only {
+            press(&mut queue, &home, &[Code::Right, Code::Right, Code::Enter]);
+        }
+        assert_eq!(queue.paste("My draft", &home, &cx(WIDE)), Did::Done);
+        let shown = draw(&queue, &home, narrow.width);
+        assert!(shown.contains("[Show all"), "{shown}");
+        assert_eq!(
+            press_in(&mut queue, &home, &[Code::Down], &narrow),
+            Did::Done
+        );
+        assert_eq!(queue.on, Some(Choice::Open), "{shown}");
+        assert_eq!(press_in(&mut queue, &home, &[Code::Up], &narrow), Did::Done);
+        assert!(matches!(queue.on, Some(Choice::ShowAll(_))));
+        assert_eq!(
+            press_in(&mut queue, &home, &[Code::Enter], &narrow),
+            Did::Done
+        );
+        assert_eq!(queue.on, Some(Choice::Write));
+        assert!(draw(&queue, &home, narrow.width).contains("My draft"));
+    }
+}
+
+// [screen.rows] [queue.show-all]
+#[test]
+fn wrapped_choices_wait_for_the_reader_and_leave_its_review_guard_intact() {
+    let mut request = branches();
+    request.text = "Read this line.\n".repeat(45);
+    let home = home([request]);
+    let pane = cx(46);
+    let mut queue = entered(&home);
+    press_in(&mut queue, &home, &[Code::Enter], &pane);
+    press_in(&mut queue, &home, &[Code::Down], &pane);
+    assert!(queue.page.unwrap().0 < 45);
+    assert_eq!(queue.on, None);
+    press_in(&mut queue, &home, &[Code::PageDown; 3], &pane);
+    assert_eq!(press_in(&mut queue, &home, &[Code::Down], &pane), Did::Done);
+    assert_eq!(queue.on, Some(Choice::Answer(1)));
+    assert_eq!(
+        press_in(&mut queue, &home, &[Code::Enter], &pane),
+        say("Read these rows first.")
+    );
+    assert_eq!(queue.page.unwrap().0, 0);
 }
 
 /// The row with the highlight.
@@ -310,9 +450,9 @@ fn the_heading_says_how_many_wait_for_what() {
     let words = [
         (
             76,
-            "! Needs you · 4  1 permission · 2 questions · 1 sign-in · ←→ · ↵",
+            "! Needs you · 4  1 permission · 2 questions · 1 sign-in · ←↑↓→ ↵",
         ),
-        (56, "! Needs you · 4  1 perm · 2 asks · 1 sign-in · ←→ · ↵"),
+        (56, "! Needs you · 4  1 perm · 2 asks · 1 sign-in · ←↑↓→ ↵"),
         (51, "! Needs you · 4  1 perm · 2 asks · 1 sign-in"),
         (37, "! Needs you · 4"),
     ];
@@ -1718,6 +1858,42 @@ fn answered(screen: &mut Screen, input: Input, ms: u64) -> Vec<String> {
 /// Nothing was answered.
 const NONE: [&str; 0] = [];
 
+// [screen.rows] [screen.widths] [queue.person-answers]
+#[test]
+fn wrapped_choices_follow_terminal_arrows_on_the_screen() {
+    for cols in [40, 60, 80, 120] {
+        let mut screen = at_the_queue((cols, 32), feed([branches(), store()]));
+        let selected = |frame: &Frame| {
+            frame
+                .rows
+                .iter()
+                .filter(|row| row.which == Which::Queue)
+                .find_map(|row| {
+                    row.spots.iter().find_map(|spot| match &spot.what {
+                        What::Words(_, Tone::On) => Some((row.y, spot.tap.clone())),
+                        _ => None,
+                    })
+                })
+                .expect("a visible answer")
+        };
+        let first = selected(screen.frame());
+        let mut parser = Parser::default();
+        let mut keys = Vec::new();
+        parser.feed(b"\x1b[B\x1b[A", &mut keys);
+        let [down, up]: [Input; 2] = keys.try_into().unwrap();
+        assert_eq!(answered(&mut screen, down, 3_000), NONE);
+        let second = selected(screen.frame());
+        assert!(first.0 < second.0, "{cols}: {first:?} -> {second:?}");
+        assert_ne!(first.1, second.1);
+        assert_eq!(answered(&mut screen, up, 4_000), NONE);
+        assert_eq!(selected(screen.frame()), first, "{cols}");
+        assert_eq!(
+            answered(&mut screen, pressed(Code::Enter), 5_000),
+            ["branch"]
+        );
+    }
+}
+
 // [queue.first] [screen.widths]
 #[test]
 fn the_sign_precedes_the_request_even_in_a_short_or_narrow_pane() {
@@ -2489,7 +2665,11 @@ fn an_answer_waits_until_every_row_was_in_view_for_a_moment() {
         // Down to the answers, so fast that nobody sees what goes by.
         for n in 0..20 {
             let next = if taps {
-                Input::Wheel { by: 20, col: 5 }
+                Input::Wheel {
+                    by: 20,
+                    col: 5,
+                    row: 0,
+                }
             } else {
                 pressed(Code::PageDown)
             };
@@ -2564,7 +2744,7 @@ fn a_long_request_is_answered_while_all_of_it_stands_beside_the_list() {
     home.usage.outlook = Outlook::NotRead;
     for taps in [false, true] {
         let all = HomeEvent::All(Box::new(home.clone()));
-        let mut screen = at_the_queue((156, 60), FromDaemon::Event(all));
+        let mut screen = at_the_queue((219, 60), FromDaemon::Event(all));
         // What led to the request is what its session did.
         let sessions = vec!["s0".to_owned()];
         let rows = Vec::new();
@@ -3267,7 +3447,9 @@ fn follow((cols, rows): (u16, u16), acts: &[Act]) -> Result<Vec<String>, String>
             }
             Act::Tap(n) | Act::Point(n) => {
                 let rows = screen.frame().rows.iter();
-                let rows = rows.filter(|row| row.which == Which::Queue);
+                // Tap the request controls, independently of the list disclosure.
+                let rows =
+                    rows.filter(|row| row.which == Which::Queue && row.key != crate::view::HEAD);
                 let spots = rows.flat_map(|row| {
                     let spots = row.spots.iter().filter(|spot| spot.tap.is_some());
                     spots.map(|spot| (spot.x + spot.width / 2, row.y, says(&spot.what)))
@@ -3290,7 +3472,14 @@ fn follow((cols, rows): (u16, u16), acts: &[Act]) -> Result<Vec<String>, String>
                     screen.input(input, ms);
                 }
             }
-            Act::Wheel(by, col) => screen.input(Input::Wheel { by: *by, col: *col }, ms),
+            Act::Wheel(by, col) => screen.input(
+                Input::Wheel {
+                    by: *by,
+                    col: *col,
+                    row: 0,
+                },
+                ms,
+            ),
             Act::Feed(items) => {
                 let mut ids = HashSet::new();
                 let items = items.iter().filter(|(id, _)| ids.insert(*id));
@@ -3476,7 +3665,7 @@ fn a_tap_on_send_sends_spoken_words_and_no_other_tap_does() {
             Act::Tap(place),
             key(Code::Down),
         ];
-        follow((160, 50), &acts)
+        follow((315, 50), &acts)
     };
     // A walk came upon it. Of these eight places, 36 is the fifth.
     assert_eq!(tapped(36), Ok(vec!["n0".to_owned()]));
@@ -3502,7 +3691,7 @@ fn a_tap_on_send_counts_while_the_meter_moves() {
         ];
         acts.extend(meter.clone());
         acts.extend([Act::Tap(place), Act::Hear(WORDS), Act::Hear(OVER)]);
-        follow((160, 50), &acts) == Ok(vec!["n0".to_owned()])
+        follow((315, 50), &acts) == Ok(vec!["n0".to_owned()])
     };
     assert_eq!((0..8).filter(|place| sent(*place)).count(), 1);
 }
@@ -3515,7 +3704,7 @@ fn an_answer_goes_out_once_its_request_was_read_and_no_sooner() {
     let once = Ok(vec!["n0".to_owned()]);
     // Another key ends the recording, and Enter comes before the last words.
     let ended = [
-        Act::Resize(92, 27),
+        Act::Resize(219, 27),
         Act::Feed(vec![(0, 3)]),
         key(Code::Down),
         key(Code::F2),
@@ -3678,24 +3867,145 @@ fn spoken_words_wait_until_the_rest_of_the_request_was_in_view() {
     assert_eq!(press_in(&mut queue, &home, &[Code::Enter], &low), sent);
 }
 
-#[test]
-fn mission_lifecycle_notices_render_and_answer_at_narrow_and_wide_sizes() {
-    let reply = || Reply::One {
+fn mission_choices() -> Reply {
+    Reply::One {
         answers: answers(&[("0", "Archive"), ("1", "Keep paused")]),
-    };
-    let finished = Need {
+    }
+}
+
+fn finished_mission(result: &str) -> Need {
+    Need {
         kind: NeedKind::Review,
         client: None,
         session: None,
         mission: Some("m-done".into()),
-        failed: false,
         ..need(
             "n-done",
             "Verify DNS",
-            "Mission finished\nDNS propagation verified.",
-            reply(),
+            &format!("Mission finished\n{result}"),
+            mission_choices(),
         )
-    };
+    }
+}
+
+// [queue.first] [missions.list] [screen.tap] [screen.widths]
+#[test]
+fn a_mission_question_opens_its_own_details_without_starting_a_chat() {
+    for cols in [40, 60, 80, 122] {
+        let mut home = sample::busy();
+        // Include an archived row and a list that has too little room for every mission.
+        let mission = if cols == 80 {
+            home.missions.last_mut().unwrap()
+        } else {
+            &mut home.missions[3]
+        };
+        mission.chat = None;
+        mission.brief = "Check the weekly report.".into();
+        let id = mission.id.clone();
+        home.needs = vec![Need {
+            client: None,
+            session: None,
+            mission: Some(id.clone()),
+            text: if cols == 40 {
+                "Which store should hold the counters?\n".repeat(8)
+            } else {
+                store().text
+            },
+            ..store()
+        }];
+        let all = FromDaemon::Event(HomeEvent::All(Box::new(home)));
+        let mut screen = at_the_queue((cols, 30), all);
+        let (col, row) = place(screen.frame(), "Open mission").expect("mission action");
+        if matches!(cols, 40 | 80) {
+            screen.input(Input::Tap { col, row }, 3_000);
+        } else {
+            for n in 0..4 {
+                screen.input(pressed(Code::Right), 3_000 + n * 500);
+                screen.frame();
+            }
+            screen.input(pressed(Code::Enter), 5_000);
+        }
+        let frame = screen.frame();
+        assert_eq!(frame.rows[frame.target().unwrap()].key, id);
+        assert!(place(frame, "Check the weekly report.").is_some(), "{cols}");
+        assert!(!asked(&mut screen).iter().any(|request| matches!(
+            request,
+            HomeRequest::Open { .. } | HomeRequest::Answer { .. }
+        )));
+    }
+}
+
+#[test]
+fn a_workers_question_opens_the_session_that_asked() {
+    let mut home = home([Need {
+        mission: Some("m0".into()),
+        ..store()
+    }]);
+    home.missions = sample::busy().missions;
+    let mut queue = entered(&home);
+    let open = ask(HomeRequest::Open {
+        session: "store-session".into(),
+        from: None,
+    });
+    assert_eq!(tap(&mut queue, &home, "Open"), open);
+}
+
+#[test]
+fn a_mission_question_cannot_open_a_missing_mission_or_send_an_answer_instead() {
+    let mut home = home([Need {
+        session: None,
+        mission: Some("m-gone".into()),
+        ..store()
+    }]);
+    home.missions = sample::busy().missions;
+    home.missions[0].id = "m-gone".into();
+    let mut queue = entered(&home);
+    press(&mut queue, &home, &[Code::Right; 4]);
+    home.missions.remove(0);
+    queue.changed(&home, &cx(WIDE));
+    assert!(!draw(&queue, &home, WIDE).contains("Open"));
+    assert_eq!(
+        press(&mut queue, &home, &[Code::Enter]),
+        Did::And(Then::Say(CHOOSE.into()))
+    );
+}
+
+// [queue.show-all] [screen.widths]
+#[test]
+fn the_whole_mission_result_fits_in_the_preview_or_show_all() {
+    use crate::layout::Region;
+
+    let checks: String = (1..=6)
+        .map(|n| format!("[Region {n}](https://example.org/checks/dns/{n}/report) verified. "))
+        .collect();
+    let finished = finished_mission(&format!("{checks}Monitoring stopped."));
+    for cols in [40, 60, 80, 122, 218, 219] {
+        let mut screen = at_the_queue((cols, 27), feed([finished.clone()]));
+        let region = if cols >= 219 {
+            Region::Side
+        } else {
+            assert!(on_screen(screen.frame()).contains("Show"));
+            assert_eq!(answered(&mut screen, pressed(Code::Enter), 3_000), NONE);
+            Region::Main
+        };
+        let frame = screen.frame();
+        let rows = frame.rows.iter().filter(|row| row.region == region);
+        let text: String = rows
+            .flat_map(|row| &row.spots)
+            .map(|s| says(&s.what))
+            .collect();
+        // A link can wrap in the middle of a word.
+        let all = finished.text.replace([' ', '\n'], "");
+        assert!(text.replace(' ', "").contains(&all), "{cols}: {text}");
+        for choice in ["Archive", "Keep paused"] {
+            assert!(place(frame, choice).is_some(), "{cols}: {text}");
+        }
+    }
+}
+
+#[test]
+fn mission_lifecycle_notices_render_and_answer_at_narrow_and_wide_sizes() {
+    let finished = finished_mission("DNS propagation verified.");
     let failed = Need {
         kind: NeedKind::Review,
         client: None,
@@ -3706,10 +4016,13 @@ fn mission_lifecycle_notices_render_and_answer_at_narrow_and_wide_sizes() {
             "n-fail",
             "Check release",
             "Mission failed\nEnded as failed after no answer before the deadline.",
-            reply(),
+            mission_choices(),
         )
     };
-    let home = home([finished, failed]);
+    let mut home = home([finished, failed]);
+    home.missions = sample::busy().missions;
+    home.missions[0].id = "m-done".into();
+    home.missions[1].id = "m-fail".into();
     for width in [PHONE, WIDE] {
         let mut queue = Queue::default();
         let view = Cx {
@@ -3722,10 +4035,15 @@ fn mission_lifecycle_notices_render_and_answer_at_narrow_and_wide_sizes() {
         assert!(rendered.contains("Mission finished"), "{width}: {rendered}");
         assert!(rendered.contains("[Archive]"), "{width}: {rendered}");
         assert!(rendered.contains("Keep paused"), "{width}: {rendered}");
-        assert!(rendered.contains("Open"), "{width}: {rendered}");
-        // Focus the failed notice next (in wide view it also peeks below the first item).
+        assert!(rendered.contains("Open mission"), "{width}: {rendered}");
         if width == WIDE {
             assert!(rendered.contains("✗ Check release"), "{width}: {rendered}");
+        } else {
+            // On a phone, Down reaches Open mission before the next notice.
+            assert_eq!(press_in(&mut queue, &home, &[Code::Down], &view), Did::Done);
+            let selected = drawn(queue.lines(&home, &view));
+            assert_eq!(queue.on, Some(Choice::Open), "{width}: {selected}");
+            assert!(selected.contains("[Open mission]"), "{width}: {selected}");
         }
         press_in(&mut queue, &home, &[Code::Down], &view);
         let second = drawn(queue.lines(&home, &view));
@@ -3867,7 +4185,15 @@ fn the_arrows_continue_where_a_tap_or_wheel_left_a_long_request() {
                 // Return to reading, then scroll independently of the keyboard.
                 assert_eq!(answered(&mut screen, pressed(Code::Up), 4_100), NONE);
                 assert_eq!(
-                    answered(&mut screen, Input::Wheel { col: 4, by: 100 }, 4_200),
+                    answered(
+                        &mut screen,
+                        Input::Wheel {
+                            col: 4,
+                            by: 100,
+                            row: 0
+                        },
+                        4_200
+                    ),
                     NONE
                 );
             }

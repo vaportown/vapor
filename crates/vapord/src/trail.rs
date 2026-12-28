@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Private, passive Trail observations. The daemon never copies transcript content.
 #[path = "trail_pricing.rs"]

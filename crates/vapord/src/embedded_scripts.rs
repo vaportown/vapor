@@ -1,7 +1,7 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
-//! Keep the scripts for Rex compressed until the first time Vapor needs them.
+//! Decompress each bundled script on first use.
 
 use std::io;
 use std::sync::OnceLock;
@@ -36,6 +36,7 @@ macro_rules! script {
     };
 }
 
+pub(crate) static AGY_LOGIN: Script = script!("agy_login.py");
 pub(crate) static LINK: Script = script!("rex_link.lua");
 pub(crate) static FOCUS: Script = script!("rex_focus.lua");
 
@@ -44,13 +45,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn packaged_scripts_match_the_files_rex_runs() {
+    fn packaged_scripts_match_their_sources() {
+        assert_eq!(AGY_LOGIN.text().unwrap(), include_str!("agy_login.py"));
+        assert!(AGY_LOGIN.data.len() < AGY_LOGIN.size);
         assert_eq!(LINK.text().unwrap(), include_str!("rex_link.lua"));
         assert_eq!(FOCUS.text().unwrap(), include_str!("rex_focus.lua"));
     }
 
     #[test]
-    fn a_truncated_or_wrong_size_script_never_reaches_rex() {
+    fn a_truncated_or_wrong_size_script_is_rejected() {
         for (data, size) in [(&LINK.data[..4], LINK.size), (LINK.data, LINK.size - 1)] {
             let script = Script {
                 data,

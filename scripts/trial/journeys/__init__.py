@@ -1,5 +1,5 @@
 # Copyright 2026 XTE Industries LLC
-# SPDX-License-Identifier: FSL-1.1-MIT
+# SPDX-License-Identifier: MIT
 
 """The journeys. Each is a function that gets a new `Home`. Every file in this folder is read, so a new one needs no list."""
 import importlib, pkgutil

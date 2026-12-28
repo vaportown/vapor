@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! [queue.first] Try once for a newly arrived request. The screen knows about
 //! drafts and its own input. Only the daemon can check the foreground chat.
@@ -132,6 +132,7 @@ impl Screen {
         self.idle.quiet_until = self.ms.saturating_add(60_000);
         self.side.pointed = None;
         self.scroll.follow();
+        self.set_fold(Which::Queue, false);
         self.move_to(Which::Queue);
         let cx = self.cx(Which::Queue);
         self.parts[Which::Queue as usize].go_to(id, &self.home, &cx);

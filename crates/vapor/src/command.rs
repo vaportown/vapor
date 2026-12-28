@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 use crate::client::{VaporClient, only_the_person, spawn_session_task};
 use crate::daemon::{
@@ -30,11 +30,13 @@ mod agent;
 mod connection_session;
 mod connections;
 mod harness_login;
+mod local;
 mod opencode;
-pub use opencode::SummaryRoute;
-pub(crate) use opencode::openrouter_models;
+pub use opencode::{SummaryRoute, opencode_data};
+pub(crate) use opencode::{launch as openrouter_launch, openrouter_models};
 mod settings;
 mod shepherd;
+mod subscription;
 mod to_daemon;
 mod usage;
 use crate::shared::{account_room, label, session_row, session_table_header, terminal_safe};
@@ -62,6 +64,7 @@ impl Drop for FileLock {
 enum Command {
     Agent(ProviderKind),
     AgentSetup,
+    Local(local::Action),
     OpenCode(opencode::Action),
     Connections(Vec<String>),
     ConnectionWrapper(String),
@@ -212,6 +215,7 @@ impl Command {
         match self {
             Self::Agent(_) => "agent",
             Self::AgentSetup => "agent setup",
+            Self::Local(_) => "local",
             Self::OpenCode(_) => "opencode",
             Self::Connections(_)
             | Self::ConnectionWrapper(_)
@@ -343,6 +347,7 @@ where
                 _ => Err("Choose the connection from the Vapor screen.".into()),
             }
         }
+        "local" => local::parse(iter.collect()).map(Command::Local),
         "opencode" => opencode::parse(iter.collect()).map(Command::OpenCode),
         "history" => Ok(Command::History(iter.collect())),
         "grid" => Ok(Command::Grid(iter.collect())),
@@ -448,7 +453,11 @@ where
 }
 
 fn client(provider: ProviderKind, extra_args: Vec<String>) -> Command {
-    let named = connection_session::named(&extra_args);
+    let named = connection_session::named(&extra_args)
+        || extra_args
+            .iter()
+            .take_while(|a| *a != "--")
+            .any(|a| a == "--subscription");
     if named && asks_for_help(&extra_args) {
         Command::Connections(vec!["--help".to_owned()])
     } else if !named && crate::rex::typed::asks_the_client(&extra_args) {
@@ -1029,6 +1038,13 @@ fn extract_task_flag(args: &mut Vec<String>) -> Result<Option<String>, String> {
     Ok(task_id)
 }
 
+// A running subscription already has a destination and an opening in
+// the handover pipe. Remove Vapor selectors before a later replacement.
+fn handed_options(args: &mut Vec<String>) {
+    let _ = connection_session::take_subscription(args);
+    let _ = extract_task_flag(args);
+}
+
 /// What `vapor <provider>` does without being asked, each of which can be switched off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Autopilot {
@@ -1178,6 +1194,7 @@ fn only_a_text(args: &[String], parsed: &Result<Command, String>) -> bool {
                 | Command::Layout(_)
                 | Command::Bug { .. }
                 | Command::AskClient { .. }
+                | Command::Local(local::Action::Help)
                 | Command::OpenCode(opencode::Action::Version))
         )
 }
@@ -1213,8 +1230,7 @@ pub async fn run_from_env() -> ExitCode {
                     provider,
                     mut extra_args,
                 }) => {
-                    // The opening in the pipe owns the task. Never pass its flag to the client.
-                    let _ = extract_task_flag(&mut extra_args);
+                    handed_options(&mut extra_args);
                     (provider, extra_args)
                 }
                 _ => (handed.client.provider, Vec::new()),
@@ -1236,6 +1252,7 @@ pub async fn run_from_env() -> ExitCode {
     if env::var_os(opencode::CHILD).is_some() || env::var_os(connection_session::CHILD).is_some() {
         let result = match parse_args(args) {
             Ok(cmd @ (Command::Guide | Command::Bug { .. } | Command::Help | Command::Version
+                | Command::Local(local::Action::Help)
                 | Command::OpenCode(opencode::Action::Help))) => run_command(cmd).await,
             _ if env::var_os(connection_session::CHILD).is_some() => Err("Connection tools have no Vapor session access. Run this command from a personal terminal.".into()),
             _ => Err("OpenCode tools have no Vapor session access. Run this command from a personal terminal.".into()),
@@ -1257,7 +1274,7 @@ pub async fn run_from_env() -> ExitCode {
         .as_ref()
         .map_or_else(|_| crate::telemetry::command_name(&args), Command::label);
     let telemetry = crate::telemetry::begin(label);
-    let cmd = match parsed {
+    let mut cmd = match parsed {
         Ok(c) => c,
         Err(err) => {
             eprintln!("error: {err}");
@@ -1274,16 +1291,28 @@ pub async fn run_from_env() -> ExitCode {
         && let Command::RunProvider {
             provider,
             extra_args,
-        } = &cmd
+        } = &mut cmd
         && let Some(result) = connection_session::by_hand(*provider, extra_args).await
     {
         return finish(telemetry, result);
     }
+    if cmd.session() == Some(Client::OpenCode)
+        && let Err(why) = vapor_providers::connections::allow_subscriptions()
+    {
+        return finish(telemetry, Err(why));
+    }
     if handed.is_none()
         && let Some(client) = cmd.session()
-        && let Some(opened) = crate::rex::typed::start(client, &args[1..]).await
     {
-        return finish(telemetry, opened.map(|()| 0));
+        // Use the client arguments after removing Vapor's one-time selection.
+        // In particular, --subscription takes no value before a native subcommand.
+        let tab_args = match &cmd {
+            Command::RunProvider { extra_args, .. } => extra_args.as_slice(),
+            _ => args.get(1..).unwrap_or_default(),
+        };
+        if let Some(opened) = crate::rex::typed::start(client, tab_args).await {
+            return finish(telemetry, opened.map(|()| 0));
+        }
     }
 
     if !telemetry.is_trail_wait_report()
@@ -1292,6 +1321,7 @@ pub async fn run_from_env() -> ExitCode {
             cmd,
             Command::Agent(_)
                 | Command::AgentSetup
+                | Command::Local(_)
                 | Command::OpenCode(_)
                 | Command::Connections(_)
                 | Command::Update(_)
@@ -1366,6 +1396,10 @@ fn exit_code(result: Result<i32, String>) -> ExitCode {
 
 /// Becomes the client, which answers without a login.
 fn ask_client(provider: ProviderKind, mut words: Vec<String>) -> Result<i32, String> {
+    // A prompt or a native option may itself include a help flag.
+    if words.len() != 1 {
+        vapor_providers::connections::allow_subscriptions()?;
+    }
     // It doesn't know Vapor's own flags.
     extract_task_flag(&mut words)?;
     extract_autopilot_flags(&mut words, |_| None)?;
@@ -1550,8 +1584,9 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
     match cmd {
         Command::AgentSetup => crate::home_link::setup_for_app().await.map(|()| 0),
         Command::Agent(provider) => agent::run(provider).await,
+        Command::Local(action) => local::run(action).await,
         Command::OpenCode(action) => opencode::run(action).await,
-        Command::Connections(args) => connections::run(args),
+        Command::Connections(args) => connections::run(args).await,
         Command::ConnectionWrapper(id) => connection_session::from_screen(&id).await,
         Command::History(args) => crate::history_cli::run(&args).await,
         Command::SessionApproval(args) => crate::session_approval::run(&args).await,
@@ -1603,6 +1638,9 @@ https://vapor.town/docs/grid#host
         Command::Event(args) => crate::event_cli::run(&args).await,
         Command::Notification(args) => crate::notification_cli::run(&args).await,
         Command::Shepherd(action) => shepherd::run(action).await,
+        Command::Presence(args) if args.first().is_some_and(|arg| arg == "network") => {
+            crate::presence_cli::network(&args[1..]).await
+        }
         Command::Presence(args) => Ok(crate::presence_cli::run("presence", &args)),
         Command::Attention(args) => Ok(crate::presence_cli::run("attention", &args)),
         Command::Ask(args) => crate::notification_cli::run_ask(&args).await,
@@ -2077,6 +2115,13 @@ https://vapor.town/docs/grid#host
             json,
         } => {
             use std::io::Read;
+            if !request
+                .receipt
+                .as_ref()
+                .is_some_and(|r| r.action == vapor_proto::dispatch::ReceiptAction::Check)
+            {
+                vapor_providers::connections::allow_subscriptions()?;
+            }
             if prompt_stdin {
                 const MAX_PROMPT_BYTES: usize = 1024 * 1024;
                 let mut bytes = Vec::new();
@@ -2108,6 +2153,7 @@ https://vapor.town/docs/grid#host
             host_id,
             prompt,
         } => {
+            vapor_providers::connections::allow_subscriptions()?;
             let client = VaporClient::from_env()?;
             let here = start_here(&cwd, &project, &host_id, &prompt);
             let req = DispatchRequest {
@@ -2268,6 +2314,11 @@ async fn run_session_command(
         SessionLaunch::Handed(handed) => Some(crate::host_tty::hold_handed(&handed.host)),
         _ => None,
     };
+    // A handover retains an active process. A named task checks after
+    // claiming its opening so only the winning pane reports a refusal.
+    if task_id.is_none() && !matches!(&launch, SessionLaunch::Handed(_)) {
+        vapor_providers::connections::allow_subscriptions()?;
+    }
     let _release = crate::update_cli::hold_release();
     let client = match &launch {
         SessionLaunch::Rex(_) => VaporClient::local_from_env()?,
@@ -2452,12 +2503,11 @@ async fn run_provider(
     } else if restore.is_none() && handover.is_none() {
         let shown = vapor_providers::model_cache::client(provider);
         config.first_login = crate::onboarding::logins::named_in_shell(&client, shown).await;
-        if provider == ProviderKind::Codex
-            && !reopens
+        if !reopens
             && config.first_login.is_none()
-            && crate::rex::typed::fresh_codex(&extra_args)
+            && crate::rex::typed::fresh_subscription(shown, &extra_args)
         {
-            config.started = settings::codex_start(&client).await;
+            config.started = subscription::start(&client, shown).await?;
         }
     }
     // The checkpoint has only what the last login made of the person's choice.
@@ -2496,9 +2546,9 @@ async fn run_provider(
             session_id: config.session_id.clone(),
             account_id: resume.account.clone(),
             rex_block: rex_env.block.clone(),
-            native_session_id: Some(resume.id.clone()),
+            native_session_id: None,
         };
-        to_daemon::register_resume(&client, id, &request).await?;
+        to_daemon::confirm_attachment(&client, id, request, &resume.id).await?;
         native_resume = true;
     }
     config.extra_args = extra_args;
@@ -2569,17 +2619,7 @@ async fn run_provider(
         ),
     );
     let limits = vapor_proto::session_approval::Limits {
-        permissions: match permission_limit {
-            crate::approvals::ApprovalMode::Auto => {
-                vapor_proto::session_approval::PermissionMode::Auto
-            }
-            crate::approvals::ApprovalMode::Review => {
-                vapor_proto::session_approval::PermissionMode::Review
-            }
-            crate::approvals::ApprovalMode::Off => {
-                vapor_proto::session_approval::PermissionMode::Off
-            }
-        },
+        permissions: permission_mode(permission_limit),
         launch_questions: config.auto_approve_folder,
         transient_retries: config.auto_continue,
     };
@@ -2742,6 +2782,8 @@ async fn run_provider(
     // machine watches its pid.
     let reset_client = client.clone();
     let reset_handle = handle.clone();
+    let network_client = client.clone();
+    let network_handle = handle.clone();
     let (open_client, open_handle) = (client.clone(), handle.clone());
     let this_host = host_id.clone();
     let probe_client = client.clone();
@@ -2840,6 +2882,14 @@ async fn run_provider(
             .with_handover(handover)
             .with_rex_recovery(recoverable, restore, continuation)
             .with_session_approval(approval_control)
+            .with_network_check(move || {
+                let client = network_client.clone();
+                let (tx, rx) = std::sync::mpsc::channel();
+                spawn_session_task(&network_handle, async move {
+                    let _ = tx.send(crate::presence_cli::codex(&client).await);
+                });
+                rx
+            })
             .with_report_callback(move |event, progress| {
                 // Before the first child starts, allow the host time to enroll
                 // this wrapper, including a report retry. During rotation only
@@ -2995,6 +3045,18 @@ fn has_open(task: &vapor_proto::TaskRecord, host: Option<&vapor_proto::HostId>, 
         && !matches!(task.state, Exited | Failed)
         && task.host_id.as_ref().is_none_or(|its| Some(its) == host)
         && task.pid.and_then(vapor_os::process::is_alive) == Some(true)
+}
+
+fn permission_mode(
+    mode: crate::approvals::ApprovalMode,
+) -> vapor_proto::session_approval::PermissionMode {
+    use crate::approvals::ApprovalMode;
+    use vapor_proto::session_approval::PermissionMode;
+    match mode {
+        ApprovalMode::Auto => PermissionMode::Auto,
+        ApprovalMode::Review => PermissionMode::Review,
+        ApprovalMode::Off => PermissionMode::Off,
+    }
 }
 
 fn check_project(task: &TaskRecord) -> Result<(), String> {
@@ -4019,6 +4081,43 @@ mod tests {
             vec!["login", "--here"],
         ] {
             assert!(parse_args(vec_s(&[vec!["opencode"], args].concat())).is_err());
+        }
+    }
+
+    #[test]
+    fn parses_local_subcommands_and_labels() {
+        for args in [
+            &["local"][..],
+            &["local", "status"],
+            &["local", "status", "--json"],
+            &["local", "--json"],
+            &["local", "setup"],
+            &["local", "setup", "--model", "qwen3.5:9b", "--yes"],
+            &["local", "models"],
+            &["local", "models", "--json"],
+            &["local", "pull", "muse-glimmer-1.5:30b"],
+            &["local", "use", "qwen3.5:9b", "--hints", "--summaries"],
+            &["local", "warm"],
+            &["local", "warm", "qwen3.5:4b"],
+            &["local", "off"],
+            &["local", "--help"],
+            &["local", "setup", "--help"],
+        ] {
+            let cmd = parse_args(vec_s(args)).unwrap_or_else(|err| panic!("{args:?}: {err}"));
+            assert!(matches!(cmd, Command::Local(_)), "{args:?}");
+            assert_eq!(cmd.label(), "local");
+            assert_eq!(cmd.session(), None);
+        }
+        assert_eq!(
+            parse_args(vec_s(&["local", "setup", "--help"])).unwrap(),
+            Command::Local(local::Action::Help)
+        );
+        for bad in [
+            &["local", "unknown"][..],
+            &["local", "pull", "deepseek:cloud"],
+            &["local", "use"],
+        ] {
+            assert!(parse_args(vec_s(bad)).is_err(), "{bad:?}");
         }
     }
 
@@ -5169,17 +5268,17 @@ mod tests {
         assert_eq!(row.display_name(), "work@example.test");
         assert_eq!(
             harness_notes(&row, 10),
-            "  (Pro Lite · label Work · same login as codex:home)"
+            "  (Pro 100 · label Work · same login as codex:home)"
         );
         row.label = "Work@example.test (local)".into();
         assert_eq!(
             harness_notes(&row, 10),
-            "  (Pro Lite · same login as codex:home)"
+            "  (Pro 100 · same login as codex:home)"
         );
         row.readiness = AccountReadiness::SignedOut;
         let note = harness_notes(&row, 10);
         assert!(note.contains("Leave active sessions running"));
-        assert!(!note.contains("Pro Lite") && !note.contains("codex:home"));
+        assert!(!note.contains("Pro 100") && !note.contains("codex:home"));
         assert_eq!(row.id.0, "codex:office");
     }
 
@@ -5429,6 +5528,9 @@ mod tests {
         assert!(guide.contains("`vapor work`") && guide.contains("vapor work show"));
         assert!(guide.contains("vapor ask \"<question>\""));
         assert!(guide.contains("vapor msg send"));
+        assert!(guide.contains("vapor --version"));
+        assert!(guide.contains("https://github.com/vaportown/vapor/blob/main/CHANGELOG.md"));
+        assert!(guide.contains("vapor bug --json"));
         assert!(!guide.contains("Forum") && !guide.contains("vapor files"));
         assert!(guide.contains("--no-primer"));
         assert!(!guide.contains('\u{2014}'), "no em dashes");

@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Keeps the last screen and the unsent prompt, so that the next start draws at once.
 
@@ -140,6 +140,7 @@ impl Saved {
             .unwrap_or(queue);
         has_words(&prompt["field"])
             || any(&prompt["unsent"])
+            || any(&prompt["openrouter_queue"])
             || written.as_object().is_some_and(|v| !v.is_empty())
             || queue["finished"]
                 .as_array()

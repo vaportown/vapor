@@ -6,6 +6,10 @@ You add a second Codex login. Should it use the first login’s `AGENTS.md`? Run
 vapor doctor
 ```
 
+These instructions cover subscription logins. To use an API key or cloud profile alongside them, [add a connection](connections.md). Each connection session gets its own client folder.
+
+Choose a [model for each client](settings.md#pick-a-default-model-for-each-client) in **New sessions**. Check `vapor connections here` before starting a client. If Codex has a [connection default](connections.md#remember-a-connection-for-one-client), use `vapor codex --subscription` for one session on a login. A folder rule or an administrator can require a connection and block subscription starts.
+
 A login you add normally shares the files of another login of the same client. The source folder is usually `~/.codex` or `~/.claude`. A login you used before setting up Vapor may have its own files. For example, you might see this for Claude Code.
 
 ```text
@@ -85,7 +89,7 @@ Your employer may pay for one login and have its own rules for it. Open that log
 
 At a limit, Vapor can claim a free reset for its sessions. Otherwise they wait for that login. Only that login reviews their requests and writes their summaries. If it has no room, the requests wait for you.
 
-Vapor starts a session there only if you ask for it, or if the client has no other login. Choose **New session** on the login's page, or name its folder in the terminal.
+Vapor starts a session there only if you ask for it, or if the client has no other login. Choose **New session** on the login's page, or name its folder in the terminal. This example needs an available login in a folder that allows subscriptions. If Claude Code has a connection default, add `--subscription` to the command.
 
 ```sh
 CLAUDE_CONFIG_DIR=~/.claude-work vapor claude

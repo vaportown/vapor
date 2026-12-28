@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! A manual rollback must reach the older daemon through config.toml.
 //! Keep the undo information separate from update.json, which it rewrites.
@@ -51,6 +51,7 @@ fn read(path: &Path) -> io::Result<String> {
 
 fn replace(path: &Path, original: &str, text: &str) -> io::Result<()> {
     parse(text)?;
+    let _lock = private_file::lock_config(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
     if read(path)? != original {
         return Err(io::Error::other("config.toml changed"));
     }
@@ -417,5 +418,23 @@ mod tests {
         assert_eq!(mode(&read(&path).unwrap()), Mode::Notify);
         start(&ctx, "0.8.0");
         assert_eq!(read(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn restoring_a_pause_keeps_personal_models_edited_while_paused() {
+        let root = temp("pause-with-models");
+        let ctx = context(&root, "0.8.0");
+        let path = ctx.config_dir.join("config.toml");
+        fs::create_dir_all(&ctx.config_dir).unwrap();
+        let original = "[defaults]\ncodex = 'astra'\n[update]\nmode = 'auto'\n";
+        fs::write(&path, original).unwrap();
+        let undo = ctx.pause_updates(&v("0.8.0"), &v("0.7.85")).unwrap();
+        let paused = read(&path).unwrap();
+        let changed = paused.replace("astra", "sol");
+        fs::write(&path, &changed).unwrap();
+        assert!(replace(&path, &paused, original).is_err());
+        assert_eq!(read(&path).unwrap(), changed);
+        ctx.cancel_pause(undo).unwrap();
+        assert_eq!(read(&path).unwrap(), original.replace("astra", "sol"));
     }
 }

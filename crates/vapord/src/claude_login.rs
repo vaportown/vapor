@@ -516,6 +516,7 @@ impl DaemonState {
         bin: String,
         browser: BrowserFactory,
     ) -> io::Result<RenewSignInResponse> {
+        self.subscription_access()?;
         let Some(account) = self.account(id).await else {
             return Ok(refused(id, "No harness has this id."));
         };

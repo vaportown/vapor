@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Personal OpenRouter OAuth connection. Its random incarnation and bearer
 //! are replaced as a single credential. No plaintext file fallback.

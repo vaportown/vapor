@@ -9,7 +9,11 @@ vapor sessions
 
 Use `vapor search "installer rollback" --project demo` to narrow the JSON results to one project.
 
-Run `vapor` in Rex to open the screen. Press Ctrl+F to search, or `/` while a session has the highlight. Tab cycles through all, working, done, and closed sessions, skipping empty lists. With an empty search, press Shift+Tab to switch between Rex order and the latest updates first.
+Run `vapor` in Rex. Sessions that need you come first, followed by done and working sessions. Within each status, projects appear alphabetically. The earliest session in each project comes first, so new output leaves the order alone.
+
+Vapor uses a leading `[project]` tag, then the repository name, then the launch folder to group sessions. A badge inferred from other words in the title doesn't move the row. You can arrange tabs in Rex. When a session asks for input, it moves up in Vapor and keeps its place in Rex.
+
+Press Ctrl+F to search, or `/` while a session has the highlight. Search puts the best match first. Press Esc to clear the search.
 
 At an empty prompt, press Up to bring back a prompt that you sent from this screen. Up again goes further back, and Down returns to newer ones and to the empty prompt. Enter starts it with the model in the heading.
 
@@ -19,7 +23,7 @@ Type a reply and press Enter. At an idle prompt, the agent receives it on its ne
 
 Use one line of up to 500 UTF-8 bytes. Press Ctrl+R to open the pane in Rex for longer messages, commands, or text containing `@`. If delivery is uncertain, choose **Check** to look up the same message before writing another one.
 
-If a closed session has no saved conversation, press Tab until the list shows the closed sessions, select it, and press Enter to put its request back in the prompt. Check the request, client, and folder before pressing Enter again to start it. `vapor sessions resume <id>` requires a saved conversation.
+Select the closed sessions row at the end of the list to browse past sessions. Press Ctrl+F to open the full list if the row is out of view. If a session has no saved conversation, select it and press Enter to put its request back in the prompt. Check the request, client, and folder before pressing Enter again to start it. `vapor sessions resume <id>` requires a saved conversation.
 
 Vapor shortens your first request on this machine while the client works. The client can supply a title too. With **Summarize sessions** on, the first available chapter title replaces that draft. Follow-ups update the summary and keep the session title until a new chapter starts. A name you give the pane in Rex stays.
 

@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Decide what to report while input is locked. Only the core can commit the switch.
 use super::{Duration, ProviderKind, RotationInput};

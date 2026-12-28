@@ -1,5 +1,5 @@
 -- Copyright 2026 XTE Industries LLC
--- SPDX-License-Identifier: FSL-1.1-MIT
+-- SPDX-License-Identifier: MIT
 
 -- Run from the repository root with lua scripts/test-rex-link.lua.
 -- Exercise the shipped script with an in-memory Rex and no server.
@@ -335,6 +335,32 @@ local function titles(server)
   for _, s in ipairs(server.sessions) do rows[#rows + 1] = s.session_id .. ":" .. s.label end
   return table.concat(rows, ", ")
 end
+-- [sessions.rex-untouched] A late request to sort the tabs leaves them in place.
+do
+  local name = "◎ Sessions"
+  local server = start({}, ours(), { group("s", name) })
+  local function window(tab, ...)
+    local blocks = {}
+    for _, block in ipairs({...}) do blocks[#blocks + 1] = { block_id = block } end
+    return { window_id = tab, layers = { { blocks = blocks } } }
+  end
+  local view = { session_id = "s", label = name, active_window_id = "b", windows = {
+    window("a", "one"), window("x", "user"), window("b", "two"),
+    window("y", "three", "four"), window("c", "five"),
+  } }
+  server.views = { s = view }
+  server.moved("s")
+  server.pass()
+  local snapshot = server.said[#server.said].layout
+  local before = encode(view)
+  local answer = server.ask({run = "tabs", group = "s", slots = {5, 0, 2}, report = snapshot.report})
+  assert(not server.did("session.move_window"), "a request in one session displaced the active tab")
+  assert(answer.no and encode(view) == before and not server.did("session.focus_block"))
+  assert(server.ask({ run = "focus", group = "s", block = "two" }).done)
+  assert(server.did("session.focus_block") and not server.did("session.move_window"))
+  server.stop()
+end
+
 local old = start({}, ours(), {
   group("a", "vapor"), group("v", "Vapor"), group("m", "Missions"), group("b", "Sessions"), group("s", "Sessions"),
 })

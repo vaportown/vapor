@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! What the client says on its terminal about its work, and no record has: how much runs beside
 //! the turn, and in Codex the command that runs right now.

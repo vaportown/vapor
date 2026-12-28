@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! The adapter for Antigravity (`agy`): its model catalog, the quotas from
 //! `agy usage --json`, and how a session starts and is handed over.

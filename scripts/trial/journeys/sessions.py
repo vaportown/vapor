@@ -1,7 +1,7 @@
 # Copyright 2026 XTE Industries LLC
-# SPDX-License-Identifier: FSL-1.1-MIT
+# SPDX-License-Identifier: MIT
 
-"""The list of sessions: its counts, filters, and search, what it leaves alone in Rex, and the chapters."""
+"""The list of sessions: its counts, order, search, Rex tabs, and chapters."""
 import json, sqlite3, time
 
 from home import Miss, choice, comes, until
@@ -10,39 +10,61 @@ from journeys import journey
 
 @journey("sessions.count", "sessions.search", "sessions.rex-untouched", "sessions.open", limit=200)
 def in_the_list(home):
-    """Two sessions are done and one works, beside a group of the person's own."""
+    """Open the middle tab and keep its place while a different session asks for permission."""
     home.login("claude")
     home.login("codex")
+    home.approvals("off")
+    # Keep the whole session list in one column, including while searching.
+    home.window = (74, 60)
     home.begin()
     home.plan(**{"Sort the photos": [["work", 900]]})
     me = home.screen()
+    home.wait_for_logins(2)
     home.app.open("groceries", ["sh"], home.root / "work", group="Notes")
 
     def own():
         return [(name, [tab for _, tab, _ in tabs]) for _, name, tabs in home.app.tree() if name in ("Mine", "Notes")]
     before = own()
-    for prompt, model in (("Sort the photos", "opus"), ("Name the page", "sol"), ("Rotate the keys", "sonnet")):
-        home.start_session(prompt, model)
+    for prompt, model, folder in (("Name the page", "sol", "atlas"), ("Rotate the keys", "sonnet", "oak"),
+                                  ("Sort the photos", "opus", "zoo")):
+        home.start_session(prompt, model, folder=folder)
     me.sees("1 working", "2 done")
-    home.check("4 " not in me.text().split("1 working")[1][:12], "it counts a pane that holds no agent")
     me.key("ctrl+f")
-    me.sees("Sort the photos", "Name the page", "Rotate the keys")
+    titles = ["Name the page", "Rotate the keys", "Sort the photos"]
+
+    def tabs():
+        return [title for _, name, group in home.app.tree() if name == "◎ Sessions"
+                for _, title, _ in group]
+
+    def shown():
+        # A permission card above the list repeats the session title.
+        rows = iter(me.rows())
+        next((row for row in rows if "SESSIONS" in row[:52]), None)
+        return [title for line in rows for title in titles if title in line[:52]]
+
+    def ordered(expected):
+        until(lambda: shown() == expected and tabs() == titles,
+              lambda: f"Vapor shows {shown()}, expected {expected}. Rex shows {tabs()}, expected {titles}")
+
+    ordered(titles)
     me.picture("all")
-    me.key("tab")
-    me.misses("Name the page", "Rotate the keys")
-    me.sees("Sort the photos")
-    me.picture("working")
-    me.key("tab")
-    me.sees("Name the page", "Rotate the keys")
-    me.misses("Sort the photos")
-    me.picture("done")
-    me.key("tab")  # Nothing is closed, so all of them come next.
-    me.sees("Sort the photos", "Name the page", "Rotate the keys")
+    me.key("tab", "shift+tab")
+    home.check(shown() == titles, "Tab or Shift+Tab changed the session list")
+    me.key("ctrl+f")
     me.type("keys")
-    me.misses("Name the page", "Sort the photos")
+    until(lambda: shown() == ["Rotate the keys"], lambda: f"Search shows {shown()}")
+    home.check(tabs() == titles, "Search moved the tabs in Rex")
     me.picture("found")
-    me.key("enter")
+    me.key("enter", "ctrl+r")
     home.front("Rotate the keys", "Done.")
+    active = home.app.front_tab()
+    home.tell("Sort the photos", "steps", steps=[["run", "ls photos", "List the photos"]])
+    until(lambda: home.client("Sort the photos")["state"] == "menu", "The client didn't ask")
+    home.check(home.app.front_tab() == active, "The request took focus from the session")
+    me.key("esc", "esc")
+    me.sees("1 needs you", "2 done")
+    ordered(["Sort the photos", "Name the page", "Rotate the keys"])
+    me.picture("needs-you")
     home.check(own() == before, f"the person's own groups were {before} and are {own()}")
     home.check(len(home.app.tree()) <= 5, f"Vapor made more than three groups: {[name for _, name, _ in home.app.tree()]}")
 

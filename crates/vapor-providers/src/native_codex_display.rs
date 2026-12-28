@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Ephemeral identity for the local account list. Credential files are only stat'ed.
 use std::path::{Path, PathBuf};
@@ -87,6 +87,20 @@ impl NativeCodexDisplay {
 
     pub fn id(&self) -> &AccountId {
         &self.id
+    }
+
+    /// A quota probe can see a new tier before the next profile comparison.
+    /// Keep the original expiry, profile stamp, and seat comparison.
+    pub fn observe_plan(
+        &mut self,
+        row: &AccountRecord,
+        email: &str,
+        plan: Option<String>,
+        at: u64,
+    ) {
+        if self.current(row, at, 900) && self.email.eq_ignore_ascii_case(email) {
+            self.plan = plan;
+        }
     }
 
     /// A single profile needs a new comparison when a peer appears. A missing

@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Shared daemon state, atomic JSON persistence, lease reaper, and reset-hook dispatch.
 
@@ -236,6 +236,7 @@ struct RuntimeNotes {
     local_logins: RwLock<crate::signins::Logins>,
     /// Each local Claude harness's sign-in expiry, and its renewals.
     claude_logins: crate::claude_login::LoginNotes,
+    network: crate::presence::Network,
     resets: crate::resets::Notes,
     trouble: crate::probe::Trouble,
     usage_payers: crate::probe::Payers,
@@ -248,6 +249,8 @@ struct RuntimeNotes {
     mission_wake: tokio::sync::Notify,
     used: crate::home::used::Board,
     database: StdMutex<Option<VaporStore>>,
+    #[cfg(test)]
+    connections_only: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     skip_auto_name: std::sync::atomic::AtomicBool,
     #[cfg(test)]
@@ -299,6 +302,7 @@ impl Default for RuntimeNotes {
             native_login: RwLock::default(),
             local_logins: RwLock::default(),
             claude_logins: crate::claude_login::LoginNotes::default(),
+            network: crate::presence::Network::default(),
             resets: crate::resets::Notes::default(),
             trouble: crate::probe::Trouble::default(),
             usage_payers: crate::probe::Payers::default(),
@@ -317,6 +321,8 @@ impl Default for RuntimeNotes {
             missions: crate::missions::Memory::default(),
             mission_wake: tokio::sync::Notify::new(),
             used: crate::home::used::Board::default(),
+            #[cfg(test)]
+            connections_only: false.into(),
             #[cfg(test)]
             skip_auto_name: false.into(),
             #[cfg(test)]
@@ -651,6 +657,7 @@ impl DaemonState {
                     usage.keep_same_client(saved_same_client(path));
                     local_leases.restore(&snapshot, &host_id);
                     usage_payers.restore(&snapshot);
+                    usage.plans.restore(&snapshot);
                     if let Some(raw) = snapshot.metadata.get("lease_token_watermark") {
                         let watermark = raw.parse::<u64>().map_err(|_| invalid_pool(path))?;
                         ledger.restore_token_watermark(watermark);
@@ -812,6 +819,50 @@ impl DaemonState {
         }
     }
 
+    /// Recheck the machine policy for each new subscription action. No per-user
+    /// default can turn a lease or a background job into a connection launch.
+    pub(crate) fn allow_subscriptions(&self) -> Result<(), String> {
+        #[cfg(test)]
+        if self.inner.runtime.connections_only.load(Ordering::Relaxed) {
+            return Err("This computer requires a connection.".into());
+        }
+        vapor_providers::connections::allow_subscriptions()
+    }
+
+    pub(crate) fn subscription_access(&self) -> io::Result<()> {
+        self.allow_subscriptions()
+            .map_err(|why| io::Error::new(io::ErrorKind::PermissionDenied, why))
+    }
+
+    /// On the screen and in a folder, consult the same catalog as the client.
+    pub(crate) fn connection_catalog(
+        &self,
+    ) -> Result<Option<vapor_providers::connections::Catalog>, String> {
+        let Some(home) = self.clients_home() else {
+            self.allow_subscriptions()?;
+            return Ok(None);
+        };
+        let catalog = vapor_providers::connections::read(&home)?;
+        #[cfg(test)]
+        let catalog = {
+            let mut catalog = catalog;
+            if self.inner.runtime.connections_only.load(Ordering::Relaxed) {
+                catalog.policy.managed = true;
+                catalog.policy.connections_only = true;
+            }
+            catalog
+        };
+        Ok(Some(catalog))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn connections_only_for_test(&self, on: bool) {
+        self.inner
+            .runtime
+            .connections_only
+            .store(on, Ordering::Relaxed);
+    }
+
     /// Current Unix timestamp in seconds.
     pub fn now_secs() -> u64 {
         SystemTime::now()
@@ -915,6 +966,10 @@ impl DaemonState {
     /// Each local Claude harness's sign-in expiry, and its renewals.
     pub(crate) fn claude_logins(&self) -> &crate::claude_login::LoginNotes {
         &self.inner.runtime.claude_logins
+    }
+
+    pub(crate) fn network(&self) -> &crate::presence::Network {
+        &self.inner.runtime.network
     }
 
     pub(crate) fn resets(&self) -> &crate::resets::Notes {
@@ -2388,6 +2443,7 @@ impl DaemonState {
         relabel: bool,
     ) -> io::Result<(AccountRecord, bool)> {
         use vapor_providers::onboarding::Addition;
+        self.subscription_access()?;
         // Full account edits may contain a stale view; only the scoped facet endpoint owns
         // general facets, while daemon-validated exclusive-slot metadata stays on the record.
         let slot_meta = vapor_proto::ExclusiveSlotMeta::from_record(&account);
@@ -2508,6 +2564,7 @@ impl DaemonState {
         &self,
         home_dir: &Path,
     ) -> io::Result<ImportAccountsResponse> {
+        self.subscription_access()?;
         let (response, changed) = self
             .reconcile_local_accounts(home_dir, vapor_providers::onboarding::Reconcile::Import)
             .await?;
@@ -3260,6 +3317,7 @@ impl DaemonState {
     /// `Ok(false)` when the wait ended first.
     pub async fn probe_local_usage_shared(&self, wait: Duration) -> io::Result<bool> {
         use crate::shared_pass::Joined;
+        self.subscription_access()?;
         let state = self.clone();
         let pass = move || {
             let state = state.clone();
@@ -3380,6 +3438,7 @@ impl DaemonState {
         codex_bin: &str,
         rotation: Option<&rotation_probe::Candidates>,
     ) -> io::Result<PoolSnapshot> {
+        self.subscription_access()?;
         self.expire_limits().await?;
         let now = Self::now_secs();
         let (mut accounts, mut revisions, generation) = {
@@ -3433,6 +3492,7 @@ impl DaemonState {
                 collect_identity: true,
                 rotation,
                 payers: Some(self.usage_payers()),
+                plans: Some(&self.usage_notes().plans),
             },
         );
         // The meter and status run separately. If the sign-in changes between
@@ -3459,6 +3519,7 @@ impl DaemonState {
             .or(nameless);
         let (mut updated, logins) = (pass.observations, pass.logins);
         let mut native_codex = Vec::new();
+        let mut codex_plans = BTreeMap::new();
         let mut bindings = HashMap::new();
         let mut changed = BTreeSet::new();
         let mut local_logins = BTreeMap::new();
@@ -3503,6 +3564,8 @@ impl DaemonState {
                 for crate::probe::Observation {
                     account,
                     identity,
+                    subscription,
+                    codex_plan,
                     native,
                     renewed,
                     login,
@@ -3631,7 +3694,27 @@ impl DaemonState {
                         // A cached reading can predate the stored one, so a fall in use
                         // between them is no reset. Time a reset by this probe: a
                         // reading can carry an older clock forward.
-                        if native_reading {
+                        let subscription = if native_agy
+                            && identity.as_ref().is_none_or(|seat| seat.plan.is_none())
+                        {
+                            check
+                                .as_ref()
+                                .filter(|c| c.owner.as_ref() == Some(&account.id))
+                                .and_then(|c| c.reading.subscription())
+                                .or(subscription)
+                        } else {
+                            subscription
+                        };
+                        let changed_plan = self.usage_notes().plans.observe(
+                            &account.id,
+                            account.provider,
+                            &usage,
+                            subscription,
+                        );
+                        if let Some(plan) = codex_plan {
+                            codex_plans.insert(account.id.clone(), plan);
+                        }
+                        if native_reading && !changed_plan {
                             quota_marks.extend(vapor_core::quota_history::detect_resets(
                                 &account.id,
                                 account.provider,
@@ -3716,6 +3799,20 @@ impl DaemonState {
                 self.record_outside_sign_in(&from, &to);
             }
             for (stored, identity, fresh, revision, summary_windows) in stored_accounts {
+                if let Some((email, plan)) = codex_plans.remove(&stored.id)
+                    && let Some(meter) = &stored.usage
+                    && self.meter_current(&stored.id, revision, meter).await
+                    && let Some(display) = self
+                        .inner
+                        .runtime
+                        .native_codex_displays
+                        .write()
+                        .await
+                        .iter_mut()
+                        .find(|d| d.id() == &stored.id)
+                {
+                    display.observe_plan(&stored, &email, plan, now);
+                }
                 if rotation.is_some() {
                     changed.insert(stored.id.clone());
                 }
@@ -3791,6 +3888,9 @@ impl DaemonState {
             current.extend(bindings);
             drop(current);
             return Ok(self.snapshot().await);
+        }
+        if let Some(path) = &trail {
+            self.usage_notes().plans.refresh(self, path, &bindings, now);
         }
         *self.inner.runtime.trail_bindings.write().await = bindings;
         self.auto_claim_resets(&native_codex, codex_bin).await;
@@ -3960,6 +4060,7 @@ impl DaemonState {
         // A competing writer defers this attempt. Never hold these locks
         // during Trail, native status, an input poll, or the model call.
         let commit = move || {
+            state.allow_subscriptions().ok()?;
             let ledger = state.inner.ledger.try_read().ok()?;
             let bindings = state.inner.runtime.trail_bindings.try_read().ok()?;
             state.with_helper_capacity(&ledger, &bindings, (&id, Some(token)), None, |latest| {
@@ -4108,6 +4209,7 @@ impl DaemonState {
         codex_bin: &str,
         requester: vapor_providers::codex_rpc::ClaimRequester,
     ) -> io::Result<ClaimResetResponse> {
+        self.subscription_access()?;
         // A session at a limit asks directly, without going through the probe.
         if requester == vapor_providers::codex_rpc::ClaimRequester::Unattended
             && !self.claims_resets()
@@ -4322,6 +4424,7 @@ impl DaemonState {
         account_id: &AccountId,
         requester: vapor_providers::codex_rpc::ClaimRequester,
     ) -> io::Result<ClaimResetResponse> {
+        self.subscription_access()?;
         let (account, revision) = {
             let ledger = self.inner.ledger.read().await;
             (
@@ -4437,6 +4540,7 @@ impl DaemonState {
         at_limit: bool,
         at_work: Option<u32>,
     ) -> io::Result<Option<Lease>> {
+        self.subscription_access()?;
         if local {
             let mut asks = req.clone();
             asks.allow_cross_provider &= !self.usage_notes().same_client();
@@ -4449,6 +4553,9 @@ impl DaemonState {
         let (lease, lifted) = {
             let mut ledger = self.inner.ledger.write().await;
             let now = Self::now_secs();
+            // The policy can change during the probe or while waiting for the pool.
+            // Renewal and release of a running session have their own paths.
+            self.subscription_access()?;
             // A live lease identifies a move even for wrappers predating the
             // setting. Initial placement can also have exclusions.
             if !switching
@@ -4552,7 +4659,10 @@ impl DaemonState {
             let mut ledger = self.inner.ledger.write().await;
             // A switch ahead of us can already have seen this lease expire.
             let now = clock();
-            let reserve = crate::home::usage::reserve(self, ledger.accounts(), now);
+            // A mission cannot spend its reserve while subscriptions are
+            // disabled. Don't send a running session looking for another login.
+            let reserve = crate::home::usage::reserve(self, ledger.accounts(), now)
+                .filter(|_| self.allow_subscriptions().is_ok());
             let renewal = ledger.renew_or_leave(token, now, ttl_secs, reserve.as_deref());
             if renewal != Renewal::Lost
                 && let Some(lease) = ledger.get_lease(token)
@@ -5009,6 +5119,7 @@ impl DaemonState {
         let mut snapshot = ledger.snapshot(Self::now_secs());
         self.local_leases().save(&mut snapshot, self.host_id())?;
         self.usage_payers().save(&mut snapshot);
+        self.usage_notes().plans.save(&mut snapshot);
         self.as_saved(&mut snapshot.accounts);
         let mut policy = self.inner.policy.clone();
         policy.allow_cross_provider &= !self.usage_notes().same_client();
@@ -5370,6 +5481,67 @@ mod tests {
                     .contains_key("mission_reserve")
             );
         }
+    }
+
+    // [prompt.start] [sessions.reopen]
+    #[tokio::test]
+    async fn connections_only_refuses_new_grants_but_keeps_a_running_subscription() {
+        let dir = tempfile::tempdir().unwrap();
+        let state =
+            DaemonState::new(Default::default(), None, None).with_home_dir(dir.path().to_owned());
+        metered_account(&state, "codex:a", DaemonState::now_secs()).await;
+        let mut req = AcquireLeaseRequest {
+            session_id: vapor_proto::SessionId("active".into()),
+            host_id: state.host_id().clone(),
+            provider: ProviderKind::Codex,
+            tier: vapor_proto::ModelTier::Standard,
+            exclude_accounts: vec![],
+            allow_model_fallback: false,
+            allow_cross_provider: false,
+            has_queued_images: false,
+            ttl_secs: 60,
+        };
+        let active = state.acquire_lease(req.clone()).await.unwrap().unwrap();
+        state.connections_only_for_test(true);
+        let login = state.account(&active.account_id).await.unwrap();
+        assert!(state.upsert_account(login).await.is_err());
+        assert!(state.import_local_accounts().await.is_err());
+        assert!(state.probe_local_usage().await.is_err());
+        assert!(
+            state
+                .renew_claude_sign_in(&active.account_id)
+                .await
+                .is_err()
+        );
+        assert!(
+            state
+                .switch_exclusive_slot(&active.account_id, true)
+                .await
+                .is_err()
+        );
+        assert!(
+            state
+                .claim_reset(
+                    &active.account_id,
+                    vapor_providers::codex_rpc::ClaimRequester::Person
+                )
+                .await
+                .is_err()
+        );
+        req.session_id = vapor_proto::SessionId("new".into());
+        for result in [
+            state.acquire_lease(req.clone()).await,
+            state.acquire_at_limit(req.clone(), true).await,
+            state.acquire_from(req, true, true).await,
+        ] {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        }
+        assert_ne!(
+            state.renew_lease(active.token, 60).await.unwrap(),
+            Renewal::Lost
+        );
+        assert!(state.release_lease(active.token).await.unwrap());
+        state.ledger().read().await.verify_invariants().unwrap();
     }
 
     #[tokio::test]

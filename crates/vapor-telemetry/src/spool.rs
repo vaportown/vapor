@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! The local queue events wait in until vapord sends them: one JSON event per line in
 //! `<state>/telemetry/spool.jsonl`, capped at [`MAX_SPOOL_BYTES`]. A full spool drops new

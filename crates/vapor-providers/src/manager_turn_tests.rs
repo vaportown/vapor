@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! No test here runs a real client. A shell prints what the client would print.
 
@@ -347,6 +347,35 @@ fn the_manager_sees_the_retry_clock_and_owns_continuation() {
         "without an answer",
     ] {
         assert!(prompt.contains(words), "missing {words}");
+    }
+}
+
+// [missions.recover] A problem wakes the manager. Even an urgent report can need
+// a worker's investigation before there is a decision for the person.
+#[test]
+fn the_manager_routes_reviews_to_workers_before_asking_the_person() {
+    let mut bench = Bench::new();
+    bench.log[2].kind = EntryKind::Problem;
+    bench.log[2].text = "The parser may lose data. Ask the person to find a reviewer.".into();
+    for model in [Family::Astra, Family::Opus] {
+        bench.manager.turn.as_mut().unwrap().model = model;
+        let prompt = bench.prompt();
+        let (rules, files) = prompt.split_once("===== brief.md =====").unwrap();
+        assert!(files.contains("NEW 3, T999903, w1, problem:"));
+        assert!(files.contains(&bench.log[2].text));
+        let assignment = rules
+            .lines()
+            .find(|l| l.contains("`start` or `tell`"))
+            .unwrap();
+        assert!(assignment.contains("investigations and reviews"));
+        assert!(assignment.contains("hold that item"));
+        assert!(assignment.contains("Never ask the person to arrange"));
+        assert!(assignment.contains("continue all independent work"));
+        let escalation = rules.lines().find(|l| l.contains("Reserve `ask`")).unwrap();
+        assert!(escalation.contains("only the person can"));
+        assert!(escalation.contains("sign-in"));
+        assert!(escalation.contains("new authority"));
+        assert!(!rules.contains("Ask only if delay would cause harm or"));
     }
 }
 
@@ -823,6 +852,27 @@ fn the_prompt_the_shape_and_the_types_agree() {
     bench.mission.models.clear();
     bench.models.clear();
     assert_eq!(models(&bench), json!(["opus", "astra", "neon"]));
+}
+
+// [missions.any-client] An old list cannot authorize a replacement.
+#[test]
+fn deepseek_flash_alone_leaves_the_manager_without_a_start_action() {
+    let mut bench = Bench::new();
+    bench.mission.models = vec![Family::DeepSeek];
+    let shape: Value = serde_json::from_str(&bench.with(|facts| facts.shape())).unwrap();
+    let actions = shape["properties"]["actions"]["items"]["anyOf"]
+        .as_array()
+        .unwrap();
+    let allows = |name: &str| {
+        actions
+            .iter()
+            .any(|a| a["properties"]["do"]["enum"][0] == name)
+    };
+    assert!(!allows("start"));
+    assert!(allows("ask"));
+    let prompt = bench.prompt();
+    assert!(!prompt.contains(r#""do": "start""#));
+    assert!(prompt.contains("change the model list"));
 }
 
 /// Codex refuses a shape in which a property is optional or something else is allowed.
@@ -1323,4 +1373,64 @@ fn only_this_missions_oldest_unfinished_requests_reach_the_manager() {
     assert!(prompt.contains("1 more. Ask a worker") && prompt.contains("Check the lost reply"));
     assert!(!prompt.contains("hunter2"));
     assert!(!prompt.contains("Upload 1") && !prompt.contains("Upload 6"));
+}
+
+// [missions.reads-only] The manager refers to a configured source without
+// seeing its command, URL, cursor, or credentials. It cannot send a signal.
+#[test]
+fn watches_are_scoped_and_only_the_observer_can_report_a_signal() {
+    let mut bench = Bench::new();
+    bench.manager.plan.watches = Some(Box::new(
+        serde_json::from_value(json!({
+            "sources":{"tests":{"kind":"file","target":"internal-watch-path"}},
+            "maintain":true,
+        }))
+        .unwrap(),
+    ));
+    let prompt = bench.prompt();
+    assert!(prompt.contains("tests") && prompt.contains("Maintain"));
+    assert!(!prompt.contains("internal-watch-path"));
+    let schema = bench.with(|facts| facts.shape());
+    for kind in ["watch", "wait", "cancel", "track"] {
+        assert!(schema.contains(&format!("[\"{kind}\"]")));
+    }
+    assert!(!schema.contains("\"signal\""));
+    let response = |action: Value| {
+        answer(
+            &json!({
+                "status":"Watch tests.", "next_check":"2026-12-28T09:00:00Z","done":false,
+                "actions":[action]
+            })
+            .to_string(),
+        )
+    };
+    assert!(response(json!({"do":"signal","name":"tests","key":"a"})).is_err());
+    assert!(response(json!({"do":"wait","rule":{"key":"poll","after_secs":300}})).is_ok());
+    assert!(
+        response(json!({"do":"watch","rule":{"key":"poll","url":"https://example.test"}})).is_err()
+    );
+}
+
+// [missions.turn] The manager receives the new scope's evidence, including
+// when the old result had been read and a newer one was pending at the edit.
+#[test]
+fn a_reused_watch_key_excludes_earlier_results_from_the_prompt_and_log_file() {
+    let mut bench = Bench::new();
+    bench.manager.watches.ignore_through = 3;
+    for entry in &mut bench.log[1..] {
+        entry.author = Author::Vapor;
+        entry.kind = EntryKind::Message;
+        entry.text = "Watch check matched. Obsolete delivery.".into();
+    }
+    let mut fresh = bench.log[2].clone();
+    fresh.seq = 4;
+    fresh.text = "Watch check matched. Current delivery.".into();
+    bench.log.push(fresh);
+    let dir = test_dir();
+    let prompt = bench.with(|facts| facts.write(&dir).unwrap());
+    let log = std::fs::read_to_string(dir.join("log.md")).unwrap();
+    for text in [prompt, log] {
+        assert!(!text.contains("Obsolete delivery"));
+        assert!(text.contains("Current delivery"));
+    }
 }

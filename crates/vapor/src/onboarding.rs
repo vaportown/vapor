@@ -1,9 +1,10 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! What the first run needs to know and do on the person's own computer.
 pub(crate) mod computer;
 pub(crate) mod logins;
+pub(crate) mod ollama;
 #[cfg(test)]
 pub(crate) mod stand_in;
 

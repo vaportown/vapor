@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! A single named upgrade operation. A runner asks to start by signing
 //! the immutable order. Its receipt covers that same order and the result.

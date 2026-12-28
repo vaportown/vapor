@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! What is left of every login, in the order in which Vapor uses them.
 //!
@@ -16,11 +16,13 @@
 mod head;
 mod rows;
 
+use crate::controls::{ChoiceRows, pill_rows};
 use crate::curve;
+use crate::defaults;
 use crate::fit::{self, Token};
-use crate::forecast::{self, Lasts, about, until, when};
+use crate::forecast::{self, Lasts, until, when};
 use crate::layout::is_blank;
-use crate::picker::Hit;
+use crate::picker::{self, Hit};
 use crate::run::Event;
 use crate::settings::{self, Chosen, Item, List};
 use crate::tiles;
@@ -32,11 +34,18 @@ use std::sync::{Arc, OnceLock, mpsc::Sender};
 use vapor_core::usage_outlook::{LATE, series};
 use vapor_proto::home::{
     Change, Changed, Client, Curve, FIVE_HOURS, Files, Home, HomeReply, HomeRequest, Login,
-    LoginAct, LoginState, Outlook, Refusal, Secs, Session, SessionState, Window,
+    LoginAct, LoginState, Outlook, Refusal, Secs, Session, SessionState, TokenRate, Trend, Window,
 };
 use vapor_proto::pool_governor::LimitException;
 use vapor_proto::settings::Settings;
 use vapor_proto::{BasisPoints, HarnessQuotaHistory, QuotaMarkKind, QuotaWindowName};
+
+pub(crate) const COMPACT: &str = "compact-usage";
+/// Cells for a trend, a five-cell value, and the unit.
+const RATE_WIDTH: u16 = 16;
+/// Minimum width for the chart and its labels beside rates.
+const CHART: u16 = 12;
+const INTERVALS: [&str; 3] = ["hr", "day", "wk"];
 
 /// From this width on, the curve of all logins stands beside their rows. These keep this many
 /// cells then, with a few empty ones after them.
@@ -72,6 +81,7 @@ pub struct Usage {
     on: Option<Act>,
     /// The highlighted item of the settings. Without one it is the first.
     item: &'static str,
+    new_sessions: Option<defaults::Menu>,
     /// What the daemon saved since it sent these settings. Its next state comes a moment later,
     /// because the screen stands still while somebody presses keys.
     saved: Option<(Settings, Chosen)>,
@@ -271,7 +281,7 @@ fn rate(tenths: u32) -> String {
     match tenths {
         0 => "none".into(),
         1..10 => "<1%/h".into(),
-        _ => format!("{}%/h", (tenths + 5) / 10),
+        _ => format!("{}%/h", (u64::from(tenths) + 5) / 10),
     }
 }
 
@@ -325,20 +335,17 @@ fn summary(login: &Login, cx: &Cx) -> String {
     };
     let says = match &login.state {
         LoginState::Ready => {
-            let empty = limit.and_then(|limit| match forecast::limit(login, limit, cx.now).lasts {
-                Lasts::Until(at) if at > cx.now => Some(at),
+            let outlook = limit.map(|window| forecast::limit(login, window, cx.now).lasts);
+            let forecast = match outlook {
+                Some(lasts @ Lasts::Until(at)) if at > cx.now => {
+                    lasts.word(cx.now).map(|time| format!("Empty in {time}"))
+                }
+                Some(Lasts::PastReset) if limit.is_some_and(|window| window.resets.is_some()) => {
+                    Some("Should last until reset".into())
+                }
                 _ => None,
-            });
-            let empty = empty.map(|at| {
-                let about = about(at, cx.now, cx.utc_offset);
-                let word = if about.starts_with("in ") {
-                    ""
-                } else {
-                    "about "
-                };
-                format!(", empty {word}{about}")
-            });
-            [left.map(|left| left + &empty.unwrap_or_default()), None]
+            };
+            [left, forecast]
         }
         LoginState::Kept => {
             let last = "Missions keep the last 10%, and a session uses it only after you press \
@@ -384,6 +391,37 @@ fn summary(login: &Login, cx: &Cx) -> String {
         ..=1 => says.concat(),
         _ => says.join(". ") + ".",
     }
+}
+
+/// Keep the open session count beside the measurement that explains the rate.
+/// The second line can wrap before the longer-term comparison.
+fn details(login: &Login, cx: &Cx, width: usize) -> Vec<Line> {
+    let count = rows::session_label(login);
+    let mut used = count.width();
+    let mut lines = vec![Line::new("", vec![count])];
+    if let Some(recent) = login.speed.filter(|_| late(login, cx.now).is_none()) {
+        let (recent, usual) = match (recent, login.usual_speed) {
+            (0, None) => ("No usage in 3h".into(), None),
+            (0, Some(0)) => ("No usage in 2 days".into(), None),
+            (_, usual) => (
+                format!("{} over 3h", rate(recent)),
+                usual.map(|n| format!("{} over 2 days", rate(n))),
+            ),
+        };
+        for value in [Some(recent), usual].into_iter().flatten() {
+            if used + 3 + value.width() <= width {
+                let row = lines.last_mut().unwrap();
+                used += 3 + value.width();
+                row.left.push(Piece::new(Tone::Dim, " · "));
+                row.left.push(Piece::new(Tone::Quiet, value));
+            } else {
+                used = value.width();
+                lines.extend(words(Tone::Quiet, &value, width));
+            }
+        }
+    }
+    lines.extend(words(Tone::Text, &summary(login, cx), width));
+    lines
 }
 
 fn files(login: &Login) -> Option<Files> {
@@ -447,7 +485,9 @@ fn shares(login: &Login, room: usize, cx: &Cx) -> Vec<Line> {
         None => {
             let says = Line::new("", vec![arrow, Piece::new(Tone::Dim, short)]);
             let thumbs = cx.narrow() && cx.room.is_none();
-            [vec![says], in_rows(vec![pill], room, thumbs)].concat()
+            let mut lines = vec![says];
+            lines.extend(pill_rows(vec![pill], room + 2, thumbs));
+            lines
         }
     }
 }
@@ -501,11 +541,11 @@ fn facts(login: &Login, home: &Home, has_curve: bool, width: usize, cx: &Cx) -> 
         "now" => "a moment ago".to_owned(),
         age => format!("{age} ago"),
     };
-    let mut facts: Vec<(&str, String)> = Vec::new();
+    let mut facts: Vec<(&str, String, Tone)> = Vec::new();
     if login.by_name {
         let says = "each token can cost money, because this login shows no limits. No session \
                     starts or moves here by itself.";
-        facts.push(("Cost", says.into()));
+        facts.push(("Cost", says.into(), Tone::Text));
     }
     let others = login.windows.iter().skip(limit(login).is_some().into());
     for window in others
@@ -516,10 +556,15 @@ fn facts(login: &Login, home: &Home, has_curve: bool, width: usize, cx: &Cx) -> 
             0 => "empty".into(),
             left => format!("{left}% left"),
         };
-        facts.push((window.name.as_str(), left + &resets.unwrap_or_default()));
+        facts.push((
+            window.name.as_str(),
+            left + &resets.unwrap_or_default(),
+            Tone::Text,
+        ));
         if !window.families.is_empty()
             && !window.is_five_hours()
             && let Some(recent) = window.speed
+            && late(login, cx.now).is_none()
             && (recent > 0 || window.usual_speed.is_some_and(|u| u > 0))
         {
             let says = match (recent, window.usual_speed) {
@@ -529,20 +574,8 @@ fn facts(login: &Login, home: &Home, has_curve: bool, width: usize, cx: &Cx) -> 
                     format!("{recent} over 3h, {usual} over 2 days")
                 }
             };
-            facts.push(("Claude speed", says));
+            facts.push(("Claude rate", says, Tone::Quiet));
         }
-    }
-    if let Some(recent) = login.speed {
-        let says = match (recent, login.usual_speed) {
-            (0, None) => "none in 3h".into(),
-            (0, Some(0)) => "none in 2 days".into(),
-            (_, None) => format!("{} over 3h", rate(recent)),
-            (_, Some(usual)) => {
-                let (recent, usual) = (rate(recent), rate(usual));
-                format!("{recent} over 3h, {usual} over 2 days")
-            }
-        };
-        facts.push(("Speed", says));
     }
     if login.to_claim > 0 {
         let first = match login.to_claim {
@@ -556,16 +589,17 @@ fn facts(login: &Login, home: &Home, has_curve: bool, width: usize, cx: &Cx) -> 
             false => "",
         };
         let says = format!("{}{}{itself}", login.to_claim, by.unwrap_or_default());
-        facts.push(("Free reset", says));
+        facts.push(("Free reset", says, Tone::Text));
     }
     let read = login.read.map_or_else(|| "not yet".into(), ago);
     let why = login.trouble.as_ref().map(|why| format!(". {why}."));
-    facts.push(("Read", read + &why.unwrap_or_default()));
+    let tone = if why.is_some() { Tone::Text } else { Tone::Dim };
+    facts.push(("Read", read + &why.unwrap_or_default(), tone));
     if let Some(at) = login.sign_in_expires {
-        facts.push(("Sign-in", format!("expires {}", when(at))));
+        facts.push(("Sign-in", format!("expires {}", when(at)), Tone::Text));
     }
     if let Some(says) = uses(login, home) {
-        facts.push(("Uses", says));
+        facts.push(("Uses", says, Tone::Text));
     }
     if let Some(change) = &login.changed {
         let what = match change.what {
@@ -581,14 +615,14 @@ fn facts(login: &Login, home: &Home, has_curve: bool, width: usize, cx: &Cx) -> 
                 None => "a session".into(),
             },
         };
-        facts.push((what, format!("{}, by {by}", ago(change.at))));
+        facts.push((what, format!("{}, by {by}", ago(change.at)), Tone::Dim));
     }
-    let rows = facts.into_iter().flat_map(|(label, says)| {
+    let rows = facts.into_iter().flat_map(|(label, says, tone)| {
         let rows = phrases(&says, width.saturating_sub(LABEL)).into_iter();
         let labels = std::iter::once(label.to_owned()).chain(std::iter::repeat(String::new()));
-        labels.zip(rows).map(|(label, row)| {
+        labels.zip(rows).map(move |(label, row)| {
             let label = Piece::new(Tone::Dim, format!("{label:<LABEL$}"));
-            Line::new("", vec![label, Piece::new(Tone::Text, row)])
+            Line::new("", vec![label, Piece::new(tone, row)])
         })
     });
     rows.collect()
@@ -644,7 +678,7 @@ fn more(login: &Login, home: &Home, cx: &Cx) -> Vec<Line> {
         };
         lines.extend(blank(space));
         let name = Piece::new(Tone::Text, window.name.as_str());
-        let left = Piece::new(Tone::Remaining(window.left), format!("{}%", window.left));
+        let left = Piece::new(Tone::Text, format!("{}%", window.left));
         lines.push(Line::new("", vec![name]).right(vec![left]));
         lines.extend(curve);
         space = gap;
@@ -699,9 +733,14 @@ fn menu(login: &Login, now: Secs) -> Vec<Act> {
         ),
         (true, Act::Show(Step::Remove(None))),
     ];
-    let rest = rest.into_iter().filter(|(may, act)| *may && *act != first);
-    let rest: Vec<_> = rest.map(|(_, act)| act).collect();
-    [vec![first], rest].concat()
+    let mut menu = Vec::with_capacity(1 + rest.len());
+    menu.push(first);
+    for (may, act) in rest {
+        if may && act != menu[0] {
+            menu.push(act);
+        }
+    }
+    menu
 }
 
 /// The next 9am on the wall that is at least an hour away.
@@ -710,24 +749,6 @@ fn morning(now: Secs, utc_offset: i32) -> Secs {
     let from = now.cast_signed() + hours(1);
     let nine = hours(9) - i64::from(utc_offset);
     (from + (nine - from).rem_euclid(hours(24))).cast_unsigned()
-}
-
-/// Pills beside each other, in as many rows as they need. The space before the first word and
-/// the one after the last stand in the margins. A thumb needs an empty row above each.
-fn in_rows(pills: Vec<Piece>, width: usize, thumbs: bool) -> Vec<Line> {
-    let mut rows: Vec<(usize, Line)> = Vec::new();
-    for pill in pills {
-        let wide = pill.width();
-        match rows.last_mut() {
-            Some((used, line)) if *used + wide <= width => {
-                line.left.extend([Piece::new(Tone::Text, "  "), pill]);
-                *used += 2 + wide;
-            }
-            _ => rows.push((wide, Line::new("", vec![pill]))),
-        }
-    }
-    let above = |line| [thumbs.then(Line::blank), Some(line)].into_iter().flatten();
-    rows.into_iter().flat_map(|(_, line)| above(line)).collect()
 }
 
 /// The text in rows that end at a comma, so a number stays beside what it says. Where that
@@ -760,18 +781,6 @@ fn words(tone: Tone, text: &str, width: usize) -> Vec<Line> {
 
 // ---- The list ----
 
-/// A row of the table in a column that is wider. What stands at the right end of the table
-/// goes before the empty cells there.
-fn narrowed(mut row: Line, cells: u16) -> Line {
-    let used: usize = row.left.iter().chain(&row.right).map(Piece::width).sum();
-    let space = usize::from(cells).saturating_sub(used);
-    if !row.right.is_empty() {
-        row.left.push(Piece::new(Tone::Dim, " ".repeat(space)));
-        row.left.append(&mut row.right);
-    }
-    row
-}
-
 /// The forecast for all logins, in rows of this many cells. What happens first comes first, and
 /// a part that needs more than these rows goes as a whole. Nothing, when the heading says it.
 fn dates(home: &Home, (cells, most): (u16, usize), cx: &Cx) -> Vec<Line> {
@@ -784,7 +793,7 @@ fn dates(home: &Home, (cells, most): (u16, usize), cx: &Cx) -> Vec<Line> {
         Outlook::NoneUsable => Tone::Low,
         _ => Tone::Title,
     };
-    let tones = std::iter::once(first).chain(std::iter::repeat(Tone::Dim));
+    let tones = std::iter::once(first).chain(std::iter::repeat(Tone::Quiet));
     let fits = |text: &str| text.width() <= usize::from(cells);
     let parts: Vec<_> = match fits(&says) {
         true => vec![says.as_str()],
@@ -806,33 +815,33 @@ fn dates(home: &Home, (cells, most): (u16, usize), cx: &Cx) -> Vec<Line> {
 /// [usage.line] Use the free rows below the dates. Rate changes have
 /// no good or bad direction, so only the remaining capacity uses color.
 fn caption(home: &Home, (cells, most): (u16, usize), cx: &Cx) -> Vec<Line> {
-    use vapor_proto::home::Trend;
     let mut rows = dates(home, (cells, most), cx);
-    let Some(rates) = home.usage.rates.filter(|_| cells >= 17) else {
+    let Some(rates) = home.usage.rates.filter(|_| cells > RATE_WIDTH) else {
         return rows;
     };
     if !rows.is_empty() && most > rows.len() + rates.len() {
         rows.push(Line::blank());
     }
-    for (rate, unit) in rates.into_iter().zip(["hr", "day", "wk"]) {
-        if rows.len() >= most {
-            break;
-        }
-        let sign = match rate.trend {
-            Some(Trend::Record) => " ★",
-            Some(Trend::Up) => " ▲",
-            Some(Trend::Down) => " ▼",
-            Some(Trend::Same) => " =",
-            None => "  ",
-        };
-        let value = compact_tokens(rate.tokens);
-        let parts = vec![
-            Piece::new(Tone::Text, format!("{sign} {value:>5}")),
-            Piece::new(Tone::Dim, format!(" tok/{unit:<3}")),
-        ];
-        rows.push(Line::new("", parts));
+    let room = most.saturating_sub(rows.len());
+    for (rate, unit) in rates.into_iter().zip(INTERVALS).take(room) {
+        rows.push(Line::new("", token_rate(rate, unit)));
     }
     rows
+}
+
+fn token_rate(rate: TokenRate, unit: &str) -> Vec<Piece> {
+    let sign = match rate.trend {
+        Some(Trend::Record) => " ★",
+        Some(Trend::Up) => " ▲",
+        Some(Trend::Down) => " ▼",
+        Some(Trend::Same) => " =",
+        None => "  ",
+    };
+    let value = compact_tokens(rate.tokens);
+    vec![
+        Piece::new(Tone::Text, format!("{sign} {value:>5}")),
+        Piece::new(Tone::Dim, format!(" tok/{unit:<3}")),
+    ]
 }
 
 /// Three significant digits at most. Round before choosing the unit at 1,000.
@@ -1043,6 +1052,7 @@ impl Usage {
 
     fn show(&mut self, step: Option<Step>) {
         self.step = step;
+        self.new_sessions = None;
         self.on = None;
     }
 
@@ -1227,6 +1237,31 @@ impl Usage {
         acts.iter().enumerate().map(pill).collect()
     }
 
+    fn menu_indent(cx: &Cx) -> u16 {
+        let width = if cx.width >= WIDE { TABLE } else { cx.width };
+        let indent = rows::indent(width);
+        if cx.narrow() { indent.min(2) } else { indent }
+    }
+
+    fn button_rows(&self, acts: &[Act], login: Option<&str>, cx: &Cx) -> Vec<Line> {
+        let (tone, width, thumbs) = if login.is_some() {
+            (
+                Tone::Text,
+                cx.width.saturating_sub(Self::menu_indent(cx)),
+                cx.narrow(),
+            )
+        } else {
+            let thumbs = cx.narrow() && (self.whole || cx.room.is_none());
+            (Tone::Dim, cx.width, thumbs)
+        };
+        // The first and last spaces stand in the margins.
+        pill_rows(
+            self.buttons(acts, login, tone, cx),
+            usize::from(width) + 2,
+            thumbs,
+        )
+    }
+
     /// What the highlighted login shows under its row.
     fn under(&self, login: &Login, width: u16, home: &Home, cx: &Cx) -> Vec<Line> {
         let Some(step) = &self.step else {
@@ -1239,13 +1274,12 @@ impl Usage {
         let mut lines = Vec::new();
         if alone {
             lines.push(head::who(login, width));
-            lines.extend(words(Tone::Dim, &summary(login, cx), room));
+            lines.extend(details(login, cx, room));
         } else if !menu {
             lines.extend(words(Tone::Text, &question(step, login, home), room));
         }
         let id = Some(login.id.as_str());
-        let pills = self.buttons(&self.pills(home, cx), id, Tone::Text, cx);
-        lines.extend(in_rows(pills, room, cx.narrow()));
+        lines.extend(self.button_rows(&self.pills(home, cx), id, cx));
         for line in &mut lines {
             line.asks = !menu;
         }
@@ -1313,8 +1347,7 @@ impl Usage {
             if !unfolds {
                 under(shares(login, cells + 2, cx), indent);
             } else {
-                // On a phone, the words need these cells.
-                let indent = if cx.narrow() { indent.min(2) } else { indent };
+                let indent = Self::menu_indent(cx);
                 let width = cx.width.saturating_sub(indent);
                 under(self.under(login, width, home, cx), indent);
             }
@@ -1335,14 +1368,15 @@ impl Usage {
 
     /// The row that adds a login and opens the settings.
     fn last_rows(&self, home: &Home, cx: &Cx) -> Vec<Line> {
-        let pills = self.buttons(&self.last(home), None, Tone::Dim, cx);
-        let thumbs = cx.narrow() && (self.whole || cx.room.is_none());
-        let mut lines = in_rows(pills, cx.width.into(), thumbs);
+        let mut lines = self.button_rows(&self.last(home), None, cx);
         for line in &mut lines {
             line.key = "last".into();
         }
         if let Some(line) = lines.iter_mut().find(|line| !is_blank(line)) {
             line.marked = cx.focused && self.at == Row::Last;
+        }
+        if self.step == Some(Step::Add) {
+            lines.extend(picker::setup_help(home, cx.width));
         }
         lines
     }
@@ -1351,7 +1385,7 @@ impl Usage {
     fn list(&self, home: &Home) -> List {
         let none = Chosen::default();
         let saved = self.saved.as_ref().map_or(&none, |(_, saved)| saved);
-        List::of(&settings::ALL, &home.settings, saved)
+        List::for_home(&settings::ALL, home, saved)
     }
 
     /// The highlighted item. One that went away leaves the highlight to the first.
@@ -1368,6 +1402,9 @@ impl Usage {
     }
 
     fn settings(&self, home: &Home, cx: &Cx) -> Vec<Line> {
+        if let Some(menu) = &self.new_sessions {
+            return menu.lines(home, cx);
+        }
         let list = self.list(home);
         let mut rows = Self::setting_rows(&list, cx);
         if let Some(at) = rows.at.get(self.item(&list.items)) {
@@ -1376,9 +1413,28 @@ impl Usage {
         rows.lines
     }
 
+    fn review(&mut self) -> Did {
+        self.leave_settings();
+        Did::And(Then::Tap(Which::Setup, Tap(settings::REVIEW.into())))
+    }
+
+    fn local_models(&mut self) -> Did {
+        self.leave_settings();
+        Did::And(Then::Tap(Which::Setup, Tap(settings::LOCAL_MODELS.into())))
+    }
+
     /// Asks for the other value of a switch, or for this quality. The row shows it when the
     /// daemon has it.
     fn turn(&mut self, item: &Item) -> Did {
+        match item.what {
+            settings::What::NewSessions => {
+                self.item = defaults::OPEN;
+                self.new_sessions = Some(defaults::Menu::default());
+                return Did::Done;
+            }
+            settings::What::Review => return self.review(),
+            _ => {}
+        }
         let mut one = Chosen::default();
         one.turn(item);
         if one == Chosen::default() {
@@ -1387,11 +1443,37 @@ impl Usage {
         self.ask(one.ask(std::slice::from_ref(item), false))
     }
 
+    fn menu_input(&mut self, home: &Home, code: Code, tap: Option<&str>) -> Did {
+        match self
+            .new_sessions
+            .as_mut()
+            .and_then(|menu| menu.input(home, code, tap))
+        {
+            None => {
+                self.new_sessions = None;
+                Did::Done
+            }
+            Some(Did::And(Then::Ask(req))) => self.ask(req),
+            Some(did) => did,
+        }
+    }
+
     /// Like the list of the first run, but nothing waits for a button here.
     fn key_in_settings(&mut self, code: Code, home: &Home) -> Did {
+        if self.new_sessions.is_some() {
+            return self.menu_input(home, code, None);
+        }
         let items = self.list(home).items;
         let at = self.item(&items);
         let to = match code {
+            Code::Char('r' | 'R') => return self.review(),
+            Code::Char('l' | 'L') => return self.local_models(),
+            Code::Char('n' | 'N') => {
+                return items
+                    .iter()
+                    .find(|i| i.what == settings::What::NewSessions)
+                    .map_or(Did::Done, |item| self.turn(item));
+            }
             Code::Enter | Code::Char(' ') => {
                 return items.get(at).map_or(Did::Done, |item| self.turn(item));
             }
@@ -1462,14 +1544,23 @@ impl Usage {
 
 impl Part for Usage {
     fn head(&self, home: &Home, cx: &Cx) -> Option<Head> {
+        if picker::restricted(home) {
+            return None;
+        }
         if self.step == Some(Step::Settings) {
+            if let Some(menu) = &self.new_sessions {
+                return Some(settings::head(menu.title(), "Esc back").tap("close"));
+            }
             // There is no button under them, so the heading says how they work.
             let now = Token::new(Tone::Dim, "Changes apply at once").or(10, "");
             let head = settings::head("Settings", "Esc close");
             return Some(head.left(vec![now]).tap("close"));
         }
         if home.usage.outlook == Outlook::NotSetUp {
-            return None;
+            return picker::has_connections(home).then(|| {
+                let none = Token::new(Tone::Dim, "No subscription logins").or(10, "No logins");
+                Head::of(Which::Usage).right(vec![none])
+            });
         }
         let mut head = Head::of(Which::Usage).right(head::clients(&home.usage, cx));
         if !home.views.is_empty() {
@@ -1497,7 +1588,13 @@ impl Part for Usage {
     }
 
     fn foot(&self, home: &Home, cx: &Cx) -> Foot {
+        if picker::restricted(home) {
+            return Foot::default();
+        }
         if self.step == Some(Step::Settings) {
+            if let Some(menu) = &self.new_sessions {
+                return menu.foot(home, cx);
+            }
             let list = self.list(home);
             let item = list.items.get(self.item(&list.items));
             let short = Self::setting_rows(&list, cx).short;
@@ -1533,13 +1630,69 @@ impl Part for Usage {
         }
     }
 
+    /// [usage.line] The chart and rates share a tap target. Keep the daily total
+    /// when the other intervals would take rows away from sessions and missions.
+    fn compact(&self, home: &Home, cx: &Cx) -> Vec<Line> {
+        let usage = &home.usage;
+        let rows = usize::from(cx.rows.min(3));
+        if rows == 0
+            || picker::restricted(home)
+            || usage.outlook == Outlook::NotSetUp && !picker::has_connections(home)
+        {
+            return Vec::new();
+        }
+        let rates = usage.rates.filter(|_| cx.width >= RATE_WIDTH);
+        let cells = if rates.is_some() {
+            cx.width.saturating_sub(RATE_WIDTH + GAP)
+        } else {
+            cx.width
+        };
+        let chart = usage.curve.as_ref().filter(|_| rows >= 2 && cells >= CHART);
+        let all = rates.is_some() && rows == INTERVALS.len();
+        let height = if chart.is_some() || all { rows } else { 1 };
+        let mut lines = vec![Line::new(COMPACT, Vec::new()); height];
+        if let Some(curve) = chart {
+            for (line, piece) in lines
+                .iter_mut()
+                .zip(curve::all(curve, (cells, 2), cx.utc_offset))
+            {
+                line.left.push(piece);
+            }
+        } else if cells >= 10 {
+            lines[0].left.push(Piece::new(Tone::Changed, "Show usage"));
+        }
+        if let Some(rates) = rates {
+            if all {
+                for (line, (rate, unit)) in lines.iter_mut().zip(rates.into_iter().zip(INTERVALS)) {
+                    line.right = token_rate(rate, unit);
+                }
+            } else {
+                lines[0].right = token_rate(rates[1], INTERVALS[1]);
+            }
+        }
+        lines[0].marked = cx.focused;
+        for line in &mut lines {
+            line.tap = Some(Tap(COMPACT.into()));
+        }
+        lines
+    }
+
     fn lines(&self, home: &Home, cx: &Cx) -> Vec<Line> {
+        if picker::restricted(home) {
+            return Vec::new();
+        }
         if self.step == Some(Step::Settings) {
             return self.settings(home, cx);
         }
         let usage = &home.usage;
         if usage.outlook == Outlook::NotSetUp {
-            return Vec::new();
+            // A connection needs no subscription. Adding one and changing settings
+            // must remain available even when there are no usage meters.
+            return if picker::has_connections(home) {
+                self.last_rows(home, cx)
+            } else {
+                Vec::new()
+            };
         }
         let wide = cx.width >= WIDE;
         let width = if wide { TABLE } else { cx.width };
@@ -1557,18 +1710,37 @@ impl Part for Usage {
         } else {
             usize::from(more > 0)
         };
-        let rows = rows::list(&groups, &usage.clients, width, cx);
+        // A heading can use a spare line, never the last visible login or action.
+        let needed: usize = groups
+            .iter()
+            .map(|group| {
+                let extra = match *group {
+                    [login] => {
+                        let cells = usize::from(width.saturating_sub(rows::indent(width)));
+                        usize::from(offer(login, cells, cx).is_some())
+                            + shares(login, cells, cx).len()
+                    }
+                    _ => 0,
+                };
+                rows::count(group, cx.now) + extra
+            })
+            .sum();
+        let columns = !groups.is_empty()
+            && width >= 27
+            && more == 0
+            && limit.is_none_or(|room| needed + last.len() < room);
+        let (header, rows) = rows::list(&groups, &usage.clients, width, columns, cx);
         let mut rows = rows.into_iter().peekable();
         let mut blocks = Vec::new();
         for (n, group) in groups.iter().enumerate() {
             let own = std::iter::from_fn(|| rows.next_if(|(of, _)| *of == n));
-            let own = own.map(|(_, row)| if wide { narrowed(row, TABLE) } else { row });
+            let own = own.map(|(_, row)| row);
             let own: Vec<_> = own.collect();
             blocks.push((own.len(), self.group(group, (own, width), home, cx)));
         }
         if let Some(room) = limit {
             let count: usize = blocks.iter().map(|(_, rows)| rows.len()).sum();
-            let mut over = (count + after).saturating_sub(room);
+            let mut over = (count + after + usize::from(columns)).saturating_sub(room);
             // What the person can claim goes first, then a tight five hours, and no login does.
             for alone in [false, true] {
                 for (own, rows) in blocks.iter_mut().rev() {
@@ -1579,7 +1751,8 @@ impl Part for Usage {
                 }
             }
         }
-        let mut lines: Vec<_> = blocks.into_iter().flat_map(|(_, rows)| rows).collect();
+        let blocks = blocks.into_iter().flat_map(|(_, rows)| rows);
+        let mut lines: Vec<_> = header.into_iter().chain(blocks).collect();
         if more > 0 && !lines.is_empty() {
             let words = Piece::new(Tone::Dim, format!("↓ {more} more"));
             let mut line = Line::new("more", vec![words]);
@@ -1589,7 +1762,8 @@ impl Part for Usage {
         }
 
         // What the list may take without its last rows and the empty one before them.
-        let most = cx.room.map(usize::from).unwrap_or_default();
+        let room = cx.room.or(self.whole.then_some(cx.rows));
+        let most = room.map(usize::from).unwrap_or_default();
         let most = most.saturating_sub(last.len() + 1);
         let opens = self.step.is_some() && self.at != Row::Last;
         if let Some(curve) = &usage.curve {
@@ -1625,6 +1799,9 @@ impl Part for Usage {
     }
 
     fn key(&mut self, key: Key, home: &Home, cx: &Cx) -> Did {
+        if picker::restricted(home) {
+            return Did::Pass;
+        }
         if key.ctrl || key.alt {
             return Did::Pass;
         }
@@ -1635,6 +1812,17 @@ impl Part for Usage {
         let last = self.shown(home, cx).0.len();
         let pills = self.pills(home, cx);
         let on = self.on(&pills);
+        if !key.shift && matches!(key.code, Code::Up | Code::Down) && pills.len() > 1 {
+            let id = match &self.at {
+                Row::Login(id) => Some(id.as_str()),
+                Row::Last => None,
+            };
+            let lines = self.button_rows(&pills, id, cx);
+            if let Some(next) = ChoiceRows::new(&lines).step(key.code) {
+                self.on = pills.get(next).cloned();
+                return Did::Done;
+            }
+        }
         // A question goes back to the pill that asked it.
         let asks = !matches!(self.step, None | Some(Step::Menu | Step::Add));
         match key.code {
@@ -1672,6 +1860,17 @@ impl Part for Usage {
     }
 
     fn tap(&mut self, tap: &Tap, home: &Home, cx: &Cx) -> Did {
+        if picker::restricted(home) {
+            return Did::Pass;
+        }
+        if self.step == Some(Step::Settings) && self.new_sessions.is_some() {
+            let code = if tap.0 == "close" {
+                Code::Esc
+            } else {
+                Code::Enter
+            };
+            return self.menu_input(home, code, Some(&tap.0));
+        }
         let (what, of) = tap.0.split_once(' ').unwrap_or((&tap.0, ""));
         match what {
             "open" => {
@@ -1679,6 +1878,13 @@ impl Part for Usage {
                     session: of.into(),
                     from: None,
                 }));
+            }
+            crate::controls::SETTINGS if !home.settings.rows.is_empty() => {
+                return self.carry_out(Act::Show(Step::Settings), home, cx);
+            }
+            settings::REVIEW if self.step == Some(Step::Settings) => return self.review(),
+            settings::LOCAL_MODELS if self.step == Some(Step::Settings) => {
+                return self.local_models();
             }
             "close" if self.step == Some(Step::Settings) => self.leave_settings(),
             "close" => self.close(),
@@ -1688,6 +1894,13 @@ impl Part for Usage {
                 // The highlight is on another login if this one went away.
                 let (id, act) = (of.to_owned(), LoginAct::KeepSeparate);
                 return self.ask(HomeRequest::Login { id, act });
+            }
+            COMPACT => {
+                self.close();
+                self.whole = true;
+                let groups = self.groups(home);
+                let first = groups.iter().position(|group| is_usable(&group[0]));
+                self.go(home, cx, first.unwrap_or_default());
             }
             "more" => self.show_all(home, cx),
             "login" => {
@@ -1749,16 +1962,32 @@ impl Part for Usage {
     }
 
     fn changed(&mut self, home: &Home, cx: &Cx) {
+        if picker::restricted(home) {
+            self.close();
+            self.saved = None;
+            return;
+        }
         self.find(home, cx);
         self.saved.take_if(|(was, _)| *was != home.settings);
-        // The last login went away, or an earlier daemon answers.
-        let gone = home.usage.outlook == Outlook::NotSetUp || home.settings.rows.is_empty();
+        // The last login and connection went away, or an earlier daemon answers.
+        let gone = home.settings.rows.is_empty()
+            || home.usage.outlook == Outlook::NotSetUp && !picker::has_connections(home);
         if gone && self.step == Some(Step::Settings) {
             self.close();
         }
     }
 
+    fn inspected(&self) -> Option<&str> {
+        match &self.at {
+            Row::Login(id) if self.step == Some(Step::Menu) => Some(id),
+            _ => None,
+        }
+    }
+
     fn preview_head(&self, key: &str, home: &Home, _cx: &Cx) -> Option<Head> {
+        if picker::restricted(home) {
+            return None;
+        }
         let (title, plan) = match self.in_row(key, home) {
             [] => return None,
             [login] => (head::address(login, Tone::Title), head::plan(login)),
@@ -1768,12 +1997,15 @@ impl Part for Usage {
             }
         };
         let head = Head::about(Head::of(Which::Usage).sign, vec![title]);
-        let plan = Token::new(Tone::Dim, plan).or(20, "");
+        let plan = Token::new(Tone::Quiet, plan).or(20, "");
         Some(head.right(vec![plan]).tap(format!("login {key}")))
     }
 
     fn preview(&self, key: &str, home: &Home, cx: &Cx) -> Vec<Line> {
-        let says = |login: &Login| words(Tone::Dim, &summary(login, cx), cx.width.into());
+        if picker::restricted(home) {
+            return Vec::new();
+        }
+        let says = |login: &Login| details(login, cx, cx.width.into());
         let mut lines = match self.in_row(key, home) {
             [login] => [says(login), more(login, home, cx)].concat(),
             logins => {
@@ -1793,6 +2025,14 @@ impl Part for Usage {
 
     fn reply_to(&mut self, to: &HomeRequest, reply: HomeReply, home: &Home, _cx: &Cx) -> Did {
         self.waits.retain(|request| request != to);
+        if let HomeRequest::ChangeDefault { edit, .. } = to {
+            let say = match reply {
+                HomeReply::Done => defaults::result(home, edit),
+                HomeReply::Refused { say, .. } => say,
+                _ => return Did::Done,
+            };
+            return Did::And(Then::Say(say));
+        }
         if let HomeRequest::Set { to, quality, .. } = to {
             if let HomeReply::Refused { say, .. } = reply {
                 return Did::And(Then::Say(say));
@@ -1892,11 +2132,19 @@ fn a_single_reading_shows_its_age_without_claiming_inactivity() {
         let head = part.head(&home, &cx).unwrap();
         let says = head.rows(width, false, false)[0].text();
         assert_eq!(says, "◔ Usage  Usage last read 2m ago");
-        let row = part.lines(&home, &cx)[0].text();
+        let row = part
+            .lines(&home, &cx)
+            .into_iter()
+            .find(|line| line.key == home.usage.logins[0].id)
+            .unwrap()
+            .text();
         assert!(row.contains("59%") && !row.contains("%/h"), "{row}");
         let preview = part.preview(&home.usage.logins[0].id, &home, &cx);
         assert!(preview.iter().any(|line| line.text().contains("2m ago")));
-        assert!(!preview.iter().any(|line| line.text().contains("Speed")));
+        assert!(!preview.iter().any(|line| {
+            let text = line.text();
+            text.contains("%/h") || text.contains("No usage")
+        }));
     }
 }
 
@@ -1922,7 +2170,12 @@ fn the_row_shows_what_missions_keep_and_the_line_says_when_sessions_resume() {
         let part = Usage::default();
         let says = part.head(&home, &cx).unwrap().rows(width, false, false);
         assert_eq!(says[0].text(), "◔ Usage  Sessions paused until 3pm");
-        let row = part.lines(&home, &cx)[0].text();
+        let row = part
+            .lines(&home, &cx)
+            .into_iter()
+            .find(|line| line.key == home.usage.logins[0].id)
+            .unwrap()
+            .text();
         assert!(row.contains("5%") && row.contains("missions"), "{row}");
     }
     home.usage.logins[0].state = LoginState::Ready;

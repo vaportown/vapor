@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Only a direct local snapshot can name the subscription seen during a usage probe.
 //! Neither a label nor an email address proves that two enrollments share a seat.

@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! What the queue asks and says about usage: whether a login that was put on hold while it was
 //! full comes off hold, and that no login has room for hours.
@@ -41,6 +41,9 @@ struct Item {
 
 /// Brings these items up to date after a pass over the logins, or after a change of one.
 pub(crate) fn refresh(state: &DaemonState) {
+    if state.allow_subscriptions().is_err() {
+        return;
+    }
     let state = state.clone();
     let files = state.clone();
     crate::spawn_background(async move { super::files::look(&files).await });

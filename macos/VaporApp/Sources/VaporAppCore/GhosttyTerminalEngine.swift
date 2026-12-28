@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 import CoreGraphics
 import Foundation
@@ -36,13 +36,13 @@ public struct TerminalPalette: Equatable, Sendable {
     public static let dark = TerminalPalette(
         background: TerminalRGB(22, 22, 26),
         foreground: TerminalRGB(236, 236, 239),
-        cursor: TerminalRGB(232, 93, 42)
+        cursor: TerminalRGB(159, 114, 245)
     )
 
     public static let light = TerminalPalette(
         background: TerminalRGB(255, 255, 255),
         foreground: TerminalRGB(26, 26, 30),
-        cursor: TerminalRGB(232, 93, 42)
+        cursor: TerminalRGB(127, 91, 196)
     )
 }
 

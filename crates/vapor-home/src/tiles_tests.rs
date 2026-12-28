@@ -1,13 +1,15 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 use super::*;
-use crate::layout::{Frame, Region};
+use crate::keys::Input;
+use crate::layout::{Frame, Region, Row};
 use crate::paint::Canvas;
 use crate::sample::{NOW, busy, rough};
 use crate::saved::Saved;
 use crate::screen::{Effect, Screen, parts};
 use crate::theme::Theme;
+use crate::view::Which;
 use proptest::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 use vapor_proto::dispatch::Launched;
@@ -124,6 +126,36 @@ fn a_tile_says_what_a_session_does_what_it_said_and_what_it_did_since() {
     );
     let open = Some(Tap("open s0".into()));
     assert!(rows.iter().all(|row| row.key == "s0" && row.tap == open));
+}
+
+// [sessions.live] [sessions.options] [screen.widths]
+#[test]
+fn the_tile_and_preview_show_the_dispatched_model_before_the_login_arrives() {
+    let home = busy();
+    let mut s = home.session("s9").unwrap().clone();
+    s.effort = Some(Effort::Max);
+    let login = s.login.take();
+    for width in [40, 60, 80] {
+        for pictures in [false, true] {
+            let cx = Cx {
+                pictures,
+                ..cx(width, 12)
+            };
+            let client = if pictures { "(Codex)" } else { "Cdx" };
+            for claimed in [None, login.clone()] {
+                s.login = claimed;
+                let tile = tile(&s, None, &home, &cx);
+                let preview = preview(&s, None, &[], &home, &cx);
+                for line in [tile.last().unwrap(), &preview[1]] {
+                    let text = line.text();
+                    assert!(
+                        text.contains(client) && text.contains("Astra max"),
+                        "{text}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 // [sessions.live] [sessions.options] [screen.widths]
@@ -256,6 +288,7 @@ fn second_look_a_launch_that_changed_nothing_takes_no_line_of_a_tile() {
     assert_eq!(text(&rows)[14], "Cld·clb · Opus high  fix-upload-lock");
 }
 
+// [sessions.live]
 #[test]
 fn a_lower_tile_loses_what_it_did_then_what_it_said_and_then_its_summary() {
     let has = |rows, words: &str| {
@@ -285,9 +318,20 @@ fn a_lower_tile_loses_what_it_did_then_what_it_said_and_then_its_summary() {
         }
     }
     let last = |rows| text(&upload_tile(rows)).pop().unwrap();
-    assert_eq!(last(3), "Cld·clb · Opus high  fix-upload-lock");
-    // What goes on right now stays longest.
-    assert_eq!(last(2), "flaky-upload 4/8 · Editing upload_test.rs  3 bg");
+    for rows in [2, 3] {
+        assert_eq!(last(rows), "Cld·clb · Opus high  fix-upload-lock");
+    }
+    // Outside the grid, the second row can describe the current step.
+    let list = Cx {
+        tiles: false,
+        ..cx(49, 2)
+    };
+    let task = session(SessionState::Working);
+    let lines = tile(&task, Some(&upload()), &busy(), &list);
+    assert_eq!(
+        text(&lines)[1],
+        "flaky-upload 4/8 · Editing upload_test.rs  3 bg"
+    );
     assert_eq!(
         text(&upload_tile(7))[4],
         "The retry starts before the lock is released,…"
@@ -1361,28 +1405,45 @@ fn a_large_window_shows_sessions_side_by_side_and_reads_only_those() {
     let saved = Saved::new(Some(home.clone()), serde_json::Map::new(), None);
     let mut screen = Screen::new(parts(), Some(saved), None);
     screen.clock(NOW, 0);
+    let session_tile = |r: &&Row| {
+        r.region == Region::Tiles && r.which == Which::Sessions && home.session(&r.key).is_some()
+    };
     let columns = |frame: &Frame| {
-        let rows = frame.rows.iter().filter(|r| r.region == Region::Tiles);
+        let rows = frame.rows.iter().filter(session_tile);
         rows.map(|r| r.margins.from).collect::<BTreeSet<_>>().len()
     };
-    for (cols, rows, across) in [(218, 60, 0), (219, 60, 2), (360, 93, 4)] {
+    for (cols, rows, across) in [
+        (75, 60, 1),
+        (76, 60, 2),
+        (91, 60, 2),
+        (92, 60, 1),
+        (131, 60, 1),
+        (132, 60, 2),
+        (218, 60, 2),
+        (219, 60, 2),
+        (360, 93, 4),
+    ] {
         screen.resize(cols, rows);
         assert_eq!(columns(screen.frame()), across, "{cols}");
     }
     let frame = screen.frame();
-    let tiles = frame.rows.iter().filter(|r| r.region == Region::Tiles);
     let mut heights = BTreeMap::new();
-    for row in tiles.filter(|r| home.session(&r.key).is_some()) {
+    for row in frame.rows.iter().filter(session_tile) {
         *heights.entry(row.key.clone()).or_insert(0) += 1;
     }
     let shown = Canvas::new(frame, 93, &Theme::default()).grid.text();
-    screen.settle(1_000);
-    let mut effects = screen.effects().into_iter();
-    let read = effects.find_map(|effect| match effect {
-        Effect::Ask(_, HomeRequest::Look { sessions, .. }) => Some(sessions),
-        _ => None,
-    });
-    let read = read.expect("the screen asks for what it shows");
+    let look = |screen: &mut Screen, ms| {
+        screen.settle(ms);
+        screen
+            .effects()
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::Ask(_, HomeRequest::Look { sessions, rows, .. }) => Some((sessions, rows)),
+                _ => None,
+            })
+            .expect("the screen asks for what it shows")
+    };
+    let (read, _) = look(&mut screen, 1_000);
     // The closed ones have a row each, which says nothing of what they did.
     let high = heights.into_iter().filter(|(_, rows)| *rows > 3);
     assert_eq!(read, high.map(|(id, _)| id).collect::<Vec<_>>());
@@ -1396,6 +1457,29 @@ fn a_large_window_shows_sessions_side_by_side_and_reads_only_those() {
         let start: String = text.chars().take(20).collect();
         assert!(shown.contains(&start), "{start}");
     }
+
+    // Inline grids request live rows only for the sessions the person can see.
+    screen.resize(80, 24);
+    let visible = |screen: &mut Screen, ms| {
+        let rows = screen.frame().rows.iter().filter(session_tile);
+        let ids = rows.map(|r| r.key.clone()).collect::<BTreeSet<_>>();
+        let (words, live) = look(screen, ms);
+        assert!(words.is_empty());
+        assert!(ids.iter().eq(live.iter()), "{ids:?} vs {live:?}");
+        ids
+    };
+    let before = visible(&mut screen, 2_000);
+    let first = screen.frame().rows.iter().find(session_tile).unwrap();
+    let first_id = first.key.clone();
+    let wheel = Input::Wheel {
+        by: 5,
+        col: first.margins.left,
+        row: first.y,
+    };
+    screen.input(wheel, 2_100);
+    let after = visible(&mut screen, 3_000);
+    assert!(before.contains(&first_id) && !after.contains(&first_id));
+    assert!(!after.is_subset(&before));
 }
 
 // [sessions.live] [sessions.search]
@@ -1592,4 +1676,39 @@ fn session_column_shortens_ultra_before_losing_the_icon_or_login() {
     ];
     let line = fit::line(identity(s, &home, &cx), status, cx.width);
     assert_eq!(line.text(), "(Claude) clb · Fable ultra  ● Working");
+}
+
+// [sessions.chapters] OpenCode has no grant to send the conversation
+// to another model. Shorten the visible answer on this screen.
+#[test]
+fn opencode_shows_a_local_summary_only_for_the_current_turn() {
+    for width in [40, 60, 80, 120, 240] {
+        let mut home = busy();
+        let mut session = session(SessionState::Done);
+        session.client = Client::OpenCode;
+        session.summary.clear();
+        session.turn_end = None;
+        let mut recent = upload();
+        recent.session.clone_from(&session.id);
+        recent.moments = vec![
+            moment(MomentKind::Asked, "Fix the test"),
+            moment(
+                MomentKind::Said,
+                "**Two tests passed.**\n\nTest output follows.",
+            ),
+        ];
+        home.recent = vec![recent];
+        let cx = cx(width, 10);
+        assert_eq!(doing(&session, &home, &cx), "Two tests passed.");
+        home.recent[0]
+            .moments
+            .push(moment(MomentKind::Asked, "Repeat"));
+        assert_eq!(doing(&session, &home, &cx), "");
+        home.recent[0]
+            .moments
+            .push(moment(MomentKind::Update, "Turn interrupted."));
+        assert_eq!(doing(&session, &home, &cx), "Turn interrupted.");
+        session.summary = "A saved summary.".into();
+        assert_eq!(doing(&session, &home, &cx), session.summary);
+    }
 }

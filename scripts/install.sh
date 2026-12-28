@@ -1,6 +1,6 @@
 #!/bin/sh
 # Copyright 2026 XTE Industries LLC
-# SPDX-License-Identifier: FSL-1.1-MIT
+# SPDX-License-Identifier: MIT
 
 set -eu
 
@@ -153,11 +153,14 @@ fetch() {
     output=$2
     shift 2
     attempt=1
-    until curl -fsSL --proto '=https' --proto-redir '=https' "$@" "$url" -o "$output"; do
+    # Keep only the successful attempt's --write-out value. Even an HTTP
+    # error can print an effective URL.
+    until result="$(curl -fsSL --proto '=https' --proto-redir '=https' "$@" "$url" -o "$output")"; do
         [ "$attempt" -lt 3 ] || err "failed to download $url after 3 attempts"
         sleep "$attempt"
         attempt=$((attempt + 1))
     done
+    printf '%s' "$result"
 }
 
 # Stops unless SHA256SUMS file $1 of release $2 is whole: not empty, ending in a newline,
@@ -185,9 +188,8 @@ valid_version() {
 resolve_version() {
     tag="${VAPOR_VERSION:-}"
     if [ -z "$tag" ]; then
-        latest_url="$(curl -fsSL --proto '=https' --proto-redir '=https' -o /dev/null \
-            -w '%{url_effective}' "https://github.com/${REPO}/releases/latest")" || \
-            err "failed to query latest release from GitHub"
+        latest_url="$(fetch "https://github.com/${REPO}/releases/latest" /dev/null \
+            --max-time 30 -w '%{url_effective}')" || exit 1
         tag="${latest_url##*/}"
         case "$tag" in
             v*) ;;
@@ -208,7 +210,10 @@ check_withdrawal() {
         *) platform=linux ;;
     esac
     query="product=vapor&version=$candidate&channel=stable&os=$platform&arch=${target%%-*}&install=script"
-    fetch "https://vapor.town/api/update/check?$query" "$tmpdir/check.json" --max-time 10 --max-filesize 65536
+    # The tag is known. Ask only for withdrawals so the Worker need not query
+    # GitHub's release API. Older Workers return the full reply parsed below.
+    fetch "https://vapor.town/api/update/check?$query" "$tmpdir/check.json" --max-time 10 --max-filesize 65536 \
+        -H 'Accept: application/vnd.vapor.withdrawals+json'
 
     # Minimal Linux images have awk but no JSON tool. Read the check response
     # (scalar fields, a latest object, and a blocked array). Stop on unfamiliar

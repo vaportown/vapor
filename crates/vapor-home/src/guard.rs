@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Takes the terminal for the screen, and puts it back as it was, also after a crash.
 
@@ -136,6 +136,7 @@ impl Tty {
                 let event = match ear.wait(&mut buffer) {
                     Heard::Bytes(n) => Event::bytes(&buffer[..n]),
                     Heard::Resized => Event::Resized,
+                    Heard::ReduceMotion(reduced) => Event::ReduceMotion(reduced),
                     Heard::End(signal) => Event::End(Some(signal)),
                     Heard::HungUp => Event::End(None),
                     Heard::Stopped => return ear,

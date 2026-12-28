@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 use super::*;
 use crate::projects::Catalog;
@@ -106,6 +106,41 @@ fn esc_or_a_tap_keeps_the_previous_folder_for_this_prompt() {
         t.reply(HomeReply::Started { id: "a".into() });
         t.paste("fix orchard.test");
         assert_eq!(folder(&t), ORCHARD);
+    }
+}
+
+// [prompt.choice] [prompt.start]
+#[test]
+fn recalling_a_prompt_respects_its_folder_override_until_edited() {
+    for cols in [40, 60, 80] {
+        let mut t = fresh();
+        t.cx.width = Margins::of(cols).width;
+        t.paste("fix orchard.test menu");
+        t.press("enter");
+        t.reply(HomeReply::Started { id: "a".into() });
+        t.typed_in(API, 1);
+        t.paste("fix orchard.test");
+        t.press("esc enter");
+        sent(&t, API, false);
+        t.reply(HomeReply::Started { id: "b".into() });
+        t.restart(None);
+        t.press("up");
+        assert_eq!(t.text(), "fix orchard.test");
+        assert_eq!(folder(&t), API);
+        t.press("up");
+        assert_eq!(folder(&t), ORCHARD);
+        t.press("down");
+        t.prompt.changed(&t.home, &t.cx);
+        assert_eq!(folder(&t), API);
+        assert!(!t.foot().contains("Auto"));
+        t.press("down");
+        assert_eq!(t.text(), "");
+        t.press("up enter");
+        assert_eq!(t.sent.len(), 3);
+        sent(&t, API, false);
+        t.reply(HomeReply::Started { id: "c".into() });
+        t.press("up space please enter");
+        sent(&t, ORCHARD, true);
     }
 }
 

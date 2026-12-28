@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! What the person types opens in Rex, also when they type it in another terminal.
 //!
@@ -124,15 +124,15 @@ fn opens_a_screen(client: Client, args: &[String]) -> bool {
     true
 }
 
-/// A bare Codex start, optionally with a prompt. Let Codex interpret its own
-/// options, profiles, subcommands, and conversation references.
-pub(crate) fn fresh_codex(args: &[String]) -> bool {
+/// Only a fresh command with an optional prompt uses the saved model.
+/// The native client owns its options, profiles, commands, and resumes.
+pub(crate) fn fresh_subscription(client: Client, args: &[String]) -> bool {
     match args {
         [] => true,
         [text] => {
             !text.starts_with('-')
-                && !matches!(text.as_str(), "resume" | "fork")
-                && opens_a_screen(Client::Codex, args)
+                && !matches!(text.as_str(), "resume" | "fork" | "help")
+                && opens_a_screen(client, args)
         }
         _ => false,
     }
@@ -140,21 +140,33 @@ pub(crate) fn fresh_codex(args: &[String]) -> bool {
 
 // [sessions.by-hand]
 #[test]
-fn codex_options_and_restores_keep_their_own_defaults() {
-    let fresh =
-        |args: &[&str]| fresh_codex(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>());
-    assert!(fresh(&[]));
-    assert!(fresh(&["Review this project"]));
-    for args in [
-        &["resume"][..],
-        &["fork"],
-        &["exec"],
-        &["--model=sol"],
-        &["-p", "work"],
-        &["-c", "model_reasoning_effort=low"],
-        &["resume", "--last"],
-    ] {
-        assert!(!fresh(args), "{args:?}");
+fn native_options_commands_and_restores_keep_their_own_defaults() {
+    for client in [Client::Codex, Client::Claude, Client::Antigravity] {
+        let fresh = |args: &[&str]| {
+            fresh_subscription(
+                client,
+                &args.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            )
+        };
+        assert!(fresh(&[]));
+        assert!(fresh(&["Review this project"]));
+        for command in commands(client) {
+            assert!(!fresh(&[command]), "{client:?} {command}");
+        }
+        for args in [
+            &["resume"][..],
+            &["fork"],
+            &["help"],
+            &["--resume"],
+            &["--continue"],
+            &["--model=sol"],
+            &["-p", "work"],
+            &["-c", "model_reasoning_effort=low"],
+            &["resume", "--last"],
+            &["--", "login"],
+        ] {
+            assert!(!fresh(args), "{client:?} {args:?}");
+        }
     }
 }
 
@@ -291,10 +303,18 @@ fn read(file: &Path) -> Option<HomeRequest> {
 /// With `--here`, so that the command never opens another tab.
 fn command(vapor: &Path, client: Client, args: &[String]) -> Command {
     let mut command = Command::new(vapor);
-    command
-        .arg(client.name().to_lowercase())
-        .arg(HERE)
-        .args(args);
+    command.arg(client.name().to_lowercase()).arg(HERE);
+    // Connection starts never enter Rex through this path. Keep the
+    // original ordinary choice if the tab opens after a default changed.
+    if client != Client::OpenCode
+        && !args
+            .iter()
+            .take_while(|arg| *arg != "--")
+            .any(|arg| arg == "--subscription")
+    {
+        command.arg("--subscription");
+    }
+    command.args(args);
     command
 }
 
@@ -417,15 +437,25 @@ mod tests {
             vapor_telemetry::fsutil::write_private_atomic(&file, &json).unwrap();
             assert_eq!(read(&file), Some(typed));
 
-            let command = command(Path::new("/bin/vapor"), client, &args);
-            assert_eq!(command.get_program(), "/bin/vapor");
-            let got: Vec<_> = command
-                .get_args()
-                .map(|arg| arg.to_str().unwrap())
-                .collect();
+            let tab = command(Path::new("/bin/vapor"), client, &args);
+            assert_eq!(tab.get_program(), "/bin/vapor");
+            let got: Vec<_> = tab.get_args().map(|arg| arg.to_str().unwrap()).collect();
             assert_eq!(got[0], client.name().to_lowercase());
             assert_eq!(got[1], "--here");
-            assert_eq!(got[2..], args);
+            // [sessions.by-hand] A subscription forwarded to a tab stays a
+            // subscription even if a paid default appears before the tab opens.
+            if client == OpenCode {
+                assert_eq!(got[2..], args);
+            } else {
+                assert_eq!(got[2], "--subscription");
+                assert_eq!(got[3..], args);
+                for args in [words(&["--subscription"]), words(&["--", "--subscription"])] {
+                    let tab = command(Path::new("/bin/vapor"), client, &args);
+                    let mut words = tab.get_args().skip(2);
+                    assert_eq!(words.next().unwrap(), "--subscription");
+                    assert_ne!(words.next(), Some(std::ffi::OsStr::new("--subscription")));
+                }
+            }
         }
         // Nothing starts from a file that says something else, and the file goes all the same.
         vapor_telemetry::fsutil::write_private_atomic(&file, br#"{"do":"show"}"#).unwrap();

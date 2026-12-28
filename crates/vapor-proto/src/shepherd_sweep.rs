@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Wire types for `vapor shepherd sweep`: a read-only audit of sessions, Rex panes,
 //! Git worktrees, pull requests, and landings to surface orphaned or unfinished work.
@@ -137,6 +137,7 @@ pub enum SweepKind {
     IdleWithUnmergedWork,
     StalledWaiting,
     StalledWorking,
+    StalledLimit,
     OrphanedWorktree,
     OrphanedPr,
     StalledLanding,
@@ -157,6 +158,7 @@ impl SweepKind {
             Self::IdleWithUnmergedWork => "idle_with_unmerged_work",
             Self::StalledWaiting => "stalled_waiting",
             Self::StalledWorking => "stalled_working",
+            Self::StalledLimit => "stalled_limit",
             Self::OrphanedWorktree => "orphaned_worktree",
             Self::OrphanedPr => "orphaned_pr",
             Self::StalledLanding => "stalled_landing",
@@ -239,6 +241,9 @@ pub enum SweepReason {
     WorkingWithoutUpdate {
         age_secs: u64,
     },
+    UnresolvedLimit {
+        age_secs: u64,
+    },
     Upgrade {
         work: u64,
         age_secs: u64,
@@ -276,6 +281,7 @@ enum SweepReasonCode {
     MissingNeedsNotification,
     WaitingTooLong,
     WorkingWithoutUpdate,
+    UnresolvedLimit,
     Upgrade,
     MissionWorkerNoReport,
     MissionNotActive,
@@ -426,6 +432,10 @@ impl Serialize for SweepReason {
                 w.code = Some(SweepReasonCode::WorkingWithoutUpdate);
                 w.age_secs = Some(*age_secs);
             }
+            Self::UnresolvedLimit { age_secs } => {
+                w.code = Some(SweepReasonCode::UnresolvedLimit);
+                w.age_secs = Some(*age_secs);
+            }
             Self::Upgrade { work, age_secs } => {
                 w.code = Some(SweepReasonCode::Upgrade);
                 w.work = Some(*work);
@@ -515,6 +525,9 @@ impl<'de> Deserialize<'de> for SweepReason {
                 age_secs: w.age_secs.ok_or_else(|| req("age_secs"))?,
             },
             SweepReasonCode::WorkingWithoutUpdate => Self::WorkingWithoutUpdate {
+                age_secs: w.age_secs.ok_or_else(|| req("age_secs"))?,
+            },
+            SweepReasonCode::UnresolvedLimit => Self::UnresolvedLimit {
                 age_secs: w.age_secs.ok_or_else(|| req("age_secs"))?,
             },
             SweepReasonCode::Upgrade => Self::Upgrade {
@@ -614,6 +627,12 @@ pub struct SessionSweepReport {
     pub since_secs: u64,
     pub stale_after_secs: u64,
     pub rex_status: SweepRexStatus,
+    /// Host connectivity at the start of the sweep.
+    #[serde(default)]
+    pub network: crate::network::Reading,
+    /// Live Codex sessions reporting a network wait, even if the host is back online.
+    #[serde(default)]
+    pub network_waits: Vec<String>,
     pub summary: SweepSummary,
     pub findings: Vec<SweepFinding>,
     pub unknowns: Vec<SweepUnknown>,
@@ -640,6 +659,13 @@ mod tests {
             since_secs: DEFAULT_SWEEP_SINCE_SECS,
             stale_after_secs: DEFAULT_SWEEP_STALE_SECS,
             rex_status: SweepRexStatus::Connected { panes: 3 },
+            network: crate::network::Reading {
+                state: crate::network::State::Offline,
+                since_secs: 1_699_999_995,
+                sampled_at_secs: 1_700_000_000,
+                last_online_secs: None,
+            },
+            network_waits: vec!["task-2".into()],
             summary: SweepSummary {
                 sessions_scanned: 4,
                 active_healthy: 2,
@@ -680,6 +706,14 @@ mod tests {
         let encoded = serde_json::to_string(&report).unwrap();
         let decoded: SessionSweepReport = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, report);
+
+        let mut older = serde_json::to_value(report).unwrap();
+        let fields = older.as_object_mut().unwrap();
+        fields.remove("network");
+        fields.remove("network_waits");
+        let decoded: SessionSweepReport = serde_json::from_value(older).unwrap();
+        assert_eq!(decoded.network.state, crate::network::State::Unknown);
+        assert!(decoded.network_waits.is_empty());
     }
 
     #[test]
@@ -747,6 +781,7 @@ mod tests {
             SweepReason::MissingNeedsNotification,
             SweepReason::WaitingTooLong { age_secs: 1800 },
             SweepReason::WorkingWithoutUpdate { age_secs: 7200 },
+            SweepReason::UnresolvedLimit { age_secs: 1800 },
             SweepReason::Upgrade {
                 work: 10,
                 age_secs: 1800,

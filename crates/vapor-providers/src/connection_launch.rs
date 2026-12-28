@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Run one native conversation on the connection its owner selected.
 //! Only the child receives the credential. Never print or serialize its Command.

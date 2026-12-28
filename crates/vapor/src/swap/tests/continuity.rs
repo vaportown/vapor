@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Real screen reads and synthetic clients for handoff and input races.
 
@@ -1759,6 +1759,9 @@ fn a_server_error_after_work_of_any_length_is_tried_again() {
             match reader.continuation_failure(output) {
                 FailureRead::Pending => std::thread::yield_now(),
                 FailureRead::Ready(failure) => break failure,
+                FailureRead::Reconnected { .. } => {
+                    panic!("a transcript cannot verify connectivity")
+                }
             }
         };
         let kind = failure.map(|failure| failure.kind);

@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Keep one refusal tied to the original conversation across polling,
 //! redraws, failed launches and subsequent walks of the harness pool.
@@ -388,9 +388,7 @@ impl FailureReader {
         let failure = tail
             .for_failure()
             .and_then(|records| self.parse_session_failure(records))
-            .filter(|failure| {
-                failure.kind != FailureKind::Transient || tail.for_automation().is_some()
-            });
+            .filter(|failure| !failure.kind.is_transient() || tail.for_automation().is_some());
         // A writer can replace or truncate and regrow the file while
         // preserving both length and mtime. Do not cache a moving read.
         if !revision.unchanged() {

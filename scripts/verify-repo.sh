@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Copyright 2026 XTE Industries LLC
-# SPDX-License-Identifier: FSL-1.1-MIT
+# SPDX-License-Identifier: MIT
 
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
@@ -52,6 +52,8 @@ workspace = json.loads(subprocess.check_output(
 pure = {"vapor-core", "vapor-events", "vapor-notify", "vapor-proto", "vapor-tls", "vapor-vt"}
 for package in workspace["packages"]:
     name = package["name"]
+    if package["license"] != "MIT":
+        errors.append(f"{name} must use the workspace MIT license.")
     for dep in package["dependencies"]:
         if dep["name"] == "vapor-test-support" and dep["kind"] != "dev":
             errors.append(f"{name} may use vapor-test-support only in dev-dependencies.")

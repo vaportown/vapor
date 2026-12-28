@@ -23,6 +23,8 @@ vapor monitor add --github-run vaportown/vapor#52040951746 \
   "Verify the published assets and report any failed job."
 ```
 
+To follow one attempt, use `owner/repo#123456@2` or a run URL ending in `/attempts/2` with matching builds of `vapor` and `vapord` from this source. An earlier attempt cannot complete this monitor. If the work needs an owner after the session ends, use a [mission wait](missions.md#wait-for-one-result-and-keep-other-work-moving).
+
 Vapor prints the monitor ID, polling interval, and session. For example, a build watch might print the following line.
 
 ```text

@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Another model that stands in for the default while that has no room.
 
@@ -282,10 +282,22 @@ fn another_effort_is_for_the_default_and_for_what_stands_in_for_it() {
     t.press("ctrl+s");
     assert!(t.sent.is_empty());
     t.press("shift+tab ctrl+s");
-    let [HomeRequest::SetDefault { choice }] = t.sent.as_slice() else {
-        panic!("{:?}", t.sent);
-    };
-    assert_eq!(names::words(choice), "Opus max Ultra");
+    assert!(
+        matches!(
+            &t.sent[..],
+            [HomeRequest::ChangeDefault {
+                edit: DefaultEdit::Model {
+                    model: Some(Family::Opus),
+                    effort: Some(Effort::Max),
+                    ultra: true,
+                    ..
+                },
+                ..
+            }]
+        ),
+        "{:?}",
+        t.sent
+    );
 }
 
 #[test]

@@ -1,0 +1,69 @@
+Use an API key or cloud profile with Codex, Claude Code, or Antigravity.
+
+  vapor connections here         Check what each client would use here
+  vapor connections list         See saved connections
+  vapor connections add          Set one up step by step
+  vapor connections show NAME    Check its client, model, and payer label
+
+These commands work offline. Saving a connection leaves your logins alone.
+Vapor can switch subscription logins at a limit. It never switches to a
+saved connection. Connections start on your chosen model and can incur charges.
+
+Check the subscription model and the connection separately with
+vapor connections here --json. Without access to the local service,
+the saved model is unverified. Set subscription models in Settings >
+New sessions or under [defaults] in ~/.config/vapor/config.toml.
+
+Start one session with the matching client
+  vapor codex --connection work
+  vapor claude --connection NAME
+  vapor agy --connection NAME
+  vapor codex --subscription
+
+A connection opens in this terminal. Use --subscription with any of
+the three clients to use a login once.
+Choose either --subscription or --connection NAME. A folder rule takes
+priority. If your administrator requires connections, logins are unavailable.
+
+Remember a connection for its client across folders
+  vapor connections default work
+  vapor connections forget codex
+
+After saving work for Codex, vapor codex uses it in folders without a rule.
+Your administrator's default takes priority over yours. Check the payer
+label before starting. Use codex, claude, or agy with forget to remove
+your preference. Other clients and folder rules keep their settings.
+
+Require a connection for new sessions in a folder and its subfolders
+  vapor connections bind NAME [DIR]
+  vapor connections unbind [DIR]
+  vapor connections remove NAME
+
+Without DIR, use the current folder. The closest binding wins. Other clients
+and connections stop before launch. Before removing a name, forget its
+default and unbind any folders that require it.
+
+Set up without prompts
+  vapor connections add work --source codex-api --model gpt-5 --payer Work \
+    --credential-env WORK_API_KEY
+
+Use the variable name only. Keep the key in your credential manager.
+Choose a model your provider offers. Only the provider can confirm billing.
+
+Sources and options
+  codex-api, claude-api, agy-gemini   --credential-env NAME
+  codex-provider                     --credential-env NAME --endpoint URL
+                                     --provider NAME
+  claude-gateway                     --credential-env NAME --endpoint URL
+  foundry                            --credential-env NAME --project RESOURCE
+  bedrock                            --cloud-profile NAME --location REGION
+  vertex, agy-adc                    --project ID --location REGION
+                                     [--credential-env NAME]
+
+For Vertex and Antigravity ADC, the variable names a credentials file.
+Antigravity uses a quota project in that file ahead of --project.
+For agy-adc, --location takes global, us, or eu.
+Use --profile NAME to choose a private profile within this connection.
+Add --json to a noninteractive command for structured output.
+The administrator's /etc/vapor/connections.json replaces your personal
+~/.config/vapor/connections.json.

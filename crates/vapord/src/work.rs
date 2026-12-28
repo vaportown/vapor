@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Local work requests. The authenticated conversation selects its own
 //! project. Reading a review assignment gives no rights over the owner.

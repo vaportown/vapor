@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Questions about processes, process groups, and a child's output, and the watchdog that
 //! ends a helper past its memory or time limit.

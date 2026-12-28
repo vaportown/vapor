@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Typed names such as `@sol` and `@max` in a prompt, and commands such as `/clear` at its
 //! start.
@@ -9,7 +9,7 @@
 
 use crate::cursor::Field;
 use crate::files::Found;
-use crate::picker::{has_connections, models, recent};
+use crate::picker::{has_connections, models, recent, restricted};
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
 use vapor_proto::home::{Choice, Client, Effort, Family, Home, Target};
@@ -107,11 +107,11 @@ impl Command {
 /// The order in which letters find a name: the model that each client starts with, the other
 /// models, a mission, and then the rest. It never follows what the person chose before, so a
 /// letter never changes its meaning.
-const MODELS: [Family; 14] = [
+const MODELS: [Family; 13] = [
     Family::Opus,
     Family::Sol,
     Family::Neon,
-    Family::DeepSeek,
+    Family::Kimi,
     Family::Fable,
     Family::Sonnet,
     Family::Astra,
@@ -120,7 +120,6 @@ const MODELS: [Family; 14] = [
     Family::Helium,
     Family::AntigravityOpus,
     Family::AntigravitySonnet,
-    Family::Kimi,
     Family::Glm,
 ];
 const EFFORTS: [Effort; 7] = [
@@ -251,7 +250,7 @@ fn known(home: &Home) -> impl Iterator<Item = Word> {
         .chain(folders)
         .chain([Word::Folders])
         .filter(move |word| {
-            !home.models.is_empty()
+            (!restricted(home) && !home.models.is_empty())
                 || (has_connections(home) && matches!(word, Word::Folder(_) | Word::Folders))
         })
 }
@@ -277,7 +276,7 @@ pub(crate) fn matches(word: &str, home: &Home) -> Vec<Word> {
         known(home).filter(level).collect()
     } else if word.starts_with('/') {
         let ready = |command: &Command| {
-            !home.models.is_empty()
+            (!restricted(home) && !home.models.is_empty())
                 || (has_connections(home)
                     && !matches!(
                         command,
@@ -386,7 +385,6 @@ mod tests {
         for (letters, name) in [
             ("a", "Astra"),
             ("c", "Carbon"),
-            ("d", "DeepSeek"),
             ("f", "Fable"),
             ("h", "Helium"),
             ("k", "Kimi"),
@@ -410,6 +408,7 @@ mod tests {
         ] {
             assert_eq!(first(letters).as_deref(), Some(name), "{letters}");
         }
+        assert_eq!(first("deepseek"), None);
         assert_eq!(first("z"), None);
         assert_eq!(first(""), Some("Sol xhigh".into()), "the last choice");
         // Antigravity serves a Hydrogen too, but nobody can pick it.

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Copyright 2026 XTE Industries LLC
-# SPDX-License-Identifier: FSL-1.1-MIT
+# SPDX-License-Identifier: MIT
 
 # Checks the TLA+ models with TLC. The models must pass. Each broken copy must fail, and
 # for its own reason: a check that can't fail proves nothing. Needs Java and Python.

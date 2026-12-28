@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Advance past a confirmed turn limit only when a later turn is waiting.
 //! This is a local status, never a response, an excerpt or an expense.

@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 use super::*;
 use crate::notifications::{ListQuery, Step};
@@ -1618,6 +1618,29 @@ fn timed_auto_stop_question_expiry_and_dismiss_reach_unread_with_structured_keys
     );
 }
 
+// [queue.first]
+#[test]
+fn a_long_mission_result_fits_the_notice_or_points_to_the_log() {
+    const LIMIT: usize = vapor_notify::record::MAX_BODY;
+    let mut notice = NewNotice {
+        key: "lifecycle".into(),
+        title: "Mission finished".into(),
+        body: "例".repeat(LIMIT),
+        failed: false,
+        choices: vec!["Archive".into(), "Keep paused".into()],
+    };
+    let content = notice.content("m-dns");
+    content.check().unwrap();
+    assert_eq!(content.body.as_ref(), Some(&notice.body));
+    assert!(content.detail.is_none());
+
+    notice.body.push('a');
+    let content = notice.content("m-dns");
+    content.check().unwrap();
+    assert!(content.body.unwrap().ends_with('…'));
+    assert!(content.detail.unwrap().contains("vapor mission show m-dns"));
+}
+
 #[test]
 fn lifecycle_notice_archive_action_archives_mission_and_keep_paused_leaves_it_paused() {
     let db = store();
@@ -2408,4 +2431,223 @@ fn a_progress_report_can_pause_before_a_required_check_passes() {
     assert!(!stored.done);
     assert_eq!(stored.status, Status::Paused);
     assert!(stored.checks.is_some());
+}
+
+// [missions.reads-only] An agent cannot register a new network or program source.
+#[test]
+fn watch_scope_and_maintenance_follow_the_approved_start() {
+    let db = store();
+    let mut new = NewMission {
+        key: "observed".into(),
+        title: "Build".into(),
+        brief: "Track releases.".into(),
+        folder: "/src/vapor".into(),
+        by: Author::Agent("agent".into()),
+        auto_stop: None,
+    };
+    let plan: Plan = serde_json::from_value(serde_json::json!({"watches":{
+        "sources":{"endpoint":{"kind":"http","target":"https://example.org/health"}},
+        "watch":[{"key":"health","any":["endpoint"]}],"maintain":true
+    }}))
+    .unwrap();
+    let launch = Launch {
+        plan: plan.clone(),
+        ..Launch::default()
+    };
+    let create = |n: &NewMission| db.create_mission_with_plan(n, NOW, None, &[], Some(&launch));
+    assert!(create(&new).is_err());
+    new.by = Author::Person;
+    new.auto_stop = Some(StopPolicy::default());
+    assert!(create(&new).is_err());
+    new.auto_stop = None;
+    let id = create(&new).unwrap().0.id;
+    let edit = Edit {
+        folder: Some("/other".into()),
+        ..Default::default()
+    };
+    assert!(
+        db.edit_mission(&id, &edit, Author::Chat, Some("chat"), NOW + 1)
+            .is_err()
+    );
+    assert!(
+        db.edit_mission(&id, &edit, Author::Person, None, NOW + 1)
+            .is_err()
+    );
+    let change = Edit {
+        auto_stop: Some(AutoStop::when_done(Default::default())),
+        ..Default::default()
+    };
+    assert!(
+        db.edit_mission(&id, &change, Author::Person, None, NOW + 1)
+            .is_err()
+    );
+    // [missions.chat] Do not offer approval for an incompatible stop policy.
+    let mission = db.mission_record(&id).unwrap().unwrap();
+    assert_eq!(
+        db.propose_mission_edit(HOST, &mission, "outside", &change, NOW + 1)
+            .unwrap_err(),
+        "Choose a standing mission or automatic completion."
+    );
+    let changed = Edit {
+        plan: Some(Plan::default()),
+        ..edit
+    };
+    db.edit_mission(&id, &changed, Author::Person, None, NOW + 2)
+        .unwrap();
+    let saved = db.managed_mission(&id).unwrap().unwrap();
+    let m: serde_json::Value = serde_json::from_str(&saved.manager).unwrap();
+    assert!(m["plan"]["watches"].is_null());
+    assert!(
+        m["watches"]["ignore_through"]
+            .as_u64()
+            .is_some_and(|n| n > 0)
+    );
+    assert!(m["watches"]["rules"].is_null());
+    assert!(m["watches"]["approved_folder"].is_null());
+    assert_eq!(m["turns"], 0);
+}
+
+// [missions.chat] Approving --keep-going changes only the stop policy.
+#[test]
+fn removing_auto_stop_preserves_pending_waits_and_evidence() {
+    let db = store();
+    let id = start(&db, "keep-going").id;
+    let plan: Plan = serde_json::from_value(serde_json::json!({
+        "report_at": NOW + 3600,
+        "watches":{"wait":[{"key":"build","after_secs":300}]}
+    }))
+    .unwrap();
+    let edit = Edit {
+        plan: Some(plan),
+        limit: Some(Limit::Fuel(100)),
+        auto_stop: Some(AutoStop::when_done(StopPolicy::default())),
+        ..Edit::default()
+    };
+    let mission = db
+        .edit_mission(&id, &edit, Author::Person, None, NOW)
+        .unwrap();
+    let read = || db.managed_mission(&id).unwrap().unwrap();
+    let mut saved: serde_json::Value = serde_json::from_str(&read().manager).unwrap();
+    saved["watches"]["initialized"] = true.into();
+    saved["watches"]["rules"]["build"] = serde_json::json!({
+        "rule":{"key":"build","after_secs":300},"once":true,"armed_at":NOW,"next":NOW+300
+    });
+    saved["watches"]["objectives"]["ship"] = serde_json::json!({
+        "state":"working","next":"Verify the package.","evidence":"Build started.",
+        "unchanged":0,"changed_at":NOW
+    });
+    let mut held = step(&mission);
+    held.manager = saved.to_string();
+    assert!(db.step_mission(HOST, &held, NOW).unwrap());
+    let before = read();
+    assert!(before.mission.auto_stop.is_some());
+    let keep = Edit {
+        auto_stop: Some(AutoStop::Off),
+        ..Edit::default()
+    };
+    let ask = db
+        .propose_mission_edit(HOST, &before.mission, "outside", &keep, NOW + 1)
+        .unwrap();
+    answer(
+        &db,
+        &db.notification(&ask).unwrap().unwrap(),
+        "allow_once",
+        None,
+    );
+    let after = read();
+    assert_eq!(after.mission.auto_stop, None);
+    assert_eq!(after.mission.limit, Some(100));
+    assert_eq!(after.manager, before.manager);
+}
+
+// [missions.turn] Changing the report time cannot replay consumed observations.
+#[test]
+fn changing_a_deadline_preserves_the_watch_cursor_and_objectives() {
+    let db = store();
+    let m = start(&db, "cursor");
+    let mut held = step(&m);
+    held.manager=serde_json::json!({
+        "turns":{"watched":7},
+        "watches":{"objectives":{"ship":{"state":"working","next":"Check receipts.","evidence":"Upload submitted.","unchanged":0,"changed_at":NOW}}},
+        "look_at":NOW+86400,
+    }).to_string();
+    assert!(db.step_mission(HOST, &held, NOW).unwrap());
+    let plan = Plan {
+        report_at: Some(NOW + 3600),
+        ..Default::default()
+    };
+    let edit = Edit {
+        plan: Some(plan.clone()),
+        ..Default::default()
+    };
+    let changed = db
+        .edit_mission(&m.id, &edit, Author::Person, None, NOW + 1)
+        .unwrap();
+    let saved = db.managed_mission(&m.id).unwrap().unwrap();
+    let state: serde_json::Value = serde_json::from_str(&saved.manager).unwrap();
+    assert_eq!(state["watches"]["objectives"]["ship"]["state"], "working");
+    assert_eq!(state["turns"]["watched"], 7);
+    let reapply = Edit {
+        title: Some("New title".into()),
+        ..edit
+    };
+    let renamed = db
+        .edit_mission(&m.id, &reapply, Author::Person, None, NOW + 2)
+        .unwrap();
+    assert_eq!(renamed.brief_revision, changed.brief_revision);
+    let scoped = Edit {
+        brief: Some("A new task.".into()),
+        ..Default::default()
+    };
+    db.edit_mission(&m.id, &scoped, Author::Person, None, NOW + 3)
+        .unwrap();
+    let scoped = db.managed_mission(&m.id).unwrap().unwrap();
+    let state: serde_json::Value = serde_json::from_str(&scoped.manager).unwrap();
+    assert_eq!(state["watches"]["ignore_through"], renamed.last_line);
+    assert!(state["watches"]["objectives"].is_null());
+    assert!(state["look_at"].is_null());
+    assert_eq!(state["turns"]["planned"], 7);
+}
+
+// [missions.reads-only] A previous release could change a folder without
+// understanding the pinned plan. Only a new authorization can rebind it.
+#[test]
+fn editing_another_field_cannot_rebind_a_watch_after_a_downgrade() {
+    let db = store();
+    let m = start(&db, "bound");
+    let plan:Plan=serde_json::from_value(serde_json::json!({"watches":{
+        "sources":{"artifact":{"kind":"file","target":"result"}},"wait":[{"key":"ready","any":["artifact"]}]
+    }})).unwrap();
+    let edit = Edit {
+        plan: Some(plan),
+        ..Edit::default()
+    };
+    db.edit_mission(&m.id, &edit, Author::Person, None, NOW + 1)
+        .unwrap();
+    let scope = || {
+        let saved = db.managed_mission(&m.id).unwrap().unwrap();
+        let state: serde_json::Value = serde_json::from_str(&saved.manager).unwrap();
+        state["watches"]["approved_folder"].clone()
+    };
+    assert_eq!(scope(), m.folder);
+    db.write_missions(|c| {
+        c.execute_cached(
+            "UPDATE missions SET folder='/moved' WHERE id=?1",
+            &[m.id.as_str().into()],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let change = Edit {
+        brief: Some("A different task.".into()),
+        ..Default::default()
+    };
+    assert!(
+        db.edit_mission(&m.id, &change, Author::Chat, Some("chat"), NOW + 2)
+            .is_err()
+    );
+    assert_eq!(scope(), m.folder);
+    db.edit_mission(&m.id, &edit, Author::Person, None, NOW + 3)
+        .unwrap();
+    assert_eq!(scope(), "/moved");
 }

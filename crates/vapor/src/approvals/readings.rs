@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Run the fixed rules for every plausible reading. A large Codex menu may
 //! take longer than an input cycle. Keep one worker for that session at most.

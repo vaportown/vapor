@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Project-owned examples and local replay records. Opening a catalog, querying
 //! Field and evaluating a mission never execute a project's test command.
@@ -941,6 +941,99 @@ pub fn exit_ok(action: &Action, report: &Report) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // [field.project]
+    #[test]
+    fn only_the_latest_clean_replay_for_these_inputs_can_pass() {
+        use vapor_proto::field::{Draft, Kind};
+        use vapor_store::field::Author;
+
+        let db = VaporStore::open_in_memory("fixture").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("fixture");
+        fs::write(&file, "source").unwrap();
+        let mut check =
+            serde_json::from_str::<Catalog>(include_str!("../../../.vapor/checks.json"))
+                .unwrap()
+                .checks
+                .remove(0);
+        check.tests = vec!["fixture".into()];
+        let mut snapshot = Snapshot {
+            dir: dir.path().to_owned(),
+            project: "test".into(),
+            revision: "a".repeat(40),
+            clean: true,
+            checks: vec![],
+        };
+        let state = |s: &Snapshot| s.finding(&db, &check, false).unwrap().state;
+        let mut attempt = Attempt {
+            number: 0,
+            worktree: worktree(dir.path()),
+            revision: snapshot.revision.clone(),
+            clean: true,
+            digest: digest(dir.path(), &check).unwrap(),
+            decision: None,
+            author: None,
+            started: 10,
+            finished: Some(11),
+            outcome: CheckOutcome::Passed,
+            failed_case: None,
+        };
+        let replay = |a: &mut Attempt| {
+            a.number = db.begin_check("test", &check.id, a).unwrap();
+            db.finish_check("test", &check.id, a).unwrap();
+        };
+
+        assert_eq!(state(&snapshot), State::Missing);
+        replay(&mut attempt);
+        assert_eq!(state(&snapshot), State::Passed);
+        snapshot.clean = false;
+        assert_eq!(state(&snapshot), State::Stale);
+        snapshot.clean = true;
+        snapshot.revision = "b".repeat(40);
+        assert_eq!(state(&snapshot), State::Stale);
+        snapshot.revision.clone_from(&attempt.revision);
+        fs::write(&file, "changed").unwrap();
+        assert_eq!(state(&snapshot), State::Stale);
+        fs::write(&file, "source").unwrap();
+        assert_eq!(state(&snapshot), State::Passed);
+
+        // An interrupted replay retires the previous pass as soon as it starts.
+        attempt.number = db.begin_check("test", &check.id, &attempt).unwrap();
+        assert_eq!(state(&snapshot), State::Incomplete);
+        attempt.outcome = CheckOutcome::Incomplete;
+        db.finish_check("test", &check.id, &attempt).unwrap();
+        assert_eq!(state(&snapshot), State::Incomplete);
+        attempt.outcome = CheckOutcome::Failed;
+        replay(&mut attempt);
+        assert_eq!(state(&snapshot), State::Failed);
+        attempt.outcome = CheckOutcome::Passed;
+        attempt.clean = false;
+        replay(&mut attempt);
+        assert_eq!(state(&snapshot), State::Stale);
+        attempt.clean = true;
+        attempt.author = Some("worker".into());
+        replay(&mut attempt);
+        assert_eq!(state(&snapshot), State::Advisory);
+        attempt.author = None;
+        replay(&mut attempt);
+        assert_eq!(state(&snapshot), State::Passed);
+        db.field_write(
+            "test",
+            Author::Person,
+            &Draft {
+                topic: check.id.clone(),
+                text: "Wait for a new run".into(),
+                kind: Kind::Decision,
+                file: None,
+                replaces: None,
+                source: None,
+            },
+            || 12,
+        )
+        .unwrap();
+        assert_eq!(state(&snapshot), State::Stale);
+    }
 
     // [field.project]
     #[test]

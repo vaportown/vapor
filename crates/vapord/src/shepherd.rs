@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Pull request shepherd for GitHub: tracks internal and external pull requests across
 //! restarts, monitors review feedback, conflicts, CI failures, and merges,

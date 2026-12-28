@@ -1,5 +1,5 @@
 # Copyright 2026 XTE Industries LLC
-# SPDX-License-Identifier: FSL-1.1-MIT
+# SPDX-License-Identifier: MIT
 """Run offline. Set FIELD_BIN to include the standalone CLI checks."""
 
 import io
@@ -15,6 +15,7 @@ from eval.validate import validate
 from lab import offline, run
 from retrieve import Index
 from sample import HARBOR, HERE, Sample, write_snapshot
+from test_bench_fuel import BenchFuelTest  # noqa: F401 - executed by unittest.main()
 
 BINARY = Path(os.environ.get("FIELD_BIN", HERE.parents[1] / "target/debug/vapor-field"))
 FIXTURE = json.loads(HARBOR.read_text())

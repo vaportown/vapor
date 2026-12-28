@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 use super::*;
 use proptest::prelude::*;
@@ -649,6 +649,99 @@ fn late_codex_command_exits_keep_the_same_turns_usage_limit() {
 }
 
 #[test]
+// [limit.switch] The next message can reach Codex before the previous commands exit.
+fn late_codex_exits_across_two_refusals_preserve_only_the_latest_failure() {
+    let first = codex_quota_end();
+    let next = codex(1_800, json!({"type":"task_started","turn_id":"notice"}));
+    let mut refused = failed(1_500, json!("usage_limit_exceeded"));
+    refused["payload"]["turn_id"] = json!("notice");
+    let mut rows = vec![
+        codex(5_000, json!({"type":"task_started","turn_id":"build"})),
+        first,
+        codex(1_900, json!({"type":"thread_settings_applied"})),
+        next,
+        codex(
+            1_700,
+            json!({"type":"item_completed","turn_id":"notice",
+            "item":{"type":"UserMessage","content":[{"type":"text","text":"Vapor: A pull request merged."}]}}),
+        ),
+        codex(1_600, json!({"type":"token_count"})),
+        refused,
+    ];
+    let latest = codex_turn_failure(&lines(&rows)).unwrap();
+    assert_eq!(latest.at_ms, NOW_MS - 1_500);
+    for i in 1..=3 {
+        rows.push(prior_command_exit(1_500 - 400 * i as u64, i));
+        let log = lines(&rows);
+        assert!(codex_limit_still_current(&log, NOW_MS - 1_000, None));
+        assert_eq!(codex_turn_failure(&log).as_ref(), Some(&latest));
+        assert!(codex_failure_candidate(&log));
+    }
+
+    // [limit.safe] Do not infer ownership from timestamps or the screen alone.
+    let blocked = |rows: &[Value]| {
+        let log = lines(rows);
+        assert!(!codex_limit_still_current(&log, NOW_MS - 1_000, None));
+        assert!(codex_turn_failure(&log).is_none());
+    };
+    blocked(&rows[2..]);
+    // A network lookup failure cannot connect two turns for a switch.
+    for index in [1, 6] {
+        let mut mixed = rows.clone();
+        mixed[index]["payload"]["error"] = codex_routing_error();
+        blocked(&mixed);
+    }
+    // A queued turn can open in the same millisecond as the previous refusal.
+    let mut adjacent = rows.clone();
+    adjacent.remove(2);
+    adjacent[2]["timestamp"] = adjacent[1]["timestamp"].clone();
+    let tied = lines(&adjacent);
+    assert_eq!(codex_turn_failure(&tied).as_ref(), Some(&latest));
+    assert!(codex_limit_still_current(&tied, latest.at_ms, None));
+    for index in [1, 2] {
+        let mut coarse = adjacent.clone();
+        coarse[index]["timestamp"] = json!(stamp(NOW_MS - 2_000).replace(".000Z", "Z"));
+        blocked(&coarse);
+    }
+    adjacent[2]["timestamp"] = json!(stamp(NOW_MS - 2_001));
+    blocked(&adjacent);
+    let mut disputed = rows.clone();
+    disputed[1]["payload"]["error"]["turn_id"] = json!("other");
+    blocked(&disputed);
+    let partial = lines(&rows);
+    assert!(codex_turn_failure(partial.trim_end()).is_none());
+    assert!(!codex_limit_still_current(
+        partial.trim_end(),
+        latest.at_ms,
+        None
+    ));
+    for (row, path, value) in [
+        (1, "/payload/turn_id", json!("unrelated")),
+        (1, "/payload/last_agent_message", json!("Finished")),
+        (1, "/payload/error/codex_error_info", json!("other")),
+        (3, "/payload/turn_id", json!("build")),
+        (7, "/payload/started_at_ms", json!(NOW_MS - 1_900)),
+        (8, "/payload/turn_id", json!("unrelated")),
+        (9, "/payload/item/status", json!("inProgress")),
+    ] {
+        let mut bad = rows.clone();
+        *bad[row].pointer_mut(path).unwrap() = value;
+        blocked(&bad);
+    }
+    for activity in [
+        started(200),
+        codex(200, json!({"type":"turn_aborted","turn_id":"notice"})),
+        codex(200, json!({"type":"user_message","message":"Stop"})),
+        codex(200, json!({"type":"agent_message","message":"Continuing"})),
+    ] {
+        let mut more = rows.clone();
+        more.push(activity);
+        more.push(prior_command_exit(100, 9));
+        blocked(&more);
+    }
+}
+
+#[test]
 fn late_codex_command_exits_allow_rollout_write_skew_and_failed_exit_status() {
     let mut skewed = prior_command_exit(500, 7);
     // Process exited 8 ms before the rollout writer stamped the JSON line.
@@ -1040,6 +1133,77 @@ fn codex_failures_that_asking_again_can_get_past() {
         codex_turn_failure(&lines(&[other("the model refused this request")])),
         None
     );
+}
+
+fn codex_routing_error() -> Value {
+    json!({"message":"workspace routing discovery failed","codex_error_info":"other"})
+}
+
+// [sessions.by-hand] The editor can be idle for hours after the connection drops.
+#[test]
+fn codex_workspace_routing_failure_requires_an_unanswered_completion() {
+    let error = codex_routing_error();
+    let completion = |error: Value| {
+        codex(
+            5_000,
+            json!({"type":"task_complete","turn_id":"t1",
+            "last_agent_message":null,"error":error}),
+        )
+    };
+    let end = completion(error.clone());
+    let tail = lines(&[started(9_000), end.clone()]);
+    let failure = codex_turn_failure(&tail).expect("retry the failed workspace lookup");
+    assert_eq!(failure.kind, FailureKind::CodexRouting);
+    assert_eq!(failure.at_ms, NOW_MS - 5_000);
+    assert_eq!(failure.recent, 1);
+    assert!(failure.summary.contains("routing"));
+    assert!(!failure.kind.can_move());
+    let policy = ContinuationPolicy::default();
+    let due = failure.at_ms + policy.first_wait_ms;
+    assert_eq!(
+        policy.decide(&failure, 0, &[], None, NOW_MS),
+        WaitUntil(due)
+    );
+    assert_eq!(
+        policy.decide(&failure, 0, &[], None, due),
+        ContinuationDecision::CheckNetwork
+    );
+    for decision in [
+        policy.decide(&failure, 0, &[], Some(failure.at_ms), due),
+        policy.decide(&failure, failure.at_ms, &[], None, due),
+        policy.decide(&failure, 0, &[due], None, due),
+        policy.decide(&failure, 0, &[], None, due + policy.window_ms),
+    ] {
+        assert!(matches!(decision, LeaveToPerson(_)));
+    }
+    assert_eq!(codex_turn_failure(tail.trim_end()), None);
+    for later in [
+        started(0),
+        codex(0, json!({"type":"turn_aborted","turn_id":"t1"})),
+        codex(0, json!({"type":"user_message","message":"stop"})),
+        codex(
+            0,
+            json!({"type":"task_complete","last_agent_message":"done"}),
+        ),
+    ] {
+        assert_eq!(codex_turn_failure(&lines(&[end.clone(), later])), None);
+    }
+    for event in ["error", "stream_error", "agent_message", "exec_command_end"] {
+        let mut quoted = error.clone();
+        quoted["type"] = json!(event);
+        assert_eq!(codex_turn_failure(&lines(&[codex(0, quoted)])), None);
+    }
+    let mut replied = end;
+    replied["payload"]["last_agent_message"] = json!("done");
+    assert_eq!(codex_turn_failure(&lines(&[replied])), None);
+    for other in [
+        json!({"message":"workspace routing discovery failed: access denied","codex_error_info":"other"}),
+        json!({"message":"workspace routing discovery failed","codex_error_info":"bad_request"}),
+        json!({"message":"workspace routing discovery failed"}),
+        json!({"message":"another error","codex_error_info":"other"}),
+    ] {
+        assert_eq!(codex_turn_failure(&lines(&[completion(other)])), None);
+    }
 }
 
 // [limit.switch] Codex 0.179 retries brief refusals itself before ending the turn.
@@ -3437,13 +3601,41 @@ fn check(failure: Option<TurnFailure>, now_ms: u64) {
     };
     well_formed(&failure);
     let decision = ContinuationPolicy::default().decide(&failure, 0, &[], None, now_ms);
-    if failure.kind != FailureKind::Transient {
+    if !failure.kind.is_transient() {
         assert!(matches!(decision, LeaveToPerson(_)));
     }
 }
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(96))]
+
+    // [limit.switch] [limit.safe] Command completion order need not match turn order.
+    #[test]
+    fn late_codex_exits_require_each_command_to_start_before_its_own_refusal(
+        owners in prop::collection::vec((0usize..3, 0u64..5), 1..7),
+    ) {
+        let mut rows = Vec::new();
+        let turns = [("build", 2_000), ("notice", 1_500), ("retry", 1_000)];
+        for (id, at) in turns {
+            rows.push(codex(at + 300, json!({"type":"task_started", "turn_id":id})));
+            let mut end = failed(at, json!("usage_limit_exceeded"));
+            end["payload"]["turn_id"] = json!(id);
+            rows.push(end);
+        }
+        let refusal = codex_turn_failure(&lines(&rows)).unwrap();
+        let mut valid = true;
+        for (i, (owner, offset)) in owners.into_iter().enumerate() {
+            let mut exit = prior_command_exit(900 - i as u64 * 100, i as u32);
+            let (id, at) = turns[owner];
+            exit["payload"]["turn_id"] = json!(id);
+            exit["payload"]["started_at_ms"] = json!(NOW_MS - at + 1 - offset);
+            valid &= offset > 1;
+            rows.push(exit);
+        }
+        let tail = lines(&rows);
+        prop_assert_eq!(codex_limit_still_current(&tail, refusal.at_ms, None), valid);
+        prop_assert_eq!(codex_turn_failure(&tail), valid.then_some(refusal));
+    }
 
     #[test]
     fn only_an_ordered_suffix_of_prior_command_exits_preserves_a_refusal(
@@ -3472,6 +3664,14 @@ proptest! {
         // The screen notice predates every generated exit. A command
         // already finished when the notice appears cannot supersede it.
         prop_assert_eq!(codex_limit_still_current(&tail, NOW_MS - 2_101, None), expected);
+
+        rows[0]["payload"]["error"] = codex_routing_error();
+        let mut routing = lines(&rows);
+        if !complete {
+            routing.pop();
+        }
+        prop_assert_eq!(codex_turn_failure(&routing).is_some(), expected);
+        prop_assert!(!codex_limit_still_current(&routing, NOW_MS - 2_101, None));
     }
 
     #[test]
@@ -3587,7 +3787,19 @@ proptest! {
         }
         let at_ms = failure.at_ms;
         let policy = ContinuationPolicy::default();
-        match policy.decide(&failure, started, &attempts, typed, now_ms) {
+        let decision = policy.decide(&failure, started, &attempts, typed, now_ms);
+        if !limit {
+            let mut lookup = failure.clone();
+            lookup.kind = FailureKind::CodexRouting;
+            let expected = if decision == Continue {
+                ContinuationDecision::CheckNetwork
+            } else {
+                decision
+            };
+            prop_assert_eq!(policy.decide(&lookup, started, &attempts, typed, now_ms), expected);
+        }
+        match decision {
+            ContinuationDecision::CheckNetwork => prop_assert!(false, "unexpected connection check"),
             Continue => {
                 prop_assert!(!limit && at_ms > started && at_ms <= now_ms);
                 prop_assert!(now_ms - at_ms >= FIRST_WAIT_MS && now_ms - at_ms < WINDOW_MS);

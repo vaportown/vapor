@@ -469,8 +469,13 @@ assert(rex.exec.start({ "/bin/sh", "-c", 'cat "$1"; echo; echo bye', "sh", rex.a
       if line == "bye" then return rex.stop() end
       local ask = rex.json.decode(line)
       if ask then
-        local done, why = run[ask.run](ask)
-        say({ to = ask.id, done = done or nil, no = not done and (why or "no reason") or nil })
+        local action = run[ask.run]
+        if action then
+          local done, why = action(ask)
+          say({ to = ask.id, done = done or nil, no = not done and (why or "no reason") or nil })
+        else
+          say({ to = ask.id, no = "unknown command" })
+        end
       end
     end
   end,

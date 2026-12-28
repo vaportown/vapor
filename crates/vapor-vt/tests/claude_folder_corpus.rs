@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Claude Code's folder question, read from a corpus of screens the way a session reads a
 //! live screen before it answers. The format is in the header of

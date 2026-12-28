@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Read a successful turn's identifier and finish time for one authorized local wrapper.
 use super::{binding, unavailable};

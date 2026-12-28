@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Supervision that keeps a wrapped agent moving and says when it cannot.
 //!
@@ -1055,6 +1055,13 @@ impl Status {
         }
     }
 
+    pub(crate) fn waiting_for_network(mut self) -> Self {
+        if self.activity == SessionActivity::Working {
+            self.detail = Some(LiveActivity::WaitingForNetwork);
+        }
+        self
+    }
+
     #[must_use]
     pub const fn switching() -> Self {
         Self {
@@ -1127,7 +1134,7 @@ impl Status {
 /// Identify the activity from a bounded prefix, but check the entire timer
 /// even when a long command pushes it past the prefix. With two panes the
 /// working conversation may be on either side.
-fn codex_activity_row(row: &[char], require_timer: bool) -> bool {
+pub(crate) fn codex_activity_row(row: &[char], require_timer: bool) -> bool {
     if !matches!(row, ['◦' | '•', ' ', ..]) {
         return false;
     }
@@ -1580,14 +1587,29 @@ impl StatusTracker {
     /// The event to send now, if the status changed. `answering` is true while the
     /// wrapper is itself answering what is on screen.
     pub fn poll(&mut self, now: Instant, now_secs: u64, answering: bool) -> Option<PoolEvent> {
+        self.poll_with_network(now, now_secs, answering, false)
+    }
+
+    pub(crate) fn poll_with_network(
+        &mut self,
+        now: Instant,
+        now_secs: u64,
+        answering: bool,
+        checking_route: bool,
+    ) -> Option<PoolEvent> {
         let switching = self.switching.then(Status::switching);
         let notice = self.notice.as_ref().filter(|_| self.is_idle());
         let question = self.working_question.as_ref().filter(|_| self.is_working());
+        // Shepherd sees a pending retry. The client itself is idle and can
+        // accept input, including a message that cancels this retry.
+        let network =
+            (checking_route && self.is_idle()).then(|| Status::working().waiting_for_network());
         let desired = switching
             .as_ref()
             .or(self.hold.as_ref())
             .or(notice)
             .or(question)
+            .or(network.as_ref())
             .or(self.base.as_ref());
         if desired != self.desired.as_ref() {
             self.desired = desired.cloned();
@@ -1671,6 +1693,11 @@ const TYPED_SLACK_MS: u64 = 5;
 pub(crate) enum FailureRead {
     Pending,
     Ready(Option<TurnFailure>),
+    /// The same eligible lookup remained under supervision through the outage.
+    Reconnected {
+        failure: TurnFailure,
+        eligible_ms: u64,
+    },
 }
 
 /// What the session loop saw at one instant.
@@ -1694,6 +1721,8 @@ pub struct Observed {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContinueAction {
     Nothing,
+    /// Verify connectivity for this failure without charging an attempt.
+    CheckNetwork(String),
     /// Write these bytes to the client.
     Type(Vec<u8>),
     /// Retrying stopped; tell the person, with this summary of the last failure.
@@ -1737,6 +1766,23 @@ pub struct Continuation {
 }
 
 impl Continuation {
+    /// Don't interrupt a client if the retry would exceed its budget.
+    pub(crate) fn may_retry(&self, failure: &TurnFailure, seen: Observed) -> bool {
+        self.enabled
+            && self.is_quiet()
+            && self.entered.is_none()
+            && matches!(
+                self.policy.decide(
+                    failure,
+                    self.client_started_ms,
+                    &self.attempts_ms,
+                    seen.last_typed_ms,
+                    seen.now_ms,
+                ),
+                ContinuationDecision::Continue
+            )
+    }
+
     /// Whether no retry is waiting for its time or for its Enter.
     pub(crate) fn is_quiet(&self) -> bool {
         self.waiting.is_none() && self.pending_enter.is_none()
@@ -1922,6 +1968,10 @@ impl Continuation {
                 FailureRead::Ready(Some(latest))
                     if latest.id == *expected
                         && latest.kind == vapor_providers::interrupted::FailureKind::Transient => {}
+                FailureRead::Reconnected { failure, .. }
+                    if failure.id == *expected
+                        && failure.kind
+                            == vapor_providers::interrupted::FailureKind::CodexRouting => {}
                 _ => {
                     self.withheld();
                     return ContinueAction::Nothing;
@@ -1952,8 +2002,23 @@ impl Continuation {
         }
         // Always a fresh read. An unfinished probe keeps the original
         // deadline and failure identity, and wakes this loop on completion.
-        let FailureRead::Ready(read) = read_failure() else {
-            return ContinueAction::Nothing;
+        let (read, policy_ms) = match read_failure() {
+            FailureRead::Pending => return ContinueAction::Nothing,
+            FailureRead::Ready(read) => (read, now_ms),
+            // Freeze the age of an already eligible retry, not the time of
+            // the failure, the last keystroke, or an actual attempt.
+            FailureRead::Reconnected {
+                mut failure,
+                eligible_ms,
+            } => {
+                if eligible_ms > now_ms
+                    || failure.kind != vapor_providers::interrupted::FailureKind::CodexRouting
+                {
+                    return ContinueAction::Nothing;
+                }
+                failure.kind = vapor_providers::interrupted::FailureKind::Transient;
+                (Some(failure), eligible_ms)
+            }
         };
         self.next_read = Some(now + self.pace.idle_recheck);
         let waited_for = self.waiting.take().map(|(id, _)| id);
@@ -1965,12 +2030,13 @@ impl Continuation {
             self.client_started_ms,
             &self.attempts_ms,
             last_typed_ms,
-            now_ms,
+            policy_ms,
         ) {
             ContinuationDecision::WaitUntil(due_ms) => {
                 self.waiting = Some((failure.id, due_ms));
                 ContinueAction::Nothing
             }
+            ContinuationDecision::CheckNetwork => ContinueAction::CheckNetwork(failure.id),
             ContinuationDecision::Continue => {
                 if waited_for.is_some_and(|id| id != failure.id) {
                     // A different failure than the one waited for: give it its own look.
@@ -2094,8 +2160,9 @@ enum InboxStep {
     Enter,
     /// A redraw started before the first Enter. It may cross the echo deadline.
     Redrawing,
-    /// Enter went in; the session has until this instant to start working.
-    Started { until: Instant },
+    /// Enter went in. A partial frame showing work rules out another Enter
+    /// even before the full screen can confirm delivery.
+    Started { retry_at: Option<Instant> },
 }
 
 #[derive(Debug)]
@@ -2122,7 +2189,7 @@ struct InboxTyping {
 impl InboxTyping {
     fn started(&self, now: Instant) -> InboxStep {
         InboxStep::Started {
-            until: (now + self.grace).min(self.settle_by),
+            retry_at: Some((now + self.grace).min(self.settle_by)),
         }
     }
 
@@ -2539,10 +2606,10 @@ impl Inbox {
             let reply = typing.message.id.starts_with(session_input::INBOX_REF);
             let person_typed_since = last_typed_ms
                 .is_some_and(|at| at.saturating_add(TYPED_SLACK_MS) >= typing.typed_ms);
-            let may_enter = !person_typed_since
-                && clear_to_submit
-                && (!working || allows_while_working)
-                && !typing.message.expired(now_ms / 1000);
+            let uninterrupted =
+                !person_typed_since && clear_to_submit && !typing.message.expired(now_ms / 1000);
+            let progress = working && !allows_while_working;
+            let may_enter = uninterrupted && !progress;
             // Remember a redraw across observations on opposite sides of
             // the deadline. A complete frame before it ends the exception.
             match typing.step {
@@ -2575,15 +2642,18 @@ impl Inbox {
                 InboxStep::Redrawing => InboxSettle::LEFT_IN_EDITOR,
                 InboxStep::Started { .. } if person_typed_since && reply => INBOX_UNCONFIRMED,
                 InboxStep::Started { .. } if !current => {
-                    if now < typing.settle_by && may_enter {
+                    if now < typing.settle_by && uninterrupted {
+                        // A working composer and its status row can arrive in
+                        // separate PTY reads. Wait for the rest without retrying.
+                        if progress {
+                            typing.step = InboxStep::Started { retry_at: None };
+                        }
                         return InboxAction::Nothing;
                     }
                     INBOX_UNCONFIRMED
                 }
                 InboxStep::Started { .. }
-                    if working
-                        && !allows_while_working
-                        && (!reply || (at_empty_prompt && clear_to_submit)) =>
+                    if progress && (!reply || (at_empty_prompt && clear_to_submit)) =>
                 {
                     InboxSettle::SENT
                 }
@@ -2594,16 +2664,17 @@ impl Inbox {
                 {
                     InboxSettle::SENT
                 }
-                InboxStep::Started { until } if now < until && may_enter => {
+                InboxStep::Started { retry_at: None } => INBOX_UNCONFIRMED,
+                InboxStep::Started { retry_at: Some(at) } if now < at && may_enter => {
                     return InboxAction::Nothing;
                 }
                 // A quick echo can precede a slow Enter. Give the client time
                 // to clear the composer. A reply never gets a second Enter.
-                InboxStep::Started { until }
+                InboxStep::Started { retry_at: Some(at) }
                     if reply
                         && clear_to_submit
                         && !at_empty_prompt
-                        && now < until + self.pace.echo_wait.saturating_sub(typing.grace) =>
+                        && now < at + self.pace.echo_wait.saturating_sub(typing.grace) =>
                 {
                     return InboxAction::Nothing;
                 }
@@ -4301,6 +4372,58 @@ mod tests {
         (c, typed_at, typed_ms)
     }
 
+    // [sessions.by-hand] Age a failure past the retry window while the
+    // same wrapper waits offline. A fresh reader cannot start that wait.
+    #[test]
+    fn only_an_outstanding_lookup_survives_an_overnight_outage() {
+        let start = Instant::now();
+        let mut lookup = failure("lookup", STARTED_MS + 1000, 1);
+        lookup.kind = FailureKind::CodexRouting;
+        let eligible_ms = STARTED_MS + 30_000;
+        let morning = eligible_ms + 8 * 3_600_000;
+        for (supervised, typed, expect) in [
+            (false, false, false),
+            (true, true, false),
+            (true, false, true),
+        ] {
+            let mut c = Continuation::new(true, STARTED_MS);
+            c.turn_seen = true;
+            c.idle_since = Some(start);
+            let modes = TermModes::default();
+            let mut seen = Observed {
+                now: start + IDLE_SETTLE,
+                now_ms: eligible_ms,
+                at_empty_prompt: true,
+                working: false,
+                last_typed_ms: Some(STARTED_MS),
+                clear_to_submit: true,
+            };
+            if supervised {
+                let check = c.tick(seen, &modes, &mut || Some(lookup.clone()));
+                assert_eq!(check, ContinueAction::CheckNetwork(lookup.id.clone()));
+                assert!(c.attempts_ms.is_empty());
+                c.transcript_changed();
+            }
+            seen.now_ms = morning;
+            if typed {
+                seen.last_typed_ms = Some(morning - 1000);
+            }
+            let mut read = || {
+                if supervised {
+                    FailureRead::Reconnected {
+                        failure: lookup.clone(),
+                        eligible_ms,
+                    }
+                } else {
+                    FailureRead::Ready(Some(lookup.clone()))
+                }
+            };
+            let action = c.tick_in_editor(seen, &modes, &mut read, |_| false);
+            assert_eq!(matches!(action, ContinueAction::Type(_)), expect);
+            assert_eq!(c.attempts_ms.len(), usize::from(expect));
+        }
+    }
+
     #[test]
     fn continuation_keeps_the_deadline_across_a_probe_and_rechecks_before_enter() {
         for still_failed in [true, false] {
@@ -5915,6 +6038,41 @@ mod tests {
                     enter()
                 }
             );
+        }
+    }
+
+    #[test]
+    fn a_split_working_frame_after_enter_waits_for_a_receipt_without_retrying() {
+        // The PTY can deliver the working composer before its last status row.
+        // The reader already has that row, so the editor is not current yet.
+        for accepted in [true, false] {
+            let (mut inbox, start, entered) = inbox_entered();
+            let working = Observed {
+                working: true,
+                ..quiet(start, entered + ENTER_DELAY)
+            };
+            assert_eq!(
+                inbox.tick_frame(
+                    working,
+                    &TermModes::default(),
+                    false,
+                    &mut |_| unreachable!()
+                ),
+                InboxAction::Nothing
+            );
+            if accepted {
+                assert_eq!(
+                    blind(&mut inbox, working),
+                    settled(INBOX_ID, InboxSettle::SENT)
+                );
+            } else {
+                // The same draft after possible progress cannot justify another Enter.
+                let draft = drafted(start, entered + ANSWER_GRACE);
+                assert_eq!(
+                    step(&mut inbox, draft, true),
+                    settled(INBOX_ID, INBOX_UNCONFIRMED)
+                );
+            }
         }
     }
 

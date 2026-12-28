@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! [sessions.chapters] One completed exchange. No project, tools, retries,
 //! or interactive client. A live quote precedes the host's final permission.

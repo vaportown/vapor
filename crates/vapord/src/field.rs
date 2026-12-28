@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! The local Field board. An author belongs to the calling session, a file to
 //! the project, and a cited summary to the transcript history that supplied it.

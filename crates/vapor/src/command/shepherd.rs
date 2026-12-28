@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Disk checks and a mission preview work offline. Watching or starting work takes an explicit command.
 
@@ -445,6 +445,9 @@ fn format_reason(reason: &SweepReason) -> String {
         SweepReason::MissingNeedsNotification => "waiting without Needs you item".into(),
         SweepReason::WaitingTooLong { age_secs } => format!("waiting for {age_secs}s"),
         SweepReason::WorkingWithoutUpdate { age_secs } => format!("no update for {age_secs}s"),
+        SweepReason::UnresolvedLimit { age_secs } => {
+            format!("idle after a usage limit {age_secs}s ago with no recorded switch or reply")
+        }
         SweepReason::Upgrade { work, age_secs } => format!("work {work} · {age_secs}s"),
         SweepReason::MissionWorkerNoReport => "worker ended without mission log entry".into(),
         SweepReason::MissionNotActive { status } => format!("mission is {status}"),
@@ -493,6 +496,21 @@ fn describe_sweep(report: &SessionSweepReport) -> String {
         plural(s.upgrades_scanned, "upgrade", "upgrades"),
         rex
     )];
+    let mut network = format!("Network {}.", report.network.state.as_str());
+    if let Some(age) = report
+        .network
+        .last_online_secs
+        .and_then(|at| report.checked_at_secs.checked_sub(at))
+    {
+        network.push_str(&format!(" Last reconnect {age}s ago."));
+    }
+    out.push(network);
+    for id in &report.network_waits {
+        out.push(format!(
+            "Codex session {} is waiting for the network.",
+            label(id)
+        ));
+    }
     if s.truncated {
         out.push("Partial sweep. Use --dir to check one project.".into());
     }
@@ -623,6 +641,8 @@ mod tests {
             since_secs: 0,
             stale_after_secs: 0,
             rex_status: SweepRexStatus::Connected { panes: 0 },
+            network: Default::default(),
+            network_waits: vec![],
             summary: Default::default(),
             findings: vec![],
             unknowns: vec![],
@@ -630,6 +650,33 @@ mod tests {
         assert!(!describe_sweep(&report).contains("--dir"));
         report.summary.truncated = true;
         assert!(describe_sweep(&report).contains("--dir"));
+    }
+
+    // [shepherd.disk]
+    #[test]
+    fn sweep_shows_a_network_wait_after_the_host_reconnects() {
+        let report = SessionSweepReport {
+            checked_at_secs: 100,
+            since_secs: 0,
+            stale_after_secs: 0,
+            rex_status: SweepRexStatus::Unknown,
+            network: vapor_proto::network::Reading {
+                state: vapor_proto::network::State::Online,
+                since_secs: 90,
+                sampled_at_secs: 100,
+                last_online_secs: Some(90),
+            },
+            network_waits: vec!["session-1".into()],
+            summary: Default::default(),
+            findings: vec![],
+            unknowns: vec![],
+        };
+        let text = describe_sweep(&report);
+        assert!(
+            text.contains("online") && text.contains("10s ago"),
+            "{text}"
+        );
+        assert!(text.contains("session-1"), "{text}");
     }
 
     #[test]

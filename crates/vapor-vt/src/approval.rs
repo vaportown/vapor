@@ -1,6 +1,6 @@
 #![allow(unexpected_cfgs)]
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! The request a client stops to ask before it runs a command, changes a file, fetches a
 //! URL or uses a tool.

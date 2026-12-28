@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Run a fresh Antigravity agent with no tools for one turn. Version 1.6.3 lists
 //! every tool in the program at startup. Check the agent, model, folder, and

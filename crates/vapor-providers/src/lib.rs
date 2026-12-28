@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Provider adapters for Claude Code, Codex, and Antigravity (`agy`).
 
@@ -26,6 +26,7 @@ pub mod completed_turn;
 pub mod connection_launch;
 pub mod connections;
 pub mod conversation;
+pub mod defaults;
 pub mod digest;
 pub mod folder_trust;
 pub mod host_identity;

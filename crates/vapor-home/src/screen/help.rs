@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! The page behind `?`: every key on one screen.
 //!
@@ -66,9 +66,9 @@ const EVERYWHERE: &[Does] = &[
     ("↵", "Enter", "do what the row says"),
     ("Esc", "Esc", "go one step back"),
     ("^F", "Ctrl+F", "search the sessions"),
+    ("^L", "Ctrl+L", "fold or expand list"),
     ("^T", "Ctrl+T", "open views"),
     ("^O", "Ctrl+O", "preview session rows"),
-    ("?", "?", "show these keys"),
 ];
 
 /// Where a text can also be spoken. The page has it only on a machine that can listen.
@@ -81,13 +81,13 @@ const PARTS: [(Which, &[Does]); 5] = [
         &[
             ("↵", "Enter", "start a session"),
             ("⇧↵", "Shift+Enter", "begin a new line"),
-            ("⇥", "Tab", "choose a model"),
+            ("⇥", "Tab", "model or connection"),
             ("⇧⇥", "Shift+Tab", "raise the effort"),
             ("↑", "↑", "earlier prompts"),
             ("/", "/", "commands"),
             ("@", "@", "names and files"),
             SPEAK,
-            ("^S", "Ctrl+S", "keep as the default"),
+            ("^S", "Ctrl+S", "save client default"),
             ("^G", "Ctrl+G", "write in your editor"),
             ("^C", "Ctrl+C", "clear, then quit"),
         ],
@@ -95,7 +95,7 @@ const PARTS: [(Which, &[Does]); 5] = [
     (
         Which::Queue,
         &[
-            ("← →", "← →", "choose an answer"),
+            ("↔↕", "← → ↑ ↓", "choose an answer"),
             ("L", "L", "decide later"),
             SPEAK,
         ],
@@ -103,14 +103,19 @@ const PARTS: [(Which, &[Does]); 5] = [
     (
         Which::Sessions,
         &[
-            ("⇥", "Tab", "show only some"),
-            ("⇧⇥", "Shift+Tab", "change the order"),
-            ("→", "→", "show the chapters"),
+            ("/", "/", "find a session"),
+            ("→", "→", "chapters or next"),
             ("↵", "Enter", "read and reply"),
         ],
     ),
-    (Which::Missions, &[("→", "→", "details and actions")]),
-    (Which::Usage, &[("↵", "Enter", "what a login can do")]),
+    (Which::Missions, &[("↵", "Enter", "details and actions")]),
+    (
+        Which::Usage,
+        &[
+            ("↵", "Enter", "what a login can do"),
+            ("F4", "F4", "new session settings"),
+        ],
+    ),
 ];
 
 /// Cells for a key's sign, for its name, and for what it does, with the space after each.
@@ -158,7 +163,7 @@ impl Form {
     }
 }
 
-fn page(width: u16, rows: u16, tall: bool, hears: bool) -> Stack {
+fn page(width: u16, rows: u16, tall: bool, hears: bool, restricted: bool) -> Stack {
     let sign = Piece::new(Tone::Title, "?");
     let bug = Token::new(Tone::Dim, "Ctrl+B GitHub bug draft")
         .or(1, "^B GitHub bug")
@@ -171,6 +176,9 @@ fn page(width: u16, rows: u16, tall: bool, hears: bool) -> Stack {
     let form = Form::of(width.into(), room);
     let mut lines = form.rows(EVERYWHERE);
     let groups = PARTS.map(|(which, does)| {
+        if restricted && matches!(which, Which::Usage | Which::Missions) {
+            return Vec::new();
+        }
         let mut head = Head::of(which);
         if which == Which::Prompt {
             head = head.left(vec![Token::new(Tone::Name, "Prompt")]);
@@ -180,12 +188,25 @@ fn page(width: u16, rows: u16, tall: bool, hears: bool) -> Stack {
             // The name of a group stays while its keys scroll by.
             line.stick = Stick::Heading;
         }
-        let does = does.iter().filter(|does| hears || **does != SPEAK);
-        lines.extend(form.rows(&does.copied().collect::<Vec<_>>()));
+        let does = does.iter().copied().filter(|does| hears || *does != SPEAK);
+        let does = does.filter_map(|(key, name, action)| {
+            if restricted && which == Which::Prompt {
+                match name {
+                    "Shift+Tab" => return None,
+                    "Tab" => return Some((key, name, "choose a connection")),
+                    _ => {}
+                }
+            }
+            Some((key, name, action))
+        });
+        lines.extend(form.rows(&does.collect::<Vec<_>>()));
         lines
     });
     let all = lines.len() + groups.iter().map(|rows| 1 + rows.len()).sum::<usize>();
     for group in groups {
+        if group.is_empty() {
+            continue;
+        }
         if all <= room {
             lines.push(Line::blank());
         }
@@ -221,7 +242,13 @@ impl Screen {
             Some(scroll) => draft(main.width, self.tall).place_in(main, high, scroll),
             None => {
                 use vapor_proto::home::Update;
-                let mut keys = page(main.width, high, self.tall, hears);
+                let mut keys = page(
+                    main.width,
+                    high,
+                    self.tall,
+                    hears,
+                    crate::picker::restricted(&self.home),
+                );
                 let notice = match &self.home.update {
                     Update::Quiet => None,
                     Update::Available { version, command } => {
@@ -372,7 +399,7 @@ mod tests {
 
     fn drawn(cols: u16, rows: u16, scroll: &mut Scroll) -> (String, bool) {
         let main = Columns::one(cols).main;
-        let frame = page(main.width, rows, rows >= 38, true).place_in(main, rows, scroll);
+        let frame = page(main.width, rows, rows >= 38, true, false).place_in(main, rows, scroll);
         let text = Canvas::new(&frame, rows, &Theme::default()).grid.text();
         (text, frame.thumbs.is_empty())
     }
@@ -416,7 +443,7 @@ mod tests {
     #[test]
     fn a_machine_that_cannot_listen_has_no_key_to_speak() {
         let keys = |hears| {
-            let lines = page(50, 80, true, hears).board;
+            let lines = page(50, 80, true, hears, false).board;
             lines.iter().filter(|l| l.text().contains("speak")).count()
         };
         assert_eq!((keys(true), keys(false)), (2, 0));

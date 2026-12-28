@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Whole missions, with stand-ins for Rex, the logins, and the clients. The database, the
 //! daemon's records, and the programs that the clients are, are real. The clock moves by hand.
@@ -906,6 +906,16 @@ fn bind_project(bed: &Bed, folder: &Path) {
 // [missions.wait] [prompt.choice]
 #[test]
 fn a_binding_after_setup_stops_scheduled_workers_and_queued_manager_turns() {
+    queued_work_waits(false);
+}
+
+// [missions.wait] [prompt.choice]
+#[test]
+fn connections_only_stops_scheduled_workers_and_queued_manager_turns() {
+    queued_work_waits(true);
+}
+
+fn queued_work_waits(machine: bool) {
     let bed = Bed::new();
     let id = bed.start("Uploads");
     let folder = bed.home.path().join("work");
@@ -932,7 +942,11 @@ fn a_binding_after_setup_stops_scheduled_workers_and_queued_manager_turns() {
         .0
         .id;
     bed.stand.world().models = vec![ready(Family::Sol, Effort::Low)];
-    bind_project(&bed, &folder);
+    if machine {
+        bed.desk.state.connections_only_for_test(true);
+    } else {
+        bind_project(&bed, &folder);
+    }
     let news = bed.desk.carry_out(&pending, bed.clock());
     bed.desk.hear(news, bed.clock());
     let tasks = bed.desk.look(bed.clock()).unwrap();
@@ -946,7 +960,11 @@ fn a_binding_after_setup_stops_scheduled_workers_and_queued_manager_turns() {
     )));
     assert!(bed.mission(&id).1.began.is_empty());
     assert!(bed.turns().is_empty() && bed.panes().is_empty());
-    edit_connections(bed.home.path(), ConnectionEdit::Unbind(folder)).unwrap();
+    if machine {
+        bed.desk.state.connections_only_for_test(false);
+    } else {
+        edit_connections(bed.home.path(), ConnectionEdit::Unbind(folder)).unwrap();
+    }
     bed.wait(5);
     assert_eq!(bed.turns(), ["claude:a"]);
     assert_eq!(bed.panes(), [format!("{scheduled}-w1")]);
@@ -4247,4 +4265,113 @@ fn a_workflow_completion_survives_a_restart_and_reports_once_without_a_model() {
     bed.restart();
     bed.wait(DAY);
     assert_eq!(bed.log(&id, EntryKind::Result).len(), 1);
+}
+
+fn file_watch(bed: &Bed) -> (String, std::path::PathBuf) {
+    let folder = bed.home.path().join("observer");
+    std::fs::create_dir(&folder).unwrap();
+    let path = folder.join("result");
+    std::fs::write(&path, "before").unwrap();
+    let new = NewMission {
+        key: "files".into(),
+        title: "Upload".into(),
+        brief: "Check changed results.".into(),
+        folder: folder.to_str().unwrap().into(),
+        by: Author::Person,
+        auto_stop: None,
+    };
+    let launch = vapor_proto::missions::Launch {
+        plan: serde_json::from_value(json!({"watches":{
+            "sources":{"output":{"kind":"file","target":"result","test":"changed"}},
+            "wait":[{"key":"upload","any":["output"]}]
+        }}))
+        .unwrap(),
+        ..Default::default()
+    };
+    let id = bed
+        .db()
+        .create_mission_with_plan(&new, T0, None, &[], Some(&launch))
+        .unwrap()
+        .0
+        .id;
+    (id, path)
+}
+
+// [missions.wait] [prompt.choice] Binding a project does not change the
+// mission revision. Check a queued read and a result already on its way back.
+#[test]
+fn a_connection_binding_holds_pending_watch_reads_and_results() {
+    let bed = Bed::new();
+    let (id, path) = file_watch(&bed);
+    bed.run();
+    std::fs::write(&path, "after").unwrap();
+    *lock(&bed.stand.now) += 60;
+    let sample = || {
+        bed.desk
+            .look(bed.clock())
+            .unwrap()
+            .into_iter()
+            .find(|t| matches!(t, Task::Sample { .. }))
+    };
+    let pending = sample().unwrap();
+    let news = bed.desk.carry_out(&pending, bed.clock());
+    assert!(matches!(news, News::Sampled { .. }));
+    let folder = path.parent().unwrap().to_owned();
+    bind_project(&bed, &folder);
+    assert!(matches!(
+        bed.desk.carry_out(&pending, bed.clock()),
+        News::Nothing
+    ));
+    bed.desk.hear(news, bed.clock());
+    assert!(bed.mission(&id).1.watches.rule("upload").is_some());
+    assert!(sample().is_none());
+    edit_connections(bed.home.path(), ConnectionEdit::Unbind(folder)).unwrap();
+    let fresh = sample().unwrap();
+    bed.desk
+        .hear(bed.desk.carry_out(&fresh, bed.clock()), bed.clock());
+    assert!(bed.mission(&id).1.watches.rule("upload").is_none());
+}
+
+// [missions.turn] Apply an actual file observation with a restart between the
+// baseline and change. A result from before the pause must not change the wait.
+#[test]
+fn durable_watch_survives_restart_and_rejects_a_late_observation() {
+    let mut bed = Bed::new();
+    let (id, path) = file_watch(&bed);
+    bed.run();
+    assert!(bed.turns().is_empty());
+    assert!(bed.mission(&id).1.watches.rule("upload").is_some());
+    bed.restart();
+    bed.wait(120);
+    assert!(bed.turns().is_empty());
+    std::fs::write(path, "after").unwrap();
+    *lock(&bed.stand.now) += 60;
+    let task = bed
+        .desk
+        .look(bed.clock())
+        .unwrap()
+        .into_iter()
+        .find(|t| matches!(t, Task::Sample { .. }))
+        .unwrap();
+    let news = bed.desk.carry_out(&task, bed.clock());
+    bed.db()
+        .set_mission("host", &id, MissionAct::Pause, bed.now())
+        .unwrap();
+    bed.desk.hear(news, bed.clock());
+    assert!(bed.mission(&id).1.watches.rule("upload").is_some());
+    bed.db()
+        .set_mission("host", &id, MissionAct::Resume, bed.now())
+        .unwrap();
+    bed.clients([says("Checked the file.", T0 + DAY, json!([]))]);
+    bed.run();
+    assert!(bed.mission(&id).1.watches.rule("upload").is_none());
+    // Resume is a personal note. Let the manager's writing delay elapse.
+    bed.wait(30);
+    assert_eq!(bed.turns().len(), 1);
+    bed.restart();
+    bed.wait(120);
+    assert_eq!(bed.turns().len(), 1);
+    let messages = bed.log(&id, EntryKind::Message);
+    assert_eq!(messages.iter().filter(|s| s.contains("upload")).count(), 1);
+    assert!(messages.iter().all(|s| !s.contains("after")));
 }

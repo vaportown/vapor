@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Perturbation-invariance and adversarial false-positive property tests for all provider
 //! screen readers.
@@ -204,6 +204,32 @@ fn a_right_aligned_dialog_below_the_draft_blocks_enter_in_every_client() {
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(128))]
+
+    // [approvals.judge] A wrap can split a word, retain the hyphen, or
+    // replace a space. Keep every component of the worker's checkout.
+    #[test]
+    fn antigravity_checks_the_whole_wrapped_folder(
+        width in 44usize..=120, room in 1usize..=12, chunk in 1usize..=67,
+        join in prop::sample::select(vec!["", "-", " "]),
+    ) {
+        use vapor_vt::{read_folder_question, samples};
+        let prefix = format!("/{}", "a".repeat(width - 1 - if join.is_empty() { 0 } else { room }));
+        let tail = "worktrees/m-12345678/project-01234567-w6";
+        let folder = format!("{prefix}{join}{tail}");
+        let path = format!("{prefix}{}\r\n{tail}", join.trim_end());
+        let frame = samples::ANTIGRAVITY_FOLDER_QUESTION.replace(samples::FOLDER, &path);
+        let mut screen = VtScreen::new(24, width, 0);
+        for part in frame.as_bytes().chunks(chunk) {
+            screen.feed(part);
+        }
+        let question = read_folder_question(ProviderKind::Antigravity, &screen).unwrap();
+        prop_assert_eq!(question.names_only(&[&folder], &[]), Some(true));
+        prop_assert_eq!(question.names_only(&[&prefix], &[]), Some(false));
+        prop_assert_eq!(question.names_only(&[&folder.replace("w6", "w7")], &[]), Some(false));
+        if join == " " {
+            prop_assert_eq!(question.names_only(&[&folder.replace(' ', "")], &[]), Some(false));
+        }
+    }
 
     // [sessions.open] A partial repaint, an extra word, or a missing tail
     // cannot authorize Enter. Each client must recognize the finished draft.

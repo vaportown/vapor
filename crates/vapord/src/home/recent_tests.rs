@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Every conversation here is made up.
 
@@ -1642,4 +1642,233 @@ async fn session_column_returns_the_whole_unchanged_answer_after_a_quick_switch_
         assert_eq!(next[0].moments.last().unwrap().text, text);
         assert!(eyes.news().await.recent.is_empty());
     }
+}
+
+// [sessions.open] OpenCode 2.6.4 keeps user text inline and assistant text
+// in separate parts, including partial output from an interrupted turn.
+const OPEN: &str = "ses_12345678901234567890123456";
+
+fn opencode_task() -> TaskRecord {
+    let mut row = talks("open", "claude", OPEN);
+    row.account_id = Some(AccountId("opencode".into()));
+    row.facets.get_mut(NATIVE_SESSION_FACET).unwrap()["account_id"] = json!("opencode");
+    row.facets.insert(
+        vapor_proto::dispatch::Started::FACET.into(),
+        json!({"family":"local"}),
+    );
+    row.state = TaskState::Idle;
+    row
+}
+
+fn open_history(bed: &Bed, profile: &str) -> rusqlite::Connection {
+    let root = bed.home.path().join(".local/share/vapor-opencode");
+    vapor_os::private_file::create_dir(&root, true).unwrap();
+    let dir = root.join("managed").join(profile).join("data/opencode");
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = vapor_store::sqlite_ffi::open_raw_for_tests(dir.join("opencode.db")).unwrap();
+    db.execute_batch(
+        "
+        PRAGMA journal_mode=WAL;
+        CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, parent_id TEXT, revert TEXT);
+        CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER,
+            time_created INTEGER, time_updated INTEGER, data TEXT, UNIQUE(session_id,seq));
+        CREATE TABLE session_part (message_id TEXT, session_id TEXT, ordinal INTEGER, type TEXT,
+            data TEXT, PRIMARY KEY(message_id,ordinal));
+    ",
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO session_v2 VALUES (?1,'/work/api',NULL,NULL)",
+        [OPEN],
+    )
+    .unwrap();
+    db
+}
+
+fn open_line(db: &rusqlite::Connection, seq: i64, kind: &str, data: Value) {
+    db.execute(
+        "INSERT INTO session_message VALUES (?1,?2,?3,?4,?5,?5,?6)",
+        rusqlite::params![
+            format!("m{seq}"),
+            OPEN,
+            kind,
+            seq,
+            seq * 1000,
+            data.to_string()
+        ],
+    )
+    .unwrap();
+}
+
+fn open_part(db: &rusqlite::Connection, seq: i64, ordinal: i64, kind: &str, words: &str) {
+    db.execute(
+        "INSERT INTO session_part VALUES (?1,?2,?3,?4,?5)",
+        rusqlite::params![
+            format!("m{seq}"),
+            OPEN,
+            ordinal,
+            kind,
+            json!({"type":kind,"text":words}).to_string()
+        ],
+    )
+    .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn opencode_reads_the_selected_exchange_and_never_finishes_an_interrupted_answer() {
+    use vapor_proto::home::MomentKind::{Asked, Said};
+    let bed = Bed::new().await;
+    bed.put(opencode_task());
+    let db = open_history(&bed, "ollama");
+    open_line(&db, 1, "user", json!({"text":"Run the test"}));
+    open_line(
+        &db,
+        2,
+        "assistant",
+        json!({"content":[],"finish":"tool-calls"}),
+    );
+    open_part(&db, 2, 0, "tool", "tool output");
+    open_line(&db, 3, "assistant", json!({"content":[],"finish":"stop"}));
+    open_part(&db, 3, 2, "text", "tests passed.");
+    open_part(&db, 3, 1, "text", "Two ");
+    open_part(&db, 3, 0, "reasoning", "private reasoning");
+    open_line(&db, 4, "idle", json!({"outcome":"succeeded"}));
+    let mut screen = Screen::open(&bed, None).await;
+    bed.look(None, &["open"]);
+    assert!(screen.next().await);
+    assert_eq!(screen.words("open"), ["Run the test", "Two tests passed."]);
+    let words = &screen.home.recent("open").unwrap().moments;
+    assert_eq!(
+        (words[0].kind, words[1].kind, words[1].at),
+        (Asked, Said, 3)
+    );
+    assert!(!screen.next().await);
+    open_line(&db, 5, "user", json!({"text":"Run again"}));
+    open_line(&db, 6, "assistant", json!({"finish":"error"}));
+    open_part(&db, 6, 0, "text", "partial");
+    open_line(&db, 7, "idle", json!({"outcome":"interrupted"}));
+    assert!(screen.next().await);
+    assert_eq!(
+        screen.words("open"),
+        [
+            "Run the test",
+            "Two tests passed.",
+            "Run again",
+            "OpenCode was interrupted before it finished."
+        ]
+    );
+    assert_eq!(
+        screen
+            .home
+            .recent("open")
+            .unwrap()
+            .moments
+            .last()
+            .unwrap()
+            .kind,
+        vapor_proto::home::MomentKind::Update
+    );
+    assert!(!screen.next().await);
+    let answer = "line of text\n".repeat(660);
+    open_line(&db, 8, "assistant", json!({"finish":"stop"}));
+    open_part(&db, 8, 0, "text", answer.trim_end());
+    open_line(&db, 9, "idle", json!({"outcome":"succeeded"}));
+    assert!(screen.next().await);
+    assert!(screen.words("open").last().unwrap().ends_with('…'));
+    let mut detail = view(&["open"], &[]);
+    detail.detail = true;
+    bed.state.home_signal().looks.update(None, detail, None);
+    assert!(screen.next().await);
+    assert_eq!(screen.words("open").last().unwrap(), &answer.trim_end());
+    assert_eq!(
+        conversation(&bed.state, "open")
+            .unwrap()
+            .last()
+            .unwrap()
+            .text,
+        answer.trim_end()
+    );
+    open_line(&db, 10, "user", json!({"text":"What happened?"}));
+    open_line(&db, 11, "idle", json!({"outcome":"failed"}));
+    open_line(&db, 12, "idle", json!({"outcome":"succeeded"}));
+    assert!(screen.next().await);
+    let words = conversation(&bed.state, "open").unwrap();
+    assert_eq!(words.iter().filter(|m| m.kind == Said).count(), 2);
+    assert_eq!(
+        words.last().unwrap().kind,
+        vapor_proto::home::MomentKind::Update
+    );
+    assert!(words.last().unwrap().text.contains("failed"));
+}
+
+// [sessions.open] A different connection gets its own OpenCode profile.
+// A matching conversation in another profile or folder is never a fallback.
+#[tokio::test(start_paused = true)]
+async fn opencode_uses_only_the_active_profile_and_exact_conversation() {
+    use vapor_providers::opencode::allowance::Ledger;
+    let bed = Bed::new().await;
+    let mut row = opencode_task();
+    row.facets.insert(
+        vapor_proto::dispatch::Started::FACET.into(),
+        json!({"family":"deepseek"}),
+    );
+    bed.put(row.clone());
+    let id = "0123456789abcdef0123456789abcdef";
+    let db = open_history(&bed, &format!("openrouter/{id}"));
+    let other = open_history(&bed, "ollama");
+    open_line(&other, 1, "user", json!({"text":"A local conversation"}));
+    open_line(
+        &db,
+        1,
+        "user",
+        json!({"text":"Check sk-ant-api03-abcdefgh"}),
+    );
+    open_line(&db, 2, "assistant", json!({"finish":"stop"}));
+    open_part(&db, 2, 0, "text", "Answer sk-ant-api03-");
+    open_part(&db, 2, 1, "text", "abcdefgh");
+    open_line(&db, 3, "idle", json!({"outcome":"succeeded"}));
+    db.execute_batch(r#"
+        INSERT INTO session_part VALUES ('m2','different',2,'text','{"type":"text","text":"wrong chat"}');
+        INSERT INTO session_message VALUES ('bad','ses_12345678901234567890123456','user',4,4000,4000,'{');
+    "#).unwrap();
+    let path = bed
+        .home
+        .path()
+        .join(".local/share/vapor-opencode/allowance.json");
+    let grant = |id: &str| {
+        let mut ledger = Ledger::default();
+        ledger.connection = Some(id.to_owned());
+        let mut file =
+            vapor_os::private_file::open(&path, vapor_os::private_file::Create::OpenOrCreate)
+                .unwrap();
+        file.set_len(0).unwrap();
+        serde_json::to_writer(&mut file, &ledger).unwrap();
+    };
+    let read = || conversation(&bed.state, "open").unwrap_or_default();
+    assert!(read().is_empty());
+    grant(id);
+    let words = read();
+    assert_eq!(words.len(), 2);
+    assert_eq!(words[0].text, "Check [redacted]");
+    assert_eq!(words[1].text, "Answer [redacted]");
+    let mut screen = Screen::open(&bed, None).await;
+    bed.look(None, &["open"]);
+    assert!(screen.next().await);
+    assert_eq!(screen.words("open").len(), 2);
+    grant("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    assert!(screen.next().await);
+    assert!(screen.words("open").is_empty());
+    assert!(read().is_empty());
+    grant(id);
+    row.cwd = "/unrelated".into();
+    bed.put(row.clone());
+    assert!(read().is_empty());
+    row.cwd = "/work/api".into();
+    row.facets.get_mut(NATIVE_SESSION_FACET).unwrap()["id"] = json!("ses_bad");
+    db.execute("UPDATE session_v2 SET id='ses_bad'", [])
+        .unwrap();
+    db.execute("UPDATE session_message SET session_id='ses_bad'", [])
+        .unwrap();
+    bed.put(row);
+    assert!(read().is_empty());
 }

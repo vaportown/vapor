@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Passes the permission menu on this session's screen to the daemon, and the person's
 //! answer back. `crate::approvals::answers` checks and presses it.

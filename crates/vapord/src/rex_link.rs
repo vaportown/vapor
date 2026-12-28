@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! One open connection to Rex. It always holds the current layout, and it brings a pane
 //! forward without starting a program.
@@ -36,7 +36,7 @@ pub(crate) use shell::clear as clear_shell;
 pub(crate) use typed::run;
 pub(crate) use vapor_proto::home::OurGroup;
 
-/// The API revision of the oldest Rex that has everything the script calls.
+/// The API revision of the oldest Rex with the required methods.
 const OLDEST: u32 = 26;
 
 /// How long a jump may take before Vapor says that Rex didn't answer.
@@ -1200,7 +1200,7 @@ fn stop(program: &Mutex<Child>) {
 fn connect(state: DaemonState, find: &impl Fn() -> Option<DaemonState>) -> io::Result<Ended> {
     let program = state.rex_client().program();
     let program = program.ok_or(io::ErrorKind::NotFound)?;
-    let source = crate::rex_scripts::LINK.text()?;
+    let source = crate::embedded_scripts::LINK.text()?;
     let pipe = named_pipe(&state.effective_home_dir())?;
     let commands = private_file::open_pipe(&pipe)?;
     let (lines, out) = io::pipe()?;

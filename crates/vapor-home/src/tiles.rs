@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! What a session did last: in a tile among the others, and in the preview.
 //!
@@ -76,12 +76,45 @@ pub(crate) fn in_group(
     // Give a command or question both rows when it needs them.
     let metadata = session.state != SessionState::Closed
         && (height >= 3
-            || height == 2 && !needs && session.launch.as_ref().is_some_and(|l| l.changed));
+            || height == 2
+                && !needs
+                && (cx.tiles || session.launch.as_ref().is_some_and(|l| l.changed)));
     let reserve = metadata && !needs;
     let room = height.saturating_sub(1 + usize::from(reserve)).min(2);
     let name = Marked::default().plain(&session.title);
     let wrap = room > usize::from(needs);
-    let mut rows = label(session, name, home, cx, labels, tone, wrap);
+    // A group named after the project uses the same badge as the project.
+    let separate_group = labels.group.is_some_and(|group| {
+        !labels
+            .project
+            .is_some_and(|project| group.eq_ignore_ascii_case(project))
+    });
+    let mut rows = if height == 2 && needs && cx.width >= 50 && !separate_group {
+        // The request takes the second row. Keep the login and model in the
+        // title when they fit, including the optional slot for a PR count.
+        let sign = Token::of(sign(session, home)).cells(1);
+        let title = Token::title(tone, &*session.title, session.title.width().min(30)).gap(" ");
+        let project = labels.project.map_or_else(Token::none, |name| {
+            let (tone, name) = project(name, 12);
+            Token::new(tone, labels.group.unwrap_or(&name)).or(7, "")
+        });
+        let [client, login] = login(session, home, cx);
+        let mut model = model_word(session, home);
+        if ultra(session).is_none() {
+            model = model.optional();
+        }
+        let (tone, age) = updated(session, home.live(&session.id), cx);
+        let right = vec![
+            project,
+            client.gap("  "),
+            login.gap(" "),
+            model.gap("  "),
+            Token::new(tone, age).gap("  "),
+        ];
+        vec![fit::line(vec![sign, title], right, cx.width)]
+    } else {
+        label(session, name, home, cx, labels, tone, wrap)
+    };
     let room = room.saturating_sub(rows.len() - 1);
     let now = (room > usize::from(needs))
         .then(|| doing::above(session, home, cx.width.saturating_sub(2)))
@@ -111,7 +144,7 @@ pub(crate) fn in_group(
     whole(session, rows, height)
 }
 
-/// The age always fits. Keep space for the group in search and time order,
+/// The age always fits. Keep space for a custom group,
 /// and for the project if it leaves at least 16 cells for the title.
 pub(crate) fn label(
     session: &Session,
@@ -450,9 +483,22 @@ pub fn doing(session: &Session, home: &Home, cx: &Cx) -> String {
         },
         SessionState::Done => session
             .turn_end
-            .map_or_else(|| session.summary.clone(), |end| end.label().into()),
+            .map_or_else(|| summary(session, home), |end| end.label().into()),
         _ => session.summary.clone(),
     }
+}
+
+/// [sessions.chapters] OpenCode text stays on the screen. Use the first
+/// paragraph of the latest answer while the conversation is in view.
+pub(crate) fn summary(session: &Session, home: &Home) -> String {
+    if session.client == Client::OpenCode
+        && session.summary.is_empty()
+        && let Some(last) = past(session, home.recent(&session.id)).last()
+        && matches!(last.kind, MomentKind::Said | MomentKind::Update)
+    {
+        return vapor_core::activity::shorten_message(&last.text);
+    }
+    session.summary.clone()
 }
 
 /// A finished step can have no output. Only the open step at the end can be waiting for leave.
@@ -549,11 +595,6 @@ fn title(session: &Session, name: Vec<Piece>, home: &Home, cx: &Cx) -> Line {
     Line::new("", left).right(vec![Piece::new(tone, when)])
 }
 
-pub(crate) fn project_name(session: &Session) -> Option<&str> {
-    let name = Path::new(&session.folder).file_name()?.to_str()?.trim();
-    (!name.is_empty() && name != "~").then_some(name)
-}
-
 /// Hash the full name so a resize or a change of parent keeps its color.
 pub(crate) fn project_color(name: &str) -> Tone {
     let hash = name.to_lowercase().bytes().fold(2166136261_u32, |h, byte| {
@@ -577,7 +618,7 @@ fn middle(name: &str, limit: usize) -> String {
 
 /// Activity advances the visible age without moving a row, even in time
 /// order. Don't carry reports across a stop or a new working interval.
-fn reported(session: &Session, live: &[Live]) -> (Secs, u64) {
+pub(crate) fn reported(session: &Session, live: &[Live]) -> (Secs, u64) {
     if session.state == SessionState::Working {
         for item in live {
             if let Live::Output { at, count } = item

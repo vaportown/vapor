@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! [sessions.open] A pinned session has its own text cursor. Nothing typed
 //! here reaches the launcher, even if the row disappears while editing.
@@ -590,7 +590,7 @@ impl Screen {
                 self.detail_key(key, arrived);
             }
             Input::Point { .. } => {}
-            Input::Wheel { by, col } => {
+            Input::Wheel { by, col, .. } => {
                 if self.columns.side.is_some() && self.columns.region(col) != Region::Side {
                     return false;
                 }

@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! What a prompt will start, the words for it, what the chosen model has left, and the lists
 //! of names and folders.
@@ -15,13 +15,13 @@ use std::sync::{Arc, OnceLock};
 use vapor_core::choice;
 use vapor_core::strength;
 use vapor_core::usage_outlook::{back, when};
-use vapor_proto::connection::{Selection, Source};
+use vapor_proto::connection::{ConnectionDefault, Selection, Source};
 use vapor_proto::dispatch::Started;
 use vapor_proto::home::{
     Choice, Client, Cost, Effort, Family, Home, Instead, Login, LoginState, Model, OpenRouterModel,
     ProjectMatch, Room, Target, Window,
 };
-use vapor_proto::settings::Quality;
+use vapor_proto::settings::{Quality, Setting};
 
 /// How many earlier choices the list of models offers.
 const RECENT: usize = 3;
@@ -42,6 +42,10 @@ pub(crate) enum Hit {
     Ultra,
     /// Enter and Esc.
     Start,
+    /// The number changes with each quote, even if its label stays the same.
+    StartPaid(u64),
+    RefreshPaid(u64),
+    Resolve(u64),
     Undo,
     /// Opens the list of folders.
     Folders,
@@ -49,9 +53,13 @@ pub(crate) enum Hit {
     Speak,
     /// Opens macOS Microphone settings and floating guide when voice permission was denied.
     Microphone,
+    /// Moves from the empty prompt to the session grid.
+    Sessions,
     /// Shows the page with every key.
     Keys,
     MakeDefault,
+    /// A delayed tap must still name the selected revision and folder.
+    Remember(Choice),
     Pick(Word),
     OpenRouter(OpenRouterModel),
     Filters,
@@ -88,8 +96,187 @@ pub(crate) fn room(target: Target, home: &Home) -> Room {
     }
 }
 
+/// The machine policy is distinct from merely having no logins. A damaged
+/// catalog must also block starts until its folder requirements can be read.
+pub(crate) fn restricted(home: &Home) -> bool {
+    home.choices.connection_policy.connections_only || home.choices.connections_invalid
+}
+
 pub(crate) fn has_connections(home: &Home) -> bool {
-    !home.choices.connections.is_empty() || home.choices.connections_invalid
+    !home.choices.connections.is_empty()
+        || restricted(home)
+        || !home.choices.connection_policy.defaults.is_empty()
+}
+
+pub(crate) fn blocked(home: &Home) -> Option<&'static str> {
+    let team = home.choices.connection_policy.managed;
+    if home.choices.connections_invalid {
+        return Some(if team {
+            "Vapor couldn't read the team settings. Ask your administrator to check them."
+        } else {
+            "Vapor couldn't read the connections. In another terminal, run"
+        });
+    }
+    if !home.choices.connections.is_empty() || !has_connections(home) {
+        return None;
+    }
+    (restricted(home) || home.models.is_empty()).then_some(if team {
+        "No connections are available. Ask your administrator to add one."
+    } else {
+        "No connections are available. To add one, run"
+    })
+}
+
+pub(crate) fn check_command(home: &Home) -> &'static str {
+    if home.choices.connection_policy.managed {
+        CHECK_FOLDER
+    } else if home.choices.connections_invalid {
+        CHECK_CONNECTIONS
+    } else {
+        ADD_CONNECTION
+    }
+}
+
+/// The default is a recommendation in this picker. It never supplies a target.
+fn preference<'a>(home: &'a Home, c: &Selection) -> Option<&'a ConnectionDefault> {
+    home.choices
+        .connection_policy
+        .defaults
+        .get(&c.source.provider())
+}
+
+pub(crate) fn default_label(home: &Home, c: &Selection) -> Option<&'static str> {
+    let default = preference(home, c).filter(|d| d.matches(c))?;
+    Some(if default.admin {
+        "Team default"
+    } else {
+        "Your default"
+    })
+}
+
+/// One invitation to review the team's choices on an otherwise empty Home.
+/// Tapping it opens the picker without selecting a destination.
+pub(crate) fn team_hint(pick: &Pick, home: &Home, cx: &Cx) -> Option<Line> {
+    let policy = &home.choices.connection_policy;
+    if !restricted(home)
+        || !policy.managed
+        || !cx.focused
+        || home.rex != vapor_proto::home::Rex::Connected
+        || !home.sessions.is_empty()
+        || !home.needs.is_empty()
+        || !home.missions.is_empty()
+    {
+        return None;
+    }
+    let choice = pick.choice(home);
+    let words = if home.choices.connections_invalid {
+        "Vapor couldn't read team settings.".into()
+    } else if home.choices.connections.is_empty() {
+        "No team connections are available.".into()
+    } else if choice.connection_id().is_some() || binding(&choice, home).is_some() {
+        return None;
+    } else if policy.defaults.values().any(|d| d.stale) {
+        "A saved default changed. Press Tab.".into()
+    } else {
+        let names: Vec<_> = connections(&choice, home)
+            .filter(|c| default_label(home, c).is_some())
+            .map(|c| Client::for_connection(c).name())
+            .collect();
+        match names.as_slice() {
+            [] => return None,
+            [a] => format!("Review the {a} default"),
+            [a, b] => format!("Review defaults for {a} and {b}"),
+            _ => format!("Review {} client defaults", names.len()),
+        }
+    };
+    let width = usize::from(cx.width);
+    let label = if words.width() <= width {
+        words
+    } else {
+        "Tab to review".into()
+    };
+    Some(Line::new(
+        "team",
+        vec![Piece::tap(Tone::Dim, label, Hit::Models.tap())],
+    ))
+}
+
+pub(crate) fn can_remember(choice: &Choice, home: &Home) -> bool {
+    choice
+        .folder
+        .as_deref()
+        .is_some_and(|path| std::path::Path::new(path).is_absolute())
+        && binding(choice, home).is_none()
+        && selected(choice, home).is_some_and(|c| {
+            home.choices
+                .connection_policy
+                .can_remember(c.source.provider())
+                && default_label(home, c).is_none()
+        })
+}
+
+/// The same command on first run and when adding another login.
+pub(crate) fn setup_help(home: &Home, width: u16) -> Vec<Line> {
+    if home.choices.connection_policy.managed {
+        return command("Team API and cloud connections ·", CHECK_CONNECTIONS, width);
+    }
+    let line = |tone, words| Line::new("setup", vec![Piece::new(tone, words)]);
+    let title = "API or cloud (no subscription)";
+    let mut lines = if usize::from(width) >= title.len() {
+        vec![line(Tone::Title, title)]
+    } else {
+        vec![
+            line(Tone::Title, "API or cloud"),
+            line(Tone::Dim, "No subscription needed"),
+        ]
+    };
+    lines.extend(command("In another terminal, run", ADD_CONNECTION, width));
+    let options = "Options · vapor connections --help";
+    let words = if usize::from(width) >= options.width() {
+        options
+    } else {
+        "vapor connections --help"
+    };
+    lines.push(line(Tone::Dim, words));
+    lines
+}
+
+/// A one-line reminder for a screen with another main action.
+pub(crate) fn add_hint(width: u16) -> Vec<Line> {
+    command("API or cloud ·", ADD_CONNECTION, width)
+}
+
+/// Keep the command together when its introduction has to go on its own row.
+pub(crate) fn command(label: &str, words: &str, width: u16) -> Vec<Line> {
+    let command = Piece::new(Tone::Text, words);
+    if usize::from(width) > label.width() + words.width() {
+        let label = Piece::new(Tone::Dim, format!("{label} "));
+        vec![Line::new("setup", vec![label, command])]
+    } else {
+        vec![
+            Line::new(
+                "setup",
+                vec![Piece::new(Tone::Dim, label.trim_end_matches(" ·"))],
+            ),
+            Line::new("setup", vec![command]),
+        ]
+    }
+}
+
+const ADD_CONNECTION: &str = "vapor connections add";
+pub(crate) const CHECK_CONNECTIONS: &str = "vapor connections list";
+pub(crate) const CHECK_FOLDER: &str = "vapor connections here";
+
+fn switches_logins(home: &Home) -> Option<bool> {
+    home.settings.row(Setting::SwitchLogins).map(|row| row.on)
+}
+
+pub(crate) fn switching(home: &Home) -> &'static str {
+    match switches_logins(home) {
+        Some(true) => "Subscription logins can switch.",
+        Some(false) => "Subscription login switching is off.",
+        None => "Settings control subscription login switching.",
+    }
 }
 
 /// This is a preview. Only the daemon can follow symlinks and check local configuration.
@@ -105,7 +292,7 @@ pub(crate) fn binding<'a>(choice: &Choice, home: &'a Home) -> Option<&'a str> {
 }
 
 pub(crate) fn connections_only(choice: &Choice, home: &Home) -> bool {
-    home.choices.connections_invalid
+    restricted(home)
         || (home.models.is_empty() && has_connections(home))
         || binding(choice, home).is_some()
 }
@@ -118,7 +305,7 @@ pub(crate) fn connections<'a>(
     home.choices
         .connections
         .iter()
-        .filter(move |c| required.is_none_or(|id| id == c.id))
+        .filter(move |c| !home.choices.connections_invalid && required.is_none_or(|id| id == c.id))
 }
 
 pub(crate) fn selected<'a>(choice: &Choice, home: &'a Home) -> Option<&'a Selection> {
@@ -155,6 +342,10 @@ pub(crate) struct Pick {
     /// save the state of the logins. Enter checks them again.
     #[serde(skip_serializing_if = "Option::is_none")]
     draft: Option<Target>,
+    /// No client was chosen when this draft began. A refresh or restart
+    /// cannot turn a missing choice into a subscription or a paid default.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    unselected: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     substitute: Option<(Target, Option<Effort>, bool)>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -202,11 +393,15 @@ fn substitute(home: &Home) -> Option<(Target, Option<Effort>, bool)> {
 /// A command naming only a client uses the same model as its name in the
 /// prompt. A command pins the client, even when a different one has room.
 pub fn client_start(home: &Home, client: Client) -> Option<Started> {
+    if restricted(home) {
+        return None;
+    }
     let mut pick = Pick::default();
-    pick.take(&Word::Client(client), home);
+    pick.subscription(client, home);
     let Target::Model(family) = pick.target? else {
         return None;
     };
+    find(home, family)?;
     let choice = pick.wanted(home);
     Some(Started {
         ultra: choice.ultra.then_some(true),
@@ -214,12 +409,26 @@ pub fn client_start(home: &Home, client: Client) -> Option<Started> {
     })
 }
 
+pub(crate) fn retired(choice: &Choice) -> bool {
+    choice.target == Target::Model(Family::DeepSeek)
+        || choice
+            .openrouter_model
+            .as_ref()
+            .is_some_and(|id| choice::deepseek_flash(id.as_str()))
+}
+
 /// The last different choices that can be made again, newest first. The default isn't one of
 /// them, because Enter alone makes it.
 pub(crate) fn recent(home: &Home) -> Vec<Choice> {
+    if restricted(home) {
+        return Vec::new();
+    }
     let default = Pick::default().wanted(home);
     let mut found: Vec<Choice> = Vec::new();
     for old in &home.choices.recent {
+        if retired(old) {
+            continue;
+        }
         let offered = match old.target {
             Target::Model(family) => find(home, family).is_some(),
             Target::Mission => !home.models.is_empty(),
@@ -247,6 +456,7 @@ impl Pick {
         Self {
             target: Some(choice.target),
             draft: None,
+            unselected: false,
             substitute: None,
             openrouter_model: choice.openrouter_model.clone(),
             effort: choice.effort,
@@ -261,19 +471,36 @@ impl Pick {
         if !writing {
             self.draft = None;
             self.substitute = None;
-        } else if self.target.is_none() && self.draft.is_none() {
-            // If the first login appears during a draft, require a choice before sending.
-            if connections_only(&self.wanted(home), home) {
-                self.draft = home
-                    .choices
-                    .connections
-                    .first()
-                    .map(|c| Target::Connection(Client::for_connection(c)));
+            self.unselected = false;
+        } else if self.target.is_none() && self.draft.is_none() && !self.unselected {
+            if connections_only(&self.wanted(home), home) || self.unselected(home) {
+                self.unselected = true;
             } else if !home.models.is_empty() {
                 self.draft = Some(home.choices.default.target);
                 self.substitute = substitute(home);
             }
         }
+    }
+
+    pub(crate) fn explicit(&self) -> bool {
+        self.target.is_some()
+    }
+
+    /// An empty prompt with a paid default waits for a choice. Editing the
+    /// connection later must never turn that draft into a subscription start.
+    pub(crate) fn unselected(&self, home: &Home) -> bool {
+        matches!(self.target, Some(Target::Connection(_))) && self.login.is_none()
+            || self.target.is_none()
+                && (self.unselected
+                    || (self.draft.is_none()
+                        && self.login.is_none()
+                        && crate::defaults::needs_choice(home)))
+    }
+
+    pub(crate) fn explicit_effort(&self, choice: &Choice) -> Option<Effort> {
+        (self.effort.is_some() || self.ultra.is_some())
+            .then_some(choice.effort)
+            .flatten()
     }
 
     fn target(&self, home: &Home) -> Target {
@@ -417,7 +644,11 @@ impl Pick {
     /// What stands in for the default while that has no room, and why. Whoever names a model or
     /// a login gets that one or none.
     pub(crate) fn instead<'a>(&self, home: &'a Home) -> Option<(Choice, Option<&'a Instead>)> {
-        if self.target.is_some() || self.login.is_some() {
+        if self.target.is_some()
+            || self.login.is_some()
+            || self.unselected(home)
+            || restricted(home)
+        {
             return None;
         }
         let (target, effort, ultra) = match self.draft {
@@ -470,7 +701,8 @@ impl Pick {
                 let model = find(home, family);
                 let offered = model.map(|m| m.efforts.as_slice());
                 let effort = choice::effort(&home.choices, family, self.effort, offered);
-                let saved = default.ultra && default.target == target;
+                let saved = home.choices.personal.ultra.contains(&family)
+                    || default.ultra && default.target == target;
                 let can = model.is_none_or(|m| m.efforts.contains(&Effort::Ultra));
                 let ultra = can && self.ultra.unwrap_or(saved);
                 let effort = if ultra && effort == Some(Effort::Persistent) {
@@ -516,7 +748,8 @@ impl Pick {
 
     /// Whether Ctrl+S would change the default.
     pub(crate) fn differs(&self, home: &Home) -> bool {
-        if matches!(self.target(home), Target::Connection(_))
+        if self.unselected(home)
+            || matches!(self.target(home), Target::Connection(_))
             || connections_only(&self.wanted(home), home)
         {
             return false;
@@ -526,11 +759,25 @@ impl Pick {
             login: None,
             ..self.wanted(home)
         };
+        if let Target::Model(family) = choice.target
+            && family.client() != Client::OpenCode
+        {
+            let prefs = &home.choices.personal;
+            return crate::defaults::paid(home, family.client()).is_some()
+                || (self.explicit() && !prefs.models.contains(&family))
+                || self
+                    .explicit_effort(&choice)
+                    .is_some_and(|level| !prefs.efforts.contains(&(family, level)))
+                || self.ultra.is_some() && prefs.ultra.contains(&family) != choice.ultra;
+        }
         !choice.searches_openrouter() && !choice::same(&choice, &Self::default().wanted(home))
     }
 
     /// Cycle through the levels, persistent, and Ultra where offered.
     pub(crate) fn raise(&mut self, home: &Home) {
+        if self.unselected(home) || connections_only(&self.choice(home), home) {
+            return;
+        }
         let shown = |pick: &Self| {
             let choice = pick.choice(home);
             (choice.effort, choice.ultra)
@@ -576,25 +823,47 @@ impl Pick {
         }
     }
 
+    /// An explicitly selected login and --subscription bypass a paid
+    /// preference. A client name alone waits for a destination.
+    pub(crate) fn subscription(&mut self, client: Client, home: &Home) {
+        self.openrouter_model = None;
+        let usual = choice::first_model(&home.choices, client);
+        if let Some(row) = home.models.iter().find(|r| r.client == client) {
+            let available =
+                |family: &Family| row.models.iter().any(|model| model.family == *family);
+            let automatic = || strength::models(client).iter().copied().find(available);
+            let local = || {
+                (client == Client::OpenCode)
+                    .then(|| row.models.first().map(|m| m.family))
+                    .flatten()
+            };
+            // A missing family cannot send a draft to a different client.
+            let family = Some(usual)
+                .filter(available)
+                .or_else(automatic)
+                .or_else(local)
+                .unwrap_or(usual);
+            self.target = Some(Target::Model(family));
+        }
+    }
+
     pub(crate) fn take(&mut self, word: &Word, home: &Home) {
         match word {
             Word::Again(choice) => {
                 self.target = Some(choice.target);
                 self.openrouter_model = choice.openrouter_model.clone();
                 self.effort = choice.effort;
-                self.ultra = Some(choice.ultra);
+                self.ultra = matches!(choice.target, Target::Model(_)).then_some(choice.ultra);
                 self.login = choice.login.clone();
             }
             Word::Client(client) => {
-                self.openrouter_model = None;
-                let usual = choice::first_model(&home.choices, *client);
-                let row = home.models.iter().find(|row| row.client == *client);
-                let families = || row.iter().flat_map(|r| &r.models).map(|m| m.family);
-                let strongest = || strength::models(*client).iter().copied();
-                let family = families().find(|f| *f == usual);
-                let family = family.or_else(|| strongest().find(|f| families().any(|x| x == *f)));
-                let family = family.or_else(|| families().next());
-                self.target = family.map(Target::Model).or(self.target);
+                if crate::defaults::paid(home, *client).is_some() {
+                    self.target = Some(Target::Connection(*client));
+                    self.login = None;
+                    self.openrouter_model = None;
+                } else {
+                    self.subscription(*client, home);
+                }
             }
             Word::Target(target) => {
                 self.target = Some(*target);
@@ -640,7 +909,7 @@ pub(crate) fn version_number(mut version: Vec<u32>) -> Option<String> {
 }
 
 /// `Opus`, or `Opus 5.5` while no login with a newer one has room. A model that is paid by
-/// use or runs on this computer always has its whole name, such as `DeepSeek V3.2`.
+/// use or runs on this computer always has its whole name, such as `Kimi K3`.
 pub(crate) fn name(family: Family, home: &Home) -> String {
     if family.client() == Client::OpenCode {
         return full(family, home);
@@ -668,7 +937,7 @@ pub(crate) fn full(family: Family, home: &Home) -> String {
 /// Why a start gets something else than usual: another model while the default has no room, an
 /// older release, or a lower level than the one that the person made its default.
 pub(crate) fn less(pick: &Pick, home: &Home) -> Option<String> {
-    if connections_only(&pick.choice(home), home) {
+    if pick.unselected(home) || connections_only(&pick.choice(home), home) {
         return None;
     }
     if let Some((_, Some(offer))) = pick.instead(home) {
@@ -811,8 +1080,11 @@ fn refuses(login: &Login, target: Target, model: &str) -> Option<String> {
 /// Why this choice can't start, if it can't. Vapor never picks another model by itself.
 pub(crate) fn refusal(pick: &Pick, home: &Home, cx: &Cx) -> Option<String> {
     let choice = pick.choice(home);
-    if home.choices.connections_invalid {
-        return Some("Check your connections with `vapor connections list`.".into());
+    if blocked(home).is_some() {
+        return Some(format!(
+            "Check your connections with `{}`.",
+            check_command(home)
+        ));
     }
     if matches!(choice.target, Target::Connection(_)) && choice.login.is_some() {
         return selected(&choice, home)
@@ -824,7 +1096,7 @@ pub(crate) fn refusal(pick: &Pick, home: &Home, cx: &Cx) -> Option<String> {
     }
     let target = choice.target;
     let name = Word::Target(target).text();
-    if missing(target, home) {
+    if retired(&choice) || missing(target, home) {
         return Some(format!(
             "{name} is unavailable. Press Tab to choose a model."
         ));
@@ -898,16 +1170,56 @@ pub(crate) fn preview(pick: &Pick, home: &Home, cx: &Cx) -> Vec<Line> {
         let rows = wrap(text, cx.width.into(), 0).into_iter();
         rows.map(|row| Line::new("", vec![Piece::new(Tone::Dim, row)]))
     };
+    if let Some(reason) = blocked(home) {
+        return about(reason).chain(about(check_command(home))).collect();
+    }
+    if pick.unselected(home) && !connections_only(&choice, home) {
+        let notice = crate::defaults::notice(pick, home);
+        let why = notice
+            .as_deref()
+            .unwrap_or("Choose where to send this draft. Your earlier choices changed.");
+        return about(why).collect();
+    }
     if let Some(c) = selected(&choice, home) {
         lines.extend(about(&format!("{} · {}", source(c), c.model)));
-        lines.extend(about(&format!("Payer · {}", c.payer)));
+        if let Some(label) = default_label(home, c) {
+            lines.extend(about(&format!(
+                "{label} for {}.",
+                Client::for_connection(c).name()
+            )));
+        } else if can_remember(&choice, home) {
+            lines.extend(about(&format!(
+                "Ctrl+S asks before saving this connection as your {} default. Your draft stays here.",
+                Client::for_connection(c).name()
+            )));
+        }
+        lines.extend(about(&format!("Payer label · {}", c.payer)));
+        lines.extend(about("Only the provider or gateway can confirm billing."));
+        lines.push(Line::blank());
         lines.extend(about(
-            "Pinned to this connection. Vapor won't switch logins or clients.",
+            "Vapor keeps this session on one connection. It won't switch destinations or use this one as a fallback.",
         ));
-        return lines;
+        lines.extend(about(
+            "You handle approvals. Vapor skips session summaries.",
+        ));
+    } else if needs_connection(&choice, home) {
+        lines = about(if home.choices.connections.is_empty() {
+            "That connection is gone. Choose a model or set up another connection."
+        } else if choice.connection_id().is_some() {
+            "The connection changed. Review the model and payer before choosing again."
+        } else {
+            "Choose one API or cloud connection for this session. Check its model and payer label first."
+        }).collect();
     }
     if connections_only(&choice, home) || matches!(choice.target, Target::Connection(_)) {
-        return about(&refusal(pick, home, cx).unwrap_or_default()).collect();
+        if let Some(id) = binding(&choice, home) {
+            lines.push(Line::blank());
+            lines.extend(about(&format!(
+                "This folder requires {id}. To see where the binding comes from, run this command in the folder."
+            )));
+            lines.extend(about(CHECK_FOLDER));
+        }
+        return lines;
     }
     let Target::Model(family) = choice.target else {
         lines.extend(about(
@@ -938,13 +1250,22 @@ pub(crate) fn preview(pick: &Pick, home: &Home, cx: &Cx) -> Vec<Line> {
         (None, _) if choice.searches_openrouter() => {
             "Press Enter to search. Choosing a model returns you to your draft.".into()
         }
-        (None, []) if pays(family) => "You pay for each use, so it has no limit.".into(),
+        (None, []) if pays(family) => {
+            "OpenRouter bills per request. Check prices before starting.".into()
+        }
         (None, []) if family == Family::Local => "It runs here, so it has no limit.".into(),
         (None, []) => String::new(),
         (None, [only]) => format!("Uses {only}."),
+        (None, [first, ..]) if switches_logins(home) == Some(false) => format!("Uses {first}."),
         (None, [first, then @ ..]) => format!("Uses {first} first, then {}.", then.join(", then ")),
     };
     lines.extend(about(&who));
+    if !home.choices.connections.is_empty() && family.client() != Client::OpenCode {
+        lines.extend(about(switching(home)));
+        lines.extend(about(
+            "Vapor never switches to an API or cloud connection at a limit.",
+        ));
+    }
     lines.extend(less(pick, home).iter().flat_map(|why| about(why)));
 
     let named = logins.iter().zip(&names);
@@ -1025,6 +1346,9 @@ fn about(name: &Word, choice: &Choice, home: &Home, me: Option<&str>) -> Vec<Str
         (Word::Folder(path), _) => vec![short(path, me)],
         (Word::Folders, _) => both(["lists your folders", "folders"]),
         (Word::File(_), _) => Vec::new(),
+        (Word::Command(crate::names::Command::Model), _) if connections_only(choice, home) => {
+            both(["choose a connection", "connections"])
+        }
         (Word::Command(command), _) => both(command.about()),
         (Word::Effort(Effort::Ultra), _) => {
             both(["splits large tasks among agents", "splits large tasks"])
@@ -1034,6 +1358,11 @@ fn about(name: &Word, choice: &Choice, home: &Home, me: Option<&str>) -> Vec<Str
         }
         (Word::Effort(_), _) => both(["effort", "effort"]),
         (_, Target::Model(family)) => model(family),
+        (Word::Client(client), Target::Connection(_))
+            if let Some(default) = crate::defaults::paid(home, *client) =>
+        {
+            vec![format!("Review {}", default.id), "Review connection".into()]
+        }
         (_, Target::Connection(client)) => vec![client.name().into()],
         (_, Target::Mission) => both(["a manager picks the models", "a manager picks"]),
     }
@@ -1376,6 +1705,27 @@ pub(crate) mod tests {
         }
     }
 
+    // [prompt.choice] The ID in an old draft must remain readable without becoming a start.
+    #[test]
+    fn deepseek_flash_cannot_be_picked_again_from_history() {
+        let mut home = sample();
+        let old = Choice {
+            target: Target::Model(Family::OpenRouter),
+            openrouter_model: Some(
+                "deepseek/deepseek-v4.1-flash-1214"
+                    .to_owned()
+                    .try_into()
+                    .unwrap(),
+            ),
+            ..Home::empty().choices.default
+        };
+        home.choices.recent = vec![old.clone(), model(Family::DeepSeek, Effort::High)];
+        assert!(recent(&home).is_empty());
+        let draft = Pick::of(&old);
+        assert!(refusal(&draft, &home, &CX).is_some());
+        assert_eq!(draft.choice(&home).openrouter_model, old.openrouter_model);
+    }
+
     #[test]
     fn earlier_choices_leave_out_the_default_and_what_nobody_offers() {
         let mut home = sample();
@@ -1542,7 +1892,7 @@ pub(crate) mod tests {
             words(&pick.choice(home))
         };
         assert_eq!(pick(&home, Client::Antigravity), "Neon xhigh");
-        assert_eq!(pick(&home, Client::OpenCode), "DeepSeek");
+        assert_eq!(pick(&home, Client::OpenCode), "Kimi");
         choice::make_default(&mut home.choices, &model(Family::Carbon, Effort::Low));
         assert_eq!(pick(&home, Client::Antigravity), "Carbon low");
         // Only a local model is set up.
@@ -1633,7 +1983,7 @@ pub(crate) mod tests {
         assert_eq!(folders.chosen(&home, None).as_deref(), Some(path.as_str()));
     }
 
-    /// Local makes a fourth model in OpenCode's row, and every width has a place for it.
+    /// Every width has room for a local model on OpenCode's row.
     #[test]
     fn every_word_fits_on_a_pane_of_any_width() {
         let mut home = sample();

@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Auto-stopping missions: shut a mission off once its brief is met, pause and ask the person
 //! when a check or time bound is reached (defaulting to ending as failed if unanswered), and
@@ -185,6 +185,12 @@ fn worker_busy(worker: &Worker, seen: Option<&SeenSession>) -> bool {
 }
 
 impl Work<'_> {
+    fn unread_for_stop(&self) -> impl Iterator<Item = &Entry> {
+        self.view.unread.iter().filter(|entry| {
+            entry.seq > self.step.read_to && !self.step.manager.read_ahead.contains(&entry.seq)
+        })
+    }
+
     fn clear_stop_status(&mut self) {
         if is_stop_status(&self.step.status_line) {
             self.step.status_line.clear();
@@ -351,6 +357,25 @@ impl Work<'_> {
             }
         }
 
+        // [missions.stop] A result can arrive during a pause, while a
+        // worker is writing, or after a turn chose its entries. Withdraw
+        // the provisional verdict before the manager can take another turn.
+        if self.step.done
+            && self.step.manager.stop.outcome.is_none()
+            && (self.step.lines.iter().any(|line| {
+                line.author != Author::Manager
+                    && matches!(line.kind, EntryKind::Result | EntryKind::Problem)
+            }) || self.unread_for_stop().any(|entry| {
+                entry.author != Author::Manager
+                    && matches!(entry.kind, EntryKind::Result | EntryKind::Problem)
+                    && !self.step.manager.watches.obsolete(entry)
+            }))
+        {
+            self.step.done = false;
+            self.step.manager.done = 0;
+            self.step.status_line.clear();
+        }
+
         if self.step.status != Status::Active || self.step.manager.turn.is_some() {
             return;
         }
@@ -365,15 +390,7 @@ impl Work<'_> {
                 .and_then(|id| self.view.seen.sessions.get(id));
             worker_busy(w, seen)
         });
-        let pending_news = self.step.lines.iter().any(|line| {
-            line.author != Author::Manager
-                && matches!(line.kind, EntryKind::Result | EntryKind::Problem)
-        }) || self.view.unread.iter().any(|entry| {
-            entry.seq > self.step.read_to
-                && !self.step.manager.read_ahead.contains(&entry.seq)
-                && self.wakes(entry)
-        });
-        if self.step.done && !workers_busy && !pending_news {
+        if self.step.done && !workers_busy && !self.unread_for_stop().any(|e| self.wakes(e)) {
             self.step.status = Status::Paused;
             self.step.manager.stop.outcome = Some(StopOutcome::Finished);
             if self.step.manager.stop.asked.take().is_some() {
@@ -462,6 +479,33 @@ impl Work<'_> {
             });
         policy.and_then(|p| p.until)
     }
+}
+
+// [missions.turn]
+#[test]
+fn an_open_worker_can_hold_the_mission_for_three_independent_reasons() {
+    use vapor_proto::home::Family;
+    let mut worker: Worker = serde_json::from_value(serde_json::json!({
+        "name": "w1", "brief": "Run checks", "model": Family::Opus, "stage": "open"
+    }))
+    .unwrap();
+    assert!(!worker_busy(&worker, None));
+    worker.owes = true;
+    assert!(worker_busy(&worker, None));
+    worker.owes = false;
+    worker.tell = Some(serde_json::from_str(r#"{"text":"Retry"}"#).unwrap());
+    assert!(worker_busy(&worker, None));
+    worker.tell = None;
+    let mut seen = SeenSession {
+        doing: Doing::Working,
+        turn: None,
+        silent: 0,
+        landing: None,
+        elsewhere: None,
+    };
+    assert!(worker_busy(&worker, Some(&seen)));
+    seen.doing = Doing::Idle { since: 42 };
+    assert!(!worker_busy(&worker, Some(&seen)));
 }
 
 #[cfg(test)]

@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! A text field that somebody speaks into. [`crate::voice`] listens, and a [`Dictation`] gives
 //! it four keys and puts what it hears into the field.
@@ -122,6 +122,10 @@ pub struct Taps {
 }
 
 impl Dictation {
+    pub(crate) fn set_motion(&mut self, enabled: bool) {
+        self.still = !enabled;
+    }
+
     /// `motion` is off for somebody who wants a screen that keeps still.
     pub fn new(voice: Voice, motion: bool) -> Self {
         Self {

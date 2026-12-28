@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! From an empty home folder to a first session, with the real program in a real terminal. The
 //! client, Rex, the browser, and the daemon are stand-ins.
@@ -29,8 +29,8 @@ mod stand_in;
 use stand_in::{Asked, Home, serve};
 
 const PROMPT: &str = "Fix the flaky upload test";
-// The usage list also has an “Add a login…” button.
-const FIRST_RUN: &str = "Add a login to start";
+// The setup command appears before sign-in and disappears when setup finishes.
+const FIRST_RUN: &str = "vapor connections add";
 
 /// A terminal that runs the program.
 struct Window {

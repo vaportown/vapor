@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Shell completion script generation for `bash`, `zsh`, and `fish`.
 
@@ -100,6 +100,7 @@ const FIELD: CommandSpec = CommandSpec {
 
 const PROVIDER_FLAGS: &[&str] = &[
     "--connection",
+    "--subscription",
     "--here",
     "--session",
     "--no-auto-approve",
@@ -128,10 +129,12 @@ const SETTING_NAMES: &[&str] = &[
     "continue-turns",
     "switch-logins",
     "summarize-sessions",
+    "local-summaries",
     "other-clients",
     "renew-sign-ins",
     "focus-needs",
     "shepherd",
+    "question-hints",
 ];
 
 pub(super) fn switches() -> &'static [&'static str] {
@@ -160,7 +163,9 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "connections",
         description: "Set up local API and cloud connections",
-        subcommands: &["list", "show", "add", "remove", "bind", "unbind"],
+        subcommands: &[
+            "here", "list", "show", "add", "default", "forget", "remove", "bind", "unbind",
+        ],
         flags: &[
             "--json",
             "--source",
@@ -173,6 +178,20 @@ pub const COMMANDS: &[CommandSpec] = &[
             "--project",
             "--location",
             "--cloud-profile",
+            "--help",
+        ],
+    },
+    CommandSpec {
+        name: "local",
+        description: "Set up and manage local Ollama models",
+        subcommands: &["status", "setup", "models", "pull", "use", "warm", "off"],
+        flags: &[
+            "--json",
+            "--model",
+            "--yes",
+            "--hints",
+            "--summaries",
+            "-h",
             "--help",
         ],
     },
@@ -539,6 +558,12 @@ pub const COMMANDS: &[CommandSpec] = &[
         flags: &["--json", "-h", "--help"],
     },
     CommandSpec {
+        name: "presence",
+        description: "Check the local network route",
+        subcommands: &["network"],
+        flags: &["--json", "-h", "--help"],
+    },
+    CommandSpec {
         name: "doctor",
         description: "Check Vapor services or a local Codex package",
         subcommands: &["codex"],
@@ -608,6 +633,15 @@ fn generate_bash() -> String {
             continue;
         }
         let _ = writeln!(out, "        {})", spec.name);
+        if spec.name == "connections" {
+            out.push_str(
+                r#"            if (( COMP_CWORD == 3 )) && [[ ${COMP_WORDS[2]} == forget ]]; then
+                COMPREPLY=( $(compgen -W 'codex claude agy' -- "$cur") )
+                return 0
+            fi
+"#,
+            );
+        }
         if spec.name == "settings" {
             let _ = writeln!(
                 out,
@@ -716,6 +750,15 @@ fn generate_zsh() -> String {
             .map(|w| format!("'{}'", escape_single_quotes(w)))
             .collect();
         let _ = writeln!(out, "        {})", spec.name);
+        if spec.name == "connections" {
+            out.push_str(
+                r#"            if (( CURRENT == 4 )) && [[ ${words[3]} == forget ]]; then
+                _values 'client' 'codex' 'claude' 'agy'
+                return
+            fi
+"#,
+            );
+        }
         if spec.name == "settings" {
             let _ = writeln!(
                 out,
@@ -816,6 +859,13 @@ fn generate_fish() -> String {
                 "test (count (commandline -opc)) -gt 1; and test (commandline -opc)[2] = codex"
                     .to_owned();
         }
+        if spec.name == "connections" {
+            let _ = writeln!(
+                out,
+                "complete -c vapor -n '{condition}; and test (commandline -opc)[-1] = forget' -a 'codex claude agy'"
+            );
+            condition.push_str("; and test (commandline -opc)[-1] != forget");
+        }
         if spec.name == "settings" {
             let _ = writeln!(
                 out,
@@ -896,6 +946,7 @@ mod tests {
         "claude",
         "codex",
         "agy",
+        "local",
         "opencode",
         "connections",
         "dispatch",
@@ -915,6 +966,7 @@ mod tests {
         "notification",
         "shepherd",
         "bug",
+        "presence",
         "doctor",
         "settings",
         "update",
@@ -1022,6 +1074,28 @@ mod tests {
                 assert!(quality.contains(value.name()));
             }
             assert!(script.contains("on off") || script.contains("'on' 'off'"));
+        }
+    }
+
+    #[test]
+    fn forget_completes_client_names_and_each_client_offers_a_one_time_login() {
+        let bash = generate(Shell::Bash);
+        let zsh = generate(Shell::Zsh);
+        let fish = generate(Shell::Fish);
+        assert!(bash.contains("compgen -W 'codex claude agy'"));
+        assert!(zsh.contains("_values 'client' 'codex' 'claude' 'agy'"));
+        assert!(fish.contains("= forget' -a 'codex claude agy'"));
+        for (script, flag) in [
+            (&bash, "--subscription"),
+            (&zsh, "--subscription"),
+            (&fish, "-l subscription"),
+        ] {
+            assert!(
+                script
+                    .lines()
+                    .any(|line| line.contains("default") && line.contains("forget"))
+            );
+            assert_eq!(script.matches(flag).count(), 3);
         }
     }
 

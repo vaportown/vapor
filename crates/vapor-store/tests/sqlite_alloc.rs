@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! The static builds give SQLite mimalloc before its first connection.
 //! Its own test binary, so no other test can start SQLite first. CI runs it on both static

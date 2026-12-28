@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 use super::{CONNECT_TIMEOUT, DaemonEndpoint, actor_io_timeout, http_request_async_with_auth};
 
