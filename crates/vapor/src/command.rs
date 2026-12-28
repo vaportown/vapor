@@ -30,6 +30,7 @@ mod agent;
 mod connection_session;
 mod connections;
 mod harness_login;
+mod local;
 mod opencode;
 pub use opencode::SummaryRoute;
 pub(crate) use opencode::{launch as openrouter_launch, openrouter_models};
@@ -62,6 +63,7 @@ impl Drop for FileLock {
 enum Command {
     Agent(ProviderKind),
     AgentSetup,
+    Local(local::Action),
     OpenCode(opencode::Action),
     Connections(Vec<String>),
     ConnectionWrapper(String),
@@ -212,6 +214,7 @@ impl Command {
         match self {
             Self::Agent(_) => "agent",
             Self::AgentSetup => "agent setup",
+            Self::Local(_) => "local",
             Self::OpenCode(_) => "opencode",
             Self::Connections(_)
             | Self::ConnectionWrapper(_)
@@ -343,6 +346,7 @@ where
                 _ => Err("Choose the connection from the Vapor screen.".into()),
             }
         }
+        "local" => local::parse(iter.collect()).map(Command::Local),
         "opencode" => opencode::parse(iter.collect()).map(Command::OpenCode),
         "history" => Ok(Command::History(iter.collect())),
         "grid" => Ok(Command::Grid(iter.collect())),
@@ -1189,6 +1193,7 @@ fn only_a_text(args: &[String], parsed: &Result<Command, String>) -> bool {
                 | Command::Layout(_)
                 | Command::Bug { .. }
                 | Command::AskClient { .. }
+                | Command::Local(local::Action::Help)
                 | Command::OpenCode(opencode::Action::Version))
         )
 }
@@ -1246,6 +1251,7 @@ pub async fn run_from_env() -> ExitCode {
     if env::var_os(opencode::CHILD).is_some() || env::var_os(connection_session::CHILD).is_some() {
         let result = match parse_args(args) {
             Ok(cmd @ (Command::Guide | Command::Bug { .. } | Command::Help | Command::Version
+                | Command::Local(local::Action::Help)
                 | Command::OpenCode(opencode::Action::Help))) => run_command(cmd).await,
             _ if env::var_os(connection_session::CHILD).is_some() => Err("Connection tools have no Vapor session access. Run this command from a personal terminal.".into()),
             _ => Err("OpenCode tools have no Vapor session access. Run this command from a personal terminal.".into()),
@@ -1314,6 +1320,7 @@ pub async fn run_from_env() -> ExitCode {
             cmd,
             Command::Agent(_)
                 | Command::AgentSetup
+                | Command::Local(_)
                 | Command::OpenCode(_)
                 | Command::Connections(_)
                 | Command::Update(_)
@@ -1576,6 +1583,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
     match cmd {
         Command::AgentSetup => crate::home_link::setup_for_app().await.map(|()| 0),
         Command::Agent(provider) => agent::run(provider).await,
+        Command::Local(action) => local::run(action).await,
         Command::OpenCode(action) => opencode::run(action).await,
         Command::Connections(args) => connections::run(args),
         Command::ConnectionWrapper(id) => connection_session::from_screen(&id).await,
@@ -4073,6 +4081,43 @@ mod tests {
             vec!["login", "--here"],
         ] {
             assert!(parse_args(vec_s(&[vec!["opencode"], args].concat())).is_err());
+        }
+    }
+
+    #[test]
+    fn parses_local_subcommands_and_labels() {
+        for args in [
+            &["local"][..],
+            &["local", "status"],
+            &["local", "status", "--json"],
+            &["local", "--json"],
+            &["local", "setup"],
+            &["local", "setup", "--model", "qwen3.5:9b", "--yes"],
+            &["local", "models"],
+            &["local", "models", "--json"],
+            &["local", "pull", "muse-glimmer-1.5:30b"],
+            &["local", "use", "qwen3.5:9b", "--hints", "--summaries"],
+            &["local", "warm"],
+            &["local", "warm", "qwen3.5:4b"],
+            &["local", "off"],
+            &["local", "--help"],
+            &["local", "setup", "--help"],
+        ] {
+            let cmd = parse_args(vec_s(args)).unwrap_or_else(|err| panic!("{args:?}: {err}"));
+            assert!(matches!(cmd, Command::Local(_)), "{args:?}");
+            assert_eq!(cmd.label(), "local");
+            assert_eq!(cmd.session(), None);
+        }
+        assert_eq!(
+            parse_args(vec_s(&["local", "setup", "--help"])).unwrap(),
+            Command::Local(local::Action::Help)
+        );
+        for bad in [
+            &["local", "unknown"][..],
+            &["local", "pull", "deepseek:cloud"],
+            &["local", "use"],
+        ] {
+            assert!(parse_args(vec_s(bad)).is_err(), "{bad:?}");
         }
     }
 

@@ -26,6 +26,9 @@ impl Fallback {
     pub const FLASH: &'static str = "openrouter:deepseek/deepseek-v4-flash:cohere/fp8:zdr";
     pub const WITH_FLASH: [Self; 3] = [Self::Codex, Self::Helium, Self::FlashZdr];
     pub const SESSION_WRITERS: [Self; 2] = [Self::Codex, Self::Helium];
+    pub const SESSION_WRITERS_WITH_LOCAL: [Self; 3] = [Self::Codex, Self::Opencode, Self::Helium];
+    pub const WITH_LOCAL_AND_FLASH: [Self; 4] =
+        [Self::Codex, Self::Opencode, Self::Helium, Self::FlashZdr];
 
     pub fn subscription(&self) -> bool {
         matches!(self, Self::Codex | Self::Agy | Self::Helium)
@@ -36,7 +39,9 @@ impl Fallback {
             || (source == "all"
                 && choice == &Choice::default()
                 && (destinations == Self::SESSION_WRITERS
+                    || destinations == Self::SESSION_WRITERS_WITH_LOCAL
                     || destinations == Self::WITH_FLASH
+                    || destinations == Self::WITH_LOCAL_AND_FLASH
                     || (!destinations.contains(&Self::Helium)
                         && destinations.windows(2).all(|pair| pair[0] < pair[1]))))
     }
@@ -669,6 +674,149 @@ mod tests {
             db.with_summary_approval(&approval, 22, || ())
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn local_and_session_writer_fallbacks_persist_and_reject_invalid_combos() {
+        use Fallback::*;
+        let choice = Choice::default();
+        assert!(Fallback::valid(
+            &Fallback::SESSION_WRITERS_WITH_LOCAL,
+            "all",
+            &choice
+        ));
+        assert!(Fallback::valid(
+            &Fallback::WITH_LOCAL_AND_FLASH,
+            "all",
+            &choice
+        ));
+        for invalid in [
+            &[Agy, Helium][..],
+            &[Opencode, Codex, Helium][..],
+            &[Codex, Helium, Opencode][..],
+            &[Opencode, Helium][..],
+            &[Codex, Agy, Opencode, Helium][..],
+            &[Codex, Opencode, Opencode, Helium][..],
+        ] {
+            assert!(!Fallback::valid(invalid, "all", &choice), "{invalid:?}");
+        }
+        assert!(!Fallback::valid(
+            &Fallback::SESSION_WRITERS_WITH_LOCAL,
+            "claude",
+            &choice
+        ));
+        assert!(!Fallback::valid(
+            &Fallback::WITH_LOCAL_AND_FLASH,
+            "claude",
+            &choice
+        ));
+        let custom_choice = Choice {
+            model: "sonnet".into(),
+            effort: "medium".into(),
+        };
+        assert!(!Fallback::valid(
+            &Fallback::SESSION_WRITERS_WITH_LOCAL,
+            "all",
+            &custom_choice
+        ));
+        assert!(!Fallback::valid(
+            &Fallback::WITH_LOCAL_AND_FLASH,
+            "all",
+            &custom_choice
+        ));
+
+        let dir = crate::TestDir::new("vapor-summary-local-fallbacks");
+        let path = dir.join("vapor.db");
+        let host = "fixture";
+        let db = VaporStore::open(&path, host).unwrap();
+        let saved = db
+            .configure_summary_destinations(
+                host,
+                settings(0),
+                Some(&Fallback::SESSION_WRITERS_WITH_LOCAL),
+                10,
+            )
+            .unwrap();
+        assert_eq!(saved.fallbacks, Fallback::SESSION_WRITERS_WITH_LOCAL);
+        assert_eq!(
+            saved.vendors(),
+            [
+                ProviderKind::Claude,
+                ProviderKind::Codex,
+                ProviderKind::Antigravity
+            ]
+        );
+        assert!(saved.permits_model("ollama:muse-glimmer-1.5:30b"));
+        assert!(saved.permits_model("ollama:qwen3.5:9b"));
+        assert!(saved.permits_model("gemini-helium-low"));
+        assert!(saved.permits_model("gpt-6.1-terra"));
+        assert!(!saved.permits_model(Fallback::FLASH));
+        assert_eq!(
+            db.inner
+                .lock()
+                .unwrap()
+                .conn
+                .query_cached(
+                    "SELECT source FROM automatic_summaries WHERE host='fixture'",
+                    &[]
+                )
+                .unwrap()[0]
+                .get_string(0),
+            "routed"
+        );
+        drop(db);
+
+        let db = VaporStore::open(&path, host).unwrap();
+        let reopened = db.auto_summary_status(host, 15).unwrap();
+        assert_eq!(reopened.fallbacks, Fallback::SESSION_WRITERS_WITH_LOCAL);
+        assert_eq!(reopened.source, "all");
+        assert_eq!(
+            reopened.vendors(),
+            [
+                ProviderKind::Claude,
+                ProviderKind::Codex,
+                ProviderKind::Antigravity
+            ]
+        );
+
+        let with_flash = db
+            .configure_summary_destinations(
+                host,
+                settings(reopened.revision()),
+                Some(&Fallback::WITH_LOCAL_AND_FLASH),
+                20,
+            )
+            .unwrap();
+        assert_eq!(with_flash.fallbacks, Fallback::WITH_LOCAL_AND_FLASH);
+        assert!(with_flash.permits_model("ollama:muse-glimmer-1.5:30b"));
+        assert!(with_flash.permits_model(Fallback::FLASH));
+        assert_eq!(
+            db.inner
+                .lock()
+                .unwrap()
+                .conn
+                .query_cached(
+                    "SELECT source FROM automatic_summaries WHERE host='fixture'",
+                    &[]
+                )
+                .unwrap()[0]
+                .get_string(0),
+            "routed"
+        );
+        drop(db);
+
+        let db = VaporStore::open(&path, host).unwrap();
+        let reopened_flash = db.auto_summary_status(host, 25).unwrap();
+        assert_eq!(reopened_flash.fallbacks, Fallback::WITH_LOCAL_AND_FLASH);
+        assert_eq!(reopened_flash.source, "all");
+        assert_eq!(
+            reopened_flash.vendors(),
+            [
+                ProviderKind::Claude,
+                ProviderKind::Codex,
+                ProviderKind::Antigravity
+            ]
         );
     }
 }

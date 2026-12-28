@@ -256,8 +256,9 @@ pub(crate) async fn carry_out(state: &DaemonState, request: HomeRequest) -> Home
         HomeRequest::Set {
             to,
             quality,
+            local_model,
             confirm,
-        } => crate::settings::set_choices(state, to, quality, confirm).await,
+        } => crate::settings::set_choices(state, to, quality, local_model, confirm).await,
         // [`act`] knows which screen asks, so it has done this.
         HomeRequest::Look { .. } | HomeRequest::ShowNeed { .. } => Ok(HomeReply::Done),
         HomeRequest::Show {

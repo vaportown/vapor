@@ -4082,7 +4082,7 @@ fn f4_opens_settings_and_r_reviews_setup_from_the_keyboard() {
         press(&mut screen, Code::End, 3_000);
         let shown = text(&mut screen);
         assert!(
-            shown.contains("Muse Glimmer hints") && shown.contains("Keep these"),
+            shown.contains("Local question hints") && shown.contains("Keep these"),
             "{cols}\n{shown}"
         );
         assert!(press(&mut screen, Code::Esc, 4_000).is_empty());
@@ -4390,4 +4390,271 @@ fn a_short_team_picker_shows_defaults_before_anybody_chooses_a_client() {
         assert_eq!(draft(&screen), "Check the build");
         assert!(!text(&mut screen).contains("Pinned"));
     }
+}
+
+// [settings.first-run] [screen.widths] [screen.foot]
+#[test]
+fn local_models_opens_from_settings_selects_model_and_preserves_prompt_draft() {
+    use crate::first_run::{LocalModelInfo, LocalState, OllamaStatus};
+    use vapor_proto::settings::LocalChoice;
+
+    let gib = 1024 * 1024 * 1024_u64;
+    let state = LocalState {
+        status: OllamaStatus::Running,
+        ram_bytes: Some(36 * gib),
+        free_disk_bytes: Some(120 * gib),
+        installed: vec![LocalModelInfo {
+            id: "qwen3.5:9b".into(),
+            size_bytes: 6_550_825_550,
+            loaded: false,
+        }],
+        can_brew: true,
+        brew_installed: true,
+    };
+
+    for cols in [40, 54, 80, 120] {
+        let mut parts = parts();
+        parts[Which::Setup as usize] =
+            Box::new(FirstRun::showing_local(computer(true), state.clone()));
+        let mut screen = Screen::new(parts, None, None);
+        screen.clock(sample::NOW, 3_600);
+        screen.resize(cols, 28);
+        screen.daemon(all(sample::quiet()), 0);
+        screen.frame();
+        screen.shown(0);
+
+        screen.input(Input::Paste("Keep my draft".into()), 1_000);
+        screen.frame();
+        screen.shown(1_000);
+
+        assert!(press(&mut screen, Code::F4, 2_000).is_empty());
+        assert_eq!(screen.focus, Which::Usage);
+        let settings_text = text(&mut screen);
+        assert!(
+            settings_text.contains("Local models"),
+            "{cols}\n{settings_text}"
+        );
+
+        assert!(press(&mut screen, Code::Char('l'), 3_000).is_empty());
+        assert_eq!(screen.focus, Which::Setup);
+        assert!(screen.starting());
+        let shown = text(&mut screen);
+        assert!(shown.contains("LOCAL MODELS"), "{cols}\n{shown}");
+        assert!(shown.contains("qwen3.5:9b"), "{cols}\n{shown}");
+        assert!(shown.contains("muse-glimmer-1.5:30b"), "{cols}\n{shown}");
+
+        // Narrow 30-column resize renders without overflowing or losing the heading.
+        screen.resize(30, 28);
+        let narrow = text(&mut screen);
+        assert!(narrow.contains("LOCAL MODELS"), "30\n{narrow}");
+        assert!(narrow.contains("qwen3.5:9b"), "30\n{narrow}");
+        screen.resize(cols, 28);
+        screen.frame();
+        screen.shown(3_100);
+
+        // Pressing Enter on the first installed model emits LocalChoice::Use.
+        let effects = press(&mut screen, Code::Enter, 4_000);
+        let number = match effects.as_slice() {
+            [
+                Effect::Ask(
+                    number,
+                    HomeRequest::Set {
+                        to,
+                        quality: None,
+                        local_model: Some(LocalChoice::Use(model)),
+                        confirm: false,
+                    },
+                ),
+            ] if to.is_empty() && model == "qwen3.5:9b" => *number,
+            other => panic!("unexpected effects at {cols}: {other:?}"),
+        };
+        screen.daemon(FromDaemon::Reply(number, HomeReply::Done), 4_100);
+        assert_eq!(screen.focus, Which::Setup);
+        assert!(screen.starting());
+        let after = text(&mut screen);
+        assert!(
+            after.contains("Active local model:") && after.contains("(idle)"),
+            "{cols}\n{after}"
+        );
+        assert!(after.contains("Warm up now"), "{cols}\n{after}");
+
+        // Esc closes Local models and returns to the prompt with the draft intact.
+        assert!(press(&mut screen, Code::Esc, 5_000).is_empty());
+        assert_eq!(screen.focus, Which::Prompt);
+        assert!(!screen.starting());
+        assert_eq!(draft(&screen), "Keep my draft");
+    }
+}
+
+// [settings.first-run] [screen.widths]
+#[test]
+fn local_models_mid_pull_esc_preserves_draft_and_defaults_auto_enter_when_enabled() {
+    use crate::first_run::{Computer, LocalState, OllamaStatus, Program, PullProgress};
+    use std::sync::{Arc, Mutex, mpsc::channel};
+    use std::time::Duration;
+    use vapor_proto::settings::Setting;
+
+    #[derive(Debug)]
+    struct PullStub {
+        here: Here,
+        state: LocalState,
+        gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+
+    impl Computer for PullStub {
+        fn look(&self, report: &mut dyn FnMut(Here) -> bool) {
+            let _ = report(self.here.clone());
+        }
+        fn add(&self, _clients: &[Client]) -> Result<(), String> {
+            Ok(())
+        }
+        fn sign_in(&self, _client: Client) -> Result<(), String> {
+            Ok(())
+        }
+        fn show_page(&self, _program: Program) -> Result<(), String> {
+            Ok(())
+        }
+        fn lacks_key(&self) -> bool {
+            false
+        }
+        fn add_key(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn probe_local(&self) -> LocalState {
+            self.state.clone()
+        }
+        fn pull_ollama(
+            &self,
+            _model: &str,
+            on_progress: &mut dyn FnMut(PullProgress) -> bool,
+        ) -> Result<(), String> {
+            if !on_progress(PullProgress {
+                status: "pulling layer".into(),
+                completed: 9_617_282_382,
+                total: 19_234_564_765,
+            }) {
+                return Err("Download cancelled.".into());
+            }
+            if let Some(rx) = self.gate.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(10));
+            }
+            if !on_progress(PullProgress {
+                status: "pulling layer".into(),
+                completed: 14_000_000_000,
+                total: 19_234_564_765,
+            }) {
+                return Err("Download cancelled.".into());
+            }
+            Ok(())
+        }
+    }
+
+    let gib = 1024 * 1024 * 1024_u64;
+    let (release_pull, pull_gate) = channel();
+    let stub = Arc::new(PullStub {
+        here: computer(true),
+        state: LocalState {
+            status: OllamaStatus::Running,
+            ram_bytes: Some(36 * gib),
+            free_disk_bytes: Some(120 * gib),
+            installed: Vec::new(),
+            can_brew: true,
+            brew_installed: true,
+        },
+        gate: Mutex::new(Some(pull_gate)),
+    });
+    let (wake_tx, wake_rx) = channel();
+    let part = FirstRun::new(stub, move || {
+        let _ = wake_tx.send(());
+    });
+    let patience = Duration::from_secs(10);
+    wake_rx.recv_timeout(patience).unwrap();
+    wake_rx.recv_timeout(patience).unwrap();
+
+    let mut parts = parts();
+    parts[Which::Setup as usize] = Box::new(part);
+    let mut screen = Screen::new(parts, None, None);
+    screen.clock(sample::NOW, 3_600);
+    screen.resize(80, 28);
+    screen.daemon(all(sample::quiet()), 0);
+    screen.frame();
+    screen.shown(0);
+
+    screen.input(Input::Paste("Draft stays safe".into()), 1_000);
+    screen.frame();
+    screen.shown(1_000);
+
+    assert!(press(&mut screen, Code::F4, 2_000).is_empty());
+    assert!(press(&mut screen, Code::Char('l'), 3_000).is_empty());
+    wake_rx.recv_timeout(patience).unwrap();
+    screen.learned(3_100);
+    screen.frame();
+    screen.shown(3_100);
+
+    // Start pulling the first curated model.
+    assert!(press(&mut screen, Code::Enter, 4_000).is_empty());
+    wake_rx.recv_timeout(patience).unwrap();
+    screen.learned(4_100);
+    screen.frame();
+    screen.shown(4_100);
+    assert!(screen.is_busy());
+    let during = text(&mut screen);
+    assert!(
+        during.contains("Downloading muse-glimmer-1.5:30b") && during.contains("Cancel pull"),
+        "{during}"
+    );
+
+    // Mid-pull Esc cancels cleanly without leaving Local models or dropping the prompt draft.
+    assert!(press(&mut screen, Code::Esc, 5_000).is_empty());
+    assert_eq!(screen.focus, Which::Setup);
+    assert_eq!(draft(&screen), "Draft stays safe");
+    release_pull.send(()).unwrap();
+    wake_rx.recv_timeout(patience).unwrap();
+    screen.learned(5_100);
+    screen.frame();
+    screen.shown(5_100);
+    assert!(!screen.is_busy());
+    assert!(text(&mut screen).contains("Download cancelled."));
+
+    // Next Esc returns to the prompt with the draft untouched.
+    assert!(press(&mut screen, Code::Esc, 6_000).is_empty());
+    assert_eq!(screen.focus, Which::Prompt);
+    assert!(!screen.starting());
+    assert_eq!(draft(&screen), "Draft stays safe");
+
+    // First-run Keep these auto-enters Local models when Local question hints is enabled
+    // without a saved local_model.
+    let mut defaults_screen = opened(sample::defaults(), true, 80, 32);
+    defaults_screen.frame();
+    defaults_screen.shown(0);
+    assert_eq!(defaults_screen.focus, Which::Setup);
+    press(&mut defaults_screen, Code::Up, 1_000);
+    press(&mut defaults_screen, Code::Up, 1_500);
+    press(&mut defaults_screen, Code::Char(' '), 2_000);
+    assert!(
+        text(&mut defaults_screen).contains("[✓] Local question hints"),
+        "{}",
+        text(&mut defaults_screen)
+    );
+    press(&mut defaults_screen, Code::End, 2_500);
+    let effects = press(&mut defaults_screen, Code::Enter, 3_500);
+    let number = match effects.as_slice() {
+        [
+            Effect::Ask(
+                number,
+                HomeRequest::Set {
+                    to, confirm: true, ..
+                },
+            ),
+        ] if to.get(&Setting::QuestionHints) == Some(&true) => *number,
+        other => panic!("unexpected defaults effects: {other:?}"),
+    };
+    defaults_screen.daemon(FromDaemon::Reply(number, HomeReply::Done), 3_600);
+    assert_eq!(defaults_screen.focus, Which::Setup);
+    assert!(defaults_screen.starting());
+    assert!(
+        text(&mut defaults_screen).contains("LOCAL MODELS"),
+        "{}",
+        text(&mut defaults_screen)
+    );
 }

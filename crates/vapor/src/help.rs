@@ -75,6 +75,13 @@ USAGE:
       Switches apply to open sessions too. A client that already runs its own
       reviewer keeps it until it exits. Model quality sets the default for new
       sessions. --json prints the whole list.
+  vapor local [status [--json]]           Check Ollama, host memory, disk, and local models
+  vapor local setup [--model <tag>] [--yes]  Guided Ollama and open model setup
+  vapor local models [--json]             List curated and installed local Ollama models
+  vapor local pull <model>                Download an offline Ollama model
+  vapor local use <model> [--hints] [--summaries]  Save an installed local Ollama model
+  vapor local warm [<model>]              Load the local model into Ollama memory
+  vapor local off                         Turn off local model hints and summaries
   vapor opencode [--here] [--no-zdr] [--auto | --approvals <auto|review|off>] [--no-auto-approve] [--no-auto-continue]
         [--model <organization/model> | --local [model]]
       On macOS or Linux, choose local Ollama or OpenRouter.

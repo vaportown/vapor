@@ -155,6 +155,7 @@ async fn multi_client_http_streams_coalesce_and_reconnect_with_fresh_snapshot() 
         let body = serde_json::to_vec(&HomeRequest::Set {
             to: BTreeMap::from([(Setting::OtherClients, round % 2 == 0)]),
             quality: None,
+            local_model: None,
             confirm: true,
         })
         .unwrap();

@@ -3,7 +3,7 @@
 
 //! What Vapor's one screen shows, and what a person can ask it to do.
 //!
-//! `GET /v1/home/feed?format=10` answers with one JSON object per line: [`HomeEvent::All`]
+//! `GET /v1/home/feed?format=11` answers with one JSON object per line: [`HomeEvent::All`]
 //! first, then a [`HomeEvent::Change`] whenever something changes. A quiet feed sends
 //! nothing. `POST /v1/home/act` takes one [`HomeRequest`] and answers with a [`HomeReply`].
 //! Only the person's own token may use either route. A session never can.
@@ -13,13 +13,13 @@
 
 use crate::connection::Selection;
 use crate::session_input::{Availability, InputKey, Receipt, SendInput};
-use crate::settings::{Quality, Setting, Settings};
+use crate::settings::{LocalChoice, Quality, Setting, Settings};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// Raise this for an incompatible feed and in each release that changes the screen.
 /// Older screens rely on a 426 response to start the installed program.
-pub const FORMAT: u32 = 10;
+pub const FORMAT: u32 = 11;
 
 /// [queue.first] Minimum age of a request and of the last local input.
 pub const IDLE_MS: u64 = 6_000;
@@ -1905,6 +1905,8 @@ pub enum HomeRequest {
         to: BTreeMap<Setting, bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         quality: Option<Quality>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        local_model: Option<LocalChoice>,
         /// The person saw the whole list, so nobody asks again.
         #[serde(default, skip_serializing_if = "is_false")]
         confirm: bool,
@@ -2320,6 +2322,7 @@ mod tests {
         let set = HomeRequest::Set {
             to: BTreeMap::from([(Setting::SwitchLogins, true), (Setting::ClaimResets, false)]),
             quality: None,
+            local_model: None,
             confirm: true,
         };
         let line =
@@ -2329,10 +2332,24 @@ mod tests {
         let set = HomeRequest::Set {
             to: BTreeMap::new(),
             quality: Some(Quality::Balanced),
+            local_model: None,
             confirm: false,
         };
         let line = r#"{"do":"set","to":{},"quality":"balanced"}"#;
         assert_eq!(serde_json::to_string(&set).unwrap(), line);
+        let set_local = HomeRequest::Set {
+            to: BTreeMap::new(),
+            quality: None,
+            local_model: Some(LocalChoice::Use("muse-glimmer-1.5:30b".into())),
+            confirm: false,
+        };
+        let line_local =
+            r#"{"do":"set","to":{},"local_model":{"set":"use","model":"muse-glimmer-1.5:30b"}}"#;
+        assert_eq!(serde_json::to_string(&set_local).unwrap(), line_local);
+        assert_eq!(
+            serde_json::from_str::<HomeRequest>(line_local).unwrap(),
+            set_local
+        );
         let run = HomeRequest::Run {
             client: Client::OpenCode,
             args: vec!["--model".into(), "a/b".into()],

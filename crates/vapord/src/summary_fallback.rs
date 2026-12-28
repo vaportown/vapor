@@ -51,6 +51,35 @@ impl Job<'_> {
         input: &'i Input<'i>,
         abbreviated: Option<&'i Input<'i>>,
     ) -> Result<Selection<'i>, &'static str> {
+        let reader = self.state.clone();
+        let (local_summaries_on, preferred_local) = crate::blocking::run(move || {
+            let on =
+                crate::settings::is_on(&reader, vapor_proto::settings::Setting::LocalSummaries);
+            let preferred = crate::settings::local_model(&reader);
+            (on, preferred)
+        })
+        .await
+        .unwrap_or((false, None));
+
+        // When the person enabled local summaries and the source login allows
+        // sharing, try local Ollama before spending subscription usage.
+        let tried_local_first = local_summaries_on
+            && self.fallbacks().contains(&Fallback::Opencode)
+            && self.can_share();
+        if tried_local_first {
+            if !automatic::current(self.state, &self.approval).await {
+                return Err("withdrawn");
+            }
+            if let Some((model, input)) =
+                opencode::probe(preferred_local.as_deref(), input, abbreviated).await
+            {
+                return Ok(Selection {
+                    helper: Helper::Local(model),
+                    input,
+                });
+            }
+        }
+
         let choice = &self.approval.job.policy.choice;
         let own = self.login();
         let first = qualified(
@@ -100,8 +129,11 @@ impl Job<'_> {
                     blocked = deferral(blocked, "capacity");
                     continue;
                 }
+                Fallback::Opencode if tried_local_first => continue,
                 Fallback::Opencode => {
-                    if let Some((model, input)) = opencode::probe(input, abbreviated).await {
+                    if let Some((model, input)) =
+                        opencode::probe(preferred_local.as_deref(), input, abbreviated).await
+                    {
                         return Ok(Selection {
                             helper: Helper::Local(model),
                             input,
@@ -229,8 +261,19 @@ impl Job<'_> {
                 // Discovery can outlive the grant. Avoid another model probe
                 // if it changed, without repeating the Trail context read.
                 self.check_local_approval().await?;
+                let reader = self.state.clone();
+                let preferred = crate::blocking::run(move || crate::settings::local_model(&reader))
+                    .await
+                    .ok()
+                    .flatten();
                 let name = format!("ollama:{}", model.id);
-                let prepared = opencode::prepare(&model, self.grant.max_microfuel, input).await?;
+                let prepared = opencode::prepare(
+                    preferred.as_deref(),
+                    &model,
+                    self.grant.max_microfuel,
+                    input,
+                )
+                .await?;
                 // Recheck source and permission after all model discovery.
                 // A refusal here cannot select another helper.
                 verify.await?;

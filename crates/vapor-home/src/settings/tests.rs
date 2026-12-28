@@ -136,7 +136,7 @@ Vapor does these without asking.
 [ ] Continue incomplete turns      After errors, limits, or missed work.
 [✓] Switch logins at usage limits  The conversation can go to any client.
 [✓] Run Vapor Shepherd             Checks health and lost work every 2h.
-[ ] Muse Glimmer hints             Send question lines to local Ollama.
+[ ] Local question hints           Send question lines to local Ollama.
 [✓] Summarize sessions             Session text goes to Claude, Codex, or
                                    Antigravity, at most 20 cents a day.";
     for room in [0, 11, TALL] {
@@ -161,7 +161,7 @@ Vapor does these without asking.
     The conversation can go to any client.
 [✓] Run Vapor Shepherd
     Checks health and lost work every 2h.
-[ ] Muse Glimmer hints
+[ ] Local question hints
     Send question lines to local Ollama.
 [✓] Summarize sessions
     Session text goes to Claude, Codex, or
@@ -250,12 +250,12 @@ fn under_the_names_the_list_uses_the_room_there_is() {
     let list = all(&settings);
     let blanks = |rows: &Rows| rows.lines.iter().filter(|line| is_blank(line)).count();
     for (room, used, blank, short) in [
-        (60, 38, 11, false),
-        (38, 38, 11, false),
-        (37, 28, 1, false),
-        (28, 28, 1, false),
-        (27, 20, 1, true),
-        (4, 20, 1, true),
+        (60, 41, 12, false),
+        (41, 41, 12, false),
+        (40, 30, 1, false),
+        (30, 30, 1, false),
+        (29, 22, 1, true),
+        (4, 22, 1, true),
     ] {
         let rows = rows(&list, 50, room);
         let shown = (rows.lines.len(), blanks(&rows), rows.short);
@@ -283,11 +283,13 @@ Vapor does these without asking.
   [✓] Also switch to another client
 [✓] Focus Needs you when idle
 [✓] Run Vapor Shepherd
-[ ] Muse Glimmer hints
+[ ] Local question hints
     Send question lines to local Ollama.
 [✓] Summarize sessions
     Session text goes to Claude, Codex, or
     Antigravity, at most 20 cents a day.
+  [ ] Local session summaries
+      Write summaries in local Ollama.
 [✓] Renew sign-ins";
     assert_eq!(text(&rows(&list, 50, 0).lines), shortest);
     let told = with(|settings| {
@@ -632,6 +634,36 @@ fn another_client_stands_under_the_switch_it_needs_and_is_dim_without_it() {
 }
 
 #[test]
+fn local_summaries_stands_under_summarize_sessions_and_is_dim_without_it() {
+    let which = What::Switch(Setting::LocalSummaries);
+    let shown = |settings: &Settings| {
+        let list = all(settings);
+        let at = list.items.iter().position(|item| item.what == which);
+        assert_eq!(
+            list.items[at.unwrap() - 1].what.name(),
+            "summarize-sessions"
+        );
+        lines(&list, 48, which)
+    };
+    let name = " Local session summaries";
+    let on = shown(&sample::quiet().settings);
+    assert_eq!(on[0].indent, 2);
+    assert_eq!(
+        words(&on[0].left),
+        [(Tone::Changed, "[ ]"), (Tone::Text, name)]
+    );
+    assert!(on[0].asks);
+    assert_eq!(on[1].text(), "Write summaries in local Ollama.");
+    // While summaries are off, local summaries keeps its value and says what it waits for.
+    let off = shown(&with(|settings| {
+        set(settings, Setting::SummarizeSessions, false, None);
+    }));
+    assert_eq!(off[0].indent, 2);
+    assert_eq!(words(&off[0].left), [(Tone::Dim, "[ ]"), (Tone::Dim, name)]);
+    assert_eq!(off[1].text(), "Only while the switch above is on.");
+}
+
+#[test]
 fn one_that_is_fixed_says_why_and_keeps_its_value() {
     let settings = with(|settings| {
         set(settings, Setting::SwitchLogins, false, Some(FIXED));
@@ -670,6 +702,7 @@ Vapor does these without asking.
         HomeRequest::Set {
             to: [(Setting::ClaimResets, true)].into(),
             quality: None,
+            local_model: None,
             confirm: true,
         }
     );
@@ -776,7 +809,12 @@ proptest! {
             if !rows.short || item.must {
                 whole.push(item.says.clone());
             }
-            let notice = matches!(item.what, What::Switch(Setting::SummarizeSessions | Setting::QuestionHints));
+            let notice = matches!(
+                item.what,
+                What::Switch(
+                    Setting::SummarizeSessions | Setting::LocalSummaries | Setting::QuestionHints
+                )
+            );
             if width < 48 && notice && !item.fixed {
                 whole.push(item.more.clone());
             }

@@ -9,7 +9,7 @@ use http_body_util::{BodyExt, Empty, Limited};
 use hyper::{Request, body::Bytes};
 use std::time::Duration;
 use vapor_proto::home::{self as wire, HomeEvent, HomeReply, HomeRequest};
-use vapor_proto::settings::{Quality, QualityRow, Row, Setting, Settings};
+use vapor_proto::settings::{LocalChoice, Quality, QualityRow, Row, Setting, Settings};
 
 const USAGE: &str = "Run `vapor settings` to list the settings or `vapor settings claim-resets` to read one.\nUse `vapor settings claim-resets off` to change it. Add `--json` for the whole list as JSON.\nFor new sessions, use `vapor settings model-quality best` or `vapor settings model-quality balanced`.";
 const PERSON: &str =
@@ -179,6 +179,9 @@ fn show(settings: &Settings, action: Action) -> Result<(), String> {
             for row in &settings.rows {
                 switch(row);
             }
+            if let Some(model) = &settings.local_model {
+                line("Local model", &label(model), "vapor local", None);
+            }
         }
         Action::Show(setting) | Action::Switch(setting, _) => {
             let row = settings.row(setting).ok_or(OLD)?;
@@ -202,6 +205,46 @@ fn show(settings: &Settings, action: Action) -> Result<(), String> {
     Ok(())
 }
 
+pub(super) async fn fetch_settings() -> Result<Settings, String> {
+    client::require_person_context("Settings").map_err(|_| PERSON)?;
+    let token = client::local_actor_token(Some(PERSON))?;
+    let daemon = VaporClient::local_from_env()?;
+    let home = tokio::time::timeout(WAIT, read(&daemon, &token))
+        .await
+        .map_err(|_| LOST)??;
+    Ok(home.settings)
+}
+
+pub(super) async fn apply_home_set(
+    to: std::collections::BTreeMap<Setting, bool>,
+    quality: Option<Quality>,
+    local_model: Option<LocalChoice>,
+) -> Result<Settings, String> {
+    client::require_person_context("Settings").map_err(|_| PERSON)?;
+    let token = client::local_actor_token(Some(PERSON))?;
+    let daemon = VaporClient::local_from_env()?;
+    let change = HomeRequest::Set {
+        to,
+        quality,
+        local_model,
+        confirm: false,
+    };
+    let body = serde_json::to_vec(&change).map_err(|e| e.to_string())?;
+    let (status, reply) = daemon
+        .v2_send("POST", wire::ACT, Some(&body), Some(&token), WAIT)
+        .await?;
+    check(status)?;
+    match serde_json::from_slice(&reply) {
+        Ok(HomeReply::Done) => {}
+        Ok(HomeReply::Refused { say, .. }) => return Err(label(&say)),
+        _ => return Err(LOST.into()),
+    }
+    let home = tokio::time::timeout(WAIT, read(&daemon, &token))
+        .await
+        .map_err(|_| LOST)??;
+    Ok(home.settings)
+}
+
 pub(super) async fn run(args: &[String]) -> Result<i32, String> {
     if matches!(args, [flag] if matches!(flag.as_str(), "-h" | "--help")) {
         println!("{USAGE}");
@@ -209,35 +252,13 @@ pub(super) async fn run(args: &[String]) -> Result<i32, String> {
     }
     client::require_person_context("Settings").map_err(|_| PERSON)?;
     let (action, json) = parse(args)?;
-    let token = client::local_actor_token(Some(PERSON))?;
-    let daemon = VaporClient::local_from_env()?;
-    let change = match action {
-        Action::Switch(setting, on) => Some(([(setting, on)].into(), None)),
-        Action::Quality(Some(value)) => Some((Default::default(), Some(value))),
-        _ => None,
-    };
-    if let Some((to, quality)) = change {
-        let change = HomeRequest::Set {
-            to,
-            quality,
-            confirm: false,
-        };
-        let body = serde_json::to_vec(&change).map_err(|e| e.to_string())?;
-        let (status, reply) = daemon
-            .v2_send("POST", wire::ACT, Some(&body), Some(&token), WAIT)
-            .await?;
-        check(status)?;
-        match serde_json::from_slice(&reply) {
-            Ok(HomeReply::Done) => {}
-            Ok(HomeReply::Refused { say, .. }) => return Err(label(&say)),
-            _ => return Err(LOST.into()),
+    let settings = match action {
+        Action::Switch(setting, on) => apply_home_set([(setting, on)].into(), None, None).await?,
+        Action::Quality(Some(value)) => {
+            apply_home_set(Default::default(), Some(value), None).await?
         }
-    }
-    // Show what the daemon now uses, including any service override.
-    let home = tokio::time::timeout(WAIT, read(&daemon, &token))
-        .await
-        .map_err(|_| LOST)??;
-    let settings = home.settings;
+        _ => fetch_settings().await?,
+    };
     // An earlier service can accept Set while ignoring the new field.
     if let Action::Quality(requested) = action {
         let row = settings.quality.as_ref().ok_or(OLD)?;

@@ -16,7 +16,7 @@ use vapor_notify::{Need, Reason};
 use vapor_proto::dispatch::Started;
 use vapor_proto::home::{HomeReply, ModelRow, Refusal};
 use vapor_proto::settings::{
-    Quality, QualityRow, Row, Saved, Setting, Settings, SummaryReaders, Word,
+    LocalChoice, Quality, QualityRow, Row, Saved, Setting, Settings, SummaryReaders, Word,
 };
 use vapor_providers::judge::{ApprovalMode, ApprovalSettings};
 use vapor_store::locks::Mutex;
@@ -193,9 +193,39 @@ impl<'a> Current<'a> {
     fn stored(&self, setting: Setting) -> Result<(Option<bool>, Option<String>), String> {
         let on = match setting {
             Setting::ApprovePermissions => self.approvals()?.0,
-            Setting::QuestionHints => self.saved()?.question_hints.unwrap_or_else(|| {
-                (self.env)("VAPOR_QUESTION_MODEL").as_deref() == Some("muse-glimmer-1.5")
-            }),
+            Setting::QuestionHints => {
+                let saved = self.saved()?;
+                let on = saved.question_hints.unwrap_or_else(|| {
+                    (self.env)("VAPOR_QUESTION_MODEL").as_deref() == Some("muse-glimmer-1.5")
+                });
+                let note = on
+                    .then(|| {
+                        saved
+                            .local_model
+                            .as_deref()
+                            .filter(|m| vapor_providers::opencode::local::valid(m))
+                            .map(|model| format!("Using {model} in local Ollama."))
+                    })
+                    .flatten();
+                return Ok((Some(on), note));
+            }
+            Setting::LocalSummaries => {
+                let saved = self.saved()?;
+                let on = saved.local_summaries.unwrap_or(false);
+                let note = on.then(|| {
+                    match saved
+                        .local_model
+                        .as_deref()
+                        .filter(|m| vapor_providers::opencode::local::valid(m))
+                    {
+                        Some(model) => format!("Using {model} in local Ollama first."),
+                        None => {
+                            "Press L in Settings or run vapor local setup to pick a model.".into()
+                        }
+                    }
+                });
+                return Ok((Some(on), note));
+            }
             Setting::SummarizeSessions => {
                 let state = self.state;
                 let unreadable = "Vapor couldn't read the summary setting in vapor.db.";
@@ -248,6 +278,16 @@ fn summary_notice(policy: &vapor_store::summaries::automatic::Policy) -> String 
         if policy.fallbacks == Fallback::SESSION_WRITERS {
             return SummaryReaders::ClaudeCodexAntigravity.notice().into();
         }
+        if policy.fallbacks == [Fallback::Opencode] {
+            return format!(
+                "Session text tries local Ollama first, then Claude, at most {cents} {unit} a day."
+            );
+        }
+        if policy.fallbacks == Fallback::SESSION_WRITERS_WITH_LOCAL {
+            return format!(
+                "Session text tries local Ollama first, then Claude, Codex, or Antigravity, at most {cents} {unit} a day."
+            );
+        }
     }
 
     // Earlier versions let the person choose individual backups and a budget.
@@ -296,6 +336,14 @@ pub(crate) fn is_on(state: &DaemonState, setting: Setting) -> bool {
     matches!(Current::new(state).value(setting), Ok((Some(true), _)))
 }
 
+pub(crate) fn local_model(state: &DaemonState) -> Option<String> {
+    Current::new(state)
+        .saved()
+        .ok()
+        .and_then(|s| s.local_model.clone())
+        .filter(|m| vapor_providers::opencode::local::valid(m))
+}
+
 /// Reason when the daemon environment explicitly disables `setting`.
 pub(crate) fn disabled_by_env_reason(setting: Setting) -> Option<String> {
     disabled_by(setting, |name| std::env::var(name).ok())
@@ -339,14 +387,17 @@ pub(crate) fn for_models(state: &DaemonState, rows: &[ModelRow]) -> Settings {
 }
 
 fn list(current: &Current<'_>, rows: &[ModelRow]) -> Settings {
-    let (confirmed, value, later, fixed) = match current.saved() {
+    let (confirmed, value, later, fixed, local_model) = match current.saved() {
         Ok(file) => (
             file.confirmed.is_some(),
             file.quality().unwrap_or_default(),
             matches!(file.model_quality, Some(Word::Later(_))),
             None,
+            file.local_model
+                .clone()
+                .filter(|m| vapor_providers::opencode::local::valid(m)),
         ),
-        Err(why) => (false, Quality::default(), false, Some(why)),
+        Err(why) => (false, Quality::default(), false, Some(why), None),
     };
     let means = |quality| {
         let starts = rows.iter().filter_map(|row| {
@@ -385,6 +436,7 @@ fn list(current: &Current<'_>, rows: &[ModelRow]) -> Settings {
         confirmed,
         rows,
         quality: Some(quality),
+        local_model,
     }
 }
 
@@ -405,9 +457,11 @@ fn save(path: &Path, data: &impl serde::Serialize) -> Result<(), No> {
 struct Changes {
     saved: Option<Saved>,
     summaries: Option<bool>,
+    local_summaries: Option<bool>,
     other_clients: Option<bool>,
     shepherd: Option<bool>,
     approvals: bool,
+    local_model_changed: bool,
 }
 
 /// The first run includes unchanged rows, including ones the service has turned off.
@@ -415,9 +469,22 @@ fn prepare(
     current: &Current<'_>,
     to: BTreeMap<Setting, bool>,
     quality: Option<Quality>,
+    local_model: Option<LocalChoice>,
     confirm: bool,
 ) -> Result<Changes, No> {
     let state = current.state;
+    let next_local = match local_model {
+        Some(LocalChoice::Use(tag)) => {
+            if !vapor_providers::opencode::local::valid(&tag) {
+                return Err(failed(
+                    "Choose offline Ollama weights with a valid model tag.",
+                ));
+            }
+            Some(Some(tag))
+        }
+        Some(LocalChoice::Clear) => Some(None),
+        None => None,
+    };
     let mut changes = Changes::default();
     let mut fields = None;
     // Keep a refusal inherited from an older pool even though this switch
@@ -451,6 +518,14 @@ fn prepare(
         match setting {
             Setting::OtherClients => changes.other_clients = Some(on),
             Setting::SummarizeSessions => changes.summaries = Some(on),
+            Setting::LocalSummaries => {
+                changes.local_summaries = Some(on);
+                let before = current.saved().map_err(failed)?;
+                changes
+                    .saved
+                    .get_or_insert_with(|| before.clone())
+                    .set(setting, on);
+            }
             Setting::Shepherd => {
                 changes.shepherd = Some(on);
                 // Before the first confirmation, off has to outlive this request
@@ -491,6 +566,14 @@ fn prepare(
         let before = &current.approvals().map_err(failed)?.1;
         let file = fields.get_or_insert_with(|| before.clone());
         file.insert(key.into(), value);
+    }
+    if let Some(next_model) = next_local {
+        let before = current.saved().map_err(failed)?;
+        if before.local_model != next_model {
+            let file = changes.saved.get_or_insert_with(|| before.clone());
+            file.local_model = next_model;
+            changes.local_model_changed = true;
+        }
     }
     if confirm || quality.is_some() {
         let before = current.saved().map_err(failed)?;
@@ -534,6 +617,7 @@ async fn change(
     state: &DaemonState,
     mut to: BTreeMap<Setting, bool>,
     quality: Option<Quality>,
+    local_model: Option<LocalChoice>,
     confirm: bool,
 ) -> Reply {
     // A first-run answer can arrive from a screen opened before a policy
@@ -562,11 +646,13 @@ async fn change(
     };
     let _writer = state.usage_notes().settings.writer.lock().await;
     let hints = to.contains_key(&Setting::QuestionHints);
+    let local_requested = local_model.is_some();
     let reader = state.clone();
-    let changes =
-        crate::blocking::run(move || prepare(&Current::new(&reader), to, quality, confirm))
-            .await
-            .map_err(|_| failed("Vapor couldn't read the settings. Try again."))??;
+    let changes = crate::blocking::run(move || {
+        prepare(&Current::new(&reader), to, quality, local_model, confirm)
+    })
+    .await
+    .map_err(|_| failed("Vapor couldn't read the settings. Try again."))??;
     if changes.approvals {
         usage::items::refresh(state);
     }
@@ -578,6 +664,9 @@ async fn change(
     } else if let Some(on) = changes.summaries {
         sessions::set_summaries(state, on).await?;
     }
+    if let Some(on) = changes.local_summaries {
+        sessions::sync_local_summaries(state, on).await?;
+    }
     if let Some(on) = changes.shepherd {
         crate::home::missions::set_shepherd(state, on).await?;
     }
@@ -587,9 +676,12 @@ async fn change(
         crate::blocking::run(move || save(&path, &saved))
             .await
             .map_err(|_| failed("Vapor couldn't save the settings. Try again."))??;
-        if hints {
+        if hints || changes.local_model_changed {
             state.usage_notes().settings.hints_changed.notify_waiters();
         }
+    }
+    if local_requested {
+        models::refresh_opencode(state).await;
     }
     if quality.is_some() {
         // Last, so that a refusal above leaves the saved models alone.
@@ -606,13 +698,14 @@ async fn change(
 
 #[cfg(test)]
 pub(crate) async fn set(state: &DaemonState, to: BTreeMap<Setting, bool>, confirm: bool) -> Reply {
-    set_choices(state, to, None, confirm).await
+    set_choices(state, to, None, None, confirm).await
 }
 
 pub(crate) async fn set_choices(
     state: &DaemonState,
     to: BTreeMap<Setting, bool>,
     quality: Option<Quality>,
+    local_model: Option<LocalChoice>,
     confirm: bool,
 ) -> Reply {
     #[cfg(test)]
@@ -620,7 +713,7 @@ pub(crate) async fn set_choices(
     // A dropped connection must not release the lock while a file is still being written.
     let state = state.clone();
     crate::spawn_background(async move {
-        let result = change(&state, to, quality, confirm).await;
+        let result = change(&state, to, quality, local_model, confirm).await;
         home::touch(&state);
         result
     })
@@ -703,12 +796,15 @@ mod tests {
         for (row, setting) in first.rows.iter().zip(Setting::ALL) {
             assert_eq!(row.setting, setting);
             assert!(row.fixed.is_none());
-            assert_eq!(row.on, setting != Setting::QuestionHints);
+            assert_eq!(
+                row.on,
+                !matches!(setting, Setting::QuestionHints | Setting::LocalSummaries)
+            );
             assert_eq!(
                 is_on(&state, setting),
                 !matches!(
                     setting,
-                    SummarizeSessions | Shepherd | Setting::QuestionHints
+                    SummarizeSessions | Shepherd | Setting::QuestionHints | Setting::LocalSummaries
                 )
             );
         }
@@ -993,6 +1089,7 @@ mod tests {
         let best = HomeRequest::Set {
             to: BTreeMap::new(),
             quality: Some(Quality::Best),
+            local_model: None,
             confirm: false,
         };
         assert_eq!(home::carry_out(&state, best).await, HomeReply::Done);
@@ -1014,9 +1111,15 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(models::choices(&state).default, mission);
-        set_choices(&state, BTreeMap::new(), Some(Quality::Balanced), false)
-            .await
-            .unwrap();
+        set_choices(
+            &state,
+            BTreeMap::new(),
+            Some(Quality::Balanced),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
         assert_eq!(models::choices(&state).default, mission);
         assert_eq!(models::usual(&state, Family::Opus), Some(Effort::Medium));
     }
@@ -1031,6 +1134,7 @@ mod tests {
         let choose = |quality| HomeRequest::Set {
             to: BTreeMap::new(),
             quality: Some(quality),
+            local_model: None,
             confirm: false,
         };
         let best = read(&state).quality.unwrap();
@@ -1104,7 +1208,7 @@ mod tests {
         assert_eq!(kept.quality.unwrap().value, Quality::Balanced);
 
         // An explicit Best is different from leaving the choice out.
-        set_choices(&state, BTreeMap::new(), Some(Quality::Best), false)
+        set_choices(&state, BTreeMap::new(), Some(Quality::Best), None, false)
             .await
             .unwrap();
         let restored = read(&state);
@@ -1292,6 +1396,7 @@ mod tests {
         let change = HomeRequest::Set {
             to: [(ClaimResets, false)].into(),
             quality: Some(Quality::Balanced),
+            local_model: None,
             confirm: true,
         };
         let app = crate::http::router(state.clone());
@@ -1425,7 +1530,7 @@ mod tests {
         let choices = Setting::FIRST_RUN.map(|setting| (setting, setting != ApprovePermissions));
         let quality = Some(Quality::Balanced);
         assert!(
-            set_choices(&state, choices.into(), quality, true)
+            set_choices(&state, choices.into(), quality, None, true)
                 .await
                 .is_err()
         );
@@ -1439,7 +1544,7 @@ mod tests {
         assert!(!pending.row(ApprovePermissions).unwrap().on);
         assert!(!pending.row(SummarizeSessions).unwrap().on);
         raw.execute_batch("DROP TRIGGER refuse_summary").unwrap();
-        set_choices(&state, choices.into(), quality, true)
+        set_choices(&state, choices.into(), quality, None, true)
             .await
             .unwrap();
         drop(state);
@@ -1470,6 +1575,7 @@ mod tests {
         let change = HomeRequest::Set {
             to: [(ClaimResets, false)].into(),
             quality: Some(Quality::Balanced),
+            local_model: None,
             confirm: true,
         };
         let HomeReply::Refused { why, say } = home::carry_out(&state, change.clone()).await else {
@@ -1615,7 +1721,7 @@ mod tests {
             assert!(!row.on);
             let why = row.fixed.as_deref().unwrap();
             assert!(why.contains(name));
-            let Err(no) = prepare(&current, [(setting, true)].into(), None, false) else {
+            let Err(no) = prepare(&current, [(setting, true)].into(), None, None, false) else {
                 panic!("accepted a change disabled by {name}");
             };
             assert_eq!(no.1, why);
@@ -1623,7 +1729,7 @@ mod tests {
 
         // Keeping the list should save confirmation, never the service's temporary no.
         let keep = Setting::FIRST_RUN.map(|setting| (setting, settings.row(setting).unwrap().on));
-        let changes = prepare(&current, keep.into(), None, true).unwrap();
+        let changes = prepare(&current, keep.into(), None, None, true).unwrap();
         let mut file = changes.saved.unwrap();
         assert!(file.confirmed.take().is_some());
         // Hints have a launch default, not a fixed service override. Save
@@ -1817,5 +1923,185 @@ mod tests {
         assert_eq!(missions.len(), 1);
         assert_eq!(missions[0].models, vec![vapor_proto::home::Family::Sonnet]);
         assert_eq!(missions[0].effort, Some(vapor_proto::home::Effort::Low));
+    }
+
+    #[tokio::test]
+    async fn local_model_choice_validates_tags_persists_clears_and_notifies_hints() {
+        let dir = crate::TempDir::new("settings-local-model");
+        let state = daemon(&dir);
+        assert_eq!(read(&state).local_model, None);
+        assert_eq!(local_model(&state), None);
+
+        for invalid in ["qwen3.5:cloud", "bad model", "", "/abs/path"] {
+            let err = set_choices(
+                &state,
+                BTreeMap::new(),
+                None,
+                Some(LocalChoice::Use(invalid.into())),
+                false,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.0, Refusal::Failed);
+            assert_eq!(
+                err.1,
+                "Choose offline Ollama weights with a valid model tag."
+            );
+        }
+        assert!(!dir.join(Saved::FILE).exists());
+
+        let notified = state.usage_notes().settings.hints_changed.notified();
+        set_choices(
+            &state,
+            [(QuestionHints, true), (LocalSummaries, true)].into(),
+            None,
+            Some(LocalChoice::Use("muse-glimmer-1.5:30b".into())),
+            false,
+        )
+        .await
+        .unwrap();
+        tokio::select! {
+            biased;
+            () = notified => (),
+            () = std::future::ready(()) => panic!("changing local_model should notify hints"),
+        }
+
+        let again = daemon(&dir);
+        let current = read(&again);
+        assert_eq!(current.local_model.as_deref(), Some("muse-glimmer-1.5:30b"));
+        assert_eq!(local_model(&again).as_deref(), Some("muse-glimmer-1.5:30b"));
+        assert_eq!(
+            current.row(QuestionHints).unwrap().note.as_deref(),
+            Some("Using muse-glimmer-1.5:30b in local Ollama.")
+        );
+        assert_eq!(
+            current.row(LocalSummaries).unwrap().note.as_deref(),
+            Some("Using muse-glimmer-1.5:30b in local Ollama first.")
+        );
+
+        let cleared_notify = again.usage_notes().settings.hints_changed.notified();
+        set_choices(
+            &again,
+            BTreeMap::new(),
+            None,
+            Some(LocalChoice::Clear),
+            false,
+        )
+        .await
+        .unwrap();
+        tokio::select! {
+            biased;
+            () = cleared_notify => (),
+            () = std::future::ready(()) => panic!("clearing local_model should notify hints"),
+        }
+
+        let after_clear = read(&daemon(&dir));
+        assert_eq!(after_clear.local_model, None);
+        assert_eq!(local_model(&daemon(&dir)), None);
+        assert_eq!(after_clear.row(QuestionHints).unwrap().note, None);
+        assert_eq!(
+            after_clear.row(LocalSummaries).unwrap().note.as_deref(),
+            Some("Press L in Settings or run vapor local setup to pick a model.")
+        );
+    }
+
+    #[tokio::test]
+    async fn local_summaries_sync_opencode_fallback_when_summaries_are_on_or_off() {
+        use vapor_store::summaries::automatic::Fallback;
+
+        let dir = crate::TempDir::new("settings-local-summaries-sync");
+        let state = daemon(&dir);
+        let policy = |state: &DaemonState| {
+            state
+                .vapor_store()
+                .unwrap()
+                .auto_summary_status(&state.host_id().0, DaemonState::now_secs())
+                .unwrap()
+        };
+        let notice = |state: &DaemonState| {
+            read(state)
+                .row(SummarizeSessions)
+                .unwrap()
+                .says()
+                .to_owned()
+        };
+
+        // Turning LocalSummaries on while summaries are off does not enable summaries.
+        set(&state, [(LocalSummaries, true)].into(), false)
+            .await
+            .unwrap();
+        assert!(is_on(&state, LocalSummaries));
+        assert!(!policy(&state).enabled);
+        assert_eq!(
+            read(&state).row(LocalSummaries).unwrap().note.as_deref(),
+            Some("Press L in Settings or run vapor local setup to pick a model.")
+        );
+
+        // Turning SummarizeSessions on picks up the enabled LocalSummaries preference.
+        set(&state, [(SummarizeSessions, true)].into(), false)
+            .await
+            .unwrap();
+        assert!(policy(&state).enabled);
+        assert_eq!(policy(&state).fallbacks, [Fallback::Opencode]);
+        assert_eq!(
+            notice(&state),
+            "Session text tries local Ollama first, then Claude, at most 20 cents a day."
+        );
+
+        // Turning LocalSummaries off removes Fallback::Opencode from vapor.db.
+        set(&state, [(LocalSummaries, false)].into(), false)
+            .await
+            .unwrap();
+        assert!(!is_on(&state, LocalSummaries));
+        assert!(policy(&state).enabled);
+        assert!(policy(&state).fallbacks.is_empty());
+        assert_eq!(notice(&state), SummaryReaders::Claude.notice());
+
+        // Enabling all three readers and then LocalSummaries adds Opencode alongside them.
+        set(
+            &state,
+            [(SummarizeWithClaudeCodexAntigravity, true)].into(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(policy(&state).fallbacks, Fallback::SESSION_WRITERS);
+        set(&state, [(LocalSummaries, true)].into(), false)
+            .await
+            .unwrap();
+        assert_eq!(
+            policy(&state).fallbacks,
+            Fallback::SESSION_WRITERS_WITH_LOCAL
+        );
+        assert_eq!(
+            notice(&state),
+            "Session text tries local Ollama first, then Claude, Codex, or Antigravity, at most 20 cents a day."
+        );
+
+        // Disabling LocalSummaries restores SESSION_WRITERS.
+        set(&state, [(LocalSummaries, false)].into(), false)
+            .await
+            .unwrap();
+        assert_eq!(policy(&state).fallbacks, Fallback::SESSION_WRITERS);
+        assert_eq!(
+            notice(&state),
+            SummaryReaders::ClaudeCodexAntigravity.notice()
+        );
+
+        // Enabling both SummarizeSessions and LocalSummaries in one request works in order.
+        set(&state, [(SummarizeSessions, false)].into(), false)
+            .await
+            .unwrap();
+        assert!(!policy(&state).enabled);
+        set(
+            &state,
+            [(SummarizeSessions, true), (LocalSummaries, true)].into(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(policy(&state).enabled);
+        assert_eq!(policy(&state).fallbacks, [Fallback::Opencode]);
+        assert!(is_on(&state, LocalSummaries));
     }
 }

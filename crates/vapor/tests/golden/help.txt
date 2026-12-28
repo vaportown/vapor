@@ -54,15 +54,23 @@ USAGE:
   vapor settings model-quality [<best|balanced>] [--json]
   vapor settings claim-resets|approve-permissions [<on|off>] [--json]
   vapor settings continue-turns|switch-logins [<on|off>] [--json]
-  vapor settings summarize-sessions|other-clients [<on|off>] [--json]
-  vapor settings renew-sign-ins|focus-needs [<on|off>] [--json]
-  vapor settings shepherd|question-hints [<on|off>] [--json]
+  vapor settings summarize-sessions|local-summaries [<on|off>] [--json]
+  vapor settings other-clients|renew-sign-ins [<on|off>] [--json]
+  vapor settings focus-needs|shepherd [<on|off>] [--json]
+  vapor settings question-hints [<on|off>] [--json]
       See or change what Vapor does by itself. Run outside an agent session.
       Read one setting with `vapor settings claim-resets`. To leave free resets
       for you to claim, run `vapor settings claim-resets off`.
       Switches apply to open sessions too. A client that already runs its own
       reviewer keeps it until it exits. Model quality sets the default for new
       sessions. --json prints the whole list.
+  vapor local [status [--json]]           Check Ollama, host memory, disk, and local models
+  vapor local setup [--model <tag>] [--yes]  Guided Ollama and open model setup
+  vapor local models [--json]             List curated and installed local Ollama models
+  vapor local pull <model>                Download an offline Ollama model
+  vapor local use <model> [--hints] [--summaries]  Save an installed local Ollama model
+  vapor local warm [<model>]              Load the local model into Ollama memory
+  vapor local off                         Turn off local model hints and summaries
   vapor opencode [--here] [--no-zdr] [--auto | --approvals <auto|review|off>] [--no-auto-approve] [--no-auto-continue]
         [--model <organization/model> | --local [model]]
       On macOS or Linux, choose local Ollama or OpenRouter.

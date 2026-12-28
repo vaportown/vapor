@@ -22,14 +22,16 @@ To return to an OpenCode conversation, open the row under the sessions on the Va
 
 ## Use a local model
 
+Run `vapor local setup` outside an agent session to install or start Ollama and pick an offline model for your memory and disk space (`muse-glimmer-1.5:30b`, `qwen3.5:9b`, or `qwen3.5:4b`). Saving a model with `vapor local setup` or `vapor local use` adds it to the OpenCode `local` row in the Vapor prompt picker (`Tab` on Home). See [Run local open models with Ollama](local-models.md) for the `vapor local` commands.
+
 Run `vapor opencode --local` to use Ollama without an OpenRouter login. If you have one model installed, Vapor selects it. With several models, enter a number or type part of a name to filter the list. Press Enter on an empty line to cancel.
 
 To skip the list, replace `ID` in `vapor opencode --local ID` with an installed model ID. Check the model and folder before confirming.
 
-On a Mac with at least 32 GB of memory, try [Muse Glimmer 1.5](https://ollama.com/library/muse-glimmer-1.5). This build requires Ollama 0.40.25 or later. Start Ollama and run these commands. The download is about 19 GB on Apple silicon.
+On a Mac with at least 32 GB of memory, try [Muse Glimmer 1.5](https://ollama.com/library/muse-glimmer-1.5). This build requires Ollama 0.40.25 or later. Start Ollama and run these commands. The download is about 19.2 GB on Apple silicon.
 
 ```sh
-ollama pull muse-glimmer-1.5:30b
+vapor local pull muse-glimmer-1.5:30b
 vapor opencode --local muse-glimmer-1.5:30b
 ```
 
