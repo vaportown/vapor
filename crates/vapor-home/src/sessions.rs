@@ -163,12 +163,14 @@ fn open_view(id: String) -> Did {
     Did::And(Then::View(vapor_proto::views::Subject::Session(id)))
 }
 
+pub(crate) fn readable(session: &Session) -> bool {
+    session.state != SessionState::Closed && !session.cut_off
+}
+
 /// Read a live session in place. Closed sessions keep the recovery path.
 fn open(home: &Home, id: &str) -> Did {
     match home.session(id) {
-        Some(session) if session.state != SessionState::Closed && !session.cut_off => {
-            Did::And(Then::Detail(id.into()))
-        }
+        Some(session) if readable(session) => Did::And(Then::Detail(id.into())),
         _ => Did::And(Then::Ask(HomeRequest::Open {
             session: id.into(),
             from: None,

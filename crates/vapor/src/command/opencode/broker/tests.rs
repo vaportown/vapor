@@ -2645,6 +2645,26 @@ async fn opencode_picker_switches_within_the_reviewed_models() {
 // original launch choice cannot take it by sending the same conversation.
 #[tokio::test]
 async fn a_picker_retry_stays_on_the_approved_request_model() {
+    fn assert_receipt(wire: &str, ledger: &Ledger, id: &str, charge: &str) {
+        let receipt = ledger.last.as_ref().unwrap();
+        assert_eq!(receipt.model, SECOND);
+        assert_eq!(receipt.generation.as_deref(), Some(id));
+        assert_eq!(receipt.charge.precise(), charge);
+        let mut saw_completion = false;
+        for data in wire.lines().filter_map(|line| line.strip_prefix("data: ")) {
+            if data == "[DONE]" {
+                continue;
+            }
+            let event: Value = serde_json::from_str(data).unwrap();
+            if event.get("error").is_none() {
+                assert_eq!(event["model"], SECOND);
+                assert_eq!(event["id"], id);
+                saw_completion = true;
+            }
+        }
+        assert!(saw_completion);
+    }
+
     let root = tempfile::tempdir().unwrap();
     let wallet = ledger(root.path());
     let fixture = Fixture::serve(wallet.clone(), Outcome::PickerInterrupted).await;
@@ -2662,7 +2682,7 @@ async fn a_picker_retry_stays_on_the_approved_request_model() {
     assert!(!broken.contains("never-run"));
     let before = wallet.read().unwrap();
     assert_eq!(before.spent.precise(), "$0.017000000");
-    assert_eq!(before.last.as_ref().unwrap().model, SECOND);
+    assert_receipt(&broken, &before, "gen-fixture-1", "$0.014000000");
     assert!(before.pending.is_none());
     assert!(send(MODEL, "Next").await.contains(DUPLICATE));
     assert_eq!(fixture.calls.load(Ordering::SeqCst), 2);
@@ -2676,7 +2696,7 @@ async fn a_picker_retry_stays_on_the_approved_request_model() {
     assert!(!reply.contains(MODEL));
     assert_eq!(*s.selected.borrow(), SECOND);
     let final_state = wallet.read().unwrap();
-    assert_eq!(final_state.last.unwrap().model, SECOND);
+    assert_receipt(&reply, &final_state, "gen-fixture-2", "$0.003000000");
     assert!(final_state.pending.is_none());
     assert_eq!(final_state.spent.precise(), "$0.020000000");
     assert!(send(MODEL, "Next").await.contains(DUPLICATE));
