@@ -1184,7 +1184,7 @@ impl LivePty {
         let reads = Arc::new(AtomicU64::new(0));
         let reader_progress = Arc::clone(&reads);
         #[cfg(all(test, unix))]
-        let gate = tests::READER_GATE.with(|gate| gate.borrow_mut().take());
+        let mut gate = tests::READER_GATE.with(|gate| gate.borrow_mut().take());
         std::thread::spawn(move || {
             struct EofOnDrop(Option<mpsc::Sender<PtyEvent>>);
             impl Drop for EofOnDrop {
@@ -1201,10 +1201,11 @@ impl LivePty {
                 // Count EOF and errors too. The consumer cannot acknowledge either
                 // as a complete screen, even before the EOF event reaches it.
                 reader_progress.fetch_add(1, Ordering::Release);
-                // A test holds what the reader read until the session waits for it.
                 #[cfg(all(test, unix))]
-                if let Some(gate) = &gate {
-                    let _ = gate.recv();
+                if let Some(gate) = &mut gate
+                    && gate.hold(&read, &buf, &tx)
+                {
+                    continue;
                 }
                 match read {
                     Ok(0) => break,
@@ -14175,14 +14176,48 @@ mod tests {
         assert!(seen.contains(&ScreenClassification::Codex(CodexState::EmptyInputBox)));
     }
 
+    pub(super) enum ReaderGate {
+        Each(mpsc::Receiver<()>),
+        UntilEof {
+            chunks: Vec<Vec<u8>>,
+            open: mpsc::Receiver<()>,
+        },
+    }
+
+    impl ReaderGate {
+        /// Keep reading until EOF is counted, then publish the pending output
+        /// while the gate holds back the EOF event itself.
+        pub(super) fn hold(
+            &mut self,
+            read: &io::Result<usize>,
+            buf: &[u8],
+            tx: &mpsc::Sender<PtyEvent>,
+        ) -> bool {
+            let gate = match self {
+                Self::Each(open) => open,
+                Self::UntilEof { chunks, open } => {
+                    if let Ok(n @ 1..) = *read {
+                        chunks.push(buf[..n].to_vec());
+                        return true;
+                    }
+                    for chunk in chunks.drain(..) {
+                        let _ = tx.send(PtyEvent::Output(chunk));
+                    }
+                    open
+                }
+            };
+            let _ = gate.recv();
+            false
+        }
+    }
+
     thread_local! {
         /// Runs once when the session loop, having seen the client exit, starts waiting
         /// for the rest of its output.
         pub(super) static WAITING_FOR_REST: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
             const { std::cell::RefCell::new(None) };
-        /// Taken by the next client started on this thread: its reader holds each read
-        /// until the gate lets it through.
-        pub(super) static READER_GATE: std::cell::RefCell<Option<mpsc::Receiver<()>>> =
+        /// Taken by the next client started on this thread.
+        pub(super) static READER_GATE: std::cell::RefCell<Option<ReaderGate>> =
             const { std::cell::RefCell::new(None) };
         /// Replaces [`EXIT_OUTPUT_WAIT`] for sessions run on this thread.
         pub(super) static EXIT_WAIT: std::cell::Cell<Option<Duration>> =
@@ -14242,7 +14277,7 @@ mod tests {
         write_script(&script, body);
         let program = script.to_string_lossy().into_owned();
         let (open, gate) = mpsc::channel::<()>();
-        READER_GATE.with(|slot| *slot.borrow_mut() = Some(gate));
+        READER_GATE.with(|slot| *slot.borrow_mut() = Some(ReaderGate::Each(gate)));
         // Dropping the last sender opens the gate for every read after it.
         let mut open = Some(open);
         if release {
@@ -24357,18 +24392,9 @@ esac
         let mark = stage::capture_watermark(&rollout).unwrap();
 
         let idle_file = frame_file(&dir, "codex_idle", vapor_vt::samples::CODEX_IDLE);
-        let eof_ready = dir.join("attempt1-eof-ready");
-        // Attempt 1 prints CODEX_IDLE (read #1 -> held by READER_GATE until slave FDs close),
-        // closes all PTY FDs, creates `eof_ready`, and exits. Releasing 1 gate token lets
-        // admission read CODEX_IDLE while EOF is held behind the gate, so admission admits and
-        // CheckOriginalBeforeStop deterministically sees replacement_missing (exited + unread EOF).
-        let s1 = format!(
-            "cat '{idle_file}'\n\
-             exec </dev/null >/dev/null 2>&1\n\
-             touch '{}'\n\
-             exit 0",
-            eof_ready.display()
-        );
+        // Admit the first prompt, then observe an exited replacement before
+        // the reader publishes EOF. A marker before exit races the last check.
+        let s1 = format!("exec cat '{idle_file}'");
         let s2 =
             format!("{MOCK_CLIENT_TIMEOUT}\ncat '{idle_file}'\nwhile IFS= read -r _; do :; done");
 
@@ -24390,25 +24416,18 @@ esac
         config.admission_timeout = Duration::from_secs(5);
 
         let (open_gate, gate) = mpsc::channel::<()>();
-        READER_GATE.with(|slot| *slot.borrow_mut() = Some(gate));
-        let release_gate = Arc::new(Mutex::new(Some(open_gate)));
-        let releaser_gate = Arc::clone(&release_gate);
-        let eof_marker = eof_ready.clone();
-        let releaser = std::thread::spawn(move || {
-            let until = Instant::now() + Duration::from_secs(5);
-            while !eof_marker.exists() && Instant::now() < until {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            if let Some(tx) = releaser_gate.lock().unwrap().as_ref() {
-                let _ = tx.send(());
-            }
+        READER_GATE.with(|slot| {
+            *slot.borrow_mut() = Some(ReaderGate::UntilEof {
+                chunks: Vec::new(),
+                open: gate,
+            });
         });
+        let gate_drop = Mutex::new(Some(open_gate));
 
         let seen_argvs: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
         let seen_cb = Arc::clone(&seen_argvs);
         let events: Arc<Mutex<Vec<PoolEvent>>> = Arc::new(Mutex::new(Vec::new()));
         let events_cb = Arc::clone(&events);
-        let gate_drop = Arc::clone(&release_gate);
         let runner = PtySessionRunner::new(config, store)
             .with_event_callback(move |ev| {
                 if matches!(
@@ -24514,7 +24533,6 @@ esac
             "expected PreCommit rejection before anew retry: {recorded:?}"
         );
         active.kill_and_reap();
-        let _ = releaser.join();
         let _ = fs::remove_dir_all(&dir);
     }
 
