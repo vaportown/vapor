@@ -593,6 +593,57 @@ fn resizing_a_scrolled_mission_keeps_the_chosen_action_in_view() {
     walk(1, Just((here, day, acts, false)));
 }
 
+// [screen.rows] [missions.list]
+#[test]
+fn scrolling_a_full_width_mission_then_returning_to_its_actions() {
+    let here = Here {
+        startup: Startup::Manual,
+        clients: [Client::Claude, Client::Codex, Client::Antigravity]
+            .map(|client| (client, Found::NotInstalled))
+            .into(),
+        ..computer(false)
+    };
+    let day = Day {
+        home: 0,
+        words: vec![(4, 8), (0, 1)],
+        counts: [0, 0, 1, 0],
+    };
+    let acts = vec![
+        Act::Wait(400),
+        Act::Tap(0, 18),
+        Act::Key(Key {
+            alt: true,
+            ..Key::plain(Code::Down)
+        }),
+        Act::Wheel(1, 0, 0),
+        Act::Key(Key::plain(Code::Down)),
+    ];
+    walk(1, Just((here, day, acts, false)));
+}
+
+// [screen.rows] [screen.widths] [sessions.open]
+#[test]
+fn restoring_a_short_window_keeps_the_focused_session_heading_visible() {
+    let here = Here {
+        startup: Startup::Install,
+        clients: [Client::Claude, Client::Codex, Client::Antigravity]
+            .map(|client| (client, Found::NotInstalled))
+            .into(),
+        ..computer(false)
+    };
+    let day = Day {
+        home: 0,
+        words: vec![(4, 5), (6, 12), (1, 21)],
+        counts: [0, 4, 0, 0],
+    };
+    let acts = vec![
+        Act::Resize(92, 0),
+        Act::Key(Key::plain(Code::Right)),
+        Act::Resize(58, 45),
+    ];
+    walk(1, Just((here, day, acts, false)));
+}
+
 /// What setup finds, the first day, what happens then, and whether there are pictures.
 type Way = (Here, Day, Vec<Act>, bool);
 
@@ -660,9 +711,13 @@ fn walk(cases: u32, ways: impl Strategy<Value = Way>) {
             let focus = screen.focus;
             // A frame that was kept is what a new one would be.
             let kept = screen.frame().clone();
-            // The wheel chose the place, or the list in setup is open from its top.
-            let freely =
-                screen.scroll.free || screen.tiles.scroll.free || screen.missions.scroll.free || screen.help.is_some();
+            // The mission reader owns the highlight while open. Scrolling can
+            // hide its action. A passive preview must never excuse a lost mark.
+            let freely = if screen.mission_detail() {
+                screen.side.scroll.free && kept.main().is_none()
+            } else {
+                screen.scroll.free || screen.tiles.scroll.free || screen.missions.scroll.free || screen.help.is_some()
+            };
             screen.stale = true;
             let frame = screen.frame();
             prop_assert_eq!(&kept, frame);

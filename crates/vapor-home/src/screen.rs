@@ -1473,19 +1473,10 @@ impl Screen {
             let left = all.saturating_sub(prompt + size(&parts[0].1));
             (all.saturating_sub(prompt.min(usual)), left)
         };
-        let (all, mut spare) = free(tall || narrow);
-        if tall && !narrow {
-            // The first few sessions, and two rows of the others, matter more than the empty
-            // rows between the lists.
-            spare = spare.max(free(false).1.min(SOME + 2));
-        }
-        let queue = parts[0].1.len();
-        // A grid has its own viewport. Leave the gap between the prompt and
-        // Usage for both grids when they share the same column.
+        // Inline grids get the gap left after the stack is placed. Count its
+        // blank rows too. The stack only removes them when it overflows.
         if self.in_grid(Which::Sessions) && !self.has_tiles() {
-            // A request can fill a very short pane. When the person moves to
-            // a grid, give its selection room and keep the request count.
-            if self.in_grid(self.focus) && spare < 4 {
+            if self.in_grid(self.focus) && free(true).1 < 4 {
                 for (which, lines) in &mut parts {
                     if matches!(which, Which::Queue | Which::Usage) {
                         lines.clear();
@@ -1494,6 +1485,13 @@ impl Screen {
             }
             return parts;
         }
+        let (all, mut spare) = free(tall || narrow);
+        if tall && !narrow {
+            // The first few sessions, and two rows of the others, matter more than the empty
+            // rows between the lists.
+            spare = spare.max(free(false).1.min(SOME + 2));
+        }
+        let queue = parts[0].1.len();
         let apart = self.has_tiles() || self.folded(Which::Sessions);
         let keeps = if apart { 0 } else { SOME };
 

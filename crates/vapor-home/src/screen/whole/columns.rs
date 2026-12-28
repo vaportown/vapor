@@ -316,17 +316,37 @@ fn back_from_a_tile_reveals_the_session_in_a_narrower_list() {
 // [missions.list] [screen.widths]
 #[test]
 fn page_keys_read_the_selected_mission_even_in_the_full_list() {
-    for cols in [92, 164, 219] {
+    for cols in [80, 92, 164, 219] {
         let mut home = sample::busy();
         home.missions[0].waiting = (0..80).map(|i| format!("Worker {i}")).collect();
         let mut screen = opened(home, true, cols, 48);
-        tap(&mut screen, "archived", 1000);
+        if cols >= 92 {
+            tap(&mut screen, "archived", 1000);
+        }
         tap(&mut screen, "mission m0", 2000);
         press(&mut screen, Code::PageDown, 3000);
         assert_eq!(screen.inspected(), Some((Which::Missions, "m0".into())));
         assert!(screen.side.scroll.offset > 0);
         press(&mut screen, Code::PageUp, 4000);
         assert_eq!(screen.side.scroll.offset, 0);
+
+        // The wheel can hide the chosen action. Enter must leave it alone
+        // until an arrow brings it back into view.
+        let col = screen.columns.conversation().left;
+        screen.input(
+            Input::Wheel {
+                by: 12,
+                col,
+                row: 4,
+            },
+            5000,
+        );
+        assert!(screen.frame().target().is_none(), "{cols}");
+        assert!(press(&mut screen, Code::Enter, 6000).is_empty(), "{cols}");
+        press(&mut screen, Code::Up, 7000);
+        let open = target(&mut screen, "action open m0").1;
+        let frame = screen.frame();
+        assert_eq!(frame.rows[frame.target().unwrap()].y, open, "{cols}");
     }
 }
 
