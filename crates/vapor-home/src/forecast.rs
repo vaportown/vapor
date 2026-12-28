@@ -9,7 +9,7 @@
 //! [`lasts`] says how long one login lasts. Every part that shows this time asks there, so no
 //! two of them differ.
 
-use crate::view::{CellWidth, age};
+use crate::view::{CellWidth, Tone, age};
 use vapor_core::ranking::RESERVE_ENDS_SECS;
 use vapor_core::usage_outlook::{LATE, curves::empty_at};
 pub use vapor_core::usage_outlook::{about, clock, day, short, until, when};
@@ -35,12 +35,22 @@ pub enum Lasts {
 }
 
 impl Lasts {
-    /// In at most five cells: `~35m`, `~1h40`, `~22h`, `~3d`, or `lasts`. Nothing while it is
+    /// Emphasize an estimated time to empty wherever the login appears.
+    pub(crate) fn estimate(self, now: Secs) -> Option<(String, Tone)> {
+        let tone = if self == Self::PastReset {
+            Tone::Quiet
+        } else {
+            Tone::Text
+        };
+        self.word(now).map(|word| (word, tone))
+    }
+
+    /// In at most eight cells: `~35m`, `~1h 40m`, `~22h`, `~3d`, or `to reset`. Nothing while it is
     /// empty or unknown.
     pub fn word(self, now: Secs) -> Option<String> {
         match self {
             Self::Until(at) => Some(roughly(at.saturating_sub(now))),
-            Self::PastReset => Some("lasts".into()),
+            Self::PastReset => Some("to reset".into()),
             Self::Empty(_) | Self::Unknown => None,
         }
     }
@@ -52,7 +62,7 @@ impl Lasts {
 /// ```text
 /// let first = forecast::lasts(login, Some(Family::Fable), now)?;
 /// first.window.left      // 21
-/// first.lasts.word(now)  // "~1h40"
+/// first.lasts.word(now)  // "~1h 40m"
 /// ```
 /// Whether an independent quota pool (such as Antigravity's third-party Claude models) has
 /// room on `login`. Returns `None` for models that share the login's primary quota pool, or
@@ -163,7 +173,7 @@ fn roughly(secs: Secs) -> String {
         (..=1, _) => "~5m".into(),
         (..12, _) => format!("~{}m", fives * 5),
         (..120, _) if fives % 12 == 0 => format!("~{}h", fives / 12),
-        (..120, _) => format!("~{}h{:02}", fives / 12, fives % 12 * 5),
+        (..120, _) => format!("~{}h {}m", fives / 12, fives % 12 * 5),
         (_, ..48) => format!("~{hours}h"),
         _ => format!("~{}d", (hours + 12) / 24),
     }
@@ -356,24 +366,24 @@ mod tests {
     fn a_login_lasts_until_its_forecast_is_empty_or_past_its_reset() {
         let resets = Some(NOW + 6 * DAY);
         let fast = login(&[210, 90, 0], resets);
-        assert_eq!(word(&fast, NOW).as_deref(), Some("~1h45"));
-        assert_eq!(word(&fast, NOW + 8 * 60).as_deref(), Some("~1h35"));
+        assert_eq!(word(&fast, NOW).as_deref(), Some("~1h 45m"));
+        assert_eq!(word(&fast, NOW + 8 * 60).as_deref(), Some("~1h 35m"));
         assert_eq!(word(&fast, NOW + LATE + 1), None, "the reading is old");
 
         // It would be empty after an hour and three quarters.
         let refilled = |minutes: Secs| login(&[210, 90, 1_000], Some(NOW + minutes * 60));
-        assert_eq!(word(&refilled(105), NOW).as_deref(), Some("lasts"));
-        assert_eq!(word(&refilled(115), NOW).as_deref(), Some("~1h45"));
+        assert_eq!(word(&refilled(105), NOW).as_deref(), Some("to reset"));
+        assert_eq!(word(&refilled(115), NOW).as_deref(), Some("~1h 45m"));
         // It resets before the first point of its forecast.
         let mut last = login(&[20, 1_000], Some(NOW + 55 * 60));
         last.week.as_mut().unwrap().past = vec![140, 80, 20];
         assert_eq!(word(&last, NOW).as_deref(), Some("~20m"));
         last.windows[0].resets = Some(NOW + 15 * 60);
-        assert_eq!(word(&last, NOW).as_deref(), Some("lasts"));
+        assert_eq!(word(&last, NOW).as_deref(), Some("to reset"));
         let full = login(&[1_000, 1_000, 1_000], resets);
-        assert_eq!(word(&full, NOW).as_deref(), Some("lasts"));
+        assert_eq!(word(&full, NOW).as_deref(), Some("to reset"));
         let unused = login(&[640; 105], resets);
-        assert_eq!(word(&unused, NOW).as_deref(), Some("lasts"));
+        assert_eq!(word(&unused, NOW).as_deref(), Some("to reset"));
         assert_eq!(word(&login(&[640], resets), NOW), None, "it is on hold");
 
         // The curve ends after 104 hours, with 16.8% or 58.4% left.
@@ -382,7 +392,7 @@ mod tests {
             word(&login(&week, resets), NOW).unwrap()
         };
         assert_eq!(steady(8, resets), "~5d");
-        assert_eq!(steady(4, resets), "lasts");
+        assert_eq!(steady(4, resets), "to reset");
         assert_eq!(steady(4, None), "~10d");
     }
 
@@ -622,9 +632,9 @@ mod tests {
 
     proptest! {
         #[test]
-        fn how_long_a_login_lasts_fits_in_five_cells(secs in 0..60 * DAY) {
+        fn a_duration_fits_in_seven_cells(secs in 0..60 * DAY) {
             let word = roughly(secs);
-            prop_assert!(word.width() <= 5 && !word.contains("~0"), "{word}");
+            prop_assert!(word.width() <= 7 && !word.contains("~0"), "{word}");
         }
 
         #[test]

@@ -2480,8 +2480,8 @@ mod tests {
  Fix the flaky upload test
  Models                               arrows · Enter start · Ctrl+S default
  API or cloud · vapor connections add
- Claude       Opus 5.6   Sonnet  Fable                          cla 62% lasts
- Codex       [Astra 6.3] Sol     Terra                          coa 18% ~25h
+ Claude       Opus 5.6   Sonnet  Fable                       cla 62% to reset
+ Codex       [Astra 6.3] Sol     Terra                       coa 18% ~25h
  Antigravity  Neon  Carbon  Helium  Claude Opus  Claude Sonnet    back at 6pm
  OpenCode     Kimi K3 $  DeepSeek V4.1 Flash $  GLM 5.4 $  Mistral 5 Flash $
               Search OpenRouter $  Qwen4 35B local
@@ -2500,8 +2500,8 @@ mod tests {
  Fix the flaky upload test
  Models             arrows · ↵ start · ⌃S default
  API or cloud · vapor connections add
- Claude  Opus 5.6   Sonnet  Fable     cla 62% lasts
- Codex  [Astra 6.3] Sol     Terra     coa 18% ~25h
+ Claude  Opus 5.6  Sonnet  Fable   cla 62% to reset
+ Codex  [Astra 6.3] Sol  Terra     coa 18% ~25h
  Antgrv  Neon  Carbon  Helium           back at 6pm
          Claude Opus  Claude Sonnet
  OpnCde  Kimi K3 $  DeepSeek V4.1 Flash $
@@ -2700,8 +2700,8 @@ Claude A   1 session                    resets Mon 7pm   71%
         let want = " ♨︎ Codex · Sol · max                                           coa 18% ~25h
  Fix the flaky upload test @s
  @ Pick                                 arrows · Tab/Space apply · Esc text
-▸@sol     Codex · Sol                                           coa 18% ~25h
- @sonnet  Claude · Sonnet                                       cla 62% lasts
+▸@sol     Codex · Sol                                        coa 18% ~25h
+ @sonnet  Claude · Sonnet                                    cla 62% to reset
  Sol max · coa                                                    Enter start
 ";
         assert_eq!(t.drawn(80), want);
@@ -2711,7 +2711,7 @@ Claude A   1 session                    resets Mon 7pm   71%
     fn the_commands_look_like_the_names() {
         let mut t = Try::empty();
         t.press("/");
-        let want = " ♨︎ Claude · Opus 5.6 · max                                    cla 62% lasts
+        let want = " ♨︎ Claude · Opus 5.6 · max                                 cla 62% to reset
  /
  / Commands                                   arrows · Enter run · Esc text
 ▸/model    choose a model                                                 Tab
