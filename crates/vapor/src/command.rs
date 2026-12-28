@@ -5268,17 +5268,17 @@ mod tests {
         assert_eq!(row.display_name(), "work@example.test");
         assert_eq!(
             harness_notes(&row, 10),
-            "  (Pro Lite · label Work · same login as codex:home)"
+            "  (Pro 100 · label Work · same login as codex:home)"
         );
         row.label = "Work@example.test (local)".into();
         assert_eq!(
             harness_notes(&row, 10),
-            "  (Pro Lite · same login as codex:home)"
+            "  (Pro 100 · same login as codex:home)"
         );
         row.readiness = AccountReadiness::SignedOut;
         let note = harness_notes(&row, 10);
         assert!(note.contains("Leave active sessions running"));
-        assert!(!note.contains("Pro Lite") && !note.contains("codex:home"));
+        assert!(!note.contains("Pro 100") && !note.contains("codex:home"));
         assert_eq!(row.id.0, "codex:office");
     }
 

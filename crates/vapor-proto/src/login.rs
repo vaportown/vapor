@@ -81,7 +81,31 @@ impl AccountRecord {
     pub fn login_plan(&self) -> Option<&str> {
         self.login_email()?;
         let code = login_plan_code(self.facets.get(NATIVE_LOGIN)?.get("plan")?.as_str()?)?;
-        Some(match code.to_ascii_lowercase().as_str() {
+        let lower = code.to_ascii_lowercase();
+        // Follow Codex's status line. Other clients use some of these codes differently.
+        let codex = self.provider == crate::ProviderKind::Codex;
+        Some(match lower.as_str() {
+            "prolite" | "pro_lite" if codex => "Pro 100",
+            "pro" if codex => "Pro 200",
+            "promax" | "pro_max" if codex => "Pro 500",
+            "team" | "self_serve_business_usage_based" if codex => "Business",
+            "self_serve_business_prolite" if codex => "Business Premium",
+            "enterprise_cbp_automation" if codex => "Enterprise (Automation)",
+            "business"
+            | "ent26"
+            | "enterprise_cbp_usage_based"
+            | "hc_consumption"
+            | "law"
+            | "finserv"
+                if codex =>
+            {
+                "Enterprise"
+            }
+            "edu_plus" if codex => "Edu Plus",
+            "edu_pro" if codex => "Edu Pro",
+            "sci" if codex => "Academic Researchers",
+            "sci_plus" if codex => "Academic Researchers Plus",
+            "unknown" if codex => "Unknown",
             "free" => "Free",
             "go" => "Go",
             "plus" => "Plus",
@@ -228,6 +252,44 @@ mod tests {
             "active_sessions": 0, "active_frontier_sessions": 0, "supports_images": true,
         });
         serde_json::from_value(login).unwrap()
+    }
+
+    #[test]
+    fn codex_pro_tiers_and_workspace_plans_have_the_clients_names() {
+        use crate::ProviderKind;
+        let mut row = login("codex:a", None);
+        row.provider = ProviderKind::Codex;
+        for (code, expected) in [
+            ("prolite", "Pro 100"),
+            ("Pro", "Pro 200"),
+            ("promax", "Pro 500"),
+            ("pro_max", "Pro 500"),
+            ("self_serve_business_prolite", "Business Premium"),
+            ("self_serve_business_usage_based", "Business"),
+            ("team", "Business"),
+            ("business", "Enterprise"),
+            ("enterprise_cbp_automation", "Enterprise (Automation)"),
+            ("edu_plus", "Edu Plus"),
+            ("sci_plus", "Academic Researchers Plus"),
+            ("Pro 700", "Pro 700"),
+        ] {
+            row.facets.insert(
+                NATIVE_LOGIN.into(),
+                json!({"email":"a@example.test","plan":code}),
+            );
+            assert_eq!(row.login_plan(), Some(expected));
+        }
+        row.provider = ProviderKind::Claude;
+        row.facets.insert(
+            NATIVE_LOGIN.into(),
+            json!({"email":"a@example.test","plan":"pro"}),
+        );
+        assert_eq!(row.login_plan(), Some("Pro"));
+        row.facets.insert(
+            NATIVE_LOGIN.into(),
+            json!({"email":"a@example.test","plan":"team"}),
+        );
+        assert_eq!(row.login_plan(), Some("Team"));
     }
 
     #[test]
