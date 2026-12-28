@@ -13,7 +13,6 @@ use crate::rex_link::{self, Layout, Pane};
 use crate::state::rex_panes::{NAMED, chosen_label};
 use crate::state::{DaemonState, TitleFrom, base_title, named_by_chapter};
 use crate::trail::trail_session_id;
-use serde::Deserialize;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
@@ -1122,7 +1121,7 @@ fn stand_in(task: &TaskRecord) -> Option<Started> {
     if task.uses_connection() || task.facets.contains_key(Launched::FACET) {
         return None;
     }
-    let shown = Started::deserialize(value).ok()?;
+    let shown = serde_json::from_value::<Started>(value.clone()).ok()?;
     match task.state {
         TaskState::Launching if task.session_id.is_none() && task.account_id.is_none() => {
             Some(shown)
