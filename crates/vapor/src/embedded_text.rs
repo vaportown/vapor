@@ -37,6 +37,14 @@ pub(crate) fn help() -> Result<String, String> {
     generated_text!("help")
 }
 
+pub(crate) fn connections_help() -> Result<String, String> {
+    generated_text!("connections_help")
+}
+
+pub(crate) fn opencode_help() -> Result<String, String> {
+    generated_text!("opencode_help")
+}
+
 pub(crate) fn mission_help() -> Result<String, String> {
     generated_text!("mission_help")
 }
@@ -47,6 +55,13 @@ pub(crate) fn work_help() -> Result<String, String> {
 
 pub(crate) fn shepherd_help() -> Result<String, String> {
     generated_text!("shepherd_help")
+}
+
+pub(crate) fn desktop() -> Result<String, String> {
+    decode(
+        include_bytes!(concat!(env!("OUT_DIR"), "/desktop.z")),
+        include!(concat!(env!("OUT_DIR"), "/desktop.len")),
+    )
 }
 
 pub(crate) fn session_sample() -> Result<vapor_proto::home::Home, String> {
@@ -92,6 +107,11 @@ mod tests {
     #[test]
     fn embedded_text_matches_its_source_byte_for_byte() {
         assert_eq!(guide().unwrap(), include_str!("guide.md"));
+        assert_eq!(
+            connections_help().unwrap(),
+            include_str!("connections_help.txt")
+        );
+        assert_eq!(opencode_help().unwrap(), include_str!("opencode_help.txt"));
         assert_eq!(work_help().unwrap(), include_str!("work_help.txt"));
         assert_eq!(mission_help().unwrap(), include_str!("mission_help.txt"));
         assert_eq!(shepherd_help().unwrap(), include_str!("shepherd_help.txt"));
@@ -101,6 +121,8 @@ mod tests {
     fn the_reference_shares_compression_across_commands() {
         let parts = [
             guide().unwrap(),
+            connections_help().unwrap(),
+            opencode_help().unwrap(),
             mission_help().unwrap(),
             work_help().unwrap(),
             shepherd_help().unwrap(),

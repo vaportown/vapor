@@ -273,7 +273,7 @@ impl CliRexClient {
             "block": rex_block.map(str::trim).unwrap_or_default(),
         });
         let args = args.to_string();
-        let script = crate::rex_scripts::FOCUS
+        let script = crate::embedded_scripts::FOCUS
             .text()
             .map_err(|_| "Vapor can’t read its Rex script. Reinstall Vapor.")?;
         let answer = match self.query_rex(&["do", "-e", script, "--args", &args]) {
