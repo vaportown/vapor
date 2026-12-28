@@ -11,6 +11,7 @@ use crate::names::{Word, words};
 use crate::picker::{self, Hit, Pick, around, away, find, recent, room, space, thumb, width};
 use crate::view::{CellWidth, Code, Cx, LIST, Line, Piece, Tap, Tone, cut, wrap};
 use vapor_core::strength;
+use vapor_proto::connection::Selection;
 use vapor_proto::home::{Choice, Client, Cost, Effort, Home, Model, ModelRow, Room, Target};
 
 /// From this width on, the names of the clients are written out.
@@ -26,6 +27,9 @@ pub(crate) struct Chooser {
     at: At,
     /// The column that Up and Down keep to, also past a mission, which has none.
     column: usize,
+    /// Keep the opening order of recommended revisions until the list closes.
+    /// A change of default must not move the next row under an arrow or a tap.
+    first: Vec<Selection>,
 }
 
 /// What the arrows move.
@@ -78,13 +82,38 @@ fn levels(target: Target, home: &Home) -> (Vec<Effort>, bool) {
 
 impl Chooser {
     pub(crate) fn open(pick: &Pick, home: &Home) -> Self {
+        let choice = pick.choice(home);
+        let first = if picker::connections_only(&choice, home) {
+            picker::connections(&choice, home)
+                .filter(|c| picker::default_label(home, c).is_some())
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
         let mut list = Self {
             before: pick.clone(),
             at: At::Model,
             column: 0,
+            first,
         };
         list.follow(pick, home);
         list
+    }
+
+    // [prompt.default] Arrows and rows use the same order. Only a current
+    // selection from the daemon can appear, even when a name was reused.
+    fn connections<'a>(&self, choice: &Choice, home: &'a Home) -> Vec<&'a Selection> {
+        let mut rows: Vec<_> = picker::connections(choice, home).collect();
+        if !self.first.is_empty() && picker::connections_only(choice, home) {
+            rows.sort_by_key(|entry| {
+                self.first
+                    .iter()
+                    .position(|c| c == *entry)
+                    .unwrap_or(usize::MAX)
+            });
+        }
+        rows
     }
 
     /// The highlight starts on the levels, when the chosen model has some.
@@ -125,12 +154,12 @@ impl Chooser {
             (At::Model, Code::Up | Code::Down) => {
                 let only = picker::connections_only(&choice, home);
                 let first = if only { 0 } else { home.models.len() };
-                let connections = picker::connections(&choice, home);
-                let connections: Vec<_> = connections.collect();
+                let connections = self.connections(&choice, home);
                 let mission = first + connections.len();
                 let len = mission + usize::from(!only);
                 let down = code == Code::Down;
                 let row = match choice.target {
+                    _ if pick.unselected() => None,
                     Target::Connection(_) => connections
                         .iter()
                         .position(|c| choice.login.as_ref() == Some(&c.token()))
@@ -141,6 +170,13 @@ impl Chooser {
                 };
                 let to = match row {
                     Some(row) => around(row, len, down),
+                    None if pick.unselected() && !only => {
+                        if down {
+                            0
+                        } else {
+                            mission
+                        }
+                    }
                     None if connections.is_empty() => 0,
                     None if down => first,
                     None => mission - 1,
@@ -304,17 +340,20 @@ impl Chooser {
         let choice = pick.choice(home);
         let mut lines = vec![heading(pick, home, cx, text)];
         if picker::connections_only(&choice, home) {
-            lines.extend(connection_rows(&choice, home, cx));
+            lines.extend(connection_rows(self, &choice, home, cx));
             return lines;
         }
         // The OpenCode row can include local models or models billed per use.
         if home.choices.connections.is_empty() {
-            lines.extend(picker::add_hint(cx.width));
+            lines.extend(stale_defaults(home, cx));
+            if !home.choices.connection_policy.managed {
+                lines.extend(picker::add_hint(cx.width));
+            }
         } else if home.models.iter().any(|row| row.client != Client::OpenCode) {
             lines.extend(note(picker::switching(home), cx));
         }
         lines.extend(self.models(pick, &choice, home, cx));
-        if !matches!(choice.target, Target::Connection(_)) {
+        if !pick.unselected() && !matches!(choice.target, Target::Connection(_)) {
             lines.extend(self.levels(&choice, home, cx));
         }
         lines.extend(recent_row(home, cx));
@@ -338,8 +377,8 @@ impl Chooser {
     fn models(&self, pick: &Pick, choice: &Choice, home: &Home, cx: &Cx) -> Vec<Line> {
         // A model without room is dim, and can be looked at.
         let tone = |target: Target| match room(target, home) {
-            _ if target == choice.target && self.at == At::Model => Tone::On,
-            _ if target == choice.target => Tone::Title,
+            _ if !pick.unselected() && target == choice.target && self.at == At::Model => Tone::On,
+            _ if !pick.unselected() && target == choice.target => Tone::Title,
             Room::Ready => Tone::Text,
             _ => Tone::Dim,
         };
@@ -439,10 +478,10 @@ impl Chooser {
 
         if !home.choices.connections.is_empty() {
             lines.push(Line::heading("connections", "API or cloud connections"));
-            lines.extend(connection_rows(choice, home, cx));
+            lines.extend(connection_rows(self, choice, home, cx));
         }
         let mission = Hit::Pick(Word::Target(Target::Mission));
-        let on = choice.target == Target::Mission;
+        let on = !pick.unselected() && choice.target == Target::Mission;
         let mut left = vec![word(tone(Target::Mission), "Mission", &mission)];
         let about = ["a manager picks the models", "a manager picks"];
         let start = grid.columns[0].max("Mission  ".len());
@@ -571,33 +610,75 @@ fn note(words: &str, cx: &Cx) -> Vec<Line> {
         .collect()
 }
 
+fn stale_defaults(home: &Home, cx: &Cx) -> Vec<Line> {
+    use vapor_proto::ProviderKind;
+    let mut lines = Vec::new();
+    for (provider, default) in &home.choices.connection_policy.defaults {
+        if !default.stale {
+            continue;
+        }
+        let (client, command) = match provider {
+            ProviderKind::Claude => ("Claude", "claude"),
+            ProviderKind::Codex => ("Codex", "codex"),
+            ProviderKind::Antigravity => ("Antigravity", "agy"),
+        };
+        if default.admin {
+            lines.extend(note(
+                &format!("The {client} default changed. Ask your administrator."),
+                cx,
+            ));
+        } else {
+            lines.extend(note(&format!("Your {client} default changed."), cx));
+            let command = format!("vapor connections forget {command}");
+            lines.push(Line::new("forget", vec![Piece::new(Tone::Text, command)]));
+        }
+    }
+    lines
+}
+
 /// A tap and a row both name the exact revision, even when a name is reused.
-fn connection_rows(choice: &Choice, home: &Home, cx: &Cx) -> Vec<Line> {
-    if home.choices.connections_invalid {
-        let mut lines = note(
-            "Vapor couldn't read the connections. In another terminal, run",
-            cx,
-        );
+fn connection_rows(list: &Chooser, choice: &Choice, home: &Home, cx: &Cx) -> Vec<Line> {
+    if let Some(reason) = picker::blocked(home) {
+        let mut lines = note(reason, cx);
         lines.push(Line::new(
             "check",
-            vec![Piece::new(Tone::Text, picker::CHECK_CONNECTIONS)],
+            vec![Piece::new(Tone::Text, picker::check_command(home))],
         ));
+        if !home.choices.connections_invalid {
+            lines.extend(stale_defaults(home, cx));
+        }
         return lines;
     }
     let mut lines = Vec::new();
-    if let Some(id) = picker::binding(choice, home) {
+    let bound = picker::binding(choice, home);
+    if let Some(id) = bound {
         lines.extend(note(&format!("This folder requires {id}."), cx));
         lines.extend(picker::command(
             "To change, see",
             picker::CHECK_FOLDER,
             cx.width,
         ));
-    } else if picker::connections_only(choice, home) {
-        lines.extend(note("Choose one for this session.", cx));
+    } else {
+        lines.extend(stale_defaults(home, cx));
+        if picker::connections_only(choice, home)
+            && !home.choices.connection_policy.connections_only
+        {
+            lines.extend(note("Choose one for this session.", cx));
+        }
     }
-    lines.extend(note("No switching or paid fallback.", cx));
+    let rule = if home.choices.connection_policy.connections_only && bound.is_none() {
+        let full = "Team connections only. No switching or paid fallback.";
+        if full.width() <= usize::from(cx.width) {
+            full
+        } else {
+            "Team only. No switching or fallback."
+        }
+    } else {
+        "No switching or paid fallback."
+    };
+    lines.extend(note(rule, cx));
     lines.extend(note("Payer is a label. Charges may apply.", cx));
-    for c in picker::connections(choice, home) {
+    for c in list.connections(choice, home) {
         let target = Choice::on_connection(c);
         let on = choice.login == target.login && choice.target == target.target;
         let tone = if on { Tone::On } else { Tone::Text };
@@ -628,7 +709,15 @@ fn connection_rows(choice: &Choice, home: &Home, cx: &Cx) -> Vec<Line> {
             right: vec![Piece::new(Tone::Dim, payer)],
             ..Line::new(c.token(), left)
         });
-        lines.extend(thumb(cx));
+        if let Some(label) = picker::default_label(home, c) {
+            let words = format!("{} · {label}", Client::for_connection(c).name());
+            lines.push(Line {
+                tap: Some(Tap(hit.tap())),
+                ..Line::new(c.token(), vec![Piece::new(Tone::Changed, words)])
+            });
+        } else {
+            lines.extend(thumb(cx));
+        }
     }
     lines
 }
@@ -637,11 +726,11 @@ fn connection_rows(choice: &Choice, home: &Home, cx: &Cx) -> Vec<Line> {
 fn heading(pick: &Pick, home: &Home, cx: &Cx, text: bool) -> Line {
     let choice = pick.choice(home);
     let only = picker::connections_only(&choice, home);
-    if only || matches!(choice.target, Target::Connection(_)) {
+    if only || pick.unselected() || matches!(choice.target, Target::Connection(_)) {
         let label = if only { "Connections" } else { "Models" };
         if picker::selected(&choice, home).is_none() {
             let mut keys = ends::keys(&[("Esc undo", Hit::Undo)]);
-            if !home.choices.connections_invalid {
+            if picker::blocked(home).is_none() {
                 keys.insert(0, Piece::new(Tone::Dim, "↑↓ pick · "));
             }
             return Line::heading(LIST, label).right(keys);

@@ -41,6 +41,9 @@ struct Item {
 
 /// Brings these items up to date after a pass over the logins, or after a change of one.
 pub(crate) fn refresh(state: &DaemonState) {
+    if state.allow_subscriptions().is_err() {
+        return;
+    }
     let state = state.clone();
     let files = state.clone();
     crate::spawn_background(async move { super::files::look(&files).await });

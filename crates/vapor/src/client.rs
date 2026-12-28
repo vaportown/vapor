@@ -723,6 +723,7 @@ impl LocalPoolStore {
 
 impl LocalPoolStore {
     fn acquire(&self, req: &AcquireLeaseRequest, at_limit: bool) -> Result<Option<Lease>, String> {
+        vapor_providers::connections::allow_subscriptions()?;
         let mut guard = self.current_pool()?;
         let now = now_secs();
         let _ = guard.ledger.expire_stale(now);
@@ -1102,6 +1103,7 @@ impl VaporClient {
 
     /// Saves a login (`POST /v1/accounts`).
     pub async fn upsert_account(&self, account: &AccountRecord) -> Result<AccountRecord, String> {
+        vapor_providers::connections::allow_subscriptions()?;
         if let Some(pool) = self.pool_file().await {
             return pool.save_account(account.clone(), AccountEdit::SignIn);
         }
@@ -1300,6 +1302,7 @@ impl VaporClient {
 
     /// Acquires a lease from `vapord` (`POST /v1/leases/acquire`), falling back locally.
     pub async fn acquire_lease(&self, req: &AcquireLeaseRequest) -> Result<Option<Lease>, String> {
+        vapor_providers::connections::allow_subscriptions()?;
         if let Some(ep) = &self.endpoint {
             let body = serde_json::to_vec(req)
                 .map_err(|e| format!("failed to serialize acquire request: {e}"))?;
@@ -1346,6 +1349,7 @@ impl VaporClient {
         at_limit: bool,
         at_work: Option<u32>,
     ) -> Result<Option<Lease>, String> {
+        vapor_providers::connections::allow_subscriptions()?;
         if let Some(ep) = &self.endpoint {
             let body = serde_json::to_vec(&AcquireLeaseBody {
                 lease: req,

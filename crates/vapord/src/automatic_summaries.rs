@@ -279,6 +279,10 @@ async fn catalog(state: &DaemonState, check: SummaryCheck) -> Catalog {
         availability: "sign_in",
         models: vec![],
     };
+    if state.allow_subscriptions().is_err() {
+        result.availability = "unavailable";
+        return result;
+    }
     let now = DaemonState::now_secs();
     if accounts
         .iter()
@@ -530,6 +534,9 @@ pub(crate) async fn current(state: &DaemonState, approval: &Approval) -> bool {
 }
 
 pub(crate) async fn bound(state: &DaemonState, approval: &Approval) -> bool {
+    if state.allow_subscriptions().is_err() {
+        return false;
+    }
     let q = ChapterQuery {
         host_id: approval.job.host.clone(),
         task_id: approval.job.record.clone(),
@@ -795,7 +802,11 @@ pub(crate) async fn worker(state: DaemonState) {
         let store = db.clone();
         let host = state.host_id().0.clone();
         let skip = active.clone();
+        let reader = state.clone();
         let next = crate::blocking::run(move || {
+            if reader.allow_subscriptions().is_err() {
+                return Ok(None);
+            }
             store.next_summary_except(&host, DaemonState::now_secs(), &skip)
         })
         .await;

@@ -1055,6 +1055,13 @@ impl Status {
         }
     }
 
+    pub(crate) fn waiting_for_network(mut self) -> Self {
+        if self.activity == SessionActivity::Working {
+            self.detail = Some(LiveActivity::WaitingForNetwork);
+        }
+        self
+    }
+
     #[must_use]
     pub const fn switching() -> Self {
         Self {
@@ -1127,7 +1134,7 @@ impl Status {
 /// Identify the activity from a bounded prefix, but check the entire timer
 /// even when a long command pushes it past the prefix. With two panes the
 /// working conversation may be on either side.
-fn codex_activity_row(row: &[char], require_timer: bool) -> bool {
+pub(crate) fn codex_activity_row(row: &[char], require_timer: bool) -> bool {
     if !matches!(row, ['◦' | '•', ' ', ..]) {
         return false;
     }
@@ -1737,6 +1744,23 @@ pub struct Continuation {
 }
 
 impl Continuation {
+    /// Don't interrupt a client if the retry would exceed its budget.
+    pub(crate) fn may_retry(&self, failure: &TurnFailure, seen: Observed) -> bool {
+        self.enabled
+            && self.is_quiet()
+            && self.entered.is_none()
+            && matches!(
+                self.policy.decide(
+                    failure,
+                    self.client_started_ms,
+                    &self.attempts_ms,
+                    seen.last_typed_ms,
+                    seen.now_ms,
+                ),
+                ContinuationDecision::Continue
+            )
+    }
+
     /// Whether no retry is waiting for its time or for its Enter.
     pub(crate) fn is_quiet(&self) -> bool {
         self.waiting.is_none() && self.pending_enter.is_none()

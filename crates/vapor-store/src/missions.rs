@@ -42,7 +42,7 @@ const RESUME: &str = "until you resume it.";
 const MANAGED: &str = "status<>'archived' OR busy=1";
 /// Read this many entries at a time, plus any later decisions.
 const UNREAD: i64 = 200;
-const MAX_TEXT: usize = 64 * 1024;
+const MAX_TEXT: usize = Entry::MAX_BYTES;
 
 /// A session names its mission and its role in its own record. The index
 /// `core_tasks_mission` is on these two, so a query must spell them the same way.
@@ -839,6 +839,7 @@ fn ask(
 impl NewNotice {
     fn content(&self, mission: &str) -> Content {
         const TITLE: usize = vapor_notify::record::MAX_TITLE;
+        const BODY: usize = vapor_notify::record::MAX_BODY;
         let line = self.title.split_whitespace().collect::<Vec<_>>().join(" ");
         let title = if line.chars().count() > TITLE {
             line.chars().take(TITLE - 1).chain(['…']).collect()
@@ -867,6 +868,17 @@ impl NewNotice {
                 }],
             )
         };
+        // A long result must not prevent the transaction from pausing the mission.
+        let (body, detail) = if self.body.chars().count() > BODY {
+            let preview = self.body.chars().take(BODY - 1).chain(['…']).collect();
+            let hint = format!("Run vapor mission show {mission} to read the full result.");
+            (Some(preview), Some(hint))
+        } else {
+            (
+                (!self.body.trim().is_empty()).then(|| self.body.clone()),
+                None,
+            )
+        };
         Content {
             need: if self.failed {
                 Need::Error
@@ -879,8 +891,8 @@ impl NewNotice {
             },
             urgency: Urgency::Active,
             title,
-            body: (!self.body.trim().is_empty()).then(|| self.body.clone()),
-            detail: None,
+            body,
+            detail,
             request: Some(Request {
                 answer,
                 actions,

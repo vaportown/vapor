@@ -767,6 +767,30 @@ async fn asking_twice_for_a_check_is_one_check() {
     assert_eq!(look(&db, &id, run, None), 4);
 }
 
+// [missions.wait] [missions.stop]
+#[tokio::test]
+async fn a_policy_change_keeps_mission_inspection_pause_and_archive_available() {
+    let (_home, state) = state();
+    let id = new_mission(&state, "uploads").await;
+    state.connections_only_for_test(true);
+    let act_on = async |action| act(&state, id.clone(), action).await;
+    assert!(act_on(MissionAct::CheckNow).await.is_err());
+    act_on(MissionAct::Pause).await.unwrap();
+    assert!(act_on(MissionAct::Resume).await.is_err());
+    act_on(MissionAct::Archive).await.unwrap();
+    assert!(act_on(MissionAct::Reopen).await.is_err());
+    assert_eq!(
+        state
+            .vapor_store()
+            .unwrap()
+            .mission_record(&id)
+            .unwrap()
+            .unwrap()
+            .status,
+        Status::Archived
+    );
+}
+
 // [missions.wait]
 #[tokio::test]
 async fn only_the_person_asks_for_a_check_and_only_while_the_mission_is_active() {
@@ -988,7 +1012,7 @@ fn the_screen_gets_the_start_of_each_line_and_a_name_for_who_wrote_it() {
         brief: long.clone(),
         folder: "/src".into(),
         status: Status::Paused,
-        status_line: String::new(),
+        status_line: long.clone(),
         done: false,
         check_at: None,
         every_secs: None,
@@ -1019,7 +1043,11 @@ fn the_screen_gets_the_start_of_each_line_and_a_name_for_who_wrote_it() {
     let mission = on_the_screen(&listed, &[], &[], |id| format!("title of {id}"));
     let by: Vec<_> = mission.log.iter().map(|l| l.by.as_str()).collect();
     assert_eq!(by, ["Worker", "Worker 2", "title of m-2"], "newest first");
-    for (text, most) in [(&mission.brief, BRIEF), (&mission.log[0].text, WORDS)] {
+    for (text, most) in [
+        (&mission.brief, BRIEF),
+        (&mission.status, WORDS),
+        (&mission.log[0].text, WORDS),
+    ] {
         assert_eq!(text.chars().count(), most + 1);
         assert!(text.ends_with("ä…"));
     }
@@ -1554,7 +1582,9 @@ async fn auto_stop_create_edit_and_lifecycle_notices_work_end_to_end() {
     };
 
     step_mission(None, now);
-    step_mission(Some(("DNS propagation verified.", true)), now + 5);
+    let records = "例.example.org verified. ".repeat(14);
+    let status = format!("{records}\nTOKEN=private-value\u{7} DNS propagation verified.");
+    step_mission(Some((&status, true)), now + 5);
 
     let needs = crate::home::needs::read(&state);
     let notice = needs
@@ -1563,11 +1593,14 @@ async fn auto_stop_create_edit_and_lifecycle_notices_work_end_to_end() {
         .expect("expected finish notice");
     assert_eq!(notice.kind, NeedKind::Review);
     assert!(!notice.failed);
-    assert!(notice.text.contains("Mission finished"));
-    assert!(notice.text.contains("DNS propagation verified."));
+    assert_eq!(
+        notice.text,
+        format!("Mission finished\n{records}TOKEN=[redacted] DNS propagation verified.")
+    );
     let shown = read(&state, &[], &needs);
     let row = shown.iter().find(|m| m.id == id).unwrap();
     assert_eq!(row.state, MissionState::Done);
+    assert_eq!(row.status, start_of(&records, WORDS));
     assert_eq!(row.next_check, None);
     assert!(!row.failed);
 

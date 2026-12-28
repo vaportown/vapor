@@ -101,6 +101,14 @@ pub(crate) fn read(state: &DaemonState) -> Vec<Need> {
         state.notifications().retry_read();
         return last.clone();
     };
+    // A sign-in request can outlive a change to the machine policy. Keep
+    // the question in the store, along with questions about active sessions.
+    let login_item = |row: &NotificationRow| {
+        row.content.refs.harness.is_some() && row.content.refs.session.is_none()
+    };
+    if rows.iter().any(login_item) && state.allow_subscriptions().is_err() {
+        rows.retain(|row| !login_item(row));
+    }
     // One item speaks for all of them when no login has room for hours.
     if rows.iter().any(|row| waits(&row.content)) && super::usage::all_empty(state) {
         rows.retain(|row| !waits(&row.content));

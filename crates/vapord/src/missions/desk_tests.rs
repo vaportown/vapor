@@ -906,6 +906,16 @@ fn bind_project(bed: &Bed, folder: &Path) {
 // [missions.wait] [prompt.choice]
 #[test]
 fn a_binding_after_setup_stops_scheduled_workers_and_queued_manager_turns() {
+    queued_work_waits(false);
+}
+
+// [missions.wait] [prompt.choice]
+#[test]
+fn connections_only_stops_scheduled_workers_and_queued_manager_turns() {
+    queued_work_waits(true);
+}
+
+fn queued_work_waits(machine: bool) {
     let bed = Bed::new();
     let id = bed.start("Uploads");
     let folder = bed.home.path().join("work");
@@ -932,7 +942,11 @@ fn a_binding_after_setup_stops_scheduled_workers_and_queued_manager_turns() {
         .0
         .id;
     bed.stand.world().models = vec![ready(Family::Sol, Effort::Low)];
-    bind_project(&bed, &folder);
+    if machine {
+        bed.desk.state.connections_only_for_test(true);
+    } else {
+        bind_project(&bed, &folder);
+    }
     let news = bed.desk.carry_out(&pending, bed.clock());
     bed.desk.hear(news, bed.clock());
     let tasks = bed.desk.look(bed.clock()).unwrap();
@@ -946,7 +960,11 @@ fn a_binding_after_setup_stops_scheduled_workers_and_queued_manager_turns() {
     )));
     assert!(bed.mission(&id).1.began.is_empty());
     assert!(bed.turns().is_empty() && bed.panes().is_empty());
-    edit_connections(bed.home.path(), ConnectionEdit::Unbind(folder)).unwrap();
+    if machine {
+        bed.desk.state.connections_only_for_test(false);
+    } else {
+        edit_connections(bed.home.path(), ConnectionEdit::Unbind(folder)).unwrap();
+    }
     bed.wait(5);
     assert_eq!(bed.turns(), ["claude:a"]);
     assert_eq!(bed.panes(), [format!("{scheduled}-w1")]);

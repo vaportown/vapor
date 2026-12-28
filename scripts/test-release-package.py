@@ -21,6 +21,7 @@ TARGET = "x86_64-unknown-linux-gnu"
 TAG = "v0.8.0"
 PREFIX = f"vapor-{TAG}-{TARGET}"
 PAYLOAD = b"fixture helper"
+MARK_LICENSE = Path("crates/vapor-home/src/marks/LobeHub-LICENSE.txt")
 
 # Every size budget needs a build, and every build needs limits.
 build = WORKFLOW.split("\n  build:\n", 1)[1].split("\n    steps:", 1)[0]
@@ -186,6 +187,8 @@ def exercise(version, change="", digest=None):
         for binary in ("vapor-runtime", "vapor-plugin-host"):
             (build / binary).write_bytes(binary.encode())
         shutil.copy(ROOT / "LICENSE", root)
+        (root / MARK_LICENSE).parent.mkdir(parents=True)
+        shutil.copy(ROOT / MARK_LICENSE, root / MARK_LICENSE)
         (root / "README.md").write_text("README.md")
         env = dict(PATH=f"{scripts}:{Path(sys.executable).parent}:{os.defpath}", HOME=directory, GIT_CONFIG_NOSYSTEM="1", TAG=TAG, TARGET=TARGET)
         subprocess.run(["git", "init", "-q"], cwd=root, env=env, check=True)
@@ -203,11 +206,12 @@ def exercise(version, change="", digest=None):
         assert result.returncode == 0, result.stderr
         with tarfile.open(archive) as package:
             helper = f"vapor-trail-{version}"
-            expected = ["vapor", "vapord", "vapor-plugin-host", helper, "LICENSE", "README.md", "SOURCE_COMMIT"]
+            expected = ["vapor", "vapord", "vapor-plugin-host", helper, "LICENSE", MARK_LICENSE.name, "README.md", "SOURCE_COMMIT"]
             assert package.getnames() == [f"{PREFIX}/{name}" for name in expected]
             notice = package.extractfile(f"{PREFIX}/LICENSE").read()
             assert notice == (ROOT / "LICENSE").read_bytes()
             assert notice.startswith(b"MIT License\n")
+            assert package.extractfile(f"{PREFIX}/{MARK_LICENSE.name}").read() == (ROOT / MARK_LICENSE).read_bytes()
             daemon = package.getmember(f"{PREFIX}/vapord")
             assert daemon.islnk() and daemon.linkname == f"{PREFIX}/vapor"
             assert package.extractfile(f"{PREFIX}/{helper}").read() == PAYLOAD

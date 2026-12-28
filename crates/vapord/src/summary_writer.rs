@@ -373,6 +373,7 @@ pub(crate) async fn qualified_helper(
     family: ModelFamily,
     max_microfuel: u64,
 ) -> Result<(ModelRoute, AccountRecord, Lease, Headroom), &'static str> {
+    state.allow_subscriptions().map_err(|_| "withdrawn")?;
     let fallback = family.provider() != ProviderKind::Claude;
     if fallback && *choice != Choice::default() {
         return Err("unqualified");
@@ -1633,6 +1634,11 @@ async fn a_mission_resuming_before_reservation_keeps_the_last_tenth() {
     };
 
     // The helper is ready. Only its final request for input remains.
+    let commit = prepare(false).await.unwrap();
+    state.connections_only_for_test(true);
+    assert_eq!(commit(), Err("capacity"));
+    state.connections_only_for_test(false);
+
     let commit = prepare(false).await.unwrap();
     state.mission_memory().note(true, 0);
     assert_eq!(commit(), Err("capacity"));

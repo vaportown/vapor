@@ -57,7 +57,7 @@ Keep your subscription for personal work and use a work API key for one session.
 vapor connections --help
 ```
 
-If your download lacks this command or you haven’t installed Vapor, [build from source](#build-from-source). Use the full path to `target/debug/vapor` in place of `vapor` below. If help only lists setup with flags, [use the examples for your client](docs/connections.md#add-a-connection-with-flags).
+If your download lacks a command below or you haven’t installed Vapor, [build from source](#build-from-source). Use the full path to `target/debug/vapor` in place of `vapor` below. If help only lists setup with flags, [use the examples for your client](docs/connections.md#add-a-connection-with-flags).
 
 If your administrator supplies connections, run `vapor connections list` to choose one. To set up your own, run this in your terminal.
 
@@ -69,19 +69,22 @@ Choose Codex, name the connection `work`, and enter a model ID your provider off
 
 | What you want | What to do |
 | --- | --- |
-| Check the folder without starting anything | Run `vapor connections here`. If help omits `here`, use `vapor connections list` to see folder rules. |
-| Start Codex with your login | Run `vapor codex` in a folder without a required connection. |
+| Check what each client would use | Run `vapor connections here` in your project. This starts nothing. |
 | Start one session on the work API | Run `vapor codex --connection work` in a terminal that has the variable. Your provider may charge for usage. |
-| Require work for a project | Run `vapor connections bind work` there. Then `vapor codex` uses work there and below it. Run `vapor connections unbind` in the same folder to remove that rule. |
+| Use work for Codex across projects | Run `vapor connections default work`. Then `vapor codex` uses it where no folder rule applies. Undo with `vapor connections forget codex`. |
+| Use a subscription once | Run `vapor codex --subscription` where your folder and administrator allow it. |
+| Require work for a project | Run `vapor connections bind work` there. It also applies in subfolders. Run `vapor connections unbind` in the same folder to remove that rule. |
+
+With no rule or default, `vapor codex` uses a login unless your administrator requires connections. A [team can require connections](docs/connections.md#configure-a-managed-computer) and choose a different default for each client.
 
 At a limit, a subscription can switch logins. It never switches to a connection. A connection stays on its selected source. The payer label is a reminder. Only your provider or gateway can confirm billing.
 
-[Set up Codex, Claude Code, or Antigravity](docs/connections.md) with flags, a gateway, cloud credentials, or an administrator’s configuration. On the Vapor screen, press Tab and choose the connection by name. Tab again keeps the choice. Esc in the picker restores the previous one. With a draft, Enter starts the session.
+[Set up Codex, Claude Code, or Antigravity](docs/connections.md) with flags, a gateway, cloud credentials, or an administrator’s configuration. On Home, press Tab and choose the connection by name. Tab again keeps the choice. Esc in the picker restores the previous one. With a draft, Enter starts the session. Ctrl+S [remembers your choice](docs/connections.md#remember-a-connection-for-one-client) without sending.
 
 **Ask your agent**
 
 ```text
-Check which connection this folder requires for a new session. Tell me the client, model, payer label, and command I would use. If the folder leaves the choice open, show my options. Don’t read credentials, change settings, or start a client.
+Check what a new Codex session would use here. Tell me whether a folder rule or a default applies. Show me the model and payer label for a connection, or show my options. Don’t read credentials, change settings, or start a client.
 ```
 
 ## Add your logins
@@ -133,7 +136,7 @@ On a Mac with macOS 26 or later, press F2 and speak. Space pauses, Esc takes bac
 
 Press `?` to see the keys. A click or a tap works too. [The guide](https://vapor.town/docs) lists the names.
 
-To start Claude Code on a login, use a folder without a required connection.
+To start Claude Code on a login, use a folder where subscriptions are allowed. If you have a connection default, add `--subscription` to these client commands.
 
 ```sh
 vapor claude

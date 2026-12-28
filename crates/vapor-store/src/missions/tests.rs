@@ -1618,6 +1618,29 @@ fn timed_auto_stop_question_expiry_and_dismiss_reach_unread_with_structured_keys
     );
 }
 
+// [queue.first]
+#[test]
+fn a_long_mission_result_fits_the_notice_or_points_to_the_log() {
+    const LIMIT: usize = vapor_notify::record::MAX_BODY;
+    let mut notice = NewNotice {
+        key: "lifecycle".into(),
+        title: "Mission finished".into(),
+        body: "例".repeat(LIMIT),
+        failed: false,
+        choices: vec!["Archive".into(), "Keep paused".into()],
+    };
+    let content = notice.content("m-dns");
+    content.check().unwrap();
+    assert_eq!(content.body.as_ref(), Some(&notice.body));
+    assert!(content.detail.is_none());
+
+    notice.body.push('a');
+    let content = notice.content("m-dns");
+    content.check().unwrap();
+    assert!(content.body.unwrap().ends_with('…'));
+    assert!(content.detail.unwrap().contains("vapor mission show m-dns"));
+}
+
 #[test]
 fn lifecycle_notice_archive_action_archives_mission_and_keep_paused_leaves_it_paused() {
     let db = store();

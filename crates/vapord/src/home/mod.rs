@@ -11,7 +11,7 @@
 //! record, so each feed looks for itself, and only at the sessions in view.
 
 pub(crate) mod actions;
-mod connections;
+pub(crate) mod connections;
 pub(crate) mod disk;
 mod feed;
 mod live;
@@ -253,7 +253,10 @@ pub(crate) async fn carry_out(state: &DaemonState, request: HomeRequest) -> Home
             client,
             args,
             folder,
-        } => crate::rex_link::run(state, client, args, folder).await,
+        } => match connections::ordinary(state, &folder).await {
+            Ok(()) => crate::rex_link::run(state, client, args, folder).await,
+            Err(no) => Err(no),
+        },
     };
     // The configuration may have changed on disk while the person was choosing.
     if matches!(&result, Err(No(Refusal::Changed, _))) {

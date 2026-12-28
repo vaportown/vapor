@@ -59,6 +59,118 @@ fn add_connection(home: &Path, id: &str, payer: &str) -> vapor_proto::connection
     edit(home, Edit::Add(c)).unwrap().unwrap()
 }
 
+// [prompt.choice] [prompt.default]
+#[tokio::test]
+async fn saving_a_connection_keeps_the_subscription_choice_and_rechecks_the_folder_and_revision() {
+    use vapor_providers::connections::{Edit, edit};
+    let fake = FakeRex::new();
+    let state = daemon(&fake).await;
+    let home = state.effective_home_dir();
+    let selected = add_connection(&home, "work", "Tools");
+    let path = home.join("app");
+    fs::create_dir_all(&path).unwrap();
+    let choice = Choice {
+        folder: Some(path.to_str().unwrap().into()),
+        ..Choice::on_connection(&selected)
+    };
+    let before = crate::home::read(&state);
+    let wrong = Choice {
+        target: Target::Model(Family::Opus),
+        ..choice.clone()
+    };
+    assert!(models::set_default(&state, wrong).await.is_err());
+    let catalog = connections::catalog(&state).unwrap();
+    edit(
+        &home,
+        Edit::Bind {
+            id: selected.id.clone(),
+            path: path.clone(),
+        },
+    )
+    .unwrap();
+    assert!(models::set_default(&state, choice.clone()).await.is_err());
+    edit(&home, Edit::Unbind(path)).unwrap();
+    let feed = state.home_signal().subscribe();
+    assert_eq!(
+        models::set_default(&state, choice.clone()).await,
+        Ok(HomeReply::Done)
+    );
+    assert!(feed.has_changed().unwrap());
+    assert_ne!(catalog, connections::catalog(&state).unwrap());
+    let after = crate::home::read(&state);
+    assert!(after.choices.connection_policy.defaults[&ProviderKind::Codex].matches(&selected));
+    assert_eq!(after.choices.default, before.choices.default);
+    assert_eq!(after.choices.recent, before.choices.recent);
+    assert!(!after.usage.logins.is_empty());
+    assert!(
+        connections::ordinary(&state, choice.folder.as_deref().unwrap())
+            .await
+            .is_ok()
+    );
+
+    vapor_providers::connections::forget_default(&home, ProviderKind::Codex).unwrap();
+    edit(&home, Edit::Remove(selected.id.clone())).unwrap();
+    add_connection(&home, "work", "Another payer");
+    assert!(models::set_default(&state, choice).await.is_err());
+}
+
+// [prompt.choice] [prompt.start] [usage.actions]
+#[tokio::test]
+async fn connections_only_blocks_old_requests_and_keeps_the_named_choices() {
+    use vapor_proto::home::HomeRequest;
+    let fake = FakeRex::new();
+    let state = daemon(&fake).await;
+    let home = state.effective_home_dir();
+    let selected = add_connection(&home, "work", "Tools");
+    let ordinary = crate::home::read(&state);
+    assert!(!ordinary.usage.logins.is_empty());
+    models::started(&state, &ordinary.choices.default);
+    let login = state.accounts().await.remove(0);
+    crate::home::usage::items::sign_in_needed(&state, &login);
+    state.connections_only_for_test(true);
+    let after = crate::home::read(&state);
+    assert!(after.choices.connection_policy.connections_only);
+    assert_eq!(after.choices.connections, [selected]);
+    assert!(after.usage.logins.is_empty());
+    assert!(!after.needs.iter().any(|need| need.text.contains("Sign in")));
+    assert!(after.models.is_empty());
+    assert!(after.choices.instead.is_none() && after.choices.recent.is_empty());
+    let folder = home.to_str().unwrap().to_owned();
+    for req in [
+        HomeRequest::Run {
+            client: Client::Codex,
+            args: vec![],
+            folder: folder.clone(),
+        },
+        HomeRequest::SetDefault {
+            choice: ordinary.choices.default,
+        },
+        HomeRequest::AddLogin {
+            client: Client::Codex,
+        },
+    ] {
+        assert!(matches!(
+            crate::home::carry_out(&state, req).await,
+            HomeReply::Refused {
+                why: Refusal::Changed,
+                ..
+            }
+        ));
+    }
+    assert!(begin(&state, session("a", "Review")).await.is_err());
+    assert!(
+        crate::home::missions::set_shepherd(&state, true)
+            .await
+            .is_err()
+    );
+    assert!(
+        crate::home::missions::start(&state, "a".into(), "Review".into(), Some(folder))
+            .await
+            .is_err()
+    );
+    assert!(state.list_tasks().is_empty());
+}
+
 // [prompt.choice] [prompt.start] [sessions.reopen]
 #[tokio::test]
 async fn one_named_start_keeps_the_same_connection_across_a_lost_reply_and_a_reopen() {
@@ -475,6 +587,8 @@ async fn a_start_opens_one_pane_however_often_its_key_comes() {
     let (one, two) = tokio::join!(begin(&state, new()), begin(&state, new()));
     let id = one.unwrap();
     assert_eq!(two.unwrap(), id);
+    // A retry after a policy edit confirms an accepted start without trying again.
+    state.connections_only_for_test(true);
     assert_eq!(begin(&state, new()).await.unwrap(), id);
 
     let task = state.get_task(&id).unwrap();
@@ -1159,6 +1273,7 @@ async fn opening_a_session_jumps_to_its_pane() {
     working(&state);
     let rex = fake.serve(groups(), willing);
     until(&state, Rex::Connected).await;
+    state.connections_only_for_test(true);
     let reply = open(&state, "one".into(), Some("b-1".into())).await;
     assert_eq!(reply.unwrap(), HomeReply::Done);
     let asked = rex.lock().unwrap().clone();
@@ -1925,6 +2040,24 @@ async fn an_uncertain_start_is_settled_before_the_next_one() {
     let claim = |opening| mission_receipts::try_claim(&home, "key", opening, 1).unwrap();
     assert!(!claim("key"));
     assert!(claim(opening));
+}
+
+// [prompt.start] [sessions.reopen]
+#[tokio::test]
+async fn retrying_an_unconfirmed_start_checks_the_new_policy_before_opening_a_pane() {
+    let fake = FakeRex::new();
+    let state = daemon(&fake).await;
+    let rex = fake.serve(groups(), willing);
+    until(&state, Rex::Connected).await;
+    let task = record(&state, "pending".into(), session("pending", "Review")).unwrap();
+    state.hold_tasks().upsert(task.clone());
+    state.connections_only_for_test(true);
+    let refused = launch(&state, &task, None, "vapor".into()).await;
+    assert!(matches!(refused, Err(No(Refusal::Changed, _))));
+    assert!(opens(&rex.lock().unwrap()).is_empty());
+    let after = state.get_task(&task.id).unwrap();
+    assert_eq!(after.state, TaskState::Failed);
+    assert_eq!(after.prompt, task.prompt);
 }
 
 #[tokio::test]

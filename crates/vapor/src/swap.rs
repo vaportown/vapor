@@ -33,6 +33,7 @@ mod final_check;
 mod keeper;
 use final_check::{Decision, Observation, Withdrawal};
 mod mode;
+mod network;
 mod own_login;
 mod paid;
 mod program_status;
@@ -2973,7 +2974,10 @@ fn judge_with_accounts(
 ) -> Option<ReviewResult> {
     // Admit the call under the policy lock. A running judge must never delay
     // the switch, and the reader checks the revision again on its verdict.
-    let current = || gate.if_current(policy, &pending) == Some(true);
+    let current = || {
+        gate.if_current(policy, &pending) == Some(true)
+            && vapor_providers::connections::allow_subscriptions().is_ok()
+    };
     if !current() {
         return None;
     }
@@ -3208,6 +3212,7 @@ pub struct PtySessionRunner<T: PoolTransport> {
     spawn_customizer: Option<SpawnCustomizer>,
     on_handoff: Option<HandoffCallback>,
     on_retry_wait: Option<Box<dyn Fn() + Send + Sync>>,
+    check_network: Option<Box<network::Probe>>,
     on_event: Option<ReportCallback>,
     limit_record: RefCell<Option<limit_record::Current>>,
     sight: sight::Teller,
@@ -3311,6 +3316,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             limit_record: RefCell::default(),
             sight: Default::default(),
             on_retry_wait: None,
+            check_network: None,
             judge: None,
             followup_judge: None,
             on_claim_reset: None,
@@ -3477,6 +3483,17 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     /// Observe the start of a retry wait without sending input to the client.
     pub fn with_retry_wait_callback(mut self, f: impl Fn() + Send + Sync + 'static) -> Self {
         self.on_retry_wait = Some(Box::new(f));
+        self
+    }
+
+    /// Ask the local daemon whether the Codex subscription host answers.
+    /// The session keeps forwarding input and output while it waits.
+    #[must_use]
+    pub fn with_network_check(
+        mut self,
+        check: impl Fn() -> mpsc::Receiver<vapor_proto::network::State> + Send + Sync + 'static,
+    ) -> Self {
+        self.check_network = Some(Box::new(check));
         self
     }
 
@@ -4253,6 +4270,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         );
         let mut continuation = Continuation::new(self.config.auto_continue, history_ms)
             .with_timing(self.config.continue_policy, self.config.pace);
+        let mut network = network::Recovery::default();
         let allow_live_followup = self.followup_judge.is_some() || self.spawn_customizer.is_none();
         let mut settings_watch = settings::Watch::default();
         let mut turns = self.config.turns(
@@ -6007,7 +6025,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 {
                     if policy.enabled && terminal {
                         let control = self.approval_control.clone();
-                        approver.standby.enable(move || control.current() == policy);
+                        approver.standby.enable(move || {
+                            control.current() == policy
+                                && vapor_providers::connections::allow_subscriptions().is_ok()
+                        });
                     } else {
                         approver.standby.disable();
                     }
@@ -6329,6 +6350,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         active.native_id.as_deref(),
                         &mut host_out,
                     );
+                }
+                // The first writer scan can finish after Esc. Learning the
+                // conversation's ID is distinct from switching conversations.
+                if failures.native_id.is_some() && failures.native_id != active.native_id {
+                    network = network::Recovery::default();
                 }
                 failures.set_native_id(active.native_id.as_deref());
                 less = listed && self.lost_in_the_list(&active);
@@ -6707,8 +6733,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         emit_osc_force(&mut host_out, state, message, &mut last_osc_status)?;
                     }
                 }
-                let status = if active.screen.frame_complete() && active.screen.drawn_since_resize()
-                {
+                let status = if view.network == network::Frame::Waiting {
+                    status.waiting_for_network()
+                } else if active.screen.frame_complete() && active.screen.drawn_since_resize() {
                     status.with_working_frame(active.provider, active.screen.grid())
                 } else {
                     status
@@ -6809,6 +6836,47 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 link.receive(&mut inbox);
             }
             let was_quiet = continuation.is_quiet();
+            if let Some(check) = self.check_network.as_deref()
+                && (view.network != network::Frame::Other || network.pending())
+                && active.screen.frame_complete()
+                && active.screen.drawn_since_resize()
+            {
+                // [settings.now] Never decide from the frame that started a
+                // network check. Recheck the editor and the live settings here.
+                let allowed = policy.enabled
+                    && turns.retry
+                    && !reserved
+                    && !verifying_handoff
+                    && !answering
+                    && rotation.phase() == RotationPhase::Running
+                    && !router.has_draft()
+                    && !approver.engaged()
+                    && !inbox.holding()
+                    && !followup.typing()
+                    && !view.working_question
+                    && !view.model_change
+                    && active.blocked_handoff.is_none()
+                    && view.inbox_open(&tracker, &approver)
+                    && (view.network != network::Frame::Waiting || view.at_empty_working_composer);
+                if let Some(failure) = network.observe(
+                    (active.started, input_at_detection, policy.revision),
+                    view.network,
+                    allowed,
+                    seen,
+                    self.config.pace.idle_recheck,
+                    check,
+                ) && continuation.may_retry(&failure, seen)
+                    && active.allows(&mut pending_output, |s| s.continue_turns) == Allowed::Yes
+                {
+                    match self.approval_control.if_current(policy, || {
+                        active.send_turn(b"\x1b", &router, input_at_detection)
+                    }) {
+                        Some(Ok(true)) => network.escaped(failure, true, Instant::now()),
+                        Some(Err(_)) => network.escaped(failure, false, Instant::now()),
+                        Some(Ok(false)) | None => {}
+                    }
+                }
+            }
             let next_action = if !policy.enabled || !turns.retry {
                 ContinueAction::Nothing
             } else {
@@ -6833,7 +6901,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     continuation.tick_in_editor(
                         seen,
                         &active.modes,
-                        &mut || failures.continuation_failure(active.last_change),
+                        &mut || network.read(now, &mut failures, active.last_change),
                         draft_shown,
                     )
                 }
@@ -7036,6 +7104,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     ) && active.native_id.as_ref() != Some(&id)
                     {
                         let prior = active.native_id.replace(id.clone());
+                        if prior.is_some() {
+                            network = network::Recovery::default();
+                        }
                         failures.set_native_id(active.native_id.as_deref());
                         if let (Some(lease), Some(pid)) =
                             (rotation.active_lease(), active.child.process_id())
@@ -7173,7 +7244,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         let gate = self.approval_control.clone();
                         let wake = active.wake_tx.clone();
                         let current = followup_typing.while_current(move || {
-                            !cancel.load(Ordering::Acquire) && gate.current() == judged_policy
+                            !cancel.load(Ordering::Acquire)
+                                && gate.current() == judged_policy
+                                && vapor_providers::connections::allow_subscriptions().is_ok()
                         });
                         std::thread::spawn(move || {
                             let result = if !current() {
@@ -9443,7 +9516,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             token: token.map(vapor_os::secrets::Zeroizing::new),
             link,
         };
-        let mut pty = LivePty::spawn(&spec, account, lease.provider, self.size.get(), identity)
+        // [sessions.by-hand] A new policy can arrive after the lease.
+        let mut pty = vapor_providers::connections::allow_subscriptions()
+            .and_then(|()| {
+                LivePty::spawn(&spec, account, lease.provider, self.size.get(), identity)
+            })
             .inspect_err(|_| {
                 // A resumed conversation is already claimed under the wrapper
                 // PID. No child exited. Let host liveness mark the claim lost so
@@ -10308,6 +10385,7 @@ struct ScreenView {
     at_empty_prompt: bool,
     /// Active turn in progress with an empty focused composer (for `/btw` / urgent delivery).
     at_empty_working_composer: bool,
+    network: network::Frame,
     working_session: Option<String>,
     /// The permission mode that the client names below its prompt.
     mode: Option<Mode>,
@@ -10329,6 +10407,7 @@ impl Default for ScreenView {
             at_empty_prompt: false,
             working_session: None,
             at_empty_working_composer: false,
+            network: network::Frame::Other,
             mode: None,
         }
     }
@@ -10420,6 +10499,7 @@ impl ScreenView {
                 at_empty_prompt: false,
                 working_session: None,
                 at_empty_working_composer: false,
+                network: network::Frame::Other,
                 mode: None,
             }
         };
@@ -10468,6 +10548,7 @@ impl ScreenView {
                 .flatten(),
             menu: false,
             at_empty_working_composer: editor.empty_while_working,
+            network: network::frame(classification, &lines, cols),
             mode: mode::on_screen(pty.provider, &lines),
         };
         if pty.declinable.get().is_none() {

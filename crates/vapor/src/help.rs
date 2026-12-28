@@ -31,8 +31,8 @@ USAGE:
         [--no-auto-followup] [--no-primer] [--approvals <auto|review|off>] [args...]
   vapor agy [--here] [--session <session-id>] [--no-auto-approve] [--no-auto-continue]
         [--no-auto-followup] [--no-primer] [--approvals <auto|review|off>] [args...]
-      Start a session in this Rex pane or, from another local terminal, in a
-      new Rex tab in the same folder. Use --here to stay in this terminal or
+      Start a subscription session in this Rex pane or, from another local
+      terminal, in a new Rex tab in the same folder. Use --here to stay here or
       to work over SSH. Commands such as `vapor claude -p` run where you type them.
       Run `vapor harness ls` to see which logins are ready. At a usage limit, Vapor
       can claim a free reset or switch logins in the same pane. With switching off,
@@ -53,16 +53,19 @@ USAGE:
   vapor connections [here | list | show <name>] [--json]
   vapor connections add                   Set up an API or cloud connection
   vapor connections add <name> --source <source> --payer <label> --model <id> [options]
+  vapor connections default <name>        Remember a connection for its client
+  vapor connections forget <codex|claude|agy>  Remove your choice for one client
   vapor connections bind <name> [folder] | unbind [folder] | remove <name>
-  vapor codex --connection <name> [prompt]
-  vapor claude --connection <name> [prompt]
-  vapor agy --connection <name> [prompt]
-      Run 'vapor connections here' to check this folder offline. Use 'add'
+  vapor codex [--connection <name> | --subscription] [prompt]
+  vapor claude [--connection <name> | --subscription] [prompt]
+  vapor agy [--connection <name> | --subscription] [prompt]
+      Run 'vapor connections here' to check each client offline. Use 'add'
       for guided setup or 'vapor connections --help' for source options.
       Enter a variable name only. Keep the key outside Vapor.
       A connection runs in this terminal. You handle approvals and retries.
-      A binding requires it here and in subfolders. Subscriptions never
-      switch to a connection. Your provider may bill each request.
+      Your provider may bill each request. A default applies across folders.
+      For one start, choose a connection or use --subscription for a login.
+      A folder rule or your administrator can require a connection.
   vapor settings [--json]
   vapor settings model-quality [<best|balanced>] [--json]
 {switches}
@@ -196,6 +199,7 @@ USAGE:
   vapor shepherd sweep [--since 7d] [--stale 30m] [--dir <folder>] [--no-missions] [--json]
       Sweep sessions, Rex panes, worktrees, pull requests, and landings for lost or unmerged work.
   vapor bug [--json]                      Print a link to a GitHub issue draft
+  vapor presence network [--json]         Check the local network route
   vapor doctor [--json]                   Check services, logins, and settings files
   vapor doctor codex [--json]              Check for the Codex helper without running it
   vapor telemetry [status | enable | disable | reset]

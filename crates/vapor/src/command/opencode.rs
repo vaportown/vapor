@@ -944,6 +944,12 @@ pub(super) async fn finish(running: Option<Running>) -> Result<i32, String> {
 }
 
 pub(super) async fn run(action: Action) -> Result<i32, String> {
+    if !matches!(
+        action,
+        Action::Help | Action::Status { .. } | Action::Version | Action::Logout | Action::Task(_)
+    ) {
+        vapor_providers::connections::allow_subscriptions()?;
+    }
     if action != Action::Help {
         install::require_host(Platform::current())?;
     }

@@ -37,7 +37,9 @@ impl DaemonState {
                     until_a_reset(ledger.accounts(), Self::now_secs())
                 };
                 let _ = tokio::time::timeout(reset, ticker.tick()).await;
-                if let Err(err) = state.probe_local_usage().await {
+                if state.allow_subscriptions().is_ok()
+                    && let Err(err) = state.probe_local_usage().await
+                {
                     eprintln!("vapord: background usage probe failed: {err}");
                 }
             }

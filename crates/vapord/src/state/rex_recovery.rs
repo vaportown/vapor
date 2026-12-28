@@ -102,6 +102,9 @@ impl DaemonState {
                     return Err(conflict());
                 }
                 let (view, pane) = state.confirm_rex_pane(&item, &req).ok_or_else(conflict)?;
+                // Refuse a prohibited restore before spending the checkpoint.
+                crate::home::connections::unbound(&state, &item.cwd)
+                    .map_err(|no| io::Error::new(io::ErrorKind::PermissionDenied, no.1))?;
                 let after_upgrade = item.after_upgrade(&req.block, &view.server);
                 let db = state.vapor_store()?;
                 let mut tasks = state.inner.tasks.write().map_err(|_| conflict())?;
@@ -520,6 +523,10 @@ impl DaemonState {
             // The next loss, even during the grace period for a new Rex, ends the loop.
             Some(_) if exhausted(&task) => self.offer_lost(&task, STOPPED).await,
             Some((Next::Reopen, goes_on)) => {
+                if let Err(no) = crate::home::connections::ordinary(self, &task.cwd).await {
+                    self.offer_lost(&task, &no.1).await;
+                    return;
+                }
                 // Each run has one key, written down before Rex hears of it. So the daemon can
                 // stop at any point, and Rex still opens one pane.
                 let key = reference(&run.session);
@@ -1121,6 +1128,17 @@ mod tests {
             pid: wrapper.id(),
             digest: run.digest(),
         };
+        // [sessions.reopen] A policy refusal leaves the checkpoint untouched.
+        state.connections_only_for_test(true);
+        assert_eq!(
+            state
+                .claim_rex_restore(claim("blocked"))
+                .await
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        state.connections_only_for_test(false);
         // The turn that was under way goes on, and only one wrapper gets it.
         assert!(state.claim_rex_restore(claim("after")).await.unwrap());
         assert!(state.claim_rex_restore(claim("late")).await.is_err());
@@ -1198,6 +1216,36 @@ mod tests {
             (true, true),
             "goes on when Vapor opens it, and when Rex restores it"
         );
+    }
+
+    // [sessions.reopen] Removing a restriction must never replay a prompt.
+    #[tokio::test]
+    async fn a_policy_change_keeps_the_checkpoint_for_a_manual_open() {
+        let fake = FakeRex::new();
+        let shell = seen(&server("local", "first"), Some(true));
+        // FakeRex holds a weak reference to the original daemon while
+        // with_rex_client supplies the pane readings through a separate handle.
+        let linked = fake.daemon();
+        let state = linked.clone().with_rex_client(Arc::new(Says(shell)));
+        let run = lose(&state);
+        let rex = fake.serve(groups(), willing);
+        until(&state, Rex::Connected).await;
+        assert_eq!(state.reap_dead_tasks().await.unwrap(), 1);
+        state.connections_only_for_test(true);
+        state.recover_lost_sessions().unwrap().await.unwrap();
+        state.reload_tasks();
+        state.connections_only_for_test(false);
+        assert!(state.recover_lost_sessions().is_none());
+        assert!(opens(&rex.lock().unwrap()).is_empty());
+        let task = state.get_task("original").unwrap();
+        assert_eq!(task.session_id.as_ref(), Some(&run.session));
+        actions::reopen(&state, "original", &reference(&run.session), None)
+            .await
+            .unwrap();
+        assert_eq!(opens(&rex.lock().unwrap()).len(), 1);
+        let task = state.get_task("original").unwrap();
+        assert_eq!(task.facets[RESUME_FACET]["options"], json!(run.options));
+        assert!(task.facets[RESUME_FACET].get("prompt").is_none());
     }
 
     // [sessions.reopen] Recovery hands a refused session back to the person.

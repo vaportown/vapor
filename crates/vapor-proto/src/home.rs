@@ -437,6 +437,8 @@ pub struct Choices {
     pub connection_projects: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub connections_invalid: bool,
+    #[serde(default, skip_serializing_if = "crate::connection::Policy::is_empty")]
+    pub connection_policy: crate::connection::Policy,
     /// What Enter does with nothing chosen.
     pub default: Choice,
     /// What it does while the default has no room, if anything may take its place.
@@ -1502,6 +1504,7 @@ impl Home {
                 connections: Vec::new(),
                 connection_projects: BTreeMap::new(),
                 connections_invalid: false,
+                connection_policy: Default::default(),
                 projects: Vec::new(),
                 default: Choice {
                     openrouter_model: None,

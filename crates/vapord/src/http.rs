@@ -669,7 +669,7 @@ async fn save_login(
     let (saved, added) = state
         .save_login(account, allocate, relabel)
         .await
-        .map_err(internal_error)?;
+        .map_err(registration_error)?;
     let signed_out = |readiness: &AccountReadiness| {
         let codex = vapor_providers::onboarding::signed_out_of_codex();
         *readiness == AccountReadiness::SignedOut || *readiness == codex
@@ -711,7 +711,7 @@ async fn import_accounts(
     By(by): By,
 ) -> Result<Json<ImportAccountsResponse>, (StatusCode, String)> {
     let found = state.import_local_accounts().await;
-    let found = found.map_err(internal_error)?;
+    let found = found.map_err(registration_error)?;
     for added in &found.imported {
         record_harness_changed(&state, "harness.added", &added.id, &by);
     }
@@ -874,7 +874,7 @@ async fn acquire_lease(
             .acquire_next(ask.lease, local, ask.use_reserve, at_work)
             .await
     };
-    lease.map(Json).map_err(internal_error)
+    lease.map(Json).map_err(registration_error)
 }
 
 #[derive(Deserialize)]
@@ -890,7 +890,8 @@ async fn old_pass_capacity(
     Path(id): Path<String>,
     PrivateJson(check): PrivateJson<OldPassCheck>,
 ) -> Json<bool> {
-    if check.model.is_empty()
+    if state.allow_subscriptions().is_err()
+        || check.model.is_empty()
         || !id
             .strip_prefix("mission-")
             .is_some_and(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -977,7 +978,7 @@ async fn probe_usage(
     state
         .probe_local_usage_shared(crate::state::PROBE_REPLY_WAIT)
         .await
-        .map_err(internal_error)?;
+        .map_err(registration_error)?;
     Ok(Json(state.snapshot().await))
 }
 
@@ -988,7 +989,7 @@ async fn local_probe_usage(
     state
         .probe_local_usage_shared(crate::state::PROBE_REPLY_WAIT)
         .await
-        .map_err(internal_error)?;
+        .map_err(registration_error)?;
     Ok(Json(state.local_snapshot().await))
 }
 
@@ -1005,7 +1006,7 @@ async fn claim_reset(
     let response = state
         .claim_reset(&AccountId(id), requester)
         .await
-        .map_err(internal_error)?;
+        .map_err(registration_error)?;
     if requester == ClaimRequester::Person {
         crate::events_v2::record_reset_claimed_by_person(&state, &response);
     }
@@ -1030,7 +1031,7 @@ async fn renew_sign_in(
         .await
         .map_err(|e| internal_error(io::Error::other(e)))?
         .map(Json)
-        .map_err(internal_error)
+        .map_err(registration_error)
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1077,7 +1078,7 @@ async fn activate_account_slot(
         .await
         .map_err(|e| internal_error(io::Error::other(e)))?
         .map(Json)
-        .map_err(internal_error)
+        .map_err(registration_error)
 }
 
 async fn emit_event(
@@ -1694,6 +1695,9 @@ mod tests {
             serde_json::from_slice::<bool>(&bytes).unwrap()
         };
         assert!(check(lease.token, &capability).await);
+        state.connections_only_for_test(true);
+        assert!(!check(lease.token, &capability).await);
+        state.connections_only_for_test(false);
         assert!(!check(other.token, &capability).await);
         assert!(!check(lease.token, &"b".repeat(64)).await);
         state.mission_memory().note(true, 0);
@@ -1751,6 +1755,12 @@ mod tests {
         let lease = post("/v1/leases/acquire", &ask).await;
         assert_eq!(lease["account_id"], "codex:a");
         let renew = json!({"token": lease["token"], "ttl_secs": 60});
+        // A mission waiting on connections cannot use the reserve. Let the
+        // active wrapper stay on its login until the policy changes back.
+        state.connections_only_for_test(true);
+        let answer = post("/v1/leases/renew", &renew).await;
+        assert_eq!(answer, json!({"renewed": true, "leave": false}));
+        state.connections_only_for_test(false);
         for on in [true, false] {
             state.mission_memory().note(on, 0);
             let answer = post("/v1/leases/renew", &renew).await;

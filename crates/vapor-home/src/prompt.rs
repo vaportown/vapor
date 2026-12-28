@@ -334,8 +334,8 @@ fn ready(home: &Home) -> bool {
     !home.models.is_empty() || picker::has_connections(home)
 }
 
-pub(crate) fn is_enter(tap: &Tap) -> bool {
-    Hit::read(tap) == Some(Hit::Start)
+pub(crate) fn acts_on_choice(tap: &Tap) -> bool {
+    matches!(Hit::read(tap), Some(Hit::Start | Hit::Remember(_)))
 }
 
 /// `Codex Sol max`, or `Mission`.
@@ -999,7 +999,9 @@ impl Prompt {
 
     fn start(&mut self, home: &Home, cx: &Cx) -> Did {
         let choice = self.pick.choice(home);
-        if !(self.blank() && self.started.is_some()) && picker::needs_connection(&choice, home) {
+        if !(self.blank() && self.started.is_some())
+            && (self.pick.unselected() || picker::needs_connection(&choice, home))
+        {
             if !matches!(self.under, Under::Models(_)) {
                 self.open_models(home);
             }
@@ -1069,6 +1071,33 @@ impl Prompt {
     }
 
     fn make_default(&mut self, home: &Home) -> Did {
+        let choice = self.pick.choice(home);
+        if let Target::Connection(client) = choice.target {
+            // A default is deliberate and independent of starting the draft.
+            // The daemon checks both the revision and the physical folder again.
+            if picker::can_remember(&choice, home) {
+                return self.ask(Ask::Default(choice));
+            }
+            let why = if picker::binding(&choice, home).is_some() {
+                "This folder requires its connection. Choose a default in an unbound folder.".into()
+            } else if let Some(c) = picker::selected(&choice, home) {
+                if !home
+                    .choices
+                    .connection_policy
+                    .can_remember(c.source.provider())
+                {
+                    format!("Your administrator controls {} defaults.", client.name())
+                } else if picker::default_label(home, c).is_some() {
+                    format!("This connection is your {} default.", client.name())
+                } else {
+                    "Choose a folder before saving a default.".into()
+                }
+            } else {
+                "Choose a connection before saving a default.".into()
+            };
+            self.say(Tone::Dim, why, 0);
+            return Did::Done;
+        }
         if !self.pick.differs(home) {
             return Did::Done;
         }
@@ -1189,6 +1218,7 @@ impl Prompt {
             Code::Enter | Code::Tab
                 if plain
                     && matches!(self.under, Under::Models(_))
+                    && !self.pick.unselected()
                     && self.pick.choice(home).searches_openrouter()
                     && !picker::connections_only(&self.pick.choice(home), home) =>
             {
@@ -1560,7 +1590,14 @@ impl Part for Prompt {
                 enter: Hit::Start.tap(),
             };
             let enter = ends::key(cx, "Enter", "↵");
-            let keys = self.voice.keys(&now, enter, "start", taps);
+            let action = if self.pick.unselected()
+                || picker::needs_connection(&self.pick.choice(home), home)
+            {
+                "review"
+            } else {
+                "start"
+            };
+            let keys = self.voice.keys(&now, enter, action, taps);
             return ends::foot_of_voice(keys, &self.pick, home, cx);
         }
         // The name that is being typed goes away, so it is no prompt yet.
@@ -1580,7 +1617,10 @@ impl Part for Prompt {
             Some(Word::File(_)) => Enter::Start,
             None if typing => Enter::Start,
             _ if matches!(self.under, Under::Folders(..)) => Enter::Choose,
-            _ if choice.searches_openrouter() && !picker::connections_only(&choice, home) => {
+            _ if !pick.unselected()
+                && choice.searches_openrouter()
+                && !picker::connections_only(&choice, home) =>
+            {
                 Enter::Search
             }
             _ if open && blank => Enter::Choose,
@@ -1616,6 +1656,7 @@ impl Part for Prompt {
             Under::Nothing
                 if !cx.tall
                     && !matches!(enter, Enter::Search)
+                    && !pick.unselected()
                     && !picker::connections_only(&choice, home)
                     && !matches!(choice.target, Target::Connection(_)) =>
             {
@@ -1669,14 +1710,33 @@ impl Part for Prompt {
             || show_project
             || picker::selected(&pick.choice(home), home).is_some()
             || picker::has_connections(home) && matches!(self.under, Under::Models(_));
+        if keys
+            && news.is_none()
+            && !show_project
+            && lines.len() + usize::from(show_place) < usize::from(cx.rows)
+        {
+            lines.extend(picker::team_hint(&pick, home, cx));
+        }
         if !in_foot && let Some(news) = news {
             lines.extend(news);
         }
         if show_place {
-            // The headings of an open list say what the keys do, and the foot does while
-            // somebody speaks.
+            // Keep the save action with the folder when the list heading scrolls away.
+            let choice = pick.choice(home);
+            let save;
             let keys = if keys {
                 ends::of_pick(&pick, home, cx, self.voice.hears())
+            } else if matches!(self.under, Under::Models(_))
+                && let Target::Connection(client) = choice.target
+                && picker::can_remember(&choice, home)
+            {
+                let client = if cx.width < 40 {
+                    crate::tiles::brief(client)
+                } else {
+                    client.name()
+                };
+                save = format!("Ctrl+S set {client} default");
+                vec![(save.as_str(), Hit::Remember(choice))]
             } else {
                 Vec::new()
             };
@@ -1795,6 +1855,37 @@ impl Part for Prompt {
             return Did::Done;
         }
         self.started = None;
+        if let Hit::Remember(shown) = &hit {
+            return if matches!(self.under, Under::Models(_))
+                && *shown == self.pick.choice(home)
+                && picker::can_remember(shown, home)
+            {
+                self.make_default(home)
+            } else {
+                Did::Done
+            };
+        }
+        if picker::restricted(home)
+            && matches!(
+                &hit,
+                Hit::Login(_)
+                    | Hit::Raise
+                    | Hit::Ultra
+                    | Hit::MakeDefault
+                    | Hit::Pick(Word::Again(Choice {
+                        target: Target::Model(_) | Target::Mission,
+                        ..
+                    }))
+                    | Hit::Pick(
+                        Word::Client(_)
+                            | Word::Target(_)
+                            | Word::Effort(_)
+                            | Word::Command(Command::Mission | Command::Effort | Command::Default)
+                    )
+            )
+        {
+            return Did::Done;
+        }
         match &hit {
             Hit::Pick(word) => {
                 // A delayed tap names the revision it saw, even after rows move.
@@ -1837,7 +1928,10 @@ impl Part for Prompt {
             Hit::Raise => self.pick.raise(home),
             Hit::Ultra => self.pick.switch_ultra(home),
             Hit::Folders => self.open_folders(),
-            Hit::MakeDefault => return self.make_default(home),
+            Hit::MakeDefault if !matches!(self.pick.choice(home).target, Target::Connection(_)) => {
+                return self.make_default(home);
+            }
+            Hit::MakeDefault | Hit::Remember(_) => {}
             Hit::Keys => return Did::And(Then::Keys),
             Hit::OpenRouter(_)
             | Hit::Filters
@@ -1926,6 +2020,9 @@ impl Part for Prompt {
 
     fn changed(&mut self, home: &Home, cx: &Cx) {
         self.projects.refresh(&self.history, &home.choices.projects);
+        if picker::restricted(home) && matches!(self.under, Under::OpenRouter(..)) {
+            self.under = Under::Nothing;
+        }
         if let Under::OpenRouter(search, _) = &mut self.under {
             search.completed();
         }
@@ -2074,7 +2171,12 @@ impl Part for Prompt {
             }
             // A start that came after it has the newer words.
             (Some(Ask::Default(choice)), HomeReply::Done) if self.starting().is_none() => {
-                let words = format!("{} is the default.", named(&choice));
+                let words = match (choice.target, choice.connection_id()) {
+                    (Target::Connection(client), Some(id)) => {
+                        format!("{id} is your {} default.", client.name())
+                    }
+                    _ => format!("{} is the default.", named(&choice)),
+                };
                 self.say(Tone::Done, words, until);
                 self.flash = true;
             }
@@ -2480,8 +2582,8 @@ mod tests {
  Fix the flaky upload test
  Models                               arrows · Enter start · Ctrl+S default
  API or cloud · vapor connections add
- Claude       Opus 5.6   Sonnet  Fable                          cla 62% lasts
- Codex       [Astra 6.3] Sol     Terra                          coa 18% ~25h
+ Claude       Opus 5.6   Sonnet  Fable                       cla 62% to reset
+ Codex       [Astra 6.3] Sol     Terra                       coa 18% ~25h
  Antigravity  Neon  Carbon  Helium  Claude Opus  Claude Sonnet    back at 6pm
  OpenCode     Kimi K3 $  DeepSeek V4.1 Flash $  GLM 5.4 $  Mistral 5 Flash $
               Search OpenRouter $  Qwen4 35B local
@@ -2500,8 +2602,8 @@ mod tests {
  Fix the flaky upload test
  Models             arrows · ↵ start · ⌃S default
  API or cloud · vapor connections add
- Claude  Opus 5.6   Sonnet  Fable     cla 62% lasts
- Codex  [Astra 6.3] Sol     Terra     coa 18% ~25h
+ Claude  Opus 5.6  Sonnet  Fable   cla 62% to reset
+ Codex  [Astra 6.3] Sol  Terra     coa 18% ~25h
  Antgrv  Neon  Carbon  Helium           back at 6pm
          Claude Opus  Claude Sonnet
  OpnCde  Kimi K3 $  DeepSeek V4.1 Flash $
@@ -2700,8 +2802,8 @@ Claude A   1 session                    resets Mon 7pm   71%
         let want = " ♨︎ Codex · Sol · max                                           coa 18% ~25h
  Fix the flaky upload test @s
  @ Pick                                 arrows · Tab/Space apply · Esc text
-▸@sol     Codex · Sol                                           coa 18% ~25h
- @sonnet  Claude · Sonnet                                       cla 62% lasts
+▸@sol     Codex · Sol                                        coa 18% ~25h
+ @sonnet  Claude · Sonnet                                    cla 62% to reset
  Sol max · coa                                                    Enter start
 ";
         assert_eq!(t.drawn(80), want);
@@ -2711,7 +2813,7 @@ Claude A   1 session                    resets Mon 7pm   71%
     fn the_commands_look_like_the_names() {
         let mut t = Try::empty();
         t.press("/");
-        let want = " ♨︎ Claude · Opus 5.6 · max                                    cla 62% lasts
+        let want = " ♨︎ Claude · Opus 5.6 · max                                 cla 62% to reset
  /
  / Commands                                   arrows · Enter run · Esc text
 ▸/model    choose a model                                                 Tab

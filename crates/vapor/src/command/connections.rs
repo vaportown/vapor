@@ -1,23 +1,24 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: MIT
 
-//! Inspect configured destinations offline. Only a person can add or bind one.
+//! Check new starts offline. Only the person can change a connection or default.
 
 use crate::{client, shared::label};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::io::{self, IsTerminal};
 use std::path::Path;
 use vapor_proto::ProviderKind;
-use vapor_proto::connection::{Connection, Selection};
-use vapor_providers::connections::{self, Catalog, Edit};
+use vapor_proto::connection::{Bound, Connection, Selection};
+use vapor_providers::connections::{self, Catalog, Decision, Edit};
 
 mod setup;
 
 const HELP: &str = r#"Use an API key or cloud profile with Codex, Claude Code, or Antigravity.
 
-  vapor connections here         Check what this folder requires
+  vapor connections here         Check what each client would use here
   vapor connections list         See saved connections
   vapor connections add          Set one up step by step
   vapor connections show NAME    Check its client, model, and payer label
@@ -26,10 +27,25 @@ These commands work offline. Saving a connection leaves your logins alone.
 Vapor can switch subscription logins at a limit. It never switches to a
 saved connection. Connections start on your chosen model and can incur charges.
 
-Start one session in this terminal with the matching client
+Start one session with the matching client
   vapor codex --connection work
   vapor claude --connection NAME
   vapor agy --connection NAME
+  vapor codex --subscription
+
+A connection opens in this terminal. Use --subscription with any of
+the three clients to use a login once.
+Choose either --subscription or --connection NAME. A folder rule takes
+priority. If your administrator requires connections, logins are unavailable.
+
+Remember a connection for its client across folders
+  vapor connections default work
+  vapor connections forget codex
+
+After saving work for Codex, vapor codex uses it in folders without a rule.
+Your administrator's default takes priority over yours. Check the payer
+label before starting. Use codex, claude, or agy with forget to remove
+your preference. Other clients and folder rules keep their settings.
 
 Require a connection for new sessions in a folder and its subfolders
   vapor connections bind NAME [DIR]
@@ -37,7 +53,8 @@ Require a connection for new sessions in a folder and its subfolders
   vapor connections remove NAME
 
 Without DIR, use the current folder. The closest binding wins. Other clients
-and connections stop before launch. Unbind each folder before removing a name.
+and connections stop before launch. Before removing a name, forget its
+default and unbind any folders that require it.
 
 Set up without prompts
   vapor connections add work --source codex-api --model gpt-5 --payer Work \
@@ -71,6 +88,8 @@ enum Action {
     Here,
     Setup,
     Read(Option<String>),
+    Default(String),
+    Forget(ProviderKind),
     Change(Box<Edit>),
 }
 
@@ -116,6 +135,13 @@ fn parse(args: &[String]) -> Result<(Action, bool), String> {
         ["add"] if !json => Action::Setup,
         [] | ["list"] => Action::Read(None),
         ["show", id] => Action::Read(Some((*id).into())),
+        ["default", id] => Action::Default((*id).into()),
+        ["forget", name] => Action::Forget(
+            CLIENTS
+                .into_iter()
+                .find(|&client| client_key(client) == *name)
+                .ok_or("Use `vapor connections forget` with codex, claude, or agy.")?,
+        ),
         ["remove", id] => Action::Change(Box::new(Edit::Remove((*id).into()))),
         ["bind", id, dir @ ..] if dir.len() <= 1 => Action::Change(Box::new(Edit::Bind {
             id: (*id).into(),
@@ -137,7 +163,61 @@ struct Entry<'a> {
     client: ProviderKind,
     switching: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
+    default: Option<Route>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     projects: Option<Vec<&'a Path>>,
+}
+
+const CLIENTS: [ProviderKind; 3] = [
+    ProviderKind::Codex,
+    ProviderKind::Claude,
+    ProviderKind::Antigravity,
+];
+
+fn client_key(client: ProviderKind) -> &'static str {
+    match client {
+        ProviderKind::Antigravity => "agy",
+        _ => client.as_str(),
+    }
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Route {
+    Folder,
+    AdminDefault,
+    PersonalDefault,
+    Login,
+    Choose,
+    Unavailable,
+    Stale,
+    Blocked,
+}
+
+impl Entry<'_> {
+    fn new(catalog: &Catalog, bound: &Bound) -> Self {
+        let selection = bound.selection();
+        let client = selection.source.provider();
+        let default = catalog
+            .policy
+            .defaults
+            .get(&client)
+            .filter(|d| d.matches(&selection))
+            .map(|d| {
+                if d.admin {
+                    Route::AdminDefault
+                } else {
+                    Route::PersonalDefault
+                }
+            });
+        Self {
+            selection,
+            client,
+            switching: "pinned",
+            default,
+            projects: None,
+        }
+    }
 }
 
 fn client_name(client: ProviderKind) -> &'static str {
@@ -156,22 +236,139 @@ fn launch(client: ProviderKind) -> &'static str {
     }
 }
 
+#[derive(Serialize)]
+struct Start {
+    route: Route,
+    connection: Option<Entry<'static>>,
+    command: Option<&'static str>,
+}
+
+// A null top-level connection means there is no folder binding. A client can
+// nevertheless require an explicit choice, use a default, or be unavailable.
+fn starts(
+    catalog: &Catalog,
+    cwd: &Path,
+    required: Option<&Bound>,
+) -> Result<BTreeMap<&'static str, Start>, String> {
+    let mut clients = BTreeMap::new();
+    for client in CLIENTS {
+        let (route, connection) = match required {
+            Some(bound) if bound.connection.source.provider() == client => {
+                (Route::Folder, Some(Entry::new(catalog, bound)))
+            }
+            Some(_) => (Route::Blocked, None),
+            None => match catalog.decide(cwd, client, None)? {
+                Decision::Default(bound) => {
+                    let entry = Entry::new(catalog, bound);
+                    let route = entry
+                        .default
+                        .ok_or("The default changed. Run `vapor connections here` again.")?;
+                    (route, Some(entry))
+                }
+                Decision::Login => (Route::Login, None),
+                Decision::Choose => (Route::Choose, None),
+                Decision::Unavailable => (Route::Unavailable, None),
+                Decision::Stale => (Route::Stale, None),
+                Decision::Folder(_) | Decision::Explicit(_) => {
+                    return Err("The folder changed. Run `vapor connections here` again.".into());
+                }
+            },
+        };
+        let command =
+            (connection.is_some() || matches!(route, Route::Login)).then(|| launch(client));
+        clients.insert(
+            client_key(client),
+            Start {
+                route,
+                connection,
+                command,
+            },
+        );
+    }
+    Ok(clients)
+}
+
+fn policy_note(catalog: &Catalog) -> String {
+    if catalog.policy.connections_only {
+        "Your administrator requires connections. Subscriptions are unavailable.\n".into()
+    } else if catalog.policy.managed {
+        "Your administrator manages these connections.\n".into()
+    } else {
+        String::new()
+    }
+}
+
+fn stale_message(client: ProviderKind) -> String {
+    format!(
+        "Your {} default changed or is unavailable. Review the list or run `vapor connections forget {}`.",
+        client_name(client),
+        client_key(client)
+    )
+}
+
 // Use the same physical folder lookup as launch. Never infer a subscription
 // or a running session's payer from an unbound folder.
 fn here(catalog: &Catalog, cwd: &Path, json: bool, person: bool) -> Result<String, String> {
     let binding = connections::project_binding(&catalog.projects, cwd)?;
-    let mut output = String::new();
-    if catalog.managed {
-        output.push_str("Your administrator manages these connections.\n");
-    }
+    let mut output = policy_note(catalog);
     let Some((folder, id)) = binding else {
+        let clients = starts(catalog, cwd, None)?;
         if json {
-            return Ok(json!({"managed":catalog.managed, "connection":null, "command":null, "inherited":false}).to_string());
+            return Ok(json!({
+                "managed": catalog.policy.managed, "connections_only": catalog.policy.connections_only,
+                "connection": null, "command": null, "inherited": false, "clients": clients,
+            })
+            .to_string());
         }
-        output.push_str("This folder has no required connection.\nUse your usual login or choose a connection for one session.");
+        output.push_str(if catalog.policy.connections_only {
+            "No folder rule applies here."
+        } else {
+            "This folder has no required connection."
+        });
+        if catalog.policy.connections_only || !catalog.policy.defaults.is_empty() {
+            for client in CLIENTS {
+                let start = &clients[client_key(client)];
+                let _ = write!(output, "\n  {}  ", launch(client));
+                match &start.connection {
+                    Some(entry) => {
+                        let by = if matches!(start.route, Route::AdminDefault) {
+                            "Team default"
+                        } else {
+                            "Your default"
+                        };
+                        let selected = &entry.selection;
+                        let _ = write!(
+                            output,
+                            "{} · {} · Payer label {} · {by}",
+                            selected.id, selected.model, selected.payer
+                        );
+                    }
+                    None => match start.route {
+                        Route::Login => output.push_str("Subscription login, if available"),
+                        Route::Choose => {
+                            output.push_str("Choose a connection with --connection NAME")
+                        }
+                        Route::Unavailable => {
+                            output.push_str("No approved connection. Ask your administrator.")
+                        }
+                        Route::Stale => output.push_str(&stale_message(client)),
+                        _ => {
+                            return Err(
+                                "The folder changed. Run `vapor connections here` again.".into()
+                            );
+                        }
+                    },
+                }
+            }
+            if !catalog.policy.connections_only {
+                output.push_str("\nFor one session, use --subscription or --connection NAME.");
+            }
+        } else {
+            output.push_str("\nUse your usual login or choose a connection for one session.");
+        }
         if !catalog.connections.is_empty() {
             output.push_str("\nRun `vapor connections list` to see your choices.");
-        } else if !catalog.managed && person {
+        } else if !catalog.policy.managed && person {
             output.push_str("\nRun `vapor connections add` to set one up.");
         }
         return Ok(output);
@@ -186,13 +383,13 @@ fn here(catalog: &Catalog, cwd: &Path, json: bool, person: bool) -> Result<Strin
     let command = launch(client);
     let inherited = folder != cwd;
     if json {
-        let entry = Entry {
-            selection: bound.selection(),
-            client,
-            switching: "pinned",
-            projects: None,
-        };
-        return Ok(json!({"managed":catalog.managed, "connection":entry, "command":command, "inherited":inherited}).to_string());
+        let clients = starts(catalog, cwd, Some(bound))?;
+        return Ok(json!({
+            "managed": catalog.policy.managed, "connections_only": catalog.policy.connections_only,
+            "connection": Entry::new(catalog, bound), "command": command,
+            "inherited": inherited, "clients": clients,
+        })
+        .to_string());
     }
     let _ = writeln!(
         output,
@@ -217,7 +414,7 @@ fn here(catalog: &Catalog, cwd: &Path, json: bool, person: bool) -> Result<Strin
         output,
         "Start here with `{command}`. Other clients and connections are blocked."
     );
-    if !catalog.managed && person {
+    if !catalog.policy.managed && person {
         output.push_str(if inherited {
             "\nTo remove the requirement, run `vapor connections unbind` in the parent folder shown above."
         } else {
@@ -234,19 +431,13 @@ fn preview(
     person: bool,
 ) -> Result<String, String> {
     let mut entries = Vec::new();
-    let mut output = String::new();
-    if catalog.managed {
-        output.push_str("Your administrator manages these connections.\n");
-    }
+    let mut output = policy_note(catalog);
     for bound in &catalog.connections {
         let connection = &bound.connection;
         if id.is_some_and(|wanted| wanted != connection.id) {
             continue;
         }
         let entry = Entry {
-            selection: bound.selection(),
-            client: connection.source.provider(),
-            switching: "pinned",
             projects: person.then(|| {
                 catalog
                     .projects
@@ -254,6 +445,7 @@ fn preview(
                     .filter_map(|(path, id)| (id == &connection.id).then_some(path.as_path()))
                     .collect()
             }),
+            ..Entry::new(catalog, bound)
         };
         if !json {
             let client = client_name(entry.client);
@@ -266,6 +458,20 @@ fn preview(
                 connection.model,
                 connection.payer
             );
+            if let Some(default) = entry.default {
+                if matches!(default, Route::AdminDefault) {
+                    let _ = writeln!(
+                        output,
+                        "  Your administrator chose this as the {client} default."
+                    );
+                } else {
+                    let _ = writeln!(
+                        output,
+                        "  Your {client} default. To undo, run `vapor connections forget {}`.",
+                        client_key(entry.client)
+                    );
+                }
+            }
             if id.is_some() {
                 if person {
                     for (title, value) in [
@@ -293,6 +499,13 @@ fn preview(
                     launch(entry.client),
                     connection.id
                 );
+                if person && entry.default.is_none() && catalog.policy.can_remember(entry.client) {
+                    let _ = writeln!(
+                        output,
+                        "  To remember it for {client}, run `vapor connections default {}`.",
+                        connection.id
+                    );
+                }
             }
             for path in entry.projects.iter().flatten() {
                 let _ = writeln!(output, "  Folder     {}", label(&path.to_string_lossy()));
@@ -305,16 +518,33 @@ fn preview(
             "Unknown connection. Run `vapor connections list` to see the available names.".into(),
         );
     }
+    let stale: Vec<_> = CLIENTS
+        .into_iter()
+        .filter(|client| {
+            catalog.policy.defaults.get(client).is_some_and(|d| d.stale)
+                && (id.is_none() || entries.first().is_some_and(|entry| entry.client == *client))
+        })
+        .collect();
     if json {
+        let stale: Vec<_> = stale.into_iter().map(client_key).collect();
         return Ok(if id.is_some() {
-            json!({"managed": catalog.managed, "connection": entries[0]})
+            json!({
+                "managed": catalog.policy.managed, "connections_only": catalog.policy.connections_only,
+                "connection": entries[0], "stale_defaults": stale,
+            })
         } else {
-            json!({"managed": catalog.managed, "connections": entries})
+            json!({
+                "managed": catalog.policy.managed, "connections_only": catalog.policy.connections_only,
+                "connections": entries, "stale_defaults": stale,
+            })
         }
         .to_string());
     }
+    for client in stale {
+        let _ = writeln!(output, "{}", stale_message(client));
+    }
     if entries.is_empty() {
-        output.push_str(if catalog.managed {
+        output.push_str(if catalog.policy.managed {
             "No connections available. Ask your administrator to add one."
         } else if person {
             "No connections configured. Run `vapor connections add` to set one up."
@@ -336,9 +566,49 @@ fn execute(home: &Path, action: Action, json: bool, person: bool) -> Result<Stri
             json,
             person,
         ),
-        Action::Change(_) | Action::Setup if !person => Err(PERSON.into()),
+        Action::Change(_) | Action::Setup | Action::Default(_) | Action::Forget(_) if !person => {
+            Err(PERSON.into())
+        }
+        Action::Default(id) => {
+            let catalog = connections::read(home)?;
+            let selected = catalog
+                .connections
+                .iter()
+                .find(|b| b.connection.id == id)
+                .ok_or(
+                    "Unknown connection. Run `vapor connections list` to see the available names.",
+                )?
+                .selection();
+            connections::set_default(home, &selected)?;
+            let client = selected.source.provider();
+            if json {
+                return Ok(json!({
+                    "changed": true, "client": client_key(client), "selection": selected, "scope": "personal",
+                }).to_string());
+            }
+            Ok(format!(
+                "Your {} default is {id}. Model {}. Payer label {}.\n`{}` uses it for new sessions in folders without a required connection.\nTo undo, run `vapor connections forget {}`.",
+                client_name(client),
+                selected.model,
+                selected.payer,
+                launch(client),
+                client_key(client)
+            ))
+        }
+        Action::Forget(client) => {
+            connections::forget_default(home, client)?;
+            if json {
+                return Ok(json!({
+                    "changed": true, "client": client_key(client), "selection": null, "scope": "personal",
+                }).to_string());
+            }
+            Ok(format!(
+                "Forgot your {} default. Connections and folder rules are unchanged.\nRun `vapor connections here` to check what starts next.",
+                client_name(client)
+            ))
+        }
         Action::Setup => {
-            if connections::read(home)?.managed {
+            if connections::read(home)?.policy.managed {
                 return Err("Your administrator manages connections. Run `vapor connections list` to see your choices.".into());
             }
             if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
@@ -372,7 +642,8 @@ fn execute(home: &Path, action: Action, json: bool, person: bool) -> Result<Stri
                 let command = launch(selection.source.provider());
                 let next = if adding {
                     format!(
-                        "For one session, run `{command} --connection {id}`. Folder settings are unchanged."
+                        "For one session, run `{command} --connection {id}`. Folder settings are unchanged.\nTo remember it for {}, run `vapor connections default {id}`.",
+                        client_name(selection.source.provider())
                     )
                 } else {
                     format!(

@@ -6,7 +6,7 @@
 //!
 //! ```text
 //! Cld ~10p · Cdx ~Thu · Agy 96%
-//! alex@example.com · Claude Max 20x · 4 live · resets Mon 11pm
+//! alex@example.com · Claude Max 20x · 4 sessions · resets Mon 11pm
 //! ```
 //!
 //! The heading has one rule for all clients. One that runs out before its reset says when. One
@@ -14,7 +14,7 @@
 //! it. Its numbers are those of the forecast, where 100% is a full week on every login that can
 //! take work.
 
-use super::{back, rows};
+use super::rows;
 use crate::fit::{self, Token};
 use crate::forecast::{self, about, clock, when};
 use crate::tiles;
@@ -52,7 +52,7 @@ impl Says {
     }
 
     fn of(client: &ClientUse, usage: &Usage, cx: &Cx) -> Self {
-        let tone = client.left.map_or(Tone::Text, Tone::Remaining);
+        let tone = Tone::Text;
         let word = |tone, word: &str| Self::new(tone, [(0, word.to_owned(), 0)]);
         match client.outlook {
             Outlook::Depleted { at, .. } if at > cx.now => {
@@ -164,7 +164,7 @@ pub(super) fn clients(usage: &Usage, cx: &Cx) -> Vec<Token> {
         let name = if cx.pictures {
             tiles::client_mark(client.client)
         } else {
-            Token::new(Tone::Dim, name(11))
+            Token::new(Tone::Quiet, name(11))
                 .or(SIX, name(6))
                 .or(THREE, name(3))
         };
@@ -191,32 +191,34 @@ pub(super) fn plan(login: &Login) -> String {
 /// What the row of these logins had to shorten. That is one login, or several empty ones that
 /// share a row.
 pub(super) fn foot(logins: &[Login], cx: &Cx) -> Vec<Token> {
-    let resets = |login: &Login| back(login).filter(|at| *at > cx.now);
+    let resets = |login: &Login| rows::reset(login).filter(|at| *at > cx.now);
     if let [login] = logins {
-        let live = match login.sessions {
-            0 => String::new(),
-            live => format!("{live} live"),
-        };
         let resets = resets(login).map(|at| clock(at, cx.now, cx.utc_offset));
         let resets = resets.map_or_else(String::new, |at| format!("resets {at}"));
-        // Without these, a login seems to last longer than its speed allows.
-        let speeds = rows::speeds(login, cx.now).map_or_else(Token::none, |[soon, later]| {
-            Token::new(Tone::Dim, format!("{soon} for 5h, then {later}"))
-                .or(20, format!("later {later}"))
-                .or(35, "")
+        let reset_rank = if login.state == LoginState::Empty {
+            45
+        } else {
+            15
+        };
+        let rate = rows::speed(login, cx.now).map_or_else(Token::none, |recent| {
+            let history = format!("{recent} over 3h");
+            // A forecast can slow down or speed up after the first five hours.
+            let later = forecast::later(login).map(super::rate);
+            match later.filter(|later| *later != recent) {
+                Some(later) => Token::new(Tone::Quiet, format!("{history}, then {later} after 5h"))
+                    .or(10, history),
+                None => Token::new(Tone::Quiet, history),
+            }
         });
         return vec![
             address(login, Tone::Text),
-            // It gives way to the words after it, and is whole again when they are gone.
-            Token::new(Tone::Dim, plan(login))
-                .or(30, login.client.name())
-                .or(35, plan(login))
-                .or(40, login.client.name())
-                .or(45, ""),
-            Token::new(Tone::Dim, why(login, cx)).or(35, ""),
-            speeds,
-            Token::new(Tone::Dim, live).or(25, ""),
-            Token::new(Tone::Dim, resets).or(15, ""),
+            Token::new(Tone::Quiet, plan(login))
+                .or(20, login.client.name())
+                .or(30, ""),
+            Token::new(Tone::Text, why(login, cx)).or(40, ""),
+            Token::of(rows::session_label(login)).or(50, ""),
+            rate.or(35, ""),
+            Token::new(rows::reset_tone(login), resets).or(reset_rank, ""),
         ];
     }
     several(logins.iter(), |login| {
@@ -227,7 +229,7 @@ pub(super) fn foot(logins: &[Login], cx: &Cx) -> Vec<Token> {
         [
             Token::none(),
             address(login, Tone::Text),
-            Token::new(Tone::Dim, long).or(10, short),
+            Token::new(Tone::Text, long).or(10, short),
         ]
     })
 }
@@ -288,10 +290,7 @@ fn why(login: &Login, cx: &Cx) -> String {
         LoginState::Parked => "one sign-in at a time".into(),
         LoginState::Kept => "kept for missions".into(),
         LoginState::Empty => match super::short_limit(login) {
-            Some(five) => match five.resets {
-                Some(at) => format!("at its 5-hour limit {}", until(at)),
-                None => "at its 5-hour limit".into(),
-            },
+            Some(_) => "at its 5-hour limit".into(),
             None if super::unread_limit(login) => "at a limit".into(),
             None => String::new(),
         },
@@ -301,6 +300,6 @@ fn why(login: &Login, cx: &Cx) -> String {
 
 /// The first row of an open login, and of its preview: who it is, and its plan.
 pub(super) fn who(login: &Login, width: u16) -> Line {
-    let plan = Token::new(Tone::Dim, plan(login)).or(20, "");
+    let plan = Token::new(Tone::Quiet, plan(login)).or(20, "");
     fit::line(vec![address(login, Tone::Title)], vec![plan], width)
 }

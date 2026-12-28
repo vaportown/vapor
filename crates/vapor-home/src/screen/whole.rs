@@ -4031,3 +4031,166 @@ fn offline_setup_is_visible_before_rex_is_installed() {
         assert!(!shown.contains("each session"), "{shown}");
     }
 }
+
+// [prompt.choice] [screen.widths] [settings.first-run] [usage.actions]
+#[test]
+fn strict_access_hides_subscription_setup_even_when_a_snapshot_contains_old_logins() {
+    for cols in [40, 60, 80, 120] {
+        for state in ["empty", "invalid", "approved"] {
+            let mut home = sample::defaults();
+            let policy = &mut home.choices.connection_policy;
+            policy.managed = true;
+            policy.managed_preferences = true;
+            policy.connections_only = state != "invalid";
+            if state == "approved" {
+                home.choices.connections = sample::connections().choices.connections;
+            }
+            home.choices.connections_invalid = state == "invalid";
+            let mut screen = opened(home, false, cols, 24);
+            let verify = |shown: &str| {
+                for words in [
+                    "Add a login",
+                    "Sign in",
+                    "subscription login",
+                    "Switch logins",
+                    "Settings",
+                    "Opus",
+                    "Fable",
+                    "OpenRouter",
+                    "Mission",
+                    "effort",
+                    "Review setup",
+                ] {
+                    assert!(
+                        !shown.contains(words),
+                        "{cols} {state} leaked {words}\n{shown}"
+                    );
+                }
+            };
+            verify(&text(&mut screen));
+            press(&mut screen, Code::F4, 1_000);
+            verify(&text(&mut screen));
+            press(&mut screen, Code::Char('?'), 2_000);
+            verify(&text(&mut screen));
+            press(&mut screen, Code::Esc, 3_000);
+            press(&mut screen, Code::Tab, 4_000);
+            let list = text(&mut screen);
+            verify(&list);
+            if state == "approved" {
+                assert!(
+                    list.contains("payments") && list.contains("Payer"),
+                    "{list}"
+                );
+            } else {
+                assert!(
+                    list.contains("administrator") && list.contains("vapor connections here"),
+                    "{list}"
+                );
+                assert!(
+                    !list.contains("↑↓ pick") && !list.contains("start"),
+                    "{list}"
+                );
+            }
+        }
+    }
+}
+
+// [prompt.choice] [screen.widths] [screen.guard]
+#[test]
+fn remembering_a_connection_stays_in_view_when_the_list_scrolls_and_waits_for_a_moved_row() {
+    for cols in [40, 60, 80, 120] {
+        let mut home = sample::connections();
+        home.choices.connection_policy.managed = true;
+        home.choices.connection_policy.managed_preferences = true;
+        home.choices.connection_policy.connections_only = true;
+        let mut screen = opened(home.clone(), false, cols, 12);
+        screen.input(Input::Paste("Check the build".into()), 1_000);
+        press(&mut screen, Code::Tab, 1_500);
+        for n in 1..=4 {
+            press(&mut screen, Code::Down, 1_500 + 500 * n);
+        }
+        let shown = text(&mut screen);
+        for words in [
+            "search", "Research", "Ctrl+S", "default", "start", "keep", "Esc",
+        ] {
+            assert!(shown.contains(words), "{cols} missing {words}\n{shown}");
+        }
+        home.choices.connections.reverse();
+        home.version += 1;
+        screen.daemon(all(home), 4_000);
+        screen.frame();
+        let save = Key {
+            ctrl: true,
+            ..Key::plain(Code::Char('s'))
+        };
+        screen.input(Input::Key(save), 4_050);
+        assert!(
+            !screen
+                .effects()
+                .iter()
+                .any(|e| matches!(e, Effect::Ask(_, HomeRequest::SetDefault { .. })))
+        );
+        screen.input(Input::Key(save), 4_500);
+        let actions = screen.effects();
+        assert!(actions.iter().any(|e| matches!(e, Effect::Ask(_, HomeRequest::SetDefault { choice }) if choice.connection_id() == Some("search") && choice.folder.as_deref() == Some("/src/api"))), "{cols} {actions:?}");
+        assert!(
+            !actions
+                .iter()
+                .any(|e| matches!(e, Effect::Ask(_, HomeRequest::Start { .. })))
+        );
+        assert_eq!(draft(&screen), "Check the build");
+    }
+}
+
+// [prompt.choice] [prompt.default] [screen.widths]
+#[test]
+fn a_short_team_picker_shows_defaults_before_anybody_chooses_a_client() {
+    for cols in [40, 60, 80, 120] {
+        let mut home = sample::connections();
+        let policy = &mut home.choices.connection_policy;
+        policy.managed = true;
+        policy.managed_preferences = true;
+        policy.connections_only = true;
+        for i in [1, 2] {
+            let c = &home.choices.connections[i];
+            policy.defaults.insert(
+                c.source.provider(),
+                vapor_proto::connection::ConnectionDefault {
+                    id: c.id.clone(),
+                    revision: c.revision.clone(),
+                    admin: i == 1,
+                    stale: false,
+                },
+            );
+        }
+        let mut screen = opened(home, false, cols, 12);
+        let first = text(&mut screen);
+        for words in ["defaults", "Codex", "Claude"] {
+            assert!(first.contains(words), "{cols} missing {words}\n{first}");
+        }
+        assert!(!first.contains("Pinned"), "{first}");
+        screen.input(Input::Paste("Check the build".into()), 1_000);
+        for ms in [1_500, 2_000] {
+            let effects = press(&mut screen, Code::Enter, ms);
+            assert!(
+                !effects
+                    .iter()
+                    .any(|e| matches!(e, Effect::Ask(_, HomeRequest::Start { .. })))
+            );
+        }
+        let shown = text(&mut screen);
+        for words in ["Codex", "Team default", "tools", "Payer", "fallback"] {
+            assert!(shown.contains(words), "{cols} missing {words}\n{shown}");
+        }
+        assert!(!shown.contains("Pinned"), "{shown}");
+        press(&mut screen, Code::Down, 2_500);
+        let picked = text(&mut screen);
+        assert!(
+            picked.lines().next().unwrap().contains("tools") && picked.contains("Pinned"),
+            "{picked}"
+        );
+        press(&mut screen, Code::Esc, 3_000);
+        assert_eq!(draft(&screen), "Check the build");
+        assert!(!text(&mut screen).contains("Pinned"));
+    }
+}

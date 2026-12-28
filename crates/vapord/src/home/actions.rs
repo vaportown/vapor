@@ -439,10 +439,14 @@ async fn begin_from(
         };
         let id = session_id(key);
         if let Some(known) = state.get_task(&id)
-            && known.uses_connection()
             && launch_request.settled(&known)?
         {
             return Ok(id);
+        }
+        // Check before asking a previous shell to leave its pane. The policy
+        // can change while waiting for the session lock, so check again below.
+        if matches!(launch_request, Launch::Model(_)) {
+            connections::ordinary(&state, folder).await?;
         }
         let old = leaves(&state, &id).await;
         // A slow --version must leave other sessions free. Its answer matters only
@@ -479,7 +483,7 @@ async fn begin_from(
             Launch::Model(new) => {
                 let (family, login) = (new.family, new.login.clone());
                 let mut task = record(&state, id, new)?;
-                connections::ordinary(&state, &task.cwd).await?;
+                connections::before_launch(&state, &task).await?;
                 if let Some((default, shown)) = &stands_in {
                     let login = models::stands_in(&state, default, shown)?;
                     if shown.target != Target::Model(family) {
@@ -857,12 +861,16 @@ async fn launch(
             .or(legacy.then_some(pane.key.as_str()))
             .map(|key| (mission, key.to_owned()))
     });
-    let opened = if let Some((mission, opening)) = opening {
-        state
-            .open_worker_pane(mission, &task.id, &opening, pane)
-            .await
-    } else {
-        rex_link::open(state, pane).await
+    let opened = match connections::before_launch(state, task).await {
+        Err(no) => Err(no),
+        Ok(()) => match opening {
+            Some((mission, opening)) => {
+                state
+                    .open_worker_pane(mission, &task.id, &opening, pane)
+                    .await
+            }
+            None => rex_link::open(state, pane).await,
+        },
     };
     let change = |task: &mut TaskRecord| match &opened {
         // The wrapper may have told Vapor first.
@@ -872,7 +880,11 @@ async fn launch(
         }
         Err(no) if task.session_id.is_none() => {
             task.state = TaskState::Failed;
-            task.headline = "Rex didn't open a pane.".into();
+            task.headline = if no.0 == Refusal::Changed {
+                no.1.clone()
+            } else {
+                "Rex didn't open a pane.".into()
+            };
             if lost::refused(task, &no.1) {
                 // The same key may be tried again because Rex definitely opened nothing.
                 task.facets.remove(OPENING);
@@ -1373,6 +1385,7 @@ async fn adopt(state: &DaemonState, conversation: &str) -> Result<Option<String>
     if let Some(task) = holder(state, conversation) {
         return Ok(Some(task.id));
     }
+    connections::logins(state)?;
     rex_link::ready(state).await?;
     let logins = logins_here(state).await;
     let (home, id) = (state.effective_home_dir(), conversation.to_owned());
