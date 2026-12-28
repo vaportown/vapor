@@ -8,7 +8,7 @@
 //! record of the failure, never the screen, and decides whether typing [`CONTINUE_PROMPT`]
 //! is the right answer.
 //!
-//! Only failures that asking again can get past count as [`FailureKind::Transient`]: a lost
+//! Only failures that asking again can get past count as [`FailureKind::is_transient`]: a lost
 //! or timed-out connection, a failing or overloaded server, a server that held requests back
 //! for a moment, a computer that slept. Usage limits, account holds, and expired sign-ins go to the
 //! wrapper to find another login. Only [`session_failure`] also reports unfamiliar
@@ -65,6 +65,8 @@ const MOST_FAILURES: u32 = 12;
 pub enum FailureKind {
     /// Asking again can get past it.
     Transient,
+    /// A failed workspace lookup needs a fresh connection before retrying.
+    CodexRouting,
     /// The account is out of usage. Asking again before it renews only fails again.
     UsageLimit,
     /// This login cannot continue until the person signs in again.
@@ -79,6 +81,10 @@ pub enum FailureKind {
 }
 
 impl FailureKind {
+    pub fn is_transient(self) -> bool {
+        matches!(self, Self::Transient | Self::CodexRouting)
+    }
+
     /// Whether the wrapper can carry on with this turn in another client.
     pub fn can_move(self) -> bool {
         matches!(self, Self::UsageLimit | Self::ConversationRefused) || self.login_blocked()
@@ -632,6 +638,17 @@ fn codex_transient(error: &Value) -> bool {
     }
 }
 
+// Codex reports this as "other". Only its own unanswered completion can
+// request a network check. A stream warning or a quoted message cannot.
+fn codex_routing_failed(event: &Value) -> bool {
+    matches!(
+        event["type"].as_str(),
+        Some("task_complete" | "turn_complete")
+    ) && event.get("last_agent_message") == Some(&Value::Null)
+        && event["error"]["codex_error_info"] == "other"
+        && codex_words(&event["error"]) == "workspace routing discovery failed"
+}
+
 fn codex_usage_limit(error: &Value) -> bool {
     match &error["codex_error_info"] {
         Value::String(kind) => matches!(
@@ -896,7 +913,7 @@ pub(crate) fn codex_failure_candidate(tail: &str) -> bool {
 
 /// A background command can exit after Codex has closed its turn. Ignore
 /// only a contiguous suffix of those exits directly after a structured
-/// refusal on that turn. Every command must predate the refusal. Keep the
+/// refusal or failed lookup on that turn. Every command must predate it. Keep the
 /// records for activity, replay, and completion checks everywhere else.
 fn before_late_codex_exits(tail: &str) -> Option<&str> {
     let mut turn = None::<String>;
@@ -929,7 +946,7 @@ fn before_late_codex_exits(tail: &str) -> Option<&str> {
                 && latest_start < at
                 && at < earliest_completed
                 && event.get("last_agent_message") == Some(&Value::Null)
-                && codex_refusal(&event["error"]).is_some())
+                && (codex_refusal(&event["error"]).is_some() || codex_routing_failed(event)))
             .then_some(prefix);
         }
         let item = &event["item"];
@@ -1025,6 +1042,11 @@ fn scan_codex_failure(rollout_tail: &str, look_past_echoes: bool) -> Option<Turn
                     return None;
                 }
                 refusal
+            } else if !loose_error && codex_routing_failed(event) {
+                (
+                    FailureKind::CodexRouting,
+                    "Codex workspace routing failed".to_owned(),
+                )
             } else if codex_transient(error) {
                 (FailureKind::Transient, codex_transient_summary(error))
             } else if !loose_error {
@@ -1039,6 +1061,7 @@ fn scan_codex_failure(rollout_tail: &str, look_past_echoes: bool) -> Option<Turn
             let cause: &[u8] = match kind {
                 FailureKind::AccountHeld => summary.as_bytes(),
                 FailureKind::SignInExpired => b"auth",
+                FailureKind::CodexRouting => line.as_bytes(),
                 _ => &[],
             };
             let failure = TurnFailure {
@@ -1048,7 +1071,7 @@ fn scan_codex_failure(rollout_tail: &str, look_past_echoes: bool) -> Option<Turn
                 summary,
                 recent: 1,
             };
-            if kind != FailureKind::Transient {
+            if !kind.is_transient() {
                 return Some(failure);
             }
             latest = Some(failure);
@@ -1058,7 +1081,7 @@ fn scan_codex_failure(rollout_tail: &str, look_past_echoes: bool) -> Option<Turn
             if latest.at_ms.saturating_sub(at_ms) >= WINDOW_MS {
                 break;
             }
-            if codex_transient(error) {
+            if codex_transient(error) || codex_routing_failed(event) {
                 latest.recent = latest.recent.saturating_add(1);
             }
         }
@@ -1140,7 +1163,7 @@ pub fn codex_limit_still_current(tail: &str, seen_ms: u64, recap_ms: Option<u64>
             }
             (Some("event_msg"), Some("task_complete" | "turn_complete")) => {
                 if !item["error"].is_null() {
-                    if status.disputed_completion {
+                    if status.disputed_completion || codex_routing_failed(item) {
                         return false;
                     }
                     if codex_usage_limit(&item["error"]) {
@@ -1208,8 +1231,7 @@ pub fn antigravity_limit_still_current(tail: &str, seen_ms: u64) -> bool {
 #[must_use]
 pub fn codex_interrupted_recap(tail: &str, prompt: &str, started_ms: u64) -> bool {
     if !crate::stage::is_recap_prompt(prompt)
-        || !codex_turn_failure(tail)
-            .is_some_and(|f| f.kind != FailureKind::Transient && f.at_ms > started_ms)
+        || !codex_turn_failure(tail).is_some_and(|f| !f.kind.is_transient() && f.at_ms > started_ms)
         || crate::codex::turn_status(tail).waiting()
     {
         return false;
@@ -1839,6 +1861,8 @@ impl Default for ContinuationPolicy {
 pub enum ContinuationDecision {
     /// Too soon. Ask again at this time, epoch milliseconds.
     WaitUntil(u64),
+    /// Check the subscription host, then verify the same failure again.
+    CheckNetwork,
     /// Type [`CONTINUE_PROMPT`] now.
     Continue,
     /// Do not type anything for this failure. The reason is for logs and UI.
@@ -1891,7 +1915,7 @@ impl ContinuationPolicy {
             FailureKind::ConversationRefused => return LeaveToPerson(CODEX_CONVERSATION_REFUSED),
             FailureKind::SignInExpired => return LeaveToPerson(SIGN_IN_EXPIRED),
             FailureKind::UsageLimit => return LeaveToPerson(USAGE_LIMIT),
-            FailureKind::Transient => {}
+            FailureKind::Transient | FailureKind::CodexRouting => {}
         }
         if at_ms == 0 {
             return LeaveToPerson(NO_TIMESTAMP);
@@ -1926,10 +1950,12 @@ impl ContinuationPolicy {
             .saturating_mul(1 << doublings)
             .min(self.longest_wait_ms);
         let due = at_ms.saturating_add(wait);
-        if now_ms >= due {
-            Continue
-        } else {
+        if now_ms < due {
             WaitUntil(due)
+        } else if failure.kind == FailureKind::CodexRouting {
+            ContinuationDecision::CheckNetwork
+        } else {
+            Continue
         }
     }
 }

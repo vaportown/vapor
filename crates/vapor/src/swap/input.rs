@@ -31,6 +31,9 @@ struct InputCounts {
     flushed: [u64; 3],
     /// When the last of them came, in milliseconds since the router started, or zero.
     last_ms: [u64; 3],
+    // Compare keys with the client's wall-clock transcript timestamps.
+    // Elapsed time since a key can exclude a laptop's time asleep.
+    last_key_ms: Option<u64>,
     joiner: InputJoiner,
     /// When the sequence came whose rest is missing.
     split_at: Option<Instant>,
@@ -126,7 +129,9 @@ impl InputProgress {
     /// As if the last key had come long ago.
     #[cfg(test)]
     pub(super) fn typed_long_ago(&self) {
-        self.counts().last_ms = [0; 3];
+        let mut counts = self.counts();
+        counts.last_ms = [0; 3];
+        counts.last_key_ms = None;
     }
 
     /// The rest of the sequence that came at `split` never arrived.
@@ -503,6 +508,10 @@ impl InputRouter {
     }
 
     pub(super) fn forward_observed(&self, input: HostInput) {
+        self.forward_at(input, unix_ms(SystemTime::now()));
+    }
+
+    fn forward_at(&self, input: HostInput, wall_ms: u64) {
         let mut submitted = false;
         if let Ok(mut keys) = self.keys.lock() {
             let at_limit = self.at_limit.load(Ordering::Relaxed);
@@ -516,7 +525,13 @@ impl InputRouter {
                 .fetch_add(read.clear_resets, Ordering::Relaxed);
         }
         let now = self.now_ms().max(1);
-        self.input.counts().last_ms[..=input.kind as usize].fill(now);
+        {
+            let mut counts = self.input.counts();
+            counts.last_ms[..=input.kind as usize].fill(now);
+            if input.kind == TerminalInput::Keys {
+                counts.last_key_ms = Some(wall_ms);
+            }
+        }
         let Ok(target) = self.target.lock().map(|t| Arc::clone(&t)) else {
             return;
         };
@@ -581,6 +596,10 @@ impl InputRouter {
         self.typing().since_last()
     }
 
+    pub(super) fn last_typed_ms(&self) -> Option<u64> {
+        self.input.counts().last_key_ms
+    }
+
     fn now_ms(&self) -> u64 {
         u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
@@ -604,6 +623,23 @@ mod tests {
 
     fn router() -> InputRouter {
         InputRouter::new(Arc::new(Mutex::new(Box::new(io::sink()))))
+    }
+
+    // [sessions.by-hand] The wall clock can advance during sleep while
+    // the elapsed time used for quiet intervals barely changes.
+    #[test]
+    fn a_key_keeps_its_transcript_time_across_sleep_and_focus_reports() {
+        let router = router();
+        assert_eq!(router.last_typed_ms(), None);
+        let key = 1000;
+        router.forward_at(router.input.observe(b"build\r"), key);
+        let next_morning = key + 8 * 3_600_000;
+        for look in LOOKS {
+            router.forward_at(router.input.observe(look), next_morning);
+        }
+        assert_eq!(router.last_typed_ms(), Some(key));
+        router.forward_at(router.input.observe(b"x"), next_morning);
+        assert_eq!(router.last_typed_ms(), Some(next_morning));
     }
 
     #[test]
