@@ -33,7 +33,7 @@ use vapor_home::queue::Queue;
 use vapor_home::sample;
 use vapor_home::saved::Saved;
 use vapor_home::screen::{self, Effect, Screen};
-use vapor_home::theme::{ACCENT, Colors, Depth, Look, Paint, Rgb, Theme};
+use vapor_home::theme::{Colors, Depth, Look, Paint, Rgb, Theme};
 use vapor_home::view::{CellWidth, Code, Key, Which};
 use vapor_home::voice::Voice;
 use vapor_proto::dispatch::Launched;
@@ -50,7 +50,8 @@ const HELP: &str = "look [--width N] [--height N] [--dark | --light] [--plain] [
      [--frame N] [--state busy|view|proposal|widgets|activity|projects|team|nine|evening|answered|one|many|crowd|stopped|old-daemon|rough|morning|quiet|awake|unlocked|low]
      [--state careful|queue|needs|twenty|long-request|spoken|download|offline|prompt]
      [--state started|uncounted|voice|voice-paused|voice-asks|voice-denied|used-up|instead]
-     [--state first-run|connections|sign-in|no-rex|defaults|key|remote-control]
+     [--state first-run|sign-in|no-rex|defaults|key|remote-control]
+     [--state connections|mixed|bound|blocked|managed|managed-empty|managed-invalid|managed-stale|mixed-defaults]
      [--type TEXT] [--tap WORDS] [--keys \"tab right ctrl+f\"] [--point WORDS] [--svg FILE] [--overlay FILE]
 look --all FOLDER";
 
@@ -158,6 +159,24 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         ("offline", "offline", "", "", ""),
         ("board", "busy", "", "tab", ""),
         ("connections", "connections", "", "tab down", ""),
+        ("choose-connection", "connections", "", "tab", ""),
+        ("mixed", "mixed", "", "tab", ""),
+        (
+            "mixed-connection",
+            "mixed",
+            "",
+            "tab down down down down",
+            "",
+        ),
+        ("bound", "bound", "", "tab", ""),
+        ("blocked", "blocked", "", "tab", ""),
+        ("managed", "managed", "", "tab", ""),
+        ("managed-default", "managed", "", "tab down", ""),
+        ("managed-save", "managed", "", "tab down down down down", ""),
+        ("managed-empty", "managed-empty", "", "tab", ""),
+        ("managed-invalid", "managed-invalid", "", "tab", ""),
+        ("managed-stale", "managed-stale", "", "tab", ""),
+        ("mixed-defaults", "mixed-defaults", "", "tab", ""),
         ("used-up", "busy", "", "tab down down enter", ""),
         ("names", "busy", "", "space @ s", ""),
         ("folders", "busy", "", "space @ f o l d e r enter", ""),
@@ -184,6 +203,24 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         ("first-run", "first-run", "", "", ""),
         ("board", "busy", "", "tab", ""),
         ("connections", "connections", "", "tab down", ""),
+        ("choose-connection", "connections", "", "tab", ""),
+        ("mixed", "mixed", "", "tab", ""),
+        (
+            "mixed-connection",
+            "mixed",
+            "",
+            "tab down down down down",
+            "",
+        ),
+        ("bound", "bound", "", "tab", ""),
+        ("blocked", "blocked", "", "tab", ""),
+        ("managed", "managed", "", "tab", ""),
+        ("managed-default", "managed", "", "tab down", ""),
+        ("managed-save", "managed", "", "tab down down down down", ""),
+        ("managed-empty", "managed-empty", "", "tab", ""),
+        ("managed-invalid", "managed-invalid", "", "tab", ""),
+        ("managed-stale", "managed-stale", "", "tab", ""),
+        ("mixed-defaults", "mixed-defaults", "", "tab", ""),
         ("search", "busy", "", "ctrl+f l o c k", ""),
         ("tile", "busy", "", "ctrl+u right right down", ""),
         ("session", "busy", "", "", "Found the race"),
@@ -516,14 +553,23 @@ impl Shot {
     fn here(&self) -> Here {
         let (rex, found) = match self.state.as_str() {
             "no-rex" => (Rex::NotInstalled, Found::Asking),
-            "sign-in" | "connections" => (Rex::Connected, Found::SignedOut),
+            "sign-in" | "connections" | "blocked" => (Rex::Connected, Found::SignedOut),
             _ => (Rex::Connected, Found::SignedIn),
         };
         Here {
             rex,
             startup: if matches!(
                 self.state.as_str(),
-                "defaults" | "update" | "key" | "remote-control" | "connections"
+                "defaults"
+                    | "update"
+                    | "key"
+                    | "remote-control"
+                    | "connections"
+                    | "blocked"
+                    | "managed"
+                    | "managed-empty"
+                    | "managed-invalid"
+                    | "managed-stale"
             ) {
                 Startup::Automatic
             } else {
@@ -570,6 +616,58 @@ impl Shot {
             "quiet" | "awake" | "unlocked" | "key" | "remote-control" => (sample::quiet(), ""),
             "first-run" | "sign-in" | "no-rex" => (sample::first_run(), ""),
             "connections" => (sample::connections(), "Check the build"),
+            "managed" | "managed-empty" | "managed-invalid" | "managed-stale"
+            | "mixed-defaults" => {
+                let mut home = match self.state.as_str() {
+                    "mixed-defaults" => {
+                        let mut home = sample::quiet();
+                        home.choices.connections = sample::connections().choices.connections;
+                        home
+                    }
+                    "managed-empty" | "managed-invalid" => sample::first_run(),
+                    _ => sample::connections(),
+                };
+                home.choices.connection_policy.managed = true;
+                home.choices.connection_policy.managed_preferences = true;
+                home.choices.connection_policy.connections_only = self.state != "mixed-defaults";
+                home.choices.connections_invalid = self.state == "managed-invalid";
+                if !home.choices.connections.is_empty() {
+                    for index in [1, 2] {
+                        let c = &home.choices.connections[index];
+                        let stale = self.state == "managed-stale" && index == 2;
+                        let default = vapor_proto::connection::ConnectionDefault {
+                            id: c.id.clone(),
+                            revision: if stale {
+                                "b".repeat(64)
+                            } else {
+                                c.revision.clone()
+                            },
+                            admin: index == 1,
+                            stale,
+                        };
+                        home.choices
+                            .connection_policy
+                            .defaults
+                            .insert(c.source.provider(), default);
+                    }
+                }
+                (home, "Check the build")
+            }
+            "mixed" | "bound" => {
+                let mut home = sample::quiet();
+                home.choices.connections = sample::connections().choices.connections;
+                if self.state == "bound" {
+                    home.choices
+                        .connection_projects
+                        .insert("/src".into(), "tools".into());
+                }
+                (home, "Check the build")
+            }
+            "blocked" => {
+                let mut home = sample::first_run();
+                home.choices.connections_invalid = true;
+                (home, "Check the build")
+            }
             "defaults" => (sample::defaults(), ""),
             "update" => {
                 let mut home = sample::busy();
@@ -738,6 +836,7 @@ impl Shot {
                 screen.resize(self.cols, rows);
                 // A login has the bar after its letters.
                 find(&mut screen, rows, &format!("{tap}━"))
+                    .or_else(|_| find(&mut screen, rows, &format!("{tap} ━")))
                     .or_else(|_| find(&mut screen, rows, &tap))
             };
             let (col, row) = locate(rows).or_else(|_| locate(rows.max(2 * HIGH)))?;
@@ -1395,7 +1494,7 @@ fn draw_svg(canvas: &Canvas, theme: &Theme, shot: &Shot) -> String {
         1 => Rgb([205, 49, 49]),
         2 => Rgb([13, 188, 121]),
         3 => Rgb([229, 229, 16]),
-        202 => Rgb([255, 95, 0]),
+        98 => Rgb([135, 95, 215]),
         _ => Rgb([0, 0, 0]),
     };
     let hex = |Rgb([r, g, b]): Rgb| format!("#{r:02x}{g:02x}{b:02x}");
@@ -1418,7 +1517,7 @@ fn draw_svg(canvas: &Canvas, theme: &Theme, shot: &Shot) -> String {
     let place = |x: u16, y: u16| (f32::from(x) * CELL.0, f32::from(y) * CELL.1);
     // As in the terminal: the cells' own color, the pictures, and the words above them. A pill
     // comes after the shades, or the next one covers its end.
-    let pill = Some(Paint::Rgb(ACCENT));
+    let pill = theme.look(vapor_home::view::Tone::On).paper;
     let shades = runs.iter().filter(|run| run.look.paper != pill);
     let pills = runs.iter().filter(|run| run.look.paper == pill);
     for run in shades.chain(pills) {
@@ -1510,7 +1609,7 @@ fn draw_svg(canvas: &Canvas, theme: &Theme, shot: &Shot) -> String {
             "<rect x=\"{x:.2}\" y=\"{:.2}\" width=\"2\" height=\"{:.2}\" fill=\"{}\"/>",
             y + 1.0,
             CELL.1 - 2.0,
-            hex(ACCENT)
+            hex(colors.accent())
         );
     }
     out.push_str("</svg>\n");

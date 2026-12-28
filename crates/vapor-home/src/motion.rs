@@ -215,7 +215,7 @@ mod tests {
 
     #[test]
     fn a_ripple_is_short_and_leaves_nothing_behind() {
-        let film = ripple(Rgb([232, 93, 42]), (60, 14), (20, 1));
+        let film = ripple(crate::theme::ACCENT, (60, 14), (20, 1));
         assert!(film.each * film.frames.len() as u16 <= 500);
         assert!(strongest(&film.frames[film.frames.len() - 1]) < 0.01);
         assert!(strongest(&film.frames[0]) > 0.1);
@@ -230,7 +230,7 @@ mod tests {
 
     #[test]
     fn a_flash_is_there_at_once_and_fades() {
-        let film = flash(Rgb([232, 93, 42]), 10);
+        let film = flash(crate::theme::ACCENT, 10);
         let light: Vec<_> = film.frames.iter().map(strongest).collect();
         assert!(light[0] > 0.3 && light[light.len() - 1] < 0.01, "{light:?}");
         assert!(light.windows(2).all(|pair| pair[1] < pair[0]), "{light:?}");

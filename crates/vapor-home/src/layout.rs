@@ -175,16 +175,21 @@ impl Row {
         (self.region, self.which, &self.key)
     }
 
-    pub fn is_summary_offer(&self) -> bool {
+    pub fn is_settings_offer(&self) -> bool {
         self.which == Which::Usage
             && self.asks
-            && self.key == vapor_proto::settings::Setting::SummarizeSessions.name()
+            && [
+                vapor_proto::settings::Setting::SummarizeSessions,
+                vapor_proto::settings::Setting::QuestionHints,
+            ]
+            .iter()
+            .any(|setting| self.key == setting.name())
     }
 
     /// Setup saves the list at its button. In Settings the switch itself sends the answer.
     /// Both need the whole sentence about readers and price in view.
     pub fn is_unread(&self) -> bool {
-        self.cut.missing && (self.which == Which::Setup && !self.asks || self.is_summary_offer())
+        self.cut.missing && (self.which == Which::Setup && !self.asks || self.is_settings_offer())
     }
 
     /// The cells of the shade behind the highlight and behind what the pointer is on. In the
@@ -417,7 +422,7 @@ impl Frame {
         });
     }
 
-    /// The row with the orange mark: the one with the text cursor, or else the highlight.
+    /// The row with the focus mark: the one with the text cursor, or else the highlight.
     pub fn main(&self) -> Option<usize> {
         self.rows
             .iter()
@@ -833,11 +838,19 @@ fn view(list: Vec<Placed>, room: usize, open: bool, scroll: &mut Scroll) -> View
     }
     scroll.offset = scroll.offset.min(list.len().saturating_sub(room));
     let at = scroll.offset;
-    // The heading of the rows in view stays. A blank row means that the next one is near.
+    // A blank tap target can separate two rows under the same heading.
+    // Leave the gap alone when the next visible item starts another group.
     let heading = (0..at)
         .rev()
         .find(|i| is_heading(*i))
-        .filter(|_| room > 1 && !is_heading(at) && !is_blank(&list[at].1))
+        .filter(|&i| {
+            room > 1
+                && list[at..]
+                    .iter()
+                    .take(room)
+                    .find(|(_, line)| !is_blank(line))
+                    .is_some_and(|(part, line)| *part == list[i].0 && line.stick != Stick::Heading)
+        })
         .map(|i| list[i].clone());
     let (start, end) = (at + usize::from(heading.is_some()), at + room);
     let named = (0..list.len()).find(|i| is_heading(*i));
@@ -1146,6 +1159,27 @@ mod tests {
     fn mark(stack: &mut Stack, key: &str) {
         let line = stack.parts[0].1.iter_mut().find(|l| l.key == key);
         line.unwrap().marked = true;
+    }
+
+    // [usage.login] Phone rows have a blank tap target between logins.
+    #[test]
+    fn a_separator_within_the_table_keeps_the_session_heading() {
+        let mut rows = lines(
+            "",
+            &[
+                "Sessions", "one 1", "", "two 2", "", "Next", "a", "b", "c", "d", "e",
+            ],
+        );
+        rows[0].stick = Stick::Heading;
+        rows[5].stick = Stick::Heading;
+        let stack = Stack {
+            parts: vec![(Which::Usage, rows)],
+            open: true,
+            ..Stack::default()
+        };
+        let at = |offset| shown(&stack.clone().place(40, 8, &mut freely(offset)));
+        assert_eq!(at(2)[2..4], ["Sessions", "two 2"]);
+        assert_eq!(at(4)[2..4], ["", "Next"]);
     }
 
     #[test]

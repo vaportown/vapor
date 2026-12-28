@@ -1,7 +1,7 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! What Vapor does by itself, and the person can turn off. All of it is on until they do.
+//! What Vapor does by itself, and the person can turn off. Local model hints require an explicit choice.
 //!
 //! The screen, `vapor settings`, the daemon, and the wrapper of each session share these names
 //! and words. The daemon knows where each setting lives. One that an earlier Vapor also reads
@@ -45,6 +45,7 @@ pub enum Setting {
     OtherClients,
     RenewSignIns,
     FocusNeeds,
+    QuestionHints,
     /// Default local Shepherd health and session-sweep mission.
     Shepherd,
     /// Only in a Set request. An older screen sends SummarizeSessions
@@ -53,7 +54,7 @@ pub enum Setting {
 }
 
 impl Setting {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::ClaimResets,
         Self::ApprovePermissions,
         Self::ContinueTurns,
@@ -63,16 +64,18 @@ impl Setting {
         Self::RenewSignIns,
         Self::FocusNeeds,
         Self::Shepherd,
+        Self::QuestionHints,
     ];
 
     /// The ones that the first run shows: Vapor acts in the person's name, uses up their limits,
     /// or sends their text, and a careful person may not want that.
-    pub const FIRST_RUN: [Self; 6] = [
+    pub const FIRST_RUN: [Self; 7] = [
         Self::ClaimResets,
         Self::ApprovePermissions,
         Self::ContinueTurns,
         Self::SwitchLogins,
         Self::Shepherd,
+        Self::QuestionHints,
         Self::SummarizeSessions,
     ];
 
@@ -100,6 +103,7 @@ impl Setting {
             Self::OtherClients => "other-clients",
             Self::RenewSignIns => "renew-sign-ins",
             Self::FocusNeeds => "focus-needs",
+            Self::QuestionHints => "question-hints",
             Self::Shepherd => "shepherd",
             Self::SummarizeWithClaudeCodexAntigravity => "summarize-with-claude-codex-antigravity",
         }
@@ -121,6 +125,7 @@ impl Setting {
             Self::OtherClients => "Also switch to another client",
             Self::RenewSignIns => "Renew sign-ins",
             Self::FocusNeeds => "Focus Needs you when idle",
+            Self::QuestionHints => "Muse Glimmer hints",
             Self::Shepherd => "Run Vapor Shepherd",
         }
     }
@@ -143,6 +148,9 @@ impl Setting {
                 "When one client's logins are used up. The next one gets recent turns and output."
             }
             Self::FocusNeeds => "Rex on macOS waits six seconds.",
+            Self::QuestionHints => {
+                "Send question lines to local Ollama. Needs Muse Glimmer 1.5 running (19 GB)."
+            }
             Self::Shepherd => {
                 "Checks health and lost work every 2h. Uses low effort on an available login."
             }
@@ -265,7 +273,7 @@ impl Row {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
     /// The person has seen the list, and kept or changed it. Until then the first run shows it,
-    /// and `rows` say what Vapor suggests: a no that somebody gave before, or else on.
+    /// and `rows` say what Vapor suggests: a previous choice or the default for that setting.
     pub confirmed: bool,
     /// In the order of [`Setting::ALL`].
     pub rows: Vec<Row>,
@@ -309,6 +317,9 @@ pub struct Saved {
     pub renew_sign_ins: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub focus_needs: Option<bool>,
+    /// An explicit choice takes precedence over the service's launch default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub question_hints: Option<bool>,
     /// Before setup there may be no mission whose pause can record this choice.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub shepherd_declined: bool,
@@ -364,6 +375,7 @@ impl Saved {
             Setting::SwitchLogins => self.switch_logins,
             Setting::RenewSignIns => self.renew_sign_ins,
             Setting::FocusNeeds => self.focus_needs,
+            Setting::QuestionHints => return Some(self.question_hints.unwrap_or(false)),
             Setting::ApprovePermissions
             | Setting::SummarizeSessions
             | Setting::SummarizeWithClaudeCodexAntigravity
@@ -383,6 +395,7 @@ impl Saved {
             Setting::SwitchLogins => &mut self.switch_logins,
             Setting::RenewSignIns => &mut self.renew_sign_ins,
             Setting::FocusNeeds => &mut self.focus_needs,
+            Setting::QuestionHints => &mut self.question_hints,
             Setting::ApprovePermissions
             | Setting::SummarizeSessions
             | Setting::SummarizeWithClaudeCodexAntigravity
@@ -456,12 +469,15 @@ mod tests {
     }
 
     #[test]
-    fn everything_is_on_until_somebody_turns_it_off() {
+    fn local_question_hints_are_the_only_opt_in() {
         let none = Saved::read(None).unwrap();
         assert_eq!(none, Saved::read(Some("{}")).unwrap());
         assert_eq!(none.confirmed, None);
         for setting in Setting::ALL {
-            assert_ne!(none.is_on(setting), Some(false));
+            assert_eq!(
+                none.is_on(setting) == Some(false),
+                setting == Setting::QuestionHints
+            );
             assert_ne!(Saved::careful().is_on(setting), Some(true));
         }
     }

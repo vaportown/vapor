@@ -3,7 +3,7 @@
 
 //! What Vapor's one screen shows, and what a person can ask it to do.
 //!
-//! `GET /v1/home/feed?format=9` answers with one JSON object per line: [`HomeEvent::All`]
+//! `GET /v1/home/feed?format=10` answers with one JSON object per line: [`HomeEvent::All`]
 //! first, then a [`HomeEvent::Change`] whenever something changes. A quiet feed sends
 //! nothing. `POST /v1/home/act` takes one [`HomeRequest`] and answers with a [`HomeReply`].
 //! Only the person's own token may use either route. A session never can.
@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 
 /// Raise this for an incompatible feed and in each release that changes the screen.
 /// Older screens rely on a 426 response to start the installed program.
-pub const FORMAT: u32 = 9;
+pub const FORMAT: u32 = 10;
 
 /// [queue.first] Minimum age of a request and of the last local input.
 pub const IDLE_MS: u64 = 6_000;
@@ -437,6 +437,8 @@ pub struct Choices {
     pub connection_projects: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub connections_invalid: bool,
+    #[serde(default, skip_serializing_if = "crate::connection::Policy::is_empty")]
+    pub connection_policy: crate::connection::Policy,
     /// What Enter does with nothing chosen.
     pub default: Choice,
     /// What it does while the default has no room, if anything may take its place.
@@ -1555,6 +1557,7 @@ impl Home {
                 connections: Vec::new(),
                 connection_projects: BTreeMap::new(),
                 connections_invalid: false,
+                connection_policy: Default::default(),
                 projects: Vec::new(),
                 default: Choice {
                     openrouter_model: None,

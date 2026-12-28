@@ -425,7 +425,7 @@ pub fn connections() -> Home {
 fn settings() -> Settings {
     let on = |setting| Row {
         setting,
-        on: true,
+        on: setting != Setting::QuestionHints,
         note: None,
         fixed: None,
     };

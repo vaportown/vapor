@@ -26,7 +26,7 @@ use vapor_proto::home::{Client, Home, HomeReply, HomeRequest, OurGroup, Secs};
 /// What a piece of text means.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Tone {
-    /// Ordinary text.
+    /// Primary information such as login names, percentages, and nonzero session counts.
     Text,
     /// The title of a row.
     Title,
@@ -34,7 +34,7 @@ pub enum Tone {
     Project(u8),
     /// The name in a heading. The painter makes its capitals.
     Name,
-    /// Labels, ages, and anything that can wait.
+    /// Column labels, ages, and zero counts.
     Dim,
     /// Share of a quota left, from empty to full.
     Remaining(u8),
@@ -47,7 +47,7 @@ pub enum Tone {
     /// The seconds of a time that is almost up. Amber, too. They change all the time, so they
     /// are no reason to read the row again.
     Soon,
-    /// The highlighted answer, model, or effort: dark words on orange. Give every answer one
+    /// The highlighted answer, model, or effort: contrasting words on purple. Give every answer one
     /// space on each side, highlighted or not: the padding is part of the pill, and the words
     /// never move.
     On,
@@ -61,7 +61,7 @@ pub enum Tone {
     Flow,
     /// A count or sign that requires attention.
     Pulse,
-    /// The microphone is open. This `●` is orange, and it stands still, because the level of the
+    /// The microphone is open. This `●` is purple, and it stands still, because the level of the
     /// voice moves beside it.
     Live,
     /// The sign of a request with a high risk, or of something that failed. This is red. Any
@@ -71,8 +71,7 @@ pub enum Tone {
     Done,
     /// The same red for words, such as those of a refused prompt or a signed-out login.
     Low,
-    /// The words of a conversation in a tile. Where many tiles stand together, the titles
-    /// come first.
+    /// Supporting information such as reset times, rates, and conversation excerpts.
     Quiet,
     /// A line that an edit added.
     Added,
@@ -500,6 +499,7 @@ pub enum Code {
     PageDown,
     /// Speaks where somebody can type.
     F2,
+    F4,
     F12,
 }
 

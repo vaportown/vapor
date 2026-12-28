@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 use super::*;
-use vapor_proto::connection::{Bound, Source};
+use vapor_proto::connection::{Bound, ConnectionDefault, Policy, Source};
 
 fn command(line: &str) -> Result<(Action, bool), String> {
     parse(
@@ -30,7 +30,10 @@ fn the_help_example_creates_a_reference_and_previews_no_credential_or_profile() 
     assert_eq!(connection.credential_env.as_deref(), Some("WORK_API_KEY"));
     connection.profile = Some("private-name".into());
     let catalog = Catalog {
-        managed: true,
+        policy: Policy {
+            managed: true,
+            ..Policy::default()
+        },
         connections: vec![Bound {
             connection,
             revision: "selected-version".into(),
@@ -40,7 +43,9 @@ fn the_help_example_creates_a_reference_and_previews_no_credential_or_profile() 
     for person in [false, true] {
         for json in [false, true] {
             let output = preview(&catalog, Some("work"), json, person).unwrap();
-            assert!(output.contains("Work") && output.contains("selected-version"));
+            assert!(output.contains("Work"));
+            assert_eq!(output.contains("selected-version"), json);
+            assert_eq!(output.contains("vapor codex --connection work"), !json);
             assert_eq!(output.contains("/example/team"), person);
             assert!(!output.contains("WORK_API_KEY") && !output.contains("private-name"));
         }
@@ -49,6 +54,11 @@ fn the_help_example_creates_a_reference_and_previews_no_credential_or_profile() 
     assert_eq!(list["managed"], true);
     assert_eq!(list["connections"][0]["source"], "codex-api");
     assert_eq!(list["connections"][0]["switching"], "pinned");
+    assert!(
+        !preview(&catalog, Some("work"), false, true)
+            .unwrap()
+            .contains("vapor connections default")
+    );
     assert!(preview(&catalog, Some("unknown"), true, true).is_err());
 }
 
@@ -56,7 +66,14 @@ fn the_help_example_creates_a_reference_and_previews_no_credential_or_profile() 
 #[test]
 fn an_agent_cannot_grant_revoke_or_reassign_access() {
     let home = tempfile::tempdir().unwrap();
-    for line in [ADD, "remove work", "bind work .", "unbind ."] {
+    for line in [
+        ADD,
+        "remove work",
+        "bind work .",
+        "unbind .",
+        "default work",
+        "forget codex",
+    ] {
         let (action, json) = command(&format!("{line} --json")).unwrap();
         assert!(json);
         assert_eq!(
@@ -87,7 +104,270 @@ fn malformed_or_duplicate_options_never_echo_inputs() {
         "unbind a b",
         "list --payer Work",
         "remove work extra",
+        "default",
+        "default work --model gpt-5",
+        "default work extra",
+        "forget",
+        "forget work",
+        "forget codex extra",
     ] {
         assert!(command(invalid).is_err());
+    }
+}
+
+// [usage.actions] [prompt.choice]
+#[test]
+fn here_explains_the_required_client_without_disclosing_other_folders() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().canonicalize().unwrap();
+    let child = root.join("service");
+    std::fs::create_dir(&child).unwrap();
+    let (Action::Change(change), _) = command(ADD).unwrap() else {
+        panic!()
+    };
+    let Edit::Add(mut connection) = *change else {
+        panic!()
+    };
+    connection.source = Source::AgyGemini;
+    let mut catalog = Catalog {
+        policy: Policy {
+            managed: true,
+            ..Policy::default()
+        },
+        connections: vec![Bound {
+            connection,
+            revision: "v1".into(),
+        }],
+        projects: Default::default(),
+    };
+    let explain = |catalog: &Catalog, cwd: &Path| -> Value {
+        let output = here(catalog, cwd, true, false).unwrap();
+        assert!(!output.contains("WORK_API_KEY"));
+        assert!(!output.contains(root.to_str().unwrap()));
+        serde_json::from_str(&output).unwrap()
+    };
+    let free = explain(&catalog, &child);
+    assert_eq!(free["managed"], true);
+    assert_eq!(free["connection"], Value::Null);
+    assert_eq!(free["command"], Value::Null);
+    assert_eq!(free["clients"]["codex"]["route"], "login");
+    assert_eq!(free["clients"]["agy"]["command"], "vapor agy");
+    catalog.projects.insert(root.clone(), "work".into());
+    let bound = explain(&catalog, &child);
+    assert_eq!(bound["connection"]["id"], "work");
+    assert_eq!(bound["connection"]["switching"], "pinned");
+    assert_eq!(bound["connection"]["payer"], "Work");
+    assert_eq!(bound["command"], "vapor agy");
+    assert_eq!(bound["clients"]["agy"]["route"], "folder");
+    assert_eq!(bound["clients"]["codex"]["route"], "blocked");
+    assert_eq!(bound["clients"]["codex"]["command"], Value::Null);
+    assert_eq!(bound["inherited"], true);
+    assert_eq!(explain(&catalog, &root)["inherited"], false);
+    for person in [false, true] {
+        let text = here(&catalog, &child, false, person).unwrap();
+        assert_eq!(text.contains(root.to_str().unwrap()), person);
+        assert!(text.contains("vapor agy") && text.contains("Work"));
+        assert!(!text.contains("unbind"));
+    }
+    catalog.policy.managed = false;
+    assert!(
+        here(&catalog, &root, false, true)
+            .unwrap()
+            .contains("vapor connections unbind")
+    );
+    catalog.projects.insert(child.clone(), "missing".into());
+    assert!(here(&catalog, &child, true, false).is_err());
+}
+
+// [usage.actions] [sessions.by-hand]
+#[test]
+fn no_folder_binding_does_not_imply_a_subscription() {
+    let home = tempfile::tempdir().unwrap();
+    let (Action::Change(change), _) = command(ADD).unwrap() else {
+        panic!()
+    };
+    let Edit::Add(connection) = *change else {
+        panic!()
+    };
+    let mut catalog = Catalog {
+        policy: Policy {
+            managed: true,
+            managed_preferences: true,
+            connections_only: true,
+            ..Policy::default()
+        },
+        connections: vec![Bound {
+            connection,
+            revision: "v1".into(),
+        }],
+        projects: Default::default(),
+    };
+    let inspect = |catalog: &Catalog| -> Value {
+        let json = here(catalog, home.path(), true, false).unwrap();
+        assert!(!json.contains("WORK_API_KEY"));
+        assert!(!json.contains(home.path().to_str().unwrap()));
+        serde_json::from_str(&json).unwrap()
+    };
+    let strict = inspect(&catalog);
+    assert_eq!(strict["connection"], Value::Null);
+    assert_eq!(strict["connections_only"], true);
+    assert_eq!(strict["clients"]["codex"]["route"], "choose");
+    assert_eq!(strict["clients"]["codex"]["command"], Value::Null);
+    assert_eq!(strict["clients"]["claude"]["route"], "unavailable");
+    assert!(
+        preview(&catalog, Some("work"), false, true)
+            .unwrap()
+            .contains("vapor connections default work")
+    );
+    assert!(
+        !preview(&catalog, Some("work"), false, false)
+            .unwrap()
+            .contains("vapor connections default work")
+    );
+    assert!(
+        !here(&catalog, home.path(), false, true)
+            .unwrap()
+            .contains("--subscription")
+    );
+    for (admin, route) in [(true, "admin_default"), (false, "personal_default")] {
+        catalog.policy.defaults.insert(
+            ProviderKind::Codex,
+            ConnectionDefault {
+                id: "work".into(),
+                revision: "v1".into(),
+                admin,
+                stale: false,
+            },
+        );
+        let decision = inspect(&catalog);
+        assert_eq!(decision["connection"], Value::Null);
+        let codex = &decision["clients"]["codex"];
+        assert_eq!(codex["route"], route);
+        assert_eq!(codex["command"], "vapor codex");
+        assert_eq!(codex["connection"]["payer"], "Work");
+        assert_eq!(codex["connection"]["model"], "gpt-5");
+        let one: Value =
+            serde_json::from_str(&preview(&catalog, Some("work"), true, false).unwrap()).unwrap();
+        assert_eq!(one["connection"]["default"], route);
+        let list: Value =
+            serde_json::from_str(&preview(&catalog, None, true, false).unwrap()).unwrap();
+        assert_eq!(list["connections"][0]["default"], route);
+        let text = here(&catalog, home.path(), false, true).unwrap();
+        assert!(text.contains("Work") && text.contains("gpt-5"));
+    }
+    catalog.policy.connections_only = false;
+    assert_eq!(
+        inspect(&catalog)["clients"]["codex"]["route"],
+        "personal_default"
+    );
+    let mixed = here(&catalog, home.path(), false, true).unwrap();
+    assert!(mixed.contains("--subscription") && mixed.contains("Your default"));
+    catalog
+        .projects
+        .insert(home.path().canonicalize().unwrap(), "work".into());
+    assert_eq!(inspect(&catalog)["clients"]["codex"]["route"], "folder");
+    assert_eq!(inspect(&catalog)["clients"]["claude"]["route"], "blocked");
+    catalog.projects.clear();
+    catalog
+        .policy
+        .defaults
+        .get_mut(&ProviderKind::Codex)
+        .unwrap()
+        .stale = true;
+    let changed = inspect(&catalog);
+    assert_eq!(changed["clients"]["codex"]["route"], "stale");
+    assert_eq!(changed["clients"]["codex"]["connection"], Value::Null);
+    assert_eq!(changed["clients"]["claude"]["route"], "login");
+    let list: Value = serde_json::from_str(&preview(&catalog, None, true, false).unwrap()).unwrap();
+    assert_eq!(list["stale_defaults"], json!(["codex"]));
+    assert!(list["connections"][0].get("default").is_none());
+    assert!(
+        here(&catalog, home.path(), false, true)
+            .unwrap()
+            .contains("vapor connections forget codex")
+    );
+}
+
+// [usage.actions]
+#[test]
+fn forget_names_the_client_even_if_the_connection_was_removed() {
+    for (name, client) in [
+        ("codex", ProviderKind::Codex),
+        ("claude", ProviderKind::Claude),
+        ("agy", ProviderKind::Antigravity),
+    ] {
+        let (Action::Forget(parsed), json) = command(&format!("forget {name} --json")).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(parsed, client);
+        assert!(json);
+    }
+}
+
+#[test]
+fn only_a_person_can_enter_setup_and_scripts_never_prompt() {
+    assert!(command("add --json").is_err());
+    assert!(command("here work").is_err());
+    let (action, json) = command("add").unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    assert_eq!(
+        execute(temp.path(), action, json, false).unwrap_err(),
+        PERSON
+    );
+    assert!(!temp.path().join(".config").exists());
+}
+
+// [usage.actions]
+#[test]
+fn the_guided_choices_validate_before_confirmation_and_never_launch() {
+    let examples = [
+        ("1", "WORK_API_KEY", Source::CodexApi),
+        ("2", "WORK_API_KEY", Source::ClaudeApi),
+        ("3", "WORK_API_KEY", Source::AgyGemini),
+        (
+            "4",
+            "https://example.test/v1\nteam\nWORK_API_KEY",
+            Source::CodexProvider,
+        ),
+        (
+            "5",
+            "https://example.test\nWORK_API_KEY",
+            Source::ClaudeGateway,
+        ),
+        ("6", "team\nus-east-1", Source::Bedrock),
+        ("7", "team\nus-east5\n-", Source::Vertex),
+        ("8", "team\nWORK_API_KEY", Source::Foundry),
+        ("9", "team\nglobal\nADC_FILE", Source::AgyAdc),
+    ];
+    for (number, fields, expected) in examples {
+        let answers = format!("{number}\nwork\nmodel-1\nWork\n{fields}\n");
+        for confirm in ["", "\n", "n\n", "yes\n"] {
+            let mut out = Vec::new();
+            let selection = setup::ask(format!("{answers}{confirm}").as_bytes(), &mut out).unwrap();
+            assert_eq!(
+                selection.as_ref().map(|c| c.source),
+                (confirm == "yes\n").then_some(expected)
+            );
+            let output = String::from_utf8(out).unwrap();
+            let summary = output.split("work · ").nth(1).unwrap();
+            assert!(summary.contains("model-1"));
+            if expected == Source::CodexProvider {
+                assert!(summary.contains("gateway"));
+            }
+        }
+        for (i, _) in answers.match_indices('\n') {
+            assert!(
+                setup::ask(&answers.as_bytes()[..=i], Vec::new())
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+    for input in ["unknown\n", "1\nwork\ngpt-5\nWork\nwrong-input\nyes\n"] {
+        let mut out = Vec::new();
+        let error = setup::ask(input.as_bytes(), &mut out).unwrap_err();
+        assert!(!error.contains("wrong-input"));
+        assert!(!String::from_utf8(out).unwrap().contains("wrong-input"));
     }
 }

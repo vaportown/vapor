@@ -991,6 +991,35 @@ mod tests {
         store.lock().conn.exec_batch(row).unwrap();
     }
 
+    fn searches_inbox_metadata_by_creation_time(step: &str) -> bool {
+        let Some(access) = step.strip_prefix("SEARCH session_inbox_meta USING ") else {
+            return false;
+        };
+        // SQLite can report the same index as covering on a WITHOUT ROWID table.
+        let access = access.strip_prefix("COVERING ").unwrap_or(access);
+        access
+            .split_whitespace()
+            .take(2)
+            .eq(["INDEX", "session_inbox_meta_created"])
+    }
+
+    #[test]
+    fn inbox_pruning_accepts_a_covering_search_but_rejects_scans_and_other_indexes() {
+        let uses = searches_inbox_metadata_by_creation_time;
+        assert!(uses(
+            "SEARCH session_inbox_meta USING INDEX session_inbox_meta_created (created<?)"
+        ));
+        assert!(uses(
+            "SEARCH session_inbox_meta USING COVERING INDEX session_inbox_meta_created (created<?)"
+        ));
+        assert!(!uses(
+            "SCAN session_inbox_meta USING COVERING INDEX session_inbox_meta_created"
+        ));
+        assert!(!uses(
+            "SEARCH session_inbox_meta USING INDEX session_inbox_meta_created_old (created<?)"
+        ));
+    }
+
     #[test]
     fn query_plans_use_indexes_for_hot_tables() {
         let store = VaporStore::open_in_memory("host").unwrap();
@@ -1076,9 +1105,9 @@ mod tests {
             &[1_000u64.into()],
         );
         assert!(
-            meta_prune.iter().any(|step| {
-                step.contains("SEARCH session_inbox_meta USING INDEX session_inbox_meta_created")
-            }),
+            meta_prune
+                .iter()
+                .any(|step| searches_inbox_metadata_by_creation_time(step)),
             "session_inbox_meta prune plan: {meta_prune:?}"
         );
         assert!(

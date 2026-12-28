@@ -279,10 +279,10 @@ final class DesktopTests: XCTestCase {
         let zoom = try XCTUnwrap(window.standardWindowButton(.zoomButton))
         for size in [PopoverSizePreset.narrow.size, PopoverSizePreset.wide.size] {
             window.setContentSize(size)
-            screen.updateBadge(BadgeState(connection: .formatMismatch))
+            screen.updateBadge(BadgeState(connection: .offline("Reconnecting to Vapor.")))
             try checkControls(window)
             let title = try XCTUnwrap(labels().first { $0.stringValue == "Vapor" })
-            let status = try XCTUnwrap(labels().first { $0.stringValue == "Update Vapor to sync notifications" })
+            let status = try XCTUnwrap(labels().first { $0.stringValue.contains("Reconnecting") })
             let lights = zoom.convert(zoom.bounds, to: nil)
             XCTAssertGreaterThan(title.convert(title.bounds, to: nil).minX, lights.maxX)
             for view in [title, status, screen.layoutButton] {
@@ -304,6 +304,116 @@ final class DesktopTests: XCTestCase {
         try checkControls(compact)
         screen.updateBadge(BadgeState(reviewCount: 1, connection: .connected(rex: .connected)))
         XCTAssertTrue(labels().contains { $0.stringValue == "1 review" })
+    }
+
+    // [screen.widths] [screen.restart] A rejected feed must explain the interruption
+    // beside an action, even if the first rejection predates the window.
+    func testNotificationRecoveryInBothHosts() throws {
+        for size in [PopoverSizePreset.narrow.size, PopoverSizePreset.wide.size] {
+            let compact = hiddenWindow()
+            compact.setContentSize(size)
+            let client = DaemonClient(tokenProvider: { nil }, vaporBinaryProvider: { nil })
+            let screen = VaporPopoverController(daemonClient: client)
+            let host = VaporPresentation(screen: screen, presentPopover: { panel in
+                compact.contentView = panel.contentViewController?.view
+            }, presentWindow: { _ in })
+            defer { host.close() }
+            var opens = 0
+            screen.onRequestOpenInRex = { opens += 1 }
+            screen.updateBadge(BadgeState(connection: .formatMismatch))
+            host.showPopover()
+            for desktop in [false, true] {
+                if desktop { host.showWindow() }
+                let window = host.window ?? compact
+                window.setContentSize(size)
+                screen.updateBadge(BadgeState(connection: .formatMismatch))
+                window.contentView?.superview?.layoutSubtreeIfNeeded()
+                let titlebar = host.window?.titlebarAccessoryViewControllers.flatMap { visibleSubviews(in: $0.view) } ?? []
+                let views = visibleSubviews(in: screen.view) + titlebar
+                let labels = views.compactMap { $0 as? NSTextField }
+                let title = try XCTUnwrap(labels.first { $0.stringValue.contains("notifications paused") })
+                let reason = try XCTUnwrap(labels.first { $0.stringValue.contains("service") })
+                let action = try XCTUnwrap(views.compactMap { $0 as? NSButton }.first { $0.title == "Open in Rex" })
+                let button = action.convert(action.bounds, to: nil)
+                XCTAssertLessThanOrEqual(button.maxX, size.width)
+                XCTAssertGreaterThanOrEqual(button.width + 1, action.intrinsicContentSize.width)
+                let text = reason.convert(reason.bounds, to: nil)
+                XCTAssertLessThan(text.maxX, button.minX)
+                XCTAssertGreaterThanOrEqual(title.frame.width + 1, title.intrinsicContentSize.width)
+                for label in [title, reason] {
+                    let box = label.convert(label.bounds, to: nil)
+                    XCTAssertGreaterThanOrEqual(box.minY, screen.terminalView.convert(screen.terminalView.bounds, to: nil).maxY)
+                    XCTAssertGreaterThanOrEqual(box.height + 1, label.intrinsicContentSize.height)
+                }
+                action.performClick(nil)
+                XCTAssertEqual(opens, desktop ? 2 : 1)
+                screen.updateBadge(BadgeState(blockingCount: 1, connection: .connected(rex: .connected)))
+                window.contentView?.superview?.layoutSubtreeIfNeeded()
+                XCTAssertTrue(action.isHiddenOrHasHiddenAncestor)
+                XCTAssertEqual(screen.view.bounds.height - screen.terminalView.frame.height, desktop ? 0 : 30)
+                action.performClick(nil)
+                XCTAssertEqual(opens, desktop ? 2 : 1)
+            }
+        }
+    }
+
+    // [update.signed] A check can become a downloaded update while the panel is open.
+    func testNotificationUpdateUsesTheAvailableActionAndHonorsCancellation() throws {
+        let window = hiddenWindow()
+        let screen = VaporPopoverController(daemonClient: DaemonClient(tokenProvider: { nil }, vaporBinaryProvider: { nil }))
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let pending = IdleUpdate(defaults: defaults)
+        screen.pendingUpdate = pending
+        var checks = 0
+        screen.updateCheck = .init(enabled: true) { checks += 1 }
+        window.contentView = screen.view
+        screen.screenDidOpen(in: nil)
+        defer { screen.screenDidClose() }
+        screen.updateBadge(BadgeState(connection: .formatMismatch))
+        window.contentView?.layoutSubtreeIfNeeded()
+        let button = try XCTUnwrap(visibleSubviews(in: screen.view).compactMap { $0 as? NSButton }
+            .first { $0.title == "Check for updates…" })
+        XCTAssertLessThanOrEqual(button.convert(button.bounds, to: nil).maxX, window.frame.width)
+        XCTAssertGreaterThanOrEqual(button.frame.width + 1, button.intrinsicContentSize.width)
+        button.performClick(nil)
+        XCTAssertEqual(checks, 1)
+        screen.updateCheck?.enabled = false
+        XCTAssertFalse(button.isEnabled)
+        var installs = 0
+        pending.schedule(version: "1.2.3", build: "17") { installs += 1 }
+        XCTAssertTrue(button.isEnabled)
+        XCTAssertTrue(button.title.contains("Restart"))
+        screen.confirmRestart = { _ in false }
+        button.performClick(nil)
+        XCTAssertEqual(installs, 0)
+        XCTAssertEqual(pending.version, "1.2.3")
+        screen.confirmRestart = { _ in
+            pending.cancel()
+            return true
+        }
+        button.performClick(nil)
+        XCTAssertEqual(installs, 0)
+        XCTAssertFalse(button.isEnabled)
+        pending.schedule(version: "1.2.4", build: "18") { installs += 1 }
+        screen.confirmRestart = { _ in
+            pending.schedule(version: "1.2.4", build: "19") { installs += 1 }
+            return true
+        }
+        button.performClick(nil)
+        XCTAssertEqual(installs, 0)
+        screen.confirmRestart = { $0 == "1.2.4" }
+        button.performClick(nil)
+        XCTAssertEqual(installs, 1)
+        XCTAssertTrue(pending.consumeRelaunch(build: "19"))
+        XCTAssertNil(pending.version)
+        XCTAssertEqual(checks, 1)
+        screen.updateCheck?.enabled = true
+        screen.updateBadge(BadgeState(connection: .authRefused))
+        XCTAssertTrue(button.isHiddenOrHasHiddenAncestor)
+        button.performClick(nil)
+        XCTAssertEqual(checks, 1)
     }
 
     // The default child echoes bytes. To exercise the Rust screen, set VAPOR_MAC_TEST_TERMINAL

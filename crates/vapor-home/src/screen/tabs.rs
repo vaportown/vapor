@@ -16,6 +16,7 @@ impl Screen {
         if !(27..=50).contains(&self.cols)
             || self.rows < 12
             || !self.known
+            || crate::picker::restricted(&self.home)
             || self.help.is_some()
             || self.starting()
             || self.focus == Which::Setup
@@ -67,6 +68,9 @@ impl Screen {
             if which == page && lines.is_empty() {
                 let hint = match page {
                     Which::Sessions => "Type a prompt to start a session.",
+                    Which::Missions if self.home.models.is_empty() => {
+                        "Missions need a subscription login."
+                    }
                     Which::Missions => "Use @mission in the prompt to start a mission.",
                     _ => return (which, lines),
                 };

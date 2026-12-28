@@ -126,3 +126,42 @@ impl Selection {
         format!("connection/{}/{}", self.id, self.revision)
     }
 }
+
+/// Visible decisions only. The daemon reopens the trusted files before acting.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Policy {
+    pub managed: bool,
+    pub connections_only: bool,
+    /// A version 1 managed list accepts no personal preferences.
+    #[serde(default)]
+    pub managed_preferences: bool,
+    #[serde(default)]
+    pub defaults: std::collections::BTreeMap<ProviderKind, ConnectionDefault>,
+}
+
+impl Policy {
+    pub fn can_remember(&self, client: ProviderKind) -> bool {
+        (!self.managed || self.managed_preferences)
+            && !self.defaults.get(&client).is_some_and(|p| p.admin)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
+/// Identifies one choice the person or administrator made for a client.
+/// A stale preference requires an explicit choice, even if its ID was reused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectionDefault {
+    pub id: String,
+    pub revision: String,
+    pub admin: bool,
+    pub stale: bool,
+}
+
+impl ConnectionDefault {
+    pub fn matches(&self, selection: &Selection) -> bool {
+        !self.stale && self.id == selection.id && self.revision == selection.revision
+    }
+}

@@ -58,7 +58,10 @@ local function start(panes, groups, sessions)
   end
   answer["session.move_window"] = function(p)
     local view = assert(server.views[p.session_id])
-    if server.fail_at == p.window_id then return nil, "code=conflict" end
+    if server.fail_at == p.window_id then
+      if server.on_refusal then server.on_refusal() end
+      return nil, "code=conflict"
+    end
     local windows, moved = view.windows
     for i, window in ipairs(windows) do
       if window.window_id == p.window_id then moved = table.remove(windows, i) break end
@@ -413,6 +416,30 @@ do
   server.pass()
   unchanged(sort)
   unchanged(request({ 0, 2, 5 }))
+
+  -- Moving A to the end already puts B before A. If B cannot move next,
+  -- sorting again would accept X in the wrong place.
+  for _, fixed in ipairs({window("x", "user"), window("x", "left", "right")}) do
+    view.windows = {window("a", "one"), fixed, window("b", "two")}
+    server.moved("s")
+    server.pass()
+    local swap = request({ 1 + #fixed.layers[1].blocks, 0 })
+    server.fail_at = "b"
+    assert(server.ask(swap).done.again and order() == "axb", order())
+    server.pass()
+    server.fail_at = nil
+    server.ask(request(swap.slots))
+    assert(order() == "bxa" and view.active_window_id == "b")
+    server.pass()
+  end
+
+  -- Another pane has taken the moved tab before recovery. Leave it alone.
+  server.fail_at = "a"
+  server.on_refusal = function() view.windows[3] = window("b", "other") end
+  assert(server.ask(request({3, 0})).done.again and order() == "xab", order())
+  assert(view.windows[3].layers[1].blocks[1].block_id == "other")
+  server.on_refusal, server.fail_at = nil, nil
+  server.pass()
 
   view.windows = { window("a", "one"), window("b", "two"), window("c", "three"), window("d", "four") }
   server.moved("s")

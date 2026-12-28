@@ -115,6 +115,9 @@ pub(super) async fn start(
     Some(match (of(row)?, answer.as_str()) {
         (Step::Browser(session), OPEN) => raise(state, session, seen).await,
         (_, OPEN | SIGN_IN | RENEW_ACTION) if !current => Err(changed()),
+        (_, OPEN | SIGN_IN | RENEW_ACTION) if state.allow_subscriptions().is_err() => {
+            Err(changed())
+        }
         (Step::Renew(id), RENEW_ACTION) => {
             renew_now(state, &login(id), default_browser());
             Ok(HomeReply::Done)

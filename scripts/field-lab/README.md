@@ -85,3 +85,22 @@ rex -S studio cp :/path/to/harbor/index.html "$copy/"
 ```
 
 Open the copy in a browser. The snapshot includes the authored text and references. It omits local project paths, vectors, and raw conversations. Keep the SQLite database on its original machine. The workspace and board IDs distinguish sample runs. They grant no access or team membership.
+
+## Benchmark verification accuracy and fuel
+
+Compare fresh agent sessions across three context levels on two disposable Node.js 24 Git projects (`harbor` for `upload.retry` and `flight` for `rip.flight.replay`). Each project tests four scenarios: a stale pass (`stale_success`), a renamed test (`renamed_test`), an early exit (`interrupted_run`), and a valid refactor (`nearby_valid`).
+
+```sh
+cargo build --locked --bin vapor-field
+python3 -B scripts/field-lab/lab.py bench --runner mock --workers 4
+python3 -B scripts/field-lab/lab.py bench --runner codex --workers 6 \
+  --json-out /tmp/fuel-bench.json --markdown-out /tmp/fuel-bench.md
+```
+
+Each trial builds an isolated Git repository and simulated CI log (`.ci/last-run.txt`) in an opaque temporary directory. The `field-note` and `field-replay` arms expose `vapor-field` through a per-trial wrapper pinned to a disposable home folder so live Vapor state stays untouched.
+
+- `repo-only` provides repository files, Git history, and `.ci/last-run.txt`.
+- `field-note` adds seeded Vapor Field decisions and notes without linked check definitions or replay history.
+- `field-replay` adds `.vapor/checks.json` and recorded `vapor-field replay` history.
+
+Pass `--runner claude` to measure Claude Code sessions with `--max-budget-usd`, or filter trials with `--project`, `--scenario`, and `--arm`. The report records false completions, false rejections, verdict accuracy, category accuracy, median wall time, token counts, and fuel cost.

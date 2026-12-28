@@ -420,7 +420,8 @@ fn only_what_is_known_counts_towards_the_limit() {
     week.days[0].0 += 1;
     bed.seen.week = Some(week);
     bed.wait(HOUR);
-    let question = &bed.asks.last().unwrap().question;
+    assert_eq!(bed.asks.len(), 1);
+    let question = &bed.asks[0].question;
     assert!(question.contains("used at least 500 of its 500 fuel"));
 }
 

@@ -211,7 +211,14 @@ pub(super) fn screen(
     logins: Option<Vec<AccountRecord>>,
 ) -> (Usage, Vec<ModelRow>, Choices) {
     let (usage, rows) = display(state, now, logins);
-    let (models, choices) = super::models::board(state, now, &rows);
+    let (models, mut choices) = super::models::board(state, now, &rows);
+    if choices.connections_invalid || choices.connection_policy.connections_only {
+        choices.instead = None;
+        choices.recent.clear();
+        let mut hidden = vapor_proto::home::Home::empty().usage;
+        hidden.rates = usage.rates;
+        return (hidden, Vec::new(), choices);
+    }
     (usage, models, choices)
 }
 

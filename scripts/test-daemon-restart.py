@@ -286,7 +286,7 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
             assert ask("POST", "/v1/home/act", both)["result"] == "done"
             feedback = json.loads(until("the tool feedback", lambda: (home / "feedback").read_bytes()))
             assert feedback["decision"] == "deny"
-            assert feedback["reason"].endswith('{"Which targets?":"Phone, Desktop"}')
+            assert feedback["reason"].endswith('{"Which targets?":["Phone","Desktop"]}')
             until("the second hook retired", lambda: not question_item())
 
             says("replace")

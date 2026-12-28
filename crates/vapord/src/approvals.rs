@@ -930,6 +930,9 @@ async fn review_hook(
         Ok(prompt) => prompt,
         Err(reason) => return ask_response(reason, None),
     };
+    if let Err(why) = state.allow_subscriptions() {
+        return ask_response(why, None);
+    }
     let accounts = state.accounts().await;
     let config = settings.judges.effective_for(oversight);
     let ticket = {
@@ -948,7 +951,7 @@ async fn review_hook(
         standby.ensure_activated(
             config.clone(),
             session_account.clone(),
-            || true,
+            || vapor_providers::connections::allow_subscriptions().is_ok(),
             move || Some(accounts_for_prewarm),
         );
         standby.ticket().with_deadline(review.deadline.into_std())
