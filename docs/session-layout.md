@@ -6,26 +6,26 @@ Try a sample from this checkout. The sample runs without a daemon, account, or g
 
 ```sh
 cargo build --locked --bin vapor --bin vapord
-./target/debug/vapor layout preview checks --size 60x30 --size 92x30 --size 144x40
+./target/debug/vapor layout preview checks --size 60x30 --size 92x30 --size 218x60
 ```
 
 ```text
 Sample sessions   Default → PR checks
 60x30      1 shown · 0 won’t fit · 1 model hidden
-           s2   Opus high → 2/7
+           s2   Opus → 2/7
 92x30      0 shown · 1 won’t fit · 0 models hidden
-144x40     1 shown · 0 won’t fit · 0 models hidden
+218x60     1 shown · 0 won’t fit · 0 models hidden
            s2   space → 2/7
 Keys, taps, and answers unchanged. Press Ctrl+O in Vapor to review your rows.
 ```
 
-At 92 columns the details pane opens. That leaves less room for the title than at 60. At 144 the session row already omits the model, and the count fits in a gap. Try `--size 80x30` to see the count and model together. Run the comparison again with `--keep-model` to protect any model names the rows display. With `--search`, the session search has its own layout.
+At 92 columns, the session grid moves to the right of the prompt. Each title has less room than it had at 60. At 218×60, the card has room for the count beside the title. Try `--size 74x30` to see the count and model together. At 80 columns, two cards share each row and the count has less room. Run the comparison again with `--keep-model` to protect any model names the rows display. With `--search`, the session search has its own layout.
 
 These instructions cover a [source build](../README.md#build-from-source). Run `vapor layout --help` to see whether your installed version has the command. Use `./target/debug/vapor` in place of `vapor` for the local build. A desktop window also needs the matching host and CLI.
 
 ## Ask your agent
 
-> Compare PR checks and PR numbers at 60×30 and 144×40 with Vapor’s sample sessions. Repeat with Keep model on. Show which values change, which won’t fit, and whether a key or tap would change targets. Leave my layout alone.
+> Compare PR checks and PR numbers at 60×30 and 218×60 with Vapor’s sample sessions. Repeat with Keep model on. Show which values change, which won’t fit, and whether a key or tap would change targets. Leave my layout alone.
 
 ## Try it on your screen
 
@@ -57,7 +57,7 @@ The desktop displays the same terminal program and sends it the same input. Resi
 ```sh
 vapor layout list --json
 vapor layout show --json
-vapor layout preview pull --search --size 144x40 --json
+vapor layout preview pull --search --size 218x60 --json
 vapor layout preview checks --size 60x30 --keep-model --json
 ```
 

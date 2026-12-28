@@ -370,7 +370,7 @@ fn an_open_microphone_always_shows() {
             voice.say(LISTENS);
             screen.learned(1_100);
             for by in [0, 3, 30, -99] {
-                screen.input(Input::Wheel { by, col: 5 }, 1_200);
+                screen.input(Input::Wheel { by, col: 5, row: 0 }, 1_200);
                 let canvas = Canvas::new(screen.frame(), rows, &Theme::default());
                 let shown = canvas.grid.text();
                 let signs = shown.contains("● Voice") || shown.contains("Space");

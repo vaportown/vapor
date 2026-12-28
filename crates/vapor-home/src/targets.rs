@@ -796,7 +796,14 @@ mod tests {
             screen.resize(cols, 14);
             // The wheel stops where the switch comes into view. Its sentence ends below the edge.
             let tap = (0..60).find_map(|_| {
-                screen.input(Input::Wheel { by: 1, col: 4 }, 600);
+                screen.input(
+                    Input::Wheel {
+                        by: 1,
+                        col: 4,
+                        row: 0,
+                    },
+                    600,
+                );
                 on(screen.frame(), "[ ] Summarize sessions")
             });
             assert!(on(screen.frame(), "day.").is_none(), "{cols}");
@@ -826,7 +833,14 @@ mod tests {
             screen.daemon(all(sample::defaults()), 0);
             // The wheel stops where the last switch comes into view. Its price is below the edge.
             let tap = (0..40).find_map(|_| {
-                screen.input(Input::Wheel { by: 1, col: 4 }, 100);
+                screen.input(
+                    Input::Wheel {
+                        by: 1,
+                        col: 4,
+                        row: 0,
+                    },
+                    100,
+                );
                 on(screen.frame(), "[✓] Summarize sessions")
             });
             let frame = screen.frame();
@@ -959,7 +973,14 @@ mod tests {
         let key = tile.key.clone();
 
         let col = tile.margins.left;
-        screen.input(Input::Wheel { col, by: -100 }, 1_950);
+        screen.input(
+            Input::Wheel {
+                col,
+                by: -100,
+                row: 0,
+            },
+            1_950,
+        );
         let frame = screen.frame();
         assert!(
             frame
