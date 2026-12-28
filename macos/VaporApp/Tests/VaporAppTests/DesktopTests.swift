@@ -458,7 +458,7 @@ final class DesktopTests: XCTestCase {
         let pid = try XCTUnwrap(owner.pty?.pid)
         XCTAssertTrue(compact.firstResponder === terminal)
         XCTAssertTrue(terminal.clipsToBounds, "The terminal background must stop at the header")
-        awaitText(rust ? "Fix the flaky upload test" : "Ready", in: engine)
+        awaitText(rust ? "Rotate the signing keys" : "Ready", in: engine)
         let narrowCols = engine.currentGeometry.cols
         XCTAssertLessThan(narrowCols, 92)
         owner.updateBadge(BadgeState(blockingCount: 4, connection: .connected(rex: .connected)))
