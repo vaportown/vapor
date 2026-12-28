@@ -6,10 +6,10 @@
 use crate::bar;
 use crate::grid::{Grid, Safe};
 use crate::layout::{Frame, Row, Spot, What, is_pill};
-use crate::motion::{self, Film};
+use crate::motion::{self, Cue, Film};
 use crate::pictures::{self, Album, Picture, Shown};
 use crate::theme::{ACCENT, Look, MARKED, Paint, Paper, Rgb, SHOWN, Theme};
-use crate::view::{CellWidth, FIELD, Form, Ground, Mark, Tone};
+use crate::view::{CellWidth, FIELD, Form, Ground, Mark, Tone, Which, letters};
 use std::fmt::Write;
 use vapor_os::terminal::Size;
 
@@ -37,11 +37,75 @@ impl Moving {
                 spinner.lit(step, y.wrapping_add(self.offset as u16))
             }
             Tone::Flow => step.wrapping_sub(self.offset) % 16 < 3,
-            Tone::Pulse => step % 10 < 3,
             _ => return false,
         };
         let look = if light { self.lit } else { self.base };
         grid.light(self.at, look) || changed
+    }
+}
+
+/// Built only when a pass is visible. Each range is one complete grapheme.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Band {
+    cue: Cue,
+    shades: [Look; 4],
+    start: (u16, u16),
+    width: u16,
+    letters: Vec<std::ops::Range<u16>>,
+}
+
+impl Band {
+    fn draw(&self, grid: &mut Grid, ms: u64, mut changed: impl FnMut((u16, u16))) {
+        let (x, y) = self.start;
+        for range in &self.letters {
+            let level = self.cue.level(ms, range.start, self.width);
+            for offset in range.clone() {
+                let at = (x + offset, y);
+                if grid.light(at, self.shades[level]) && offset == range.start {
+                    changed(at);
+                }
+            }
+        }
+    }
+
+    fn new(cue: Cue, spot: &Spot, row: &Row, paper: &Paper) -> Option<Self> {
+        let What::Words(text, tone) = &spot.what else {
+            return None;
+        };
+        match (cue, tone) {
+            (Cue::Request(_), Tone::Pulse) if row.which == Which::Queue => {}
+            (Cue::Output { .. }, Tone::Title) if row.which == Which::Sessions && row.marked => {}
+            (Cue::Review(_), Tone::Good)
+                if row.which == Which::Sessions && row.marked && text.as_str().trim() == "✓" => {}
+            _ => return None,
+        }
+        let shades = paper.band(paper.look(*tone))?;
+        let limit = Cue::WIDTH
+            .min(spot.width)
+            .min(row.margins.end().saturating_sub(spot.x));
+        let mut width = 0;
+        let mut spans = Vec::new();
+        for (letter, size) in letters(text.as_str()) {
+            if size > usize::from(limit - width) {
+                break;
+            }
+            if size > 0 {
+                let end = width + size as u16;
+                // The incremental writer cannot repair a terminal that expands a
+                // multi-codepoint cluster. Leave the whole cluster on its original paper.
+                if letter.chars().nth(1).is_none() {
+                    spans.push(width..end);
+                }
+                width = end;
+            }
+        }
+        (!spans.is_empty()).then_some(Self {
+            cue,
+            shades,
+            start: (spot.x, row.y),
+            width,
+            letters: spans,
+        })
     }
 }
 
@@ -53,11 +117,17 @@ pub struct Canvas {
     pub cursor: Option<(u16, u16)>,
     /// The cells with the sign of something that works.
     works: Vec<Moving>,
+    band: Option<Band>,
 }
 
 impl Canvas {
     pub fn new(frame: &Frame, rows: u16, theme: &Theme) -> Self {
+        Self::with_cue(frame, rows, theme, None)
+    }
+
+    fn with_cue(frame: &Frame, rows: u16, theme: &Theme, cue: Option<Cue>) -> Self {
         let mut canvas = Self {
+            band: None,
             grid: Grid::new(frame.cols, rows),
             pictures: Vec::new(),
             cursor: None,
@@ -105,7 +175,13 @@ impl Canvas {
                 canvas.grid.put_in(x..x + 1, y, &sign, look);
             }
             for spot in &row.spots {
-                canvas.put(spot, row, ground.unwrap_or(own));
+                let paper = ground.unwrap_or(own);
+                canvas.put(spot, row, paper, lit);
+                if let Some(cue) = cue
+                    && canvas.band.is_none()
+                {
+                    canvas.band = Band::new(cue, spot, row, paper);
+                }
             }
         }
         canvas
@@ -113,10 +189,16 @@ impl Canvas {
 
     /// Moves the sign of everything that works on to this step.
     pub fn turn(&mut self, step: usize) {
-        self.advance(step, |_| {});
+        self.advance(step, 0, |_| {});
     }
 
-    fn advance(&mut self, step: usize, mut changed: impl FnMut((u16, u16))) {
+    fn advance(&mut self, step: usize, ms: u64, mut changed: impl FnMut((u16, u16))) {
+        if let Some(band) = &self.band {
+            band.draw(&mut self.grid, ms, &mut changed);
+            if !band.cue.active(ms) {
+                self.band = None;
+            }
+        }
         for cell in &self.works {
             if cell.draw(&mut self.grid, step) {
                 changed(cell.at);
@@ -138,7 +220,7 @@ impl Canvas {
         }
     }
 
-    fn put(&mut self, spot: &Spot, row: &Row, paper: &Paper) {
+    fn put(&mut self, spot: &Spot, row: &Row, paper: &Paper, selected: bool) {
         let y = row.y;
         let art = paper.art();
         let end = spot.x.saturating_add(spot.width).min(row.margins.end());
@@ -182,13 +264,14 @@ impl Canvas {
                             at: (x, y),
                             tone: *tone,
                             base: look,
-                            lit: paper.glow(look),
+                            lit: if selected { look } else { paper.glow(look) },
                             offset: 0,
                         };
                         self.works.push(mark);
                         // Only a measured answer lights up the empty space
                         // between the title and its right-aligned details.
                         if matches!(tone, Tone::Spin(spin) if spin.has_output())
+                            && !selected
                             && row.form == Form::Row
                         {
                             for pair in row.spots.windows(2) {
@@ -207,7 +290,7 @@ impl Canvas {
                             }
                         }
                     }
-                } else if matches!(tone, Tone::Flow | Tone::Pulse) {
+                } else if *tone == Tone::Flow && (!selected || word.trim_end() == "◌") {
                     let lit = paper.glow(look);
                     self.works
                         .extend((spot.x..end).enumerate().map(|(offset, x)| Moving {
@@ -428,6 +511,7 @@ impl Painter {
         }
         self.clear_pictures(out);
         Canvas {
+            band: None,
             grid: Grid::new(cols, rows),
             pictures: Vec::new(),
             cursor: None,
@@ -502,7 +586,10 @@ impl Painter {
     /// When the signs of what works take their next step. While nothing works, nobody has to wake
     /// up for them.
     pub fn wake_at(&self) -> Option<u64> {
-        let works = self.shown.as_ref().is_some_and(|c| !c.works.is_empty());
+        let works = self
+            .shown
+            .as_ref()
+            .is_some_and(|c| !c.works.is_empty() || c.band.is_some());
         let long = if self.elsewhere {
             motion::SLOW
         } else {
@@ -529,7 +616,7 @@ impl Painter {
         }
         if let Some(shown) = &mut self.shown {
             let mut changed = Vec::new();
-            shown.advance(self.step, |at| changed.push(at));
+            shown.advance(self.step, ms, |at| changed.push(at));
             if changed.is_empty() {
                 return out;
             }
@@ -544,11 +631,21 @@ impl Painter {
     /// The bytes that turn what the terminal shows into this frame. There are none when
     /// nothing changed.
     pub fn draw(&mut self, frame: &Frame, rows: u16, ms: u64) -> String {
+        self.draw_with(frame, rows, ms, None)
+    }
+
+    pub(crate) fn draw_with(
+        &mut self,
+        frame: &Frame,
+        rows: u16,
+        ms: u64,
+        cue: Option<Cue>,
+    ) -> String {
         self.goes_on(ms);
         let size = (frame.cols, rows);
-        let mut new = Canvas::new(frame, rows, &self.theme);
+        let mut new = Canvas::with_cue(frame, rows, &self.theme, cue);
         if self.theme.moves() {
-            new.turn(self.step);
+            new.advance(self.step, ms, |_| {});
         }
         let mut out = String::new();
         let old = match self.shown.take() {
@@ -561,8 +658,7 @@ impl Painter {
         }
         // A film that has faded can't be seen, so it goes when something else changes.
         if let Some((id, end)) = self.film
-            && ms >= end
-            && !out.is_empty()
+            && (!self.theme.moves() || (ms >= end && !out.is_empty()))
         {
             pictures::drop_image(&mut out, id);
             self.film = None;
@@ -996,6 +1092,164 @@ mod tests {
             assert_eq!(canvas.grid, fresh.grid);
             let text = canvas.grid.text();
             assert!(text.contains(" Task") && text.contains("now"));
+        }
+    }
+
+    // [screen.fast] [sessions.live]
+    #[test]
+    fn a_new_request_or_review_lights_once_then_holds_without_a_clock() {
+        for (which, cue, tone, text) in [
+            (Which::Queue, Cue::Request(0), Tone::Pulse, "3"),
+            (Which::Sessions, Cue::Review(0), Tone::Good, "✓"),
+        ] {
+            let row = Line {
+                marked: which == Which::Sessions,
+                ..Line::new("s", vec![Piece::new(tone, text)])
+            };
+            let frame = Stack {
+                parts: vec![(which, vec![row])],
+                ..Stack::default()
+            }
+            .place(48, 6, &mut Scroll::default());
+            for (ink, paper) in [(236, 20), (20, 239), (20, 255)] {
+                let theme = Theme {
+                    colors: Some(Colors {
+                        ink: Rgb([ink; 3]),
+                        paper: Rgb([paper; 3]),
+                    }),
+                    ..moving()
+                };
+                let mut p = Painter::new(theme);
+                p.draw(&frame, 6, 0);
+                assert_eq!(p.wake_at(), None);
+                let base = p.shown.clone().unwrap();
+                assert!(!p.draw_with(&frame, 6, 0, Some(cue)).is_empty());
+                let band = p.shown.as_ref().unwrap().band.as_ref().unwrap();
+                for look in &band.shades[1..] {
+                    let (Some(Paint::Rgb(ink)), Some(Paint::Rgb(paper))) = (look.ink, look.paper)
+                    else {
+                        panic!()
+                    };
+                    assert!(ink.contrast(paper) >= 4.6);
+                }
+                assert!(!p.step(200).is_empty());
+                assert!(!p.step(400).is_empty());
+                assert_eq!(p.shown.as_ref().unwrap(), &base);
+                assert_eq!(p.wake_at(), None);
+                assert!(p.step(5_000).is_empty());
+            }
+        }
+    }
+
+    // [screen.fast] [sessions.live] [screen.widths]
+    #[test]
+    fn the_band_repaints_whole_letters_on_one_line_and_leaves_no_trace() {
+        let title = "e\u{301}鍵👩‍🚀 مرحبا 1234567890界more";
+        let row = Line {
+            marked: true,
+            ..Line::new(
+                "s",
+                vec![
+                    Piece::new(Tone::Title, title),
+                    Piece::new(Tone::Project(3), " Test"),
+                ],
+            )
+            .right(vec![Piece::new(Tone::Dim, "1m")])
+        };
+        let frame = Stack {
+            parts: vec![(Which::Sessions, vec![row])],
+            ..Stack::default()
+        }
+        .place(70, 6, &mut Scroll::default());
+        let cue = Cue::Output {
+            start: 0,
+            until: Cue::PASS,
+        };
+        for colors in [
+            Colors {
+                ink: Rgb([236; 3]),
+                paper: Rgb([20; 3]),
+            },
+            Colors {
+                ink: Rgb([20; 3]),
+                paper: Rgb([239; 3]),
+            },
+        ] {
+            let theme = Theme {
+                colors: Some(colors),
+                ..moving()
+            };
+            let base = Canvas::new(&frame, 6, &theme);
+            let mut old = base.grid.clone();
+            let mut p = Painter::new(theme);
+            p.draw_with(&frame, 6, 0, Some(cue));
+            let band = p.shown.as_ref().unwrap().band.as_ref().unwrap();
+            assert!(band.width <= 24 && band.letters.len() < usize::from(band.width));
+            for look in band.shades {
+                assert_eq!(
+                    Look {
+                        paper: None,
+                        ..look
+                    },
+                    Look::default()
+                );
+                let Some(Paint::Rgb(paper)) = look.paper else {
+                    panic!()
+                };
+                assert!(paper.contrast(colors.ink) >= 4.6);
+            }
+            for step in 0..=14 {
+                let ms = step * motion::STEP;
+                let bytes = p.step(ms);
+                let shown = p.shown.as_ref().unwrap();
+                assert_eq!(shown.grid.text(), base.grid.text());
+                assert_eq!(shown.pictures, base.pictures);
+                assert!(!bytes.contains("Test") && !bytes.contains("more"));
+                assert!(!bytes.contains("👩") && !bytes.contains("e\u{301}"));
+                if step == 0 {
+                    old = shown.grid.clone();
+                } else if !bytes.is_empty() {
+                    let body = bytes
+                        .strip_prefix("\x1b[?2026h")
+                        .unwrap()
+                        .strip_suffix(END_FRAME)
+                        .unwrap();
+                    crate::grid::tests::play(&mut old, body);
+                }
+                assert_eq!(old, shown.grid, "step {step}");
+                if step == 6 {
+                    assert_ne!(old, base.grid);
+                }
+            }
+            assert_eq!(old, base.grid);
+            assert_eq!(p.wake_at(), None);
+        }
+        for theme in [
+            Theme {
+                colors: None,
+                ..moving()
+            },
+            Theme {
+                depth: Depth::None,
+                ..moving()
+            },
+            Theme {
+                depth: Depth::Few,
+                ..moving()
+            },
+            Theme {
+                colors: Some(Colors {
+                    ink: Rgb([130; 3]),
+                    paper: Rgb([100; 3]),
+                }),
+                ..moving()
+            },
+        ] {
+            assert!(
+                Canvas::with_cue(&frame, 6, &theme, Some(cue))
+                    .band
+                    .is_none()
+            );
         }
     }
 

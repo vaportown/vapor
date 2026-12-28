@@ -75,21 +75,43 @@ def journey(command, steps):
 
 
 def check_host():
-    # Read the terminal's input after it has entered raw mode.
+    # [screen.fast] A setting changes twice without adding any bytes to input.
+    os.environ.pop("VAPOR_REDUCE_MOTION", None)
     child = """
-import os, tty
+import os, stat, tty
 tty.setraw(0)
+pipe = os.fstat(63)
+assert stat.S_ISFIFO(pipe.st_mode) and not os.get_blocking(63)
+assert os.environ["VAPOR_DESKTOP_MOTION_PIPE"] == f"{pipe.st_dev}:{pipe.st_ino}"
+assert os.environ["VAPOR_DESKTOP_REDUCE_MOTION"] in ("0", "1")
 print('ready', flush=True)
 for code, name in [(15, 'review'), (6, 'search'), (113, 'done')]:
     if os.read(0, 1) != bytes([code]):
         raise SystemExit(3)
+    if code == 15:
+        assert os.read(63, 128).endswith(b"1")
+    if code == 6:
+        assert os.read(63, 128) == b"0"
     print(name, flush=True)
 """
+
+    def reduce(app):
+        settings = app.terminal.get_settings()
+        if app.motion.has_preference:
+            settings.set_property("gtk-interface-reduced-motion", host["Gtk"].ReducedMotion.NO_PREFERENCE)
+        settings.set_property("gtk-enable-animations", True)
+        settings.set_property("gtk-enable-animations", False)
+        app.preview.emit("clicked")
+
+    def restore_motion(app):
+        app.terminal.get_settings().set_property("gtk-enable-animations", True)
+        app.search.emit("clicked")
+
     journey(
         [sys.executable, "-I", "-c", child],
         [
-            ("ready", lambda app: app.preview.emit("clicked")),
-            ("review", lambda app: app.search.emit("clicked")),
+            ("ready", reduce),
+            ("review", restore_motion),
             ("search", lambda app: app.send(b"q")),
         ],
     )
@@ -97,6 +119,7 @@ for code, name in [(15, 'review'), (6, 'search'), (113, 'done')]:
 
 # [screen.widths] [screen.guard]
 def check_screen(binary):
+    os.environ["VAPOR_REDUCE_MOTION"] = "1"
     os.environ["VAPOR_HOME_TEST_ROLE"] = "busy"
     home = Path(os.environ["HOME"])
     os.environ["VAPOR_HOME_TEST_SAVED"] = str(home / "screen")

@@ -127,6 +127,14 @@ public final class VaporPopoverController: NSViewController {
         self.defaults = defaults
         self.sizePreset = PopoverSizePreset.load(from: defaults)
         super.init(nibName: nil, bundle: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(motionChanged),
+            name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil
+        )
+        for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification,
+                     NSWindow.didChangeOcclusionStateNotification] {
+            NotificationCenter.default.addObserver(self, selector: #selector(motionChanged), name: name, object: nil)
+        }
     }
 
     @available(*, unavailable)
@@ -255,6 +263,17 @@ public final class VaporPopoverController: NSViewController {
 
     // MARK: - Screen Lifecycle
 
+    private var reduceMotion: Bool {
+        guard isOpen, let window = view.window, window.isKeyWindow,
+              window.occlusionState.contains(.visible) else { return true }
+        return NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    }
+
+    @objc private func motionChanged(_ notification: Notification) {
+        if let window = notification.object as? NSWindow, window !== terminalView.window { return }
+        pty?.reduceMotion(reduceMotion)
+    }
+
     func screenDidOpen(in desktop: NSWindow?) {
         inDesktopWindow = desktop != nil
         isOpen = true
@@ -265,6 +284,8 @@ public final class VaporPopoverController: NSViewController {
         view.layoutSubtreeIfNeeded()
         if !isTerminalRunning {
             startTerminal()
+        } else {
+            pty?.reduceMotion(reduceMotion)
         }
         view.window?.makeFirstResponder(terminalView)
     }
@@ -273,6 +294,7 @@ public final class VaporPopoverController: NSViewController {
         guard isOpen else { return }
         inDesktopWindow = false
         isOpen = false
+        pty?.reduceMotion(true)
         scheduleIdleTeardown()
     }
 
@@ -401,6 +423,7 @@ public final class VaporPopoverController: NSViewController {
                 widthPx: widthPx,
                 heightPx: heightPx,
                 autoStart: false,
+                reduceMotion: reduceMotion,
                 onOutput: { [weak newEngine] data in
                     guard let newEngine else { return }
                     newEngine.writeVT(data)

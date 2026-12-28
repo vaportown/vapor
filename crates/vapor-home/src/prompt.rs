@@ -2010,6 +2010,10 @@ impl Part for Prompt {
         }
     }
 
+    fn set_motion(&mut self, enabled: bool) {
+        self.voice.set_motion(enabled);
+    }
+
     fn hush(&mut self) -> bool {
         self.let_voice(Dictation::hush).0
     }
