@@ -8,7 +8,7 @@ vapor doctor
 
 These instructions cover subscription logins. To use an API key or cloud profile alongside them, [add a connection](connections.md). Each connection session gets its own client folder.
 
-Check `vapor connections here` before starting a client. If Codex has a [connection default](connections.md#remember-a-connection-for-one-client), use `vapor codex --subscription` for one session on a login. A folder rule or an administrator can require a connection and block subscription starts.
+Choose a [model for each client](settings.md#pick-a-default-model-for-each-client) in **New sessions**. Check `vapor connections here` before starting a client. If Codex has a [connection default](connections.md#remember-a-connection-for-one-client), use `vapor codex --subscription` for one session on a login. A folder rule or an administrator can require a connection and block subscription starts.
 
 A login you add normally shares the files of another login of the same client. The source folder is usually `~/.codex` or `~/.claude`. A login you used before setting up Vapor may have its own files. For example, you might see this for Claude Code.
 

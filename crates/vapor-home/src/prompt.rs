@@ -8,6 +8,7 @@
 
 use crate::chooser::Chooser;
 use crate::cursor::{Field, Typed};
+use crate::defaults::{self, Review};
 use crate::dictation::{self, Dictation, End, Later, Taps};
 use crate::ends::{self, Enter};
 use crate::files::{Files, Found};
@@ -29,8 +30,8 @@ use std::hash::{BuildHasher, Hasher, RandomState};
 use std::mem;
 use vapor_core::choice;
 use vapor_proto::home::{
-    Choice, Cost, Family, Home, HomeReply, HomeRequest, OpenRouterModel, OpenRouterReview, Refusal,
-    Secs, Target, TypedIn,
+    Choice, Cost, DefaultEdit, Family, Home, HomeReply, HomeRequest, OpenRouterModel,
+    OpenRouterReview, Refusal, Secs, Target, TypedIn,
 };
 
 pub(crate) mod paid;
@@ -82,6 +83,7 @@ pub struct Prompt {
     before: Option<((Target, usize), bool)>,
     /// A default was saved, which is worth a short light behind the effort.
     flash: bool,
+    review: Option<Box<Review>>,
     /// Words came that nobody may send unread. The screen asks for it once.
     unread: bool,
     /// When the last key came.
@@ -230,6 +232,10 @@ impl Start {
 enum Ask {
     Start(Box<Start>),
     Default(Choice),
+    Change {
+        revision: String,
+        edit: Box<DefaultEdit>,
+    },
     Open(String),
 }
 
@@ -298,6 +304,10 @@ impl Ask {
                     }
                 }
             }
+            Self::Change { revision, edit } => HomeRequest::ChangeDefault {
+                revision: revision.clone(),
+                edit: *edit.clone(),
+            },
             Self::Default(choice) => HomeRequest::SetDefault {
                 choice: choice.clone(),
             },
@@ -337,6 +347,7 @@ impl Default for Prompt {
             wish: None,
             before: None,
             flash: false,
+            review: None,
             unread: false,
             now: 0,
             came_from: None,
@@ -356,16 +367,17 @@ fn ready(home: &Home) -> bool {
 }
 
 pub(crate) fn acts_on_choice(tap: &Tap) -> bool {
-    matches!(
-        Hit::read(tap),
-        Some(
-            Hit::Start
-                | Hit::Remember(_)
-                | Hit::StartPaid(_)
-                | Hit::RefreshPaid(_)
-                | Hit::Resolve(_)
+    tap.0 == defaults::ACCEPT
+        || matches!(
+            Hit::read(tap),
+            Some(
+                Hit::Start
+                    | Hit::Remember(_)
+                    | Hit::StartPaid(_)
+                    | Hit::RefreshPaid(_)
+                    | Hit::Resolve(_)
+            )
         )
-    )
 }
 
 /// `Codex Sol max`, or `Mission`.
@@ -654,8 +666,8 @@ impl Prompt {
     fn start_on(&mut self, login: &str, home: &Home) -> Did {
         if let Some(login) = home.usage.logins.iter().find(|other| other.id == login) {
             self.pick.login = Some(login.id.clone());
-            if self.pick.named(home).is_none() {
-                self.pick.take(&Word::Client(login.client), home);
+            if self.pick.unselected(home) || self.pick.named(home).is_none() {
+                self.pick.subscription(login.client, home);
             }
         }
         Did::Done
@@ -706,11 +718,14 @@ impl Prompt {
             Command::Mission => self.pick.take(&Word::Target(Target::Mission), home),
             Command::Voice => self.voice.speak(&self.field),
             Command::Editor => return Did::And(Then::Edit(self.field.text().into())),
-            Command::Default
-                if matches!(self.pick.choice(home).target, Target::Connection(_))
-                    || picker::connections_only(&self.pick.choice(home), home) =>
-            {
-                self.say(Tone::Dim, "Choose a connection for each session.", 0);
+            Command::Default if matches!(self.pick.choice(home).target, Target::Connection(_)) => {
+                return self.make_default(home);
+            }
+            Command::Default if picker::connections_only(&self.pick.choice(home), home) => {
+                self.say(Tone::Dim, "Press Tab to choose a connection.", 0);
+            }
+            Command::Default if self.pick.unselected(home) => {
+                self.say(Tone::Dim, "Press Tab to choose a model or connection.", 0);
             }
             Command::Default if !self.pick.differs(home) => {
                 let words = format!("{} is the default.", named(&self.pick.wanted(home)));
@@ -906,6 +921,7 @@ impl Prompt {
     }
 
     fn insert_paste(&mut self, text: &str, home: &Home, cx: &Cx, whole: bool) -> Did {
+        self.review = None;
         self.unsay(cx);
         if let Under::OpenRouter(search, _) = &mut self.under {
             search.paste(text);
@@ -1031,9 +1047,12 @@ impl Prompt {
     }
 
     fn start(&mut self, home: &Home, cx: &Cx, review: Option<OpenRouterReview>) -> Did {
+        if self.review.is_some() {
+            return Did::Done;
+        }
         let choice = self.pick.choice(home);
         if !(self.blank() && self.started.is_some())
-            && (self.pick.unselected() || picker::needs_connection(&choice, home))
+            && (self.pick.unselected(home) || picker::needs_connection(&choice, home))
         {
             if !matches!(self.under, Under::Models(_)) {
                 self.open_models(home);
@@ -1116,13 +1135,51 @@ impl Prompt {
         }
     }
 
+    fn change_default(&mut self, home: &Home, edit: DefaultEdit) -> Did {
+        if Review::needed(&edit) {
+            self.review = Some(Box::new(Review::new(home, edit)));
+            return Did::Done;
+        }
+        self.save_default(home, edit)
+    }
+
+    fn save_default(&mut self, home: &Home, edit: DefaultEdit) -> Did {
+        self.ask(Ask::Change {
+            revision: home.choices.personal.revision.clone(),
+            edit: Box::new(edit),
+        })
+    }
+
+    fn confirm_default(&mut self, home: &Home, code: Code) -> Did {
+        if code == Code::Esc {
+            self.review = None;
+        } else if code == Code::Enter
+            && let Some(review) = self.review.take()
+        {
+            match review.confirm(home) {
+                Ok(edit) => return self.save_default(home, edit),
+                Err(why) => self.say(Tone::Caution, why, 0),
+            }
+        }
+        Did::Done
+    }
+
     fn make_default(&mut self, home: &Home) -> Did {
         let choice = self.pick.choice(home);
         if let Target::Connection(client) = choice.target {
             // A default is deliberate and independent of starting the draft.
             // The daemon checks both the revision and the physical folder again.
-            if picker::can_remember(&choice, home) {
-                return self.ask(Ask::Default(choice));
+            if picker::can_remember(&choice, home)
+                && let Some(selection) = picker::selected(&choice, home)
+            {
+                return self.change_default(
+                    home,
+                    DefaultEdit::Connection {
+                        selection: selection.clone(),
+                        previous: defaults::paid(home, client).cloned(),
+                        folder: choice.folder,
+                    },
+                );
             }
             let why = if picker::binding(&choice, home).is_some() {
                 "This folder requires its connection. Choose a default in an unbound folder.".into()
@@ -1151,6 +1208,26 @@ impl Prompt {
             folder: None,
             ..self.pick.wanted(home)
         };
+        if let Target::Model(family) = choice.target
+            && family.client() != vapor_proto::home::Client::OpenCode
+        {
+            let client = family.client();
+            let previous = defaults::paid(home, client).cloned();
+            if previous.as_ref().is_some_and(|d| d.admin) {
+                self.say(Tone::Dim, "The team sets this default.", 0);
+                return Did::Done;
+            }
+            return self.change_default(
+                home,
+                DefaultEdit::Model {
+                    client,
+                    model: Some(family),
+                    effort: self.pick.explicit_effort(&choice),
+                    ultra: choice.ultra,
+                    previous,
+                },
+            );
+        }
         self.ask(Ask::Default(choice))
     }
 
@@ -1278,7 +1355,7 @@ impl Prompt {
             Code::Enter | Code::Tab
                 if plain
                     && matches!(self.under, Under::Models(_))
-                    && !self.pick.unselected()
+                    && !self.pick.unselected(home)
                     && self.pick.choice(home).searches_openrouter()
                     && !picker::connections_only(&self.pick.choice(home), home) =>
             {
@@ -1620,6 +1697,11 @@ impl News {
 
 impl Part for Prompt {
     fn head(&self, home: &Home, cx: &Cx) -> Option<Head> {
+        if self.review.is_some() {
+            return Some(
+                Head::of(Which::Prompt).left(vec![Token::new(Tone::Title, "Save default")]),
+            );
+        }
         if matches!(self.under, Under::OpenRouter(..)) {
             return Some(
                 Head::of(Which::Prompt)
@@ -1640,6 +1722,9 @@ impl Part for Prompt {
     }
 
     fn foot(&self, home: &Home, cx: &Cx) -> Foot {
+        if self.review.is_some() {
+            return Review::foot(cx);
+        }
         if let Under::OpenRouter(search, _) = &self.under {
             return search.foot(cx);
         }
@@ -1654,7 +1739,7 @@ impl Part for Prompt {
             };
             let enter = ends::key(cx, "Enter", "↵");
             let choice = self.pick.choice(home);
-            let action = if self.pick.unselected() || picker::needs_connection(&choice, home) {
+            let action = if self.pick.unselected(home) || picker::needs_connection(&choice, home) {
                 "review"
             } else if self.paid_choice(&choice, home).is_some() {
                 "finish"
@@ -1684,7 +1769,7 @@ impl Part for Prompt {
             Some(Word::File(_)) => Enter::Start,
             None if typing => Enter::Start,
             _ if matches!(self.under, Under::Folders(..)) => Enter::Choose,
-            _ if !pick.unselected()
+            _ if !pick.unselected(home)
                 && choice.searches_openrouter()
                 && !picker::connections_only(&choice, home) =>
             {
@@ -1723,7 +1808,7 @@ impl Part for Prompt {
             Under::Nothing
                 if !cx.tall
                     && !matches!(enter, Enter::Search)
-                    && !pick.unselected()
+                    && !pick.unselected(home)
                     && !picker::connections_only(&choice, home)
                     && !matches!(choice.target, Target::Connection(_)) =>
             {
@@ -1744,6 +1829,9 @@ impl Part for Prompt {
     }
 
     fn lines(&self, home: &Home, cx: &Cx) -> Vec<Line> {
+        if let Some(review) = &self.review {
+            return review.lines(cx);
+        }
         if let Under::OpenRouter(search, _) = &self.under {
             return search.lines(cx);
         }
@@ -1793,6 +1881,17 @@ impl Part for Prompt {
         {
             lines.extend(picker::team_hint(&pick, home, cx));
         }
+        if keys
+            && news.is_none()
+            && let Some(reason) = defaults::notice(&pick, home)
+        {
+            for row in wrap(&reason, cx.width.into(), 0) {
+                lines.push(Line::new(
+                    "default",
+                    vec![Piece::tap(Tone::Caution, row, Hit::Models.tap())],
+                ));
+            }
+        }
         if !in_foot && let Some(news) = news {
             lines.extend(news);
         }
@@ -1840,6 +1939,12 @@ impl Part for Prompt {
     }
 
     fn key(&mut self, key: Key, home: &Home, cx: &Cx) -> Did {
+        if self.review.is_some() {
+            if key != Key::plain(key.code) {
+                return Did::Done;
+            }
+            return self.confirm_default(home, key.code);
+        }
         let commits = key == Key::plain(Code::Enter)
             && !self.voice.is_open()
             && (matches!(self.under, Under::Models(_) | Under::OpenRouter(..))
@@ -1871,6 +1976,13 @@ impl Part for Prompt {
     }
 
     fn tap_at(&mut self, tap: &Tap, cell: u16, home: &Home, cx: &Cx) -> Did {
+        if self.review.is_some() {
+            return match tap.0.as_str() {
+                defaults::ACCEPT => self.confirm_default(home, Code::Enter),
+                defaults::CANCEL => self.confirm_default(home, Code::Esc),
+                _ => Did::Done,
+            };
+        }
         self.note_ultra(home);
         let hit = Hit::read(tap);
         if hit != Some(Hit::Microphone) {
@@ -2093,6 +2205,7 @@ impl Part for Prompt {
     }
 
     fn leave(&mut self) {
+        self.review = None;
         self.let_voice(Dictation::stop);
         self.under = Under::Nothing;
         // What went well has been read. A problem stays until the person types.
@@ -2291,6 +2404,10 @@ impl Part for Prompt {
                 }
             }
             // A start that came after it has the newer words.
+            (Some(Ask::Change { edit, .. }), HomeReply::Done) if self.starting().is_none() => {
+                self.say(Tone::Done, defaults::result(home, &edit), until);
+                self.flash = true;
+            }
             (Some(Ask::Default(choice)), HomeReply::Done) if self.starting().is_none() => {
                 let words = match (choice.target, choice.connection_id()) {
                     (Target::Connection(client), Some(id)) => {
@@ -2710,8 +2827,8 @@ mod tests {
  Claude       Opus 5.6   Sonnet  Fable                       cla 62% to reset
  Codex       [Astra 6.3] Sol     Terra                       coa 18% ~25h
  Antigravity  Neon  Carbon  Helium  Claude Opus  Claude Sonnet    back at 6pm
- OpenCode     Kimi K3 $  DeepSeek V4.1 Flash $  GLM 5.4 $  Mistral 5 Flash $
-              Search OpenRouter $  Qwen4 35B local
+ OpenCode     Kimi K3 $  GLM 5.4 $  Mistral 5 Flash $  Search OpenRouter $
+              Qwen4 35B local
  Mission      a manager picks the models
  Effort                                                     Shift+Tab cycle
  low  medium  high  xhigh  max  persistent                       U  Ultra off
@@ -2730,9 +2847,10 @@ mod tests {
             ("down", "[Neon]"),
             ("down", "[Claude Opus]"),
             ("down", "[Kimi K3]"),
-            ("down", "[GLM 5.4]"),
+            ("right", "[GLM 5.4]"),
+            ("left", "[Kimi K3]"),
             ("down", "[Search OpenRouter]"),
-            ("up", "[GLM 5.4]"),
+            ("up", "[Kimi K3]"),
         ] {
             t.press(key);
             let rows = t.drawn(54);
@@ -2802,8 +2920,7 @@ mod tests {
  Codex  [Astra 6.3] Sol  Terra     coa 18% ~25h
  Antgrv  Neon  Carbon  Helium           back at 6pm
          Claude Opus  Claude Sonnet
- OpnCde  Kimi K3 $  DeepSeek V4.1 Flash $
-         GLM 5.4 $  Mistral 5 Flash $
+ OpnCde  Kimi K3 $  GLM 5.4 $  Mistral 5 Flash $
          Search OpenRouter $  Qwen4 35B local
  Mission  a manager picks the models
  Effort                                  ⇧⇥ cycle
@@ -2832,11 +2949,7 @@ mod tests {
 
          Claude Sonnet
 
- OpnCde  Kimi K3 $
-
-         DeepSeek V4.1 Flash $
-
-         GLM 5.4 $
+ OpnCde  Kimi K3 $  GLM 5.4 $
 
          Mistral 5 Flash $
 
@@ -2943,9 +3056,9 @@ Claude A   1 session                    resets Mon 7pm   71%
         t.press("down down left");
         let helium = "Helium xhigh\nNo signed-in login offers Helium.\n";
         assert_eq!(t.beside(60), helium);
-        t.press("down right");
-        let glm = "GLM\nOpenRouter bills per request. Check prices before starting.\n";
-        assert_eq!(t.beside(60), glm);
+        t.press("down");
+        let mistral = "Mistral\nOpenRouter bills per request. Check prices before starting.\n";
+        assert_eq!(t.beside(60), mistral);
         t.press("down");
         let mission = "Mission\nA manager picks the models and keeps the work going.\n";
         assert_eq!(t.beside(60), mission);
@@ -3063,7 +3176,7 @@ Claude A   1 session                    resets Mon 7pm   71%
             ("@n enter", "Neon xhigh"),
             ("@a enter", "Astra persistent"),
             ("@c enter", "Carbon high"),
-            ("@d enter", "DeepSeek"),
+            ("@opencode enter", "Kimi"),
             ("@f enter", "Fable max"),
             ("@h enter", "Helium xhigh"),
             ("@k enter", "Kimi"),
@@ -3136,7 +3249,7 @@ Claude A   1 session                    resets Mon 7pm   71%
             (
                 3,
                 "Opus low, Fable max, Sonnet max, Astra persistent, Sol max, Terra max, Carbon high, \
-                 Neon xhigh, Helium xhigh, Kimi, DeepSeek, Mission, Terra low",
+                 Neon xhigh, Helium xhigh, Kimi, Mission, Terra low",
             ),
             (4, "Opus medium, Opus high, Mistral"),
         ] {
@@ -3971,17 +4084,24 @@ Claude A   1 session                    resets Mon 7pm   71%
         t.press("ctrl+s");
         assert!(t.sent.is_empty(), "it is the default already");
         t.press("@sol shift+tab ctrl+s");
-        let choice = Choice {
-            openrouter_model: None,
-            target: Target::Model(Family::Sol),
-            effort: Some(vapor_proto::home::Effort::Max),
-            ultra: true,
-            folder: None,
-            login: None,
-        };
-        assert_eq!(t.sent, [HomeRequest::SetDefault { choice }]);
+        assert_eq!(
+            t.sent,
+            [HomeRequest::ChangeDefault {
+                revision: t.home.choices.personal.revision.clone(),
+                edit: DefaultEdit::Model {
+                    client: Client::Codex,
+                    model: Some(Family::Sol),
+                    effort: Some(Effort::Max),
+                    ultra: true,
+                    previous: None
+                }
+            }]
+        );
         t.reply(HomeReply::Done);
-        assert_eq!(t.line(), "Codex Sol max Ultra is the default.");
+        assert_eq!(
+            t.line(),
+            "Sol saved for Codex. Home starts with Claude Code."
+        );
         t.prompt.leave();
         assert!(
             t.line().starts_with("Codex · Sol · max  Ultra"),
@@ -4000,7 +4120,10 @@ Claude A   1 session                    resets Mon 7pm   71%
             t.press("@fable space @max space ctrl+s");
             if confirmed_first {
                 t.reply(HomeReply::Done);
-                assert_eq!(t.line(), "Claude Fable max is the default.");
+                assert_eq!(
+                    t.line(),
+                    "Fable saved for Claude Code. Home starts with Claude Code."
+                );
             }
             t.press("enter");
             if !confirmed_first {
@@ -4121,7 +4244,7 @@ Claude A   1 session                    resets Mon 7pm   71%
         t.press("tab right");
         assert!(t.line().starts_with("Codex · Sol · xhigh"), "{}", t.line());
         t.press("down down");
-        assert!(t.line().starts_with("OpenCode · DeepSeek"), "{}", t.line());
+        assert!(t.line().starts_with("OpenCode · GLM"), "{}", t.line());
         assert!(!t.line().contains("max"), "{}", t.line());
         assert!(t.line().contains("pay per use"), "{}", t.line());
         t.press("up up left");
@@ -4396,7 +4519,17 @@ Claude A   1 session                    resets Mon 7pm   71%
         assert_eq!(t.line(), "Claude Opus max is the default.");
         assert!(t.sent.is_empty(), "nothing differs from it");
         let (t, _) = run("@sol space /default enter");
-        assert!(matches!(&t.sent[..], [HomeRequest::SetDefault { .. }]));
+        assert!(matches!(
+            &t.sent[..],
+            [HomeRequest::ChangeDefault {
+                edit: DefaultEdit::Model {
+                    model: Some(Family::Sol),
+                    effort: None,
+                    ..
+                },
+                ..
+            }]
+        ));
         let (t, _) = run("@sol space @site space /clear enter");
         assert!(t.head().starts_with("Claude · Opus 5.6 · max "));
         assert_eq!(t.place(), "~/src/site", "the folder is where the person is");
@@ -4710,14 +4843,21 @@ Claude A   1 session                    resets Mon 7pm   71%
         t.paste(TEXT);
         t.cx.width = Margins::of(40).width;
         t.press("tab down ctrl+s");
-        let [HomeRequest::SetDefault { choice }] = t.sent.as_slice() else {
-            panic!("{:?}", t.sent)
-        };
-        vapor_core::choice::make_default(&mut t.home.choices, choice);
+        assert!(matches!(
+            t.sent.as_slice(),
+            [HomeRequest::ChangeDefault {
+                edit: DefaultEdit::Model {
+                    model: Some(Family::Neon),
+                    ..
+                },
+                ..
+            }]
+        ));
+        t.home.choices.models.push(Family::Neon);
         t.home.choices.instead = None;
         t.reply(HomeReply::Done);
         t.press("esc");
-        assert_eq!(t.home.choices.default.target, Target::Model(Family::Neon));
+        assert_eq!(t.home.choices.default.target, Target::Model(Family::Opus));
         assert!(t.head().contains("Astra"), "{}", t.head());
         t.press("enter");
         assert!(matches!(

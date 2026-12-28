@@ -7,6 +7,8 @@
 //! read for it. The words stay in memory and go to that screen, so never log or store one. The
 //! start of a first request is the only exception: it names a session that a person started.
 
+mod opencode;
+
 use super::live::{Changes, Facts, Lines, Pulls, Sights};
 use crate::http::Peer;
 use crate::state::DaemonState;
@@ -15,7 +17,7 @@ use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::time::Duration;
 use tokio::{sync::watch, time::Instant};
-use vapor_proto::home::{Now, Recent, Secs, Session};
+use vapor_proto::home::{Family, Moment, Now, Recent, Secs, Session};
 use vapor_proto::{AccountId, AccountRecord, NATIVE_SESSION_FACET, ProviderKind};
 use vapor_providers::recent::Record;
 use vapor_store::locks::Mutex;
@@ -438,9 +440,14 @@ pub(super) fn conversation(
     id: &str,
 ) -> Option<Vec<vapor_proto::home::Moment>> {
     let place = Place::at(state, id)?;
-    let mut record = place.find(state)?.for_detail();
-    read_detail(&mut record).ok()?;
-    place.current(state, id).then(|| record.moments())
+    let moments = if place.opencode.is_some() {
+        opencode::read(&state.effective_home_dir(), &place, true)?
+    } else {
+        let mut record = place.find(state)?.for_detail();
+        read_detail(&mut record).ok()?;
+        record.moments()
+    };
+    place.current(state, id).then_some(moments)
 }
 
 /// At most the three bounded windows, even when the record is replaced mid-read.
@@ -464,6 +471,7 @@ fn clock() -> Secs {
 #[derive(Clone)]
 struct Place {
     client: ProviderKind,
+    opencode: Option<opencode::Source>,
     id: String,
     login: AccountId,
     folder: String,
@@ -473,6 +481,7 @@ impl Place {
     fn current(&self, state: &DaemonState, id: &str) -> bool {
         Self::at(state, id).is_some_and(|now| {
             self.client == now.client
+                && self.opencode == now.opencode
                 && self.id == now.id
                 && self.folder == now.folder
                 && self.shares(state, &now.login)
@@ -490,10 +499,32 @@ impl Place {
             if native["provider"] != task.provider.as_str() {
                 return None;
             }
+            let id = native["id"].as_str()?;
+            let login = task.conversation_account()?;
+            let opencode = if login.0 == super::models::OPENCODE {
+                if task.provider != ProviderKind::Claude
+                    || !vapor_providers::opencode::session_id(id)
+                {
+                    return None;
+                }
+                Some(
+                    match vapor_proto::dispatch::Started::of(task).map(|s| s.family) {
+                        Some(Family::Local) => opencode::Source::Local,
+                        Some(f) if f.client() == vapor_proto::home::Client::OpenCode => {
+                            opencode::Source::OpenRouter
+                        }
+                        None => opencode::Source::Unknown,
+                        _ => return None,
+                    },
+                )
+            } else {
+                None
+            };
             let place = Self {
                 client: task.provider,
-                id: native["id"].as_str()?.to_owned(),
-                login: task.conversation_account()?,
+                opencode,
+                id: id.to_owned(),
+                login,
                 folder: task.cwd.clone(),
             };
             task.account_id
@@ -565,6 +596,7 @@ struct Seen {
     detail: Option<u64>,
     place: Option<Place>,
     record: Option<Record>,
+    open_words: Vec<Moment>,
     changes: Changes,
     pulls: Pulls,
     /// Whether the screen had room for its words at the last reading.
@@ -582,6 +614,7 @@ impl Seen {
             detail: None,
             place: None,
             record: None,
+            open_words: Vec::new(),
             changes: Changes::default(),
             pulls: Pulls::default(),
             tile: false,
@@ -641,8 +674,27 @@ impl Seen {
             .is_none_or(|old| !old.current(state, session))
         {
             self.record = None;
+            self.open_words.clear();
             self.again = self.last;
             self.place = Place::at(state, session);
+        }
+        if let Some(place) = self.place.as_ref().filter(|p| p.opencode.is_some()) {
+            if !tile {
+                self.open_words.clear();
+                return None;
+            }
+            let moments = opencode::read(&state.effective_home_dir(), place, self.detail.is_some())
+                .unwrap_or_default();
+            if !opened && self.open_words == moments {
+                return None;
+            }
+            self.open_words.clone_from(&moments);
+            return Some(Recent {
+                session: session.to_owned(),
+                seq: 0,
+                more: false,
+                moments,
+            });
         }
         if self.record.is_none() && self.last >= self.again {
             self.again = self.last + MISSING;

@@ -916,3 +916,63 @@ fn session_work_follows_its_owner_without_replacing_a_reply() {
         "{shown}"
     );
 }
+
+// [sessions.open] No summary grant is needed to read the selected reply.
+#[test]
+fn opencode_latest_follows_a_finished_session_and_an_interrupted_turn() {
+    for cols in [40, 60, 80, 120, 240] {
+        let mut home = sample::busy();
+        home.needs.clear();
+        home.chapters.clear();
+        home.recent.clear();
+        let session = home.sessions.iter_mut().find(|s| s.id == "s0").unwrap();
+        session.client = Client::OpenCode;
+        session.state = SessionState::Done;
+        session.summary.clear();
+        let mut screen = opened(home, true, cols, 32);
+        screen.frame();
+        screen.read_session("s0".into());
+        screen.frame();
+        let mut recent = Recent {
+            session: "s0".into(),
+            seq: 1,
+            more: false,
+            moments: Vec::new(),
+        };
+        for (ask, kind, reply) in [
+            ("Test the fix", MomentKind::Said, "Two tests passed."),
+            ("Repeat the run", MomentKind::Update, "Turn interrupted."),
+        ] {
+            for (kind, msg) in [(MomentKind::Asked, ask), (kind, reply)] {
+                recent.moments.push(
+                    serde_json::from_value(serde_json::json!({
+                        "kind":kind,"text":msg,"at":sample::NOW
+                    }))
+                    .unwrap(),
+                );
+            }
+            recent.seq += 1;
+            screen.daemon(
+                FromDaemon::Event(HomeEvent::Change(Box::new(HomeChange {
+                    version: screen.home.version + 1,
+                    recent: vec![recent.clone()],
+                    ..HomeChange::default()
+                }))),
+                1000 * recent.seq,
+            );
+            let shown = text(&mut screen);
+            assert!(
+                shown.contains(ask)
+                    && shown.contains(reply)
+                    && !shown.contains("No answer to show yet"),
+                "{cols}\n{shown}"
+            );
+            if kind == MomentKind::Update {
+                assert!(
+                    shown.contains("PREVIOUS ANSWER") && shown.contains("Two tests passed."),
+                    "{cols}\n{shown}"
+                );
+            }
+        }
+    }
+}

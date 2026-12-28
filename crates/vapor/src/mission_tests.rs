@@ -327,6 +327,10 @@ fn a_wrong_command_says_what_to_write() {
         (&["worker", "tell", "w2"], "Write what to tell"),
         (&["worker", "stop", "w2", "--model", "sol"], "new worker"),
         (&["worker", "start", "a", "--model", "gpt"], "called gpt"),
+        (
+            &["worker", "start", "a", "--model", "deepseek"],
+            "called deepseek",
+        ),
         (&["worker"], "worker start"),
         (&["edit"], "Say what to change"),
         (&["edit", "docs", "--json"], "Say what to change"),

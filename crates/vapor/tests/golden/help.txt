@@ -62,8 +62,10 @@ USAGE:
       Read one setting with `vapor settings claim-resets`. To leave free resets
       for you to claim, run `vapor settings claim-resets off`.
       Switches apply to open sessions too. A client that already runs its own
-      reviewer keeps it until it exits. Model quality sets the default for new
-      sessions. --json prints the whole list.
+      reviewer keeps it until it exits. Default effort applies to new sessions
+      unless you saved an effort for that model. --json prints the whole list.
+      Choose subscription models in Settings > New sessions or under [defaults]
+      in ~/.config/vapor/config.toml. Connections use their own models.
   vapor local [status [--json]]           Check Ollama, host memory, disk, and local models
   vapor local setup [--model <tag>] [--yes]  Guided Ollama and open model setup
   vapor local models [--json]             List curated and installed local Ollama models

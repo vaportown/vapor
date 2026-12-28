@@ -86,8 +86,11 @@ pub(crate) fn listed(rows: &[Line]) -> Vec<String> {
         else {
             return None;
         };
-        let named = ["(•)", "( )", "[✓]", "[ ]"].contains(&mark.as_str());
         let on = if line.marked { "> " } else { "" };
+        if line.key == REVIEW {
+            return Some(format!("{on}{mark}"));
+        }
+        let named = ["(•)", "( )", "[✓]", "[ ]", "N  "].contains(&mark.as_str());
         named.then(|| format!("{on}{mark}{name}"))
     });
     named.collect()
@@ -125,7 +128,7 @@ fn a_sentence_stands_beside_its_name_or_under_it() {
     // Each has one row, except for the two that nobody may miss: what goes through without the
     // person, and who reads their text at what price.
     let beside = "\
-Model quality for new sessions     Best uses up your limits sooner.
+Default effort for new sessions    Best uses up your limits sooner.
 (•) Best                           Opus max, Astra persistent, Neon xhigh.
 ( ) Balanced                       Opus, Astra, and Neon at medium.
 
@@ -144,7 +147,7 @@ Vapor does these without asking.
     }
     // The models are short, so they still stand beside their words here.
     let under = "\
-Model quality for new sessions
+Default effort for new sessions
 Best uses up your limits sooner.
 (•) Best   Opus max, Astra persistent, Neon xhigh.
 ( ) Balanced  Opus, Astra, and Neon at medium.
@@ -169,7 +172,7 @@ Vapor does these without asking.
     assert_eq!(text(&rows(&list, 50, 22).lines), under);
     // On a phone, everything to press has space under it.
     let phone = "\
-Model quality for new sessions
+Default effort for new sessions
 Best uses up your limits sooner.
 
 (•) Best
@@ -194,7 +197,7 @@ Vapor does these without asking.
     // The narrowest one has no room for the longest names in one row.
     let shown = text(&rows(&list, 27, 0).lines);
     let start = "\
-Model quality for new
+Default effort for new
 sessions
 Best uses up your
 limits sooner.
@@ -269,7 +272,7 @@ fn under_the_names_the_list_uses_the_room_there_is() {
 
     // What nobody may miss has its place in the shortest one, too.
     let shortest = "\
-Model quality for new sessions
+Default effort for new sessions
 (•) Best   Opus max, Astra persistent, Neon xhigh.
 ( ) Balanced  Opus, Astra, and Neon at medium.
 
@@ -461,22 +464,22 @@ fn the_quality_shows_what_new_sessions_start_with() {
     };
     let none = Chosen::default();
     let best = "\
-Model quality for new sessions  Best uses up your limits sooner.
-(•) Best                        Opus max, Astra persistent, Neon xhigh.
-( ) Balanced                    Opus, Astra, and Neon at medium.";
+Default effort for new sessions  Best uses up your limits sooner.
+(•) Best                         Opus max, Astra persistent, Neon xhigh.
+( ) Balanced                     Opus, Astra, and Neon at medium.";
     let balanced = best.replace("(•) Best", "( ) Best");
     let balanced = balanced.replace("( ) Balanced", "(•) Balanced");
     let mut settings = sample::quiet().settings;
     assert_eq!(shown(&settings, &none), best);
     assert_eq!(shown(&settings, &choose(Quality::Balanced)), balanced);
 
-    // A model that the person saved goes before both, until they choose one of them.
+    // The default effort and the saved model are independent.
     settings.quality.as_mut().unwrap().saved = Some("Opus high".into());
     let saved = "\
-Model quality for new sessions  You saved Opus high. Best or Balanced
-                                replaces it.
-( ) Best                        Opus max, Astra persistent, Neon xhigh.
-( ) Balanced                    Opus, Astra, and Neon at medium.";
+Default effort for new sessions  You saved Opus high. Saved effort
+                                 takes priority.
+(•) Best                         Opus max, Astra persistent, Neon xhigh.
+( ) Balanced                     Opus, Astra, and Neon at medium.";
     assert_eq!(shown(&settings, &none), saved);
     for (quality, then) in [(Quality::Best, best), (Quality::Balanced, &balanced)] {
         let then = then.replacen('\n', "\n\n", 1);
@@ -493,7 +496,7 @@ Model quality for new sessions  You saved Opus high. Best or Balanced
     // Without a client there are no models to name.
     let settings = quality(|row| (row.best, row.balanced) = (String::new(), String::new()));
     let words = "\
-Model quality for new sessions  Best uses up your limits sooner.
+Default effort for new sessions  Best uses up your limits sooner.
 (•) Best
 ( ) Balanced";
     assert_eq!(shown(&settings, &none), words);
@@ -739,7 +742,7 @@ fn one_that_is_fixed_says_why_and_keeps_its_value() {
     assert_eq!(
         text(&rows(&list, 48, 11).lines),
         "\
-Model quality for new sessions
+Default effort for new sessions
 Set in the service.
 (•) Best Opus max, Astra persistent, Neon xhigh.
 ( ) Balanced  Opus, Astra, and Neon at medium.
@@ -813,14 +816,17 @@ fn enter_does_to_an_item_what_the_words_say() {
 }
 
 #[test]
-fn either_quality_takes_the_place_of_a_saved_model() {
+fn saved_models_leave_the_default_effort_selected() {
     let settings = quality(|row| row.saved = Some("Opus high".into()));
     for quality in Quality::ALL {
         let list = List::of(&[], &settings, &Chosen::default());
-        assert!(list.items.iter().all(|item| !item.on));
+        assert!(item(&list, What::Quality(Quality::Best)).on);
         let mut chosen = Chosen::default();
         chosen.turn(item(&list, What::Quality(quality)));
-        assert_eq!(chosen, choose(quality));
+        assert_eq!(
+            chosen.quality,
+            (quality != Quality::Best).then_some(quality)
+        );
         let list = List::of(&[], &settings, &chosen);
         assert!(item(&list, What::Quality(quality)).on);
     }

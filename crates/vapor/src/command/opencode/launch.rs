@@ -381,6 +381,8 @@ pub(super) async fn start_with(
         login,
         catalog: offers.catalog,
         model: selection.model.as_str().into(),
+        // [prompt.start] Home reviewed only the one offer bound to the receipt.
+        switches: Vec::new(),
         zdr: true,
     });
     vapor_os::process::adopt_orphans();
