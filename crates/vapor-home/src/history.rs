@@ -43,9 +43,10 @@ fn keep(text: &str, adjacent: Option<&String>) -> bool {
 
 impl History {
     pub(crate) fn for_projects(&self) -> impl Iterator<Item = &str> {
-        self.sent.iter().enumerate().filter_map(|(i, prompt)| {
-            (!self.excluded.get(i).copied().unwrap_or(false)).then_some(prompt.as_str())
-        })
+        self.sent
+            .iter()
+            .zip(&self.excluded)
+            .filter_map(|(prompt, excluded)| (!excluded).then_some(prompt.as_str()))
     }
 
     pub(crate) fn exclusions(&self) -> &VecDeque<bool> {
@@ -65,7 +66,7 @@ impl History {
     }
 
     pub(crate) fn exclude_from_projects(&mut self, prompt: &str) {
-        self.excluded.resize(self.sent.len(), false);
+        self.excluded.resize(self.sent.len(), true);
         for (text, excluded) in self.sent.iter().zip(&mut self.excluded) {
             if text == prompt {
                 *excluded = true;
@@ -94,6 +95,12 @@ impl History {
 
     pub fn browsing(&self) -> bool {
         self.depth != 0
+    }
+
+    // A late reply can evict the entry on screen. Older histories lack flags.
+    // Keep the folder unless the recalled request has a known destination.
+    pub(crate) fn allows_project(&self) -> bool {
+        !self.browsing() || self.excluded.get(self.depth - 1) == Some(&false)
     }
 
     /// Call when the person changes or submits the field, including a recalled prompt.
@@ -230,12 +237,28 @@ mod tests {
         assert_eq!(field, "0");
         history.started("100");
         history.started("101");
+        assert!(!history.allows_project());
         assert_eq!(history.older(&field), None);
         for n in 2..=101 {
             assert_eq!(history.newer().unwrap(), n.to_string());
+            assert!(history.allows_project());
         }
         assert_eq!(history.newer(), Some("draft"));
         assert_eq!(history.newer(), None);
+    }
+
+    // [prompt.choice]
+    #[test]
+    fn unknown_destinations_stay_unknown_after_an_unrelated_start() {
+        let mut history = History::deserialize(&json!(["Fix Orchard"])).unwrap();
+        assert_eq!(history.older(""), Some("Fix Orchard"));
+        assert!(!history.allows_project());
+        history.started("another task");
+        history.exclude_from_projects("another task");
+        assert!(!history.allows_project());
+        assert_eq!(history.for_projects().count(), 0);
+        history.edited();
+        assert!(history.allows_project());
     }
 
     #[test]

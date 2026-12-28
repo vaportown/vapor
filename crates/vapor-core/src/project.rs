@@ -285,12 +285,13 @@ impl Index {
         let mut sentence = 0;
         let mut starts = Vec::new();
         let mut mentioned = None;
+        let mut code_span = None;
         if text.contains(invisible) {
             return None;
         }
         for line in text.lines() {
             let line = line.trim();
-            if pasted(line) {
+            if pasted(line) || describes_task(&words) {
                 return None;
             }
             for raw in line.split(|c: char| c.is_whitespace() || ",;!()[]{}<>".contains(c)) {
@@ -298,30 +299,32 @@ impl Index {
                 if word.is_empty() {
                     continue;
                 }
-                if word.starts_with(['"', '\'', '`', '“', '‘']) {
+                // A single code span in a folder instruction may name a
+                // checkout. Never interpret a quoted instruction as a request.
+                let word = if let Some(rest) = word.strip_prefix('`') {
+                    let name = rest.strip_suffix('`')?;
+                    let before = words.strip_suffix(&["the"]).unwrap_or(&words);
+                    if !matches!(before.last(), Some(&"in" | &"into" | &"on"))
+                        || self.owner(name).is_none()
+                        || describes_task(&words)
+                    {
+                        return None;
+                    }
+                    if code_span.replace(words.len()).is_some() {
+                        return None;
+                    }
+                    name
+                } else if word.starts_with(['"', '\'', '“', '‘']) {
                     return None;
-                }
+                } else {
+                    word
+                };
                 let word = word
                     .strip_suffix("'s")
                     .or_else(|| word.strip_suffix("’s"))
                     .unwrap_or(word);
                 let prev = words.last().copied().unwrap_or_default();
-                if (matches!(prev, "this" | "current" | "same")
-                    && (repository(word)
-                        || has(
-                            "folder directory app application site workspace checkout",
-                            word,
-                        ))
-                    && (word != "project"
-                        || prev != "this"
-                        || mentioned.is_none()
-                        || words.ends_with(&["in", "this"])))
-                    || (word == "here"
-                        && (has("stay work remain edit change", prev)
-                            || (mentioned
-                                .is_some_and(|at| at >= sentence && words.len() - at <= 6)
-                                && !words[sentence..].contains(&"show"))))
-                {
+                if overrides(&words, word, sentence, mentioned) {
                     return None;
                 }
                 // A local basename cannot verify the owner in a forge URL.
@@ -334,17 +337,28 @@ impl Index {
                 }
                 let Some(name) = mention(word) else { continue };
                 if self.owner(name).is_some() {
+                    if name != word && (prev == "open" || words.ends_with(&["go", "to"])) {
+                        return None;
+                    }
                     mentioned = Some(words.len());
                 }
                 header |= raw.ends_with(':') && words.is_empty();
                 starts.push(sentence);
                 words.push(name);
+                // A pasted task may start on this line or the next one.
+                if raw.ends_with(':') && describes_task(&words) {
+                    return None;
+                }
                 if raw.ends_with(['.', '?']) && !word.contains('.') {
                     sentence = words.len();
                 }
             }
         }
 
+        // A request for directions names the folder without choosing it.
+        if directions(&words) {
+            return None;
+        }
         let mut target = None;
         let mut intended = false;
         let mut competing = false;
@@ -373,6 +387,13 @@ impl Index {
                     before,
                     [.., "project" | "repo" | "directory", "named" | "called"]
                 );
+            // A code span may name a symbol in the current project.
+            if code_span == Some(i)
+                && !labeled
+                && !matches!(before, [.., "work" | "working", "in" | "on"])
+            {
+                return None;
+            }
             let heading = header && i == 0 && word.len() >= 3;
             // A repository label following a name is part of that name,
             // even if there is also a checkout called "repo".
@@ -401,9 +422,15 @@ impl Index {
             }
             target = Some(id);
             let clause = &words[starts[i]..i];
-            intended |= direct(clause, after, labeled);
+            intended |= direct(
+                clause,
+                after,
+                labeled || heading,
+                word.contains(['.', '-', '_']),
+            );
         }
         if competing
+            || (words.contains(&"either") && words.contains(&"or"))
             || words.windows(2).any(|w| {
                 matches!(
                     w,
@@ -446,14 +473,87 @@ fn invisible(c: char) -> bool {
         || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{fffd}')
 }
 
-fn pasted(line: &str) -> bool {
-    line.starts_with(['>', '$', '#', '{', '['])
-        || line.split_whitespace().next().is_some_and(|first| {
+// An instruction to edit a quotation or pasted task can contain a complete
+// folder instruction of its own. The outer request takes precedence.
+fn describes_task(before: &[&str]) -> bool {
+    before.iter().rev().take(12).any(|w| {
+        has(
+            "prompt quote message example tutorial translate checklist rewrite",
+            w,
+        )
+    })
+}
+
+fn directions(words: &[&str]) -> bool {
+    // A command inside a request for an alias or instructions is an example.
+    if words.contains(&"cd") && !matches!(words, ["cd", ..] | ["please", "cd", ..]) {
+        return true;
+    }
+    words.windows(2).any(|w| {
+        matches!(
+            w,
+            ["which", "directory" | "folder"] | ["path", "of" | "to"] | ["how", "to"]
+        )
+    }) || ((words.contains(&"where") || words.windows(2).any(|w| w == ["get", "to"]))
+        && words
+            .iter()
+            .any(|w| repository(w) || has("path directory folder finder", w)))
+}
+
+// Check the entire request before either name or history wins. A new
+// checkout can have the same name as one the person already trusts.
+fn overrides(words: &[&str], word: &str, sentence: usize, mentioned: Option<usize>) -> bool {
+    let prev = words.last().copied().unwrap_or_default();
+    let clause = &words[sentence..];
+    if word == "here" {
+        // "Inspect the manifest here" binds the work to this folder,
+        // even if the previous sentence described a different project.
+        return has("stay work working remain edit change it look", prev)
+            || matches!(clause, [.., verb, "the" | "our" | "this", _] | [.., verb, _]
+                if has(ACTION, verb) || *verb == "inspect")
+            || (mentioned.is_none()
+                && clause.iter().rev().take(3).any(|w| has("the this our", w)))
+            || (mentioned.is_some_and(|at| at >= sentence && words.len() - at <= 6)
+                && !clause.contains(&"show"));
+    }
+    if repository(word)
+        && clause.iter().rev().take(6).any(|w| {
             has(
-                "git npm pnpm yarn cargo brew curl wget traceback error: warning: fatal: info: debug:",
-                first,
+                "new brand-new create initialize which next naming sibling",
+                w,
             )
         })
+    {
+        return true;
+    }
+    if matches!(prev, "this" | "current" | "same")
+        && (repository(word) || has("folder directory app application site workspace", word))
+    {
+        return word != "project"
+            || prev != "this"
+            || mentioned.is_none()
+            || words.ends_with(&["in", "this"]);
+    }
+    (word == "browser" && clause.contains(&"open"))
+        || (word == "switching" && prev == "before")
+        || (word == "reference" && !has("api code command", prev))
+        || (has("folders directories projects repos", word)
+            && has("switch change", prev)
+            && clause.iter().rev().take(4).any(|w| has(NEGATION, w)))
+}
+
+fn pasted(line: &str) -> bool {
+    let command = line.split_whitespace().next().is_some_and(|first| {
+        has(
+            "git npm pnpm yarn cargo brew curl wget traceback error: warning: fatal: info: debug:",
+            first,
+        )
+    });
+    command
+        || line.starts_with(['>', '$', '#', '{', '['])
+        || line.starts_with("- ")
+        || line.starts_with("fix(")
+        || line.starts_with("feat(")
         || (line.starts_with(|c: char| c.is_ascii_digit())
             && line
                 .split_whitespace()
@@ -490,6 +590,7 @@ const REFERENCE: &str = "leave compare vs versus unlike reminds run install usin
     examples e.g mirror dependency dependencies compatible upgrade bump mention point \
     support shortcut bindings screenshot url task badge see";
 const COMMON: &str = "monday tuesday wednesday thursday friday saturday sunday devtools screenshots workers \
+    chrome safari firefox xcode figma blender sketch logic brew docker git npm cargo record \
     plan sync journal rust swift python java kotlin ruby typescript javascript golang test \
     tests docs news build server client home tools browser code work website site data \
     local main model script images files api web app db log logs check help review install \
@@ -532,7 +633,18 @@ fn comparison(pair: &[&str]) -> bool {
         || matches!(pair, ["like", item] if has("the how that those this our their", item))
 }
 
-fn direct(before: &[&str], after: &[&str], labeled: bool) -> bool {
+// A preposition alone can introduce a language, a tool, or an example.
+// Look for a change or a symptom in the same clause as the name.
+fn work(words: &[&str]) -> bool {
+    const CHANGE: &str = "work working implement add adjust move remove replace make finish switch show \
+        broken error crashes fails hangs freezes bug regression";
+    words
+        .iter()
+        .take(24)
+        .any(|w| has(ACTION, w) || has(CHANGE, w))
+}
+
+fn direct(before: &[&str], after: &[&str], labeled: bool, identifier: bool) -> bool {
     let last = before.last().copied().unwrap_or_default();
     let next = after.first().copied().unwrap_or_default();
     let action = before
@@ -544,8 +656,13 @@ fn direct(before: &[&str], after: &[&str], labeled: bool) -> bool {
     let wish = before.ends_with(&["i'd", "like"]) || before.ends_with(&["i’d", "like"]);
     let references = before.strip_suffix(&["see", "why"]).unwrap_or(before);
     if references.iter().rev().take(12).any(|w| has(REFERENCE, w))
-        || before.windows(2).rev().take(10).any(comparison)
-        || before.ends_with(&["how", "to", "open"])
+        || before
+            .windows(2)
+            .rev()
+            .take(10)
+            .any(|w| comparison(w) || w == ["used", "to"])
+        || matches!(before, [.., "what" | "where", "does" | "is"])
+        || (last == "the" && (next == "of" || after.starts_with(&["on", "this"])))
         || (last == "for"
             && before
                 .iter()
@@ -553,7 +670,7 @@ fn direct(before: &[&str], after: &[&str], labeled: bool) -> bool {
                 .take(4)
                 .any(|word| has("docs documentation integration client plugin", word)))
         || has(
-            "in about sent said asked wrote suggested reported told",
+            "in about sent said asked wrote suggested reported told mentioned",
             next,
         )
         || (!wish && has("like of as than with against", action))
@@ -565,13 +682,37 @@ fn direct(before: &[&str], after: &[&str], labeled: bool) -> bool {
     {
         return false;
     }
+    let location = has("in on at inside within", action)
+        && (work(before)
+            || work(after)
+            || matches!(before, ["in" | "on"])
+            || before.ends_with(&["look", "at"])
+            || before.ends_with(&["look", "at", "the"])
+            || after.starts_with(&["is", "too"])
+            || matches!(
+                after,
+                [
+                    "i",
+                    "can't" | "can’t" | "don't" | "don’t",
+                    "see" | "find",
+                    ..
+                ]
+            ));
     labeled
+        || (before == ["for"] && work(after))
         || wish
-        || (before.is_empty() && !next.is_empty() && !has("a the our this that", next))
-        || has("in on at inside", action)
+        || (before.is_empty()
+            && !next.is_empty()
+            && (identifier
+                || has(
+                    "crashes fails hangs freezes stopped shows keeps won't won’t doesn't doesn’t isn't isn’t bug regression panel menu",
+                    next,
+                )))
+        || location
         || before.ends_with(&["check", "out"])
         || (last == "need" && next == "to")
-        || has("should needs must", next)
+        || has("should must", next)
+        || (next == "needs" && !matches!(after.get(1), Some(&"a" | &"an")))
         || has(ACTION, action)
         || (last == "to"
             && before
@@ -580,7 +721,10 @@ fn direct(before: &[&str], after: &[&str], labeled: bool) -> bool {
                 .take(7)
                 .any(|w| has("add back switch return move", w)))
         || (before.len() < 16
-            && (has("for make does is think how why", last) || has("is has does was had", next)))
+            && (has("make think how why", last)
+                || (before.ends_with(&["why", "does"])
+                    && has("crash hang fail freeze exit stop restart", next))
+                || (before.is_empty() && has("has does is", next))))
 }
 
 fn split_case(text: &str, result: &mut String) {
