@@ -82,6 +82,8 @@ pub struct Options {
     pub usage_history: Option<fn() -> Option<HarnessQuotaHistory>>,
     /// Fetch only when the person opens Search OpenRouter.
     pub openrouter: Option<crate::openrouter::Load>,
+    /// Fetch terms after the person chooses a paid model.
+    pub openrouter_launch: Option<crate::openrouter::launch::Prepare>,
     /// Somebody may speak where they can type. The microphone opens only at their key.
     pub voice: bool,
 }
@@ -102,6 +104,7 @@ impl Default for Options {
             feed: None,
             usage_history: None,
             openrouter: None,
+            openrouter_launch: None,
             voice: false,
         }
     }
@@ -135,6 +138,7 @@ impl Options {
             feed: None,
             usage_history: None,
             openrouter: None,
+            openrouter_launch: None,
             voice: true,
         }
     }
@@ -374,6 +378,7 @@ impl Edits {
         if old["field"]["text"] != new["field"]["text"]
             || old["pick"] != new["pick"]
             || old["pending"] != new["pending"]
+            || old["openrouter_queue"] != new["openrouter_queue"]
         {
             // The two processes have different start times. Count from the read,
             // even when the drawing thread was still waiting for the terminal.
@@ -471,6 +476,7 @@ fn drive_loop<'a>(
     prompt.reader = Some(FolderReader::new(into.clone()));
     prompt.projects = crate::projects::Catalog::new(into.clone());
     prompt.openrouter.source = options.openrouter.map(|load| (load, into.clone()));
+    prompt.paid.source = options.openrouter_launch.map(|load| (load, into.clone()));
     // Each field has a voice of its own, because a voice gives every word only once.
     let voice = || {
         let into = into.clone();
@@ -693,7 +699,9 @@ fn drive_loop<'a>(
                         if let Some(into) = &keeper
                             && matches!(
                                 request,
-                                HomeRequest::Start { .. } | HomeRequest::StartInProject { .. }
+                                HomeRequest::Start { .. }
+                                    | HomeRequest::StartInProject { .. }
+                                    | HomeRequest::StartOpenRouter { .. }
                             )
                         {
                             starting = Some(number);

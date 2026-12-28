@@ -240,6 +240,17 @@ impl TryFrom<String> for OpenRouterModel {
     }
 }
 
+/// Compares the terms shown on this computer with a fresh quote. This is
+/// neither a credential nor proof that the person pressed Enter.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenRouterReview {
+    pub model: OpenRouterModel,
+    /// The login shell in Rex may have different defaults from Home.
+    pub permissions: crate::session_approval::PermissionMode,
+    pub continue_turns: bool,
+    pub terms: [u8; 32],
+}
+
 pub fn valid_openrouter_model(id: &str) -> bool {
     let id = id.strip_suffix(":free").unwrap_or(id);
     id.len() <= 160
@@ -1838,6 +1849,15 @@ pub enum HomeRequest {
         project: Box<ProjectMatch>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         instead_of: Option<Choice>,
+    },
+    /// A person reviewed a paid start on this screen. Without a review,
+    /// only check whether the same start reached the daemon before a restart.
+    StartOpenRouter {
+        key: String,
+        prompt: String,
+        choice: Choice,
+        project: Option<Box<ProjectMatch>>,
+        review: Option<OpenRouterReview>,
     },
     /// Brings a session's pane forward, or reopens a closed session.
     Open {

@@ -32,7 +32,7 @@ mod connections;
 mod harness_login;
 mod opencode;
 pub use opencode::SummaryRoute;
-pub(crate) use opencode::openrouter_models;
+pub(crate) use opencode::{launch as openrouter_launch, openrouter_models};
 mod settings;
 mod shepherd;
 mod to_daemon;
@@ -2538,9 +2538,9 @@ async fn run_provider(
             session_id: config.session_id.clone(),
             account_id: resume.account.clone(),
             rex_block: rex_env.block.clone(),
-            native_session_id: Some(resume.id.clone()),
+            native_session_id: None,
         };
-        to_daemon::register_resume(&client, id, &request).await?;
+        to_daemon::confirm_attachment(&client, id, request, &resume.id).await?;
         native_resume = true;
     }
     config.extra_args = extra_args;
@@ -2611,17 +2611,7 @@ async fn run_provider(
         ),
     );
     let limits = vapor_proto::session_approval::Limits {
-        permissions: match permission_limit {
-            crate::approvals::ApprovalMode::Auto => {
-                vapor_proto::session_approval::PermissionMode::Auto
-            }
-            crate::approvals::ApprovalMode::Review => {
-                vapor_proto::session_approval::PermissionMode::Review
-            }
-            crate::approvals::ApprovalMode::Off => {
-                vapor_proto::session_approval::PermissionMode::Off
-            }
-        },
+        permissions: permission_mode(permission_limit),
         launch_questions: config.auto_approve_folder,
         transient_retries: config.auto_continue,
     };
@@ -3047,6 +3037,18 @@ fn has_open(task: &vapor_proto::TaskRecord, host: Option<&vapor_proto::HostId>, 
         && !matches!(task.state, Exited | Failed)
         && task.host_id.as_ref().is_none_or(|its| Some(its) == host)
         && task.pid.and_then(vapor_os::process::is_alive) == Some(true)
+}
+
+fn permission_mode(
+    mode: crate::approvals::ApprovalMode,
+) -> vapor_proto::session_approval::PermissionMode {
+    use crate::approvals::ApprovalMode;
+    use vapor_proto::session_approval::PermissionMode;
+    match mode {
+        ApprovalMode::Auto => PermissionMode::Auto,
+        ApprovalMode::Review => PermissionMode::Review,
+        ApprovalMode::Off => PermissionMode::Off,
+    }
 }
 
 fn check_project(task: &TaskRecord) -> Result<(), String> {

@@ -246,7 +246,7 @@ pub(super) fn setup(page: Page) -> Result<i32, String> {
             }
             Gate::Review(message) => return Err(message.into()),
             Gate::Ready { connected } if page == Page::Connect => {
-                profile(&root()?, true)?;
+                profile(&root()?, super::MissingBinary::Install)?;
                 if connected {
                     println!("OpenCode installed. OpenRouter sign-in saved.");
                     return Ok(0);

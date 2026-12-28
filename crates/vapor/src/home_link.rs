@@ -88,6 +88,9 @@ pub(crate) async fn run(here: bool) -> Result<(), String> {
         setup: crate::onboarding::computer::this_computer(daemon.start.is_some()),
         feed: Some(daemon.feed_limit.clone()),
         openrouter: Some(|| runtime()?.block_on(crate::command::openrouter_models())),
+        openrouter_launch: Some(|selection, check| {
+            runtime()?.block_on(crate::command::openrouter_launch::prepare(selection, check))
+        }),
         usage_history: Some(|| {
             let daemon = Daemon::local().ok()?;
             runtime()
@@ -606,6 +609,7 @@ fn home_observation(request: &HomeRequest, reply: &HomeReply) -> Option<Event> {
             Feature::HomeMission
         }
         HomeRequest::Start { .. }
+        | HomeRequest::StartOpenRouter { .. }
         | HomeRequest::StartInProject { .. }
         | HomeRequest::Run { .. } => Feature::HomeLaunch,
         HomeRequest::Answer { .. } => Feature::HomeAnswer,
@@ -887,6 +891,18 @@ impl Daemon {
 
     /// Sends one request to the daemon. An error is the words of a refusal.
     async fn act(&self, request: &HomeRequest) -> Result<HomeReply, String> {
+        if let HomeRequest::StartOpenRouter {
+            choice,
+            review: Some(review),
+            ..
+        } = request
+        {
+            let folder = choice
+                .folder
+                .as_deref()
+                .ok_or("Choose a folder before starting.")?;
+            crate::command::openrouter_launch::recheck(folder, review).await?;
+        }
         self.exchange(request, None).await
     }
 
@@ -904,7 +920,9 @@ impl Daemon {
         let exchange = async {
             let retries = if matches!(
                 request,
-                HomeRequest::Start { .. } | HomeRequest::StartInProject { .. }
+                HomeRequest::Start { .. }
+                    | HomeRequest::StartInProject { .. }
+                    | HomeRequest::StartOpenRouter { .. }
             ) {
                 self.tries
             } else {

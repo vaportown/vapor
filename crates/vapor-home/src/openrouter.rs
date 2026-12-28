@@ -3,6 +3,8 @@
 
 //! An OpenRouter search has its own text cursor. Only a chosen ID leaves the list.
 
+pub mod launch;
+
 use crate::cursor::{Field, Typed};
 use crate::ends;
 use crate::fit::Token;

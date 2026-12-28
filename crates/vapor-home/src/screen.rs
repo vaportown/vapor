@@ -1221,6 +1221,31 @@ impl Screen {
                 *text = format!("↵ {does}");
             }
         }
+        // [screen.guard] The fixed head can lose its last rows in a short pane.
+        // Keep the action and its quote together, including after a resize.
+        if which == Which::Prompt
+            && let Some(tap) = line.right.iter().find_map(|piece| match piece {
+                Piece::Text { tap: Some(tap), .. } if prompt::paid::shortcut(tap).is_some() => {
+                    Some(tap)
+                }
+                _ => None,
+            })
+        {
+            if self.paste_stopped() {
+                line.left = vec![Piece::tap(Tone::Dim, "Esc ends paste", END_PASTE)];
+                line.right.clear();
+            } else if self
+                .frame
+                .rows
+                .iter()
+                .any(|row| row.which == Which::Prompt && row.key == prompt::paid::LAST)
+            {
+                line.key = format!("{}{width}/{}", prompt::paid::ACTION, tap.0);
+            } else {
+                line.left = vec![Piece::new(Tone::Caution, "Enlarge the pane to review.")];
+                line.right.clear();
+            }
+        }
         let last = self.rows - 1 - self.tab_rows();
         let hidden = self.count_hidden();
         // A very low pane has no line above it. That something needs the person comes first.
@@ -1832,6 +1857,9 @@ impl Screen {
             return;
         }
         if self.paste_stopped() {
+            if input == Input::Key(prompt::paid::RESOLVE) {
+                return;
+            }
             // A slow connection can bring the rest a page at a time. Insert each
             // piece together so we don't lay out the screen for every letter.
             if let Some(first) = pasted_letter(&input) {
@@ -1982,8 +2010,10 @@ impl Screen {
                 .frame
                 .target()
                 .is_none_or(|at| self.frame.rows[at].is_settings_offer());
+        // A held Ctrl+R must not count a charge when the next record appears.
+        let resolve = self.focus == Which::Prompt && key == prompt::paid::RESOLVE;
         let again = self.pressed_again(arrived);
-        self.pressed = enter.then_some(arrived);
+        self.pressed = (enter || resolve).then_some(arrived);
         self.still_until = self.ms + HOLD;
         self.touched = true;
         let free = [&mut self.scroll, &mut self.tiles.scroll].map(Scroll::follow);
@@ -1991,7 +2021,7 @@ impl Screen {
             && key.ctrl
             && key.code == Code::Char('s')
             && crate::picker::has_connections(&self.home);
-        if (enter || space || save)
+        if (enter || space || save || resolve)
             && (again || hidden || !self.can_enter(free != [false; 2], arrived))
         {
             return;
@@ -2195,6 +2225,25 @@ impl Screen {
             return Did::Done;
         }
         let cx = self.cx(which);
+        // Only the paid action on the frame the terminal took can authorize
+        // a start or resolve a charge. Keys can arrive before a repaint.
+        if which == Which::Prompt
+            && (key == Key::plain(Code::Enter) || key == prompt::paid::RESOLVE)
+            && let Some((at, row)) =
+                self.frame.rows.iter().enumerate().find(|(_, row)| {
+                    row.which == which && row.key.starts_with(prompt::paid::ACTION)
+                })
+            && let Some(tap) = row
+                .spots
+                .iter()
+                .filter_map(|s| s.tap.as_ref())
+                .find(|tap| prompt::paid::shortcut(tap) == Some(key))
+        {
+            if !self.targets.settled(at, arrived) {
+                return Did::Done;
+            }
+            return self.parts[which as usize].tap(tap, &self.home, &cx);
+        }
         self.parts[which as usize].key(key, &self.home, &cx)
     }
 
@@ -2323,9 +2372,19 @@ impl Screen {
         if hit.which != Which::Prompt && (again || !settled) {
             return;
         }
-        let Some(row) = now.map(|at| &self.frame.rows[at]) else {
+        let Some(at) = now else {
             return;
         };
+        let row = &self.frame.rows[at];
+        if hit.which == Which::Prompt
+            && prompt::paid::shortcut(&hit.tap).is_some()
+            && (!settled
+                || !row.key.starts_with(prompt::paid::ACTION)
+                || !self.targets.settled(at, arrived)
+                || !self.can_enter(false, arrived))
+        {
+            return;
+        }
         if hit.which == Which::Prompt && row.key.starts_with("connection/") && !settled {
             return;
         }
@@ -2876,7 +2935,9 @@ impl Screen {
             self.stale = true;
             return;
         }
-        if let HomeRequest::Start { key, .. } | HomeRequest::StartInProject { key, .. } = &request
+        if let HomeRequest::Start { key, .. }
+        | HomeRequest::StartInProject { key, .. }
+        | HomeRequest::StartOpenRouter { key, .. } = &request
             && self.side.start.as_ref() == Some(key)
         {
             self.side.start = match &reply {
@@ -2941,7 +3002,13 @@ impl Screen {
             });
         }
         if let HomeRequest::Start { key, choice, .. }
-        | HomeRequest::StartInProject { key, choice, .. } = &request
+        | HomeRequest::StartInProject { key, choice, .. }
+        | HomeRequest::StartOpenRouter {
+            key,
+            choice,
+            review: Some(_),
+            ..
+        } = &request
         {
             // The daemon uses the prompt's key as the session ID. The feed can arrive
             // before the reply that names it.

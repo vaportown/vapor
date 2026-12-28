@@ -13,7 +13,7 @@ use super::{
     loopback::{self, Answer},
     wallet::{Wallet, now},
 };
-use crate::command::FileLock;
+use crate::command::{FileLock, connection_session::check_unbound};
 mod forms;
 pub mod summary;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -29,6 +29,8 @@ use serde_json::{Value, json};
 use std::{
     convert::Infallible,
     net::{Ipv4Addr, SocketAddr},
+    path::Path,
+    process::Command,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -66,6 +68,13 @@ pub(super) enum Target {
 }
 
 impl Target {
+    pub(super) fn provider(&self) -> &'static str {
+        match self {
+            Self::Cloud(_) => "openrouter",
+            Self::Local(_) => "ollama",
+        }
+    }
+
     pub(super) fn model(&self) -> &str {
         match self {
             Self::Cloud(cloud) => &cloud.model,
@@ -632,12 +641,22 @@ impl Running {
     }
 }
 
+fn spawn_tui(home: &Path, cmd: Command) -> Result<tokio::process::Child, String> {
+    // The folder can acquire a binding while the server loads the model.
+    check_unbound(home, None, &[])?;
+    tokio::process::Command::from(cmd)
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|_| "Could not start OpenCode. Run vapor opencode install.".into())
+}
+
 pub(super) async fn start(
+    home: &Path,
     profile: Profile,
     target: Target,
     policy: SessionPolicy,
 ) -> Result<Running, String> {
-    vapor_providers::connections::allow_subscriptions()?;
+    check_unbound(home, None, &[])?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
         .map_err(|_| START)?;
@@ -645,9 +664,9 @@ pub(super) async fn start(
     let token = URL_SAFE_NO_PAD.encode(login::random::<32>()?);
     let (forms, cmd) = if let Some(conversation) = &profile.conversation {
         let make = || profile.configured(&target, address, &token, policy.automation);
-        let server = forms::Server::start(make(), &conversation.id).await?;
+        let mut server = forms::Server::start(make(), &conversation.id).await?;
         let mut tui = make();
-        server.connect(&mut tui);
+        server.connect(&mut tui, &target).await?;
         profile.add_tui_args(&mut tui, policy.automation);
         (Some(server), tui)
     } else {
@@ -656,11 +675,7 @@ pub(super) async fn start(
             profile.launch(&target, address, &token, policy.automation),
         )
     };
-    vapor_providers::connections::allow_subscriptions()?;
-    let child = tokio::process::Command::from(cmd)
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|_| "Could not start OpenCode. Run vapor opencode install.")?;
+    let child = spawn_tui(home, cmd)?;
     let pid = forms
         .as_ref()
         .map(forms::Server::pid)
