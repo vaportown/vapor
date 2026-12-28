@@ -64,8 +64,12 @@ impl Token {
             Piece::Text { tap, .. } => tap.take(),
             _ => None,
         };
+        Self::with_first(Form::new(0, piece), tap)
+    }
+
+    fn with_first(first: Form, tap: Option<Tap>) -> Self {
         Self {
-            first: Form::new(0, piece),
+            first,
             later: Vec::new(),
             gap: None,
             ends: false,
@@ -90,9 +94,15 @@ impl Token {
     /// over, and end in `…` when these are too few. Until they have this many cells,
     /// everything else gives way first. What follows them stands after the longest title.
     pub fn title(tone: Tone, text: impl Into<String>, least: usize) -> Self {
-        let mut token = Self::new(tone, text);
-        (token.first.cells, token.first.title) = (least, true);
-        token
+        Self::with_first(
+            Form {
+                rank: 0,
+                cells: least,
+                piece: Piece::new(tone, text),
+                title: true,
+            },
+            None,
+        )
     }
 
     /// The form that it has from this rank on. Without words, it goes away together with the
@@ -217,17 +227,20 @@ fn fit(rows: Vec<Ends>, width: u16, table: bool) -> Vec<Line> {
         ranks[usize::from(form.rank)] = true;
     }
     let mut levels = (0..=u8::MAX).filter(|level| ranks[usize::from(*level)]);
-    let fits = |level: &u8| at(*level).2 <= width;
-    let level = levels.clone().find(fits).or_else(|| levels.next_back());
-    let level = level.unwrap_or(0);
-
-    let (mut left, mut right, cells) = at(level);
+    let mut level = levels.next().unwrap_or(0);
+    let (mut left, mut right, cells) = loop {
+        let plan = at(level);
+        if plan.2 <= width {
+            break plan;
+        }
+        let Some(next) = levels.next() else {
+            break plan;
+        };
+        level = next;
+    };
     let mut spare = width.saturating_sub(cells);
-    for column in left.columns.iter_mut().chain(&mut right.columns) {
-        let more = column.title.saturating_sub(column.cells).min(spare);
-        column.cells += more;
-        spare -= more;
-    }
+    left.expand(rows.iter().map(|row| row.0.as_slice()), level, &mut spare);
+    right.expand(rows.iter().map(|row| row.1.as_slice()), level, &mut spare);
     let lines = rows.into_iter().map(|row| {
         let (start, _, _) = left.pieces(row.0, level, table);
         let (mut end, blank, metadata) = right.pieces(row.1, level, table);
@@ -257,8 +270,7 @@ struct Column {
     /// The space before it. The first one that shows has none.
     gap: usize,
     cells: usize,
-    /// The cells of its longest title, or none when it has no titles.
-    title: usize,
+    has_title: bool,
 }
 
 impl End {
@@ -272,15 +284,19 @@ impl End {
             let mut column = Column {
                 gap: 0,
                 cells: 0,
-                title: 0,
+                has_title: false,
             };
             for token in rows.clone().filter_map(|row| row.get(nth)) {
                 let form = token.at(level);
-                column.gap = column.gap.max(token.before(table).width());
+                let gap = match token.before(table) {
+                    " " => 1,
+                    "" => 0,
+                    " · " => 3,
+                    other => other.width(),
+                };
+                column.gap = column.gap.max(gap);
                 column.cells = column.cells.max(form.cells);
-                if form.title {
-                    column.title = column.title.max(form.piece.width());
-                }
+                column.has_title |= form.title;
             }
             if end.cells == 0 || column.cells == 0 {
                 column.gap = 0;
@@ -289,6 +305,34 @@ impl End {
             end.columns.push(column);
         }
         end
+    }
+
+    // Only titles in the chosen layout can use the space left over.
+    fn expand<'a>(
+        &mut self,
+        rows: impl Iterator<Item = &'a [Token]> + Clone,
+        level: u8,
+        spare: &mut usize,
+    ) {
+        for (nth, column) in self.columns.iter_mut().enumerate() {
+            if *spare == 0 {
+                break;
+            }
+            if !column.has_title {
+                continue;
+            }
+            let widest = rows
+                .clone()
+                .filter_map(|row| row.get(nth))
+                .map(|token| token.at(level))
+                .filter(|form| form.title)
+                .map(|form| form.piece.width())
+                .max()
+                .unwrap_or(0);
+            let more = widest.saturating_sub(column.cells).min(*spare);
+            column.cells += more;
+            *spare -= more;
+        }
     }
 
     /// The words of one row, and the empty cells after the last one. In a table, spaces put
@@ -447,6 +491,21 @@ mod tests {
         assert_eq!(shown(60), whole);
         assert_eq!(shown(26), whole);
         assert_eq!(shown(20), ["Move t… web  Sat 11a", "Trim    api  Sat 11a"]);
+    }
+
+    #[test]
+    fn titles_share_spare_cells_from_the_left_at_the_chosen_rank() {
+        let shown = |width| {
+            let title = Token::title(Tone::Title, "鍵abc", 2).or(5, "x");
+            let note = Token::new(Tone::Dim, "n").gap("界");
+            let right = Token::title(Tone::Title, "12345", 2);
+            line(vec![title, note], vec![right], width).text()
+        };
+        assert_eq!(shown(15), "鍵abc界n  12345");
+        assert_eq!(shown(13), "鍵abc界n  12…");
+        assert_eq!(shown(11), "鍵a…界n  1…");
+        assert_eq!(shown(8), "x界n  1…");
+        assert_eq!(shown(0), "x界n  1…");
     }
 
     #[test]
