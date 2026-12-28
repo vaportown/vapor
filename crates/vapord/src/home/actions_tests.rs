@@ -1192,6 +1192,7 @@ fn check_stand_in_preview(state: &DaemonState, id: &str) {
 
     let mut reopened = next.get_task(id).unwrap();
     open_again(&mut reopened, "second", None);
+    assert!(!reopened.facets.contains_key(crate::tasks::STAND_IN));
     next.hold_tasks().upsert(reopened);
     assert_eq!(identity(&row(&next)), identity(&other));
 }
