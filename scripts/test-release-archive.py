@@ -101,7 +101,7 @@ with tempfile.TemporaryDirectory(prefix="vapor-release-", dir="/tmp") as tempora
     assert preview["source"] == "sample" and all(s["behavior_unchanged"] for s in preview["samples"])
     narrow, split, wide = preview["samples"]
     assert narrow["models_replaced"] == 1 and split["hidden"] == 1 and not split["changes"]
-    for frame, before in ((narrow, "Opus"), (wide, None)):
+    for frame, before in ((narrow, "Opus high"), (wide, None)):
         change, = frame["changes"]
         assert change["session"] == change["tap_session"] == "s2"
         assert change["before"] == before and change["after"] == "2/7"

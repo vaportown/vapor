@@ -1280,8 +1280,10 @@ mod tests {
             .iter()
             .filter(|s| s.mission.is_none() && matches!(s.place, Place::Rex { .. }))
             .collect();
-        let working = own.iter().filter(|s| s.state.counts_as_working()).count();
-        assert_eq!((working, own.len() - working), (9, 3));
+        let count = |state| own.iter().filter(|s| s.state == state).count();
+        assert_eq!(count(SessionState::NeedsYou), 4);
+        assert_eq!(count(SessionState::Done), 3);
+        assert_eq!(count(SessionState::Working), 5);
         assert_eq!(home.needs.len(), 4);
         let archived = |m: &&Mission| m.state == MissionState::Archived;
         let archived = home.missions.iter().filter(archived).count();

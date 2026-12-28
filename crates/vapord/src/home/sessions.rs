@@ -1,7 +1,7 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: MIT
 
-//! Sessions in Rex's order, with their chapters.
+//! Sessions, their chapters, and their places in Rex.
 //!
 //! The feed reads all of this again after every change. So the records and Rex's layout come
 //! from memory, and a chapter is read from the database once.
@@ -54,6 +54,57 @@ pub(crate) fn read(state: &DaemonState, needs: &[Need]) -> Open {
     let mut open = open(state, rex_link::layout(state).as_deref());
     wait_for_answers(needs, &mut open.1);
     open
+}
+
+/// [sessions.count] Read the same title, project, and state as the screen.
+/// Summaries, chapters, and reset times never affect a tab's position.
+pub(crate) fn tab_order(
+    state: &DaemonState,
+    layout: &Layout,
+    openings: &HashMap<&str, bool>,
+) -> Option<Vec<u32>> {
+    let panes = Panes::of(Some(layout));
+    let mut rows = state.with_tasks(|tasks| {
+        let mut by_block = HashMap::new();
+        for task in tasks.records() {
+            let Some(pane) = panes.pane(task) else {
+                continue;
+            };
+            let Some(&recorded) = openings.get(pane.block.as_str()) else {
+                continue;
+            };
+            if !is_here(state, task) || state_of(task) == SessionState::Closed {
+                continue;
+            }
+            // A pane with two live claimants stays where it is.
+            by_block
+                .entry(&pane.block)
+                .and_modify(|row| *row = None)
+                .or_insert_with(|| {
+                    let opened =
+                        recorded || (actions::opened_here(task) && task.rex_session == pane.group);
+                    (opened && mission_of(task).is_none()).then(|| session(task, &panes))
+                });
+        }
+        by_block.into_values().flatten().collect::<Vec<_>>()
+    })?;
+    if rows.len() < 2 {
+        return None;
+    }
+    for row in &mut rows {
+        checkout(state, row);
+    }
+    wait_for_answers(&super::needs::read(state), &mut rows);
+    let mut sorted: Vec<_> = rows.iter().collect();
+    sorted.sort_by_cached_key(|s| s.list_key());
+    let slots: Vec<_> = sorted
+        .into_iter()
+        .filter_map(|s| match s.place {
+            Place::Rex { order, .. } => Some(order),
+            _ => None,
+        })
+        .collect();
+    (!slots.is_sorted()).then_some(slots)
 }
 
 fn open(state: &DaemonState, layout: Option<&Layout>) -> Open {
