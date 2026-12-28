@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! A host allowance for one OpenRouter connection. A hold outlives the process
 //! that made it. Only a receipt, a known rejection, or the person can close it.

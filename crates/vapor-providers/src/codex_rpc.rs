@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Native Codex `app-server` stdio JSON-RPC usage prober and idempotent earned-reset claimer.
 

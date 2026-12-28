@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Copyright 2026 XTE Industries LLC
-# SPDX-License-Identifier: FSL-1.1-MIT
+# SPDX-License-Identifier: MIT
 """Replay a batch of real, synthetic Rust observations in one verified TLC process."""
 
 from collections import Counter, defaultdict

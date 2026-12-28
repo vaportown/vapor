@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! One outstanding editor write per client. The PTY loop keeps servicing
 //! output, permissions and human input between attempts.

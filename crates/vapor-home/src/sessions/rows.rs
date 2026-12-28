@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! The rows of the list. [`Sessions::rows`] makes every one of them, for drawing and for moving,
 //! so the highlight can't reach a row that isn't shown.

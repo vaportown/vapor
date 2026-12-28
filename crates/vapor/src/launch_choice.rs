@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Content-free launch-choice receipts. A tracker lives on one child PTY.
 //! Folder/account text stays in that child’s in-memory screen comparison.

@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! The installer's folders. Each release lives in its own folder, `current` names the
 //! one in use, and the commands in the install folder are links through `current`:

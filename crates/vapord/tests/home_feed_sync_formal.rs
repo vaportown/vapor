@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! HTTP-level formal verification tests for `/v1/home/feed` multi-client coalescing,
 //! snapshot-first reconnects, `x-vapor-look` ordering, and `426 UPGRADE_REQUIRED` enforcement.

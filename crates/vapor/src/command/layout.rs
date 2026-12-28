@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Read-only layout inspection. A preview never opens a saved screen or a socket.
 //! The screen owns the only way to apply a choice.

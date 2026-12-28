@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Only an empty, ready client can take over. A failed launch can be
 //! retried once before the original session falls back to its reset timer.

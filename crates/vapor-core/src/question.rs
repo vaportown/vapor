@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! A local character language model ranks possible requests for a decision.
 //! It can only point into the supplied text. It never gets a delivery handle.

@@ -1,6 +1,6 @@
 #!/bin/sh
 # Copyright 2026 XTE Industries LLC
-# SPDX-License-Identifier: FSL-1.1-MIT
+# SPDX-License-Identifier: MIT
 
 # A throttled registry must not consume the container job's deadline before
 # an available mirror gets a turn. No registry, container or real delay here.

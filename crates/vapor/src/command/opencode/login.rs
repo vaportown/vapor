@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Browser authorization with a one-use PKCE verifier. The loopback listener
 //! exists for one login only. No browser session or password enters the CLI.

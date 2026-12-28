@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! The person's archive request acts on the selected local wrapper and pane.
 //! Only the app records the archive mark after this host confirms closure.

@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! After each reading of Codex's own numbers, Vapor claims the free reset of a login that has run
 //! out, or whose offer is about to end.

@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! A refused Gemini turn can use a second allowance in the same Antigravity
 //! conversation. The one-turn command leaves the person's preferred model alone.

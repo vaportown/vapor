@@ -1,6 +1,6 @@
 #!/bin/sh
 # Copyright 2026 XTE Industries LLC
-# SPDX-License-Identifier: FSL-1.1-MIT
+# SPDX-License-Identifier: MIT
 # An offline, single-turn subscription server. No real account, tools or API.
 set -eu
 mode=

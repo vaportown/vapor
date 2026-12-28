@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! [work.request] Read-only lines in the detail that owns the work.
 //! Keep the order of the feed. Nothing here adds an action or a request.

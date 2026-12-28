@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Inspect the calling session without reading its messages, probing a login,
 //! waking the summary queue, or borrowing the person's client.

@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! A decision is a record of a particular question. Nothing reads it as a grant.
 //! The mission log remains the full record across edits and older decisions.

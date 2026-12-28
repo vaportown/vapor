@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Somebody speaks a prompt. The voice is a pretend one, which says what a test tells it, so no
 //! microphone opens and no program runs.

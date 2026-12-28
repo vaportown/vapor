@@ -1,5 +1,5 @@
 # Copyright 2026 XTE Industries LLC
-# SPDX-License-Identifier: FSL-1.1-MIT
+# SPDX-License-Identifier: MIT
 
 """A session keeps what the person chose: the model, the level, Ultra, and the permission mode."""
 import json, re, sqlite3

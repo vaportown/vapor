@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! What the queue asks and says about usage: whether a login that was put on hold while it was
 //! full comes off hold, and that no login has room for hours.

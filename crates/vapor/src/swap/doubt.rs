@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! A client draws only what changes. After one control that the screen model doesn't know, or
 //! one lost piece of output, Vapor's picture stays wrong for good, and no question or limit is

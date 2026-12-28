@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! The events Vapor's CLI and daemon may record, and the envelope they travel in (C2).
 //! Every property is an enumerated value or a version string: never free text, paths,

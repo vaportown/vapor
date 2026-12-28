@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! OpenCode sessions in Vapor's list. Vapor's screen or a mission opened them in a Rex pane, or
 //! somebody started them by hand.

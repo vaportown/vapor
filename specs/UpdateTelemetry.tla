@@ -1,6 +1,6 @@
 ------------------------- MODULE UpdateTelemetry --------------------------
 \* Copyright 2026 XTE Industries LLC
-\* SPDX-License-Identifier: FSL-1.1-MIT
+\* SPDX-License-Identifier: MIT
 \* At most two installer switches and one consent reset. Each switch picks
 \* its own release folder. Version equality is independent of folder equality
 \* because a rebuild can report the same version. A generation stands for an

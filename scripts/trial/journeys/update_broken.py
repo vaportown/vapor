@@ -1,5 +1,5 @@
 # Copyright 2026 XTE Industries LLC
-# SPDX-License-Identifier: FSL-1.1-MIT
+# SPDX-License-Identifier: MIT
 
 """The update from 0.7.85 when something goes wrong: the installer or the new service is killed, another program locks the
 database, the disk is full, or an old mission can't be read. Nothing is lost, and the next try works."""

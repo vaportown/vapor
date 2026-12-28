@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Claude Code 2.1.357 in its classic renderer, which the client also chooses by itself after
 //! two starts that ended early. In a session with a title it leaves a rule with that title

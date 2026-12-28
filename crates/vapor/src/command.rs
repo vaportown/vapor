@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 use crate::client::{VaporClient, only_the_person, spawn_session_task};
 use crate::daemon::{

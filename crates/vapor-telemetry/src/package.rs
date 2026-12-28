@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! A package manager doesn't notify Vapor when it replaces a copy. Compare
 //! working versions in the same installation. Never report a first sighting.

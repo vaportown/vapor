@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! What is left to set up, one thing at a time: Rex, a login or connection, the service, what Vapor does
 //! by itself, a key in Rex, and Remote Control in Rex. Confirmations stay until the highlight

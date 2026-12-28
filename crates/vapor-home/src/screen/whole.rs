@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! The parts that ship, on the whole way from the daemon's state to a terminal, with words,
 //! sizes, and keys that nobody planned for.

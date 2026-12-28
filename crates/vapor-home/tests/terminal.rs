@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! The whole screen, in a real terminal and in a program of its own. A stand-in takes the
 //! daemon's place. Nothing here sleeps: each test waits for output, and a limit ends the wait

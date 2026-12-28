@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! A request to the system not to sleep only because nobody touches the computer. The display
 //! may turn off unless requested separately. Closing a laptop's lid puts it to sleep as always. The system drops the

@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Claude Code's question about a folder that `--add-dir` names. A client whose login doesn't
 //! trust the folder asks before its first prompt, about one folder at a time. The pointer

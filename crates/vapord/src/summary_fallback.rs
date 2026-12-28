@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Choose one authorized route before the durable reservation. There is no
 //! path from a launch, timeout, parse failure or charge back to selection.

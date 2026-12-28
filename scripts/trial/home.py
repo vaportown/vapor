@@ -1,5 +1,5 @@
 # Copyright 2026 XTE Industries LLC
-# SPDX-License-Identifier: FSL-1.1-MIT
+# SPDX-License-Identifier: MIT
 
 """One made-up person's computer in a new folder under /tmp: Rex, a stand-in for its app, Vapor, and stand-in clients.
 

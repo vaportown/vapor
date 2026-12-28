@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Vapor carries its macOS helper programs inside itself: `vapor-voice` (dictation) and
 //! `vapor-guide` (non-blocking setup walkthroughs). `scripts/build-voice.sh` and

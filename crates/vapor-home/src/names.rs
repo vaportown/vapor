@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Typed names such as `@sol` and `@max` in a prompt, and commands such as `/clear` at its
 //! start.

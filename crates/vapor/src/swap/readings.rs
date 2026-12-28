@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Codex repaints its clock, cursor, and title many times between changes to the text.
 //! Reuse only answers that depend on the visible rows. Approval checks also need to

@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Pull request URL parsing and validation for GitHub and GitHub Enterprise,
 //! shared by `vapor land` and `vapor prs`.

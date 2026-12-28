@@ -1,5 +1,5 @@
 # Copyright 2026 XTE Industries LLC
-# SPDX-License-Identifier: FSL-1.1-MIT
+# SPDX-License-Identifier: MIT
 
 """A stand-in for `curl`, so that no program of a trial calls out. The pages that it knows are files, by their address:
 ~/.trial/web/vapor.town/api/update/check is https://vapor.town/api/update/check?…. For every other address it ends as curl does

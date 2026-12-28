@@ -1,7 +1,7 @@
 ---------------------------- MODULE ExclusiveSlot ----------------------------
 (*
  * Copyright 2026 XTE Industries LLC
- * SPDX-License-Identifier: FSL-1.1-MIT
+ * SPDX-License-Identifier: MIT
  *
  * Formal TLA+ specification of host-exclusive login slot switching (such as
  * Antigravity) on a single host. Models multiple named local logins sharing

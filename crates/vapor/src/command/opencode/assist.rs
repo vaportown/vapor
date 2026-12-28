@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! A coding agent can prepare the client and request a view. Only the
 //! separate desktop terminal runs personal commands and receives replies.

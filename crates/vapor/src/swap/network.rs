@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Codex can keep a turn open while waiting for a network that has returned.
 //! Only the wrapper that sent Escape can treat its acknowledgement as retryable.

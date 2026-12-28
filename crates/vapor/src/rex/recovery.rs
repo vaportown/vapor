@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Report a fixed command to Rex. A fresh wrapper verifies its private
 //! checkpoint before asking the original client to open the conversation.

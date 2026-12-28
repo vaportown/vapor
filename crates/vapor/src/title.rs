@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Follows the window title a wrapped client sets on its terminal (`OSC 0` and `OSC 2`).
 //!

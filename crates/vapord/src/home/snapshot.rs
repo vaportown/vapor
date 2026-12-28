@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! A one-shot view for the person's local companion. No daemon credentials,
 //! terminal handles, account IDs, paths, or tool output cross this boundary.

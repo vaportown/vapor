@@ -1,5 +1,5 @@
 # Copyright 2026 XTE Industries LLC
-# SPDX-License-Identifier: FSL-1.1-MIT
+# SPDX-License-Identifier: MIT
 
 """The list of sessions: its counts, filters, and search, what it leaves alone in Rex, and the chapters."""
 import json, sqlite3, time

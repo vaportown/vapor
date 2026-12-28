@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! What happened to each session at a limit. Several sessions can hit the
 //! same login's limit, which counts just once in the login's quota history.

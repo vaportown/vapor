@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! A session is the same in every client: the strongest model there, the same level, and
 //! Ultra as it was. What the person chose stays in the words of the client that has the model,

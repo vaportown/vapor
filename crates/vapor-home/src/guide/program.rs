@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Where the macOS floating setup guide helper comes from. Vapor carries it inside itself and
 //! writes it into its private folder on first use, matching the packaging of `vapor-voice`.

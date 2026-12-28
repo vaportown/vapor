@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! A lease's Trail binding names the payer of a wrapped session's calls. Trail
 //! records a session's billing windows only while the daemon answers for its lease.

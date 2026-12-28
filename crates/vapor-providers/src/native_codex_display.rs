@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Ephemeral identity for the local account list. Credential files are only stat'ed.
 use std::path::{Path, PathBuf};

@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! The MCP servers that the person added to Claude Code in the first login, for a start on
 //! another one. Claude Code keeps them in the file that also names the account, so a link can't

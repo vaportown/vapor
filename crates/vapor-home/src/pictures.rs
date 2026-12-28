@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Pictures through the Kitty graphics protocol: the round ends of a pill, usage bars, and the
 //! marks of Vapor and of the clients.

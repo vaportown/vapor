@@ -1,6 +1,6 @@
 ---------------------------- MODULE Telemetry ----------------------------
 \* Copyright 2026 XTE Industries LLC
-\* SPDX-License-Identifier: FSL-1.1-MIT
+\* SPDX-License-Identifier: MIT
 \* A token stands for an immutable event with a fresh UUID. The lock serializes
 \* local actions. Begin is the decision to send. A wire request can outlive
 \* revocation. A lost reply can duplicate delivery of the same token.

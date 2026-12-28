@@ -1,7 +1,7 @@
 #![allow(unexpected_cfgs)]
 // Kani sets cfg(kani).
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! The question at the bottom of the active screen. A footer is evidence of a
 //! dialog, never authority to type. Only a complete, known control yields input.

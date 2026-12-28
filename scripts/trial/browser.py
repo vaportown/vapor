@@ -1,5 +1,5 @@
 # Copyright 2026 XTE Industries LLC
-# SPDX-License-Identifier: FSL-1.1-MIT
+# SPDX-License-Identifier: MIT
 
 """browser.py PORT LOGIN FOLDER: a stand-in for Vapor Browser, in which one Claude login is signed in on its settings pages.
 

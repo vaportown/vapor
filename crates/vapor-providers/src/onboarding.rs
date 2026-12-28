@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Relates local native accounts discovered during import and prevents duplicate seats.
 use crate::native_codex_display::{NativeCodexDisplay, ProfileStamp};

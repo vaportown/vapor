@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! The last words of `scripts/install.sh`, which somebody new reads before anything else, and
 //! the service that an earlier copy of Vapor leaves behind.

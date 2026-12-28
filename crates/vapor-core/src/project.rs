@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Infer a possible checkout from a fresh draft. The caller decides which
 //! checkouts are trusted and whether this draft permits a change of folder.

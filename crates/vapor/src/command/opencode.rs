@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Personal OpenCode sessions. The funding source never joins the subscription
 //! pool. The pinned client receives a session-only loopback capability.

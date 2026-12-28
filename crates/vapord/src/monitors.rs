@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Session monitors owned by `vapord`: periodic wake timers and GitHub Actions
 //! workflow run watchers that persist in SQLite and deliver `Vapor:` prompts

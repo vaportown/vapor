@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! What a running session tells the daemon. It all goes out from one task, in the order it
 //! happened, so a slow or absent daemon never holds up terminal output, and a registration

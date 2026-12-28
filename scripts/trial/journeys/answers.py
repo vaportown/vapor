@@ -1,5 +1,5 @@
 # Copyright 2026 XTE Industries LLC
-# SPDX-License-Identifier: FSL-1.1-MIT
+# SPDX-License-Identifier: MIT
 
 """What needs the person: permission requests and questions, answered on Vapor's screen."""
 from home import Miss, comes, until

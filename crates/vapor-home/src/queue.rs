@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! What needs you. The item with the highlight is open, with its request and its answers. The
 //! ones after it have a row each, and the heading has the count of them all. A wide pane has all

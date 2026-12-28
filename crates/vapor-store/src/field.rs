@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! A project shares one decision per topic and at most one hour of work per file.
 //! The writer checks both under SQLite's write lock. A reader can ask what was
