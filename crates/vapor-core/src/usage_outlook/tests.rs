@@ -251,6 +251,48 @@ fn the_line_and_the_curve_count_points_of_the_same_full_week() {
     );
 }
 
+// [usage.line]
+#[test]
+fn a_fraction_left_counts_before_there_is_a_forecast() {
+    let meters = [
+        meter("A", vec![reading(NOW, 99.7, NOW + DAY)]),
+        meter("B", vec![reading(NOW, 100.0, NOW + DAY)]),
+    ];
+    assert_eq!(left(&meters, NOW), Some(1));
+    check("a little left", &meters, Outlook::TooSoon { left: 1 });
+}
+
+// [usage.forecast]
+#[test]
+fn an_unrepresentable_period_never_invents_another_reset() {
+    let login = |resets| {
+        let mut sample = reading(NOW - HOUR, 90.0, resets);
+        sample.weekly.window_secs = u64::MAX;
+        meter("A", vec![sample])
+    };
+    let expired = login(NOW - 1);
+    let tank = Tank::new(&expired, NOW).unwrap();
+    assert_eq!((tank.left, tank.reset), (100.0, None));
+
+    let current = login(NOW + HOUR);
+    let mut tank = Tank::new(&current, NOW).unwrap();
+    tank.refill(NOW + HOUR, &mut None);
+    assert_eq!(tank.reset, None);
+    tank.slides = true;
+    tank.take(100.0, NOW + HOUR);
+    assert_eq!(tank.reset, None);
+    tank.credits.push(NOW + DAY);
+    tank.claim(NOW + HOUR);
+    assert_eq!(tank.reset, None);
+    assert_eq!(tank.claim_after, u64::MAX);
+}
+
+// [usage.line]
+#[test]
+fn a_far_reset_cannot_wrap_into_a_countdown() {
+    assert_eq!(when(u64::MAX, 0, 0), day(u64::MAX, 0));
+}
+
 #[test]
 fn an_empty_pool_names_its_first_reset() {
     let empty = |resets, to_claim| Outlook::Empty {

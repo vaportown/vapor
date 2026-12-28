@@ -242,20 +242,20 @@ struct ClaudeWrites {
     ephemeral_1h_input_tokens: Option<u64>,
 }
 
-impl From<ClaudeUsage> for Tokens {
-    fn from(usage: ClaudeUsage) -> Self {
-        let written = usage.cache_creation_input_tokens.unwrap_or(0);
-        let hour = usage
+impl ClaudeUsage {
+    fn tokens(self) -> Option<Tokens> {
+        let written = self.cache_creation_input_tokens.unwrap_or(0);
+        let hour = self
             .cache_creation
-            .and_then(|w| w.ephemeral_1h_input_tokens);
-        let hour = hour.unwrap_or(0).min(written);
-        Self {
-            input: usage.input_tokens.unwrap_or(0),
-            cache_read: usage.cache_read_input_tokens.unwrap_or(0),
-            cache_write: written - hour,
+            .and_then(|w| w.ephemeral_1h_input_tokens)
+            .unwrap_or(0);
+        Some(Tokens {
+            input: self.input_tokens.unwrap_or(0),
+            cache_read: self.cache_read_input_tokens.unwrap_or(0),
+            cache_write: written.checked_sub(hour)?,
             cache_write_hour: hour,
-            output: usage.output_tokens.unwrap_or(0),
-        }
+            output: self.output_tokens.unwrap_or(0),
+        })
     }
 }
 
@@ -286,10 +286,20 @@ fn claude_answers(name: &str, at: u64, model: &str, mut usage: ClaudeUsage) -> V
         calls.push(usage);
     }
     let mut sums = BTreeMap::<Option<String>, Tokens>::new();
+    let mut missing = None;
     for mut call in calls {
         let other = call.model.take().filter(|its| its != model);
+        let Some(its) = call.tokens() else {
+            // Keep the priced calls even when one call has contradictory counts.
+            missing = Some(Answer {
+                id: id("claude", &format!("{name}/cache")),
+                at,
+                model: other.unwrap_or_else(|| model.into()),
+                tokens: None,
+            });
+            continue;
+        };
         let sum = sums.entry(other).or_default();
-        let its = Tokens::from(call);
         *sum = Tokens {
             input: sum.input.saturating_add(its.input),
             cache_read: sum.cache_read.saturating_add(its.cache_read),
@@ -307,7 +317,11 @@ fn claude_answers(name: &str, at: u64, model: &str, mut usage: ClaudeUsage) -> V
         model: other.unwrap_or_else(|| model.into()),
         tokens: known(tokens),
     };
-    sums.into_iter().map(answer).chain(more).collect()
+    sums.into_iter()
+        .map(answer)
+        .chain(missing)
+        .chain(more)
+        .collect()
 }
 
 fn claude(line: &str) -> Option<Vec<Answer>> {
@@ -452,18 +466,18 @@ struct CodexUsage {
     output_tokens: Option<u64>,
 }
 
-impl From<CodexUsage> for Tokens {
-    fn from(usage: CodexUsage) -> Self {
-        let all = usage.input_tokens.unwrap_or(0);
-        let read = usage.cached_input_tokens.unwrap_or(0).min(all);
-        let write = usage.cache_write_input_tokens.unwrap_or(0).min(all - read);
-        Self {
-            input: all - read - write,
+impl CodexUsage {
+    fn tokens(self) -> Option<Tokens> {
+        let all = self.input_tokens.unwrap_or(0);
+        let read = self.cached_input_tokens.unwrap_or(0);
+        let write = self.cache_write_input_tokens.unwrap_or(0);
+        Some(Tokens {
+            input: all.checked_sub(read)?.checked_sub(write)?,
             cache_read: read,
             cache_write: write,
             cache_write_hour: 0,
-            output: usage.output_tokens.unwrap_or(0),
-        }
+            output: self.output_tokens.unwrap_or(0),
+        })
     }
 }
 
@@ -495,7 +509,7 @@ fn codex(line: &str, own: &str, memory: &mut Memory) -> Option<Vec<Answer>> {
             id: id("codex", &name),
             at,
             model: model.into(),
-            tokens: payload.usage.map(Tokens::from).and_then(known),
+            tokens: payload.usage.and_then(CodexUsage::tokens).and_then(known),
         };
         return Some([answer].into_iter().chain(more).collect());
     }
@@ -558,21 +572,36 @@ pub fn of_run(
     model: &str,
     frame: &serde_json::Value,
 ) -> Option<Vec<(String, Tokens)>> {
-    let one = |tokens| Some(vec![(model.to_owned(), tokens)]);
+    let one = |tokens| Some(vec![(model.to_owned(), known(tokens)?)]);
     match client {
         ProviderKind::Claude => {
-            let sum = ClaudeUsage::deserialize(&frame["usage"]).ok();
-            let sum = sum.map(Tokens::from);
-            let Some(models) = frame["modelUsage"].as_object() else {
+            let sum = ClaudeUsage::deserialize(&frame["usage"])
+                .ok()
+                .and_then(ClaudeUsage::tokens);
+            let Some(models) = frame["modelUsage"].as_object().filter(|m| !m.is_empty()) else {
                 return one(sum?);
             };
-            // Only the sum tells how long the cache stays.
-            let mut hour = sum.unwrap_or_default().cache_write_hour;
+            // Only the sum tells how long the cache stays. If several models wrote
+            // for different durations, assigning the expensive writes by name would
+            // charge a different price when just the ordering changed.
+            let mut left = sum.unwrap_or_default();
+            let writes = models
+                .values()
+                .filter_map(|its| its["cacheCreationInputTokens"].as_u64())
+                .filter(|n| *n != 0);
+            let mixed = left.cache_write_hour > 0
+                && writes.clone().count() > 1
+                && writes.fold(0_u64, u64::saturating_add) != left.cache_write_hour;
+            let invalid = sum.is_none() && !frame["usage"].is_null();
+            let mut unpriced_writes = 0_u64;
             let each = models.iter().map(|(model, its)| {
                 let count = |key: &str| its[key].as_u64().unwrap_or(0);
-                let written = count("cacheCreationInputTokens");
-                let long = hour.min(written);
-                hour -= long;
+                let mut written = count("cacheCreationInputTokens");
+                if invalid || mixed {
+                    unpriced_writes = unpriced_writes.saturating_add(written);
+                    written = 0;
+                }
+                let long = left.cache_write_hour.min(written);
                 let tokens = Tokens {
                     input: count("inputTokens"),
                     cache_read: count("cacheReadInputTokens"),
@@ -580,14 +609,40 @@ pub fn of_run(
                     cache_write_hour: long,
                     output: count("outputTokens"),
                 };
+                left.input = left.input.saturating_sub(tokens.input);
+                left.cache_read = left.cache_read.saturating_sub(tokens.cache_read);
+                left.cache_write = left.cache_write.saturating_sub(tokens.cache_write);
+                left.cache_write_hour -= long;
+                left.output = left.output.saturating_sub(tokens.output);
                 (model.clone(), tokens)
             });
-            Some(each.collect())
+            let mut each: Vec<_> = each
+                .filter(|(_, tokens)| known(*tokens).is_some())
+                .collect();
+            if each.is_empty() && unpriced_writes == 0 {
+                // A result may name models but report only the total. Multiple
+                // names leave the tokens countable without a price.
+                let name = if models.len() == 1 {
+                    models.keys().next()?.clone()
+                } else {
+                    String::new()
+                };
+                return Some(vec![(name, known(sum?)?)]);
+            }
+            // Per-model counts can include helper calls absent from the total.
+            // Keep those, and count any unmatched part of the total without a price.
+            left.cache_write = left
+                .cache_write
+                .max(unpriced_writes.saturating_sub(left.cache_write_hour));
+            if known(left).is_some() || invalid || (sum.is_none() && each.len() < models.len()) {
+                each.push((String::new(), left));
+            }
+            Some(each)
         }
         ProviderKind::Codex => {
             let usage = CodexUsage::deserialize(&frame["usage"]).ok()?;
             usage.input_tokens?;
-            one(usage.into())
+            one(usage.tokens()?)
         }
         ProviderKind::Antigravity => {
             let usage = &frame["result"]["usage"];
@@ -595,8 +650,8 @@ pub fn of_run(
             // Unlike its conversations, this counts the cached tokens as input too.
             let (all, read) = (usage["input_tokens"].as_u64()?, count("cache_read_tokens"));
             one(Tokens {
-                input: all.saturating_sub(read),
-                cache_read: read.min(all),
+                input: all.checked_sub(read)?,
+                cache_read: read,
                 output: count("output_tokens"),
                 ..Tokens::default()
             })

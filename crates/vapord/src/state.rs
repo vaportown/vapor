@@ -657,6 +657,7 @@ impl DaemonState {
                     usage.keep_same_client(saved_same_client(path));
                     local_leases.restore(&snapshot, &host_id);
                     usage_payers.restore(&snapshot);
+                    usage.plans.restore(&snapshot);
                     if let Some(raw) = snapshot.metadata.get("lease_token_watermark") {
                         let watermark = raw.parse::<u64>().map_err(|_| invalid_pool(path))?;
                         ledger.restore_token_watermark(watermark);
@@ -3491,6 +3492,7 @@ impl DaemonState {
                 collect_identity: true,
                 rotation,
                 payers: Some(self.usage_payers()),
+                plans: Some(&self.usage_notes().plans),
             },
         );
         // The meter and status run separately. If the sign-in changes between
@@ -3517,6 +3519,7 @@ impl DaemonState {
             .or(nameless);
         let (mut updated, logins) = (pass.observations, pass.logins);
         let mut native_codex = Vec::new();
+        let mut codex_plans = BTreeMap::new();
         let mut bindings = HashMap::new();
         let mut changed = BTreeSet::new();
         let mut local_logins = BTreeMap::new();
@@ -3561,6 +3564,8 @@ impl DaemonState {
                 for crate::probe::Observation {
                     account,
                     identity,
+                    subscription,
+                    codex_plan,
                     native,
                     renewed,
                     login,
@@ -3689,7 +3694,27 @@ impl DaemonState {
                         // A cached reading can predate the stored one, so a fall in use
                         // between them is no reset. Time a reset by this probe: a
                         // reading can carry an older clock forward.
-                        if native_reading {
+                        let subscription = if native_agy
+                            && identity.as_ref().is_none_or(|seat| seat.plan.is_none())
+                        {
+                            check
+                                .as_ref()
+                                .filter(|c| c.owner.as_ref() == Some(&account.id))
+                                .and_then(|c| c.reading.subscription())
+                                .or(subscription)
+                        } else {
+                            subscription
+                        };
+                        let changed_plan = self.usage_notes().plans.observe(
+                            &account.id,
+                            account.provider,
+                            &usage,
+                            subscription,
+                        );
+                        if let Some(plan) = codex_plan {
+                            codex_plans.insert(account.id.clone(), plan);
+                        }
+                        if native_reading && !changed_plan {
                             quota_marks.extend(vapor_core::quota_history::detect_resets(
                                 &account.id,
                                 account.provider,
@@ -3774,6 +3799,20 @@ impl DaemonState {
                 self.record_outside_sign_in(&from, &to);
             }
             for (stored, identity, fresh, revision, summary_windows) in stored_accounts {
+                if let Some((email, plan)) = codex_plans.remove(&stored.id)
+                    && let Some(meter) = &stored.usage
+                    && self.meter_current(&stored.id, revision, meter).await
+                    && let Some(display) = self
+                        .inner
+                        .runtime
+                        .native_codex_displays
+                        .write()
+                        .await
+                        .iter_mut()
+                        .find(|d| d.id() == &stored.id)
+                {
+                    display.observe_plan(&stored, &email, plan, now);
+                }
                 if rotation.is_some() {
                     changed.insert(stored.id.clone());
                 }
@@ -3849,6 +3888,9 @@ impl DaemonState {
             current.extend(bindings);
             drop(current);
             return Ok(self.snapshot().await);
+        }
+        if let Some(path) = &trail {
+            self.usage_notes().plans.refresh(self, path, &bindings, now);
         }
         *self.inner.runtime.trail_bindings.write().await = bindings;
         self.auto_claim_resets(&native_codex, codex_bin).await;
@@ -5077,6 +5119,7 @@ impl DaemonState {
         let mut snapshot = ledger.snapshot(Self::now_secs());
         self.local_leases().save(&mut snapshot, self.host_id())?;
         self.usage_payers().save(&mut snapshot);
+        self.usage_notes().plans.save(&mut snapshot);
         self.as_saved(&mut snapshot.accounts);
         let mut policy = self.inner.policy.clone();
         policy.allow_cross_provider &= !self.usage_notes().same_client();

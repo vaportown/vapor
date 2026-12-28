@@ -490,6 +490,7 @@ pub(super) fn can_meter(account: &AccountRecord, meter: &crate::trail::Capacity)
 // For Gemini the host alone knows the unique group that funds this model.
 pub(super) fn matches_report(
     account: &AccountRecord,
+    plan: &str,
     fit: &Value,
     quote: CapacityQuote,
     max: u64,
@@ -498,7 +499,7 @@ pub(super) fn matches_report(
     let Some(usage) = &account.usage else {
         return false;
     };
-    let Some(mut buckets) = current_buckets(fit, quote, now) else {
+    let Some(mut buckets) = current_buckets(fit, plan, quote, now) else {
         return false;
     };
     // AGY reports Gemini and third-party quotas separately. The account's
@@ -1116,6 +1117,7 @@ mod tests {
         let bucket = |name: &str, w: &QuotaWindow| {
             json!({
                 "provider":vapor_providers::trail::provider(provider),
+                "plan":if agy{"Google AI Pro"}else{"pro"},
                 "bucket":if agy{format!("group-gemini-{name}")}else{name.to_owned()},
                 "model_scope":if agy{"unknown"}else{"shared"},
                 "used_percent":20.5,"resets_at":w.resets_at_secs,"historical_plan":false,
@@ -1139,12 +1141,20 @@ mod tests {
     fn only_complete_matching_codex_windows_can_back_a_small_estimate() {
         for primary in [true, false] {
             let (a, report) = fixture(ProviderKind::Codex, primary);
-            let ok = |r: &Value| matches_report(&a, r, QUOTE, 2_000_000, NOW + 1);
+            let ok = |r: &Value| matches_report(&a, "pro", r, QUOTE, 2_000_000, NOW + 1);
             assert!(ok(&report));
-            assert!(!matches_report(&a, &report, QUOTE, 2_000_001, NOW));
-            assert!(!matches_report(&a, &report, QUOTE, 2_000_000, NOW + 301));
+            assert!(!matches_report(&a, "pro", &report, QUOTE, 2_000_001, NOW));
             assert!(!matches_report(
                 &a,
+                "pro",
+                &report,
+                QUOTE,
+                2_000_000,
+                NOW + 301
+            ));
+            assert!(!matches_report(
+                &a,
+                "pro",
                 &report,
                 CapacityQuote {
                     charged_since: 2_000_001,
@@ -1156,6 +1166,8 @@ mod tests {
             for (key, value) in [
                 ("stale", json!(true)),
                 ("provider", json!("google")),
+                ("plan", json!("promax")),
+                ("plan", Value::Null),
                 ("bucket", json!("unknown")),
                 ("conflicting_plan", json!(true)),
                 ("used_percent", json!(20.4)),
@@ -1181,21 +1193,30 @@ mod tests {
                 .as_mut()
                 .unwrap()
                 .used = BasisPoints(9501);
-            assert!(!matches_report(&limited, &report, QUOTE, 2_000_000, NOW));
+            assert!(!matches_report(
+                &limited, "pro", &report, QUOTE, 2_000_000, NOW
+            ));
             let mut clear = report;
             clear["fit"] = json!("yes");
             for b in clear["buckets"].as_array_mut().unwrap() {
                 b["fit"] = json!("yes");
             }
-            assert!(matches_report(&a, &clear, QUOTE, 3_000_000, NOW));
+            assert!(matches_report(&a, "pro", &clear, QUOTE, 3_000_000, NOW));
+            clear["buckets"][0]["plan"] = json!("promax");
+            assert!(!ok(&clear));
         }
     }
 
     #[test]
     fn a_known_disjoint_meter_does_not_hide_gemini_or_authorize_a_mixed_limit() {
         let (mut a, mut report) = fixture(ProviderKind::Antigravity, true);
-        let ok = |a: &AccountRecord, r: &Value| matches_report(a, r, QUOTE, 2_000_000, NOW);
+        let ok = |a: &AccountRecord, r: &Value| {
+            matches_report(a, "Google AI Pro", r, QUOTE, 2_000_000, NOW)
+        };
         assert!(ok(&a, &report));
+        let mut old = report.clone();
+        old["buckets"][0]["plan"] = json!("Google AI Ultra");
+        assert!(!ok(&a, &old));
         let group = QuotaGroup {
             name: "3p".into(),
             models: vec!["claude".into()],

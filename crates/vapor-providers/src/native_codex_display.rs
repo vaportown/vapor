@@ -89,6 +89,20 @@ impl NativeCodexDisplay {
         &self.id
     }
 
+    /// A quota probe can see a new tier before the next profile comparison.
+    /// Keep the original expiry, profile stamp, and seat comparison.
+    pub fn observe_plan(
+        &mut self,
+        row: &AccountRecord,
+        email: &str,
+        plan: Option<String>,
+        at: u64,
+    ) {
+        if self.current(row, at, 900) && self.email.eq_ignore_ascii_case(email) {
+            self.plan = plan;
+        }
+    }
+
     /// A single profile needs a new comparison when a peer appears. A missing
     /// identity after an attempted comparison should keep the usual cache lifetime.
     pub fn comparison_attempted(&self) -> bool {
