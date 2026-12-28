@@ -935,6 +935,11 @@ fn by_id<'a>(home: &'a Home, id: &str) -> Option<&'a Mission> {
     home.missions.iter().find(|m| m.id == id)
 }
 
+/// A request can outlive its mission's row in the feed.
+pub(crate) fn can_show(id: &str, home: &Home, now: Secs) -> bool {
+    any(home, now) && by_id(home, id).is_some()
+}
+
 impl Part for Missions {
     fn head(&self, home: &Home, cx: &Cx) -> Option<Head> {
         if !any(home, cx.now) {
@@ -1114,6 +1119,16 @@ impl Part for Missions {
             ("fold", _) => {
                 self.archived = !self.archived;
                 self.go_to(Row::Archived, home, cx);
+            }
+            ("reveal", id) => {
+                let Some(mission) = by_id(home, id) else {
+                    return Did::Done;
+                };
+                // Needs you can point past the folded rows, even when there is no chat.
+                self.open = true;
+                self.archived |= mission.state == MissionState::Archived;
+                self.go_to(Row::Mission(id.into()), home, cx);
+                self.more = true;
             }
             ("details", id) if by_id(home, id).is_some() => {
                 self.go_to(Row::Mission(id.into()), home, cx);
