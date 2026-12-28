@@ -17,6 +17,7 @@ final class IdleUpdate {
     }
     var onChange: (() -> Void)?
     var version: String? { pending?.version }
+    var build: String? { pending?.build }
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults

@@ -420,6 +420,21 @@ impl Screen {
                 input.push(Line::new("buttons", label).right(buttons));
             }
         }
+        if voice.microphone_denied() && self.paste_notice.is_none() {
+            let mut help =
+                dictation::microphone_notice(cx.width, dictation::MICROPHONE_TAP, |piece| {
+                    Line::new("microphone", vec![piece])
+                });
+            // Keep Back, the draft, and its controls in short windows. The action
+            // stays beside the instructions when the explanation has to give way.
+            let room = usize::from(self.rows).saturating_sub(input.len() + 1);
+            if room > 0 && help.len() > room {
+                let action = help.pop().filter(|line| line.tap.is_some());
+                help.truncate(room - usize::from(action.is_some()));
+                help.extend(action);
+            }
+            input.splice(0..0, help.into_iter().take(room));
+        }
         let bottom = self.rows.saturating_sub(input.len() as u16);
         let top = bottom.min(head.len() as u16 + 1);
         reader.height = usize::from(bottom - top);

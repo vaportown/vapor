@@ -202,6 +202,7 @@ impl Replies {
         if draft.pending.is_some() {
             return true;
         }
+        self.voice.clear_microphone_denied();
         draft.note.clear();
         if !self.voice.paste(text) {
             self.voice.stop(&mut draft.field);
@@ -230,6 +231,8 @@ impl Replies {
         };
         reader.changed = Some(Since::Pending);
         match end {
+            // The permission notice ends when the person leaves this editor.
+            End::Failed(_) if self.voice.microphone_denied() => draft.note.clear(),
             End::Failed(words) => draft.note = words,
             End::Over => draft.note = "Review your reply before sending.".into(),
             End::Full(later) | End::Send(later) => {
@@ -367,6 +370,8 @@ impl Screen {
         let Some(reader) = self.replies.reader.take() else {
             return;
         };
+        self.replies.voice.clear_microphone_denied();
+        self.replies.voice.close_guide();
         // A reply can finish while another session is open. Retire its
         // confirmation only when leaving the session that owns it.
         if self.replies.drafts[&reader.id].field.is_empty()
@@ -472,6 +477,7 @@ impl Screen {
             last_reply: 0,
         });
         draft.note.clear();
+        self.replies.voice.clear_microphone_denied();
         self.pressed = Some(arrived);
         self.input_request(SessionInput::Send { input });
     }
@@ -575,6 +581,7 @@ impl Screen {
             }
             _ => {
                 if draft.pending.is_none() && draft.field.key(key, &cx) == Typed::Changed {
+                    voice.clear_microphone_denied();
                     draft.note.clear();
                 }
             }
@@ -590,6 +597,10 @@ impl Screen {
                 self.detail_key(key, arrived);
             }
             Input::Point { .. } => {}
+            Input::Focus(true) => {
+                self.replies.voice.close_guide();
+                return false;
+            }
             Input::Wheel { by, col } => {
                 if self.columns.side.is_some() && self.columns.region(col) != Region::Side {
                     return false;
@@ -657,6 +668,10 @@ impl Screen {
                     ..Key::plain(Code::Char(letter))
                 };
                 let key = match hit.tap.0.as_str() {
+                    dictation::MICROPHONE_TAP => {
+                        self.replies.voice.open_microphone_settings();
+                        return true;
+                    }
                     "back" => Key::plain(Code::Esc),
                     "rex" => ctrl('r'),
                     "speak" => Key::plain(Code::F2),
@@ -712,5 +727,71 @@ fn correction(text: &str) -> &'static str {
         "Use Rex for commands or @ names."
     } else {
         "Use one line of text or open Rex."
+    }
+}
+
+// [prompt.voice] [sessions.open] [screen.widths] [screen.tap]
+#[test]
+fn microphone_denied_in_a_reply_keeps_the_draft_and_shows_the_way_back() {
+    use crate::{layout::What, paint::Canvas, sample, theme::Theme};
+
+    for width in [40, 60, 80, 120] {
+        let mut screen = Screen::new(parts(), None, None);
+        screen.resize(width, 24);
+        screen.daemon(
+            FromDaemon::Event(HomeEvent::All(Box::new(sample::busy()))),
+            0,
+        );
+        screen.frame();
+        screen.read_session("s0".into());
+        let voice = Voice::pretend();
+        screen.reply_voice(voice.clone(), true);
+        screen.input(Input::Paste("Keep this".into()), 500);
+        screen.input(Input::Key(Key::plain(Code::F2)), 1_000);
+        voice.say(r#"{"is":"failed","why":"denied"}"#);
+        screen.learned(1_100);
+        let frame = screen.frame();
+        let shown = Canvas::new(frame, 24, &Theme::default()).grid.text();
+        for words in ["Keep this", "Rex Server", "Microphone", "macOS"] {
+            assert!(shown.contains(words), "{width}: {shown}");
+        }
+        let settings = frame.rows.iter().find_map(|row| {
+            let spot = row.spots.iter().find(|spot| {
+                matches!(&spot.what, What::Words(text, _) if text.as_str().contains("Microphone settings"))
+            })?;
+            Some((spot.x, row.y))
+        });
+        assert_eq!(
+            settings.is_some(),
+            crate::guide::can_open_microphone_settings()
+        );
+        if let Some((x, y)) = settings {
+            assert_eq!(
+                targets::hit(frame, x, y).unwrap().tap.0,
+                dictation::MICROPHONE_TAP
+            );
+        }
+        screen.input(Input::Key(Key::plain(Code::Char('.'))), 1_800);
+        if let Some((col, row)) = settings {
+            screen.frame();
+            screen.input_at(Input::Tap { col, row }, 1_900, 1_700);
+        }
+        let after = Canvas::new(screen.frame(), 24, &Theme::default())
+            .grid
+            .text();
+        assert!(
+            after.contains("Keep this.") && !after.contains("Microphone"),
+            "{after}"
+        );
+        assert!(!screen.replies.voice.microphone_denied());
+        assert!(!screen.effects().iter().any(|e| matches!(
+            e,
+            Effect::Ask(
+                _,
+                HomeRequest::Input {
+                    action: SessionInput::Send { .. }
+                }
+            )
+        )));
     }
 }

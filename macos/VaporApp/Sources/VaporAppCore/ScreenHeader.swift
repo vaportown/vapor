@@ -4,7 +4,7 @@
 import AppKit
 
 /// AppKit moves the title and controls beside the traffic lights in a window.
-/// Only an incompatible feed needs space below that row in either host.
+/// Recovery steps stay in the content area in either host.
 final class ScreenHeader: NSView {
     private let title = NSTextField(labelWithString: "Vapor")
     private let status = NSTextField(labelWithString: "")
@@ -126,43 +126,37 @@ final class ScreenHeader: NSView {
         window.addTitlebarAccessoryViewController(accessory)
     }
 
-    enum Recovery: Equatable {
-        case check, busy, restart(String), openRex
-    }
+    private(set) var action: FeedNotice.Action?
 
-    func update(_ badge: BadgeState, recoveryAction: Recovery) {
+    func update(_ badge: BadgeState, recoveryAction: FeedNotice.Action?) {
+        let notice = FeedNotice(badge.connection, for: .notifications, offering: recoveryAction)
         let message: String
-        let problem: Bool
-        switch badge.connection {
-        case .connected:
-            problem = false
-            if badge.blockingCount > 0 {
-                message = "Needs you · \(badge.blockingCount)"
-            } else if badge.reviewCount > 0 {
-                let noun = badge.reviewCount == 1 ? "review" : "reviews"
-                message = "\(badge.reviewCount) \(noun)"
-            } else {
-                message = ""
-            }
-        case .connecting:
-            problem = false
-            message = "Connecting"
-        case .offline(let reason):
-            problem = true
-            message = reason
-        case .formatMismatch:
-            problem = true
-            message = "Mac notifications paused"
-            showRecovery(recoveryAction)
-        case .authRefused:
-            problem = true
-            message = "Daemon refused local token"
+        if let notice {
+            message = notice.title
+        } else if badge.blockingCount > 0 {
+            message = "Needs you · \(badge.blockingCount)"
+        } else if badge.reviewCount > 0 {
+            let noun = badge.reviewCount == 1 ? "review" : "reviews"
+            message = "\(badge.reviewCount) \(noun)"
+        } else {
+            message = ""
         }
         status.stringValue = message
         status.isHidden = message.isEmpty
-        status.toolTip = message.isEmpty ? nil : message
-        warning.isHidden = !problem
-        let collapsed = badge.connection != .formatMismatch
+        status.toolTip = notice?.detail ?? (message.isEmpty ? nil : message)
+        warning.isHidden = notice == nil || notice?.status == .connecting
+
+        // Brief reconnects stay in the title bar to avoid resizing a running terminal.
+        let collapsed = notice?.status != .paused
+        action = notice?.action
+        recoveryButton.isHidden = action == nil
+        if let action {
+            recoveryButton.title = action.title
+            recoveryButton.isEnabled = action != .busy
+            recoveryButton.setAccessibilityHelp(notice?.detail)
+        }
+        if !collapsed { explanation.stringValue = notice?.detail ?? "" }
+
         guard recovery.isHidden != collapsed else { return }
         recovery.isHidden = collapsed
         if collapsed {
@@ -173,25 +167,6 @@ final class ScreenHeader: NSView {
             recoveryBottom.isActive = true
         }
         isHidden = collapsed && height.constant == 0
-    }
-
-    private func showRecovery(_ action: Recovery) {
-        let reason = "The app and local service use different alert formats."
-        let next: String
-        switch action {
-        case .check, .busy:
-            next = "In Rex, open “Needs you” to see requests."
-            recoveryButton.title = action == .check ? "Check for updates…" : "Checking for updates"
-        case .restart(let version):
-            next = "Vapor \(version) is ready to install."
-            recoveryButton.title = "Restart to update…"
-        case .openRex:
-            next = "Install both from the same Vapor release."
-            recoveryButton.title = "Open in Rex"
-        }
-        explanation.stringValue = "\(reason) \(next)"
-        recoveryButton.isEnabled = action != .busy
-        recoveryButton.setAccessibilityHelp(explanation.stringValue)
     }
 
     override func mouseDown(with event: NSEvent) {

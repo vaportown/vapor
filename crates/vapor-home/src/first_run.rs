@@ -106,8 +106,8 @@ pub const fn rex_trouble(rex: Rex) -> Option<(&'static str, &'static str)> {
         )),
         Rex::NotRunning => Some(("Rex isn't running.", "Open Rex, and run `vapor` in it.")),
         Rex::TooOld => Some((
-            "This screen needs a newer Rex.",
-            "Update Rex, and open it again.",
+            "Vapor needs a newer Rex to open sessions.",
+            "Update Rex, then open it again.",
         )),
     }
 }
@@ -753,7 +753,8 @@ impl FirstRun {
                     page.lines.extend(crate::picker::add_hint(cx.width));
                     page.gap();
                 }
-                page.rex(rex);
+                // Samples have a computer to show. Without one, keep the manual steps.
+                page.rex(rex, self.setup.is_some() || local.here.is_some());
             }
             Next::Login(here) => page.first_login(here),
             Next::Service => {
@@ -979,15 +980,20 @@ impl Page<'_> {
         }
     }
 
-    fn rex(&mut self, rex: Rex) {
+    fn rex(&mut self, rex: Rex, can_open: bool) {
         let Some((says, then)) = rex_trouble(rex) else {
             return;
         };
         self.words(Tone::Text, says);
         self.words(Tone::Dim, then);
-        if rex == Rex::NotInstalled {
+        if can_open {
+            let label = match rex {
+                Rex::NotInstalled => "Get Rex",
+                Rex::TooOld => "Open Rex download page",
+                _ => return,
+            };
             self.gap();
-            self.buttons(&[(Act::Install(Program::Rex), "Get Rex")]);
+            self.buttons(&[(Act::Install(Program::Rex), label)]);
         }
     }
 

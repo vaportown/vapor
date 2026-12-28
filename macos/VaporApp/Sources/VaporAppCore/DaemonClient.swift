@@ -891,17 +891,14 @@ public final class HomeFeedWatcher: @unchecked Sendable {
             switch result {
             case .receivedData:
                 backoff = 0.25
-                onStateChange(state, .offline("Reconnecting to Vapor."))
+                onStateChange(state, .offline("The connection closed."))
             case .offline(let reason):
                 onStateChange(state, .offline(reason))
             case .rejected(let reason):
-                // Neither a missing route nor an incompatible feed can supply a current badge.
+                // A rejected feed cannot supply current counts or mission requirements.
                 state = HomeFeedState()
                 onStateChange(state, reason)
-                backoff = min(max(backoff, 5.0), 15.0)
-            case .authRefused:
-                onStateChange(state, .authRefused)
-                backoff = min(max(backoff, 2.0), 10.0)
+                backoff = max(backoff, reason == .authRefused ? 2.0 : 5.0)
             }
             sleepInterruptibly(seconds: backoff)
             backoff = min(backoff * 2.0, 5.0)
@@ -912,15 +909,14 @@ public final class HomeFeedWatcher: @unchecked Sendable {
         case receivedData
         case offline(String)
         case rejected(DaemonConnectionState)
-        case authRefused
     }
 
     private func streamOnce(state: inout HomeFeedState, decoder: JSONDecoder) -> StreamOutcome {
         guard let token = client.readToken() else {
-            return .offline("Daemon is not running.")
+            return .offline("Vapor couldn’t read the credentials for the local service.")
         }
         guard let socket = LocalSocket.connect(endpoint: client.endpoint, timeoutSeconds: 2.0) else {
-            return .offline("Daemon is not running.")
+            return .offline("Vapor couldn’t reach the local service.")
         }
         defer {
             clearActiveSocket(socket)
@@ -949,13 +945,13 @@ public final class HomeFeedWatcher: @unchecked Sendable {
         case 200:
             break
         case 404:
-            return .rejected(.offline("Notifications unavailable. Retrying."))
+            return .rejected(.offline("The local service couldn’t find the live feed."))
         case 426:
             return .rejected(.formatMismatch)
         case 401, 403:
-            return .authRefused
+            return .rejected(.authRefused)
         default:
-            return .offline("Daemon error (HTTP \(head.status)).")
+            return .offline("The local service couldn’t send live data (HTTP \(head.status)).")
         }
 
         // Keep the handshake timeout through the first snapshot. A feed can

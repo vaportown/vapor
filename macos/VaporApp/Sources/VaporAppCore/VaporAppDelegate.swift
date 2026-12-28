@@ -136,6 +136,7 @@ public final class VaporAppDelegate: NSObject, NSApplicationDelegate, SPUUpdater
         self.missionChecksController = missionChecks
 
         let statusBar = StatusBarController(daemonClient: daemonClient)
+        missionChecksModel.recovery = statusBar.popoverController.recovery
         statusBar.onRequestOpenInRex = { [weak self] in
             self?.openTargetInRex(nil, fallbackToPopoverOnFailure: true)
         }
@@ -161,8 +162,8 @@ public final class VaporAppDelegate: NSObject, NSApplicationDelegate, SPUUpdater
            Self.allowsUpdates(Bundle.main.bundleURL) {
             let controller = SPUStandardUpdaterController(startingUpdater: false, updaterDelegate: self, userDriverDelegate: nil)
             updates = controller
-            statusBar.popoverController.updates = controller
-            statusBar.popoverController.pendingUpdate = pendingUpdate
+            statusBar.popoverController.recovery.updates = controller
+            statusBar.popoverController.recovery.pendingUpdate = pendingUpdate
             controller.startUpdater()
         }
 

@@ -365,9 +365,9 @@ final class DesktopTests: XCTestCase {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let pending = IdleUpdate(defaults: defaults)
-        screen.pendingUpdate = pending
+        screen.recovery.pendingUpdate = pending
         var checks = 0
-        screen.updateCheck = .init(enabled: true) { checks += 1 }
+        screen.recovery.updateCheck = .init(enabled: true) { checks += 1 }
         window.contentView = screen.view
         screen.screenDidOpen(in: nil)
         defer { screen.screenDidClose() }
@@ -379,17 +379,17 @@ final class DesktopTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(button.frame.width + 1, button.intrinsicContentSize.width)
         button.performClick(nil)
         XCTAssertEqual(checks, 1)
-        screen.updateCheck?.enabled = false
+        screen.recovery.updateCheck?.enabled = false
         XCTAssertFalse(button.isEnabled)
         var installs = 0
         pending.schedule(version: "1.2.3", build: "17") { installs += 1 }
         XCTAssertTrue(button.isEnabled)
         XCTAssertTrue(button.title.contains("Restart"))
-        screen.confirmRestart = { _ in false }
+        screen.recovery.confirmRestart = { _ in false }
         button.performClick(nil)
         XCTAssertEqual(installs, 0)
         XCTAssertEqual(pending.version, "1.2.3")
-        screen.confirmRestart = { _ in
+        screen.recovery.confirmRestart = { _ in
             pending.cancel()
             return true
         }
@@ -397,23 +397,62 @@ final class DesktopTests: XCTestCase {
         XCTAssertEqual(installs, 0)
         XCTAssertFalse(button.isEnabled)
         pending.schedule(version: "1.2.4", build: "18") { installs += 1 }
-        screen.confirmRestart = { _ in
+        screen.recovery.confirmRestart = { _ in
             pending.schedule(version: "1.2.4", build: "19") { installs += 1 }
             return true
         }
         button.performClick(nil)
         XCTAssertEqual(installs, 0)
-        screen.confirmRestart = { $0 == "1.2.4" }
+        screen.recovery.confirmRestart = { $0 == "1.2.4" }
         button.performClick(nil)
         XCTAssertEqual(installs, 1)
         XCTAssertTrue(pending.consumeRelaunch(build: "19"))
         XCTAssertNil(pending.version)
         XCTAssertEqual(checks, 1)
-        screen.updateCheck?.enabled = true
+        screen.recovery.updateCheck?.enabled = true
         screen.updateBadge(BadgeState(connection: .authRefused))
         XCTAssertTrue(button.isHiddenOrHasHiddenAncestor)
         button.performClick(nil)
         XCTAssertEqual(checks, 1)
+    }
+
+    // [screen.restart] The watcher reads the local credentials again on its next attempt.
+    func testAccessFailureExplainsAutomaticRecovery() throws {
+        let window = hiddenWindow()
+        let screen = VaporPopoverController(daemonClient: DaemonClient(tokenProvider: { nil }, vaporBinaryProvider: { nil }))
+        window.contentView = screen.view
+        screen.screenDidOpen(in: nil)
+        defer { screen.screenDidClose() }
+        screen.updateBadge(BadgeState(connection: .authRefused))
+        let text = visibleSubviews(in: screen.view).compactMap { ($0 as? NSTextField)?.stringValue }.joined(separator: " ")
+        XCTAssertTrue(text.contains("notifications paused"))
+        XCTAssertTrue(text.contains("retry automatically"))
+        XCTAssertFalse(text.contains("token"))
+    }
+
+    // [update.signed] A menu can stay open across replacement of a download.
+    func testUpdateMenuOffersRestartAndRejectsAnOldBuild() throws {
+        let screen = VaporPopoverController(daemonClient: DaemonClient(tokenProvider: { nil }))
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let pending = IdleUpdate(defaults: defaults)
+        screen.recovery.pendingUpdate = pending
+        screen.recovery.updateCheck = .init(enabled: false) { XCTFail("Unexpected update check") }
+        var installs = 0
+        var confirmations = 0
+        screen.recovery.confirmRestart = { _ in confirmations += 1; return true }
+        pending.schedule(version: "1.2", build: "5") { XCTFail("Replaced download") }
+        let old = screen.buildContextMenu()
+        let stale = try XCTUnwrap(old.items.first { $0.title.contains("Restart to update") })
+        pending.schedule(version: "1.2", build: "6") { installs += 1 }
+        old.performActionForItem(at: old.index(of: stale))
+        XCTAssertEqual(confirmations, 0)
+        let current = screen.buildContextMenu()
+        let restart = try XCTUnwrap(current.items.first { $0.title.contains("Restart to update") })
+        current.performActionForItem(at: current.index(of: restart))
+        XCTAssertEqual(confirmations, 1)
+        XCTAssertEqual(installs, 1)
     }
 
     // The default child echoes bytes. To exercise the Rust screen, set VAPOR_MAC_TEST_TERMINAL

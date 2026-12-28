@@ -1473,6 +1473,11 @@ impl News {
     }
 
     fn lines(&self, cx: &Cx) -> Vec<Line> {
+        if self.microphone {
+            return dictation::microphone_notice(cx.width, &Hit::Microphone.tap(), |piece| {
+                Line::new("said", vec![piece])
+            });
+        }
         let line = |(i, row): (usize, String)| {
             let sign = self.sign.iter().flat_map(|sign| match i {
                 0 => [sign.clone(), Piece::new(Tone::Dim, " ")],
@@ -1485,36 +1490,7 @@ impl News {
                 ..Line::new("said", left)
             }
         };
-        let mut lines: Vec<Line> = self.rows(cx).into_iter().enumerate().map(line).collect();
-        if self.microphone {
-            for row in wrap(crate::voice::MICROPHONE_WHY, usize::from(cx.width), 0) {
-                lines.push(Line::new("said", vec![Piece::new(Tone::Dim, row)]));
-            }
-            let cue = if cx.width >= 30 {
-                vec![
-                    Piece::new(Tone::Dim, "Microphone  "),
-                    Piece::new(Tone::Text, "Rex Server  "),
-                    Piece::switch(true, Tone::Good),
-                ]
-            } else {
-                vec![
-                    Piece::new(Tone::Text, "Rex Server  "),
-                    Piece::switch(true, Tone::Good),
-                ]
-            };
-            lines.push(Line::new("said", cue));
-            if crate::guide::can_open_microphone_settings() {
-                let tap = Hit::Microphone.tap();
-                lines.push(Line {
-                    tap: Some(Tap(tap.clone())),
-                    ..Line::new(
-                        "said",
-                        vec![Piece::tap(Tone::Changed, "Open Microphone settings ↗", tap)],
-                    )
-                });
-            }
-        }
-        lines
+        self.rows(cx).into_iter().enumerate().map(line).collect()
     }
 
     fn foot(self) -> Foot {
@@ -1736,9 +1712,13 @@ impl Part for Prompt {
     fn tap_at(&mut self, tap: &Tap, cell: u16, home: &Home, cx: &Cx) -> Did {
         self.note_ultra(home);
         let hit = Hit::read(tap);
-        if hit != Some(Hit::Microphone) {
-            self.unsay(cx);
+        if hit == Some(Hit::Microphone) {
+            if self.said.as_ref().is_some_and(|said| said.microphone) {
+                self.voice.open_microphone_settings();
+            }
+            return Did::Done;
         }
+        self.unsay(cx);
         self.now = cx.now;
         if let Under::OpenRouter(search, _) = &mut self.under {
             match hit {
@@ -1789,10 +1769,6 @@ impl Part for Prompt {
         };
         if hit == Hit::Open {
             return self.open_started(home);
-        }
-        if hit == Hit::Microphone {
-            self.voice.open_microphone_settings();
-            return Did::Done;
         }
         self.started = None;
         match &hit {

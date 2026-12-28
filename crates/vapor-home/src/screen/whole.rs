@@ -1878,6 +1878,50 @@ fn wake_shortcuts_wait_for_the_service_and_match_the_pictures() {
     assert_eq!(change(&mut screen, 5_100, false), None);
 }
 
+// [screen.tap] [screen.guard] [screen.widths]
+#[test]
+fn vapor_update_details_match_the_question_key_and_ignore_late_taps() {
+    let mut home = sample::quiet();
+    home.update = Update::Available {
+        version: "1.2.3".into(),
+        command: "brew upgrade vapor".into(),
+    };
+    for width in [27, 40, 60, 80, 120] {
+        let mut screen = opened(home.clone(), true, width, 24);
+        let tap = tap_words(screen.frame(), "? details").expect("visible update details");
+        screen.effects();
+        screen.input(tap.clone(), 100);
+        assert!(screen.help.is_none());
+        screen.input(tap.clone(), 1_000);
+        assert!(screen.help.is_some());
+        assert!(screen.effects().is_empty());
+        let details = text(&mut screen);
+        assert!(details.contains("brew upgrade vapor"), "{width}: {details}");
+        press(&mut screen, Code::Esc, 1_500);
+        assert_eq!(draft(&screen), "");
+        assert!(press(&mut screen, Code::Char('?'), 2_000).is_empty());
+        assert_eq!(text(&mut screen), details);
+
+        for update in [
+            Update::Quiet,
+            Update::Installed {
+                version: "1.2.3".into(),
+            },
+        ] {
+            let mut screen = opened(home.clone(), true, width, 24);
+            screen.frame();
+            let mut changed = home.clone();
+            changed.version += 1;
+            changed.update = update;
+            screen.daemon(all(changed), 1_000);
+            assert!(tap_words(screen.frame(), "? details").is_none());
+            screen.input_at(tap.clone(), 1_100, 900);
+            assert!(screen.help.is_none());
+            assert_eq!(draft(&screen), "");
+        }
+    }
+}
+
 // [screen.restart] [screen.widths] Updates never take focus or become requests.
 #[test]
 fn update_notices_yield_to_input_and_disappear_when_withdrawn() {
