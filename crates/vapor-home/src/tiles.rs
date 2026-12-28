@@ -72,7 +72,8 @@ pub(crate) fn in_group(
         SessionState::Closed if height < 2 => Tone::Dim,
         _ => Tone::Title,
     };
-    let needs = current_subtitle(session);
+    // [sessions.live] Give the second row to the answer as soon as it arrives.
+    let needs = current_subtitle(session) || (height == 2 && local_reply(session, home).is_some());
     // Give a command or question both rows when it needs them.
     let metadata = session.state != SessionState::Closed
         && (height >= 3
@@ -497,15 +498,20 @@ pub(crate) fn needs_excerpt(session: &Session) -> bool {
         && session.summary.is_empty()
 }
 
+fn local_reply<'a>(session: &Session, home: &'a Home) -> Option<&'a str> {
+    if !needs_excerpt(session) {
+        return None;
+    }
+    let last = home.recent(&session.id)?.moments.last()?;
+    matches!(last.kind, MomentKind::Said | MomentKind::Update).then_some(last.text.as_str())
+}
+
 /// [sessions.chapters] Keep the excerpt out of the saved session and search index.
 pub(crate) fn summary<'a>(session: &'a Session, home: &Home) -> Cow<'a, str> {
-    if needs_excerpt(session)
-        && let Some(last) = home.recent(&session.id).and_then(|r| r.moments.last())
-        && matches!(last.kind, MomentKind::Said | MomentKind::Update)
-    {
-        return Cow::Owned(vapor_core::activity::shorten_message(&last.text));
+    match local_reply(session, home) {
+        Some(text) => Cow::Owned(vapor_core::activity::shorten_message(text)),
+        None => Cow::Borrowed(&session.summary),
     }
-    Cow::Borrowed(&session.summary)
 }
 
 /// The full history can outlive the reader while the preview request travels.

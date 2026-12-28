@@ -1688,6 +1688,14 @@ fn opencode_shows_a_local_summary_only_for_the_current_turn() {
         session.client = Client::OpenCode;
         session.summary.clear();
         session.turn_end = None;
+        session.title = "Check the upload and report which tests need another run".into();
+        home.recent.clear();
+        let compact = |home: &Home| {
+            let recent = home.recent(&session.id);
+            text(&tile(&session, recent, home, &cx(width, 2)))
+        };
+        let before = compact(&home);
+        assert!(!before[1].is_empty());
         let mut recent = upload();
         recent.session.clone_from(&session.id);
         recent.moments = vec![
@@ -1700,6 +1708,7 @@ fn opencode_shows_a_local_summary_only_for_the_current_turn() {
         home.recent = vec![recent];
         let cx = cx(width, 10);
         assert_eq!(doing(&session, &home, &cx), "Two tests passed.");
+        assert_eq!(compact(&home)[1], "Two tests passed.");
         let line = doing::line(&session, &[], &home, &cx, width);
         assert_eq!(line.text(), "Two tests passed.");
         let inline = activity::inline(&session, &home.recent[0].moments, width.into(), 4);
@@ -1712,10 +1721,12 @@ fn opencode_shows_a_local_summary_only_for_the_current_turn() {
             .moments
             .push(moment(MomentKind::Asked, "Repeat"));
         assert_eq!(doing(&session, &home, &cx), "");
+        assert_eq!(compact(&home), before);
         home.recent[0]
             .moments
             .push(moment(MomentKind::Update, "Turn interrupted."));
         assert_eq!(doing(&session, &home, &cx), "Turn interrupted.");
+        assert_eq!(compact(&home)[1], "Turn interrupted.");
         let preview = preview(&session, Some(&home.recent[0]), &[], &home, &cx);
         let shown = text(&preview).join("\n");
         assert!(
