@@ -818,24 +818,30 @@ fn view(list: Vec<Placed>, room: usize, open: bool, scroll: &mut Scroll) -> View
     let mark = highlight(&list).filter(|_| !scroll.free || scroll.tapped.is_some());
     if let Some(mut mark) = mark {
         let (first, last) = item(&list, mark);
+        let heading = usize::from(list[..first].iter().any(is_heading));
+        let available = room.saturating_sub(heading);
         // A long detail can fit its title or the selected button. Keep the
         // button in view and give Enter the same item as the visible mark.
         if !scroll.free
-            && last - first >= room
+            && last - first >= available
             && list[mark].1.marked
             && list[mark].1.cursor.is_none()
             && let Some(row) = crate::controls::ChoiceRows::row_to_show(
                 list[first..=last].iter().map(|(_, line)| line),
-                scroll.offset <= first,
-                room,
+                scroll.offset <= first.saturating_sub(heading),
+                available,
             )
         {
             list[mark].1.marked = false;
             mark = first + row;
             list[mark].1.marked = true;
         }
-        let margin = if room >= 10 && !scroll.free { 2 } else { 0 };
-        let heading = usize::from(list[..first].iter().any(is_heading));
+        // Leave context above a detail only if its last row stays in view.
+        let margin = if room >= 10 && !scroll.free {
+            available.saturating_sub(last - first + 1).min(2)
+        } else {
+            0
+        };
         let most = first.saturating_sub(margin + heading);
         let least = (last + 1 + margin).saturating_sub(room);
         let mut at = scroll.offset.max(least).min(most);
