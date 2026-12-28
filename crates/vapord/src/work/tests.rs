@@ -122,7 +122,7 @@ async fn review_reveals_only_the_assignment_and_requires_the_named_session() {
     let (wrapper, writer) = f.session("writer", "app", None);
     let (_, peer) = f.session("peer", "app", None);
     let (_, other) = f.session("other", "elsewhere", None);
-    assert!(cards(&f.state).is_empty());
+    assert!(cards(&f.state).unwrap().is_empty());
     f.send(&wrapper, start(), NO).await;
     let mut bad = start();
     bad["action"]["start"]["title"] = json!("bad\nrecord");
@@ -166,14 +166,14 @@ async fn review_reveals_only_the_assignment_and_requires_the_named_session() {
     let read = f.send(&writer, show, OK).await;
     assert_eq!(read["items"][0]["history"].as_array().unwrap().len(), 2);
     f.send(&writer, change(2, json!("cancel")), CONFLICT).await;
-    assert_eq!(cards(&f.state).len(), 1);
+    assert_eq!(cards(&f.state).unwrap().len(), 1);
     f.send(
         &writer,
         change(3, json!({"finish":{"result":"Ready for draft"}})),
         OK,
     )
     .await;
-    assert!(cards(&f.state).is_empty());
+    assert!(cards(&f.state).unwrap().is_empty());
 }
 
 // [work.request] The reviewed head belongs to the assignment. The owner's
@@ -275,7 +275,7 @@ async fn one_off_to_mission_preserves_the_hold_and_retires_the_previous_owner() 
     f.send(&worker, change(4, json!({"finish":{"result":"Done"}})), OK)
         .await;
     assert!(!db.mission_has_open_work(&m.id).unwrap());
-    assert!(cards(&f.state).is_empty());
+    assert!(cards(&f.state).unwrap().is_empty());
 }
 
 // [work.request] A stale or absent required replay must not disappear on the
@@ -305,7 +305,7 @@ async fn summary_carries_a_missing_replay_instead_of_suggesting_a_finish() {
         },
     )
     .unwrap();
-    let status = cards(&f.state)[0].status.clone();
+    let status = cards(&f.state).unwrap()[0].status.clone();
     assert!(status.contains("upload.retry"), "{status}");
     let list = f.send(&writer, json!({"action":"list"}), OK).await;
     assert_eq!(list["items"][0]["card"]["status"], status);
@@ -406,14 +406,14 @@ async fn a_settled_answer_can_only_open_its_own_review_items() {
                 .is_client_error()
         );
     }
-    assert!(cards(&f.state).is_empty());
+    assert!(cards(&f.state).unwrap().is_empty());
     for _ in 0..2 {
         assert_eq!(
             send(&wrapper, pid, body.clone()).await.unwrap().status(),
             StatusCode::NO_CONTENT
         );
     }
-    let cards = cards(&f.state);
+    let cards = cards(&f.state).unwrap();
     let db = f.state.vapor_store().unwrap();
     for record in db.work_list(None).unwrap() {
         work::start(&record.key, &record.title, &record.next).unwrap();
@@ -473,4 +473,29 @@ async fn only_a_fresh_proposal_from_the_current_wrapper_can_reach_the_finish_che
         );
     }
     assert_eq!(f.state.get_task("owner").unwrap(), task);
+}
+
+// [work.request] A failed overview cannot report that all requests closed.
+#[tokio::test]
+async fn work_read_failure_is_distinct_from_finishing_the_request() {
+    let f = Fixture::new();
+    let (_, writer) = f.session("writer", "app", None);
+    f.send(&writer, start(), OK).await;
+    let read = || serde_json::to_value(crate::home::read(&f.state)).unwrap();
+    let first = read();
+    assert_eq!(first["work"][0]["id"], 1);
+    let db = vapor_store::sqlite_ffi::open_raw_for_tests(f.state.database_path().unwrap()).unwrap();
+    db.execute_batch("ALTER TABLE work_records RENAME TO temporarily_away")
+        .unwrap();
+    let failed = read();
+    assert!(failed.get("work").is_none());
+    assert_eq!(failed["work_status"], json!({"unavailable":[]}));
+    db.execute_batch("ALTER TABLE temporarily_away RENAME TO work_records")
+        .unwrap();
+    assert_eq!(read()["work"], first["work"]);
+    f.send(&writer, change(1, json!({"finish":{"result":"Done"}})), OK)
+        .await;
+    let done = read();
+    assert!(done.get("work").is_none());
+    assert!(done.get("work_status").is_none());
 }

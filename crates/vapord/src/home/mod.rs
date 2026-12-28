@@ -84,6 +84,7 @@ pub(crate) fn touch(state: &DaemonState) {
 
 /// Reads every part. The feed sets the version.
 pub(crate) fn read(state: &DaemonState) -> Home {
+    use vapor_proto::home::WorkStatus;
     let mut needs = needs::read(state);
     let (groups, sessions, chapters, closed, recently_closed) = sessions::read(state, &needs);
     let missions = missions::read(state, &sessions, &needs);
@@ -91,6 +92,10 @@ pub(crate) fn read(state: &DaemonState) -> Home {
     let now = DaemonState::now_secs();
     let (usage, models, choices) = usage::screen(state, now, state.logins_now(now));
     let update = state.home_signal().update.lock().unwrap().clone();
+    let (work, work_status) = match crate::work::cards(state) {
+        Some(cards) => (cards, WorkStatus::Current),
+        None => (Vec::new(), WorkStatus::Unavailable(Vec::new())),
+    };
     Home {
         version: 0,
         rex: crate::rex_link::status(state),
@@ -104,7 +109,8 @@ pub(crate) fn read(state: &DaemonState) -> Home {
         update,
         needs,
         views: views::cards(state),
-        work: crate::work::cards(state),
+        work,
+        work_status,
         missions,
         usage,
         choices,

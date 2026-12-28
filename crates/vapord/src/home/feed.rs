@@ -149,14 +149,20 @@ impl Feed {
     /// Waits until the screen differs from what was sent last.
     pub(super) async fn next(&mut self) -> Option<HomeEvent> {
         loop {
+            let mut since = self.changed;
             if let (Some(sent), Some(reading)) = (&mut self.sent, &self.reading) {
-                let due = match self.changed {
-                    Some(changed) => Some(reading.rested.max(changed + SETTLE)),
-                    // Even on a quiet machine, the last closed session ages out of the row.
-                    None => {
-                        (sent.recently_closed > 0).then(|| reading.began + Duration::from_secs(60))
-                    }
-                };
+                // [work.request] A quiet screen retries work after five seconds and
+                // rechecks the last closed session after a minute.
+                let retry = matches!(
+                    sent.work_status,
+                    vapor_proto::home::WorkStatus::Unavailable(_)
+                );
+                if since.is_none() && (retry || sent.recently_closed > 0) {
+                    // Screens with the same deadline can share the first reading after it.
+                    let seconds = if retry { 5 } else { 60 };
+                    since = Some(reading.began + Duration::from_secs(seconds));
+                }
+                let due = since.map(|at| reading.rested.max(at + SETTLE));
                 tokio::select! {
                     changed = self.wake.changed(), if self.changed.is_none() => {
                         changed.ok()?;
@@ -180,7 +186,7 @@ impl Feed {
                     },
                 }
             }
-            let since = self.changed.unwrap_or_else(Instant::now);
+            let since = since.unwrap_or_else(Instant::now);
             let reading = self.read_after(since).await?;
             self.changed = None;
             let mut home = reading.home.clone();
@@ -221,11 +227,45 @@ impl Feed {
 pub(super) fn event(last: Option<&Home>, next: &mut Home) -> Option<HomeEvent> {
     next.version = last.map_or(0, |last| last.version) + 1;
     match last {
-        Some(last) if !lost_a_chapter(last, next) => last
-            .change_to(next)
-            .map(|change| HomeEvent::Change(Box::new(change))),
+        Some(last) if !lost_a_chapter(last, next) => {
+            carry_work_ids(last, next);
+            last.change_to(next)
+                .map(|change| HomeEvent::Change(Box::new(change)))
+        }
         _ => Some(HomeEvent::All(Box::new(next.clone()))),
     }
+}
+
+// [work.request] A fresh feed or a full replacement never inherits work.
+fn carry_work_ids(last: &Home, next: &mut Home) {
+    use vapor_proto::{home::WorkStatus, work::Subject};
+    let WorkStatus::Unavailable(ids) = &mut next.work_status else {
+        return;
+    };
+    *ids = match &last.work_status {
+        WorkStatus::Current => last
+            .work
+            .iter()
+            .map(|card| (card.owner.clone(), card.id))
+            .collect(),
+        WorkStatus::Unavailable(previous) => previous.clone(),
+    };
+    ids.retain(|(owner, _)| match owner {
+        Subject::Session(id) => last.session(id).is_some_and(|old| {
+            next.sessions
+                .iter()
+                .any(|s| &s.id == id && s.folder == old.folder && s.client == old.client)
+        }),
+        Subject::Mission(id) => last
+            .missions
+            .iter()
+            .find(|m| &m.id == id)
+            .is_some_and(|old| {
+                next.missions
+                    .iter()
+                    .any(|m| &m.id == id && m.folder == old.folder)
+            }),
+    });
 }
 
 /// A change can't take a chapter away from a session that stays. Withdrawn text has to leave
@@ -294,6 +334,40 @@ mod tests {
         // The reading begins first.
         let (event, ()) = tokio::join!(biased; feed.next(), release);
         event.unwrap()
+    }
+
+    // [work.request] [screen.fast] A quiet retry reads once for both screens.
+    #[tokio::test(start_paused = true)]
+    async fn a_quiet_screen_recovers_work_without_a_touch() {
+        use vapor_proto::home::WorkStatus;
+        let state = daemon();
+        let mut one = Feed::new(state.clone(), None);
+        let mut two = Feed::new(state.clone(), None);
+        for feed in [&mut one, &mut two] {
+            assert!(matches!(feed.next().await, Some(HomeEvent::All(_))));
+        }
+        put(&state, "a", "One");
+        tokio::join!(change(&mut one), change(&mut two));
+        assert!(share(&one, &two));
+        for feed in [&mut one, &mut two] {
+            feed.sent.as_mut().unwrap().work_status = WorkStatus::Unavailable(Vec::new());
+        }
+        // The last closed session would otherwise wait a minute.
+        one.sent.as_mut().unwrap().recently_closed = 1;
+        let start = Instant::now();
+        let (first, second) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(change(&mut one), change(&mut two))
+        })
+        .await
+        .unwrap();
+        assert!(start.elapsed() >= Duration::from_secs(5));
+        assert_eq!(first.recently_closed, Some(0));
+        assert_eq!(first.work_status, Some(WorkStatus::Current));
+        assert_eq!(second.work_status, Some(WorkStatus::Current));
+        assert!(share(&one, &two));
+        let last = one.reading.clone().unwrap();
+        assert!(quiet(&mut one).await);
+        assert!(Arc::ptr_eq(&last, one.reading.as_ref().unwrap()));
     }
 
     // [sessions.count]
@@ -713,6 +787,73 @@ mod tests {
             assert_eq!(screen.work.len(), [1, 1, 0, 0, 1][i]);
         }
         assert_eq!(screen, latest);
+    }
+
+    // [work.request] Initial failure, recovery, repeat failure, scope changes, and an actual empty read.
+    #[test]
+    fn work_outage_only_retains_ids_on_the_same_feed_and_scope() {
+        use vapor_proto::{
+            home::WorkStatus,
+            work::{Card, Subject},
+        };
+        let mut fresh = Home::empty();
+        fresh.sessions.push(shown("a"));
+        fresh.work_status = WorkStatus::Unavailable(vec![]);
+        let Some(HomeEvent::All(first)) = event(None, &mut fresh) else {
+            panic!()
+        };
+        let mut screen = *first;
+        let apply = |screen: &mut Home, mut next: Home| {
+            let Some(HomeEvent::Change(delta)) = event(Some(screen), &mut next) else {
+                panic!()
+            };
+            let bytes = serde_json::to_vec(&delta).unwrap();
+            screen
+                .apply(serde_json::from_slice(&bytes).unwrap())
+                .unwrap();
+            assert_eq!(screen, &next);
+        };
+        let mut open = fresh.clone();
+        open.work_status = WorkStatus::Current;
+        open.work.push(Card {
+            id: 7,
+            owner: Subject::Session("a".into()),
+            title: "Release".into(),
+            status: "Waiting".into(),
+            next: "Check CI".into(),
+        });
+        apply(&mut screen, open.clone());
+        apply(&mut screen, fresh.clone());
+        assert_eq!(
+            screen.work_status,
+            WorkStatus::Unavailable(vec![(Subject::Session("a".into()), 7)])
+        );
+        assert!(screen.work.is_empty());
+        assert!(event(Some(&screen), &mut fresh.clone()).is_none());
+
+        // Another screen saw a different request before the same failed reading.
+        let mut other = open.clone();
+        other.work[0].id = 8;
+        apply(&mut other, fresh.clone());
+        assert_eq!(
+            other.work_status,
+            WorkStatus::Unavailable(vec![(Subject::Session("a".into()), 8)])
+        );
+        assert_eq!(fresh.work_status, WorkStatus::Unavailable(vec![]));
+
+        let mut moved = fresh.clone();
+        moved.sessions[0].folder.push_str("/another");
+        apply(&mut screen, moved);
+        assert_eq!(screen.work_status, WorkStatus::Unavailable(vec![]));
+        apply(&mut screen, open.clone());
+        apply(&mut screen, fresh.clone());
+        apply(&mut screen, open.clone());
+        open.work.clear();
+        apply(&mut screen, open);
+        assert!(screen.work.is_empty());
+        assert_eq!(screen.work_status, WorkStatus::Current);
+        apply(&mut screen, fresh);
+        assert_eq!(screen.work_status, WorkStatus::Unavailable(vec![]));
     }
 
     #[test]
