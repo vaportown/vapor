@@ -175,6 +175,28 @@ pub fn read_folder_question_lines(
     read(provider, lines, Some(cols))
 }
 
+/// A clipped menu can show a trust choice without the folder it covers.
+/// This can request a larger redraw. Only a complete folder question can
+/// supply a key or a path to check.
+#[must_use]
+pub fn has_trust_choice(provider: ProviderKind, lines: &[String]) -> bool {
+    use crate::rows::{eq_norm_words, menu_option};
+    lines
+        .iter()
+        .rev()
+        .filter(|line| !line.trim().is_empty())
+        .take(8)
+        .filter_map(|line| menu_option(line))
+        .any(|choice| match provider {
+            ProviderKind::ClaudeCode => {
+                eq_norm_words(choice.label, claude_screen::ACCEPT_LABEL)
+                    || eq_norm_words(choice.label, claude_screen::ACCEPT_REPOSITORY)
+            }
+            ProviderKind::Codex => eq_norm_words(choice.label, codex_screen::ACCEPT_LABEL),
+            ProviderKind::Antigravity => eq_norm_words(choice.label, antigravity_screen::ACCEPT),
+        })
+}
+
 /// Whether a client asks about trust and offers to go on without it: Claude Code about a
 /// repository or its settings after an earlier yes, and Codex about a folder it was told not
 /// to trust. No reader above names these questions, and the screen after them doesn't show
@@ -230,7 +252,7 @@ pub(crate) fn read(
             let question = antigravity_screen::folder_question(lines, columns)?;
             Some(FolderQuestion {
                 provider,
-                folder: Some(question.folder.to_owned()),
+                folder: Some(question.folder),
                 repository: None,
                 selected: question.selected,
                 accept: antigravity_screen::FOLDER_ACCEPT,
@@ -459,6 +481,38 @@ mod tests {
     }
 
     const CLAUDE_ACCEPT: &str = "Yes, I trust this folder";
+
+    #[test]
+    // [approvals.judge]
+    fn a_clipped_launch_menu_can_request_space_but_has_no_answer() {
+        use crate::samples::{
+            ANTIGRAVITY_FOLDER_QUESTION, CLAUDE_FOLDER_QUESTION, CODEX_FOLDER_QUESTION, FOLDER,
+        };
+        for (provider, frame) in [
+            (ProviderKind::ClaudeCode, CLAUDE_FOLDER_QUESTION),
+            (ProviderKind::Codex, CODEX_FOLDER_QUESTION),
+            (ProviderKind::Antigravity, ANTIGRAVITY_FOLDER_QUESTION),
+        ] {
+            let mut screen = VtScreen::new(24, 80, 0);
+            let clipped = match provider {
+                ProviderKind::Codex => frame.replace(FOLDER, ""),
+                ProviderKind::ClaudeCode => frame.replace(FOLDER, &format!("/{}", "a".repeat(78))),
+                ProviderKind::Antigravity => frame.replace(FOLDER, &format!("/{}", "a".repeat(79))),
+            };
+            screen.feed(clipped.as_bytes());
+            assert!(
+                has_trust_choice(provider, &screen.visible_lines()),
+                "{provider:?}"
+            );
+            let named =
+                read_folder_question(provider, &screen).and_then(|q| q.folder.or(q.repository));
+            assert_eq!(named, None, "{provider:?}");
+            assert!(!has_trust_choice(
+                provider,
+                &["Trust this folder?".into(), "> Yes".into()]
+            ));
+        }
+    }
 
     #[test]
     fn after_a_resize_nothing_is_read_until_the_client_draws_again() {

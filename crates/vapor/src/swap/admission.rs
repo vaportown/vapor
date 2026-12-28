@@ -240,11 +240,18 @@ pub(super) fn wait_for_replacement_admission(
         if rep.end_answered_question(now) {
             view = ScreenView::read(rep);
         }
+        let policy = gate.current();
+        if rep.fit_folder(now, &view, &answerer, policy.enabled, None) {
+            view = ScreenView::read(rep);
+            continue;
+        }
+        if rep.looks.folder() && (view.folder_question.is_none() || !rep.folder_stood(now)) {
+            continue;
+        }
         rep.observe_launch_choice(gate, &view, 0);
         if !rep.check_launch_settings(&view, &mut answerer, &mut pending_output) {
             continue;
         }
-        let policy = gate.current();
         let added = gate.if_current(policy, || {
             rep.answer_folder(now, &mut answerer, view.folder_question.as_ref(), None);
             rep.answer_copy(now, view.account_copy.as_ref(), None);
@@ -276,7 +283,7 @@ pub(super) fn wait_for_replacement_admission(
                 AdmissionResult::TimedOut
             };
         }
-        if added == Some(true) {
+        if rep.looks.folder() || added == Some(true) {
             continue;
         }
         // The conversation goes on, however long it is.

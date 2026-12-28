@@ -6608,27 +6608,72 @@ perl -0777 -MIO::Select -e '
     }
 
     fn answers_codex_mission_question(dir: &Path, root: &Path, tree: &Path, mission: &Path) {
+        answers_mission_question(
+            dir,
+            tree,
+            mission,
+            ProviderKind::Codex,
+            200,
+            &codex_repository_question(root, tree),
+        );
+    }
+
+    // [approvals.judge] The native notice has no path. The menu that follows
+    // it wraps the worker's path in a narrow pane.
+    fn real_pty_answers_antigravitys_wrapped_mission_folder_once() {
+        let dir = unique_temp_dir("launch-antigravity-mission-worktree");
+        let (root, _, tree) = repository(&dir);
+        let folder = tree.to_str().unwrap();
+        let cols = if folder.len().is_multiple_of(54) {
+            55
+        } else {
+            54
+        };
+        assert!(folder.len() > cols);
+        let question = format!(
+            "\x1b]7501;state=blocked:kind=permission:app=antigravity:msg=VHJ1c3QgdGhpcyBmb2xkZXI/\x07\
+             \x1b[?2026h{}\x1b[?2026l",
+            samples::ANTIGRAVITY_FOLDER_QUESTION.replace(samples::FOLDER, folder)
+        );
+        answers_mission_question(
+            &dir,
+            &tree,
+            &root,
+            ProviderKind::Antigravity,
+            cols as u16,
+            &question,
+        );
+    }
+
+    fn answers_mission_question(
+        dir: &Path,
+        tree: &Path,
+        mission: &Path,
+        provider: ProviderKind,
+        cols: u16,
+        question: &str,
+    ) {
         let cfg = dir.join("cfg");
         fs::create_dir_all(&cfg).unwrap();
-        let script = dir.join("mock_codex.sh");
+        let script = dir.join("mock_client.sh");
         write_executable_script(
             &script,
             &format!(
                 "#!/bin/sh\n{WATCHDOG}\nstty raw -echo\ncat '{}'\n\
                  key=$(dd bs=64 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\n\
                  printf \"\\033[2J\\033[HKEY=[%s]\\r\\n\" \"$key\"\nexit 0\n",
-                frame_file(dir, "question", &codex_repository_question(root, tree))
+                frame_file(dir, "question", question)
             ),
         );
         let store = LocalPoolStore::in_memory();
-        let mut login = make_claude_account("codex:a", "Account A", &cfg);
-        login.provider = ProviderKind::Codex;
+        let mut login = make_claude_account(&format!("{}:a", provider.as_str()), "Account A", &cfg);
+        login.provider = provider;
         store.upsert_account(login).unwrap();
-        let mut config = RunnerConfig::new(ProviderKind::Codex, tree.to_string_lossy());
+        let mut config = RunnerConfig::new(provider, tree.to_string_lossy());
         config.worker = true;
         config.mission = true;
         config.mission_folder = Some(mission.to_string_lossy().into_owned());
-        config.cols = 200;
+        config.cols = cols;
         config.primer = false;
         config.pace = fast_pace();
         let (events, sink) = event_log();
@@ -18482,6 +18527,7 @@ exec perl -e '
         real_pty_answers_codexs_launch_question_for_its_own_folder,
         real_pty_answers_codexs_launch_question_for_a_mission_worktree,
         real_pty_answers_codex_when_the_mission_and_worker_are_sibling_worktrees,
+        real_pty_answers_antigravitys_wrapped_mission_folder_once,
         real_pty_a_new_session_answers_for_a_repository_trusted_on_another_login,
         real_pty_a_server_outlives_the_session_that_started_it,
         real_pty_a_separate_login_opens_where_the_shell_names_its_folder,

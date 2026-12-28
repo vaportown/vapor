@@ -1274,7 +1274,7 @@ fn stop(program: &Mutex<Child>) {
 fn connect(state: DaemonState, find: &impl Fn() -> Option<DaemonState>) -> io::Result<Ended> {
     let program = state.rex_client().program();
     let program = program.ok_or(io::ErrorKind::NotFound)?;
-    let source = crate::rex_scripts::LINK.text()?;
+    let source = crate::embedded_scripts::LINK.text()?;
     let pipe = named_pipe(&state.effective_home_dir())?;
     let commands = private_file::open_pipe(&pipe)?;
     let (lines, out) = io::pipe()?;

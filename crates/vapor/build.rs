@@ -23,6 +23,8 @@ fn main() {
     };
     println!("cargo:rerun-if-changed=src/help.rs");
     println!("cargo:rerun-if-changed=src/completions.rs");
+    println!("cargo:rerun-if-changed=src/command/desktop.py");
+    pack("desktop", include_str!("src/command/desktop.py"));
     // The sample is data. Keep the day generator and all its constructors out
     // of the installed binary, and keep the UI and the CLI on one fixture.
     println!("cargo:rerun-if-changed=../vapor-home/src/sample.rs");
@@ -33,6 +35,14 @@ fn main() {
     let mut reference = String::new();
     for (name, text) in [
         ("guide", include_str!("src/guide.md").into()),
+        (
+            "connections_help",
+            include_str!("src/connections_help.txt").into(),
+        ),
+        (
+            "opencode_help",
+            include_str!("src/opencode_help.txt").into(),
+        ),
         ("mission_help", include_str!("src/mission_help.txt").into()),
         ("work_help", include_str!("src/work_help.txt").into()),
         (
@@ -49,6 +59,8 @@ fn main() {
         let range = format!("{start}..{}", reference.len());
         fs::write(out.join(format!("{name}.range")), range).unwrap();
     }
+    println!("cargo:rerun-if-changed=src/connections_help.txt");
+    println!("cargo:rerun-if-changed=src/opencode_help.txt");
     println!("cargo:rerun-if-changed=src/work_help.txt");
     println!("cargo:rerun-if-changed=src/mission_help.txt");
     println!("cargo:rerun-if-changed=src/shepherd_help.txt");
