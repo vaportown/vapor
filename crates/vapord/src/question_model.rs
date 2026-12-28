@@ -164,6 +164,28 @@ fn trigger_background_warm(
 }
 
 async fn warm_if_idle(port: u16, model: &str) -> Option<()> {
+    if !valid(model) {
+        return None;
+    }
+    let tags = request(port, "/api/tags", None, 2 * 1024 * 1024).await?;
+    let entries = tags["models"].as_array()?;
+    // Reject a second tag with the same name even if that entry is a
+    // cloud alias that the installed-only parser would otherwise skip.
+    let mut names = std::collections::BTreeSet::new();
+    if entries
+        .iter()
+        .filter_map(|entry| entry["name"].as_str())
+        .any(|name| !names.insert(name))
+    {
+        return None;
+    }
+    if !entries
+        .iter()
+        .filter_map(Installed::parse)
+        .any(|weights| weights.id == model)
+    {
+        return None;
+    }
     // Re-check /api/ps before loading so we never evict another app's model.
     let status = request(port, "/api/ps", None, 64 * 1024).await?;
     let models = status["models"].as_array()?;
@@ -421,6 +443,10 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let app = Router::new()
             .route(
+                "/api/tags",
+                get(|| async { Json(json!({"models":[generic_weights("qwen3.5:9b")]})) }),
+            )
+            .route(
                 "/api/ps",
                 get({
                     let ps = ps.clone();
@@ -491,6 +517,84 @@ mod tests {
             *ps.lock().unwrap() = json!({"models":[generic_weights("other:7b")]});
             assert!(warm_if_idle(port, "qwen3.5:9b").await.is_none());
             assert_eq!(warmed.lock().unwrap().len(), 1);
+        };
+        tokio::select! {
+            () = exercise => {},
+            result = async { axum::serve(listener, app).await } => panic!("fixture stopped: {result:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn warm_if_idle_requires_verified_offline_tags_without_duplicates() {
+        use axum::{
+            Json, Router,
+            routing::{get, post},
+        };
+        use std::sync::{Arc, Mutex};
+        let tags = Arc::new(Mutex::new(json!({"models":[]})));
+        let warmed = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = Router::new()
+            .route(
+                "/api/tags",
+                get({
+                    let tags = tags.clone();
+                    move || async move { Json(tags.lock().unwrap().clone()) }
+                }),
+            )
+            .route("/api/ps", get(|| async { Json(json!({"models":[]})) }))
+            .route(
+                "/api/generate",
+                post({
+                    let warmed = warmed.clone();
+                    move |Json(body): Json<Value>| async move {
+                        warmed.lock().unwrap().push(body);
+                        Json(json!({"done": true}))
+                    }
+                }),
+            );
+        let exercise = async {
+            let mut proxied_host = generic_weights("proxied:7b");
+            proxied_host["remote_host"] = json!("https://example.invalid");
+            *tags.lock().unwrap() = json!({"models":[proxied_host]});
+            assert!(warm_if_idle(port, "proxied:7b").await.is_none());
+            assert!(warmed.lock().unwrap().is_empty());
+
+            let mut proxied_model = generic_weights("proxied:7b");
+            proxied_model["remote_model"] = json!("remote");
+            *tags.lock().unwrap() = json!({"models":[proxied_model]});
+            assert!(warm_if_idle(port, "proxied:7b").await.is_none());
+            assert!(warmed.lock().unwrap().is_empty());
+
+            for duplicate in [
+                json!({"models":[
+                    generic_weights("qwen3.5:9b"),
+                    {"name": "qwen3.5:9b", "remote_host": "https://example.invalid"}
+                ]}),
+                json!({"models":[
+                    generic_weights("qwen3.5:9b"),
+                    generic_weights("qwen3.5:9b")
+                ]}),
+            ] {
+                *tags.lock().unwrap() = duplicate;
+                assert!(warm_if_idle(port, "qwen3.5:9b").await.is_none());
+                assert!(warmed.lock().unwrap().is_empty());
+            }
+
+            *tags.lock().unwrap() = json!({"models":[generic_weights("qwen3.5:9b")]});
+            assert!(warm_if_idle(port, "missing:7b").await.is_none());
+            assert!(warmed.lock().unwrap().is_empty());
+
+            assert_eq!(warm_if_idle(port, "qwen3.5:9b").await, Some(()));
+            let sent = warmed.lock().unwrap();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0]["model"], "qwen3.5:9b");
+            assert_eq!(sent[0]["prompt"], "");
+            assert_eq!(sent[0]["stream"], false);
+            assert_eq!(sent[0]["keep_alive"], DEFAULT_KEEP_ALIVE);
         };
         tokio::select! {
             () = exercise => {},

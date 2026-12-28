@@ -1529,8 +1529,11 @@ struct FakeLocal {
     here: Here,
     state: Mutex<LocalState>,
     calls: Mutex<Sender<String>>,
+    start_gate: Mutex<Option<Receiver<()>>>,
     pull_calls: AtomicUsize,
     pull_gate: Mutex<Option<Receiver<()>>>,
+    pull_wait_for_cancel: AtomicBool,
+    pull_finished: Mutex<Option<Sender<bool>>>,
     pull_result: Mutex<Result<(), String>>,
     warm_result: Mutex<Result<(), String>>,
 }
@@ -1545,8 +1548,11 @@ impl FakeLocal {
             },
             state: Mutex::new(state),
             calls: Mutex::new(call),
+            start_gate: Mutex::new(None),
             pull_calls: AtomicUsize::new(0),
             pull_gate: Mutex::new(None),
+            pull_wait_for_cancel: AtomicBool::new(false),
+            pull_finished: Mutex::new(None),
             pull_result: Mutex::new(Ok(())),
             warm_result: Mutex::new(Ok(())),
         });
@@ -1593,6 +1599,10 @@ impl Computer for FakeLocal {
 
     fn start_ollama(&self) -> Result<(), String> {
         let _ = self.calls.lock().unwrap().send("start".into());
+        let gate = self.start_gate.lock().unwrap().take();
+        if let Some(rx) = gate {
+            let _ = rx.recv_timeout(PATIENCE);
+        }
         self.state.lock().unwrap().status = OllamaStatus::Running;
         Ok(())
     }
@@ -1600,10 +1610,27 @@ impl Computer for FakeLocal {
     fn pull_ollama(
         &self,
         model: &str,
+        cancel: &AtomicBool,
         on_progress: &mut dyn FnMut(PullProgress) -> bool,
     ) -> Result<(), String> {
         self.pull_calls.fetch_add(1, SeqCst);
         let _ = self.calls.lock().unwrap().send(format!("pull {model}"));
+        if self.pull_wait_for_cancel.load(SeqCst) {
+            let deadline = std::time::Instant::now() + PATIENCE;
+            while !cancel.load(Ordering::Relaxed) {
+                if std::time::Instant::now() >= deadline {
+                    if let Some(tx) = self.pull_finished.lock().unwrap().take() {
+                        let _ = tx.send(false);
+                    }
+                    return Err("Timed out waiting for cancel.".into());
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            if let Some(tx) = self.pull_finished.lock().unwrap().take() {
+                let _ = tx.send(true);
+            }
+            return Err("Download cancelled.".into());
+        }
         if !on_progress(PullProgress {
             status: "pulling layer".into(),
             completed: 8_000_000_000,
@@ -1614,6 +1641,9 @@ impl Computer for FakeLocal {
         let gate = self.pull_gate.lock().unwrap().take();
         if let Some(rx) = gate {
             let _ = rx.recv_timeout(PATIENCE);
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Download cancelled.".into());
         }
         if !on_progress(PullProgress {
             status: "pulling layer".into(),
@@ -1830,6 +1860,19 @@ fn local_models_renders_all_states_across_widths_without_overflow() {
     let shown_disk = check_fit(&tight_disk, &home, 80);
     assert!(shown_disk.contains("needs 24 GB free"), "{shown_disk}");
     assert!(shown_disk.contains("recommended"), "{shown_disk}");
+
+    let tighter_disk = open_local_showing(LocalState {
+        status: OllamaStatus::Running,
+        ram_bytes: Some(16 * GIB),
+        free_disk_bytes: Some(10 * GIB),
+        ..LocalState::default()
+    });
+    let shown_tighter_disk = check_fit(&tighter_disk, &home, 80);
+    assert!(
+        shown_tighter_disk.contains("needs 11 GB free"),
+        "{shown_tighter_disk}"
+    );
+    assert_eq!(required_disk_bytes("qwen3.5:9b"), 11 * GIB);
 
     // 7. Active pull progress bar scaled safely across widths
     lock(&part.local).pulling = Some((
@@ -2136,4 +2179,242 @@ fn local_models_auto_enters_after_keep_these_only_when_local_switch_enabled_with
     );
     assert!(part.open());
     assert_eq!(part.head(&home, &WIDE).unwrap().name, "Local models");
+}
+
+#[test]
+fn local_models_leave_clears_in_flight_ollama_action_so_reopening_is_not_wedged() {
+    let state = LocalState {
+        status: OllamaStatus::Stopped,
+        ram_bytes: Some(36 * GIB),
+        free_disk_bytes: Some(120 * GIB),
+        installed: Vec::new(),
+        can_brew: true,
+        brew_installed: true,
+    };
+    let (computer, calls) = FakeLocal::new(state);
+    let (release_start, start_gate) = channel();
+    *computer.start_gate.lock().unwrap() = Some(start_gate);
+    let (wake, woken) = channel();
+    let mut part = FirstRun::new(computer, move || {
+        let _ = wake.send(());
+    });
+    let _ = woken.recv_timeout(PATIENCE);
+    let _ = woken.recv_timeout(PATIENCE);
+
+    let home = sample::quiet();
+    part.changed(&home, &WIDE);
+    part.tap(&Tap(settings::LOCAL_MODELS.into()), &home, &WIDE);
+    assert_eq!(calls.recv_timeout(PATIENCE).unwrap(), "probe");
+    woken.recv_timeout(PATIENCE).unwrap();
+
+    // Start Ollama blocks in flight.
+    assert_eq!(part.key(Key::plain(Code::Enter), &home, &WIDE), Did::Done);
+    assert_eq!(calls.recv_timeout(PATIENCE).unwrap(), "start");
+    assert_eq!(lock(&part.local).running, Some(Act::StartOllama));
+
+    // Leaving Local models clears the in-flight Ollama action so reopening is not wedged.
+    part.leave();
+    assert!(!part.open());
+    assert_eq!(lock(&part.local).running, None);
+
+    // While the abandoned StartOllama call is still blocked, reopening runs a fresh probe
+    // and accepts a manual Check again action normally.
+    assert_eq!(
+        part.tap(&Tap(settings::LOCAL_MODELS.into()), &home, &WIDE),
+        Did::And(Then::Focus(Which::Setup))
+    );
+    assert_eq!(calls.recv_timeout(PATIENCE).unwrap(), "probe");
+    woken.recv_timeout(PATIENCE).unwrap();
+    let probe_tap = Tap(Act::ProbeOllama.key());
+    assert_eq!(part.tap(&probe_tap, &home, &WIDE), Did::Done);
+    assert_eq!(calls.recv_timeout(PATIENCE).unwrap(), "probe");
+    woken.recv_timeout(PATIENCE).unwrap();
+    assert_eq!(lock(&part.local).running, None);
+
+    let _ = release_start.send(());
+}
+
+#[test]
+fn local_models_closes_cancels_pull_and_stays_blocked_when_connections_only() {
+    let state = LocalState {
+        status: OllamaStatus::Running,
+        ram_bytes: Some(36 * GIB),
+        free_disk_bytes: Some(120 * GIB),
+        installed: Vec::new(),
+        can_brew: true,
+        brew_installed: true,
+    };
+    let (computer, calls) = FakeLocal::new(state);
+    computer.pull_wait_for_cancel.store(true, SeqCst);
+    let (finished_tx, finished_rx) = channel();
+    *computer.pull_finished.lock().unwrap() = Some(finished_tx);
+    let (wake, woken) = channel();
+    let mut part = FirstRun::new(computer, move || {
+        let _ = wake.send(());
+    });
+    let _ = woken.recv_timeout(PATIENCE);
+    let _ = woken.recv_timeout(PATIENCE);
+
+    let home = sample::quiet();
+    part.changed(&home, &WIDE);
+    assert_eq!(
+        part.tap(&Tap(settings::LOCAL_MODELS.into()), &home, &WIDE),
+        Did::And(Then::Focus(Which::Setup))
+    );
+    assert_eq!(calls.recv_timeout(PATIENCE).unwrap(), "probe");
+    woken.recv_timeout(PATIENCE).unwrap();
+
+    // Start pulling so an active pull is in flight when policy restricts the host.
+    assert_eq!(part.key(Key::plain(Code::Enter), &home, &WIDE), Did::Done);
+    assert_eq!(
+        calls.recv_timeout(PATIENCE).unwrap(),
+        "pull muse-glimmer-1.5:30b"
+    );
+    assert!(part.open());
+    assert!(part.is_busy());
+
+    let mut restricted = sample::quiet();
+    restricted.choices.connection_policy.connections_only = true;
+    // Even before changed() runs, next() respects the restricted home snapshot.
+    assert_eq!(part.head(&restricted, &WIDE), None);
+
+    part.changed(&restricted, &WIDE);
+    assert!(!part.open());
+    assert!(!part.is_busy());
+    assert_eq!(part.head(&restricted, &WIDE), None);
+    assert!(rows(&part, &restricted).is_empty());
+    // The pull thread observed cancel == true immediately without waiting for progress.
+    assert!(finished_rx.recv_timeout(PATIENCE).unwrap());
+
+    // Tapping Local models does not reopen while connections_only is active.
+    assert_eq!(
+        part.tap(&Tap(settings::LOCAL_MODELS.into()), &restricted, &WIDE),
+        Did::Done
+    );
+    assert!(!part.open());
+
+    // Keep these replies do not auto-open Local models while connections_only is active.
+    let hints_req = HomeRequest::Set {
+        to: BTreeMap::from([(Setting::QuestionHints, true)]),
+        quality: None,
+        local_model: None,
+        confirm: true,
+    };
+    assert_eq!(
+        part.reply_to(&hints_req, HomeReply::Done, &restricted, &WIDE),
+        Did::Done
+    );
+    assert!(!part.open());
+    assert_eq!(part.head(&restricted, &WIDE), None);
+}
+
+#[test]
+fn local_models_esc_sets_pull_cancel_immediately_while_blocked_without_progress() {
+    let state = LocalState {
+        status: OllamaStatus::Running,
+        ram_bytes: Some(36 * GIB),
+        free_disk_bytes: Some(120 * GIB),
+        installed: Vec::new(),
+        can_brew: true,
+        brew_installed: true,
+    };
+    let (computer, calls) = FakeLocal::new(state);
+    computer.pull_wait_for_cancel.store(true, SeqCst);
+    let (finished_tx, finished_rx) = channel();
+    *computer.pull_finished.lock().unwrap() = Some(finished_tx);
+    let (wake, woken) = channel();
+    let mut part = FirstRun::new(computer, move || {
+        let _ = wake.send(());
+    });
+    let _ = woken.recv_timeout(PATIENCE);
+    let _ = woken.recv_timeout(PATIENCE);
+
+    let home = sample::quiet();
+    part.changed(&home, &WIDE);
+    part.tap(&Tap(settings::LOCAL_MODELS.into()), &home, &WIDE);
+    assert_eq!(calls.recv_timeout(PATIENCE).unwrap(), "probe");
+    woken.recv_timeout(PATIENCE).unwrap();
+
+    // Start pulling while pull_ollama blocks waiting solely on cancel without calling on_progress.
+    assert_eq!(part.key(Key::plain(Code::Enter), &home, &WIDE), Did::Done);
+    assert_eq!(
+        calls.recv_timeout(PATIENCE).unwrap(),
+        "pull muse-glimmer-1.5:30b"
+    );
+    assert!(part.is_busy());
+
+    assert_eq!(part.key(Key::plain(Code::Esc), &home, &WIDE), Did::Done);
+    assert!(finished_rx.recv_timeout(PATIENCE).unwrap());
+    woken.recv_timeout(PATIENCE).unwrap();
+    assert!(!part.is_busy());
+    assert!(part.open());
+    let after = rows(&part, &home).join("\n");
+    assert!(after.contains("Download cancelled."), "{after}");
+}
+
+// [screen.widths]
+#[test]
+fn local_models_long_custom_model_tag_fits_within_every_width() {
+    let long_tag = "hf.co/very-long-organization-name/custom-open-weights-model-name-with-quantization-gguf:Q4_K_M_01234";
+    assert_eq!(long_tag.len(), 100);
+    let state = LocalState {
+        status: OllamaStatus::Running,
+        ram_bytes: Some(36 * GIB),
+        free_disk_bytes: Some(120 * GIB),
+        installed: vec![LocalModelInfo {
+            id: long_tag.into(),
+            size_bytes: 12_345_678_901,
+            loaded: true,
+        }],
+        can_brew: true,
+        brew_installed: true,
+    };
+    let mut part = open_local_showing(state);
+
+    let inactive_home = sample::quiet();
+    let mut active_home = sample::quiet();
+    active_home.settings.local_model = Some(long_tag.into());
+
+    for home in [&inactive_home, &active_home] {
+        for width in [30_u16, 40, 54, 80, 120] {
+            let cx = Cx { width, ..WIDE };
+            let lines = part.lines(home, &cx);
+            assert!(!lines.is_empty(), "empty at width {width}");
+            for line in &lines {
+                assert!(
+                    line_width(line) <= usize::from(width),
+                    "line too wide at {width}: {:?} (width {})",
+                    line.text(),
+                    line_width(line)
+                );
+            }
+            let row_key = format!("installed:{long_tag}");
+            let first = lines.iter().find(|line| line.key == row_key).unwrap();
+            let left_text: String = first
+                .left
+                .iter()
+                .map(|piece| match piece {
+                    Piece::Text { text, .. } => text.as_str(),
+                    _ => "",
+                })
+                .collect();
+            if width <= 80 {
+                assert!(
+                    left_text.ends_with('…'),
+                    "expected truncated model tag at {width}: {left_text:?}"
+                );
+            }
+        }
+    }
+
+    // Selecting the truncated row still requests the full untrimmed tag.
+    assert_eq!(
+        part.key(Key::plain(Code::Enter), &inactive_home, &WIDE),
+        Did::And(Then::Ask(HomeRequest::Set {
+            to: BTreeMap::new(),
+            quality: None,
+            local_model: Some(LocalChoice::Use(long_tag.into())),
+            confirm: false,
+        }))
+    );
 }

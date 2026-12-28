@@ -13,7 +13,7 @@ You can open the same guided flow from the Vapor screen. Press F4 for **Settings
 
 ## Curated models and hardware fit
 
-Vapor checks physical memory and free space under `OLLAMA_MODELS` (or `~/.ollama/models`). It recommends the largest curated model that fits. Before pulling any tag, Vapor checks that at least 4 GiB of free disk space remains above the download size.
+Vapor checks physical memory and free space under `OLLAMA_MODELS` (or `~/.ollama/models`). It recommends the largest curated model that fits. Before pulling a curated model, Vapor checks for at least the download size plus 4 GiB of free disk space. For custom tags whose download size is unknown ahead of time, Vapor checks for at least 4 GiB of free disk space.
 
 | Model tag | Name | Download size | Memory tier | Role |
 | --- | --- | --- | --- | --- |

@@ -212,7 +212,24 @@ impl<'a> Current<'a> {
             Setting::LocalSummaries => {
                 let saved = self.saved()?;
                 let on = saved.local_summaries.unwrap_or(false);
-                let note = on.then(|| {
+                if !on {
+                    return Ok((Some(false), None));
+                }
+                let Some(policy) = self.state.vapor_store().ok().and_then(|db| {
+                    db.auto_summary_status(&self.state.host_id().0, DaemonState::now_secs())
+                        .ok()
+                }) else {
+                    return Ok((Some(true), None));
+                };
+                if !policy.enabled {
+                    return Ok((Some(true), None));
+                }
+                let note = if !policy
+                    .fallbacks
+                    .contains(&vapor_store::summaries::automatic::Fallback::Opencode)
+                {
+                    "Custom summary settings keep local Ollama inactive.".into()
+                } else {
                     match saved
                         .local_model
                         .as_deref()
@@ -223,8 +240,8 @@ impl<'a> Current<'a> {
                             "Press L in Settings or run vapor local setup to pick a model.".into()
                         }
                     }
-                });
-                return Ok((Some(on), note));
+                };
+                return Ok((Some(true), Some(note)));
             }
             Setting::SummarizeSessions => {
                 let state = self.state;
@@ -630,11 +647,13 @@ async fn change(
                 | Setting::OtherClients
                 | Setting::SummarizeSessions
                 | Setting::SummarizeWithClaudeCodexAntigravity
+                | Setting::LocalSummaries
                 | Setting::RenewSignIns
                 | Setting::Shepherd
                 | Setting::ContinueTurns
         )
-    }) {
+    }) || matches!(local_model, Some(LocalChoice::Use(_)))
+    {
         crate::home::connections::logins(state)?;
     }
     // Reject conflicting answers before writing any part of the list.
@@ -660,9 +679,19 @@ async fn change(
         usage::set_same_client(state, !on).await?;
     }
     if approved {
-        sessions::save_summaries(state, Some(SummaryReaders::ClaudeCodexAntigravity)).await?;
+        sessions::save_summaries_with_local(
+            state,
+            Some(SummaryReaders::ClaudeCodexAntigravity),
+            changes.local_summaries,
+        )
+        .await?;
     } else if let Some(on) = changes.summaries {
-        sessions::set_summaries(state, on).await?;
+        sessions::save_summaries_with_local(
+            state,
+            on.then_some(SummaryReaders::Claude),
+            changes.local_summaries,
+        )
+        .await?;
     }
     if let Some(on) = changes.local_summaries {
         sessions::sync_local_summaries(state, on).await?;
@@ -1953,7 +1982,12 @@ mod tests {
         let notified = state.usage_notes().settings.hints_changed.notified();
         set_choices(
             &state,
-            [(QuestionHints, true), (LocalSummaries, true)].into(),
+            [
+                (QuestionHints, true),
+                (SummarizeSessions, true),
+                (LocalSummaries, true),
+            ]
+            .into(),
             None,
             Some(LocalChoice::Use("muse-glimmer-1.5:30b".into())),
             false,
@@ -2032,10 +2066,7 @@ mod tests {
             .unwrap();
         assert!(is_on(&state, LocalSummaries));
         assert!(!policy(&state).enabled);
-        assert_eq!(
-            read(&state).row(LocalSummaries).unwrap().note.as_deref(),
-            Some("Press L in Settings or run vapor local setup to pick a model.")
-        );
+        assert_eq!(read(&state).row(LocalSummaries).unwrap().note, None);
 
         // Turning SummarizeSessions on picks up the enabled LocalSummaries preference.
         set(&state, [(SummarizeSessions, true)].into(), false)
@@ -2043,6 +2074,10 @@ mod tests {
             .unwrap();
         assert!(policy(&state).enabled);
         assert_eq!(policy(&state).fallbacks, [Fallback::Opencode]);
+        assert_eq!(
+            read(&state).row(LocalSummaries).unwrap().note.as_deref(),
+            Some("Press L in Settings or run vapor local setup to pick a model.")
+        );
         assert_eq!(
             notice(&state),
             "Session text tries local Ollama first, then Claude, at most 20 cents a day."
@@ -2088,11 +2123,12 @@ mod tests {
             SummaryReaders::ClaudeCodexAntigravity.notice()
         );
 
-        // Enabling both SummarizeSessions and LocalSummaries in one request works in order.
+        // Enabling both SummarizeSessions and LocalSummaries in one request writes vapor.db once.
         set(&state, [(SummarizeSessions, false)].into(), false)
             .await
             .unwrap();
         assert!(!policy(&state).enabled);
+        let rev_before = policy(&state).revision();
         set(
             &state,
             [(SummarizeSessions, true), (LocalSummaries, true)].into(),
@@ -2100,8 +2136,183 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(policy(&state).enabled);
-        assert_eq!(policy(&state).fallbacks, [Fallback::Opencode]);
+        let combined = policy(&state);
+        assert!(combined.enabled);
+        assert_eq!(combined.fallbacks, [Fallback::Opencode]);
+        assert_eq!(combined.revision(), rev_before + 1);
         assert!(is_on(&state, LocalSummaries));
+
+        // Enabling all readers and LocalSummaries together from off also writes vapor.db once.
+        set(
+            &state,
+            [(SummarizeSessions, false), (LocalSummaries, false)].into(),
+            false,
+        )
+        .await
+        .unwrap();
+        let rev_before_all = policy(&state).revision();
+        set(
+            &state,
+            [
+                (SummarizeWithClaudeCodexAntigravity, true),
+                (LocalSummaries, true),
+            ]
+            .into(),
+            false,
+        )
+        .await
+        .unwrap();
+        let combined_all = policy(&state);
+        assert!(combined_all.enabled);
+        assert_eq!(combined_all.fallbacks, Fallback::SESSION_WRITERS_WITH_LOCAL);
+        assert_eq!(combined_all.revision(), rev_before_all + 1);
+    }
+
+    #[tokio::test]
+    async fn connections_only_refuses_local_summaries_and_choosing_a_local_model() {
+        let dir = crate::TempDir::new("settings-connections-local");
+        let state = daemon(&dir);
+        let before = read(&state);
+        state.connections_only_for_test(true);
+
+        assert!(
+            set(&state, [(LocalSummaries, true)].into(), false)
+                .await
+                .is_err()
+        );
+        assert!(
+            set_choices(
+                &state,
+                BTreeMap::new(),
+                None,
+                Some(LocalChoice::Use("qwen3.5:9b".into())),
+                false,
+            )
+            .await
+            .is_err()
+        );
+        assert!(!dir.join(Saved::FILE).exists());
+
+        state.connections_only_for_test(false);
+        assert_eq!(read(&state), before);
+
+        // Existing choices can still be turned off or cleared while connections_only is active.
+        set_choices(
+            &state,
+            [(LocalSummaries, true)].into(),
+            None,
+            Some(LocalChoice::Use("qwen3.5:9b".into())),
+            false,
+        )
+        .await
+        .unwrap();
+        state.connections_only_for_test(true);
+        assert!(
+            set_choices(
+                &state,
+                BTreeMap::new(),
+                None,
+                Some(LocalChoice::Use("muse-glimmer-1.5:30b".into())),
+                false,
+            )
+            .await
+            .is_err()
+        );
+        set_choices(
+            &state,
+            [(LocalSummaries, false)].into(),
+            None,
+            Some(LocalChoice::Clear),
+            false,
+        )
+        .await
+        .unwrap();
+        state.connections_only_for_test(false);
+        assert!(!is_on(&state, LocalSummaries));
+        assert_eq!(local_model(&state), None);
+    }
+
+    #[tokio::test]
+    async fn local_summaries_note_reflects_summary_policy_state() {
+        use vapor_store::summaries::automatic::{Choice, Settings};
+
+        let dir = crate::TempDir::new("settings-local-summaries-note");
+        let state = daemon(&dir);
+        let host = state.host_id().0.clone();
+
+        // 1. LocalSummaries on while summaries are off leaves note as None.
+        set_choices(
+            &state,
+            [(LocalSummaries, true)].into(),
+            None,
+            Some(LocalChoice::Use("muse-glimmer-1.5:30b".into())),
+            false,
+        )
+        .await
+        .unwrap();
+        let off_row = read(&state).row(LocalSummaries).unwrap().clone();
+        assert!(off_row.on);
+        assert_eq!(off_row.note, None);
+
+        // 2. Summaries on with Claude-only scope or custom effort keep local Ollama inactive.
+        let db = state.vapor_store().unwrap();
+        let claude_only = db.set_auto_summary(&host, "claude", 20, 2, 1).unwrap();
+        assert_eq!(
+            read(&state).row(LocalSummaries).unwrap().note.as_deref(),
+            Some("Custom summary settings keep local Ollama inactive.")
+        );
+        db.configure_auto_summary(
+            &host,
+            Settings {
+                source: "all",
+                daily: 20,
+                turn: 2,
+                choice: Choice {
+                    model: "sonnet".into(),
+                    effort: "medium".into(),
+                },
+                expected_revision: Some(claude_only.revision()),
+            },
+            2,
+        )
+        .unwrap();
+        assert_eq!(
+            read(&state).row(LocalSummaries).unwrap().note.as_deref(),
+            Some("Custom summary settings keep local Ollama inactive.")
+        );
+
+        // 3. Summaries on with Fallback::Opencode report the saved model or setup guidance.
+        set(&state, [(SummarizeSessions, false)].into(), false)
+            .await
+            .unwrap();
+        assert_eq!(read(&state).row(LocalSummaries).unwrap().note, None);
+        set(&state, [(SummarizeSessions, true)].into(), false)
+            .await
+            .unwrap();
+        assert_eq!(
+            read(&state).row(LocalSummaries).unwrap().note.as_deref(),
+            Some("Using muse-glimmer-1.5:30b in local Ollama first.")
+        );
+        set_choices(
+            &state,
+            BTreeMap::new(),
+            None,
+            Some(LocalChoice::Clear),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            read(&state).row(LocalSummaries).unwrap().note.as_deref(),
+            Some("Press L in Settings or run vapor local setup to pick a model.")
+        );
+
+        // Turning LocalSummaries off clears the note.
+        set(&state, [(LocalSummaries, false)].into(), false)
+            .await
+            .unwrap();
+        let disabled = read(&state).row(LocalSummaries).unwrap().clone();
+        assert!(!disabled.on);
+        assert_eq!(disabled.note, None);
     }
 }

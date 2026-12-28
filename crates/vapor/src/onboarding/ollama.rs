@@ -15,14 +15,16 @@ use std::ffi::OsStr;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 use vapor_home::first_run::{LocalModelInfo, LocalState, OllamaStatus, PullProgress};
 use vapor_os::paths::Platform;
 use vapor_providers::opencode::local::{
-    DEFAULT_KEEP_ALIVE, Installed, LoadedModel, OLLAMA_DOWNLOAD_URL, PullEvent, format_gb,
-    parse_ps, parse_pull_line, parse_tags, required_disk_bytes, validate_pull_tag, warm_request,
+    DEFAULT_KEEP_ALIVE, Installed, LoadedModel, OLLAMA_DOWNLOAD_URL, PullEvent, UNREADABLE,
+    format_gb, parse_ps, parse_pull_line, parse_tags, required_disk_bytes, validate_pull_tag,
+    warm_request,
 };
 
 pub(crate) const PORT: u16 = 11434;
@@ -196,6 +198,48 @@ pub(crate) async fn get_tags(port: u16, limit: Duration) -> Result<Vec<Installed
     parse_tags(&bytes).map_err(str::to_owned)
 }
 
+fn parse_verified_offline_tag(body: &[u8], tag: &str) -> Result<Installed, String> {
+    let value: Value = serde_json::from_slice(body).map_err(|_| UNREADABLE.to_owned())?;
+    let entries = value["models"]
+        .as_array()
+        .ok_or_else(|| UNREADABLE.to_owned())?;
+    // Reject duplicate raw "name" entries even when a duplicate is a cloud alias
+    // or remote entry, matching vapord's local summary verification.
+    let mut seen_names = HashSet::new();
+    for entry in entries {
+        if let Some(name) = entry["name"].as_str()
+            && !seen_names.insert(name)
+        {
+            return Err(format!(
+                "Ollama reported duplicate model entries for {}; refusing to use ambiguous weights.",
+                crate::shared::label(name)
+            ));
+        }
+    }
+    entries
+        .iter()
+        .filter_map(Installed::parse)
+        .find(|weights| weights.id == tag)
+        .ok_or_else(|| format!("Model {tag} is not installed as local offline weights in Ollama."))
+}
+
+pub(crate) async fn verify_installed_offline_at_async(
+    port: u16,
+    tag: &str,
+    limit: Duration,
+) -> Result<Installed, String> {
+    validate_pull_tag(tag).map_err(str::to_owned)?;
+    let response = send_local_request(port, "GET", "/api/tags", None, limit).await?;
+    if response.status() != StatusCode::OK {
+        return Err(format!(
+            "Ollama returned HTTP {} for /api/tags.",
+            response.status().as_u16()
+        ));
+    }
+    let bytes = read_bounded(response.into_body(), TAGS_LIMIT, limit).await?;
+    parse_verified_offline_tag(&bytes, tag)
+}
+
 pub(crate) async fn get_ps(port: u16, limit: Duration) -> Result<Vec<LoadedModel>, String> {
     let response = send_local_request(port, "GET", "/api/ps", None, limit).await?;
     if response.status() != StatusCode::OK {
@@ -321,6 +365,52 @@ pub(crate) fn install_with_brew() -> Result<(), String> {
     })
 }
 
+fn reap_in_background(mut child: std::process::Child) {
+    // Reap the detached process if it exits while a long-running Vapor process stays open.
+    let _ = std::thread::Builder::new()
+        .name("ollama-reap".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+}
+
+async fn wait_for_ollama_start(
+    port: u16,
+    mut child: Option<std::process::Child>,
+    wait_limit: Duration,
+) -> Result<(), String> {
+    let deadline = Instant::now() + wait_limit;
+    while Instant::now() < deadline {
+        if let Some(proc) = child.as_mut()
+            && let Ok(Some(status)) = proc.try_wait()
+        {
+            return Err(format!("Ollama exited while starting ({status})."));
+        }
+        if get_tags(port, START_POLL_TIMEOUT).await.is_ok() {
+            if let Some(proc) = child.take() {
+                reap_in_background(proc);
+            }
+            return Ok(());
+        }
+        if let Some(proc) = child.as_mut()
+            && let Ok(Some(status)) = proc.try_wait()
+        {
+            return Err(format!("Ollama exited while starting ({status})."));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    if let Some(mut proc) = child.take() {
+        if let Ok(Some(status)) = proc.try_wait() {
+            return Err(format!("Ollama exited while starting ({status})."));
+        }
+        reap_in_background(proc);
+    }
+    Err(format!(
+        "Ollama did not answer on 127.0.0.1:{port} within {} seconds. Start Ollama and try again.",
+        wait_limit.as_secs()
+    ))
+}
+
 pub(crate) async fn start_ollama_at_async(port: u16) -> Result<(), String> {
     if get_tags(port, START_CHECK_TIMEOUT).await.is_ok() {
         return Ok(());
@@ -341,7 +431,9 @@ pub(crate) async fn start_ollama_at_async(port: u16) -> Result<(), String> {
             launched = true;
         }
     }
-    if !launched {
+    let child = if launched {
+        None
+    } else {
         let binary = find_ollama().ok_or_else(|| {
             format!("Ollama is not installed. Download it from {OLLAMA_DOWNLOAD_URL}.")
         })?;
@@ -352,20 +444,12 @@ pub(crate) async fn start_ollama_at_async(port: u16) -> Result<(), String> {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         vapor_os::process::own_group(&mut cmd);
-        cmd.spawn()
-            .map_err(|err| format!("Could not start Ollama: {err}"))?;
-    }
-    let deadline = Instant::now() + START_WAIT;
-    while Instant::now() < deadline {
-        if get_tags(port, START_POLL_TIMEOUT).await.is_ok() {
-            return Ok(());
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-    Err(format!(
-        "Ollama did not answer on 127.0.0.1:{port} within {} seconds. Start Ollama and try again.",
-        START_WAIT.as_secs()
-    ))
+        Some(
+            cmd.spawn()
+                .map_err(|err| format!("Could not start Ollama: {err}"))?,
+        )
+    };
+    wait_for_ollama_start(port, child, START_WAIT).await
 }
 
 pub(crate) fn start_ollama_at(port: u16) -> Result<(), String> {
@@ -392,26 +476,34 @@ async fn pull_model_with_disk(
     }
     let payload = serde_json::to_vec(&json!({ "name": tag, "stream": true }))
         .map_err(|err| err.to_string())?;
-    let response = send_local_request(
-        port,
-        "POST",
-        "/api/pull",
-        Some(Bytes::from(payload)),
-        PULL_CONNECT_TIMEOUT,
-    )
-    .await?;
+    tokio::pin!(cancel);
+    let response = tokio::select! {
+        biased;
+        () = &mut cancel => return Err("Download cancelled.".into()),
+        res = send_local_request(
+            port,
+            "POST",
+            "/api/pull",
+            Some(Bytes::from(payload)),
+            PULL_CONNECT_TIMEOUT,
+        ) => res?,
+    };
     if response.status() != StatusCode::OK {
         let status = response.status().as_u16();
-        let detail = read_bounded(response.into_body(), ERROR_LIMIT, Duration::from_secs(2))
-            .await
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-            .and_then(|value| {
-                value["error"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .map(crate::shared::label)
-            });
+        let detail = tokio::select! {
+            biased;
+            () = &mut cancel => return Err("Download cancelled.".into()),
+            bytes = read_bounded(response.into_body(), ERROR_LIMIT, Duration::from_secs(2)) => {
+                bytes.ok()
+            }
+        }
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|value| {
+            value["error"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(crate::shared::label)
+        });
         return match detail {
             Some(msg) => Err(format!(
                 "Ollama rejected the download (HTTP {status}): {msg}"
@@ -422,7 +514,6 @@ async fn pull_model_with_disk(
 
     let mut body = response.into_body();
     let mut buf: Vec<u8> = Vec::new();
-    tokio::pin!(cancel);
 
     let mut process_line = |raw: &[u8]| -> Result<bool, String> {
         let text = std::str::from_utf8(raw)
@@ -515,19 +606,18 @@ pub(crate) fn pull_model_at(
     home: &Path,
     port: u16,
     tag: &str,
+    cancel: &AtomicBool,
     on_progress: impl FnMut(PullProgress) -> bool,
 ) -> Result<(), String> {
-    wait(pull_model_stream(
-        home,
-        port,
-        tag,
-        on_progress,
-        std::future::pending(),
-    ))
+    wait(pull_model_stream(home, port, tag, on_progress, async {
+        while !cancel.load(Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }))
 }
 
 pub(crate) async fn warm_model_at_async(port: u16, tag: &str) -> Result<(), String> {
-    validate_pull_tag(tag).map_err(str::to_owned)?;
+    verify_installed_offline_at_async(port, tag, PROBE_TIMEOUT).await?;
     let payload = serde_json::to_vec(&warm_request(tag, DEFAULT_KEEP_ALIVE))
         .map_err(|err| err.to_string())?;
     let response = send_local_request(
@@ -563,8 +653,8 @@ mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{TcpListener, TcpStream as StdTcpStream};
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::{Arc, Condvar, Mutex};
     use std::thread;
 
     struct RawRequest {
@@ -894,16 +984,28 @@ mod tests {
 
     #[test]
     fn warm_model_sends_keep_alive_and_reports_errors() {
+        let digest = "a".repeat(64);
+        let tags_body = json!({
+            "models": [
+                {"name": "qwen3.5:9b", "digest": digest, "size": 6_550_825_550_u64}
+            ]
+        })
+        .to_string();
+
         let received = Arc::new(Mutex::new(Vec::new()));
         let captured = Arc::clone(&received);
-        let ok_port = mock_server(move |mut req| {
-            assert_eq!(req.first_line, "POST /api/generate HTTP/1.1");
-            *captured.lock().unwrap() = req.body;
-            write_http(
-                &mut req.stream,
-                "200 OK",
-                r#"{"model":"qwen3.5:9b","response":"","done":true}"#,
-            );
+        let ok_tags = tags_body.clone();
+        let ok_port = mock_server(move |mut req| match req.first_line.as_str() {
+            "GET /api/tags HTTP/1.1" => write_http(&mut req.stream, "200 OK", &ok_tags),
+            "POST /api/generate HTTP/1.1" => {
+                *captured.lock().unwrap() = req.body;
+                write_http(
+                    &mut req.stream,
+                    "200 OK",
+                    r#"{"model":"qwen3.5:9b","response":"","done":true}"#,
+                );
+            }
+            _ => write_http(&mut req.stream, "404 Not Found", "{}"),
         });
         assert_eq!(warm_model_at(ok_port, "qwen3.5:9b"), Ok(()));
         let sent: Value = serde_json::from_slice(&received.lock().unwrap()).unwrap();
@@ -912,20 +1014,221 @@ mod tests {
         assert_eq!(sent["prompt"], "");
         assert_eq!(sent["stream"], false);
 
-        let err_port = mock_server(|mut req| {
-            write_http(
+        let err_tags = tags_body.clone();
+        let err_port = mock_server(move |mut req| match req.first_line.as_str() {
+            "GET /api/tags HTTP/1.1" => write_http(&mut req.stream, "200 OK", &err_tags),
+            "POST /api/generate HTTP/1.1" => write_http(
                 &mut req.stream,
                 "404 Not Found",
                 r#"{"error":"model 'qwen3.5:9b' not found"}"#,
-            );
+            ),
+            _ => write_http(&mut req.stream, "404 Not Found", "{}"),
         });
         let err = warm_model_at(err_port, "qwen3.5:9b").unwrap_err();
         assert!(err.contains("not found"), "{err}");
 
-        let status_err_port = mock_server(|mut req| {
-            write_http(&mut req.stream, "500 Internal Server Error", "boom");
+        let status_tags = tags_body;
+        let status_err_port = mock_server(move |mut req| match req.first_line.as_str() {
+            "GET /api/tags HTTP/1.1" => write_http(&mut req.stream, "200 OK", &status_tags),
+            "POST /api/generate HTTP/1.1" => {
+                write_http(&mut req.stream, "500 Internal Server Error", "boom");
+            }
+            _ => write_http(&mut req.stream, "404 Not Found", "{}"),
         });
         let err = warm_model_at(status_err_port, "qwen3.5:9b").unwrap_err();
         assert!(err.contains("500"), "{err}");
+    }
+
+    #[test]
+    fn warm_model_refuses_proxied_or_duplicate_tags_before_generate() {
+        let digest = "a".repeat(64);
+
+        // Remote/proxied entry must be rejected before POST /api/generate.
+        let proxied_calls = Arc::new(AtomicUsize::new(0));
+        let proxied_count = Arc::clone(&proxied_calls);
+        let proxied_tags = json!({
+            "models": [
+                {
+                    "name": "proxied:7b",
+                    "digest": digest,
+                    "size": 4_000_000_000_u64,
+                    "remote_host": "https://example.invalid"
+                }
+            ]
+        })
+        .to_string();
+        let proxied_port = mock_server(move |mut req| match req.first_line.as_str() {
+            "GET /api/tags HTTP/1.1" => write_http(&mut req.stream, "200 OK", &proxied_tags),
+            "POST /api/generate HTTP/1.1" => {
+                proxied_count.fetch_add(1, Ordering::SeqCst);
+                write_http(
+                    &mut req.stream,
+                    "200 OK",
+                    r#"{"model":"proxied:7b","response":"","done":true}"#,
+                );
+            }
+            _ => write_http(&mut req.stream, "404 Not Found", "{}"),
+        });
+        let err = warm_model_at(proxied_port, "proxied:7b").unwrap_err();
+        assert!(
+            err.contains("not installed as local offline weights"),
+            "{err}"
+        );
+        assert_eq!(proxied_calls.load(Ordering::SeqCst), 0);
+
+        // Duplicate raw model names (including remote or cloud duplicates) must be rejected.
+        for dup_tags in [
+            json!({
+                "models": [
+                    {"name": "qwen3.5:9b", "digest": digest, "size": 6_550_825_550_u64},
+                    {
+                        "name": "qwen3.5:9b",
+                        "digest": digest,
+                        "size": 6_550_825_550_u64,
+                        "remote_host": "https://example.invalid"
+                    }
+                ]
+            })
+            .to_string(),
+            json!({
+                "models": [
+                    {"name": "qwen3.5:9b", "digest": digest, "size": 6_550_825_550_u64},
+                    {"name": "vendor:cloud", "digest": digest, "size": 100},
+                    {"name": "vendor:cloud", "digest": digest, "size": 100}
+                ]
+            })
+            .to_string(),
+        ] {
+            let dup_calls = Arc::new(AtomicUsize::new(0));
+            let dup_count = Arc::clone(&dup_calls);
+            let dup_port = mock_server(move |mut req| match req.first_line.as_str() {
+                "GET /api/tags HTTP/1.1" => write_http(&mut req.stream, "200 OK", &dup_tags),
+                "POST /api/generate HTTP/1.1" => {
+                    dup_count.fetch_add(1, Ordering::SeqCst);
+                    write_http(
+                        &mut req.stream,
+                        "200 OK",
+                        r#"{"model":"qwen3.5:9b","response":"","done":true}"#,
+                    );
+                }
+                _ => write_http(&mut req.stream, "404 Not Found", "{}"),
+            });
+            let err = warm_model_at(dup_port, "qwen3.5:9b").unwrap_err();
+            assert!(err.contains("duplicate model entries"), "{err}");
+            assert_eq!(dup_calls.load(Ordering::SeqCst), 0);
+        }
+
+        // Verified offline weights proceed to POST /api/generate.
+        let ok_calls = Arc::new(AtomicUsize::new(0));
+        let ok_count = Arc::clone(&ok_calls);
+        let ok_tags = json!({
+            "models": [
+                {"name": "qwen3.5:9b", "digest": digest, "size": 6_550_825_550_u64}
+            ]
+        })
+        .to_string();
+        let ok_port = mock_server(move |mut req| match req.first_line.as_str() {
+            "GET /api/tags HTTP/1.1" => write_http(&mut req.stream, "200 OK", &ok_tags),
+            "POST /api/generate HTTP/1.1" => {
+                ok_count.fetch_add(1, Ordering::SeqCst);
+                write_http(
+                    &mut req.stream,
+                    "200 OK",
+                    r#"{"model":"qwen3.5:9b","response":"","done":true}"#,
+                );
+            }
+            _ => write_http(&mut req.stream, "404 Not Found", "{}"),
+        });
+        assert_eq!(warm_model_at(ok_port, "qwen3.5:9b"), Ok(()));
+        assert_eq!(ok_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn pull_model_at_cancels_promptly_while_stalled_on_headers_or_stream() {
+        let home = tempfile::tempdir().unwrap();
+
+        // Stall before sending HTTP response headers.
+        let header_release = Arc::new((Mutex::new(false), Condvar::new()));
+        let header_gate = Arc::clone(&header_release);
+        let header_stall_port = mock_server(move |_req| {
+            let (lock, cvar) = &*header_gate;
+            let guard = lock.lock().unwrap();
+            let _ = cvar.wait_timeout_while(guard, Duration::from_secs(5), |done| !*done);
+        });
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_flag = Arc::clone(&cancel);
+        let trigger = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            cancel_flag.store(true, Ordering::Relaxed);
+        });
+        let started = Instant::now();
+        let err = pull_model_at(home.path(), header_stall_port, "custom:7b", &cancel, |_| {
+            true
+        })
+        .unwrap_err();
+        let elapsed = started.elapsed();
+        {
+            let (lock, cvar) = &*header_release;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        trigger.join().unwrap();
+        assert_eq!(err, "Download cancelled.");
+        assert!(elapsed < Duration::from_secs(1), "took {elapsed:?}");
+
+        // Stall mid-stream after sending one status line.
+        let stream_release = Arc::new((Mutex::new(false), Condvar::new()));
+        let stream_gate = Arc::clone(&stream_release);
+        let stream_stall_port = mock_server(move |mut req| {
+            let header =
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+            let _ = req.stream.write_all(header.as_bytes());
+            let _ = write_chunk(
+                &mut req.stream,
+                b"{\"status\":\"verifying sha256 digest\"}\n",
+            );
+            let (lock, cvar) = &*stream_gate;
+            let guard = lock.lock().unwrap();
+            let _ = cvar.wait_timeout_while(guard, Duration::from_secs(5), |done| !*done);
+        });
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_flag = Arc::clone(&cancel);
+        let trigger = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            cancel_flag.store(true, Ordering::Relaxed);
+        });
+        let started = Instant::now();
+        let err = pull_model_at(home.path(), stream_stall_port, "custom:7b", &cancel, |_| {
+            true
+        })
+        .unwrap_err();
+        let elapsed = started.elapsed();
+        {
+            let (lock, cvar) = &*stream_release;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        trigger.join().unwrap();
+        assert_eq!(err, "Download cancelled.");
+        assert!(elapsed < Duration::from_secs(1), "took {elapsed:?}");
+    }
+
+    #[test]
+    fn wait_for_ollama_start_fails_immediately_when_child_exits() {
+        let port = mock_server(|mut req| {
+            write_http(&mut req.stream, "503 Service Unavailable", "{}");
+        });
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--vapor-nonexistent-flag-for-exit-test")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let started = Instant::now();
+        let err = wait(wait_for_ollama_start(port, Some(child), START_WAIT)).unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(err.contains("Ollama exited while starting"), "{err}");
+        assert!(elapsed < Duration::from_secs(1), "took {elapsed:?}");
     }
 }

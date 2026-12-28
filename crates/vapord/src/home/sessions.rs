@@ -1414,11 +1414,21 @@ pub(crate) async fn sync_local_summaries(state: &DaemonState, local_on: bool) ->
 }
 
 /// Stores the person's yes or no.
+#[cfg(test)]
 pub(crate) async fn set_summaries(state: &DaemonState, on: bool) -> Reply {
     save_summaries(state, on.then_some(SummaryReaders::Claude)).await
 }
 
+#[cfg(test)]
 pub(crate) async fn save_summaries(state: &DaemonState, readers: Option<SummaryReaders>) -> Reply {
+    save_summaries_with_local(state, readers, None).await
+}
+
+pub(crate) async fn save_summaries_with_local(
+    state: &DaemonState,
+    readers: Option<SummaryReaders>,
+    local_override: Option<bool>,
+) -> Reply {
     use vapor_proto::settings::Setting;
     use vapor_store::summaries::automatic::{Choice, Fallback, Settings};
 
@@ -1435,13 +1445,14 @@ pub(crate) async fn save_summaries(state: &DaemonState, readers: Option<SummaryR
             true => ("all", u64::from(SUMMARY_FUEL), 2),
             false => ("off", 0, 0),
         };
-        let local_on = on && crate::settings::is_on(&writer, Setting::LocalSummaries);
+        let saved_local = on && crate::settings::is_on(&writer, Setting::LocalSummaries);
+        let local_on = on && local_override.unwrap_or(saved_local);
         let stored = if backups {
             let previous = db.auto_summary_status(host, now).ok()?;
             // The new notice covers all three clients, including for people
             // who kept the old Claude Code default. Keep custom choices.
             let default_claude = previous.fallbacks.is_empty()
-                || (local_on && previous.fallbacks == [Fallback::Opencode]);
+                || ((saved_local || local_on) && previous.fallbacks == [Fallback::Opencode]);
             if previous.enabled
                 && (previous.choice != Choice::default()
                     || previous.daily_microfuel != daily * 1_000_000

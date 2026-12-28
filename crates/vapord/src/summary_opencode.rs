@@ -85,7 +85,12 @@ async fn exchange(
     }
 }
 
-async fn check(port: u16, item: &Installed, allow_large: bool) -> Option<LocalModel> {
+async fn check(
+    port: u16,
+    item: &Installed,
+    allow_large: bool,
+    resident_context: Option<u64>,
+) -> Option<LocalModel> {
     // The settlement identity also contains the "ollama:" prefix.
     if item.id.len() > 128 {
         return None;
@@ -108,14 +113,22 @@ async fn check(port: u16, item: &Installed, allow_large: bool) -> Option<LocalMo
     if !size_ok {
         return None;
     }
-    let device = item.checked(&show).ok()?;
+    let mut device = item.checked(&show).ok()?;
+    if count > 8_000_000_000
+        && let Some(cap) = resident_context
+    {
+        if cap < 16_384 {
+            return None;
+        }
+        device.context = device.context.min(cap);
+    }
     Some(LocalModel {
         id: item.id.clone(),
         device,
     })
 }
 
-async fn resident_models(port: u16, deadline: Instant) -> Vec<Installed> {
+async fn resident_models(port: u16, deadline: Instant) -> Vec<(Installed, Option<u64>)> {
     let Ok(Some(status)) = timeout_at(deadline, request(port, "/api/ps", None, 64 * 1024)).await
     else {
         return Vec::new();
@@ -126,7 +139,10 @@ async fn resident_models(port: u16, deadline: Instant) -> Vec<Installed> {
     entries
         .iter()
         .filter(|entry| entry["size_vram"].as_u64().is_some_and(|vram| vram > 0))
-        .filter_map(Installed::parse)
+        .filter_map(|entry| {
+            let weights = Installed::parse(entry)?;
+            Some((weights, entry["context_length"].as_u64()))
+        })
         .collect()
 }
 
@@ -159,12 +175,23 @@ async fn available(
         let weights = candidates
             .iter()
             .find(|item| **item == selected.device.weights)?;
-        let allow_large =
-            preferred == Some(selected.id.as_str()) || resident.contains(&selected.device.weights);
-        return timeout_at(deadline, check(port, weights, allow_large))
-            .await
-            .ok()?
-            .filter(|model| model == selected);
+        let is_preferred = preferred == Some(selected.id.as_str());
+        let resident_entry = resident
+            .iter()
+            .find(|(item, _)| *item == selected.device.weights);
+        let allow_large = is_preferred || resident_entry.is_some();
+        let resident_context = if is_preferred {
+            None
+        } else {
+            resident_entry.and_then(|(_, ctx)| *ctx)
+        };
+        return timeout_at(
+            deadline,
+            check(port, weights, allow_large, resident_context),
+        )
+        .await
+        .ok()?
+        .filter(|model| model == selected);
     }
     // Check the person's chosen local model first (with the size ceiling
     // lifted), then up to 4 remaining installed models.
@@ -178,14 +205,22 @@ async fn available(
     // Prefer the full excerpt anywhere in the bounded search. Remember
     // the first shorter fit without requesting another list or sending text.
     let mut backup = None;
-    for (weights, allow_large) in preferred_item
+    for (weights, allow_large, resident_context) in preferred_item
         .into_iter()
-        .map(|item| (item, true))
-        .chain(remaining.map(|item| (item, resident.contains(item))))
+        .map(|item| (item, true, None))
+        .chain(remaining.map(|item| {
+            let loaded = resident.iter().find(|(w, _)| w == item);
+            (item, loaded.is_some(), loaded.and_then(|(_, ctx)| *ctx))
+        }))
     {
         // A slow later model cannot invalidate an earlier verified fit.
         // No candidate gets a separate time budget.
-        let Ok(checked) = timeout_at(deadline, check(port, weights, allow_large)).await else {
+        let Ok(checked) = timeout_at(
+            deadline,
+            check(port, weights, allow_large, resident_context),
+        )
+        .await
+        else {
             break;
         };
         let Some(model) = checked else {

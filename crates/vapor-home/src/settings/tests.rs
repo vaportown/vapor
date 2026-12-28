@@ -664,6 +664,67 @@ fn local_summaries_stands_under_summarize_sessions_and_is_dim_without_it() {
 }
 
 #[test]
+fn local_summaries_note_does_not_override_idle_when_parent_is_off() {
+    let which = What::Switch(Setting::LocalSummaries);
+    let note = "Using muse-glimmer-1.5:30b in local Ollama first.";
+    let with_note = |parent_on| {
+        with(|settings| {
+            set(settings, Setting::SummarizeSessions, parent_on, None);
+            set(settings, Setting::LocalSummaries, true, None);
+            let row = settings
+                .rows
+                .iter_mut()
+                .find(|row| row.setting == Setting::LocalSummaries)
+                .unwrap();
+            row.note = Some(note.into());
+        })
+    };
+
+    // While Summarize sessions is on, the daemon note stands in for the default description.
+    let active = with_note(true);
+    let active_list = all(&active);
+    assert_eq!(item(&active_list, which).says, note);
+    let collapsed = |list: &List, width| {
+        lines(list, width, which)
+            .iter()
+            .map(Line::text)
+            .collect::<Vec<_>>()
+            .join(" ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let active_text = collapsed(&active_list, 80);
+    assert!(active_text.contains(note), "{active_text}");
+
+    // While Summarize sessions is off, IDLE always takes precedence over the daemon note.
+    let parent_off = with_note(false);
+    let parent_off_list = all(&parent_off);
+    assert_eq!(item(&parent_off_list, which).says, IDLE);
+    let narrow = lines(&parent_off_list, 48, which);
+    assert_eq!(narrow[0].indent, 2);
+    assert_eq!(
+        words(&narrow[0].left),
+        [(Tone::Dim, "[✓]"), (Tone::Dim, " Local session summaries")]
+    );
+    assert_eq!(narrow[1].text(), IDLE);
+    let wide = collapsed(&parent_off_list, 80);
+    assert!(wide.contains(IDLE), "{wide}");
+    assert!(!wide.contains("muse-glimmer-1.5:30b"), "{wide}");
+
+    // Turning Summarize sessions off locally before saving also shows IDLE instead of the note.
+    let mut chosen = Chosen::default();
+    chosen.to.insert(Setting::SummarizeSessions, false);
+    let chosen_off = List::of(&ALL, &active, &chosen);
+    let chosen_text = collapsed(&chosen_off, 80);
+    assert!(chosen_text.contains(IDLE), "{chosen_text}");
+    assert!(
+        !chosen_text.contains("muse-glimmer-1.5:30b"),
+        "{chosen_text}"
+    );
+}
+
+#[test]
 fn one_that_is_fixed_says_why_and_keeps_its_value() {
     let settings = with(|settings| {
         set(settings, Setting::SwitchLogins, false, Some(FIXED));

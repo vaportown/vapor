@@ -14,7 +14,7 @@ use crate::layout::is_blank;
 use crate::settings::{self, Chosen, Item, List, What};
 use crate::view::{
     CellWidth, Code, Cx, Did, Foot, From, Head, Key, Line, Part, Piece, Tap, Then, Tone, Which,
-    wrap,
+    cut, wrap,
 };
 use std::collections::BTreeMap;
 use std::fmt::{self, Debug};
@@ -131,18 +131,18 @@ const CURATED_LOCAL: [CuratedLocal; 3] = [
     CuratedLocal {
         id: "qwen3.5:9b",
         ram_label: "16 GB RAM",
-        disk_label: "10 GB free",
+        disk_label: "11 GB free",
         download_bytes: 6_550_825_550,
         min_ram_bytes: 14 * GIB,
-        min_disk_bytes: 10 * GIB,
+        min_disk_bytes: 11 * GIB,
     },
     CuratedLocal {
         id: "qwen3.5:4b",
         ram_label: "8 GB RAM",
-        disk_label: "6 GB free",
+        disk_label: "8 GB free",
         download_bytes: 3_324_173_934,
         min_ram_bytes: 7 * GIB,
-        min_disk_bytes: 6 * GIB,
+        min_disk_bytes: 8 * GIB,
     },
 ];
 
@@ -236,10 +236,12 @@ pub trait Computer: Debug + Send + Sync {
     fn start_ollama(&self) -> Result<(), String> {
         Err("Start Ollama and check again.".into())
     }
-    /// Pulls an offline Ollama model, invoking `on_progress` until completion or cancellation.
+    /// Streams `POST /api/pull` for `model`. Stops promptly when `cancel` becomes true
+    /// or `on_progress` returns `false`.
     fn pull_ollama(
         &self,
         _model: &str,
+        _cancel: &std::sync::atomic::AtomicBool,
         _on_progress: &mut dyn FnMut(PullProgress) -> bool,
     ) -> Result<(), String> {
         Err("Ollama pull is unavailable here.".into())
@@ -475,6 +477,26 @@ impl Local {
         }
     }
 
+    fn stop_ollama_work(&mut self) {
+        if let Some(cancel) = self.pull_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.pulling = None;
+        if matches!(
+            self.running,
+            Some(
+                Act::ProbeOllama
+                    | Act::InstallOllama
+                    | Act::StartOllama
+                    | Act::WarmOllama(_)
+                    | Act::Install(Program::Ollama)
+            )
+        ) {
+            self.running = None;
+        }
+        self.ollama_gen += 1;
+    }
+
     /// Takes in what a look found. A client that hasn't answered so far is what it was before.
     fn learn(&mut self, mut here: Here) {
         if let Some(old) = &self.here {
@@ -640,10 +662,7 @@ impl Drop for FirstRun {
     fn drop(&mut self) {
         let mut local = lock(&self.local);
         local.looks += 1;
-        local.ollama_gen += 1;
-        if let Some(cancel) = local.pull_cancel.take() {
-            cancel.store(true, Ordering::Relaxed);
-        }
+        local.stop_ollama_work();
         local.close_guide();
     }
 }
@@ -906,7 +925,7 @@ impl FirstRun {
         };
         let local = Arc::downgrade(&self.local);
         std::thread::spawn(move || {
-            let result = computer.pull_ollama(&model, &mut |progress| {
+            let result = computer.pull_ollama(&model, cancel.as_ref(), &mut |progress| {
                 if cancel.load(Ordering::Relaxed) {
                     return false;
                 }
@@ -1238,7 +1257,9 @@ impl FirstRun {
                 self.skipped_local = true;
                 self.at = 0;
                 self.on = None;
-                lock(&self.local).said = None;
+                let mut local = lock(&self.local);
+                local.stop_ollama_work();
+                local.said = None;
                 return Did::And(Then::Focus(Which::Prompt));
             }
             act => self.start(Some(act)),
@@ -1259,7 +1280,7 @@ impl FirstRun {
         // These make the service run, and look at the computer again when they are done.
         let starts = matches!(local.running, Some(Act::Add(_) | Act::SignIn(_)));
         match here {
-            _ if self.local_setup => Next::LocalModel,
+            _ if self.local_setup && facts.has_settings => Next::LocalModel,
             _ if self.review.is_some() && facts.has_settings => Next::List,
             _ if rex_trouble(rex).is_some() => Next::Rex(rex),
             // Before the daemon answers, its empty state says that no login is set up.
@@ -1548,8 +1569,13 @@ impl Page<'_> {
         } else {
             2 + detail.width()
         };
+        let right_reserved = if action.is_empty() {
+            0
+        } else {
+            2 + action.width()
+        };
         let fits_one_line =
-            !self.cx.narrow() && id.width() + detail_width + 2 + action.width() <= width;
+            !self.cx.narrow() && id.width() + detail_width + right_reserved <= width;
         let tap = Tap(act.key());
         let stop_line = self.lines.len();
         if fits_one_line {
@@ -1563,7 +1589,8 @@ impl Page<'_> {
             line.tap = Some(tap);
             self.lines.push(line);
         } else {
-            let mut line = Line::new(row_key.as_str(), vec![Piece::new(Tone::Text, id)]);
+            let shown_id = cut(id, width.saturating_sub(right_reserved));
+            let mut line = Line::new(row_key.as_str(), vec![Piece::new(Tone::Text, shown_id)]);
             line.right = vec![Piece::new(action_tone, action)];
             line.tap = Some(tap.clone());
             self.lines.push(line);
@@ -1949,7 +1976,7 @@ impl Part for FirstRun {
     fn head(&self, home: &Home, cx: &Cx) -> Option<Head> {
         let local = lock(&self.local);
         let facts = Facts {
-            asks: self.facts.asks,
+            asks: self.facts.asks && !crate::picker::restricted(home),
             ..Facts::of(home)
         };
         if matches!(self.next(&local, facts), Next::LocalModel) {
@@ -2002,7 +2029,8 @@ impl Part for FirstRun {
     }
 
     fn key(&mut self, key: Key, home: &Home, cx: &Cx) -> Did {
-        if self.local_setup && !key.ctrl && !key.alt && key.code == Code::Esc {
+        let local_modal = self.local_setup && Facts::of(home).has_settings;
+        if local_modal && !key.ctrl && !key.alt && key.code == Code::Esc {
             return self.act(Act::CloseLocal, home);
         }
         let (mut stops, at) = self.stops(home, cx);
@@ -2010,7 +2038,7 @@ impl Part for FirstRun {
             return Did::Pass;
         };
         let list = is_list(&stops);
-        let modal = list || self.local_setup;
+        let modal = list || local_modal;
         self.at = match key.code {
             _ if key.ctrl || key.alt => return Did::Pass,
             Code::Enter => return self.act(stops.swap_remove(at).act, home),
@@ -2022,7 +2050,7 @@ impl Part for FirstRun {
             // Tab goes around. A single button leaves it to the prompt unless local setup is open.
             Code::Tab if last > 0 && key.shift => at.checked_sub(1).unwrap_or(last),
             Code::Tab if last > 0 => (at + 1) % (last + 1),
-            Code::Tab if self.local_setup => at,
+            Code::Tab if local_modal => at,
             Code::Up | Code::Left if at > 0 => at - 1,
             Code::Down | Code::Right if at < last => at + 1,
             Code::Home if modal => 0,
@@ -2037,7 +2065,7 @@ impl Part for FirstRun {
     }
 
     fn tap(&mut self, tap: &Tap, home: &Home, cx: &Cx) -> Did {
-        if tap.0 == settings::LOCAL_MODELS && !crate::picker::restricted(home) {
+        if tap.0 == settings::LOCAL_MODELS && Facts::of(home).has_settings {
             self.facts = Facts::of(home);
             self.review = None;
             self.chosen = Chosen::default();
@@ -2046,7 +2074,12 @@ impl Part for FirstRun {
         }
         if tap.0 == settings::REVIEW && !self.sent && Facts::of(home).has_settings {
             self.facts = Facts::of(home);
-            self.local_setup = false;
+            if self.local_setup {
+                self.local_setup = false;
+                let mut local = lock(&self.local);
+                local.stop_ollama_work();
+                local.said = None;
+            }
             self.review = Some(home.settings.confirmed);
             self.closed = false;
             self.kept = false;
@@ -2094,7 +2127,7 @@ impl Part for FirstRun {
 
     /// The list or local models page covers what is below it, until somebody goes on without it.
     fn open(&self) -> bool {
-        self.local_setup
+        (self.local_setup && self.facts.has_settings)
             || (!self.closed && matches!(self.next(&lock(&self.local), self.facts), Next::List))
     }
 
@@ -2105,12 +2138,7 @@ impl Part for FirstRun {
         if self.local_setup {
             self.local_setup = false;
             self.skipped_local = true;
-            let mut local = lock(&self.local);
-            if let Some(cancel) = local.pull_cancel.take() {
-                cancel.store(true, Ordering::Relaxed);
-            }
-            local.pulling = None;
-            local.ollama_gen += 1;
+            lock(&self.local).stop_ollama_work();
         }
         self.closed |= self.open();
         let mut local = lock(&self.local);
@@ -2184,6 +2212,12 @@ impl Part for FirstRun {
         }
         if !self.facts.has_settings {
             self.review = None;
+            if self.local_setup {
+                self.local_setup = false;
+                let mut local = lock(&self.local);
+                local.stop_ollama_work();
+                local.said = None;
+            }
         } else if let Some(confirmed) = &mut self.review {
             *confirmed |= home.settings.confirmed;
         }
@@ -2239,6 +2273,8 @@ impl Part for FirstRun {
                     || changed.get(&Setting::LocalSummaries) == Some(&true);
                 if matches!(reply, HomeReply::Done)
                     && enabled_local
+                    && !crate::picker::restricted(home)
+                    && !home.settings.rows.is_empty()
                     && self.active_local_model(home).is_none()
                     && !self.skipped_local
                     && !self.local_setup

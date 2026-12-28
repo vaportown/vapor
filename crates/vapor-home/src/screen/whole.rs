@@ -4526,6 +4526,7 @@ fn local_models_mid_pull_esc_preserves_draft_and_defaults_auto_enter_when_enable
         fn pull_ollama(
             &self,
             _model: &str,
+            cancel: &std::sync::atomic::AtomicBool,
             on_progress: &mut dyn FnMut(PullProgress) -> bool,
         ) -> Result<(), String> {
             if !on_progress(PullProgress {
@@ -4537,6 +4538,9 @@ fn local_models_mid_pull_esc_preserves_draft_and_defaults_auto_enter_when_enable
             }
             if let Some(rx) = self.gate.lock().unwrap().take() {
                 let _ = rx.recv_timeout(Duration::from_secs(10));
+            }
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err("Download cancelled.".into());
             }
             if !on_progress(PullProgress {
                 status: "pulling layer".into(),

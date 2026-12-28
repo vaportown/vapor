@@ -12,7 +12,7 @@ use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
 use vapor_home::first_run::{LocalState, OllamaStatus, PullProgress};
-use vapor_proto::settings::{LocalChoice, Saved, Setting};
+use vapor_proto::settings::{LocalChoice, Saved, Setting, SummaryReaders};
 use vapor_providers::opencode::local::{
     CURATED, DEFAULT_KEEP_ALIVE, OLLAMA_DOWNLOAD_URL, curated, fits_disk, fits_ram, format_gb,
     recommended, required_disk_bytes, validate_pull_tag,
@@ -20,6 +20,23 @@ use vapor_providers::opencode::local::{
 
 const PERSON: &str =
     "Only you can manage local Ollama models from a terminal outside an agent session.";
+const OLD_DAEMON: &str =
+    "Vapor's service is older than this command. Restart it with `vapor daemon restart`.";
+
+fn is_daemon_unreachable(err: &str) -> bool {
+    err.contains("can't reach the daemon")
+        || err.contains("Could not read the daemon's local token")
+}
+
+fn setup_settings_error(chosen: &str, err: String) -> String {
+    if is_daemon_unreachable(&err) {
+        format!(
+            "Model `{chosen}` is ready in Ollama, but Vapor's daemon is not running. Start it with `vapor daemon start` and run `vapor local use {chosen} --hints --summaries`."
+        )
+    } else {
+        err
+    }
+}
 
 const HELP: &str = "\
 Set up and manage local open models with Ollama.
@@ -635,6 +652,7 @@ async fn pull_with_progress(home: &Path, model: &str) -> Result<(), String> {
 
 async fn run_pull(model: &str) -> Result<i32, String> {
     client::require_person_context("Local models").map_err(|_| PERSON)?;
+    vapor_providers::connections::allow_subscriptions()?;
     validate_pull_tag(model).map_err(str::to_owned)?;
     let home = vapor_os::paths::local_client_home().ok_or("HOME is not set.")?;
     pull_with_progress(&home, model).await?;
@@ -644,19 +662,29 @@ async fn run_pull(model: &str) -> Result<i32, String> {
 }
 
 async fn run_use(model: &str, hints: bool, summaries: bool) -> Result<i32, String> {
+    run_use_at(ollama::PORT, model, hints, summaries).await
+}
+
+async fn run_use_at(
+    ollama_port: u16,
+    model: &str,
+    hints: bool,
+    summaries: bool,
+) -> Result<i32, String> {
     client::require_person_context("Local models").map_err(|_| PERSON)?;
+    vapor_providers::connections::allow_subscriptions()?;
     validate_pull_tag(model).map_err(str::to_owned)?;
-    match ollama::get_tags(ollama::PORT, Duration::from_secs(2)).await {
-        Ok(installed) => {
-            if !installed.iter().any(|entry| entry.id == model) {
-                return Err(format!(
-                    "Model `{model}` is not installed in local Ollama. Run `vapor local pull {model}` first."
-                ));
-            }
+    super::settings::fetch_settings().await?;
+    match ollama::verify_installed_offline_at_async(ollama_port, model, Duration::from_secs(2))
+        .await
+    {
+        Ok(_) => {}
+        Err(err) if err.starts_with("Cannot reach Ollama on ") => {
+            eprintln!(
+                "Ollama is not running on 127.0.0.1:{ollama_port}; skipping installation check."
+            );
         }
-        Err(_) => {
-            eprintln!("Ollama is not running on 127.0.0.1:11434; skipping installation check.");
-        }
+        Err(err) => return Err(err),
     }
     let mut to = BTreeMap::new();
     if hints {
@@ -667,6 +695,9 @@ async fn run_use(model: &str, hints: bool, summaries: bool) -> Result<i32, Strin
     }
     let updated =
         super::settings::apply_home_set(to, None, Some(LocalChoice::Use(model.to_owned()))).await?;
+    if updated.local_model.as_deref() != Some(model) {
+        return Err(OLD_DAEMON.into());
+    }
     println!("Local model set to {model}.");
     if hints {
         println!("Local question hints: on");
@@ -687,6 +718,7 @@ async fn run_use(model: &str, hints: bool, summaries: bool) -> Result<i32, Strin
 
 async fn run_warm(model: Option<String>) -> Result<i32, String> {
     client::require_person_context("Local models").map_err(|_| PERSON)?;
+    vapor_providers::connections::allow_subscriptions()?;
     let tag = match model {
         Some(tag) => {
             validate_pull_tag(&tag).map_err(str::to_owned)?;
@@ -707,10 +739,14 @@ async fn run_warm(model: Option<String>) -> Result<i32, String> {
 
 async fn run_off() -> Result<i32, String> {
     client::require_person_context("Local models").map_err(|_| PERSON)?;
+    super::settings::fetch_settings().await?;
     let mut to = BTreeMap::new();
     to.insert(Setting::QuestionHints, false);
     to.insert(Setting::LocalSummaries, false);
-    super::settings::apply_home_set(to, None, Some(LocalChoice::Clear)).await?;
+    let updated = super::settings::apply_home_set(to, None, Some(LocalChoice::Clear)).await?;
+    if updated.local_model.is_some() {
+        return Err(OLD_DAEMON.into());
+    }
     println!(
         "Turned off local question hints and local session summaries, and unset the saved local model."
     );
@@ -850,8 +886,22 @@ fn prompt_model_choice(
     }
 }
 
+fn prompt_summarize_sessions(
+    input: &mut impl BufRead,
+    out: &mut impl Write,
+) -> Result<bool, String> {
+    let _ = writeln!(out, "{}", SummaryReaders::Claude.notice());
+    prompt_yes_no(
+        input,
+        out,
+        "Automatic session summaries are off. Turn on `summarize-sessions` too?",
+        false,
+    )
+}
+
 async fn run_setup(requested_model: Option<String>, yes: bool) -> Result<i32, String> {
     client::require_person_context("Local models").map_err(|_| PERSON)?;
+    vapor_providers::connections::allow_subscriptions()?;
     if !yes && !io::stdin().is_terminal() {
         return Err(
             "Interactive setup requires a terminal. Pass `--yes` with `--model <tag>` to run non-interactively."
@@ -972,11 +1022,12 @@ async fn run_setup(requested_model: Option<String>, yes: bool) -> Result<i32, St
         println!("Using installed model {chosen}.");
     }
 
-    let current = super::settings::fetch_settings().await.map_err(|_| {
-        format!(
-            "Model `{chosen}` is ready in Ollama, but Vapor's daemon is not running. Start it with `vapor daemon start` and run `vapor local use {chosen} --hints --summaries`."
-        )
-    })?;
+    ollama::verify_installed_offline_at_async(ollama::PORT, &chosen, Duration::from_secs(2))
+        .await?;
+
+    let current = super::settings::fetch_settings()
+        .await
+        .map_err(|err| setup_settings_error(&chosen, err))?;
 
     let (enable_hints, enable_local_summaries, enable_cloud_summaries) = if yes {
         (true, true, false)
@@ -999,12 +1050,7 @@ async fn run_setup(requested_model: Option<String>, yes: bool) -> Result<i32, St
             .row(Setting::SummarizeSessions)
             .is_some_and(|row| !row.on);
         let enable_master = if local_summaries && summaries_off {
-            prompt_yes_no(
-                &mut input,
-                &mut out,
-                "Automatic session summaries are off. Turn on `summarize-sessions` too?",
-                false,
-            )?
+            prompt_summarize_sessions(&mut input, &mut out)?
         } else {
             false
         };
@@ -1019,6 +1065,9 @@ async fn run_setup(requested_model: Option<String>, yes: bool) -> Result<i32, St
     }
     let updated =
         super::settings::apply_home_set(to, None, Some(LocalChoice::Use(chosen.clone()))).await?;
+    if updated.local_model.as_deref() != Some(chosen.as_str()) {
+        return Err(OLD_DAEMON.into());
+    }
 
     println!("Saved local model: {chosen}");
     if enable_local_summaries
@@ -1205,5 +1254,189 @@ mod tests {
         assert_eq!(format_ram(32 * gib), "32 GB");
         assert_eq!(format_ram(16 * gib), "16 GB");
         assert_eq!(format_ram(8 * gib), "8 GB");
+    }
+
+    #[test]
+    fn setup_settings_error_preserves_older_daemon_and_permission_errors() {
+        let unreachable = setup_settings_error(
+            "qwen3.5:9b",
+            "Vapor can't reach the daemon. Run `vapor daemon start`.".into(),
+        );
+        assert!(
+            unreachable.contains("daemon is not running"),
+            "{unreachable}"
+        );
+        assert!(
+            unreachable.contains("vapor local use qwen3.5:9b --hints --summaries"),
+            "{unreachable}"
+        );
+
+        let no_token = setup_settings_error(
+            "qwen3.5:9b",
+            "Could not read the daemon's local token at /tmp/tok. Start the daemon with `vapor daemon start`."
+                .into(),
+        );
+        assert!(no_token.contains("daemon is not running"), "{no_token}");
+
+        assert_eq!(
+            setup_settings_error("qwen3.5:9b", OLD_DAEMON.into()),
+            OLD_DAEMON
+        );
+        let person =
+            "Only you can change Vapor's settings from a terminal outside an agent session.";
+        assert_eq!(setup_settings_error("qwen3.5:9b", person.into()), person);
+    }
+
+    #[test]
+    fn summarize_sessions_prompt_shows_claude_notice_before_prompting() {
+        let mut out = Vec::new();
+        assert!(!prompt_summarize_sessions(&mut &b"\n"[..], &mut out).unwrap());
+        let text = String::from_utf8(out).unwrap();
+        let notice_pos = text
+            .find(SummaryReaders::Claude.notice())
+            .expect("missing Claude summary notice");
+        let prompt_pos = text
+            .find("Automatic session summaries are off.")
+            .expect("missing prompt");
+        assert!(notice_pos < prompt_pos, "{text}");
+
+        let mut out = Vec::new();
+        assert!(prompt_summarize_sessions(&mut &b"y\n"[..], &mut out).unwrap());
+    }
+
+    fn test_of<T>(_: &T) -> &'static str {
+        let closure = std::any::type_name::<T>();
+        let (_, test) = closure.split_once("::").unwrap();
+        test.strip_suffix("::{{closure}}").unwrap()
+    }
+
+    fn with_mock_daemon<F: Future<Output = ()>>(
+        handler: impl Fn(crate::onboarding::stand_in::Asked) + Send + Sync + 'static,
+        body: impl FnOnce() -> F,
+    ) -> bool {
+        const CHILD_ENV: &str = "VAPOR_LOCAL_MOCK_DAEMON_CHILD";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            runtime.block_on(body());
+            return false;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let addr = crate::onboarding::stand_in::serve(handler);
+        let ended = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test_of(&body), "--nocapture"])
+            .env_clear()
+            .env("HOME", dir.path())
+            .env("VAPOR_DAEMON_URL", format!("http://{addr}"))
+            .env("VAPOR_AUTH_TOKEN", "fixture")
+            .env(CHILD_ENV, "1")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&ended.stdout);
+        let failed = String::from_utf8_lossy(&ended.stderr);
+        assert!(
+            ended.status.success() && said.contains("1 passed"),
+            "{said}\n{failed}"
+        );
+        true
+    }
+
+    #[test]
+    fn older_daemon_426_returns_restart_error_without_mutating_settings() {
+        use std::sync::{Arc, Mutex};
+        use vapor_proto::home as wire;
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&seen);
+        let in_parent = with_mock_daemon(
+            move |asked| {
+                captured.lock().unwrap().push(asked.what.clone());
+                if asked.what.starts_with("GET ") {
+                    asked.answer(426, "");
+                } else {
+                    asked.answer(200, &serde_json::to_string(&wire::HomeReply::Done).unwrap());
+                }
+            },
+            || async {
+                let unused = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let ollama_port = unused.local_addr().unwrap().port();
+                drop(unused);
+
+                let use_err = run_use_at(ollama_port, "qwen3.5:9b", true, true)
+                    .await
+                    .unwrap_err();
+                assert_eq!(use_err, OLD_DAEMON);
+
+                let off_err = run_off().await.unwrap_err();
+                assert_eq!(off_err, OLD_DAEMON);
+
+                let fetch_err = super::super::settings::fetch_settings().await.unwrap_err();
+                assert_eq!(setup_settings_error("qwen3.5:9b", fetch_err), OLD_DAEMON);
+            },
+        );
+        if in_parent {
+            let requests = seen.lock().unwrap();
+            let act_post = format!("POST {}", wire::ACT);
+            assert_eq!(requests.len(), 3, "{requests:?}");
+            assert!(
+                requests.iter().all(|req| req.starts_with("GET ")),
+                "expected no mutation requests on 426, saw {requests:?}"
+            );
+            assert!(
+                !requests.contains(&act_post),
+                "426 must not {act_post}, saw {requests:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn older_daemon_ignoring_local_model_returns_restart_error() {
+        use vapor_proto::home::{self as wire, Home, HomeEvent, HomeReply};
+        use vapor_proto::settings::Row;
+
+        let mut home = Home::empty();
+        home.settings.rows.push(Row {
+            setting: Setting::QuestionHints,
+            on: false,
+            fixed: None,
+            note: None,
+        });
+        home.settings.local_model = Some("other:7b".into());
+        let feed = format!(
+            "{}\n",
+            serde_json::to_string(&HomeEvent::All(Box::new(home))).unwrap()
+        );
+        with_mock_daemon(
+            move |asked| {
+                if asked.what == format!("POST {}", wire::ACT) {
+                    asked.answer(200, &serde_json::to_string(&HomeReply::Done).unwrap());
+                } else {
+                    asked.answer(200, &feed);
+                }
+            },
+            || async {
+                let digest = "a".repeat(64);
+                let tags = json!({
+                    "models": [
+                        {"name": "qwen3.5:9b", "digest": digest, "size": 6_550_825_550_u64}
+                    ]
+                })
+                .to_string();
+                let ollama = crate::onboarding::stand_in::serve(move |asked| {
+                    if asked.what == "GET /api/tags" {
+                        asked.answer(200, &tags);
+                    } else {
+                        asked.answer(404, "{}");
+                    }
+                });
+
+                let use_err = run_use_at(ollama.port(), "qwen3.5:9b", true, false)
+                    .await
+                    .unwrap_err();
+                assert_eq!(use_err, OLD_DAEMON);
+
+                let off_err = run_off().await.unwrap_err();
+                assert_eq!(off_err, OLD_DAEMON);
+            },
+        );
     }
 }

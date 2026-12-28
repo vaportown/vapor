@@ -603,3 +603,96 @@ async fn thirty_b_glimmer_needs_choice_or_vram_residency_and_uses_escaped_genera
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn unchosen_resident_large_model_caps_context_to_avoid_reload() {
+    let ps = Arc::new(Mutex::new(json!({"models":[]})));
+    let gen_calls = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let app = Router::new()
+        .route(
+            "/api/tags",
+            get(|| async { Json(json!({"models":[glimmer_weights()]})) }),
+        )
+        .route(
+            "/api/ps",
+            get({
+                let ps = ps.clone();
+                move || async move { Json(ps.lock().unwrap().clone()) }
+            }),
+        )
+        .route("/api/show", post(|| async { Json(glimmer_show()) }))
+        .route(
+            "/api/generate",
+            post({
+                let gen_calls = gen_calls.clone();
+                move |Json(body): Json<Value>| async move {
+                    gen_calls.lock().unwrap().push(body);
+                    Json(glimmer_reply())
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let exercise = async {
+        let medium = "x".repeat(8000);
+        let fit_16k = Input {
+            response: &medium,
+            ..input()
+        };
+        let huge = "x".repeat(18000);
+        let need_32k = Input {
+            response: &huge,
+            ..input()
+        };
+
+        // An unchosen resident 30B model loaded with under 16,384 context is rejected.
+        let mut small_ctx = glimmer_weights();
+        small_ctx["size_vram"] = json!(18_000_000_000_u64);
+        small_ctx["context_length"] = json!(8192);
+        *ps.lock().unwrap() = json!({"models":[small_ctx]});
+        assert!(probe_at(port, None, &input(), None).await.is_none());
+
+        // An unchosen resident 30B model loaded at 16,384 caps num_ctx at 16,384 and rejects 32K prompts.
+        let mut resident_16k = glimmer_weights();
+        resident_16k["size_vram"] = json!(18_000_000_000_u64);
+        resident_16k["context_length"] = json!(16_384);
+        *ps.lock().unwrap() = json!({"models":[resident_16k]});
+        assert!(probe_at(port, None, &need_32k, None).await.is_none());
+
+        let (capped, _) = probe_at(port, None, &fit_16k, None)
+            .await
+            .expect("16K prompt should fit resident 16K context");
+        assert_eq!(capped.id, "muse-glimmer-1.5:30b");
+        assert_eq!(capped.device.context, 16_384);
+        assert!(prepare_at(port, None, &capped, 1, &need_32k).await.is_err());
+
+        let attempt = run_at(port, None, &capped, 1, &fit_16k).await.unwrap();
+        assert!(attempt.digest.is_some());
+        assert_eq!(gen_calls.lock().unwrap()[0]["options"]["num_ctx"], 16_384);
+
+        // The person's explicitly chosen preferred 30B model still uses up to CONTEXT.
+        let (chosen, _) = probe_at(port, Some("muse-glimmer-1.5:30b"), &need_32k, None)
+            .await
+            .expect("preferred 30B model should allow 32K prompt");
+        assert_eq!(
+            chosen.device.context,
+            vapor_providers::opencode::routing::CONTEXT
+        );
+        let chosen_attempt = run_at(port, Some("muse-glimmer-1.5:30b"), &chosen, 1, &need_32k)
+            .await
+            .unwrap();
+        assert!(chosen_attempt.digest.is_some());
+        assert_eq!(gen_calls.lock().unwrap()[1]["options"]["num_ctx"], 32_768);
+    };
+    let server = async move { axum::serve(listener, app).await.unwrap() };
+    timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            () = exercise => {},
+            () = server => panic!("the loopback fixture stopped"),
+        }
+    })
+    .await
+    .unwrap();
+}

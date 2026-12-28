@@ -359,7 +359,8 @@ impl List {
             // The first run asks for a yes to the sentence, so nothing takes its place there.
             // A reply can beat the feed. The old readers no longer describe the switch then.
             let note = row.note.as_deref().filter(|_| {
-                settings.confirmed
+                !idle
+                    && settings.confirmed
                     && (setting != Setting::SummarizeSessions
                         || row.on && !chosen.to.contains_key(&setting))
             });

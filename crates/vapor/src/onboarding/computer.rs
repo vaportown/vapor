@@ -383,9 +383,10 @@ impl Computer for ThisComputer {
     fn pull_ollama(
         &self,
         model: &str,
+        cancel: &std::sync::atomic::AtomicBool,
         on_progress: &mut dyn FnMut(PullProgress) -> bool,
     ) -> Result<(), String> {
-        super::ollama::pull_model_at(&self.home, super::ollama::PORT, model, on_progress)
+        super::ollama::pull_model_at(&self.home, super::ollama::PORT, model, cancel, on_progress)
     }
 
     fn warm_ollama(&self, model: &str) -> Result<(), String> {
