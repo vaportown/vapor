@@ -467,15 +467,16 @@ impl Profile {
         token: &str,
         automation: Automation,
     ) -> Command {
-        let (provider, base, context, output) = match target {
+        let provider = target.provider();
+        let (base, context, output) = match target {
             Target::Cloud(cloud) => {
                 let (context, output) = cloud
                     .catalog
                     .get(&cloud.model)
                     .map_or((CONTEXT, OUTPUT), |o| (o.context, o.max_output));
-                ("openrouter", "api/v1", context, output)
+                ("api/v1", context, output)
             }
-            Target::Local(device) => ("ollama", "v1", device.context, OUTPUT),
+            Target::Local(device) => ("v1", device.context, OUTPUT),
         };
         // A replacement authorization gets fresh conversations and caches.
         // Switching models on the same connection preserves the profile.

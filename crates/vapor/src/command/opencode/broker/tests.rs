@@ -1579,11 +1579,19 @@ async fn standalone_openrouter() {
         Ok(())
     };
     timeout(Duration::from_secs(120), async {
+        // As in task::by_hand, the conversation exists before the person types.
+        // Without an ID this would exercise --standalone and skip server readiness.
+        let conversation = super::super::Conversation {
+            id: "ses_abcdefghijklmnopqrstuvwxyz".into(),
+            resumed: false,
+            mission: false,
+            prompt: None,
+        };
         let running = super::super::connected(
             &root,
             &account,
             login,
-            None,
+            Some(conversation),
             SessionPolicy::default(),
             true,
             false,

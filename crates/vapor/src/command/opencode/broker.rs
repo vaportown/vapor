@@ -67,6 +67,13 @@ pub(super) enum Target {
 }
 
 impl Target {
+    pub(super) fn provider(&self) -> &'static str {
+        match self {
+            Self::Cloud(_) => "openrouter",
+            Self::Local(_) => "ollama",
+        }
+    }
+
     pub(super) fn model(&self) -> &str {
         match self {
             Self::Cloud(cloud) => &cloud.model,
@@ -673,16 +680,15 @@ pub(super) async fn start(
     let token = URL_SAFE_NO_PAD.encode(login::random::<32>()?);
     let (forms, cmd) = if let Some(conversation) = &profile.conversation {
         let make = || profile.configured(&target, address, &token, policy.automation);
-        let server = forms::Server::start(make(), &conversation.id).await?;
-        if conversation.resumed {
-            let provider = match target {
-                Target::Cloud(_) => "openrouter",
-                Target::Local(_) => "ollama",
-            };
-            server.endpoint().resume(provider, target.model()).await?;
-        }
+        let mut server = forms::Server::start(make(), &conversation.id).await?;
         let mut tui = make();
-        server.connect(&mut tui);
+        server.connect(&mut tui, &target).await?;
+        if conversation.resumed {
+            server
+                .endpoint()
+                .resume(target.provider(), target.model())
+                .await?;
+        }
         profile.add_tui_args(&mut tui, policy.automation);
         (Some(server), tui)
     } else {

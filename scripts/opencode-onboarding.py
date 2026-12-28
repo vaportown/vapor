@@ -81,6 +81,8 @@ def interact(command, env, home, width, steps, status, *, restore=False, read_af
                 os.write(main, b"\x1b[?1;2c")
             frame = (frame + block)[-131072:]
             visible = re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", frame).lower()
+            if steps and steps[0][0] == b"fixture-result":
+                require(b"model unavailable" not in visible, "OpenCode started with an unavailable model")
             if steps and steps[0][0] == b"ollama ps":
                 require(b"private fixture detail" not in visible, "Displayed a raw Ollama error")
                 require(b"ollama did not complete" not in visible, "Missing context recovery")
@@ -375,7 +377,9 @@ def replay(vapor, opencode, home, unit):
                 (b"openrouter choice", b"m\r"), (b"number or search", b"1\r"),
                 (b"charges can exceed", b""), (b"providers can also bill", b""),
                 (b"start in this folder", b"y\r"),
-                (b"openrouter", b"show folder"), (b"folder", b"\r"),
+                # The provider name appears during startup. Wait for the client prompt.
+                (b"starting opencode with openrouter/", b""),
+                (b"build", b"show folder"), (b"folder", b"\r"),
                 (b"fixture-result", b"\x03\x03"),
             ], 0)
             receipt = json.loads((root / "allowance.json").read_bytes())
@@ -409,7 +413,8 @@ def replay(vapor, opencode, home, unit):
                 play([(b"choose a source", b"l\r"), (b"ollama \xc2\xb7 fixture/one", b""),
                       (b"start in this folder", b"\r")], width=width)
                 play([(b"choose a source", b"l\r"), (b"ollama \xc2\xb7 fixture/one", b""),
-                      (b"start in this folder", b"y\r"), (b"ollama", b"show folder"),
+                      (b"start in this folder", b"y\r"), (b"starting opencode with ollama/", b""),
+                      (b"build", b"show folder"),
                       (b"folder", b"\r"), (b"pwd", None)], "--no-auto-approve", width=width)
             require(local.models == ["fixture/one", "fixture/one"], "Local model did not stay pinned")
             require(local.paths.count("/api/show") >= 4, "Missing local metadata recheck")
@@ -437,7 +442,8 @@ def replay(vapor, opencode, home, unit):
                 local.finish = finish
                 local.models.clear()
                 play([(b"read-only tools", b""), (b"start in this folder", b"y\r"),
-                      (b"ollama", b"show folder"), (b"folder", b"\r"),
+                      (b"starting opencode with ollama/", b""),
+                      (b"build", b"show folder"), (b"folder", b"\r"),
                       (message, b"\x03\x03")], "--no-auto-continue", "--local", "fixture/one", width=120)
                 require(local.models == ["fixture/one"], "Unexpected continuation")
             require(path.read_bytes() == snapshot, "Local sessions changed an OpenRouter hold")

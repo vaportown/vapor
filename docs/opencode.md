@@ -14,11 +14,11 @@ After setup, run `vapor` and press Tab at the prompt to see the OpenCode row. Ch
 
 In **Search OpenRouter**, type part of a model name or ID. Use ↑ and ↓ to move through the results. Press `*` to include models outside the default price and ranking filters. Press Enter to choose a model and return to your draft, or Esc to go back to the list. Your draft stays unsent.
 
-Press Enter at the work prompt to send it. Open the session's pane to review the model, price ceiling, and folder before confirming the start.
+Press Enter at the work prompt to send it. Open the session’s pane to review the model, price ceiling, and folder before confirming the start. Vapor waits for OpenCode to load that provider and model before handing over your prompt. If the model fails to load, Vapor stops and tells you it sent nothing.
 
 Open the session in Vapor to read **Latest** and **History**. Vapor reads the saved requests and completed answers from the active OpenCode profile on this computer. The preview shortens the latest answer locally. An interrupted or failed turn shows its status and leaves the previous answer labeled separately. Opening the session sends nothing to a model.
 
-To return to an OpenCode conversation, open the row under the sessions on the Vapor screen that counts the closed ones. Select the session and press Enter. Vapor uses OpenCode’s saved session ID to continue without sending the original request again. If the conversation used DeepSeek Flash, choose another model from the same source to continue. If an older session has no saved ID, review the request and choice in the prompt. Press Enter again only if you want to start it over.
+To return to an OpenCode conversation, open the row under the sessions on the Vapor screen that counts the closed ones. Select the session and press Enter. Vapor uses OpenCode’s saved session ID to continue without sending the original request again. If your personal session used DeepSeek Flash, choose another model from the same source to continue. For a mission worker assigned to DeepSeek Flash, update the mission’s model list and start a new worker. Vapor leaves queued replies unsent. If an older session has no saved ID, review the request and choice in the prompt. Press Enter again only if you want to start it over.
 
 ## Use a local model
 
@@ -61,7 +61,7 @@ Use `vapor opencode --model ID` (add `--no-zdr` for models without a ZDR host) w
 
 At **Start in this folder?**, type `y` to use one model. When other suggested models fit the available balance, allowance, and session settings, type `m` to review their rates and holds. Confirm the list to switch between those models with `/models` in OpenCode. Press Enter without confirming to cancel the start.
 
-Each request uses the selected model’s limits and hold. If its price rises or its approved route disappears, start OpenCode again to review the choices. Reopening a session asks you to confirm the start again.
+Each request uses the selected model’s limits and hold. If its price rises or its approved route disappears, start OpenCode again to review the choices. When you reopen the session, Vapor asks you to confirm the last model used for an accepted request. A switch in `/models` takes effect for future starts once you send a request and the provider accepts it.
 
 ## Disconnect OpenRouter or revoke a key
 

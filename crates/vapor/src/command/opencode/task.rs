@@ -409,7 +409,21 @@ fn action(home: &Path, task: &TaskRecord) -> Result<Action, String> {
     let saved = saved_options(task)
         .and_then(|options| options["model"].as_str())
         .map(str::to_owned);
-    // A Flash conversation keeps its native ID, but waits in the OpenRouter picker.
+    // [missions.any-client] Reopening a worker can carry a queued follow-up
+    // straight to the client. The personal picker cannot authorize that work.
+    let release = started
+        .as_ref()
+        .and_then(|choice| choice.release.as_deref());
+    if vapor_proto::missions::mission_of(task).is_some()
+        && (family == Some(Family::DeepSeek)
+            || saved
+                .as_deref()
+                .is_some_and(vapor_core::choice::deepseek_flash)
+            || release.is_some_and(vapor_core::choice::deepseek_flash))
+    {
+        return Err("DeepSeek Flash is unavailable. Choose another model for this mission and start a new worker.".into());
+    }
+    // A personal Flash conversation keeps its native ID and waits for the person to choose.
     let resume = task.facets.contains_key(vapor_proto::RESUME_FACET);
     let cloud = |model: Option<String>| {
         let retired = model
@@ -738,6 +752,52 @@ mod tests {
         task.facets
             .insert(vapor_proto::RESUME_FACET.into(), json!({"id":""}));
         assert!(conversation(&task).is_err());
+    }
+
+    // [missions.any-client] [sessions.reopen] A queued worker reply is an
+    // instruction for the assigned model, even after that model retires.
+    #[test]
+    fn a_retired_mission_worker_cannot_send_a_follow_up_to_a_replacement() {
+        let home = tempfile::tempdir().unwrap();
+        let flash = "deepseek/deepseek-v4.1-flash-1214";
+        let mut task: TaskRecord = serde_json::from_value(json!({
+            "id":"one","prompt":"Fix the test","title":"","provider":"claude",
+            "cwd":"/","project":"/","rex_session":"","state":"launching",
+            "headline":"","created_at_secs":1,"updated_at_secs":1,
+            "account_id":"opencode",
+            "facets":{
+                vapor_proto::missions::FACET:{"mission_id":"test","role":"worker"},
+                vapor_proto::RESUME_FACET:{"id":"ses_12345678901234567890123456","prompt":"Run it again"}
+            }
+        })).unwrap();
+        let next = conversation(&task).unwrap();
+        assert!(next.mission && next.resumed);
+        assert_eq!(next.prompt.as_deref(), Some("Run it again"));
+        for (family, release, pin) in [
+            ("deepseek", None, Some(flash)),
+            ("deepseek", None, None),
+            ("openrouter", Some(flash), None),
+            ("openrouter", None, Some(flash)),
+            ("local", None, Some("deepseek-v4-flash:latest")),
+        ] {
+            task.facets.insert(
+                Started::FACET.into(),
+                json!({"family":family,"release":release}),
+            );
+            task.facets.get_mut(vapor_proto::RESUME_FACET).unwrap()["options"] =
+                json!({"model":pin});
+            assert!(
+                action(home.path(), &task).is_err(),
+                "{family} {release:?} {pin:?}"
+            );
+        }
+        task.facets
+            .insert(Started::FACET.into(), json!({"family":"kimi"}));
+        task.facets.get_mut(vapor_proto::RESUME_FACET).unwrap()["options"] =
+            json!({"model":"moonshotai/kimi-k3"});
+        assert!(
+            matches!(action(home.path(),&task),Ok(Action::Start {model: Some(id), ..}) if id == "moonshotai/kimi-k3")
+        );
     }
 
     // [sessions.reopen] [prompt.choice]
