@@ -3,7 +3,7 @@
 
 //! What Vapor's one screen shows, and what a person can ask it to do.
 //!
-//! `GET /v1/home/feed?format=11` answers with one JSON object per line: [`HomeEvent::All`]
+//! `GET /v1/home/feed?format=12` answers with one JSON object per line: [`HomeEvent::All`]
 //! first, then a [`HomeEvent::Change`] whenever something changes. A quiet feed sends
 //! nothing. `POST /v1/home/act` takes one [`HomeRequest`] and answers with a [`HomeReply`].
 //! Only the person's own token may use either route. A session never can.
@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 
 /// Raise this for an incompatible feed and in each release that changes the screen.
 /// Older screens rely on a 426 response to start the installed program.
-pub const FORMAT: u32 = 11;
+pub const FORMAT: u32 = 12;
 
 /// [queue.first] Minimum age of a request and of the last local input.
 pub const IDLE_MS: u64 = 6_000;
@@ -437,9 +437,62 @@ pub struct ProjectMatch {
     pub identity: String,
 }
 
+/// The person's saved subscription choices, independent of the current offer.
+/// [prompt.default] A diagnostic never contains text from the configuration.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Personal {
+    pub home: Option<Client>,
+    pub models: Vec<Family>,
+    pub efforts: Vec<(Family, Effort)>,
+    pub ultra: Vec<Family>,
+    pub quality: Option<Quality>,
+    pub revision: String,
+    pub problems: BTreeMap<Client, String>,
+    pub error: Option<String>,
+}
+
+impl Personal {
+    fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DefaultEdit {
+    Home {
+        client: Option<Client>,
+    },
+    /// None for automatic. Omitted effort preserves an explicit per-model level.
+    Model {
+        client: Client,
+        model: Option<Family>,
+        effort: Option<Effort>,
+        ultra: bool,
+        previous: Option<crate::connection::ConnectionDefault>,
+    },
+    Connection {
+        selection: Selection,
+        previous: Option<crate::connection::ConnectionDefault>,
+        folder: Option<String>,
+    },
+    ForgetConnection {
+        client: Client,
+        previous: crate::connection::ConnectionDefault,
+    },
+    ResetEffort {
+        family: Family,
+    },
+    Effort {
+        quality: Quality,
+    },
+}
+
 /// What the board opens with. The person changes these with "Make default".
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Choices {
+    #[serde(default, skip_serializing_if = "Personal::is_empty")]
+    pub personal: Personal,
     /// Only the part of each local connection that the person needs to choose a session.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub connections: Vec<Selection>,
@@ -1565,6 +1618,7 @@ impl Home {
             },
             models: Vec::new(),
             choices: Choices {
+                personal: Personal::default(),
                 connections: Vec::new(),
                 connection_projects: BTreeMap::new(),
                 connections_invalid: false,
@@ -1883,6 +1937,10 @@ pub enum HomeRequest {
     },
     SetDefault {
         choice: Choice,
+    },
+    ChangeDefault {
+        revision: String,
+        edit: DefaultEdit,
     },
     Mission {
         id: String,

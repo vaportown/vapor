@@ -18,7 +18,7 @@ use vapor_proto::connection::{Bound, Connection, Policy, Selection};
 mod policy;
 #[cfg(test)]
 use policy::change_default;
-pub use policy::{Decision, allow_subscriptions, forget_default, set_default};
+pub use policy::{Decision, allow_subscriptions, forget_default, review_default, set_default};
 use policy::{DefaultNames, Remembered, present};
 #[cfg(test)]
 mod policy_tests;
@@ -538,7 +538,7 @@ fn lock_config(file: &Path) -> Result<fs::File, String> {
     private_file::lock(&file.with_extension("lock")).map_err(|_| WRITE.into())
 }
 
-fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let temporary = path.with_extension(format!("{:016x}.new", rand::random::<u64>()));
     let mut file = private_file::open(&temporary, Create::New)?;
     file.write_all(bytes)

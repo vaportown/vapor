@@ -320,7 +320,9 @@ fn a_tap_does_what_enter_does_wherever_the_highlight_goes() {
         paths.extend([further(Code::Down), further(Code::Right)]);
         by_key.input(Input::Key(Key::plain(Code::Enter)), ms);
         let (asked, key) = (by_key.effects(), shown(&mut by_key));
-        if asked.is_empty() && key != before {
+        // Review setup opens a form. Compare tap and Enter at each row,
+        // without enumerating the power set of its independent switches.
+        if asked.is_empty() && key != before && which != Which::Setup {
             paths.push_back(further(Code::Enter));
         }
         let Some(at) = before.0.filter(|_| !asked.is_empty() || key != before) else {
@@ -908,7 +910,7 @@ fn a_terminal_of_24_rows_shows_the_whole_list() {
     for cols in [54, 80, 156] {
         let mut screen = opened(sample::defaults(), true, cols, 24);
         let shown = text(&mut screen);
-        for words in ["Model quality", "Money,", "cents a day.", "Keep these"] {
+        for words in ["Default effort", "Money,", "cents a day.", "Keep these"] {
             assert!(shown.contains(words), "{words} at {cols}\n{shown}");
         }
         keeps(&press(&mut screen, Code::Enter, 1_000));
@@ -975,7 +977,7 @@ fn a_small_pane_shows_the_list_from_the_top_and_the_first_enter_shows_the_button
         for cols in [cols, cols + 7, cols] {
             screen.resize(cols, rows);
             let first = text(&mut screen);
-            assert!(first.contains("Model quality") && !first.contains("Keep these"));
+            assert!(first.contains("Default effort") && !first.contains("Keep these"));
             let foot = first.lines().last().unwrap();
             assert!(foot.contains("review") && !foot.contains("keep"), "{first}");
         }
@@ -4325,11 +4327,17 @@ fn remembering_a_connection_stays_in_view_when_the_list_scrolls_and_waits_for_a_
             !screen
                 .effects()
                 .iter()
-                .any(|e| matches!(e, Effect::Ask(_, HomeRequest::SetDefault { .. })))
+                .any(|e| matches!(e, Effect::Ask(_, HomeRequest::ChangeDefault { .. })))
         );
         screen.input(Input::Key(save), 4_500);
-        let actions = screen.effects();
-        assert!(actions.iter().any(|e| matches!(e, Effect::Ask(_, HomeRequest::SetDefault { choice }) if choice.connection_id() == Some("search") && choice.folder.as_deref() == Some("/src/api"))), "{cols} {actions:?}");
+        let confirmation = text(&mut screen);
+        assert!(
+            confirmation.contains("Research") && confirmation.contains("Cancel"),
+            "{cols} {confirmation}"
+        );
+        screen.shown(4_600);
+        let actions = press(&mut screen, Code::Enter, 5_100);
+        assert!(actions.iter().any(|e| matches!(e, Effect::Ask(_, HomeRequest::ChangeDefault{edit:vapor_proto::home::DefaultEdit::Connection{selection,folder,..},..}) if selection.id=="search" && folder.as_deref()==Some("/src/api"))), "{cols} {actions:?}");
         assert!(
             !actions
                 .iter()
@@ -4482,6 +4490,16 @@ fn local_models_opens_from_settings_selects_model_and_preserves_prompt_draft() {
         assert!(press(&mut screen, Code::Esc, 5_000).is_empty());
         assert_eq!(screen.focus, Which::Prompt);
         assert!(!screen.starting());
+        assert_eq!(draft(&screen), "Keep my draft");
+
+        // The Local models tap is independent of the neighboring Review setup action.
+        assert!(press(&mut screen, Code::F4, 6_000).is_empty());
+        screen.shown(6_000);
+        let local = tap_words(screen.frame(), "Local models").expect("Local models in Settings");
+        screen.input(local, 7_000);
+        assert_eq!(screen.focus, Which::Setup);
+        let shown = text(&mut screen);
+        assert!(shown.contains("LOCAL MODELS"), "{cols}\n{shown}");
         assert_eq!(draft(&screen), "Keep my draft");
     }
 }
@@ -4661,4 +4679,112 @@ fn local_models_mid_pull_esc_preserves_draft_and_defaults_auto_enter_when_enable
         "{}",
         text(&mut defaults_screen)
     );
+}
+
+// [settings.now] [prompt.default] [screen.tap] [screen.widths]
+#[test]
+fn new_sessions_changes_one_client_and_cancel_keeps_the_prompt() {
+    use vapor_proto::home::{Client, DefaultEdit, Family};
+
+    for cols in [40, 60, 80, 120] {
+        let mut home = sample::quiet();
+        home.choices.personal.revision = "seen".into();
+        home.choices.connections = sample::connections().choices.connections;
+        let mut screen = opened(home, true, cols, 32);
+        screen.input(Input::Paste("keep this draft".into()), 1_000);
+        screen.frame();
+        screen.shown(1_000);
+        assert!(press(&mut screen, Code::F4, 2_000).is_empty());
+        let shown = text(&mut screen);
+        assert!(shown.contains("New sessions"), "{cols}\n{shown}");
+        assert!(press(&mut screen, Code::Char('n'), 3_000).is_empty());
+        let shown = text(&mut screen);
+        for label in [
+            "Home starts with",
+            "Claude Code",
+            "Codex",
+            "Antigravity",
+            "Default effort",
+        ] {
+            assert!(shown.contains(label), "{cols} missing {label}\n{shown}");
+        }
+        let click = |screen: &mut Screen, words: &str, ms: u64| {
+            screen.frame();
+            screen.shown(ms - 500);
+            let Some(input) = tap_words(screen.frame(), words) else {
+                panic!("{cols} missing {words}\n{}", text(screen));
+            };
+            screen.input(input, ms);
+            screen.frame();
+            screen.effects()
+        };
+        assert!(click(&mut screen, "Codex", 4_000).is_empty());
+        let shown = text(&mut screen);
+        for label in [
+            "Subscription",
+            "Automatic",
+            "Sol",
+            "payments",
+            "Payments",
+            "code-eu",
+        ] {
+            assert!(shown.contains(label), "{cols} missing {label}\n{shown}");
+        }
+        assert!(click(&mut screen, "payments", 5_000).is_empty());
+        let shown = text(&mut screen);
+        assert!(
+            shown.contains("Cancel") && shown.contains("Payments"),
+            "{cols}\n{shown}"
+        );
+        assert!(click(&mut screen, "Cancel", 6_000).is_empty());
+        assert_eq!(draft(&screen), "keep this draft");
+        let effects = click(&mut screen, "Sol", 7_000);
+        assert!(
+            matches!(&effects[..], [Effect::Ask(_, HomeRequest::ChangeDefault {
+            revision, edit:DefaultEdit::Model {client:Client::Codex,model:Some(Family::Sol),effort:None,ultra:false,previous:None},
+        })] if revision=="seen"),
+            "{cols}\n{effects:?}"
+        );
+        assert_eq!(draft(&screen), "keep this draft");
+    }
+}
+
+// [prompt.default] [screen.widths] [screen.guard]
+#[test]
+fn a_clipped_confirmation_waits_until_the_model_and_payer_are_visible() {
+    let mut home = sample::connections();
+    home.choices.connections[0].model = "large-model-name-".repeat(7);
+    home.choices.connections[0].payer = "Accounting operations and infrastructure budget".into();
+    let mut screen = opened(home, false, 40, 12);
+    screen.input(Input::Paste("keep this draft".into()), 1_000);
+    press(&mut screen, Code::Tab, 1_500);
+    press(&mut screen, Code::Down, 2_000);
+    screen.shown(2_100);
+    let save = Key {
+        ctrl: true,
+        ..Key::plain(Code::Char('s'))
+    };
+    screen.input(Input::Key(save), 3_000);
+    let shown = text(&mut screen);
+    assert!(
+        shown.contains("Enlarge") && !shown.contains("↵ save"),
+        "{shown}"
+    );
+    assert!(press(&mut screen, Code::Enter, 4_000).is_empty());
+    screen.resize(80, 30);
+    let shown = text(&mut screen);
+    assert!(
+        shown.contains("Accounting") && shown.contains("Cancel"),
+        "{shown}"
+    );
+    screen.shown(4_500);
+    let effects = press(&mut screen, Code::Enter, 5_000);
+    assert!(
+        matches!(
+            effects.as_slice(),
+            [Effect::Ask(_, HomeRequest::ChangeDefault { .. })]
+        ),
+        "{effects:?}"
+    );
+    assert_eq!(draft(&screen), "keep this draft");
 }

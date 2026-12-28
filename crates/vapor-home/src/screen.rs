@@ -1192,6 +1192,10 @@ impl Screen {
                     right: crate::settings::enter("review choices", "review", &self.cx(which)),
                 }
             }
+            None if self.clipped_default(which) => Foot {
+                left: vec![Token::new(Tone::Dim, "Esc cancel").tap(crate::defaults::CANCEL)],
+                right: vec![Token::new(Tone::Caution, "Enlarge to review")],
+            },
             None => self.parts[which as usize].foot(&self.home, &self.cx(which)),
         };
         if left.is_empty() || right.is_empty() {
@@ -2184,6 +2188,26 @@ impl Screen {
         self.keep_focus();
     }
 
+    /// The prompt's fixed rows can lose the end of a long payer label.
+    /// In Settings, a scroll can instead hide the beginning of the offer.
+    fn clipped_default(&self, which: Which) -> bool {
+        let mut review = self
+            .frame
+            .rows
+            .iter()
+            .filter(|row| row.which == which && row.key.starts_with(crate::defaults::REVIEW));
+        review.next().is_some_and(|first| {
+            first.cut.missing
+                || !review.any(|row| {
+                    row.spots.iter().any(|spot| {
+                        spot.tap
+                            .as_ref()
+                            .is_some_and(|tap| tap.0 == crate::defaults::ACCEPT)
+                    })
+                })
+        })
+    }
+
     fn connection_steady(&self, arrived: u64) -> bool {
         self.frame.target().is_none_or(|at| {
             let row = &self.frame.rows[at];
@@ -2196,7 +2220,8 @@ impl Screen {
     /// The item with the highlight is in view and hasn't come or changed by itself a moment
     /// ago. The wheel may have left a part of it behind an edge.
     fn can_enter(&self, scrolled: bool, arrived: u64) -> bool {
-        if self.unread.is_some_and(|since| !since.held(arrived)) {
+        if self.clipped_default(self.focus) || self.unread.is_some_and(|since| !since.held(arrived))
+        {
             return false;
         }
         if self.focus == Which::Prompt {
@@ -2362,6 +2387,9 @@ impl Screen {
             }
             return;
         };
+        if hit.tap.0 == crate::defaults::ACCEPT && self.clipped_default(hit.which) {
+            return;
+        }
         // Starting and saving follow the same rule as their keys. A double tap
         // on "choose" must not send the draft when "start" takes its place.
         if hit.which == Which::Prompt

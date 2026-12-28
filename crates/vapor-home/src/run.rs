@@ -2411,7 +2411,7 @@ mod tests {
             events.extend(last.iter().copied().map(keys));
             play(events, 20_000).shown
         };
-        let said = "Claude Opus max Ultra is the default.";
+        let said = "Opus saved for Claude Code.";
         let shown = day(&[(12_000, "a")]);
         assert!(shown.contains(said), "{shown}");
         let shown = day(&[(12_000, "a"), (13_100, "b")]);

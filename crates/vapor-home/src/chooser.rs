@@ -42,7 +42,7 @@ enum At {
 }
 
 /// The client's models, the strongest first.
-fn best_first(row: &ModelRow) -> Vec<&Model> {
+pub(crate) fn best_first(row: &ModelRow) -> Vec<&Model> {
     let strongest = strength::models(row.client);
     // Only the short list of preferred families has an order of its own.
     let mut models = Vec::with_capacity(row.models.len());
@@ -86,10 +86,15 @@ impl Chooser {
     pub(crate) fn open(pick: &Pick, home: &Home) -> Self {
         let choice = pick.choice(home);
         let first = if picker::connections_only(&choice, home) {
-            picker::connections(&choice, home)
-                .filter(|c| picker::default_label(home, c).is_some())
+            let client = home.choices.personal.home;
+            let primary = |c: &Selection| client == Some(Client::for_connection(c));
+            let preferred = |c: &Selection| picker::default_label(home, c).is_some();
+            let mut first: Vec<_> = picker::connections(&choice, home)
+                .filter(|c| primary(c) || preferred(c))
                 .cloned()
-                .collect()
+                .collect();
+            first.sort_by_key(|c| (!primary(c), !preferred(c)));
+            first
         } else {
             Vec::new()
         };
@@ -152,7 +157,7 @@ impl Chooser {
         match (self.at, code) {
             (At::Model, Code::Up | Code::Down) => {
                 let lines = if picker::connections_only(&choice, home)
-                    || (!pick.unselected()
+                    || (!pick.unselected(home)
                         && !home.choices.connections.is_empty()
                         && picker::needs_connection(&choice, home))
                 {
@@ -334,7 +339,7 @@ impl Chooser {
             lines.extend(note(picker::switching(home), cx));
         }
         lines.extend(self.models(pick, &choice, home, cx));
-        if !pick.unselected() && !matches!(choice.target, Target::Connection(_)) {
+        if !pick.unselected(home) && !matches!(choice.target, Target::Connection(_)) {
             lines.extend(self.levels(&choice, home, cx));
         }
         lines.extend(recent_row(home, cx));
@@ -358,8 +363,10 @@ impl Chooser {
     fn models(&self, pick: &Pick, choice: &Choice, home: &Home, cx: &Cx) -> Vec<Line> {
         // A model without room is dim, and can be looked at.
         let tone = |target: Target| match room(target, home) {
-            _ if !pick.unselected() && target == choice.target && self.at == At::Model => Tone::On,
-            _ if !pick.unselected() && target == choice.target => Tone::Title,
+            _ if !pick.unselected(home) && target == choice.target && self.at == At::Model => {
+                Tone::On
+            }
+            _ if !pick.unselected(home) && target == choice.target => Tone::Title,
             Room::Ready => Tone::Text,
             _ => Tone::Dim,
         };
@@ -462,7 +469,7 @@ impl Chooser {
             lines.extend(connection_rows(self, choice, home, cx));
         }
         let mission = Hit::Pick(Word::Target(Target::Mission));
-        let on = !pick.unselected() && choice.target == Target::Mission;
+        let on = !pick.unselected(home) && choice.target == Target::Mission;
         let mut left = vec![word(tone(Target::Mission), "Mission", &mission)];
         let about = ["a manager picks the models", "a manager picks"];
         let start = grid.columns[0].max("Mission  ".len());
@@ -707,7 +714,7 @@ fn connection_rows(list: &Chooser, choice: &Choice, home: &Home, cx: &Cx) -> Vec
 fn heading(pick: &Pick, home: &Home, cx: &Cx, text: bool) -> Line {
     let choice = pick.choice(home);
     let only = picker::connections_only(&choice, home);
-    if only || pick.unselected() || matches!(choice.target, Target::Connection(_)) {
+    if only || pick.unselected(home) || matches!(choice.target, Target::Connection(_)) {
         let label = if only { "Connections" } else { "Models" };
         if picker::selected(&choice, home).is_none() {
             let mut keys = ends::keys(&[("Esc undo", Hit::Undo)]);

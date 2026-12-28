@@ -172,7 +172,7 @@ impl Setting {
     }
 }
 
-/// How strong a model Vapor takes for a new session when the person names none.
+/// Effort for a new subscription session when the person has saved no level for the model.
 ///
 /// It isn't a [`Setting`], because neither value is off.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -187,7 +187,7 @@ impl Quality {
     pub const ALL: [Self; 2] = [Self::Best, Self::Balanced];
     /// Its name beside those of [`Setting`], for `vapor settings` and in [`Saved`].
     pub const NAME: &'static str = "model-quality";
-    pub const LABEL: &'static str = "Model quality";
+    pub const LABEL: &'static str = "Default effort";
 
     pub const fn name(self) -> &'static str {
         match self {
@@ -212,7 +212,7 @@ impl Quality {
             Self::Best => {
                 "Codex uses persistent when available. Other models use their highest effort."
             }
-            Self::Balanced => "New sessions start with each client's strongest model at medium.",
+            Self::Balanced => "Models use medium effort when available.",
         }
     }
 }
@@ -238,8 +238,7 @@ pub struct QualityRow {
     pub best: String,
     #[serde(default)]
     pub balanced: String,
-    /// A default that the person saved, such as `Opus high`. It goes before both words, until
-    /// they choose one of them.
+    /// An explicit choice such as `Opus high`. Changing default effort preserves it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub saved: Option<String>,
     /// A temporary explanation, as in [`Row::note`].

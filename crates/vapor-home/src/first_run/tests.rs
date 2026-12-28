@@ -1022,7 +1022,7 @@ fn the_list_says_everything_and_one_enter_keeps_it() {
         format!("[✓] {:<31}{says}", setting.label())
     };
     let mut all = vec![
-        "Model quality for new sessions     Best uses up your limits sooner.".to_owned(),
+        "Default effort for new sessions    Best uses up your limits sooner.".to_owned(),
         "(•) Best                           Opus max, Astra persistent, Neon xhigh.".to_owned(),
         "( ) Balanced                       Opus, Astra, and Neon at medium.".to_owned(),
         "Vapor does these without asking.".to_owned(),

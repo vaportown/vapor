@@ -87,7 +87,7 @@ const PARTS: [(Which, &[Does]); 5] = [
             ("/", "/", "commands"),
             ("@", "@", "names and files"),
             SPEAK,
-            ("^S", "Ctrl+S", "keep as the default"),
+            ("^S", "Ctrl+S", "save client default"),
             ("^G", "Ctrl+G", "write in your editor"),
             ("^C", "Ctrl+C", "clear, then quit"),
         ],
@@ -109,7 +109,13 @@ const PARTS: [(Which, &[Does]); 5] = [
         ],
     ),
     (Which::Missions, &[("→", "→", "details and actions")]),
-    (Which::Usage, &[("↵", "Enter", "what a login can do")]),
+    (
+        Which::Usage,
+        &[
+            ("↵", "Enter", "what a login can do"),
+            ("F4", "F4", "new session settings"),
+        ],
+    ),
 ];
 
 /// Cells for a key's sign, for its name, and for what it does, with the space after each.

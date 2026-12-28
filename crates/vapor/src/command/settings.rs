@@ -11,7 +11,13 @@ use std::time::Duration;
 use vapor_proto::home::{self as wire, HomeEvent, HomeReply, HomeRequest};
 use vapor_proto::settings::{LocalChoice, Quality, QualityRow, Row, Setting, Settings};
 
-const USAGE: &str = "Run `vapor settings` to list the settings or `vapor settings claim-resets` to read one.\nUse `vapor settings claim-resets off` to change it. Add `--json` for the whole list as JSON.\nFor new sessions, use `vapor settings model-quality best` or `vapor settings model-quality balanced`.";
+const USAGE: &str =
+    "Run `vapor settings` to list settings or `vapor settings claim-resets` to read one.
+Use `vapor settings claim-resets off` to change it. Add `--json` for the whole list.
+For default effort, use `vapor settings model-quality best` or
+`vapor settings model-quality balanced`. A saved effort wins for its model.
+Choose subscription models in Settings > New sessions or under [defaults]
+in ~/.config/vapor/config.toml. Connections use their own models.";
 const PERSON: &str =
     "Only you can change Vapor's settings from a terminal outside an agent session.";
 const START: &str = "Vapor can't reach the daemon. Run `vapor daemon start`.";
@@ -71,12 +77,11 @@ fn check(status: u16) -> Result<(), String> {
     }
 }
 
-/// A command can also run without a daemon. In that case leave the model to Codex.
-pub(super) async fn codex_start(
-    daemon: &VaporClient,
-) -> Option<(std::path::PathBuf, vapor_proto::dispatch::Started)> {
-    client::require_person_context("Model choice").ok()?;
-    let path = vapor_os::paths::local_client_home()?;
+/// A session can inspect saved model names, but never the person's feed.
+pub(super) async fn model_board(daemon: &VaporClient) -> Option<Box<wire::Home>> {
+    if client::in_a_session() {
+        return None;
+    }
     // Only use the managed service's local credential with that service.
     let token = match daemon.bearer_token() {
         Some(explicit) => explicit.to_owned(),
@@ -85,12 +90,10 @@ pub(super) async fn codex_start(
             client::local_actor_token(Some(PERSON)).ok()?
         }
     };
-    let home = tokio::time::timeout(Duration::from_secs(1), read(daemon, &token))
+    tokio::time::timeout(Duration::from_secs(1), read(daemon, &token))
         .await
         .ok()?
-        .ok()?;
-    let start = vapor_home::picker::client_start(&home, wire::Client::Codex)?;
-    Some((path, start))
+        .ok()
 }
 
 // [prompt.default] [sessions.by-hand]
