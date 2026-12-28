@@ -194,7 +194,7 @@ fn on_the_screen(
         brief: start_of(&mission.brief, brief),
         folder: mission.folder.clone(),
         state: state_of(mission, &manager, sessions, needs),
-        status: mission.status_line.clone(),
+        status: start_of(&mission.status_line, WORDS),
         next_check: mission.check_at,
         chat: mission.chat.clone(),
         workers: open.filter_map(|w| w.session.clone()).collect(),

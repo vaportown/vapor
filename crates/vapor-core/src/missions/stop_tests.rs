@@ -222,12 +222,44 @@ fn auto_stop_shuts_off_cleanly_when_done_and_opens_review_notice() {
     assert_eq!(bed.manager.turn, None);
 }
 
+// [queue.first] [missions.turn]
+#[test]
+fn only_the_final_report_gets_more_than_a_headline() {
+    let mut bed = Bed::new(StopPolicy::default());
+    bed.wait(120);
+    let prefix = "Record verified. ".repeat(20);
+    bed.answer_turn(&format!("{prefix}One left."), false, 15 * MINUTE, vec![]);
+    assert_eq!(bed.mission.status_line.chars().count(), HEADLINE);
+    assert!(bed.notices.is_empty());
+
+    bed.wait(15 * MINUTE);
+    let result = format!("{prefix}All done.");
+    bed.answer_turn(&result, true, 15 * MINUTE, vec![]);
+    assert_eq!(bed.mission.status_line, result);
+    assert_eq!(bed.notices[0].body, result);
+    assert!(bed.log.iter().any(|entry| entry.text == result));
+}
+
+#[test]
+fn an_oversized_final_report_fits_one_log_entry() {
+    let mut bed = Bed::new(StopPolicy::default());
+    bed.wait(120);
+    let status = "例".repeat(Entry::MAX_BYTES / 3 + 1);
+    bed.answer_turn(&status, true, 15 * MINUTE, vec![]);
+    let result = &bed.notices[0].body;
+    assert!(result.len() <= Entry::MAX_BYTES);
+    assert!(result.len() > Entry::MAX_BYTES - 4);
+    assert!(result.ends_with('…'));
+    assert!(bed.log.iter().any(|entry| entry.text == *result));
+}
+
 #[test]
 fn auto_stop_waits_for_live_worker_before_shutting_off() {
     let mut bed = Bed::new(StopPolicy::default());
     bed.wait(120);
+    let status = format!("{}Final check started.", "Record verified. ".repeat(20));
     bed.answer_turn(
-        "Starting final Gmail check.",
+        &status,
         true,
         15 * MINUTE,
         vec![Act::Start {
@@ -241,6 +273,7 @@ fn auto_stop_waits_for_live_worker_before_shutting_off() {
     // Worker is queued, so mission stays active until worker completes.
     assert_eq!(bed.mission.status, Status::Active);
     assert!(bed.notices.is_empty());
+    bed.manager = Manager::decode(&bed.manager.json()).unwrap();
 
     // An open worker that is idle and no longer owes a result does not block auto-stop.
     bed.manager.workers[0].stage = Stage::Open;
@@ -261,6 +294,7 @@ fn auto_stop_waits_for_live_worker_before_shutting_off() {
     assert_eq!(bed.manager.stop.outcome, Some(StopOutcome::Finished));
     assert_eq!(bed.notices.len(), 1);
     assert!(!bed.notices[0].failed);
+    assert_eq!(bed.notices[0].body, status);
 }
 
 #[test]
