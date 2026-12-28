@@ -23,6 +23,7 @@ use vapor_events::Timestamp;
 use vapor_notify::{
     AnswerPath, Content, How, Need, Origin, Reason, Refs, Request, RequestAction, Urgency,
 };
+use vapor_proto::network::State;
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, BasisPoints, ClaimResetResponse, ClaimResetStatus,
     PoolEvent, ProviderKind, QuotaWindow, UsageSnapshot,
@@ -98,6 +99,11 @@ struct Seen {
 }
 
 impl Seen {
+    /// A missed read with no backoff waits for the next regular pass, even at a session limit.
+    fn waiting_for_page(self) -> bool {
+        self.unread == Some(Problem::NotLoaded) && self.look == 0
+    }
+
     fn blocked_end(self) -> Option<u64> {
         match self.unread {
             Some(Problem::Blocked(end)) => end,
@@ -153,6 +159,7 @@ enum Stop {
     Off,
     NotDue,
     NoAnswer,
+    CheckLater,
     Page(Problem),
 }
 
@@ -164,6 +171,7 @@ impl fmt::Display for Stop {
             Self::Off => "Automatic claims are off, so Vapor leaves this to you",
             Self::NotDue => "This login has enough left, so Vapor keeps the reset",
             Self::NoAnswer => "Vapor couldn't read what is left on this login",
+            Self::CheckLater => "Vapor will check Claude's usage page again",
             Self::Page(problem) => return write!(f, "{problem}"),
         };
         f.write_str(says)
@@ -392,6 +400,20 @@ impl DaemonState {
         });
     }
 
+    /// Only a read before the press can take this path. If the second read also fails,
+    /// leave it to the person unless we know the computer is offline.
+    fn defer_page(&self, id: &AccountId, missed_before: bool) -> bool {
+        if missed_before && self.network().reading().state != State::Offline {
+            return false;
+        }
+        self.resets().note(id, |seen| {
+            seen.unread = Some(Problem::NotLoaded);
+            seen.look = 0;
+            seen.no_offers = false;
+        });
+        true
+    }
+
     /// Looks for offers when it's time to, and uses one or asks the person when it's time for
     /// that.
     async fn look_after(&self, id: &AccountId, at_limit: bool, bin: &str) {
@@ -420,11 +442,20 @@ impl DaemonState {
             notes.note(id, |seen| seen.awaiting_week = false);
         }
         let nearly_empty = as_good_as_full(&week, row.active_sessions, now);
+        let missed_before = seen.unread == Some(Problem::NotLoaded);
+        let offline = self.network().reading().state == State::Offline;
+        // A previous failure can first become relevant while the computer is offline.
+        if (missed_before && offline) || (at_limit && seen.waiting_for_page()) {
+            return;
+        }
         // Claude can add a reset between looks. A session limit can outdate an empty list.
         if (seen.look <= now && (!at_limit || seen.unread.is_some()))
             || (at_limit && seen.no_offers)
             || (!at_limit && nearly_empty && !seen.nearly_empty && seen.unread.is_none())
         {
+            if offline {
+                return;
+            }
             let ends = self.usage_notes().offer(id, now).and_then(|(ends, _)| ends);
             let found = self.look(&row, bin).await;
             let (look, unread) = match &found {
@@ -437,6 +468,9 @@ impl DaemonState {
                 },
                 Err(Stop::Page(problem)) => {
                     self.usage_notes().leave(id);
+                    if *problem == Problem::NotLoaded && self.defer_page(id, missed_before) {
+                        return;
+                    }
                     match problem {
                         Problem::SignedOut => (retry_at(now, ends, HOUR), Some(*problem)),
                         _ => seen.retry_page(*problem, ends, now),
@@ -504,10 +538,12 @@ impl DaemonState {
         } else if seen.claim > now {
             return;
         } else {
-            match self.claim(&row, None, bin).await {
+            // A successful look can be followed by another failed read before the press.
+            match self.claim(&row, None, bin, missed_before).await {
                 Ok(())
                 | Err(
                     Stop::NotDue
+                    | Stop::CheckLater
                     | Stop::Page(Problem::NoOffer | Problem::Tried | Problem::Blocked(_)),
                 ) => return,
                 Err(why) => {
@@ -609,7 +645,10 @@ impl DaemonState {
         let claimed = crate::spawn_background(async move {
             let turn = tokio::time::timeout(turn_within, state.resets().turn.lock());
             let _turn = turn.await.map_err(|_| Stop::Busy)?;
-            state.claim(&row, Some(by), &claude_auth::bin()).await
+            let missed = state.resets().seen(&row.id).unread == Some(Problem::NotLoaded);
+            state
+                .claim(&row, Some(by), &claude_auth::bin(), missed)
+                .await
         });
         let stop = claimed.await.unwrap_or(Err(Stop::NoAnswer)).err();
         ClaimResetResponse {
@@ -618,9 +657,11 @@ impl DaemonState {
             status: match stop {
                 None => ClaimResetStatus::Submitted,
                 Some(Stop::Page(Problem::NoOffer)) => ClaimResetStatus::NotOffered,
-                Some(Stop::NoAnswer | Stop::Page(Problem::NoBrowser | Problem::SignedOut)) => {
-                    ClaimResetStatus::Unavailable
-                }
+                Some(
+                    Stop::NoAnswer
+                    | Stop::CheckLater
+                    | Stop::Page(Problem::NoBrowser | Problem::SignedOut),
+                ) => ClaimResetStatus::Unavailable,
                 Some(_) => ClaimResetStatus::NotClaimed,
             },
             reason: stop.map(|why| format!("{why}.")),
@@ -647,6 +688,7 @@ impl DaemonState {
         row: &AccountRecord,
         asked: Option<ClaimRequester>,
         bin: &str,
+        missed_before: bool,
     ) -> Result<(), Stop> {
         self.allow_subscriptions().map_err(|_| Stop::Off)?;
         self.reset_browser().ok_or(Stop::Page(Problem::NoBrowser))?;
@@ -683,6 +725,9 @@ impl DaemonState {
                 }
                 // A session can ask between two scheduled looks.
                 let seen = self.resets().seen(id);
+                if seen.waiting_for_page() || self.network().reading().state == State::Offline {
+                    return Err(Stop::CheckLater);
+                }
                 if let Some(problem) = seen.unread.filter(|_| seen.look > now) {
                     return Err(Stop::Page(problem));
                 }
@@ -708,6 +753,9 @@ impl DaemonState {
                 }
                 // The person may have turned claims off during the usage check.
                 self.may_claim(row)?;
+                if self.network().reading().state == State::Offline {
+                    return Err(Stop::CheckLater);
+                }
             }
             let verified_at = report.snapshot.observed_at_secs;
             (login, Some(report.snapshot), Some(verified_at))
@@ -724,6 +772,9 @@ impl DaemonState {
                     self.resets().note(id, |seen| seen.look = 0);
                 } else if !person && problem != Problem::Tried {
                     self.usage_notes().leave(id);
+                    if problem == Problem::NotLoaded && self.defer_page(id, missed_before) {
+                        return Err(Stop::CheckLater);
+                    }
                     self.resets().note(id, |seen| {
                         (seen.look, seen.unread) =
                             seen.retry_page(problem, ends.flatten(), pressed_at);

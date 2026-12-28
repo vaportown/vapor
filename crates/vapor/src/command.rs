@@ -1629,6 +1629,9 @@ https://vapor.town/docs/grid#host
         Command::Event(args) => crate::event_cli::run(&args).await,
         Command::Notification(args) => crate::notification_cli::run(&args).await,
         Command::Shepherd(action) => shepherd::run(action).await,
+        Command::Presence(args) if args.first().is_some_and(|arg| arg == "network") => {
+            crate::presence_cli::network(&args[1..]).await
+        }
         Command::Presence(args) => Ok(crate::presence_cli::run("presence", &args)),
         Command::Attention(args) => Ok(crate::presence_cli::run("attention", &args)),
         Command::Ask(args) => crate::notification_cli::run_ask(&args).await,
@@ -2781,6 +2784,8 @@ async fn run_provider(
     // machine watches its pid.
     let reset_client = client.clone();
     let reset_handle = handle.clone();
+    let network_client = client.clone();
+    let network_handle = handle.clone();
     let (open_client, open_handle) = (client.clone(), handle.clone());
     let this_host = host_id.clone();
     let probe_client = client.clone();
@@ -2879,6 +2884,14 @@ async fn run_provider(
             .with_handover(handover)
             .with_rex_recovery(recoverable, restore, continuation)
             .with_session_approval(approval_control)
+            .with_network_check(move || {
+                let client = network_client.clone();
+                let (tx, rx) = std::sync::mpsc::channel();
+                spawn_session_task(&network_handle, async move {
+                    let _ = tx.send(crate::presence_cli::codex(&client).await);
+                });
+                rx
+            })
             .with_report_callback(move |event, progress| {
                 // Before the first child starts, allow the host time to enroll
                 // this wrapper, including a report retry. During rotation only

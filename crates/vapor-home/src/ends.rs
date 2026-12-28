@@ -103,15 +103,14 @@ fn what(pick: &Pick, home: &Home, cx: &Cx) -> Vec<Token> {
 
 /// `alx 43% ~14h`: who takes it, what is left there, and how long that lasts.
 fn left_on(login: &Login, family: Family, cx: &Cx) -> Vec<Token> {
-    let mut words = vec![Token::new(Tone::Dim, code(login)).or(50, "")];
+    let mut words = vec![Token::new(Tone::Text, code(login)).or(50, "")];
     let Some(limit) = forecast::lasts(login, Some(family), cx.now) else {
         return words;
     };
     let left = limit.window.left;
-    let tone = Tone::Remaining(left);
-    words.push(Token::new(tone, format!("{left}%")).gap(" "));
-    if let Some(lasts) = limit.lasts.word(cx.now) {
-        words.push(Token::new(Tone::Dim, lasts).or(40, "").gap(" "));
+    words.push(Token::new(Tone::Text, format!("{left}%")).gap(" "));
+    if let Some((lasts, tone)) = limit.lasts.estimate(cx.now) {
+        words.push(Token::new(tone, lasts).or(40, "").gap(" "));
     }
     words
 }

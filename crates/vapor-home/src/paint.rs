@@ -157,7 +157,7 @@ impl Canvas {
                 // Only the heading above the highlight stands out.
                 match tone {
                     Tone::Name | Tone::Title if row.lit => look.bold = true,
-                    Tone::Name | Tone::Title | Tone::Text if !row.lit => {
+                    Tone::Name | Tone::Title if !row.lit => {
                         look = paper.look(Tone::Dim);
                     }
                     _ => {}
@@ -745,8 +745,33 @@ mod tests {
         }
     }
 
+    // [usage.login] An inactive heading mutes its name, while important
+    // readings keep their contrast.
     #[test]
-    fn the_orange_mark_follows_the_highlight() {
+    fn an_unfocused_heading_keeps_the_reading_in_the_text_color() {
+        let mut heading = Line::heading("usage", "Usage");
+        heading.left.push(Piece::new(Tone::Text, " 43%"));
+        let frame = Stack {
+            parts: vec![(Which::Usage, vec![heading])],
+            ..Stack::default()
+        }
+        .place(40, 6, &mut Scroll::default());
+        let theme = theme();
+        let canvas = Canvas::new(&frame, 6, &theme);
+        let runs = canvas.grid.runs();
+        let ink = |word: &str| {
+            runs.iter()
+                .find(|run| run.text.contains(word))
+                .unwrap()
+                .look
+                .ink
+        };
+        assert_eq!(ink("43%"), theme.look(Tone::Text).ink);
+        assert_eq!(ink("USAGE"), theme.look(Tone::Dim).ink);
+    }
+
+    #[test]
+    fn the_focus_mark_follows_the_highlight() {
         let canvas = |focused| Canvas::new(&frame("Fix", focused), 6, &theme());
         assert_eq!(canvas(true).grid.text(), "\n❯ Fix\n\n  9 working\n\n\n");
         assert_eq!(canvas(true).cursor, Some((5, 1)));
@@ -761,7 +786,7 @@ mod tests {
 
     #[test]
     fn a_field_keeps_its_sign_on_its_first_row() {
-        let orange = theme().paper().mark().ink;
+        let focus = theme().paper().mark().ink;
         let signs = |at: Option<usize>| {
             let field = (0..3).map(|row| Line {
                 cursor: (at == Some(row)).then_some(0),
@@ -778,7 +803,7 @@ mod tests {
             let runs = canvas.grid.runs().into_iter();
             let signs = runs.filter(|run| run.text.contains(FIELD));
             signs
-                .map(|run| (run.y, run.look.ink == orange))
+                .map(|run| (run.y, run.look.ink == focus))
                 .collect::<Vec<_>>()
         };
         assert_eq!(signs(Some(2)), [(1, true)]);

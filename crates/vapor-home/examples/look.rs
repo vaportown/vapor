@@ -33,7 +33,7 @@ use vapor_home::queue::Queue;
 use vapor_home::sample;
 use vapor_home::saved::Saved;
 use vapor_home::screen::{self, Effect, Screen};
-use vapor_home::theme::{ACCENT, Colors, Depth, Look, Paint, Rgb, Theme};
+use vapor_home::theme::{Colors, Depth, Look, Paint, Rgb, Theme};
 use vapor_home::view::{CellWidth, Code, Key, Which};
 use vapor_home::voice::Voice;
 use vapor_proto::dispatch::Launched;
@@ -837,6 +837,7 @@ impl Shot {
                 screen.resize(self.cols, rows);
                 // A login has the bar after its letters.
                 find(&mut screen, rows, &format!("{tap}━"))
+                    .or_else(|_| find(&mut screen, rows, &format!("{tap} ━")))
                     .or_else(|_| find(&mut screen, rows, &tap))
             };
             let (col, row) = locate(rows).or_else(|_| locate(rows.max(2 * HIGH)))?;
@@ -1494,7 +1495,7 @@ fn draw_svg(canvas: &Canvas, theme: &Theme, shot: &Shot) -> String {
         1 => Rgb([205, 49, 49]),
         2 => Rgb([13, 188, 121]),
         3 => Rgb([229, 229, 16]),
-        202 => Rgb([255, 95, 0]),
+        98 => Rgb([135, 95, 215]),
         _ => Rgb([0, 0, 0]),
     };
     let hex = |Rgb([r, g, b]): Rgb| format!("#{r:02x}{g:02x}{b:02x}");
@@ -1517,7 +1518,7 @@ fn draw_svg(canvas: &Canvas, theme: &Theme, shot: &Shot) -> String {
     let place = |x: u16, y: u16| (f32::from(x) * CELL.0, f32::from(y) * CELL.1);
     // As in the terminal: the cells' own color, the pictures, and the words above them. A pill
     // comes after the shades, or the next one covers its end.
-    let pill = Some(Paint::Rgb(ACCENT));
+    let pill = theme.look(vapor_home::view::Tone::On).paper;
     let shades = runs.iter().filter(|run| run.look.paper != pill);
     let pills = runs.iter().filter(|run| run.look.paper == pill);
     for run in shades.chain(pills) {
@@ -1609,7 +1610,7 @@ fn draw_svg(canvas: &Canvas, theme: &Theme, shot: &Shot) -> String {
             "<rect x=\"{x:.2}\" y=\"{:.2}\" width=\"2\" height=\"{:.2}\" fill=\"{}\"/>",
             y + 1.0,
             CELL.1 - 2.0,
-            hex(ACCENT)
+            hex(colors.accent())
         );
     }
     out.push_str("</svg>\n");

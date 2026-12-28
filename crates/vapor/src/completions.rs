@@ -542,6 +542,12 @@ pub const COMMANDS: &[CommandSpec] = &[
         flags: &["--json", "-h", "--help"],
     },
     CommandSpec {
+        name: "presence",
+        description: "Check the local network route",
+        subcommands: &["network"],
+        flags: &["--json", "-h", "--help"],
+    },
+    CommandSpec {
         name: "doctor",
         description: "Check Vapor services or a local Codex package",
         subcommands: &["codex"],
@@ -942,6 +948,7 @@ mod tests {
         "notification",
         "shepherd",
         "bug",
+        "presence",
         "doctor",
         "settings",
         "update",
