@@ -25,6 +25,7 @@ public final class MissionChecksModel: ObservableObject {
 
     var recovery = FeedRecovery()
     private let fetcher: Fetcher
+    private var reportFolder: String?
     private var requestID: UInt64 = 0
     private(set) var inspectTask: Task<Void, Never>?
 
@@ -86,7 +87,7 @@ public final class MissionChecksModel: ObservableObject {
         inspectTask?.cancel()
         inspectTask = nil
 
-        let trimmed = folder.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = projectPath
         guard !trimmed.isEmpty else {
             loading = false
             report = nil
@@ -108,6 +109,7 @@ public final class MissionChecksModel: ObservableObject {
             self.inspectTask = nil
             switch result {
             case .success(let fetched):
+                self.reportFolder = trimmed
                 self.report = fetched
                 self.errorMessage = nil
             case .failure(let error):
@@ -129,11 +131,20 @@ public final class MissionChecksModel: ObservableObject {
         return false
     }
 
+    var projectPath: String {
+        folder.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    // The service reports a worktree ID. Match the result to the path we sent.
+    var currentReport: FieldChecksReport? {
+        reportFolder == projectPath ? report : nil
+    }
+
     var inspectionTitle: String {
-        if errorMessage != nil && !folder.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if errorMessage != nil && !projectPath.isEmpty {
             return "Try again"
         }
-        return report == nil ? "Inspect" : "Refresh"
+        return currentReport == nil ? "Inspect" : "Refresh"
     }
 
     nonisolated static func describe(_ error: DaemonClientError) -> String {
@@ -190,10 +201,6 @@ public struct MissionChecksView: View {
         panel.canCreateDirectories = false
         guard panel.runModal() == .OK else { return nil }
         return panel.url?.path
-    }
-
-    private var hasFolderInput: Bool {
-        !model.folder.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     public var body: some View {
@@ -323,7 +330,7 @@ public struct MissionChecksView: View {
                 )
             }
 
-            if let report = model.report {
+            if let report = model.currentReport {
                 ProjectChecksReportView(report: report)
             } else if !model.loading && model.errorMessage == nil {
                 Text("Choose a project folder to inspect .vapor/checks.json and recorded replay attempts.")
@@ -361,7 +368,7 @@ public struct MissionChecksView: View {
         Button(model.inspectionTitle) {
             model.inspect()
         }
-        .disabled(model.loading || !hasFolderInput)
+        .disabled(model.loading || model.projectPath.isEmpty)
         .fixedSize()
     }
 }

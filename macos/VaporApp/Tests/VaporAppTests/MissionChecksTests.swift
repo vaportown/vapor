@@ -825,6 +825,15 @@ final class MissionChecksTests: XCTestCase {
         XCTAssertEqual(model.folder, "/tmp/good-repo")
         XCTAssertNotNil(model.report)
         XCTAssertNil(model.errorMessage)
+        XCTAssertEqual(model.inspectionTitle, "Refresh")
+
+        // [screen.tap] The action follows the typed path, even before the next inspection.
+        model.folder = "/tmp/another-repo"
+        XCTAssertNil(model.currentReport)
+        XCTAssertEqual(model.inspectionTitle, "Inspect")
+        model.folder = " /tmp/good-repo "
+        XCTAssertEqual(model.currentReport, model.report)
+        XCTAssertEqual(model.inspectionTitle, "Refresh")
 
         // Fetch error surfaces message, clears stale report, and preserves live mission rows.
         model.inspect(folder: "/tmp/bad")
@@ -892,6 +901,8 @@ final class MissionChecksTests: XCTestCase {
         pending.withLock { $0.removeValue(forKey: "/repo/third") }?.resume(returning: .success(thirdReport))
         await thirdTask?.value
         XCTAssertEqual(model.report, secondReport)
+        XCTAssertNil(model.currentReport)
+        XCTAssertEqual(model.inspectionTitle, "Inspect")
         XCTAssertNil(model.errorMessage)
         XCTAssertFalse(model.loading)
 
