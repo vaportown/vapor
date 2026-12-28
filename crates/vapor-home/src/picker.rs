@@ -42,6 +42,10 @@ pub(crate) enum Hit {
     Ultra,
     /// Enter and Esc.
     Start,
+    /// The number changes with each quote, even if its label stays the same.
+    StartPaid(u64),
+    RefreshPaid(u64),
+    Resolve(u64),
     Undo,
     /// Opens the list of folders.
     Folders,
@@ -462,6 +466,10 @@ impl Pick {
                 self.substitute = substitute(home);
             }
         }
+    }
+
+    pub(crate) fn explicit(&self) -> bool {
+        self.target.is_some()
     }
 
     pub(crate) fn unselected(&self) -> bool {
@@ -1173,7 +1181,9 @@ pub(crate) fn preview(pick: &Pick, home: &Home, cx: &Cx) -> Vec<Line> {
         (None, _) if choice.searches_openrouter() => {
             "Press Enter to search. Choosing a model returns you to your draft.".into()
         }
-        (None, []) if pays(family) => "You pay for each use, so it has no limit.".into(),
+        (None, []) if pays(family) => {
+            "OpenRouter bills per request. Check prices before starting.".into()
+        }
         (None, []) if family == Family::Local => "It runs here, so it has no limit.".into(),
         (None, []) => String::new(),
         (None, [only]) => format!("Uses {only}."),

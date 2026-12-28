@@ -563,7 +563,12 @@ impl Account {
             return Ok(None);
         };
         let login = lookup()
-            .map_err(|_| STORE)?
+            .map_err(|error| match error.kind() {
+                std::io::ErrorKind::Unsupported => {
+                    "Press Enter to check prices with your saved OpenRouter login."
+                }
+                _ => STORE,
+            })?
             .filter(|l| l.id() == id)
             .ok_or_else(|| manual_review(&state).unwrap_or(CONNECT))?;
         Ok(Some(login))
@@ -715,26 +720,38 @@ impl Account {
         self.status(login).await
     }
 
+    /// Both the terminal and the draft resolve only the record the person
+    /// saw. The caller holds the paid request lock through this write.
+    pub(super) fn resolve_seen(&self, seen: &Ledger) -> Result<(), &'static str> {
+        self.wallet.update(|ledger| {
+            if ledger != seen {
+                return Err("The charge changed. Check it again.");
+            }
+            if let Some(h) = &ledger.pending {
+                ledger.settle(h.number, h.maximum, true)
+            } else {
+                ledger.paused = false;
+                Ok(())
+            }
+        })
+    }
+
     pub(super) fn resolve(&self) -> Result<(), String> {
         let _lock = self.wallet.exclusive()?;
         let state = self.wallet.read()?;
         print_ledger(&state);
-        if let Some(h) = state.pending {
+        if let Some(h) = &state.pending {
             if confirm(&format!(
                 "Count the full hold of {} toward the request’s week? This will not make a payment. [y/N]",
                 h.maximum.compact()
             ))? {
-                self.wallet
-                    .update(|ledger| ledger.settle(h.number, h.maximum, true))?;
+                self.resolve_seen(&state)?;
                 print_ledger(&self.wallet.read()?);
             }
         } else if state.paused
             && confirm("Resume after reviewing the charge above the estimate? [y/N]")?
         {
-            self.wallet.update(|ledger| {
-                ledger.paused = false;
-                Ok(())
-            })?;
+            self.resolve_seen(&state)?;
         }
         Ok(())
     }

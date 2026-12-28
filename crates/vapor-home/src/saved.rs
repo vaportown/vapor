@@ -140,6 +140,7 @@ impl Saved {
             .unwrap_or(queue);
         has_words(&prompt["field"])
             || any(&prompt["unsent"])
+            || any(&prompt["openrouter_queue"])
             || written.as_object().is_some_and(|v| !v.is_empty())
             || queue["finished"]
                 .as_array()

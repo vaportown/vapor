@@ -14,9 +14,11 @@ After setup, run `vapor` and press Tab at the prompt to see the OpenCode row. Ch
 
 In **Search OpenRouter**, type part of a model name or ID. Use ↑ and ↓ to move through the results. Press `*` to include models outside the default price and ranking filters. Press Enter to choose a model and return to your draft, or Esc to go back to the list. Your draft stays unsent.
 
-Press Enter at the work prompt to send it. Open the session's pane to review the model, price ceiling, and folder before confirming the start.
+For a new OpenRouter session, review the exact model, folder, rates, hold per request, and tool permissions beside your draft. When you see **Enter start paid**, press Enter once. The session opens in the background. If the terms change before Vapor sends the request to the daemon, review the updated draft. A pane that finds different terms stops before sending the prompt.
 
-To return to an OpenCode conversation, open the row under the sessions on the Vapor screen that counts the closed ones. Select the session and press Enter. Vapor uses OpenCode’s saved session ID to continue without sending the original request again. If an older session has no saved ID, review the request and choice in the prompt. Press Enter again only if you want to start it over.
+For a local model or a resumed conversation, confirm the start in the session pane.
+
+To return to an OpenCode conversation, open the row under the sessions on the Vapor screen that counts the closed ones. Select the session and press Enter. Vapor uses OpenCode’s saved session ID to continue without sending the original request again. If the session has no saved ID, Vapor restores its request as a draft. Press Enter to open a pane, then review the cost and confirm in that pane to start over.
 
 ## Use a local model
 
@@ -64,6 +66,8 @@ Run `vapor opencode logout` to disconnect this computer. A successful logout rem
 If you entered an OpenRouter API key directly in OpenCode, `vapor opencode logout` cannot revoke it. OpenCode can keep a copy in a separate profile. When you finish using the key, delete only that key from [OpenRouter’s API keys page](https://openrouter.ai/settings/keys).
 
 ## Check a pending charge
+
+When a previous charge blocks your draft, press Enter to check for a receipt. Review [OpenRouter activity](https://openrouter.ai/activity) before pressing Ctrl+R to count a missing receipt at the full hold or resume after a charge exceeded the hold. Ctrl+R makes no payment and starts no session. Review the next request separately.
 
 Run `vapor opencode budget 5` to set a weekly allowance of five US dollars on this computer. The week starts Monday at 00:00 UTC.
 

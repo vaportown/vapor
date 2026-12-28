@@ -14,6 +14,7 @@ use crate::files::{Files, Found};
 use crate::fit::Token;
 use crate::history::History;
 use crate::names::{self, Command, Word};
+use crate::openrouter::launch::Check;
 use crate::openrouter::{Reader, Search};
 use crate::picker::{self, Folders, Hit, Pick, Route, around};
 use crate::view::{
@@ -28,8 +29,11 @@ use std::hash::{BuildHasher, Hasher, RandomState};
 use std::mem;
 use vapor_core::choice;
 use vapor_proto::home::{
-    Choice, Family, Home, HomeReply, HomeRequest, OpenRouterModel, Secs, Target, TypedIn,
+    Choice, Cost, Family, Home, HomeReply, HomeRequest, OpenRouterModel, OpenRouterReview, Refusal,
+    Secs, Target, TypedIn,
 };
+
+pub(crate) mod paid;
 
 const HINT: &str = "Describe the work";
 const TOO_LONG: &str = "A prompt holds 1 MB. Save this as a file and name the file.";
@@ -68,6 +72,7 @@ pub struct Prompt {
     /// Only a running terminal looks up paths on disk.
     pub(crate) reader: Option<crate::run::FolderReader>,
     pub(crate) openrouter: Reader,
+    pub(crate) paid: paid::Paid,
     files: Option<Indexed>,
     /// Somebody may speak the prompt.
     voice: Dictation,
@@ -167,6 +172,11 @@ struct Start {
     key: String,
     prompt: String,
     choice: Choice,
+    /// A restart can look up this key, never repeat the person's permission.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    paid: bool,
+    #[serde(skip)]
+    review: Option<OpenRouterReview>,
     /// A suggested folder, its identity, and where Esc goes back to on refusal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     route: Option<Box<Route>>,
@@ -226,7 +236,8 @@ enum Ask {
 /// Only starts that the person already submitted can go out again after a restart.
 fn pending(saved: &Value) -> impl Iterator<Item = Ask> + '_ {
     saved
-        .get("project_queue")
+        .get("openrouter_queue")
+        .or_else(|| saved.get("project_queue"))
         .unwrap_or(&saved["pending"])
         .as_array()
         .into_iter()
@@ -260,7 +271,16 @@ impl Ask {
     fn request(&self) -> HomeRequest {
         match self {
             Self::Start(start) => {
-                if let Some(project) = start.route.as_deref().and_then(Route::project) {
+                let project = start.route.as_deref().and_then(Route::project);
+                if start.paid {
+                    HomeRequest::StartOpenRouter {
+                        key: start.key.clone(),
+                        prompt: start.prompt.clone(),
+                        choice: start.choice.clone(),
+                        project: project.cloned().map(Box::new),
+                        review: start.review.clone(),
+                    }
+                } else if let Some(project) = project {
                     HomeRequest::StartInProject {
                         project: Box::new(project.clone()),
                         key: start.key.clone(),
@@ -311,6 +331,7 @@ impl Default for Prompt {
             me: me.and_then(|p| p.into_os_string().into_string().ok()),
             reader: None,
             openrouter: Reader::default(),
+            paid: paid::Paid::default(),
             files: None,
             voice: Dictation::default(),
             wish: None,
@@ -335,7 +356,16 @@ fn ready(home: &Home) -> bool {
 }
 
 pub(crate) fn acts_on_choice(tap: &Tap) -> bool {
-    matches!(Hit::read(tap), Some(Hit::Start | Hit::Remember(_)))
+    matches!(
+        Hit::read(tap),
+        Some(
+            Hit::Start
+                | Hit::Remember(_)
+                | Hit::StartPaid(_)
+                | Hit::RefreshPaid(_)
+                | Hit::Resolve(_)
+        )
+    )
 }
 
 /// `Codex Sol max`, or `Mission`.
@@ -745,8 +775,11 @@ impl Prompt {
     fn open_models(&mut self, home: &Home) {
         self.taken.clear();
         self.under = Under::Models(Chooser::open(&self.pick, home));
-        // The highlighted row opens search again. Esc restores the chosen ID.
-        self.pick.openrouter_model = None;
+        // Only a list with Search OpenRouter can reopen that search.
+        // A required connection picker leaves the draft intact.
+        if !picker::connections_only(&self.pick.choice(home), home) {
+            self.pick.openrouter_model = None;
+        }
     }
 
     fn search_openrouter(&mut self) -> Did {
@@ -908,7 +941,7 @@ impl Prompt {
         for name in names {
             self.pick.take(name, home);
         }
-        self.keep_choice(home);
+        self.keep_choice(home, Check::Preview);
         if !fits {
             self.say(Tone::Low, TOO_LONG, 0);
         }
@@ -939,7 +972,7 @@ impl Prompt {
             Some(End::Send(later)) => {
                 if !self.blank()
                     && ready(home)
-                    && let Did::And(Then::Ask(request)) = self.start(home, cx)
+                    && let Did::And(Then::Ask(request)) = self.start(home, cx, None)
                 {
                     self.wish = Some(request);
                 }
@@ -973,7 +1006,7 @@ impl Prompt {
         }
         for input in later {
             let did = match input {
-                Later::Key(key) => self.key(key, home, cx),
+                Later::Key(key) => self.handle_key(key, home, cx, Check::Preview),
                 Later::Paste(text) => self.paste(&text, home, cx),
             };
             if let Did::And(Then::Ask(request)) = did {
@@ -997,7 +1030,7 @@ impl Prompt {
         next.map_or(Did::Done, |ask| Did::And(Then::Ask(ask.request())))
     }
 
-    fn start(&mut self, home: &Home, cx: &Cx) -> Did {
+    fn start(&mut self, home: &Home, cx: &Cx, review: Option<OpenRouterReview>) -> Did {
         let choice = self.pick.choice(home);
         if !(self.blank() && self.started.is_some())
             && (self.pick.unselected() || picker::needs_connection(&choice, home))
@@ -1011,6 +1044,14 @@ impl Prompt {
             return self.search_openrouter();
         }
         let prompt = self.field.text().trim_end().trim_start_matches('\n');
+        if review.is_none()
+            && (!prompt.is_empty() || self.pick.explicit())
+            && let Some(draft) = self.paid_choice(&choice, home)
+            && picker::refusal(&self.pick, home, cx).is_none()
+        {
+            self.wait_for_paid(draft, home);
+            return Did::Done;
+        }
         if prompt.is_empty() {
             return match mem::take(&mut self.under) {
                 Under::Nothing => self.open_started(home),
@@ -1034,11 +1075,13 @@ impl Prompt {
                 && (s.prompt == prompt && s.from == from)
                 && (s.choice == choice && s.instead_of == instead_of)
         };
-        let start = match self.again.take().filter(same) {
+        let mut start = match self.again.take().filter(same) {
             Some(start) => start,
             None => Start {
                 from,
                 key: new_key(),
+                paid: false,
+                review: None,
                 prompt: prompt.into(),
                 less: picker::less(&self.pick, home),
                 route: route.cloned(),
@@ -1047,6 +1090,9 @@ impl Prompt {
                 field: self.field.save(),
             },
         };
+        start.paid = review.is_some();
+        start.review = review;
+        self.paid.clear();
         self.field.take();
         self.history.edited();
         self.track_request(false, None);
@@ -1129,7 +1175,7 @@ impl Prompt {
 
     // ---- Keys ----
 
-    fn keep_choice(&mut self, home: &Home) {
+    fn keep_choice(&mut self, home: &Home, check: Check) {
         self.pick
             .drafting(home, !self.field.is_empty() || self.voice.is_open());
         // [prompt.choice] Once Enter is waiting for the last spoken words, the
@@ -1156,6 +1202,7 @@ impl Prompt {
             };
             self.pick.suggest(project, home);
         }
+        self.update_paid(home, check);
     }
 
     /// The model of the next session, how many wait to start, and whether it gets Ultra.
@@ -1169,6 +1216,19 @@ impl Prompt {
         if self.before.is_none() {
             self.before = Some(self.ultra(home));
         }
+    }
+
+    fn handle_key(&mut self, key: Key, home: &Home, cx: &Cx, check: Check) -> Did {
+        self.unsay(cx);
+        self.now = cx.now;
+        self.note_ultra(home);
+        let did = self.press(key, home, cx);
+        self.keep_choice(home, check);
+        // What was started makes way for the choice once the person does anything else.
+        if did != Did::Pass && key != Key::plain(Code::Enter) {
+            self.started = None;
+        }
+        did
     }
 
     fn press(&mut self, key: Key, home: &Home, cx: &Cx) -> Did {
@@ -1229,7 +1289,7 @@ impl Prompt {
             Code::Enter if plain && !(list && self.blank()) && self.voice.wait() => {
                 self.under = Under::Nothing;
             }
-            Code::Enter if plain => return self.start(home, cx),
+            Code::Enter if plain => return self.start(home, cx, None),
             Code::Tab if plain => match &self.under {
                 Under::Models(_) => self.under = Under::Nothing,
                 _ => self.open_models(home),
@@ -1570,6 +1630,9 @@ impl Part for Prompt {
                     .tap(Hit::Undo.tap()),
             );
         }
+        if let Some(head) = self.paid_head(home, cx) {
+            return Some(head);
+        }
         ready(home).then(|| match self.voice.now() {
             Some(now) => ends::head_of_voice(self.voice.head(&now), &self.pick, home, cx),
             None => ends::head(&self.shown(home), home, cx),
@@ -1590,15 +1653,19 @@ impl Part for Prompt {
                 enter: Hit::Start.tap(),
             };
             let enter = ends::key(cx, "Enter", "↵");
-            let action = if self.pick.unselected()
-                || picker::needs_connection(&self.pick.choice(home), home)
-            {
+            let choice = self.pick.choice(home);
+            let action = if self.pick.unselected() || picker::needs_connection(&choice, home) {
                 "review"
+            } else if self.paid_choice(&choice, home).is_some() {
+                "finish"
             } else {
                 "start"
             };
             let keys = self.voice.keys(&now, enter, action, taps);
             return ends::foot_of_voice(keys, &self.pick, home, cx);
+        }
+        if let Some(foot) = self.paid_foot(home, cx) {
+            return foot;
         }
         // The name that is being typed goes away, so it is no prompt yet.
         let text = self.field.text();
@@ -1623,7 +1690,7 @@ impl Part for Prompt {
             {
                 Enter::Search
             }
-            _ if open && blank => Enter::Choose,
+            _ if open && (blank || self.paid_choice(&choice, home).is_some()) => Enter::Choose,
             _ => Enter::Start,
         };
         // The heading of the names says what Esc does.
@@ -1699,6 +1766,11 @@ impl Part for Prompt {
             }
             return lines;
         }
+        if let Some(terms) = self.paid_lines(home, cx) {
+            lines.extend(news.unwrap_or_default());
+            lines.extend(terms);
+            return lines;
+        }
         let pick = self.shown(home);
         let keys = matches!(self.under, Under::Nothing) && self.voice.now().is_none();
         // A refusal or a list can occupy the row that normally shows the
@@ -1745,7 +1817,8 @@ impl Part for Prompt {
         match &self.under {
             Under::Nothing | Under::OpenRouter(..) => {}
             Under::Models(models) => {
-                let text = !self.field.text().trim().is_empty();
+                let text = !self.field.text().trim().is_empty()
+                    && self.paid_choice(&pick.choice(home), home).is_none();
                 lines.extend(models.lines(&pick, home, cx, text));
             }
             Under::Names { files, .. } => {
@@ -1763,16 +1836,16 @@ impl Part for Prompt {
     }
 
     fn key(&mut self, key: Key, home: &Home, cx: &Cx) -> Did {
-        self.unsay(cx);
-        self.now = cx.now;
-        self.note_ultra(home);
-        let did = self.press(key, home, cx);
-        self.keep_choice(home);
-        // What was started makes way for the choice once the person does anything else.
-        if did != Did::Pass && key != Key::plain(Code::Enter) {
-            self.started = None;
-        }
-        did
+        let commits = key == Key::plain(Code::Enter)
+            && !self.voice.is_open()
+            && (matches!(self.under, Under::Models(_) | Under::OpenRouter(..))
+                || matches!(self.lit(home), Some(Word::Target(_) | Word::Again(_))));
+        let check = if commits {
+            Check::Refresh
+        } else {
+            Check::Preview
+        };
+        self.handle_key(key, home, cx, check)
     }
 
     fn awaits_text(&self) -> bool {
@@ -1800,14 +1873,20 @@ impl Part for Prompt {
             self.unsay(cx);
         }
         self.now = cx.now;
+        if let Some(action @ (Hit::StartPaid(_) | Hit::RefreshPaid(_) | Hit::Resolve(_))) = &hit {
+            return self.paid_action(action, home, cx);
+        }
         if let Under::OpenRouter(search, _) = &mut self.under {
             match hit {
-                Some(Hit::OpenRouter(id)) if search.contains(&id) => self.choose_openrouter(id),
+                Some(Hit::OpenRouter(id)) if search.contains(&id) => {
+                    self.choose_openrouter(id);
+                    self.keep_choice(home, Check::Refresh);
+                }
                 Some(Hit::Filters) => {
                     return self.search_key(Key::plain(Code::Char('*')), home, cx);
                 }
                 Some(Hit::Undo) => return self.search_key(Key::plain(Code::Esc), home, cx),
-                Some(Hit::Start) => return self.search_key(Key::plain(Code::Enter), home, cx),
+                Some(Hit::Start) => return self.key(Key::plain(Code::Enter), home, cx),
                 _ => {
                     search.field.tap(tap, cell, cx);
                 }
@@ -1823,9 +1902,7 @@ impl Part for Prompt {
         };
         if let Some(code) = key.filter(|_| ready(home)) {
             self.started = None;
-            let did = self.press(Key::plain(code), home, cx);
-            self.keep_choice(home);
-            return did;
+            return self.key(Key::plain(code), home, cx);
         }
         self.hear(home, cx);
         if self.voice.sends() {
@@ -1841,6 +1918,7 @@ impl Part for Prompt {
         if self.field.tap(tap, cell, cx) {
             self.started = None;
             self.under = Under::Nothing;
+            self.update_paid(home, Check::Preview);
             return Did::Done;
         }
         // Without a login, the row that was tapped is gone.
@@ -1903,12 +1981,20 @@ impl Part for Prompt {
                     return Did::Done;
                 }
                 let did = self.choose(word, home);
-                self.keep_choice(home);
+                let check = if matches!(word, Word::Target(_) | Word::Again(_))
+                    && self.paid_choice(&self.pick.choice(home), home).is_some()
+                {
+                    self.under = Under::Nothing;
+                    Check::Refresh
+                } else {
+                    Check::Preview
+                };
+                self.keep_choice(home, check);
                 return did;
             }
             Hit::Login(login) => {
                 let did = self.start_on(login, home);
-                self.keep_choice(home);
+                self.keep_choice(home, Check::Preview);
                 return did;
             }
             // The letters of "folder" were on their way to a list, and this opens one.
@@ -1940,9 +2026,13 @@ impl Part for Prompt {
             | Hit::Speak
             | Hit::Microphone
             | Hit::Start
+            | Hit::StartPaid(_)
+            | Hit::RefreshPaid(_)
+            | Hit::Resolve(_)
             | Hit::Pick(_)
             | Hit::Login(_) => {}
         }
+        self.update_paid(home, Check::Preview);
         Did::Done
     }
 
@@ -1950,7 +2040,7 @@ impl Part for Prompt {
         true
     }
 
-    fn focus_input(&mut self, _home: &Home, _cx: &Cx) -> bool {
+    fn focus_input(&mut self, home: &Home, _cx: &Cx) -> bool {
         if self.voice.is_open() {
             return true;
         }
@@ -1961,6 +2051,7 @@ impl Part for Prompt {
                 self.under = Under::Nothing;
                 self.started = None;
                 self.field.move_to_end();
+                self.update_paid(home, Check::Preview);
             }
         }
         true
@@ -2004,9 +2095,10 @@ impl Part for Prompt {
         self.said.take_if(|said| said.tone == Tone::Done);
     }
 
-    fn focus(&mut self, here: bool, _home: &Home, _cx: &Cx) {
+    fn focus(&mut self, here: bool, home: &Home, _cx: &Cx) {
         if here {
             self.voice.close_guide();
+            self.update_paid(home, Check::Preview);
         }
     }
 
@@ -2023,6 +2115,7 @@ impl Part for Prompt {
     }
 
     fn changed(&mut self, home: &Home, cx: &Cx) {
+        self.paid.completed();
         self.projects.refresh(&self.history, &home.choices.projects);
         if picker::restricted(home) && matches!(self.under, Under::OpenRouter(..)) {
             self.under = Under::Nothing;
@@ -2060,7 +2153,7 @@ impl Part for Prompt {
         {
             self.keep_folder = true;
         }
-        self.keep_choice(home);
+        self.keep_choice(home, Check::Preview);
         // A folder can become bound while the highlight is on effort or Ultra.
         if let Under::Models(models) = &mut self.under
             && picker::connections_only(&self.pick.choice(home), home)
@@ -2130,11 +2223,13 @@ impl Part for Prompt {
             self.pick = Pick::of(&choice);
             self.keep_folder = true;
             (self.again, self.started, self.kept) = (None, None, None);
-            self.say(
-                Tone::Low,
-                "This session has no conversation to open. Enter starts it again.",
-                0,
-            );
+            let notice = match choice.target {
+                Target::Model(family) if Cost::for_family(family) == Cost::PerRequest => {
+                    "No saved conversation. Press Enter to review the cost in the pane."
+                }
+                _ => "This session has no conversation to open. Enter starts it again.",
+            };
+            self.say(Tone::Low, notice, 0);
             return Did::And(Then::Focus(Which::Prompt));
         }
         match (self.asks.pop_front(), reply) {
@@ -2162,7 +2257,20 @@ impl Part for Prompt {
                     });
                 }
             }
-            (Some(Ask::Start(start)), reply) => {
+            (Some(Ask::Start(mut start)), reply) => {
+                if start.paid {
+                    self.paid.clear();
+                    start.review = None;
+                    if matches!(
+                        reply,
+                        HomeReply::Refused {
+                            why: Refusal::Changed,
+                            ..
+                        }
+                    ) {
+                        start.key = new_key();
+                    }
+                }
                 let why = match reply {
                     HomeReply::Refused { say, .. } => start.refusal(say, self.me.as_deref()),
                     _ => CUT_OFF.into(),
@@ -2188,6 +2296,7 @@ impl Part for Prompt {
             (_, HomeReply::Refused { say, .. }) => self.say(Tone::Low, say, until),
             _ => {}
         }
+        self.update_paid(home, Check::Preview);
         self.send()
     }
 
@@ -2202,7 +2311,9 @@ impl Part for Prompt {
             .collect();
         // [prompt.start] A rollback must never turn an inferred start into
         // an ordinary one. Keep the whole queue together to preserve order.
-        let key = if pending.iter().any(|start| start.route.is_some()) {
+        let key = if pending.iter().any(|start| start.paid) {
+            "openrouter_queue"
+        } else if pending.iter().any(|start| start.route.is_some()) {
             "project_queue"
         } else {
             "pending"
@@ -2263,6 +2374,7 @@ mod tests {
     mod instead;
     mod limits;
     mod openrouter;
+    mod paid;
     mod projects;
     mod spoken;
 
@@ -2823,7 +2935,7 @@ Claude A   1 session                    resets Mon 7pm   71%
         let helium = "Helium xhigh\nNo signed-in login offers Helium.\n";
         assert_eq!(t.beside(60), helium);
         t.press("down right");
-        let glm = "GLM\nYou pay for each use, so it has no limit.\n";
+        let glm = "GLM\nOpenRouter bills per request. Check prices before starting.\n";
         assert_eq!(t.beside(60), glm);
         t.press("down");
         let mission = "Mission\nA manager picks the models and keeps the work going.\n";
