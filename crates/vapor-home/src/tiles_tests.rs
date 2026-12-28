@@ -1677,3 +1677,38 @@ fn session_column_shortens_ultra_before_losing_the_icon_or_login() {
     let line = fit::line(identity(s, &home, &cx), status, cx.width);
     assert_eq!(line.text(), "(Claude) clb · Fable ultra  ● Working");
 }
+
+// [sessions.chapters] OpenCode has no grant to send the conversation
+// to another model. Shorten the visible answer on this screen.
+#[test]
+fn opencode_shows_a_local_summary_only_for_the_current_turn() {
+    for width in [40, 60, 80, 120, 240] {
+        let mut home = busy();
+        let mut session = session(SessionState::Done);
+        session.client = Client::OpenCode;
+        session.summary.clear();
+        session.turn_end = None;
+        let mut recent = upload();
+        recent.session.clone_from(&session.id);
+        recent.moments = vec![
+            moment(MomentKind::Asked, "Fix the test"),
+            moment(
+                MomentKind::Said,
+                "**Two tests passed.**\n\nTest output follows.",
+            ),
+        ];
+        home.recent = vec![recent];
+        let cx = cx(width, 10);
+        assert_eq!(doing(&session, &home, &cx), "Two tests passed.");
+        home.recent[0]
+            .moments
+            .push(moment(MomentKind::Asked, "Repeat"));
+        assert_eq!(doing(&session, &home, &cx), "");
+        home.recent[0]
+            .moments
+            .push(moment(MomentKind::Update, "Turn interrupted."));
+        assert_eq!(doing(&session, &home, &cx), "Turn interrupted.");
+        session.summary = "A saved summary.".into();
+        assert_eq!(doing(&session, &home, &cx), session.summary);
+    }
+}

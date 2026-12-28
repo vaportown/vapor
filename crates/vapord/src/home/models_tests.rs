@@ -687,11 +687,11 @@ async fn opencode_has_a_row_once_the_person_set_it_up() {
     );
     let rows = read(&place.1);
     assert_eq!(rows[1].client, Client::OpenCode);
+    assert!(launch(&place.1, Family::DeepSeek, None).is_err());
     let families: Vec<_> = rows[1].models.iter().map(|m| m.family).collect();
     assert_eq!(
         families,
         [
-            Family::DeepSeek,
             Family::Kimi,
             Family::Glm,
             Family::Mistral,

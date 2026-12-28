@@ -653,7 +653,7 @@ fn interval(text: &str) -> Option<u64> {
 
 fn model(name: &str) -> Result<Family, String> {
     let mut all = Family::ALL.into_iter();
-    all.find(|f| f.name().eq_ignore_ascii_case(name))
+    all.find(|f| *f != Family::DeepSeek && f.name().eq_ignore_ascii_case(name))
         .ok_or_else(|| format!("Vapor knows no model called {name}."))
 }
 

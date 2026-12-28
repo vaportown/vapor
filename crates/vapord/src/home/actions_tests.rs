@@ -1025,6 +1025,23 @@ async fn reopening_a_legacy_mission_worktree_worker_backfills_its_missions_folde
     }
 }
 
+// [prompt.choice] Old screens can send an ID without opening search.
+#[test]
+fn deepseek_flash_is_refused_before_creating_a_session() {
+    let home = tempfile::tempdir().unwrap();
+    let state =
+        DaemonState::new(Default::default(), None, None).with_home_dir(home.path().to_owned());
+    let mut new = session("key", "Fix the build");
+    new.family = Family::OpenRouter;
+    new.openrouter_model = Some(
+        "deepseek/deepseek-v4.1-flash-1214"
+            .to_owned()
+            .try_into()
+            .unwrap(),
+    );
+    assert!(record(&state, "one".into(), new).is_err());
+}
+
 #[tokio::test]
 async fn openrouter_keeps_the_chosen_model_in_the_task() {
     let fake = FakeRex::new();
@@ -3069,6 +3086,24 @@ mod reviewed_openrouter {
             .unwrap();
         assert!(claim.reviewed() && claim.matches(&task, &review, task.created_at_secs));
         drop(claim);
+
+        // The active model can change before the retry arrives.
+        let mut switched = task.clone();
+        switched.account_id = Some(vapor_proto::AccountId(models::OPENCODE.into()));
+        let mut original = super::session(KEY, "Look around");
+        original.family = Family::OpenRouter;
+        original.openrouter_model = Some(review.model.clone());
+        let mut legacy = switched.clone();
+        legacy.facets.insert(OPENROUTER_START.into(), true.into());
+        assert!(confirm_start(&legacy, &original, None, Some(&review)).is_ok());
+        let mut current = Started::new(Family::Glm, None);
+        current.release = Some("z-ai/glm-5.3-flash".into());
+        switched
+            .facets
+            .insert(Started::FACET.into(), json!(current));
+        assert!(confirm_start(&switched, &original, None, Some(&review)).is_ok());
+        original.openrouter_model = Some("z-ai/glm-5.3-flash".to_owned().try_into().unwrap());
+        assert!(confirm_start(&switched, &original, None, None).is_err());
 
         // An earlier request is safe to look up after a policy change.
         state.connections_only_for_test(true);

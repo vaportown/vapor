@@ -128,10 +128,16 @@ fn confirm_start(
             "This request may have started. Check Sessions before trying again.",
         )
     };
-    let started = Started::of(task).ok_or_else(conflict)?;
+    // [prompt.start] The active choice follows the model in the pane.
+    // Older starts saved only a flag and kept the original choice there.
+    let started = match task.facets.get(OPENROUTER_START) {
+        Some(Value::Bool(true)) => Started::of(task),
+        Some(value) => serde_json::from_value::<Started>(value.clone()).ok(),
+        None => None,
+    }
+    .ok_or_else(conflict)?;
     let release = started.release.as_deref().ok_or_else(conflict)?;
-    if task.facets.get(OPENROUTER_START) != Some(&Value::Bool(true))
-        || task.prompt != new.prompt
+    if task.prompt != new.prompt
         || task.cwd != new.folder
         || task
             .facets
@@ -750,7 +756,7 @@ fn record(state: &DaemonState, id: String, new: NewSession) -> Result<TaskRecord
     };
     let mut started = Started::new(new.family, effort);
     if let Some(id) = new.openrouter_model {
-        if new.family != Family::OpenRouter {
+        if new.family != Family::OpenRouter || vapor_core::choice::deepseek_flash(id.as_str()) {
             return Err(No::new(
                 Refusal::Failed,
                 "Choose an OpenRouter model in Search OpenRouter.",
@@ -810,7 +816,7 @@ fn pin_openrouter(
             "retries": review.continue_turns
         }),
     );
-    task.facets.insert(OPENROUTER_START.into(), true.into());
+    task.facets.insert(OPENROUTER_START.into(), json!(started));
     Ok(())
 }
 

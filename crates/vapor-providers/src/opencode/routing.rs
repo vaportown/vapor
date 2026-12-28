@@ -46,14 +46,7 @@ pub const GLIMMER: Reviewed = Reviewed {
     note: "30B coding model",
 };
 
-pub const REVIEWED: [Reviewed; 11] = [
-    Reviewed {
-        id: "deepseek/deepseek-v4.1-flash-1214",
-        name: "DeepSeek V4.1 Flash",
-        canonical: "deepseek/deepseek-v4.1-flash-20261214",
-        tier: Tier::Daily,
-        note: "fast daily driver",
-    },
+pub const REVIEWED: [Reviewed; 10] = [
     Reviewed {
         id: "z-ai/glm-5.3-flash",
         name: "GLM 5.3 Flash",
@@ -348,6 +341,9 @@ impl Offer {
     fn parse(item: &Value) -> Option<Self> {
         let id = item["id"].as_str().filter(|m| valid_model(m))?;
         let canonical = item["canonical_slug"].as_str().filter(|m| valid_model(m))?;
+        if vapor_core::choice::deepseek_flash(id) || vapor_core::choice::deepseek_flash(canonical) {
+            return None;
+        }
         let has = |key: &str| {
             item["supported_parameters"]
                 .as_array()
@@ -642,13 +638,32 @@ mod tests {
     use proptest::prelude::*;
 
     const KIMI: &str = "moonshotai/kimi-k3";
-    const DEEPSEEK: &str = "deepseek/deepseek-v4.1-flash-1214";
+    const GLM: &str = "z-ai/glm-5.3-flash";
     const MISTRAL: &str = "mistralai/mistral-5-flash";
 
+    // [prompt.models] The full search and direct starts use this same catalog.
+    #[test]
+    fn deepseek_flash_is_absent_even_under_an_alias() {
+        let mut alias = fixture("lab/alias", "1e-7");
+        alias["canonical_slug"] = json!("deepseek/deepseek-v4.1-flash-20261214");
+        let catalog = Catalog::parse(&json!({"data": [
+            fixture("deepseek/deepseek-v4.1-flash-1214", "1e-7"),
+            fixture("deepseek/deepseek-v4-flash", "1e-7"),
+            alias,
+            fixture("deepseek/deepseek-v4-pro", "1e-7"),
+            fixture(MISTRAL, "1e-7")
+        ]}))
+        .unwrap();
+        assert_eq!(
+            catalog.offers().map(|o| o.id.as_str()).collect::<Vec<_>>(),
+            ["deepseek/deepseek-v4-pro", MISTRAL]
+        );
+        assert!(reviewed_by_id("deepseek/deepseek-v4.1-flash-1214").is_none());
+    }
+
     fn scheduled() -> Value {
-        let mut item = fixture(DEEPSEEK, "0.00000015");
+        let mut item = fixture(GLM, "0.00000015");
         item["context_length"] = json!(1048576);
-        item["canonical_slug"] = json!("deepseek/deepseek-v4.1-flash-20261214");
         item["pricing"] = json!({
             "prompt":"0.00000015","completion":"0.0000006","input_cache_read":"0.000000003",
             "overrides":[
@@ -665,21 +680,21 @@ mod tests {
     fn reserve_peak_rates_across_schedule_changes() {
         let item = scheduled();
         let catalog = Catalog::parse(&json!({"data":[item.clone()]})).unwrap();
-        let offer = catalog.get(DEEPSEEK).unwrap();
+        let offer = catalog.get(GLM).unwrap();
         assert_eq!(offer.provider()["max_price"]["prompt"], "0.300");
         assert_eq!(offer.provider()["max_price"]["completion"], "1.200");
         assert!(offer.provider().get("zdr").is_none());
         assert_eq!(offer.maximum.precise(), "$0.319488000");
         assert!(
             catalog
-                .affordable(DEEPSEEK, Usd::budget("0.31").unwrap())
+                .affordable(GLM, Usd::budget("0.31").unwrap())
                 .is_none()
         );
-        assert_eq!(catalog.affordable(DEEPSEEK, offer.maximum), Some(offer));
+        assert_eq!(catalog.affordable(GLM, offer.maximum), Some(offer));
         let mut changed = item;
         changed["pricing"]["overrides"][0]["completion"] = json!("0.000001201");
         let refreshed = Catalog::parse(&json!({"data":[changed]})).unwrap();
-        assert!(refreshed.within_selection(&catalog).get(DEEPSEEK).is_none());
+        assert!(refreshed.within_selection(&catalog).get(GLM).is_none());
     }
 
     #[test]
@@ -731,7 +746,7 @@ mod tests {
         let mut closed = fixture("openai/gpt-6-luna", "1e-7");
         closed["is_open_weight"] = json!(false);
         let catalog = Catalog::parse(&json!({"data":[
-            altered, fixture(DEEPSEEK, "1e-7"), closed
+            altered, fixture(GLM, "1e-7"), closed
         ]}))
         .unwrap();
         assert_eq!(
@@ -739,9 +754,9 @@ mod tests {
                 .reviewed()
                 .map(|o| o.id.as_str())
                 .collect::<Vec<_>>(),
-            vec![DEEPSEEK]
+            vec![GLM]
         );
-        assert_eq!(catalog.review(DEEPSEEK), Review::Supervised);
+        assert_eq!(catalog.review(GLM), Review::Supervised);
         assert_eq!(catalog.review(KIMI), Review::Supervised);
         assert_eq!(catalog.review("openai/gpt-6-luna"), Review::Supervised);
         assert!(!catalog.get("openai/gpt-6-luna").unwrap().open_weight);
@@ -847,10 +862,10 @@ mod tests {
 
     #[test]
     fn refresh_rejects_zdr_downgrade_or_price_and_revision_changes() {
-        let raw = Catalog::parse(&json!({"data":[fixture(DEEPSEEK,"2e-7"),fixture(KIMI,"2e-7")]}))
-            .unwrap();
+        let raw =
+            Catalog::parse(&json!({"data":[fixture(GLM,"2e-7"),fixture(KIMI,"2e-7")]})).unwrap();
         let zdr = ZdrDirectory::parse(&json!({"data":[
-            zdr_fixture(DEEPSEEK, "ds/strict", "2e-7", "1e-6", true),
+            zdr_fixture(GLM, "glm/strict", "2e-7", "1e-6", true),
             zdr_fixture(KIMI, "kimi/strict", "2e-7", "1e-6", true),
         ]}))
         .unwrap();
@@ -858,27 +873,22 @@ mod tests {
 
         // Dropping ZDR or losing strict ZDR fails refresh validation.
         let non_zdr = raw.apply_zdr(&zdr, false);
-        assert!(non_zdr.within_selection(&approved).get(DEEPSEEK).is_none());
+        assert!(non_zdr.within_selection(&approved).get(GLM).is_none());
 
         let loose_zdr = ZdrDirectory::parse(&json!({"data":[
-            zdr_fixture(DEEPSEEK, "ds/loose", "2e-7", "1e-6", false),
+            zdr_fixture(GLM, "glm/loose", "2e-7", "1e-6", false),
         ]}))
         .unwrap();
         let downgraded = raw.apply_zdr(&loose_zdr, true);
-        assert!(
-            downgraded
-                .within_selection(&approved)
-                .get(DEEPSEEK)
-                .is_none()
-        );
+        assert!(downgraded.within_selection(&approved).get(GLM).is_none());
 
         for (key, value) in [
-            ("canonical_slug", json!("deepseek/new-revision")),
+            ("canonical_slug", json!("z-ai/new-revision")),
             ("pricing", json!({"prompt":"1e-7","completion":"2e-6"})),
             ("pricing", json!({"prompt":"3e-7","completion":"1e-7"})),
             ("context_length", json!(262144)),
         ] {
-            let mut changed = fixture(DEEPSEEK, "2e-7");
+            let mut changed = fixture(GLM, "2e-7");
             changed[key] = value;
             let current = Catalog::parse(&json!({"data":[
                 changed, fixture(KIMI,"1e-7"), fixture(MISTRAL,"1e-7")
@@ -886,7 +896,7 @@ mod tests {
             .unwrap()
             .within_selection(&raw);
             assert_eq!(current.offers().count(), 1);
-            assert!(current.affordable(DEEPSEEK, Usd::MAX).is_none());
+            assert!(current.affordable(GLM, Usd::MAX).is_none());
             assert!(
                 current.affordable(KIMI, Usd::MAX).unwrap().input < raw.get(KIMI).unwrap().input
             );
@@ -897,7 +907,7 @@ mod tests {
     fn refresh_rejects_context_or_output_expansion_even_without_hold_increase() {
         let mut free = fixture("lab/model:free", "0");
         free["pricing"]["completion"] = json!("0");
-        let paid = fixture(DEEPSEEK, "2e-7");
+        let paid = fixture(GLM, "2e-7");
         let approved = Catalog::parse(&json!({"data":[free.clone(), paid.clone()]})).unwrap();
 
         let mut free_wider_context = free.clone();

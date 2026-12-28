@@ -483,9 +483,22 @@ pub fn doing(session: &Session, home: &Home, cx: &Cx) -> String {
         },
         SessionState::Done => session
             .turn_end
-            .map_or_else(|| session.summary.clone(), |end| end.label().into()),
+            .map_or_else(|| summary(session, home), |end| end.label().into()),
         _ => session.summary.clone(),
     }
+}
+
+/// [sessions.chapters] OpenCode text stays on the screen. Use the first
+/// paragraph of the latest answer while the conversation is in view.
+pub(crate) fn summary(session: &Session, home: &Home) -> String {
+    if session.client == Client::OpenCode
+        && session.summary.is_empty()
+        && let Some(last) = past(session, home.recent(&session.id)).last()
+        && matches!(last.kind, MomentKind::Said | MomentKind::Update)
+    {
+        return vapor_core::activity::shorten_message(&last.text);
+    }
+    session.summary.clone()
 }
 
 /// A finished step can have no output. Only the open step at the end can be waiting for leave.

@@ -32,7 +32,7 @@ mod connections;
 mod harness_login;
 mod local;
 mod opencode;
-pub use opencode::SummaryRoute;
+pub use opencode::{SummaryRoute, opencode_data};
 pub(crate) use opencode::{launch as openrouter_launch, openrouter_models};
 mod settings;
 mod shepherd;

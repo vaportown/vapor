@@ -409,6 +409,14 @@ pub fn client_start(home: &Home, client: Client) -> Option<Started> {
     })
 }
 
+pub(crate) fn retired(choice: &Choice) -> bool {
+    choice.target == Target::Model(Family::DeepSeek)
+        || choice
+            .openrouter_model
+            .as_ref()
+            .is_some_and(|id| choice::deepseek_flash(id.as_str()))
+}
+
 /// The last different choices that can be made again, newest first. The default isn't one of
 /// them, because Enter alone makes it.
 pub(crate) fn recent(home: &Home) -> Vec<Choice> {
@@ -418,6 +426,9 @@ pub(crate) fn recent(home: &Home) -> Vec<Choice> {
     let default = Pick::default().wanted(home);
     let mut found: Vec<Choice> = Vec::new();
     for old in &home.choices.recent {
+        if retired(old) {
+            continue;
+        }
         let offered = match old.target {
             Target::Model(family) => find(home, family).is_some(),
             Target::Mission => !home.models.is_empty(),
@@ -898,7 +909,7 @@ pub(crate) fn version_number(mut version: Vec<u32>) -> Option<String> {
 }
 
 /// `Opus`, or `Opus 5.5` while no login with a newer one has room. A model that is paid by
-/// use or runs on this computer always has its whole name, such as `DeepSeek V3.2`.
+/// use or runs on this computer always has its whole name, such as `Kimi K3`.
 pub(crate) fn name(family: Family, home: &Home) -> String {
     if family.client() == Client::OpenCode {
         return full(family, home);
@@ -1085,7 +1096,7 @@ pub(crate) fn refusal(pick: &Pick, home: &Home, cx: &Cx) -> Option<String> {
     }
     let target = choice.target;
     let name = Word::Target(target).text();
-    if missing(target, home) {
+    if retired(&choice) || missing(target, home) {
         return Some(format!(
             "{name} is unavailable. Press Tab to choose a model."
         ));
@@ -1694,6 +1705,27 @@ pub(crate) mod tests {
         }
     }
 
+    // [prompt.choice] The ID in an old draft must remain readable without becoming a start.
+    #[test]
+    fn deepseek_flash_cannot_be_picked_again_from_history() {
+        let mut home = sample();
+        let old = Choice {
+            target: Target::Model(Family::OpenRouter),
+            openrouter_model: Some(
+                "deepseek/deepseek-v4.1-flash-1214"
+                    .to_owned()
+                    .try_into()
+                    .unwrap(),
+            ),
+            ..Home::empty().choices.default
+        };
+        home.choices.recent = vec![old.clone(), model(Family::DeepSeek, Effort::High)];
+        assert!(recent(&home).is_empty());
+        let draft = Pick::of(&old);
+        assert!(refusal(&draft, &home, &CX).is_some());
+        assert_eq!(draft.choice(&home).openrouter_model, old.openrouter_model);
+    }
+
     #[test]
     fn earlier_choices_leave_out_the_default_and_what_nobody_offers() {
         let mut home = sample();
@@ -1860,7 +1892,7 @@ pub(crate) mod tests {
             words(&pick.choice(home))
         };
         assert_eq!(pick(&home, Client::Antigravity), "Neon xhigh");
-        assert_eq!(pick(&home, Client::OpenCode), "DeepSeek");
+        assert_eq!(pick(&home, Client::OpenCode), "Kimi");
         choice::make_default(&mut home.choices, &model(Family::Carbon, Effort::Low));
         assert_eq!(pick(&home, Client::Antigravity), "Carbon low");
         // Only a local model is set up.
@@ -1951,7 +1983,7 @@ pub(crate) mod tests {
         assert_eq!(folders.chosen(&home, None).as_deref(), Some(path.as_str()));
     }
 
-    /// Local makes a fourth model in OpenCode's row, and every width has a place for it.
+    /// Every width has room for a local model on OpenCode's row.
     #[test]
     fn every_word_fits_on_a_pane_of_any_width() {
         let mut home = sample();
