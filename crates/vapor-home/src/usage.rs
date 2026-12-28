@@ -1377,7 +1377,8 @@ impl Usage {
     /// row of the screen has some of the sentences.
     fn setting_rows(list: &List, cx: &Cx) -> settings::Rows {
         let room = usize::from(cx.room.unwrap_or(cx.rows));
-        list.rows(cx, room, cx.room.is_none())
+        // Keep one row for Review setup.
+        list.rows(cx, room.saturating_sub(1), cx.room.is_none())
     }
 
     fn settings(&self, home: &Home, cx: &Cx) -> Vec<Line> {
@@ -1386,7 +1387,15 @@ impl Usage {
         if let Some(at) = rows.at.get(self.item(&list.items)) {
             rows.lines[*at].marked = cx.focused;
         }
+        let review = Piece::tap(Tone::Title, "R  Review setup", settings::REVIEW);
         rows.lines
+            .insert(0, Line::new(settings::REVIEW, vec![review]));
+        rows.lines
+    }
+
+    fn review(&mut self) -> Did {
+        self.leave_settings();
+        Did::And(Then::Tap(Which::Setup, Tap(settings::REVIEW.into())))
     }
 
     /// Asks for the other value of a switch, or for this quality. The row shows it when the
@@ -1405,6 +1414,7 @@ impl Usage {
         let items = self.list(home).items;
         let at = self.item(&items);
         let to = match code {
+            Code::Char('r' | 'R') => return self.review(),
             Code::Enter | Code::Char(' ') => {
                 return items.get(at).map_or(Did::Done, |item| self.turn(item));
             }
@@ -1722,6 +1732,10 @@ impl Part for Usage {
                     from: None,
                 }));
             }
+            crate::controls::SETTINGS if !home.settings.rows.is_empty() => {
+                return self.carry_out(Act::Show(Step::Settings), home, cx);
+            }
+            settings::REVIEW if self.step == Some(Step::Settings) => return self.review(),
             "close" if self.step == Some(Step::Settings) => self.leave_settings(),
             "close" => self.close(),
             "separate" => {
@@ -1793,7 +1807,7 @@ impl Part for Usage {
     fn changed(&mut self, home: &Home, cx: &Cx) {
         self.find(home, cx);
         self.saved.take_if(|(was, _)| *was != home.settings);
-        // The last login went away, or an earlier daemon answers.
+        // The last login and connection went away, or an earlier daemon answers.
         let gone = home.settings.rows.is_empty()
             || home.usage.outlook == Outlook::NotSetUp && !picker::has_connections(home);
         if gone && self.step == Some(Step::Settings) {

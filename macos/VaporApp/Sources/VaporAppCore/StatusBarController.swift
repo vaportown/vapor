@@ -14,6 +14,9 @@ public final class StatusBarController: NSObject {
     public var onRequestOpenInRex: (() -> Void)? {
         didSet { popoverController.onRequestOpenInRex = onRequestOpenInRex }
     }
+    public var onRequestMissionChecks: (() -> Void)? {
+        didSet { popoverController.onRequestMissionChecks = onRequestMissionChecks }
+    }
     public var onRequestQuit: (() -> Void)? {
         didSet { popoverController.onRequestQuit = onRequestQuit }
     }

@@ -1708,7 +1708,8 @@ fn the_settings_take_the_place_of_the_logins() {
     // In a pane of 24 rows, each has one, and two sentences that nobody may miss.
     assert_eq!(
         text(&part.lines(&home, &alone)),
-        " Model quality for new sessions
+        " R  Review setup
+ Model quality for new sessions
 >(•) Best   Opus max, Astra persistent, Neon xhigh.
  ( ) Balanced  Opus, Astra, and Neon at medium.
 
@@ -1722,6 +1723,8 @@ fn the_settings_take_the_place_of_the_logins() {
    [✓] Also switch to another client
  [✓] Focus Needs you when idle
  [✓] Run Vapor Shepherd
+ [ ] Muse Glimmer hints
+     Send question lines to local Ollama.
  [✓] Summarize sessions
      Session text goes to Claude, Codex, or
      Antigravity, at most 20 cents a day.
@@ -1748,7 +1751,7 @@ fn the_settings_take_the_place_of_the_logins() {
         "Free ones only, never paid ones.  ↵ off"
     );
     // With more rows, the list has that sentence itself, and the last row goes on from there.
-    let more = Cx { rows: 26, ..alone };
+    let more = Cx { rows: 29, ..alone };
     assert!(text(&part.lines(&home, &more)).contains("\n     Free ones only, never paid ones.\n"));
     let then = "Claimed at a limit, or before they expire.  ↵ off";
     assert_eq!(foot(&part, &more), then);
@@ -1924,7 +1927,7 @@ fn the_highlight_stays_in_the_settings_and_with_its_item() {
     // An arrow too many doesn't leave them.
     assert_eq!(press(&mut part, &home, &pane, &[Code::Up]), Did::Done);
     assert_eq!(at(&part, &home), first);
-    assert_eq!(press(&mut part, &home, &pane, &[Code::Down; 10]), Did::Done);
+    assert_eq!(press(&mut part, &home, &pane, &[Code::Down; 11]), Did::Done);
     assert_eq!(at(&part, &home), last);
     press(&mut part, &home, &pane, &[Code::Home]);
     assert_eq!(at(&part, &home), first);
@@ -1963,7 +1966,7 @@ fn the_settings_close_only_when_there_is_nothing_to_set() {
         &[Code::Left, Code::Right, Code::Enter],
     );
     let shown = listed(&part, &home);
-    assert_eq!(shown.len(), 11);
+    assert_eq!(shown.len(), 12);
     part.reply_to(&add, HomeReply::Done, &home, &pane);
     assert_eq!(listed(&part, &home), shown);
 
@@ -1994,7 +1997,7 @@ fn settings_have_space_between_them_for_a_thumb_or_where_there_is_room() {
         (lines.len(), blank)
     };
     // One after the quality, one under the words above the switches, and one between them.
-    let (all, close, short) = ((35, 10), (26, 1), (18, 1));
+    let (all, close, short) = ((39, 11), (29, 1), (21, 1));
     let alone = |rows, width| Cx {
         rows,
         room: None,
@@ -2003,19 +2006,19 @@ fn settings_have_space_between_them_for_a_thumb_or_where_there_is_room() {
     let low = |rows| alone(rows, 48);
     for (pane, shown) in [
         (low(60), all),
-        (low(35), all),
-        (low(34), close),
-        (low(26), close),
-        (low(25), short),
+        (low(39), all),
+        (low(38), close),
+        (low(29), close),
+        (low(28), short),
         // Beside other parts, all of the sentences show. The others give way first.
-        (tall(48, 35), all),
-        (tall(48, 34), close),
+        (tall(48, 39), all),
+        (tall(48, 38), close),
         (tall(48, 5), close),
     ] {
         assert_eq!(rows(&pane), shown, "{pane:?}");
     }
     // On a phone, each quality has space above it, too.
-    assert_eq!(rows(&alone(20, 37)).1, 12);
+    assert_eq!(rows(&alone(20, 37)).1, 13);
 }
 
 #[test]

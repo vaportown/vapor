@@ -175,16 +175,21 @@ impl Row {
         (self.region, self.which, &self.key)
     }
 
-    pub fn is_summary_offer(&self) -> bool {
+    pub fn is_settings_offer(&self) -> bool {
         self.which == Which::Usage
             && self.asks
-            && self.key == vapor_proto::settings::Setting::SummarizeSessions.name()
+            && [
+                vapor_proto::settings::Setting::SummarizeSessions,
+                vapor_proto::settings::Setting::QuestionHints,
+            ]
+            .iter()
+            .any(|setting| self.key == setting.name())
     }
 
     /// Setup saves the list at its button. In Settings the switch itself sends the answer.
     /// Both need the whole sentence about readers and price in view.
     pub fn is_unread(&self) -> bool {
-        self.cut.missing && (self.which == Which::Setup && !self.asks || self.is_summary_offer())
+        self.cut.missing && (self.which == Which::Setup && !self.asks || self.is_settings_offer())
     }
 
     /// The cells of the shade behind the highlight and behind what the pointer is on. In the
