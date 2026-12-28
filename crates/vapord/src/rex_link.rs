@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! One open connection to Rex. It always holds the current layout, and it brings a pane
 //! forward without starting a program.

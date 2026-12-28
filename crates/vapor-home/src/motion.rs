@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Small motion: the sign of whatever works, the ring around a new start, and the light behind
 //! words that have just changed.

@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Keep one refusal tied to the original conversation across polling,
 //! redraws, failed launches and subsequent walks of the harness pool.

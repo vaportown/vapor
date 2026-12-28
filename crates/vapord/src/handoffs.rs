@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Removes old handoff files. The next client reads its file right after a switch, and later
 //! only the same session names it. The file holds the last lines of a terminal, and a copy of

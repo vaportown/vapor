@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Open the same screen from a personal terminal without forwarding arbitrary
 //! arguments or asking the shell to interpret a project folder.

@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Downloads, through the system `curl` the installer also uses: HTTPS only, redirects
 //! only to HTTPS, and a size limit on every read. Tests use an in-memory [`Fetch`].

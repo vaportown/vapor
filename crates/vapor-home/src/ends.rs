@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! The words around the prompt: above it what Enter starts and on which login, below it the
 //! folder and the keys, and at the bottom of the screen everything that had to be shortened.

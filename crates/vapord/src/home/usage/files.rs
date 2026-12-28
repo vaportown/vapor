@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Which logins use the instructions and tools of the person's first one. Vapor sees to that by
 //! itself for a login that has nothing of its own, and for undecided logins with their own files

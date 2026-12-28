@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Auto-stopping missions: shut a mission off once its brief is met, pause and ask the person
 //! when a check or time bound is reached (defaulting to ending as failed if unanswered), and

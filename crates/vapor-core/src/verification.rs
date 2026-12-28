@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Match a single test executable or a flat Node TAP stream to an exact
 //! selection. A successful exit with the wrong selection proves nothing.

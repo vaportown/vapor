@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! What a session's client says on its terminal and writes into no record: how much runs beside
 //! the turn, and in Codex the command that runs right now. Its wrapper says so whenever that

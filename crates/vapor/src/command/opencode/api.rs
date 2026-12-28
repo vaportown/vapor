@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Only the fixed OpenRouter TLS origin accepts a credential. Do not follow
 //! redirects, interpolate a model into a URL, log responses, or pass through

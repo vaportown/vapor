@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Copyright 2026 XTE Industries LLC
-# SPDX-License-Identifier: FSL-1.1-MIT
+# SPDX-License-Identifier: MIT
 
 # A pull request starts from the last build of main and compiles only what changed.
 # Main always compiles everything, then saves its build. Nothing else saves one: a pull

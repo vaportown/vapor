@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Copyright 2026 XTE Industries LLC
-# SPDX-License-Identifier: FSL-1.1-MIT
+# SPDX-License-Identifier: MIT
 
 # Builds the Lean 4 formalizations and differential oracle, verifies that the
 # compile-time axiom audit catches planted `sorry` (public and private), user

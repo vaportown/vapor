@@ -1,5 +1,5 @@
 # Copyright 2026 XTE Industries LLC
-# SPDX-License-Identifier: FSL-1.1-MIT
+# SPDX-License-Identifier: MIT
 
 """Package standalone Field and exercise the extracted executable in an empty project."""
 import json
@@ -31,6 +31,7 @@ with tempfile.TemporaryDirectory(prefix="field-package-") as workspace:
         package.extractall(root, filter="data")
     field = root / name / "vapor-field"
     assert (field.parent / "SOURCE_COMMIT").read_text().strip() == source
+    assert (field.parent / "LICENSE").read_bytes() == Path("LICENSE").read_bytes()
     if target.endswith("-linux-musl"):
         subprocess.run(["sh", "scripts/check-static-binary.sh", field], check=True)
     elif target.endswith("-linux-gnu"):

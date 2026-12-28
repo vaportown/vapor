@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Daemon-side coordination for host-exclusive login slots (such as Antigravity) and
 //! per-harness health telemetry.

@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! A local parent can send a bounded reply to a command inside one live
 //! child process tree. The caller must protect the contents independently.

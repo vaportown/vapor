@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 // [queue.first] Read Rex's current session ID, never terminal text or input events.
 // Rex.sdef calls these properties "current session", "remote", and "id".

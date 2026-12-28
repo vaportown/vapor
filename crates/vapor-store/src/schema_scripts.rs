@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 /// In the order they run. Each one can run again on a database that has its tables.
 pub const SCRIPTS: &[&str] = &[

@@ -1,6 +1,6 @@
 #!/bin/sh
 # Copyright 2026 XTE Industries LLC
-# SPDX-License-Identifier: FSL-1.1-MIT
+# SPDX-License-Identifier: MIT
 
 # Install a release with scripts/install.sh inside containers of several Linux systems, then
 # run the installed programs and have the CLI talk to the daemon it started.

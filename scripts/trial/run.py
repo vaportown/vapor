@@ -1,5 +1,5 @@
 # Copyright 2026 XTE Industries LLC
-# SPDX-License-Identifier: FSL-1.1-MIT
+# SPDX-License-Identifier: MIT
 
 """Uses Vapor as a person would: the built programs, Rex, and stand-ins for the clients, on a made-up person's computer.
 

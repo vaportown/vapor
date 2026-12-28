@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! In a narrow pane the three lists share one place below the prompt.
 //! The tab strip and a count of requests out of view stay within reach while scrolling.

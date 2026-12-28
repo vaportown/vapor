@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! The settings that Vapor starts Claude Code with. Claude Code takes only the last
 //! `--settings`, so all of them stand in one.

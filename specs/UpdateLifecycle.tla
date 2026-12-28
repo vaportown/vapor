@@ -1,7 +1,7 @@
 --------------------------- MODULE UpdateLifecycle ---------------------------
 (*
  * Copyright 2026 XTE Industries LLC
- * SPDX-License-Identifier: FSL-1.1-MIT
+ * SPDX-License-Identifier: MIT
  *
  * Formal TLA+ specification of Vapor's auto-update, manual update, manual and
  * withdrawn rollback, multi-step filesystem crash recovery, and daemon drain

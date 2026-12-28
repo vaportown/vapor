@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! cargo run --release -p vapor-core --example project_replay
 //! Add `-- cases.json` to score a separate JSON array of drafts instead.

@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! When Vapor last updated a client, and whether that worked. The daemon writes it down, and
 //! `vapor doctor` reads it.

@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! What the setup on the screen learns from this computer and does there: which clients are
 //! installed, who is signed in to them, and a service that keeps the daemon running.

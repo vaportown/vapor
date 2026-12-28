@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Pure PR shepherd reducer: evaluates live GitHub pull request state against
 //! tracked internal and external pull requests, produces idempotent courteous

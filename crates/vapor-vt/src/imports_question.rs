@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Claude Code's question about a project whose `CLAUDE.md` or rules import a file from another
 //! folder. It asks once on each login, before the first prompt, and nobody can work there until

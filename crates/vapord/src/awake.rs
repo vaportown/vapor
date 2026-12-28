@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Keep the computer awake during work, and on the charger while a reset is near.
 //! The system drops the request when the daemon ends.

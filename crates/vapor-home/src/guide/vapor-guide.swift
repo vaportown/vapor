@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 //
 // Shows a non-blocking floating setup guide beside Rex or macOS System Settings.
 // Vapor launches this helper when a setting must be turned on in another window,

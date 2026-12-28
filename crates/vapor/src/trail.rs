@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Invoke the locally installed Trail or ask the daemon for a read-only route forecast.
 use crate::VaporClient;

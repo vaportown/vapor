@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! From an empty home folder to a first session, with the real program in a real terminal. The
 //! client, Rex, the browser, and the daemon are stand-ins.

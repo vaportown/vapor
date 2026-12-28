@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! A new sign-in, freed slot, or policy change can make a switch possible before the next
 //! reset. Only a parked session samples availability. A sample is a reason

@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Free resets at a limit. The pool here is the daemon's list of logins, and a claim changes it
 //! as the daemon does.

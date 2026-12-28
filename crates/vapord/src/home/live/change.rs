@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! What happens to a session itself: it moves to another login, its client shortens the
 //! conversation, or Vapor opens it again.

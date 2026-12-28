@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Copyright 2026 XTE Industries LLC
-# SPDX-License-Identifier: FSL-1.1-MIT
+# SPDX-License-Identifier: MIT
 """Run all vapor-vt and vapor-core harnesses and check the pinned verifier's regular output."""
 
 import argparse

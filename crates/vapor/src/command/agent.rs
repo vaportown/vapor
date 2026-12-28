@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! A single hosted turn over the app's private pipes. The local model does
 //! not use this command, the subscription pool, or the daemon.

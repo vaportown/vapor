@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Somebody who asks for help or for a version gets a text. Vapor asks no daemon for it, takes
 //! no login, starts no other program, and writes no file. A word that a command doesn't know is

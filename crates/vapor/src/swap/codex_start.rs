@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Recognize one failure before Codex takes the assignment. A diagnostic in
 //! the middle of a conversation must never cause a prompt to be sent twice.

@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! What a request can do without a judge or the person, because its program has a familiar
 //! name. The options of `git`, `rg`, `jq`, `sort`, and `uniq` in these tables were tried on a

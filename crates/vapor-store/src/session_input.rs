@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! What a person sends to a session, until its wrapper has typed it. The text is here only
 //! until then. A receipt never has it.

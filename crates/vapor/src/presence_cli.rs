@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! `vapor presence` and `vapor attention`. Vapor doesn't watch whether the person is free,
 //! and keeps no line for their attention. Both commands stay for one release, because agents

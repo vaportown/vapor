@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! The pinned OpenCode client can request text chat and function tools. Build
 //! a new request from those fields. Caller pricing, plugins, fallback models,

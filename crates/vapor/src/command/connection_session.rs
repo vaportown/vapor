@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Interactive sessions billed outside the subscription pool. There is no lease, limit
 //! detector, reviewer, prompt retry, or handoff. Only the person talks to the native client.

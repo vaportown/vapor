@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! The list, tried on pools of logins. `A` to `D` are Claude Code logins, `X` and `Y` Codex,
 //! and `G` is Antigravity.

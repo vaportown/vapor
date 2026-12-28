@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! One broker per supervised PTY. Scope the listener to one client lifetime,
 //! one selected source, and the one model the person named. The only

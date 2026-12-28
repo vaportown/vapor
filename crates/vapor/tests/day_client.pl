@@ -1,6 +1,6 @@
 #!/usr/bin/env perl
 # Copyright 2026 XTE Industries LLC
-# SPDX-License-Identifier: FSL-1.1-MIT
+# SPDX-License-Identifier: MIT
 
 # Plays Claude Code and Codex for one session that works through every login, in
 # e2e_pty_rotation.rs. The request is a piece of work in ten steps, and each login has room

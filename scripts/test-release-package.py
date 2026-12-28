@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Copyright 2026 XTE Industries LLC
-# SPDX-License-Identifier: FSL-1.1-MIT
+# SPDX-License-Identifier: MIT
 
 """Package a pull request's Trail pin under a different workflow revision, offline."""
 import hashlib
@@ -185,8 +185,8 @@ def exercise(version, change="", digest=None):
         build.mkdir(parents=True)
         for binary in ("vapor-runtime", "vapor-plugin-host"):
             (build / binary).write_bytes(binary.encode())
-        for doc in ("LICENSE", "README.md"):
-            (root / doc).write_text(doc)
+        shutil.copy(ROOT / "LICENSE", root)
+        (root / "README.md").write_text("README.md")
         env = dict(PATH=f"{scripts}:{Path(sys.executable).parent}:{os.defpath}", HOME=directory, GIT_CONFIG_NOSYSTEM="1", TAG=TAG, TARGET=TARGET)
         subprocess.run(["git", "init", "-q"], cwd=root, env=env, check=True)
         for release in ("0.7.0", TAG[1:]):
@@ -205,6 +205,9 @@ def exercise(version, change="", digest=None):
             helper = f"vapor-trail-{version}"
             expected = ["vapor", "vapord", "vapor-plugin-host", helper, "LICENSE", "README.md", "SOURCE_COMMIT"]
             assert package.getnames() == [f"{PREFIX}/{name}" for name in expected]
+            notice = package.extractfile(f"{PREFIX}/LICENSE").read()
+            assert notice == (ROOT / "LICENSE").read_bytes()
+            assert notice.startswith(b"MIT License\n")
             daemon = package.getmember(f"{PREFIX}/vapord")
             assert daemon.islnk() and daemon.linkname == f"{PREFIX}/vapor"
             assert package.extractfile(f"{PREFIX}/{helper}").read() == PAYLOAD

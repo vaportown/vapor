@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! The model families that Vapor knows, and the release that a model's ID names.
 use serde::{Deserialize, Serialize};

@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! A single subscription turn. Only the host-selected low Terra release is
 //! eligible. There is no fallback to Codex's default model or an API key.

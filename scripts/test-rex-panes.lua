@@ -1,5 +1,5 @@
 -- Copyright 2026 XTE Industries LLC
--- SPDX-License-Identifier: FSL-1.1-MIT
+-- SPDX-License-Identifier: MIT
 
 -- Run from the repository root with lua scripts/test-rex-panes.lua.
 -- Exercise the script that looks at a lost session's pane with an in-memory Rex and no server.

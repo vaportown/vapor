@@ -1,5 +1,5 @@
 # Copyright 2026 XTE Industries LLC
-# SPDX-License-Identifier: FSL-1.1-MIT
+# SPDX-License-Identifier: MIT
 
 """Sessions that somebody starts by hand, with `vapor claude` typed in a pane or in another terminal."""
 import subprocess, sys, time

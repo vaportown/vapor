@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Steps that the person takes in another window: one that waits in Vapor Browser, and the
 //! sign-in of a login. The answer opens that window, and only for the item that was on screen.

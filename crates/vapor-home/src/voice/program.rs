@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Where the program that listens comes from. Vapor carries it inside itself and writes it into
 //! its private folder at the first F2, so nothing has to be installed or downloaded for it.

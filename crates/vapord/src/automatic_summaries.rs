@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! A local, person-controlled consumer of the host's public session events.
 use super::{DaemonState, Guard, Origin, chapters, refusal};

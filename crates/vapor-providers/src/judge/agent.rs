@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! One app request on one local harness. Reuse the isolated clients and
 //! cancellation machinery without entering the approval or rotation loops.

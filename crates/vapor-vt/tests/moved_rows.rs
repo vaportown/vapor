@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! A client that knows its terminal moves the rows that stay the same and draws only the
 //! letters that change. Claude Code 2.1.357 does so when the terminal answers its questions

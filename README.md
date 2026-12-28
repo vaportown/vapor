@@ -328,4 +328,6 @@ Read [the product spec](SPEC.md) for the behavior under test and [the contributo
 
 ## License
 
-Vapor is source available under [FSL-1.1-MIT](LICENSE).
+You can use, modify, and distribute the code in this repository under the [MIT License](LICENSE), including in commercial products. Keep the copyright and permission notices with copies or substantial portions of the code.
+
+For a published release, check the `LICENSE` file in its archive.

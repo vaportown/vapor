@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! The panel and the author's preview share the same measurements and painter.
 //! An image is always redundant with a reading in the same row.

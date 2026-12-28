@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Older commands still read presence and the empty attention queue after an update.
 //! Vapor Browser uses its own window rules only when POST /v2/attention returns 404.

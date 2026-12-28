@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Vapor's notification records, without I/O: what a record says and the checks it
 //! passes, its lifecycle as one state machine, and the answer rules. `vapor-store` keeps

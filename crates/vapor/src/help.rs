@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 /// Root help. It names commands, flags, and placeholders by their glossary names only;
 /// the retired names in `crate::compat::aliases` keep working without being listed.

@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Codex can drop a configuration field in an automatic update. Check the installed
 //! program without opening a session or reading the person's profile.

@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! A private, short-lived process for inspecting the OS request from another process.
 use std::io::{self, BufRead, Write};

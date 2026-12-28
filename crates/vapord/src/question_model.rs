@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Optional confirmation of a single line chosen locally. Only an already
 //! loaded model can run, once per revision, with no backlog. The model can

@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Wire types for `vapor shepherd sweep`: a read-only audit of sessions, Rex panes,
 //! Git worktrees, pull requests, and landings to surface orphaned or unfinished work.

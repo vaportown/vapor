@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! A session can open an ordinary question on its own connection. Closing
 //! the request retires it. No other caller can look up a person's reply.

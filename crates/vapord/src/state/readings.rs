@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! When Vapor reads what is left on every login. It starts each client for that, so it takes
 //! its time. But a session that waits for a login goes on only once a reading shows room.

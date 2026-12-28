@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! [work.request] Address the session that owns a task, never a display name.
 //! Reserve the wrapper's ordinary idle prompt. Session messages carry no work text.

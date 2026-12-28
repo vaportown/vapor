@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Whole missions, with stand-ins for Rex, the logins, and the clients. The database, the
 //! daemon's records, and the programs that the clients are, are real. The clock moves by hand.

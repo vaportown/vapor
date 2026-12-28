@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Compare a completed turn, its source generation and its immediately preceding
 //! digest in one local transaction. Privacy-sensitive text stays in its search copy.

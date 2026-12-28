@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! One permission for one declaration. The daemon delivers the person's answer
 //! to this caller. The command never types a key or changes an approval setting.

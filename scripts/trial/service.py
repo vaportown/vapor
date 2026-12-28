@@ -1,5 +1,5 @@
 # Copyright 2026 XTE Industries LLC
-# SPDX-License-Identifier: FSL-1.1-MIT
+# SPDX-License-Identifier: MIT
 
 """Stands in for the part of the system that keeps Vapor's daemon running: launchd on macOS, systemd on Linux.
 

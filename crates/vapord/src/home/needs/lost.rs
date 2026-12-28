@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! One item for the sessions that ended with Rex. A restart of Rex or of the machine ends every
 //! session, and nothing brings them back unless the person turned recovery on.

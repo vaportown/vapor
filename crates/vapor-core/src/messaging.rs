@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Pure delivery etiquette for courteous session messaging: decides when a
 //! queued message may be typed into a wrapped session, whether to route it

@@ -1,5 +1,5 @@
 # Copyright 2026 XTE Industries LLC
-# SPDX-License-Identifier: FSL-1.1-MIT
+# SPDX-License-Identifier: MIT
 
 """Exercise the exact distribution archive from this checkout."""
 import argparse
@@ -61,6 +61,7 @@ with tempfile.TemporaryDirectory(prefix="vapor-release-", dir="/tmp") as tempora
     assert (extracted / "vapor").samefile(extracted / "vapord")
     assert not (extracted / "vapor").samefile(extracted / "vapor-plugin-host")
     assert (extracted / "SOURCE_COMMIT").read_text().strip() == source
+    assert (extracted / "LICENSE").read_bytes() == Path("LICENSE").read_bytes()
     if os.environ.get("VAPOR_SIZE_MODE"):
         assert os.environ["VAPOR_BUILD_COMMIT"] == source
     # Surface size deltas before subprocess smoke tests. Keep the original

@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! A libproc call may wait inside the kernel. Let the terminal abandon a
 //! probe without creating a new thread for every stalled call.

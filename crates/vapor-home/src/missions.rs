@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! The list of missions. Each has one row: what it is called, the code of its repository, what
 //! it used in the last seven days, and what it does or when Vapor looks at it again. A bar

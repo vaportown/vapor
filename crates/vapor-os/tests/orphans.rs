@@ -1,5 +1,5 @@
 // Copyright 2026 XTE Industries LLC
-// SPDX-License-Identifier: FSL-1.1-MIT
+// SPDX-License-Identifier: MIT
 
 //! Only Linux adopts orphans, and it does so for the whole process, so this has its own.
 #![cfg(target_os = "linux")]

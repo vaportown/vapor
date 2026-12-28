@@ -1,5 +1,5 @@
 -- Copyright 2026 XTE Industries LLC
--- SPDX-License-Identifier: FSL-1.1-MIT
+-- SPDX-License-Identifier: MIT
 
 -- Installed only on a host that chooses automatic generation. A change of
 -- authority fences every pending and in-flight read, even off then on in one second.
