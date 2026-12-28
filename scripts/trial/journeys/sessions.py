@@ -10,7 +10,7 @@ from journeys import journey
 
 @journey("sessions.count", "sessions.search", "sessions.rex-untouched", "sessions.open", limit=200)
 def in_the_list(home):
-    """A working session asks for permission and moves from last to first on both screens."""
+    """Open the middle tab and keep its place while a different session asks for permission."""
     home.login("claude")
     home.login("codex")
     home.approvals("off")
@@ -23,12 +23,12 @@ def in_the_list(home):
     def own():
         return [(name, [tab for _, tab, _ in tabs]) for _, name, tabs in home.app.tree() if name in ("Mine", "Notes")]
     before = own()
-    for prompt, model, folder in (("Sort the photos", "opus", "atlas"), ("Name the page", "sol", "zoo"),
-                                  ("Rotate the keys", "sonnet", "atlas")):
+    for prompt, model, folder in (("Name the page", "sol", "atlas"), ("Rotate the keys", "sonnet", "oak"),
+                                  ("Sort the photos", "opus", "zoo")):
         home.start_session(prompt, model, folder=folder)
     me.sees("1 working", "2 done")
     me.key("ctrl+f")
-    titles = ["Rotate the keys", "Name the page", "Sort the photos"]
+    titles = ["Name the page", "Rotate the keys", "Sort the photos"]
 
     def tabs():
         return [title for _, name, group in home.app.tree() if name == "◎ Sessions"
@@ -41,24 +41,28 @@ def in_the_list(home):
         return [title for line in rows for title in titles if title in line[:52]]
 
     def ordered(expected):
-        until(lambda: shown() == tabs() == expected,
-              lambda: f"Vapor shows {shown()} and Rex shows {tabs()}, expected {expected}")
+        until(lambda: shown() == expected and tabs() == titles,
+              lambda: f"Vapor shows {shown()}, expected {expected}. Rex shows {tabs()}, expected {titles}")
 
     ordered(titles)
     me.picture("all")
     me.key("tab", "shift+tab")
     home.check(shown() == titles, "Tab or Shift+Tab changed the session list")
-    home.tell("Sort the photos", "steps", steps=[["run", "ls photos", "List the photos"]])
-    pending = ["Sort the photos", "Rotate the keys", "Name the page"]
-    ordered(pending)
-    me.picture("needs-you")
     me.key("ctrl+f")
     me.type("keys")
     until(lambda: shown() == ["Rotate the keys"], lambda: f"Search shows {shown()}")
-    home.check(tabs() == pending, "Search moved the tabs in Rex")
+    home.check(tabs() == titles, "Search moved the tabs in Rex")
     me.picture("found")
     me.key("enter", "ctrl+r")
     home.front("Rotate the keys", "Done.")
+    active = home.app.front_tab()
+    home.tell("Sort the photos", "steps", steps=[["run", "ls photos", "List the photos"]])
+    until(lambda: home.client("Sort the photos")["state"] == "menu", "The client didn't ask")
+    home.check(home.app.front_tab() == active, "The request took focus from the session")
+    me.key("esc", "esc")
+    me.sees("1 needs you", "2 done")
+    ordered(["Sort the photos", "Name the page", "Rotate the keys"])
+    me.picture("needs-you")
     home.check(own() == before, f"the person's own groups were {before} and are {own()}")
     home.check(len(home.app.tree()) <= 5, f"Vapor made more than three groups: {[name for _, name, _ in home.app.tree()]}")
 
