@@ -108,7 +108,7 @@ pub(crate) fn passing(step: usize, (x, y): (u16, u16)) -> usize {
     /// From one light to the next, in cells. A power of two, so that no step is out of line.
     const APART: usize = 128;
     /// The cells that light up before the front comes.
-    const AHEAD: usize = 4;
+    const AHEAD: usize = 3;
     let at = usize::from(x) + 2 * usize::from(y);
     let behind = step.wrapping_mul(2).wrapping_add(AHEAD).wrapping_sub(at) % APART;
     level(behind as f32 - AHEAD as f32)

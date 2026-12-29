@@ -208,20 +208,15 @@ impl Grid {
         changed
     }
 
-    pub(crate) fn light(&mut self, at: (u16, u16), look: Look) -> bool {
+    /// Puts another paper behind this cell. Its letter, color, and weight stay the same.
+    pub(crate) fn shade(&mut self, at: (u16, u16), paper: Option<Paint>) -> bool {
         let at = self.place(at);
         let Some(cell) = self.cells.get_mut(at) else {
             return false;
         };
-        let changed = cell.look != look;
-        cell.look = look;
+        let changed = cell.look.paper != paper;
+        cell.look.paper = paper;
         changed
-    }
-
-    /// Puts another paper behind this cell. Its letter, color, and weight stay the same.
-    pub(crate) fn shade(&mut self, at: (u16, u16), paper: Option<Paint>) -> bool {
-        let look = self.cells.get(self.place(at)).map(|cell| cell.look);
-        look.is_some_and(|look| self.light(at, Look { paper, ..look }))
     }
 
     /// Adds the bytes for these cells, and for nothing else.

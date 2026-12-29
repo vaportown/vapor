@@ -92,6 +92,7 @@ pub const SHOWN: f32 = 0.045;
 /// Shades of a light that passes behind words, from its edge to its middle. Only they move. The
 /// words in front keep their color and their weight.
 const LIGHT: [f32; 3] = [0.02, 0.035, 0.05];
+const _: () = assert!(LIGHT[2] < MARKED, "a light stays weaker than the highlight");
 
 /// The terminal's own colors for text and background.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

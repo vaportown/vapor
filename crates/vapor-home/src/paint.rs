@@ -178,7 +178,9 @@ impl Canvas {
                 canvas.put(spot, row, paper);
                 // A cue lights one place. The highlight already stands out, so nothing else
                 // passes there.
-                if let Some(light) = cue.and_then(|_| Light::new(cue, spot, row, paper)) {
+                if cue.is_some()
+                    && let Some(light) = Light::new(cue, spot, row, paper)
+                {
                     canvas.lights.push(light);
                     cue = None;
                 } else if !lit {
@@ -1291,7 +1293,6 @@ mod tests {
                 .chain(without.iter().map(|theme| (theme, false)))
             {
                 let base = Canvas::new(&frame, ROWS, theme).grid;
-                let chosen = frame.rows.iter().find(|row| row.marked).unwrap().y;
                 let (words, before) = (still(&base), looks(&base));
                 let mut canvas = Canvas::with_cue(&frame, ROWS, theme, cue);
                 let mut lit = 0;
@@ -1306,8 +1307,15 @@ mod tests {
                             continue;
                         }
                         // The highlight stands out already. Only a cue can light its row.
-                        let row = (i / usize::from(frame.cols)) as u16;
-                        assert!(cue.is_some() || row != chosen, "step {step}");
+                        let y = (i / usize::from(frame.cols)) as u16;
+                        let row = frame.rows.iter().find(|row| row.y == y).unwrap();
+                        let tone = tones[row.key.parse::<usize>().unwrap() / texts.len()];
+                        let may = if row.marked {
+                            cue.is_some()
+                        } else {
+                            tone == Tone::Flow
+                        };
+                        assert!(may, "step {step}, {cue:?}, {tone:?}");
                         lit += 1;
                         let Some(Paint::Rgb(gray @ Rgb([r, g, b]))) = now.paper else {
                             panic!("{now:?}")

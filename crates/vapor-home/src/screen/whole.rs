@@ -387,7 +387,7 @@ fn a_terminal_shows_the_frame_when_a_day_without_sessions_follows() {
 // [screen.rows] [screen.widths] [sessions.live]
 #[test]
 fn a_landing_shows_a_gray_light_behind_its_second_row_and_nowhere_else() {
-    use vapor_proto::home::TurnEnd;
+    use vapor_proto::home::{Live, Now, TurnEnd};
     let theme = Theme {
         motion: true,
         colors: Some(Colors {
@@ -396,19 +396,43 @@ fn a_landing_shows_a_gray_light_behind_its_second_row_and_nowhere_else() {
         }),
         ..Theme::default()
     };
-    for cols in [40, 60, 80, 100, 160, 240] {
+    let widths = [40, 60, 80, 100, 160, 240].into_iter();
+    for (cols, chosen) in widths.flat_map(|cols| [(cols, false), (cols, true)]) {
         let mut home = sample::busy();
-        home.sessions.truncate(4);
+        home.sessions.truncate(6);
         home.needs.clear();
         home.missions.clear();
-        home.live.clear();
+        // The first one answers, the second one is done, and the others land.
+        home.live = vec![Now {
+            id: home.sessions[0].id.clone(),
+            live: vec![Live::Output {
+                at: sample::NOW,
+                count: 220,
+            }],
+        }];
         for (i, session) in home.sessions.iter_mut().enumerate() {
             session.title = format!("Task {i}");
-            session.state = SessionState::Done;
-            session.turn_end = Some(TurnEnd::Landing);
+            session.state = match i {
+                0 => SessionState::Working,
+                _ => SessionState::Done,
+            };
+            session.turn_end = (i > 1).then_some(TurnEnd::Landing);
             session.summary = "demo/site#8 checks passed".into();
         }
+        let landing = home.sessions[2].id.clone();
         let mut screen = opened(home, true, cols, 40);
+        if chosen {
+            screen.move_to(Which::Sessions);
+            screen.stale = true;
+            for i in 0.. {
+                let mut rows = screen.frame().rows.iter();
+                if rows.any(|row| row.marked && row.key == landing) {
+                    break;
+                }
+                assert!(i < 12, "{cols} columns");
+                screen.input(Input::Key(Key::plain(Code::Down)), 1_000 + i * 500);
+            }
+        }
         let mut canvas = Canvas::new(screen.frame(), 40, &theme);
         let cells = |canvas: &Canvas| -> Vec<_> {
             let runs = canvas.grid.runs().into_iter();
@@ -418,6 +442,12 @@ fn a_landing_shows_a_gray_light_behind_its_second_row_and_nowhere_else() {
                 if letters.len() != usize::from(run.width) {
                     letters = vec!['\u{fffd}'; run.width.into()];
                 }
+                // The sign of what works turns.
+                let turns = |c: &char| ('\u{2800}'..='\u{28ff}').contains(c);
+                letters
+                    .iter_mut()
+                    .filter(|c| turns(c))
+                    .for_each(|c| *c = '●');
                 let places = (run.x..).map(move |x| (run.y, x));
                 places.zip(letters).map(move |(at, c)| (at, c, run.look))
             })
@@ -449,7 +479,9 @@ fn a_landing_shows_a_gray_light_behind_its_second_row_and_nowhere_else() {
         // Updates can show the same sessions again.
         let places = canvas.grid.text().matches("Landing · demo/").count();
         assert!(places >= 4, "{cols} columns: {places}");
-        assert_eq!(words.len(), places, "{cols} columns: {words:?}");
+        // The highlight stands out already.
+        let lit = places - usize::from(chosen);
+        assert_eq!(words.len(), lit, "{cols} columns: {words:?}");
         let landing = |words: &String| words.starts_with("Landing · demo/");
         assert!(words.iter().all(landing), "{cols} columns: {words:?}");
     }
