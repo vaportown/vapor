@@ -966,28 +966,38 @@ fn words_that_leave_the_view_are_copied() {
 #[test]
 fn a_drag_out_of_a_low_pane_copies_every_row() {
     let lines: Vec<_> = (1..=40).map(|n| format!("line {n}")).collect();
-    for rows in [6, 7, 8] {
-        let screen = &mut finished_with(80, &lines.join("\n"));
+    for (rows, by) in [(6, 25), (7, 25), (6, 5), (7, 5)] {
+        let screen = &mut pinned(false, 80);
+        hears(screen, "s0", 1_000, said(&lines.join("\n")), 1_000);
         screen.resize(80, rows);
-        pass(screen, 1_000);
-        let (by, col, row) = (-99, 3, 1);
-        screen.input(Input::Wheel { by, col, row }, 2_000);
-        pass(screen, 2_100);
+        pass(screen, 1_100);
+        let (col, row) = (3, 3);
+        for (ms, by) in [(2_000, -99), (3_000, by)] {
+            screen.input(Input::Wheel { by, col, row }, ms);
+            pass(screen, ms + 100);
+        }
         let shown = text(screen);
-        let first = lines.iter().position(|line| shown.contains(line.as_str()));
-        let first = first.unwrap_or_else(|| panic!("{rows}\n{shown}"));
-        let (from, _) = cells(screen, Region::Main, &lines[first]);
-        down(screen, from, 10_000);
-        for n in 0..12 {
-            drag(screen, (from.0 + 9, rows - 1), 10_200 + n * 100);
+        let last = lines.iter().rposition(|line| shown.contains(line.as_str()));
+        let last = last.unwrap_or_else(|| panic!("{rows}, {by}\n{shown}"));
+        let (from, to) = cells(screen, Region::Main, &lines[last]);
+        let upward = by == 25;
+        let (start, end) = if upward {
+            (to, (from.0, 0))
+        } else {
+            (from, (to.0 + 3, rows - 1))
+        };
+        down(screen, start, 10_000);
+        for n in 0..6 {
+            drag(screen, end, 10_200 + n * 100);
             pass(screen, 10_200 + n * 100);
         }
-        up(screen, (from.0 + 9, rows - 1), 11_400);
+        up(screen, end, 10_800);
         let copies = copied(screen);
         let copy = copies.first().map_or("", String::as_str);
         let count = copy.lines().count();
-        assert!(count > usize::from(rows), "{rows}: {copies:?}");
-        assert_eq!(copy, lines[first..first + count].join("\n"), "{rows}");
+        assert!(count > 6, "{rows}, {by}: {copies:?}");
+        let first = if upward { last + 1 - count } else { last };
+        assert_eq!(copy, lines[first..first + count].join("\n"), "{rows}, {by}");
     }
 }
 

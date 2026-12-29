@@ -269,6 +269,15 @@ fn every_field_selects_copies_cuts_and_puts_back_in_the_same_way() {
         assert_eq!(marked(screen), "", "{name}");
         says(screen, TEXT);
 
+        // Right after a drag, a press is a first click. It takes no word.
+        let (from, to) = cells(screen, "the");
+        down(screen, from, 18_400);
+        drag(screen, to, 18_500);
+        up(screen, to, 18_550);
+        down(screen, from, 18_700);
+        up(screen, from, 18_750);
+        assert_eq!(marked(screen), "", "{name}");
+
         // The next letter takes its place.
         key(screen, Code::All, false, 19_000);
         screen.input(pressed('n'), 19_100);
