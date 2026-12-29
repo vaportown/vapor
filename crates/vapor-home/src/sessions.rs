@@ -720,11 +720,11 @@ impl Part for Sessions {
         self.open
     }
 
-    fn focus_input(&mut self, _home: &Home, _cx: &Cx) -> bool {
+    fn focus_input(&mut self, _home: &Home, cx: &Cx) -> bool {
         if !self.open {
             return false;
         }
-        self.field.move_to_end();
+        self.field.tap_beside(cx);
         true
     }
 

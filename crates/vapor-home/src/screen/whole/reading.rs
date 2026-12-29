@@ -27,7 +27,13 @@ fn places() -> Vec<(&'static str, Screen, Region, &'static str)> {
     press(&mut keys, Code::Char('?'), 1_000);
     let mut updates = opened(updates::day(), true, 240, 43);
     updates::say(&mut updates, "s1", "First update", 1_000);
+    let mut message = busy(80);
+    let need = &message.home.needs[0];
+    let (session, version) = (need.session.clone(), queue::version(need));
+    message.read_from(session.unwrap(), Some(version));
     let connect = opened(sample::first_run(), true, 80, 40);
+    let mut found = busy(80);
+    key(&mut found, Code::Char('f'), true, 1_000);
     let (page, side, tile) = (Region::Main, Region::Side, Region::Tiles);
     vec![
         ("a session", pinned(true, 80), page, "holds the lock"),
@@ -39,10 +45,12 @@ fn places() -> Vec<(&'static str, Screen, Region, &'static str)> {
             "holds the lock",
         ),
         ("an answer", finished_screen(80), page, "First sentence"),
+        ("a message", message, page, "staging --dry-run"),
         ("a mission", mission(80), side, "places read the"),
         ("one beside others", mission(164), side, "places read the"),
         ("a request", busy(80), page, "staging --dry-run"),
-        ("a list", busy(80), page, TITLE),
+        ("a list", found, page, TITLE),
+        ("a card", busy(80), tile, TITLE),
         ("a tile", busy(164), tile, "flaky upload"),
         ("the updates", updates, side, "First update"),
         ("the keys", keys, page, "go from row to row"),
@@ -301,7 +309,7 @@ fn no_row_moves_under_a_button_that_is_down() {
     fewer.needs.clear();
     let made = || {
         let mut screen = opened(sample::busy(), true, 80, 48);
-        let (at, _) = cells(&mut screen, Region::Main, TITLE);
+        let (at, _) = cells(&mut screen, Region::Tiles, TITLE);
         (screen, at)
     };
     // The news waits until the button is up, and the click opens what the person aimed at.
@@ -309,7 +317,7 @@ fn no_row_moves_under_a_button_that_is_down() {
     down(&mut screen, at, 2_000);
     screen.daemon(all(fewer.clone()), 2_100);
     screen.settle(2_600);
-    assert_eq!(cells(&mut screen, Region::Main, TITLE).0, at);
+    assert_eq!(cells(&mut screen, Region::Tiles, TITLE).0, at);
     up(&mut screen, at, 2_700);
     assert_eq!(opens(&mut screen).as_deref(), Some("s0"));
 
@@ -318,7 +326,7 @@ fn no_row_moves_under_a_button_that_is_down() {
     down(&mut screen, at, 2_000);
     screen.daemon(all(fewer.clone()), 2_100);
     screen.settle(7_100);
-    assert_ne!(cells(&mut screen, Region::Main, TITLE).0, at);
+    assert_ne!(cells(&mut screen, Region::Tiles, TITLE).0, at);
     screen.effects();
     up(&mut screen, at, 7_500);
     assert_eq!(opens(&mut screen), None);
@@ -339,7 +347,7 @@ fn no_row_moves_under_a_button_that_is_down() {
     for (pressed, opens_then) in [(3_100, None), (3_500, Some("s0"))] {
         let (mut screen, _) = made();
         screen.daemon(all(fewer.clone()), 3_000);
-        let (at, _) = cells(&mut screen, Region::Main, TITLE);
+        let (at, _) = cells(&mut screen, Region::Tiles, TITLE);
         down(&mut screen, at, pressed);
         up(&mut screen, at, 4_500);
         assert_eq!(opens(&mut screen).as_deref(), opens_then, "{pressed}");
@@ -381,7 +389,7 @@ fn a_button_that_nobody_saw_go_up_copies_nothing() {
     // A click whose end comes as a move still counts. One that nobody ended does not.
     for (moved, opens) in [(20_200, Some("s0")), (21_000, None)] {
         let mut screen = opened(sample::busy(), true, 80, 48);
-        let (at, _) = cells(&mut screen, Region::Main, TITLE);
+        let (at, _) = cells(&mut screen, Region::Tiles, TITLE);
         down(&mut screen, at, 20_000);
         let (col, row) = at;
         screen.input(Input::Point { col, row }, moved);
@@ -459,7 +467,7 @@ fn a_click_that_slips_still_opens_the_row() {
     ] {
         let mut screen = opened(sample::busy(), true, 80, 48);
         let screen = &mut screen;
-        let (at, _) = cells(screen, Region::Main, TITLE);
+        let (at, _) = cells(screen, Region::Tiles, TITLE);
         let to = (at.0 + across, at.1);
         down(screen, at, 20_000);
         drag(screen, to, 20_000 + after);
@@ -474,13 +482,91 @@ fn a_click_that_slips_still_opens_the_row() {
     // opens the row.
     let mut screen = opened(sample::busy(), true, 80, 48);
     let screen = &mut screen;
-    let words = cells(screen, Region::Main, TITLE);
+    let words = cells(screen, Region::Tiles, TITLE);
     select(screen, words, 10_000);
     let (col, row) = words.0;
     screen.input_at(Input::Press { col, row }, 12_000, 12_000);
     screen.input_at(Input::Release { col, row }, 12_000, 12_000);
     assert_eq!(screen.reading_session(), Some("s0"));
     assert_eq!(lit(screen), "");
+}
+
+// [screen.select] [screen.widths]
+#[test]
+fn no_text_moves_when_the_words_about_a_copy_come_or_go() {
+    let lines: Vec<_> = (0..200).map(|n| format!("line {n:03}")).collect();
+    for cols in [40, 44, 46, 56, 58, 60, 80, 240] {
+        let region = Columns::of(cols)
+            .side
+            .map_or(Region::Main, |_| Region::Side);
+        let mut message = pinned(true, cols);
+        press(&mut message, Code::Esc, 1_000);
+        message.read_from("s0".into(), Some(("expired".into(), "1".into())));
+        // This status stands where the words about a copy come.
+        let mut sent = pinned(true, cols);
+        sent.input(Input::Paste("Reply".into()), 1_000);
+        press(&mut sent, Code::Enter, 2_000);
+        for (name, mut screen) in [
+            ("idle", pinned(true, cols)),
+            ("at work", pinned(false, cols)),
+            ("a request", message),
+            ("a reply on its way", sent),
+        ] {
+            let screen = &mut screen;
+            updates::say(screen, "s0", &lines.join("\n"), 5_000);
+            let (at, _) = cells(screen, region, "line 000");
+            let (by, col, row) = (500, at.0, at.1);
+            screen.input(Input::Wheel { by, col, row }, 9_000);
+            let name = format!("{name} at {cols}");
+            let (from, to) = cells(screen, region, "line 195");
+            for ms in [10_000, 12_000, 14_000] {
+                select(screen, (from, to), ms);
+                assert_eq!(copied(screen), ["line 195"], "{name}");
+                assert!(text(screen).contains("Copied"), "{name}\n{}", text(screen));
+            }
+            for ms in [16_000, 16_150] {
+                click(screen, to, ms);
+            }
+            assert_eq!(copied(screen), ["195"], "{name}");
+            if screen.replies.field().is_none() {
+                continue;
+            }
+            // The words about a reply that is selected move nothing, either.
+            screen.input(Input::Paste("Fix it".into()), 17_000);
+            for (code, ctrl, ms) in [
+                (Code::All, false, 18_000),
+                (Code::Char('c'), true, 19_000),
+                (Code::Char('u'), true, 20_000),
+            ] {
+                key(screen, code, ctrl, ms);
+                assert_eq!(
+                    cells(screen, region, "line 195").0,
+                    from,
+                    "{name}: {code:?}"
+                );
+            }
+            assert_eq!(copied(screen), ["Fix it"], "{name}");
+        }
+    }
+}
+
+// [screen.select] [screen.widths]
+#[test]
+fn a_drag_across_a_field_copies_its_lines() {
+    let request = "Fix the upload test, which fails about once a day.\n\nKeep the old names, so \
+                   that nothing else has to change for it.";
+    for cols in [40, 80, 164] {
+        let mut screen = opened(sample::busy(), true, cols, 48);
+        let screen = &mut screen;
+        screen.input(Input::Paste(request.into()), 1_000);
+        let (_, from) = cells(screen, Region::Main, "NEEDS YOU");
+        let (to, _) = cells(screen, Region::Main, "Fix the");
+        assert!(from.1 >= to.1 + 3, "{cols}");
+        select(screen, (from, to), 20_000);
+        let copied = copied(screen);
+        let lines = format!("{request}\n");
+        assert!(copied[0].starts_with(&lines), "{cols}: {copied:?}");
+    }
 }
 
 /// The number of the first line in view, and its row.

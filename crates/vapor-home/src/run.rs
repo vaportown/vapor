@@ -752,7 +752,13 @@ fn drive_loop<'a>(
                     Effect::Flash(from, cells) => flash = Some((from, cells)),
                     Effect::Copy(text) => copied = Some(text),
                     Effect::End(Exit::Restart) => restart = true,
-                    Effect::End(exit) => break 'ended Ended::Exit(exit),
+                    Effect::End(exit) => {
+                        // Somebody can copy and quit before the next frame.
+                        if let Some(text) = copied {
+                            let _ = host.write(clipboard(&text).as_bytes());
+                        }
+                        break 'ended Ended::Exit(exit);
+                    }
                 }
             }
         }
@@ -2492,6 +2498,15 @@ mod tests {
         assert!(shown.contains("then"), "{shown}");
         // Nothing goes there unless somebody copies or cuts.
         assert!(copies(&["\x01", "\x01", "\x15", "\x19"]).0.is_empty());
+        // All of it, copy, clear, and quit, faster than the screen draws.
+        let events = vec![
+            (100, Event::Daemon(1, FromDaemon::Event(home.clone()))),
+            (1_000, Event::bytes(paste.as_str())),
+            (2_000, Event::bytes("\x01\x01\x03\x03\x03\x03")),
+        ];
+        let (ended, played) = play_until(&Options::default(), events, 9_000, &[]);
+        assert_eq!(ended, Ended::Exit(Exit::Quit));
+        assert!(played.written.contains(&whole), "{:?}", played.written);
     }
 
     // [screen.guard]

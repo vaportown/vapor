@@ -114,15 +114,22 @@ pub(crate) async fn screen_pids(state: &DaemonState, waiting: &[u32], grace: Dur
 impl Looks {
     /// [sessions.open] An empty Rex prompt says nothing about a second editor.
     pub(super) fn working_in(&self, session: &str) -> bool {
+        self.any_view(|view| {
+            view.selected().is_some_and(|id| id == session)
+                || view.drafts.iter().any(|id| id == session)
+        })
+    }
+
+    pub(super) fn has_draft(&self, session: &str) -> bool {
+        self.any_view(|view| view.drafts.iter().any(|id| id == session))
+    }
+
+    fn any_view(&self, matches: impl Fn(&View) -> bool) -> bool {
         self.0
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .any(|look| {
-                let view = look.view.borrow();
-                view.selected().is_some_and(|id| id == session)
-                    || view.drafts.iter().any(|id| id == session)
-            })
+            .any(|look| matches(&look.view.borrow()))
     }
 
     pub(super) fn any(&self) -> bool {
@@ -614,7 +621,7 @@ pub(super) fn matches_finish(
 ) -> bool {
     use sha2::{Digest, Sha256};
     let read = || {
-        let mut record = Place::at(state, session)?.find(state)?.for_detail();
+        let mut record = Place::at(state, session)?.find(state)?.for_receipt();
         read_detail(&mut record).ok()?;
         if record.beside() > 0 || record.doing().is_some() {
             return None;
@@ -712,10 +719,12 @@ impl Seen {
 
     fn find(&self, state: &DaemonState) -> Option<Record> {
         let record = self.place.as_ref()?.find(state)?;
-        Some(if self.detail.is_some() {
-            record.for_detail()
-        } else {
+        Some(if self.detail.is_none() {
             record
+        } else if self.finished.is_some() {
+            record.for_receipt()
+        } else {
+            record.for_detail()
         })
     }
 
@@ -774,14 +783,7 @@ impl Seen {
             });
         }
         let record = self.record.as_mut()?;
-        record.follow_rollout(|| {
-            let next = self.place.as_ref()?.find(state)?;
-            Some(if self.detail.is_some() {
-                next.for_detail()
-            } else {
-                next
-            })
-        });
+        record.follow_rollout(|| self.place.as_ref()?.find(state));
         let read = if self.detail.is_some() && !opened {
             read_detail(record)
         } else {

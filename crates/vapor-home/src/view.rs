@@ -551,6 +551,11 @@ pub enum Code {
     Cut,
     /// Cmd+A: select everything.
     All,
+    /// Cmd+Z, and with Shift Cmd+Shift+Z. This one and the next mean what Ctrl+Z and Ctrl+U do in
+    /// a text input, and nothing outside of one.
+    Undo,
+    /// Cmd+Backspace: delete up to the start of the line.
+    Erase,
 }
 
 /// A key press. `Tab` with `shift` is Shift+Tab.
@@ -611,6 +616,11 @@ impl Which {
 pub enum Then {
     /// Pin this session and give its reply field the keyboard.
     Detail(String),
+    /// Read the conversation and return to this version of the request.
+    ReadMessage {
+        session: String,
+        request: (String, String),
+    },
     Views,
     View(vapor_proto::views::Subject),
     /// Send this. The reply comes back to the same part.
@@ -731,7 +741,8 @@ pub trait Part {
         false
     }
 
-    /// Clicking empty space that belongs to this part focuses its active text field, if any.
+    /// Clicking empty space that belongs to this part focuses its active text field, if any. A
+    /// drag goes on from there, see [`Field::tap_beside`].
     fn focus_input(&mut self, _home: &Home, _cx: &Cx) -> bool {
         false
     }

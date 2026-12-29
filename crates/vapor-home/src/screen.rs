@@ -573,7 +573,9 @@ impl Screen {
                 .any(|l| l.key == "folder" && l.cursor.is_some()),
             _ => false,
         };
-        if editing || self.replies.editing() {
+        let selecting =
+            self.selection.goes_on() || self.frame.rows.iter().any(|row| row.selected.is_some());
+        if editing || selecting || self.replies.editing() {
             self.last_key + 60_000
         } else {
             0
@@ -1295,9 +1297,16 @@ impl Screen {
             right: keys,
         }) = selected.filter(|_| !paid)
         {
+            // Enter goes on with all of the text. What it does stays in the row as long as it
+            // fits, and so does the folder, which a low pane has nowhere else.
+            let opens_folders = |token: &Token| token.does().is_some_and(prompt::opens_folders);
+            let folder = left.into_iter().find(opens_folders);
             left = says;
+            left.extend(folder.map(|token| token.until(60)));
             if !keys.is_empty() {
+                let enter = right.into_iter().rfind(Token::is_enter);
                 right = keys;
+                right.extend(enter.map(|token| token.until(95)));
             }
         }
         if left.is_empty() || right.is_empty() {
@@ -1835,14 +1844,7 @@ impl Screen {
         });
     }
 
-    fn watch(&mut self, mut wanted: InView) {
-        // The open detail already prevents closing. Editing it must not trigger
-        // another request until the person switches away.
-        if wanted.detail
-            && let Some(selected) = wanted.sessions.first()
-        {
-            wanted.drafts.retain(|id| id != selected);
-        }
+    fn watch(&mut self, wanted: InView) {
         let same = match &self.look.sent {
             Some(sent) => *sent == wanted,
             // An earlier daemon doesn't know the request, so nobody sends it without a reason.
@@ -1853,11 +1855,14 @@ impl Screen {
         } else if self.look.wanted != wanted || self.look.due.is_none() {
             self.look.due = Some(self.ms + if self.look.sent.is_some() { LOOK } else { 0 });
         }
-        // [screen.fast] Do not debounce an explicit selection behind a hover.
-        let opening = wanted.detail
-            && wanted.selected() != self.look.sent.as_ref().and_then(InView::selected);
+        // [screen.fast] [sessions.open] A second reader can ask to archive during
+        // the hover delay. Report a selection or a draft starting or clearing at once.
+        let immediate = wanted.detail
+            && self.look.sent.as_ref().is_none_or(|sent| {
+                wanted.selected() != sent.selected() || wanted.drafts != sent.drafts
+            });
         self.look.wanted = wanted;
-        if opening {
+        if immediate {
             self.look.due = Some(self.ms);
         }
     }
@@ -2851,10 +2856,8 @@ impl Screen {
             }
         }
         let cx = self.cx(target);
-        if self.parts[target as usize].focus_input(&self.home, &cx)
-            && let Some(field) = self.parts[target as usize].field()
-        {
-            self.selection.beside(field);
+        if self.parts[target as usize].focus_input(&self.home, &cx) {
+            self.selection.beside();
         }
     }
 
@@ -3136,6 +3139,10 @@ impl Screen {
             self.view_reply(number, reply, edit.is_some());
             return;
         }
+        if let HomeRequest::ArchivePane { session, seen } = request {
+            self.archive_reply(&session, seen, reply);
+            return;
+        }
         if let HomeRequest::Input { action } = request {
             (self.by_daemon, self.stale) = (true, true);
             self.replies.receive(number, action, reply, self.ms);
@@ -3209,6 +3216,7 @@ impl Screen {
         if let Did::And(then) | Did::Letter(Some(then)) = did {
             match then {
                 Then::Detail(id) => self.read_session(id),
+                Then::ReadMessage { session, request } => self.read_from(session, Some(request)),
                 Then::Ask(request) => self.ask(part, request),
                 Then::Focus(which) => {
                     self.set_fold(which, false);

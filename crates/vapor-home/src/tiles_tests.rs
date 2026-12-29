@@ -1242,29 +1242,21 @@ proptest! {
 }
 
 #[test]
-fn the_words_above_a_request_never_hide_a_step() {
+fn the_words_beside_a_request_never_hide_a_step() {
     let moments = upload().moments;
     let said = |moment: &Moment| moment.kind == MomentKind::Said;
     let at = moments.iter().rposition(said).unwrap();
     assert!(at + 1 < moments.len());
 
-    let (rows, rest) = last_words(&moments[..=at], 60, 6);
-    assert_eq!(text(&rows).join(" "), moments[at].text);
-    assert_eq!(rest[..], moments[..at]);
-    // What happened after the words is in the record without them.
-    let (_, rest) = last_words(&moments, 60, 6);
-    assert_eq!(
-        (&rest[..at], &rest[at..]),
-        (&moments[..at], &moments[at + 1..])
-    );
-    // Words that are cut above it stand there in full.
-    let (rows, rest) = last_words(&moments, 20, 2);
-    assert_eq!((rows.len(), text(&rows)[1].ends_with('…')), (2, true));
-    assert_eq!(rest[..], moments);
-
-    let silent: Vec<_> = moments.iter().filter(|m| !said(m)).cloned().collect();
-    let (rows, rest) = last_words(&silent, 60, 6);
-    assert_eq!((rows, &rest[..]), (Vec::new(), &silent[..]));
+    assert_eq!(last_words(&moments), Some(&moments[at]));
+    let silent: Vec<_> = moments
+        .iter()
+        .filter(|m| !said(m) && m.kind != MomentKind::Update)
+        .cloned()
+        .collect();
+    assert_eq!(steps(&moments)[..], silent);
+    assert_eq!(last_words(&silent), None);
+    assert_eq!(steps(&silent)[..], silent);
 }
 
 #[test]

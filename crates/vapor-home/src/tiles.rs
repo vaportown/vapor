@@ -518,10 +518,16 @@ pub(crate) fn summary<'a>(session: &'a Session, home: &Home) -> Cow<'a, str> {
 /// The full history can outlive the reader while the preview request travels.
 /// Keep an older OpenCode answer out of the current turn's preview.
 pub(crate) fn past<'a>(session: &Session, recent: Option<&'a Recent>) -> &'a [Moment] {
+    if session.client == Client::OpenCode {
+        return turn(session, recent);
+    }
+    conversation(session, recent)
+}
+
+/// A new request supersedes any question from the preceding turn.
+pub(crate) fn turn<'a>(session: &Session, recent: Option<&'a Recent>) -> &'a [Moment] {
     let moments = conversation(session, recent);
-    if session.client == Client::OpenCode
-        && let Some(at) = moments.iter().rposition(|m| m.kind == MomentKind::Asked)
-    {
+    if let Some(at) = moments.iter().rposition(|m| m.kind == MomentKind::Asked) {
         return &moments[at..];
     }
     moments
@@ -542,23 +548,29 @@ pub(crate) fn conversation<'a>(session: &Session, recent: Option<&'a Recent>) ->
     }
 }
 
-/// What the agent said last, in at most `most` rows, and the moments for the record below it.
-/// Words that stand here in full aren't in the record a second time.
-pub fn last_words(moments: &[Moment], width: usize, most: usize) -> (Vec<Line>, Cow<'_, [Moment]>) {
-    let Some(at) = moments
+fn agent_message(moment: &Moment) -> bool {
+    matches!(moment.kind, MomentKind::Said | MomentKind::Update)
+}
+
+pub(crate) fn last_words(moments: &[Moment]) -> Option<&Moment> {
+    moments.iter().rfind(|m| agent_message(m))
+}
+
+/// [queue.unsure] Keep steps on both sides of the message. Earlier
+/// replies can contain questions that have already been answered.
+pub(crate) fn steps(moments: &[Moment]) -> Cow<'_, [Moment]> {
+    let Some(first) = moments.iter().position(agent_message) else {
+        return moments.into();
+    };
+    if first + 1 == moments.len() {
+        return moments[..first].into();
+    }
+    moments
         .iter()
-        .rposition(|m| matches!(m.kind, MomentKind::Said | MomentKind::Update))
-    else {
-        return (Vec::new(), moments.into());
-    };
-    // All of it counts here, also what comes after a long link.
-    let whole = start(&plain(&moments[at].text), width, most + 1).len() <= most;
-    let rest = match (whole, &moments[..at], &moments[at + 1..]) {
-        (false, ..) => moments.into(),
-        (true, before, []) => before.into(),
-        (true, before, since) => [before, since].concat().into(),
-    };
-    (said(&moments[at], width, most, Tone::Text), rest)
+        .filter(|m| !agent_message(m))
+        .cloned()
+        .collect::<Vec<_>>()
+        .into()
 }
 
 // ---- Rows ----
@@ -988,9 +1000,7 @@ fn gist(moments: &[Moment], width: usize, most: usize, height: usize, ink: Tone)
     if activity::summarize(moments) {
         return activity::tile(moments, width, height, ink);
     }
-    let last = moments
-        .iter()
-        .rposition(|m| matches!(m.kind, MomentKind::Said | MomentKind::Update));
+    let last = moments.iter().rposition(agent_message);
     let text = last.map(|at| said(&moments[at], width, most.min(height), ink));
     let mut rows = text.unwrap_or_default();
     let gap = usize::from(!rows.is_empty());

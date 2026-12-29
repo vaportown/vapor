@@ -708,3 +708,28 @@ fn paid_control_in_an_interrupted_paste_cannot_resolve_the_charge() {
     assert!(draw(&mut screen).contains("Ctrl+R"));
     assert!(starts(&mut screen).is_empty());
 }
+
+// [screen.guard] [screen.select]
+#[test]
+fn quick_taps_on_put_back_pay_nothing() {
+    for cols in [40, 60, 80, 120, 219] {
+        let (mut screen, events) = open(cols, quote);
+        screen.input(enter(), 1_500);
+        learned(&mut screen, &events, 2_000);
+        screen.input(Input::Key(Key::plain(Code::All)), 2_600);
+        screen.input(Input::Key(Key::plain(Code::Cut)), 3_000);
+        draw(&mut screen);
+        screen.shown(3_005);
+        starts(&mut screen);
+        let Input::Tap { col, row } = tap(&mut screen, "put back") else {
+            unreachable!()
+        };
+        for ms in [4_000, 4_150, 4_300, 4_600] {
+            screen.input(Input::Press { col, row }, ms);
+            screen.input(Input::Release { col, row }, ms + 40);
+            let shown = draw(&mut screen);
+            screen.shown(ms + 45);
+            assert!(starts(&mut screen).is_empty(), "{cols}\n{shown}");
+        }
+    }
+}

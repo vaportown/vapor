@@ -174,7 +174,7 @@ fn act() -> impl Strategy<Value = Act> {
         2 => Just(Code::Tab),
         2 => proptest::sample::select(vec![
             Code::Backspace, Code::Delete, Code::Home, Code::End, Code::PageUp, Code::PageDown,
-            Code::All, Code::Copy, Code::Cut,
+            Code::All, Code::Copy, Code::Cut, Code::Undo, Code::Erase,
         ]),
         3 => proptest::sample::select(vec!['a', ' ', '/', '@', '鍵', '1', '?']).prop_map(Code::Char),
     ];

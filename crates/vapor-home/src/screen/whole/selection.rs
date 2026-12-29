@@ -249,6 +249,9 @@ fn every_field_selects_copies_cuts_and_puts_back_in_the_same_way() {
         assert_eq!(copied(screen), ["the"], "{name}");
         says(screen, "fix  upload");
         says(screen, "Cut 3 letters");
+        // Once more by mistake takes nothing, and the cursor stays in this field.
+        key(screen, Code::Char('x'), true, 16_500);
+        says(screen, "fix  upload");
         key(screen, Code::Char('y'), true, 17_000);
         says(screen, TEXT);
         assert_eq!(copied(screen), NONE, "{name}");
@@ -340,7 +343,7 @@ fn a_long_draft_stays_while_it_gets_another_model() {
         assert_eq!(model(screen), second);
         let shown = text(screen);
         assert!(
-            shown.contains("45 lines selected") && marked(screen).contains("row 4"),
+            shown.contains("45 lines") && marked(screen).contains("row 4"),
             "{shown}"
         );
     }
@@ -475,6 +478,312 @@ fn ctrl_c_copies_the_selection_then_clears_the_prompt_and_then_quits() {
     assert_eq!(copy(4_000), (0, 0, String::new()));
     assert_eq!(copy(5_000), (0, 0, String::new()));
     assert_eq!(copy(5_500), (0, 1, String::new()));
+}
+
+/// The middle of what a tap on `id` hits, if the screen shows it.
+fn button(screen: &mut Screen, id: &str) -> Option<Cell> {
+    screen.frame().rows.iter().find_map(|row| {
+        let hits = |spot: &&Spot| spot.tap.as_ref().is_some_and(|tap| tap.0 == id);
+        let spot = row.spots.iter().find(hits)?;
+        Some((spot.x + spot.width / 2, row.y))
+    })
+}
+
+/// What the screen asked for, except to look at something.
+fn asked(effects: Vec<Effect>) -> Vec<Effect> {
+    let looks = |effect: &Effect| {
+        use vapor_proto::home::SessionInput::Read;
+        let look = |request: &HomeRequest| {
+            let reads = matches!(
+                request,
+                HomeRequest::Input {
+                    action: Read { .. }
+                }
+            );
+            reads
+                || matches!(
+                    request,
+                    HomeRequest::Look { .. } | HomeRequest::FindClosed { .. }
+                )
+        };
+        matches!(effect, Effect::Ask(_, request) if look(request))
+            || matches!(effect, Effect::Copy(_))
+    };
+    effects.into_iter().filter(|e| !looks(e)).collect()
+}
+
+// [screen.guard] [screen.select]
+#[test]
+fn quick_taps_on_the_words_about_a_selection_count_as_one() {
+    let word = Key {
+        ctrl: true,
+        shift: true,
+        ..Key::plain(Code::Left)
+    };
+    for cols in [24, 40, 60, 80, 120, 240] {
+        for id in ["selection/copy", "selection/cut", "selection/back"] {
+            let mut tried = 0;
+            for (name, mut screen) in fields() {
+                let screen = &mut screen;
+                screen.resize(cols, 40);
+                screen.input(Input::Paste("fix the upload".into()), 10_000);
+                screen.input(Input::Key(word), 10_500);
+                if id == "selection/back" {
+                    key(screen, Code::Cut, false, 11_000);
+                }
+                screen.frame();
+                screen.shown(11_005);
+                screen.effects();
+                let Some(at) = button(screen, id) else {
+                    continue;
+                };
+                tried += 1;
+                let mut once = None;
+                for ms in [12_000, 12_150, 12_300, 12_600] {
+                    down(screen, at, ms);
+                    up(screen, at, ms + 40);
+                    screen.frame();
+                    screen.shown(ms + 45);
+                    let asked = asked(screen.effects());
+                    assert!(asked.is_empty(), "{name}, {cols}, {id}: {asked:?}");
+                    let now = (screen.saved_parts(), marked(screen));
+                    let once = once.get_or_insert_with(|| now.clone());
+                    assert_eq!(*once, now, "{name}, {cols}, {id}");
+                }
+            }
+            assert!(tried >= 6, "{cols}, {id}: {tried}");
+        }
+    }
+}
+
+// [screen.select] [screen.tap]
+#[test]
+fn a_drag_from_empty_space_reaches_the_word_under_the_pointer() {
+    let long: Vec<String> = (0..60).map(|n| format!("w{n:03}")).collect();
+    let long = long.join(" ");
+    let mut tried = std::collections::BTreeSet::new();
+    for n in 0..12 {
+        for (name, mut screen) in fields() {
+            let screen = &mut screen;
+            let ms = 20_000;
+            screen.input(Input::Paste(long.clone()), 10_000);
+            // Only the next key or press tells the field about this width.
+            screen.resize(screen.cols - 7 * (n % 2), 40);
+            screen.frame();
+            screen.shown(ms - 1_000);
+            let last = rows(screen).pop().unwrap().0;
+            let empty = (last.start + 5 * (n % 4), last.y + 1 + n / 4);
+            down(screen, empty, ms);
+            // Something else can stand there, and a search has one row.
+            let typing = screen.frame().rows.iter().any(|row| row.cursor.is_some());
+            if !typing || rows(screen).len() < 2 {
+                continue;
+            }
+            let (row, line) = rows(screen).swap_remove(1);
+            let line: String = line.iter().collect();
+            let from = line.find("w0").unwrap();
+            let word = &line[from..from + 4];
+            let at = (line[..from].width() as u16, row.y);
+            drag(screen, at, ms + 300);
+            up(screen, at, ms + 400);
+            if marked(screen).is_empty() {
+                continue;
+            }
+            tried.insert(name);
+            copied(screen);
+            key(screen, Code::Char('c'), true, ms + 500);
+            let want = &long[long.find(word).unwrap()..];
+            assert_eq!(copied(screen), [want], "{name} from {empty:?} to {word}");
+            // There is no word on empty space.
+            for ms in [ms + 1_500, ms + 1_650] {
+                down(screen, empty, ms);
+                up(screen, empty, ms + 40);
+            }
+            assert_eq!(marked(screen), "", "{name} at {empty:?}");
+        }
+    }
+    assert_eq!(tried.len(), 6, "{tried:?}");
+}
+
+// [screen.select] [screen.letters]
+#[test]
+fn command_keys_on_a_list_leave_the_draft_alone() {
+    let mut screen = opened(sample::busy(), true, 80, 40);
+    let screen = &mut screen;
+    screen.input(Input::Paste("fix the upload".into()), 10_000);
+    let mut ms = 11_000;
+    while screen.focus == Which::Prompt {
+        assert!(ms < 20_000, "{}", text(screen));
+        press(screen, Code::Down, ms);
+        ms += 500;
+    }
+    let before = (screen.focus, draft(screen));
+    for code in [Code::Undo, Code::Erase, Code::All, Code::Copy, Code::Cut] {
+        ms += 500;
+        key(screen, code, false, ms);
+        assert_eq!((screen.focus, draft(screen)), before, "{code:?}");
+        assert_eq!(copied(screen), NONE, "{code:?}");
+    }
+}
+
+// [screen.select] [queue.changed]
+#[test]
+fn no_key_reaches_the_draft_that_the_reader_of_a_request_hides() {
+    let home = sample::busy();
+    let asks = |need: &&Need| need.session.as_deref() == Some("s2");
+    let version = queue::version(home.needs.iter().find(asks).unwrap());
+    let mut screen = opened(home, true, 60, 22);
+    let screen = &mut screen;
+    screen.frame();
+    screen.read_session("s2".into());
+    screen.input(Input::Paste("Keep this draft".into()), 1_000);
+    press(screen, Code::Esc, 2_000);
+    screen.read_from("s2".into(), Some(version));
+    let before = text(screen);
+    assert!(!before.contains("Keep this draft"), "{before}");
+    let ctrl = |letter| (Code::Char(letter), true);
+    let command = [Code::All, Code::Copy, Code::Cut, Code::Undo, Code::Erase];
+    let keys = "aaxkuwyz".chars().map(ctrl);
+    let keys = keys.chain(command.map(|code| (code, false)));
+    for (ms, (code, held)) in (3..).map(|n| n * 1_000).zip(keys) {
+        key(screen, code, held, ms);
+        assert_eq!(copied(screen), NONE, "{code:?}");
+        assert_eq!(text(screen), before, "{code:?}");
+    }
+    press(screen, Code::Esc, 30_000);
+    screen.read_session("s2".into());
+    let draft = text(screen);
+    assert!(draft.contains("Keep this draft"), "{draft}");
+}
+
+// [screen.select] [prompt.choice]
+#[test]
+fn a_selection_leaves_what_enter_starts_and_where_in_view() {
+    for cols in [40, 48, 60, 80, 120] {
+        for rows in [8, 24, 40] {
+            let mut screen = opened(sample::quiet(), true, cols, rows);
+            let screen = &mut screen;
+            screen.input(Input::Paste("fix the upload".into()), 10_000);
+            let before = text(screen);
+            key(screen, Code::All, false, 11_000);
+            let after = text(screen);
+            // The smallest panes show the folder again when the selection ends.
+            let room = |word| word != "/src" || cols > 48;
+            for word in ["Opus", "/src", "start"] {
+                assert!(
+                    after.contains(word) || !before.contains(word) || !room(word),
+                    "{cols}x{rows} {word}\n{before}\n{after}"
+                );
+            }
+            assert!(after.contains("14 letters"), "{cols}x{rows}\n{after}");
+            for id in ["selection/copy", "selection/cut"] {
+                assert!(button(screen, id).is_some(), "{cols}x{rows}\n{after}");
+            }
+        }
+    }
+}
+
+// [screen.restart] [screen.select]
+#[test]
+fn a_new_vapor_waits_for_a_selection_and_for_what_was_cut() {
+    let mut screen = opened(sample::quiet(), true, 80, 30);
+    let screen = &mut screen;
+    screen.input(Input::Paste("fix the upload".into()), 1_000);
+    for (ms, code, due) in [
+        (2_000, Code::All, 62_000),
+        (3_000, Code::Esc, 0),
+        (4_000, Code::All, 64_000),
+        (5_000, Code::Cut, 65_000),
+        (6_000, Code::Char('x'), 0),
+    ] {
+        key(screen, code, false, ms);
+        screen.frame();
+        assert_eq!(screen.restart_at(), due, "{code:?}");
+    }
+}
+
+/// F2 with this voice in the prompt, an answer, or a reply.
+fn speaking(part: Which, voice: &Voice) -> Screen {
+    if part == Which::Sessions {
+        let mut screen = replies::pinned(true, 80);
+        screen.reply_voice(voice.clone(), true);
+        return screen;
+    }
+    let mut home = sample::busy();
+    home.needs[0].reply = Reply::Text;
+    let prompt = crate::prompt::Prompt::default().with_voice(voice.clone(), true);
+    let mut parts = with_prompt(prompt);
+    let queue = queue::Queue::default().with_voice(voice.clone(), true);
+    parts[Which::Queue as usize] = Box::new(queue);
+    parts[Which::Setup as usize] = Box::new(FirstRun::showing(computer(true)));
+    let mut screen = Screen::new(parts, None, None);
+    screen.clock(sample::NOW, 3_600);
+    screen.resize(80, 40);
+    screen.daemon(all(home), 0);
+    if part == Which::Queue {
+        press(&mut screen, Code::Down, 500);
+    }
+    screen
+}
+
+const LISTENS: &str = r#"{"is":"listening"}"#;
+const OVER: &str = r#"{"is":"over"}"#;
+
+// [screen.select] [prompt.voice]
+#[test]
+fn a_selection_stays_wherever_nobody_says_a_word() {
+    for part in [Which::Prompt, Which::Queue, Which::Sessions] {
+        for whole in [true, false] {
+            let voice = Voice::pretend();
+            let mut screen = speaking(part, &voice);
+            let screen = &mut screen;
+            screen.frame();
+            screen.shown(600);
+            screen.input(Input::Paste("fix foo bar".into()), 1_000);
+            if whole {
+                key(screen, Code::All, false, 2_000);
+            } else {
+                select(screen, "fix", 2_000);
+            }
+            press(screen, Code::F2, 3_000);
+            voice.say(LISTENS);
+            screen.learned(3_100);
+            screen.frame();
+            let mut sent = asked(press(screen, Code::Enter, 4_000));
+            voice.say(OVER);
+            screen.learned(4_300);
+            screen.frame();
+            sent.extend(asked(screen.effects()));
+            let left = format!("{}\n{sent:?}", text(screen));
+            assert!(left.contains("fix foo bar"), "{part:?}, {whole}\n{left}");
+        }
+    }
+}
+
+// A press closes the microphone, and the last words come while the button is still down.
+// [screen.select] [prompt.voice]
+#[test]
+fn a_drag_goes_on_when_the_last_words_come() {
+    let voice = Voice::pretend();
+    let mut screen = speaking(Which::Prompt, &voice);
+    let screen = &mut screen;
+    screen.input(Input::Paste("one two three four".into()), 1_000);
+    press(screen, Code::F2, 2_000);
+    voice.say(LISTENS);
+    screen.learned(2_100);
+    let (from, _) = found(screen, "two three");
+    down(screen, from, 3_000);
+    let (_, to) = found(screen, "two");
+    drag(screen, to, 3_200);
+    assert_eq!(marked(screen), "two");
+    voice.say(r#"{"is":"words","text":"and more"}"#);
+    voice.say(OVER);
+    screen.learned(3_400);
+    let (_, to) = found(screen, "two three");
+    drag(screen, to, 3_600);
+    up(screen, to, 3_700);
+    assert_eq!(marked(screen), "two three");
+    assert_eq!(draft(screen), "one two three four and more");
 }
 
 pub(super) const NONE: [&str; 0] = [];

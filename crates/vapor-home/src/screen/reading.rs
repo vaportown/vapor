@@ -9,7 +9,7 @@
 //! and a copy has the lines of the text, not those of the column.
 
 use super::*;
-use crate::layout::{Row, What};
+use crate::layout::{Row, Spot, What};
 use crate::select::{Grain, span, word_at};
 use crate::view::{CellWidth, Join, Tap, letters};
 use std::collections::BTreeMap;
@@ -46,7 +46,7 @@ impl Reading {
     /// The text under this cell. Nothing of it is selected yet.
     pub(super) fn new(frame: &Frame, cell: (u16, u16)) -> Option<Self> {
         let row = &frame.rows[frame.at(cell.0, cell.1)?];
-        if row.nth.is_none() && row.spots.is_empty() {
+        if row.nth.is_none() && !row.spots.iter().any(is_text) {
             return None;
         }
         let mut reading = Self {
@@ -258,14 +258,10 @@ impl Reading {
             let Some((words, join)) = self.rows.get(&nth) else {
                 return String::new();
             };
-            match join {
-                _ if nth == from => {}
-                Join::Line => {
-                    text.truncate(text.trim_end_matches(' ').len());
-                    text.push('\n');
-                }
-                Join::Space => text.push(' '),
-                Join::Word => {}
+            if nth > from && *join != Join::Word {
+                // Blanks at the end of a row are a matter of its column.
+                text.truncate(text.trim_end_matches(' ').len());
+                text.push(if *join == Join::Line { '\n' } else { ' ' });
             }
             text.push_str(&words[self.selected(nth, words, *join)]);
         }
@@ -283,6 +279,12 @@ fn hang(words: &str, join: Join) -> usize {
         Join::Line => 0,
         Join::Space | Join::Word => words.len() - words.trim_start_matches(' ').len(),
     }
+}
+
+/// Words that are no button. A sign between two buttons is none either.
+fn is_text(spot: &Spot) -> bool {
+    let says = |text: &str| text.chars().any(char::is_alphanumeric);
+    spot.tap.is_none() && matches!(&spot.what, What::Words(text, _) if says(text.as_str()))
 }
 
 /// Where the letter in this cell begins.

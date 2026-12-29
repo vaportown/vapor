@@ -3,7 +3,7 @@
 
 //! What Vapor's one screen shows, and what a person can ask it to do.
 //!
-//! `GET /v1/home/feed?format=13` answers with one JSON object per line: [`HomeEvent::All`]
+//! `GET /v1/home/feed?format=14` answers with one JSON object per line: [`HomeEvent::All`]
 //! first, then a [`HomeEvent::Change`] whenever something changes. A quiet feed sends
 //! nothing. `POST /v1/home/act` takes one [`HomeRequest`] and answers with a [`HomeReply`].
 //! Only the person's own token may use either route. A session never can.
@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 
 /// Raise this for an incompatible feed and in each release that changes the screen.
 /// Older screens rely on a 426 response to start the installed program.
-pub const FORMAT: u32 = 13;
+pub const FORMAT: u32 = 14;
 
 /// [queue.first] Minimum age of a request and of the last local input.
 pub const IDLE_MS: u64 = 6_000;
@@ -678,6 +678,9 @@ pub struct Session {
     /// An older wrapper left no settings for this closed session.
     #[serde(default, skip_serializing_if = "is_false")]
     pub uses_current_settings: bool,
+    /// Identifies the idle session and pane that Archive would close.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_revision: Option<u64>,
     pub place: Place,
     pub started: Secs,
     pub updated: Secs,
@@ -1934,6 +1937,11 @@ pub enum HomeRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<String>,
     },
+    /// Close the idle session's pane without switching to Rex. [sessions.open]
+    ArchivePane {
+        session: String,
+        seen: u64,
+    },
     Answer {
         need: String,
         seen: String,
@@ -2213,6 +2221,7 @@ mod tests {
             cut_off: false,
             turn_end: None,
             uses_current_settings: false,
+            archive_revision: None,
             ultra: false,
             repository: None,
             branch: None,

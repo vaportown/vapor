@@ -14,6 +14,7 @@ use crate::voice::{State, Voice};
 const LISTENS: &str = r#"{"is":"listening"}"#;
 const OVER: &str = r#"{"is":"over"}"#;
 const ASKS: &str = r#"{"is":"missing","language":"German","megabytes":600}"#;
+const LOST: &str = r#"{"is":"failed","why":"lost"}"#;
 
 /// A prompt with this text, and the voice that it hears.
 fn heard(text: &str) -> (Try, Voice) {
@@ -25,6 +26,12 @@ fn heard(text: &str) -> (Try, Voice) {
     }
     (t, voice)
 }
+
+/// The ways to select "fix" in "fix foo bar", with the cursor at either end of it.
+const FIX: [&str; 2] = [
+    "ctrl+a shift+right shift+right shift+right",
+    "ctrl+a right right right shift+left shift+left shift+left",
+];
 
 /// The same after F2, with an open microphone.
 fn listening(text: &str) -> (Try, Voice) {
@@ -183,7 +190,7 @@ fn a_problem_or_esc_after_enter_starts_nothing() {
     voice.say(LISTENS);
     t.press("enter");
     t.words(&voice, "Run it.");
-    t.hear(&voice, r#"{"is":"failed","why":"lost"}"#);
+    t.hear(&voice, LOST);
     assert_eq!((t.text(), t.sent.len()), ("Add a test. Run it.", 0));
 }
 
@@ -265,7 +272,7 @@ fn a_failure_that_comes_with_enter_starts_nothing() {
     let (mut t, voice) = listening("Fix it.");
     t.draft(&voice, "no");
     // The key is faster than the loop, so nobody has read these words.
-    voice.say(r#"{"is":"failed","why":"lost"}"#);
+    voice.say(LOST);
     t.press("enter");
     assert_eq!((t.text(), t.sent.len()), ("Fix it. no", 0));
     assert!(
@@ -279,7 +286,7 @@ fn a_failure_that_comes_with_enter_starts_nothing() {
     // A tap on the key says the same.
     let (mut t, voice) = listening("Fix it.");
     t.draft(&voice, "no");
-    voice.say(r#"{"is":"failed","why":"lost"}"#);
+    voice.say(LOST);
     let enter = Tap(Hit::Start.tap());
     assert_eq!(t.prompt.tap(&enter, &t.home, &t.cx), Did::Done);
     assert_eq!(t.text(), "Fix it. no");
@@ -296,7 +303,7 @@ fn a_failure_that_comes_with_enter_starts_nothing() {
     screen.learned(1_100);
     screen.frame();
     voice.say(r#"{"is":"draft","text":"no"}"#);
-    voice.say(r#"{"is":"failed","why":"lost"}"#);
+    voice.say(LOST);
     screen.learned(3_000);
     assert!(press(&mut screen, Code::Enter, 3_350).is_empty());
     assert_eq!(written(&screen), "no");
@@ -855,7 +862,7 @@ proptest! {
             prop_assert_eq!(t.text(), "Fix it. and test");
         }
         t.words(&voice, "And test it.");
-        t.hear(&voice, if fails { r#"{"is":"failed","why":"lost"}"# } else { OVER });
+        t.hear(&voice, if fails { LOST } else { OVER });
         let starts: Vec<_> = t.starts().into_iter().map(|start| (start.1, start.2)).collect();
         if fails {
             prop_assert!(starts.is_empty(), "{starts:?}");
@@ -923,5 +930,83 @@ fn dictation_waits_for_a_destination_when_the_team_requires_a_connection() {
         assert!(t.foot().contains("Payments"), "{}", t.foot());
         t.press("esc");
         assert!(t.sent.is_empty());
+    }
+}
+
+// [prompt.voice] [screen.select]
+#[test]
+fn a_selection_stays_when_nobody_says_a_word() {
+    for select in ["ctrl+a ctrl+a", FIX[0], FIX[1]] {
+        for (listens, end) in [
+            (true, "enter"),
+            (true, "right"),
+            (true, ""),
+            (false, "space"),
+            (false, "enter"),
+        ] {
+            for over in [OVER, LOST] {
+                let (mut t, voice) = heard("fix foo bar");
+                t.press(select);
+                t.press("f2");
+                if listens {
+                    voice.say(LISTENS);
+                }
+                if end.is_empty() {
+                    // The pane lost the focus.
+                    t.prompt.hush();
+                } else {
+                    t.press(end);
+                }
+                t.hear(&voice, over);
+                let left = t.prompts().pop().unwrap_or_else(|| t.text().to_owned());
+                assert_eq!(left, "fix foo bar", "{select}, {end:?}, {listens}, {over}");
+            }
+        }
+    }
+}
+
+// [prompt.voice] [screen.select]
+#[test]
+fn spoken_words_take_the_place_of_a_selection() {
+    for select in FIX {
+        for end in ["enter", "right", "hush"] {
+            // They can all come after the microphone has closed.
+            for early in [true, false] {
+                let (mut t, voice) = heard("fix foo bar");
+                t.press(select);
+                t.press("f2");
+                voice.say(LISTENS);
+                if early {
+                    t.draft(&voice, "mend");
+                }
+                if end == "hush" {
+                    t.prompt.hush();
+                } else {
+                    t.press(end);
+                }
+                t.words(&voice, "mend");
+                t.hear(&voice, OVER);
+                let left = t.prompts().pop().unwrap_or_else(|| t.text().to_owned());
+                assert_eq!(left, "mend foo bar", "{select}, {end}, {early}");
+            }
+        }
+    }
+}
+
+// [prompt.voice] [screen.select]
+#[test]
+fn what_somebody_types_after_enter_takes_no_selected_word_away() {
+    for select in FIX {
+        let (mut t, voice) = heard("fix foo bar");
+        t.press(select);
+        t.press("f2");
+        voice.say(LISTENS);
+        t.press("enter Next");
+        let kept = t.prompt.save()["field"]["text"].clone();
+        t.hear(&voice, LOST);
+        for text in [kept.as_str().unwrap(), t.text()] {
+            assert!(text.contains("fix foo bar"), "{select}: {text}");
+            assert!(text.contains("Next"), "{select}: {text}");
+        }
     }
 }

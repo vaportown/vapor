@@ -39,6 +39,8 @@ pub(super) struct Selection {
     taken: Option<(String, bool)>,
     /// The text to read under the press, and what is selected of it.
     reading: Option<Reading>,
+    /// When the words about a selection were tapped last.
+    tapped: Option<u64>,
 }
 
 /// The left button went down in a field, or on text to read.
@@ -68,6 +70,11 @@ impl Selection {
     #[cfg(test)]
     pub(super) fn waits(&self) -> bool {
         self.press.is_some_and(|press| press.reads && press.down)
+    }
+
+    /// The button is down, or somebody has just copied or cut.
+    pub(super) fn goes_on(&self) -> bool {
+        self.taken.is_some() || self.press.is_some_and(|press| press.down)
     }
 
     /// What was copied or cut a moment ago. When nobody saw the button go up, nothing was, and
@@ -106,9 +113,18 @@ impl Selection {
     }
 
     /// A press on empty space put the cursor at the end of the text. A drag goes on from there.
-    pub(super) fn beside(&mut self, field: &mut Field) {
-        field.grab(Grain::Letter);
+    pub(super) fn beside(&mut self) {
         self.beside = true;
+    }
+
+    /// Whether this is one more quick tap in the row where the words about a selection stood.
+    /// Whoever taps there twice means those words, and not what takes their place.
+    pub(super) fn taps_again(&mut self, arrived: u64) -> bool {
+        let again = self.tapped.is_some_and(|at| arrived < at + HOLD);
+        if again {
+            self.tapped = Some(arrived);
+        }
+        again
     }
 }
 
@@ -187,9 +203,9 @@ impl Screen {
             }
         }
         if let Some((cut, clipboard)) = self.field().and_then(Field::take_cut) {
-            if clipboard {
+            if let Some(text) = clipboard {
                 self.selection.taken = Some((format!("Cut {}", amount(cut.text())), true));
-                self.effects.push(Effect::Copy(cut.text().to_owned()));
+                self.effects.push(Effect::Copy(text));
             }
             self.selection.cut = cut;
         }
@@ -246,17 +262,24 @@ impl Screen {
     /// In a field and on a button, a press does at once what a click does there.
     fn press(&mut self, cell: (u16, u16), ms: u64, arrived: u64) {
         self.lift(false, ms, arrived);
+        if self.is_foot(cell) && self.selection.taps_again(arrived) {
+            return;
+        }
         let aim = self.aim(cell, arrived);
+        let reading = self.reading_at(cell, arrived);
         // These words are about what is selected.
         if !aim.is_some_and(|((_, _, tap), _)| matches!(tap.0.as_str(), COPY | DROP)) {
             self.stop_reading();
-            self.selection.taken = None;
+            // Without them, the text could move under a button that is down.
+            if reading.is_none() {
+                self.selection.taken = None;
+            }
         }
         let last = self.selection.press.take().filter(|last| {
             let near = last.cell.1 == cell.1 && last.cell.0.abs_diff(cell.0) <= 1;
             near && arrived < last.at + HOLD && self.paste_notice.is_none()
         });
-        if let Some(reading) = self.reading_at(cell, arrived) {
+        if let Some(reading) = reading {
             // On a row that a click opens, each click is the first one.
             let again = last.filter(|last| last.reads && reading.target.is_none());
             let clicks = again.map_or(1, |last| last.clicks.saturating_add(1));
@@ -285,8 +308,14 @@ impl Screen {
         if let Some(last) = last.filter(|last| !last.reads) {
             self.busy(ms, arrived);
             let clicks = last.clicks.saturating_add(1);
+            // Empty space has no word.
+            let beside = self.selection.beside;
             if let Some(field) = self.field() {
-                field.grab(Grain::of_clicks(clicks));
+                field.grab(if beside {
+                    Grain::Letter
+                } else {
+                    Grain::of_clicks(clicks)
+                });
                 self.selection.press = Some(Press {
                     at: arrived,
                     clicks,
@@ -320,6 +349,12 @@ impl Screen {
             pull: None,
         });
         self.keep_still();
+    }
+
+    /// Whether the words about a selection have their place in this row.
+    fn is_foot(&self, (col, row): (u16, u16)) -> bool {
+        let row = self.frame.at(col, row).map(|at| &self.frame.rows[at]);
+        row.is_some_and(|row| row.form == Form::Foot || row.key == "buttons")
     }
 
     /// What a click in this cell hits, and whether the person had the time to see it.
@@ -418,6 +453,7 @@ impl Screen {
         self.keep_still();
         if press.drags {
             self.stale = true;
+            self.selection.taken = None;
             match self.selection.read() {
                 None => self.stop_reading(),
                 Some(text) if saw => self.copied(cursor::Cut::quote(text)),
@@ -429,6 +465,10 @@ impl Screen {
         let Some(reading) = self.selection.reading.take() else {
             return;
         };
+        // After a click on words that open nothing, a second one still finds the same word.
+        if reading.target.is_some() {
+            self.selection.taken = None;
+        }
         // A row that came under the pointer meanwhile is not what the person aimed at. A frame
         // that was on its way can have moved it, and a quick click still finds it.
         let quick = arrived < press.at + HOLD;
@@ -662,25 +702,26 @@ impl Screen {
             true => self.parts[self.focus as usize].field(),
             false => None,
         };
-        let says = Token::new(Tone::Text, self.selection.says(field.as_deref())?);
-        let writes = field.is_some_and(|field| field.selected().is_some());
+        let field = field.as_deref();
+        let says = Token::new(Tone::Text, self.selection.says(field)?);
+        // Copying and cutting stay where a finger is the only way to them.
         let key = |words, short| Token::new(Tone::Dim, words).or(20, short);
-        let copy = key("Ctrl+C copy", "⌃C copy").tap(COPY);
+        let copy = key("Ctrl+C copy", "⌃C copy").or(70, "copy").tap(COPY);
         let drop = Token::new(Tone::Dim, "Esc deselect").or(10, "").tap(DROP);
-        let (says, keys) = match self.selection.taken {
-            _ if writes => {
-                let cut = key("Ctrl+X cut", "⌃X cut").or(40, "").tap(CUT);
-                (says, vec![copy, cut, drop])
+        let (says, keys) = match (field.and_then(Field::selected), &self.selection.taken) {
+            (Some(text), _) => {
+                let cut = key("Ctrl+X cut", "⌃X cut").or(70, "cut").tap(CUT);
+                (says.or(50, amount(text)), vec![copy, cut, drop])
             }
             // As long as the highlight shows, Esc is about that.
-            Some(_) if reads => (says, vec![drop]),
-            None if reads => (says, vec![copy, drop]),
-            Some((_, true)) => {
+            (_, Some(_)) if reads => (says, vec![drop]),
+            _ if reads => (says, vec![copy, drop]),
+            (_, Some((_, true))) => {
                 let back = key("Ctrl+Y put back", "⌃Y put back").tap(BACK);
                 (says, vec![back])
             }
-            Some(_) => (says, Vec::new()),
-            None => (says.or(20, "⌃A again: all").or(60, "").tap(ALL), Vec::new()),
+            (_, Some(_)) => (says, Vec::new()),
+            _ => (says.or(20, "⌃A again: all").or(60, "").tap(ALL), Vec::new()),
         };
         Some(Foot {
             left: vec![says],
@@ -715,21 +756,21 @@ impl Screen {
                 _ => return false,
             })
         };
+        self.selection.tapped = Some(arrived);
         // Whoever taps a word that went away meanwhile must not close anything with Esc.
-        if self.reading_key(key, self.ms, arrived)
-            || self.selection_key(&Input::Key(key))
-            || key.code == Code::Esc
-        {
-            return true;
+        let ours = self.reading_key(key, self.ms, arrived) || self.selection_key(&Input::Key(key));
+        if !ours && key.code != Code::Esc {
+            if tap == BACK {
+                self.lend();
+            }
+            if self.replies.open() {
+                self.detail_key(key, arrived);
+            } else {
+                self.key(key, arrived);
+            }
         }
-        if tap == BACK {
-            self.lend();
-        }
-        if self.replies.open() {
-            self.detail_key(key, arrived);
-        } else {
-            self.key(key, arrived);
-        }
+        // For what stands there next, this was a tap and no key.
+        self.pressed = Some(arrived);
         true
     }
 
