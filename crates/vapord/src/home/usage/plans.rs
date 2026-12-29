@@ -13,7 +13,8 @@ use vapor_core::usage_outlook::Meter;
 use vapor_proto::{AccountId, PoolSnapshot, ProviderKind, UsageSnapshot};
 use vapor_providers::trail::{account_key, provider};
 
-const KEY: &str = "usage_series";
+/// 0.8.19 saved `usage_series`, where every login begins at the first reading after the update.
+const KEY: &str = "usage_plans";
 const HOUR: Secs = 3_600;
 const WEEK: Secs = 7 * 24 * HOUR;
 
@@ -78,33 +79,49 @@ impl Plans {
 
     /// The caller holds the ledger and has ruled out an older reply. Losing a plan or a
     /// payer also ends a series. An unanswered probe never gets here.
+    ///
+    /// Vapor may have read this login before it kept a series for it. If it is `known` and
+    /// nobody has seen it change, those readings count too, and its series has no start. Such a
+    /// series learns its plan and period from the first reading that has them.
     pub(crate) fn observe(
         &self,
         id: &AccountId,
         kind: ProviderKind,
         usage: &UsageSnapshot,
         stamp: Option<String>,
+        known: bool,
     ) -> bool {
         let mut all = lock(&self.series);
         let (long, short) = usage.shared_limits();
         let period = long.map(|w| w.window_secs);
         let at = usage.observed_at_secs;
         let bucket = bucket(kind, usage);
-        if let Some(last) = all.get(id)
-            && last.stamp == stamp
+        if let Some(last) = all.get_mut(id)
             && last.bucket == bucket
             && at >= last.since
-            && (period == last.period || (period.is_none() && short.is_some()))
         {
-            return false;
+            if last.since == 0 {
+                last.stamp = last.stamp.take().or_else(|| stamp.clone());
+                last.period = last.period.or(period);
+            }
+            if last.stamp == stamp
+                && (period == last.period || (period.is_none() && short.is_some()))
+            {
+                return false;
+            }
         }
+        let since = if known && !all.contains_key(id) {
+            0
+        } else {
+            at
+        };
         all.insert(
             id.clone(),
             Series {
                 stamp,
                 period,
                 bucket,
-                since: at,
+                since,
                 fuel: None,
             },
         )
@@ -300,6 +317,7 @@ mod tests {
                 ProviderKind::Antigravity,
                 usage,
                 Some("same".into()),
+                false,
             )
         };
         assert!(!observe(&usage));
@@ -342,7 +360,7 @@ mod tests {
             let mut prior = row.usage.clone().unwrap();
             prior.observed_at_secs = now - 3 * HOUR;
             let stamp = fingerprint(row.provider, &row.id.0, Some("promax"));
-            plans.observe(&row.id, row.provider, &prior, Some(stamp));
+            plans.observe(&row.id, row.provider, &prior, Some(stamp), false);
             lock(&plans.series).get_mut(&row.id).unwrap().fuel = Some((now, amount));
         }
         let mut facts = Facts {
@@ -382,7 +400,8 @@ mod tests {
             &big.id,
             big.provider,
             big.usage.as_ref().unwrap(),
-            Some(stamp)
+            Some(stamp),
+            true
         ));
         facts.plans = plans.snapshot(now);
         assert_eq!(speed(&facts), None);
@@ -414,7 +433,7 @@ mod tests {
             let stamp = fingerprint(row.provider, payer, plan);
             meter.observed_at_secs = NOW + 180 * i as u64;
             assert_eq!(
-                plans.observe(&row.id, row.provider, &meter, Some(stamp)),
+                plans.observe(&row.id, row.provider, &meter, Some(stamp), i > 0),
                 changed
             );
             plans.save(&mut file);
@@ -431,7 +450,122 @@ mod tests {
         meter.observed_at_secs += 180;
         meter.weekly.as_mut().unwrap().window_secs = 30 * 86_400;
         let stamp = fingerprint(row.provider, "two", Some("pro"));
-        assert!(plans.observe(&row.id, row.provider, &meter, Some(stamp)));
+        assert!(plans.observe(&row.id, row.provider, &meter, Some(stamp), true));
+    }
+
+    /// Vapor has days of readings from before it kept the start of a plan. An update must not
+    /// hide them, or every speed and the forecast are gone for hours.
+    // [usage.forecast] [usage.login]
+    #[test]
+    fn an_update_keeps_the_speed_of_a_login_that_vapor_has_read_before() {
+        let row = login("a", 6_000, WEEK);
+        let usage = row.usage.clone().unwrap();
+        let now = usage.observed_at_secs;
+        let earlier = vapor_proto::UsageReading {
+            from_secs: now - 5 * HOUR,
+            to_secs: now - HOUR,
+            weekly: login("a", 9_000, WEEK).usage.unwrap().weekly.unwrap(),
+            five_hour: None,
+        };
+        let history = History::from([(row.id.clone(), vec![earlier])]);
+        let speed = |plans: &Plans| {
+            let facts = Facts {
+                rows: vec![row.clone()],
+                plans: plans.snapshot(now),
+                ..Default::default()
+            };
+            facts.read(&history, now).logins[0].speed
+        };
+        let plan = |name| Some(fingerprint(row.provider, "one", Some(name)));
+        // Codex can report its five hours alone, and a carried limit names no plan.
+        let mut short = usage.clone();
+        short.five_hour = short.weekly.take();
+        short.five_hour.as_mut().unwrap().window_secs = 5 * HOUR;
+        // 0.8.19 began each login at its first reading after the update.
+        let cut = json!({"a": {
+            "stamp": plan("pro"), "period": WEEK, "bucket": "weekly", "since": now,
+        }});
+        for saved in [None, Some(cut.to_string())] {
+            let mut file = PoolSnapshot {
+                accounts: vec![row.clone()],
+                ..Default::default()
+            };
+            file.metadata
+                .extend(saved.map(|saved| ("usage_series".into(), saved)));
+            for (usage, stamp) in [
+                (&short, None),
+                (&usage, None),
+                (&short, plan("pro")),
+                (&usage, plan("pro")),
+            ] {
+                let plans = Plans::default();
+                plans.restore(&file);
+                assert!(!plans.observe(&row.id, row.provider, usage, stamp, true));
+                assert!(speed(&plans).is_some());
+                plans.save(&mut file);
+            }
+            let plans = Plans::default();
+            plans.restore(&file);
+            assert!(plans.observe(&row.id, row.provider, &usage, plan("max"), true));
+            assert_eq!(speed(&plans), None);
+        }
+        // What a login did before Vapor first read it is unknown.
+        let plans = Plans::default();
+        assert!(!plans.observe(&row.id, row.provider, &usage, plan("pro"), false));
+        assert_eq!(plans.snapshot(now)[&row.id].since, now);
+    }
+
+    // [usage.forecast]
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_update_keeps_the_readings_of_the_same_account_only() {
+        let home = crate::TempDir::new("vapor-plans");
+        let client = home.join("claude");
+        vapor_test_support::write_ready_script(
+            &client,
+            r#"#!/bin/sh
+[ "$1" != auth ] || exec cat "$CLAUDE_CONFIG_DIR/status.json"
+exec cat "$CLAUDE_CONFIG_DIR/usage.json"
+"#,
+            0o755,
+        );
+        let status = |account: &str| json!({"loggedIn": true, "orgId": account});
+        let state = DaemonState::new(Default::default(), None, None);
+        let now = DaemonState::now_secs();
+        for (id, before) in [
+            ("same", Some("same")),
+            ("other", Some("gone")),
+            ("new", None),
+        ] {
+            let mut row = login(id, 6_000, WEEK);
+            row.provider = ProviderKind::Claude;
+            let folder = home.join(id);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("status.json"), status(id).to_string()).unwrap();
+            let said = json!({
+                "type": "result", "num_turns": 0, "total_cost_usd": 0,
+                "result": "Current week (all models): 40% used · resets 3pm (UTC)",
+            });
+            std::fs::write(folder.join("usage.json"), said.to_string()).unwrap();
+            row.config_dir = Some(folder.to_string_lossy().into_owned());
+            row.usage = row.usage.filter(|_| before.is_some());
+            if let (Some(usage), Some(before)) = (&mut row.usage, before) {
+                usage.observed_at_secs = now - 60;
+                usage.weekly.as_mut().unwrap().resets_at_secs = Some(now + WEEK);
+                let payer = crate::probe::payer(&status(before));
+                state.usage_payers().note(&row.id, payer);
+            }
+            state.upsert_account(row).await.unwrap();
+        }
+        let client = client.to_str().unwrap();
+        state
+            .probe_local_usage_with_home_and_bins(&home, "missing-agy", client, "missing-codex")
+            .await
+            .unwrap();
+        let plans = state.usage_notes().plans.snapshot(now);
+        let since = |id: &str| plans[&AccountId(id.into())].since;
+        assert_eq!(since("same"), 0);
+        assert!(since("other") >= now - 60 && since("new") >= now);
     }
 
     // [usage.forecast]

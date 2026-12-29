@@ -3705,11 +3705,13 @@ impl DaemonState {
                         } else {
                             subscription
                         };
+                        let switched = self.usage_payers().note(&account.id, payer);
                         let changed_plan = self.usage_notes().plans.observe(
                             &account.id,
                             account.provider,
                             &usage,
                             subscription,
+                            previous_usage.is_some() && !switched,
                         );
                         if let Some(plan) = codex_plan {
                             codex_plans.insert(account.id.clone(), plan);
@@ -3726,7 +3728,7 @@ impl DaemonState {
                         }
                         updated = ledger.update_account_usage(&account.id, usage);
                         // A limit that a session reached belongs to the account it ran on.
-                        if self.usage_payers().note(&account.id, payer) {
+                        if switched {
                             updated = ledger.confirm_account_quota_reset(&account.id).or(updated);
                             self.forget_offers(&account.id);
                         }
