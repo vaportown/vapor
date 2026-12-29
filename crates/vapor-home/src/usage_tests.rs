@@ -972,6 +972,13 @@ fn every_form_of_a_return_names_the_same_day() {
 // [usage.line]
 #[test]
 fn all_logins_are_empty_only_if_nothing_is_left_where_no_work_can_go() {
+    fn separate(login: &mut Login) {
+        login.uses = Some(Uses {
+            files: Files::Separate,
+            first: None,
+            waits: false,
+        });
+    }
     let mut home = busy();
     for login in &mut home.usage.logins {
         login.state = LoginState::Ready;
@@ -994,13 +1001,6 @@ fn all_logins_are_empty_only_if_nothing_is_left_where_no_work_can_go() {
         assert!(says(&home).contains(all));
     }
     // The forecast doesn't count these either.
-    let separate = |login: &mut Login| {
-        login.uses = Some(Uses {
-            files: Files::Separate,
-            first: None,
-            waits: false,
-        });
-    };
     let others: [fn(&mut Login); 4] = [
         separate,
         |login| login.by_name = true,
@@ -1017,6 +1017,45 @@ fn all_logins_are_empty_only_if_nothing_is_left_where_no_work_can_go() {
         change(login);
         assert!(login.windows.iter().all(|window| window.left > 0));
         assert!(says(&home).contains(some), "{}", says(&home));
+    }
+    // One of their limits is full now, and the login has room again before that time or after.
+    let limits: [fn(&mut Login); 4] = [
+        |login| {
+            login.windows.retain(Window::is_five_hours);
+            login.state = LoginState::Empty;
+        },
+        |login| {
+            separate(login);
+            login.windows.reverse();
+            login.state = LoginState::Empty;
+        },
+        |login| login.state = LoginState::SignedOut,
+        |login| {
+            login.state = LoginState::OnHold {
+                until: None,
+                reason: String::new(),
+            };
+        },
+    ];
+    for change in limits {
+        let mut home = busy();
+        for login in &mut home.usage.logins {
+            login.state = LoginState::Ready;
+        }
+        let Outlook::Depleted { at, .. } = home.usage.outlook else {
+            panic!("the logins last");
+        };
+        change(&mut home.usage.logins[0]);
+        for (resets, words) in [
+            (Some(at - 1), some),
+            (Some(at), some),
+            (Some(at + 1), all),
+            (None, some),
+        ] {
+            let limit = &mut home.usage.logins[0].windows[0];
+            (limit.left, limit.resets) = (0, resets);
+            assert!(says(&home).contains(words), "{resets:?}: {}", says(&home));
+        }
     }
 }
 
