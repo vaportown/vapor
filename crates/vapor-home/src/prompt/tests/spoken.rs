@@ -497,23 +497,24 @@ fn an_enter_that_comes_with_the_last_words_answers_no_question() {
         voice.say(OVER);
         (t, voice)
     };
-    let presses: [(&str, fn(&mut Try)); 2] = [
-        ("Enter", |t| drop(t.press("enter"))),
-        ("a tap", |t| {
+    let press = |t: &mut Try, taps| {
+        if taps {
             let did = t.prompt.tap(&Tap(Hit::Start.tap()), &t.home, &t.cx);
             t.note(did);
-        }),
-    ];
-    for (what, press) in presses {
+        } else {
+            t.press("enter");
+        }
+    };
+    for (what, taps) in [("Enter", false), ("a tap", true)] {
         let (mut t, _voice) = spoken();
-        press(&mut t);
+        press(&mut t, taps);
         assert_eq!(
             (t.text(), t.sent.len()),
             ("/model sonet Fix it.", 0),
             "{what}"
         );
         assert_eq!(t.line(), SONET, "{what}");
-        press(&mut t);
+        press(&mut t, taps);
         assert_eq!(t.prompts(), ["/model sonet Fix it."], "{what}");
     }
     // Any other key does its own work.
