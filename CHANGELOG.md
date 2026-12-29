@@ -8,6 +8,7 @@ The [release page](https://github.com/vaportown/vapor/releases) describes the ve
 - **Recall a prompt without repeating a folder switch.** Press Esc to undo an automatic folder choice. After you start the session, press Up in an empty prompt to recall it. Home keeps your folder until you edit the text.
 - **Navigate wrapped choices in Home.** Up and Down move to the nearest choice in the row above or below. Left and Right follow the choices in order.
 - **Review OpenRouter costs before starting a session.** Home shows the model, folder, costs, and permissions before Enter can start paid work.
+- **Finish an interrupted OpenCode step without another prompt.** OpenCode can retry a step that a provider interrupts before a tool runs. A paid retry can cost extra. Vapor checks the receipt and your allowance first, and allows at most one for each step. Start with `vapor opencode --no-auto-continue` to turn retries off.
 - **Check which local models fit.** Run `vapor local models --json` to inspect Ollama, installed models, memory, and free disk space before downloading weights.
 - **Get a fresh forecast after a plan change.** When a client reports a new plan, Vapor starts measuring that login’s usage rate again.
 - **Keep tabs in your preferred order.** Arrange tabs in Rex. Changes to session status leave the tabs in place.
