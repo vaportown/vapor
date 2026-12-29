@@ -704,13 +704,14 @@ impl Screen {
         };
         let field = field.as_deref();
         let says = Token::new(Tone::Text, self.selection.says(field)?);
-        // Copying and cutting stay where a finger is the only way to them.
+        // Copying and cutting stay where a finger is the only way to them. The names of their
+        // keys go before the folder does.
         let key = |words, short| Token::new(Tone::Dim, words).or(20, short);
-        let copy = key("Ctrl+C copy", "⌃C copy").or(70, "copy").tap(COPY);
+        let copy = key("Ctrl+C copy", "⌃C copy").or(55, "copy").tap(COPY);
         let drop = Token::new(Tone::Dim, "Esc deselect").or(10, "").tap(DROP);
         let (says, keys) = match (field.and_then(Field::selected), &self.selection.taken) {
             (Some(text), _) => {
-                let cut = key("Ctrl+X cut", "⌃X cut").or(70, "cut").tap(CUT);
+                let cut = key("Ctrl+X cut", "⌃X cut").or(55, "cut").tap(CUT);
                 (says.or(50, amount(text)), vec![copy, cut, drop])
             }
             // As long as the highlight shows, Esc is about that.
