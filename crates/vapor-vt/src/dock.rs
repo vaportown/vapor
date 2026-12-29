@@ -1,0 +1,993 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+//! Rows at the end of a terminal that its client doesn't get.
+//!
+//! Vapor shows a question there while the client draws in the rows above, as if the terminal
+//! ended with them. A scrolling region keeps the last rows in place, and what scrolls off the
+//! top goes into the scrollback as before. Some controls reach past a region. [`Dock`] changes
+//! those on their way to the terminal, or draws the last rows again right after them.
+//!
+//! Two things get through, and no supported client does either. One that sets a smaller region
+//! of its own, stands below it, and moves down from there reaches the last rows. One that goes
+//! back twice to a cursor it saved once can find the place of another cursor, because a
+//! terminal remembers one only.
+
+use std::io::Write as _;
+
+use crate::VtScreen;
+
+/// Stands between a client and its terminal.
+#[derive(Debug, Default)]
+pub struct Dock {
+    at: At,
+    /// A sequence that has begun, or the first part of a string.
+    begun: Vec<u8>,
+    /// How many bytes of a character are still to come.
+    rest: u8,
+    client: Client,
+    kept: Option<Kept>,
+    region_due: bool,
+    lines_due: bool,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum At {
+    #[default]
+    Text,
+    Escape,
+    /// After `ESC (`, `ESC #`, and the like, until the byte that ends it.
+    Middle(u8),
+    Csi,
+    /// More of a sequence than any client sends. The terminal has the first part.
+    Long,
+    /// A string that ends with a bell or with `ESC \`.
+    Osc,
+    /// One that only `ESC \` ends.
+    Words,
+    WordsEscape,
+}
+
+/// What the client has set and doesn't expect anybody else to change.
+#[derive(Debug, Default)]
+struct Client {
+    alternate: bool,
+    /// The main and the alternate screen each have one place for a cursor to go back to.
+    saved: [bool; 2],
+    link: bool,
+    /// The first and the last row of its own region, where 0 stands for the end.
+    margins: (u16, u16),
+    origin: bool,
+    hides_cursor: bool,
+    brackets_pastes: bool,
+}
+
+#[derive(Debug)]
+struct Kept {
+    /// All rows of the terminal.
+    rows: u16,
+    /// What stands in the last ones, with its colours.
+    lines: Vec<String>,
+    /// The person's keys go to these rows, so the client's cursor is out of sight.
+    keys: bool,
+}
+
+/// How the client's picture has to move when its number of rows changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DockPlace {
+    /// All rows of the terminal.
+    pub rows: u16,
+    /// How many rows go into the scrollback, so that the end of the picture stays in view.
+    pub up: u16,
+    /// The row and the column of the cursor afterwards, counted from 1, if it moves.
+    pub cursor: Option<(u16, u16)>,
+}
+
+/// No sequence of a client is this long.
+const LONGEST: usize = 128;
+
+impl DockPlace {
+    /// For a client whose terminal ends `kept` rows before the last of `rows`. The screen is
+    /// what it has drawn so far, before it hears of the change.
+    #[must_use]
+    pub fn of(screen: &VtScreen, rows: u16, kept: u16) -> Self {
+        let left = usize::from(left(rows, kept));
+        let (row, col) = screen.cursor();
+        let drawn = screen
+            .grid()
+            .iter()
+            .rposition(|row| row.iter().any(|&c| c != ' '))
+            .map_or(0, |last| last + 1)
+            .max(row + 1);
+        let over = drawn.saturating_sub(left);
+        // Every client draws all of the alternate screen for a new size, and that screen has no
+        // scrollback.
+        let (up, moved) = if screen.alternate() {
+            (0, (row >= left).then_some(left))
+        } else {
+            (
+                over,
+                (over > 0).then(|| (row + 1).saturating_sub(over).max(1)),
+            )
+        };
+        let number = |n: usize| u16::try_from(n).unwrap_or(u16::MAX);
+        Self {
+            rows,
+            up: number(up),
+            cursor: moved.map(|row| (number(row), number(col + 1))),
+        }
+    }
+}
+
+/// The client's rows. A region has two at least.
+fn left(rows: u16, kept: u16) -> u16 {
+    rows.saturating_sub(kept).max(2)
+}
+
+impl Client {
+    fn region(&self, rows: u16) -> Option<(u16, u16)> {
+        let (top, bottom) = (self.margins.0.max(1), self.margins.1);
+        let bottom = if bottom == 0 { rows } else { bottom.min(rows) };
+        (top < bottom).then_some((top, bottom))
+    }
+
+    fn holds_cursor(&mut self) -> &mut bool {
+        &mut self.saved[usize::from(self.alternate)]
+    }
+}
+
+impl Kept {
+    /// The client's last row.
+    fn last(&self) -> u16 {
+        left(
+            self.rows,
+            u16::try_from(self.lines.len()).unwrap_or(u16::MAX),
+        )
+    }
+
+    fn draw(&self, out: &mut Vec<u8>) {
+        // Letters are letters again, whatever character set the client has chosen.
+        out.extend(b"\x0f\x1b(B");
+        for (row, line) in (self.last() + 1..).zip(&self.lines) {
+            put(out, format_args!("\x1b[{row};1H\x1b[0m\x1b[2K{line}"));
+        }
+    }
+}
+
+fn put(out: &mut Vec<u8>, text: std::fmt::Arguments<'_>) {
+    // A vector takes everything.
+    let _ = out.write_fmt(text);
+}
+
+impl Dock {
+    /// How many rows the client doesn't get.
+    #[must_use]
+    pub fn rows(&self) -> u16 {
+        self.kept.as_ref().map_or(0, |kept| kept.rows - kept.last())
+    }
+
+    /// Whether the client is between two sequences and has nothing open that drawing would
+    /// change. A terminal has one place only for a cursor to go back to.
+    #[must_use]
+    pub fn free(&self) -> bool {
+        let saved = self.client.saved[usize::from(self.client.alternate)];
+        self.between() && !saved && !self.client.link
+    }
+
+    fn between(&self) -> bool {
+        self.at == At::Text && self.rest == 0
+    }
+
+    /// Whether the last rows wait for the client to finish something.
+    #[must_use]
+    pub fn waits(&self) -> bool {
+        self.region_due || self.lines_due
+    }
+
+    /// Adds to `out` what the terminal has to get for `bytes` from the client.
+    pub fn pass(&mut self, bytes: &[u8], out: &mut Vec<u8>) {
+        let start = out.len();
+        for &byte in bytes {
+            self.next(byte, out);
+        }
+        // Not one byte is different for a client that has the whole terminal.
+        if self.kept.is_none() {
+            out.truncate(start);
+            out.extend(bytes);
+        }
+    }
+
+    /// Gives the client a terminal without the last rows, one for each of `lines`. Without
+    /// lines it has the whole terminal again. Only while the client is [free](Self::free).
+    pub fn keep(&mut self, place: DockPlace, lines: &[String], keys: bool, out: &mut Vec<u8>) {
+        let before = self.kept.take();
+        let held = before.as_ref().is_some_and(|kept| kept.keys);
+        out.extend(b"\x1b7");
+        if self.client.origin {
+            out.extend(b"\x1b[?6l");
+        }
+        out.extend(b"\x1b[r\x1b[0m");
+        // Nobody knows where a terminal of another size has put the old rows. The client draws
+        // over them.
+        if let Some(before) = before.filter(|before| before.rows == place.rows) {
+            for row in before.last() + 1..=before.rows {
+                put(out, format_args!("\x1b[{row};1H\x1b[2K"));
+            }
+        }
+        if place.up > 0 {
+            put(out, format_args!("\x1b[{};1H", place.rows));
+            out.extend(std::iter::repeat_n(b'\n', usize::from(place.up)));
+        }
+        let most = usize::from(place.rows.saturating_sub(2));
+        let lines = &lines[..lines.len().min(most)];
+        self.kept = (!lines.is_empty()).then(|| Kept {
+            rows: place.rows,
+            lines: lines.to_vec(),
+            keys,
+        });
+        (self.region_due, self.lines_due) = (false, false);
+        let last = self.kept.as_ref().map_or(place.rows, Kept::last);
+        let region = self.client.region(last);
+        if self.kept.is_some() || region != Some((1, last)) {
+            let (top, bottom) = region.unwrap_or((1, last));
+            put(out, format_args!("\x1b[{top};{bottom}r"));
+        }
+        if let Some(kept) = &self.kept {
+            kept.draw(out);
+        }
+        out.extend(b"\x1b8");
+        if let Some((row, col)) = place.cursor {
+            put(out, format_args!("\x1b[{row};{col}H"));
+        }
+        self.turn_keys(held, out);
+    }
+
+    /// Changes what stands in the last rows, or who has the keys.
+    pub fn draw(&mut self, lines: &[String], keys: bool, out: &mut Vec<u8>) {
+        let Some(kept) = &mut self.kept else {
+            return;
+        };
+        let held = std::mem::replace(&mut kept.keys, keys);
+        let mut lines = lines.to_vec();
+        lines.resize(kept.lines.len(), String::new());
+        if kept.lines != lines {
+            kept.lines = lines;
+            self.lines_due = true;
+        }
+        if self.free() {
+            self.mend(out);
+        }
+        self.turn_keys(held, out);
+    }
+
+    /// Draws what waits for a client that has been silent for a while. It loses the cursor
+    /// that it could have gone back to.
+    pub fn insist(&mut self, out: &mut Vec<u8>) {
+        if self.waits() && self.between() {
+            self.mend(out);
+        }
+    }
+
+    /// The client has ended, perhaps in the middle of a sequence. The terminal must not wait
+    /// for the rest.
+    pub fn end(&mut self, out: &mut Vec<u8>) {
+        if self.kept.is_some() {
+            match self.at {
+                At::Osc | At::Words | At::WordsEscape => out.extend(b"\x1b\\"),
+                At::Middle(_) | At::Long => out.push(0x18),
+                At::Text | At::Escape | At::Csi => {}
+            }
+        }
+        if self.client.link {
+            out.extend(b"\x1b]8;;\x1b\\");
+        }
+        self.at = At::Text;
+        self.rest = 0;
+        self.client.link = false;
+        self.client.saved = [false; 2];
+        self.begun.clear();
+    }
+
+    /// Takes the client's cursor out of sight while the person's keys go elsewhere, and gives
+    /// it back afterwards. Pasted text must arrive as such, or a new line in it sends an answer.
+    fn turn_keys(&self, held: bool, out: &mut Vec<u8>) {
+        let holds = self.kept.as_ref().is_some_and(|kept| kept.keys);
+        if holds {
+            out.extend(b"\x1b[?25l\x1b[?2004h");
+        } else if held {
+            if !self.client.hides_cursor {
+                out.extend(b"\x1b[?25h");
+            }
+            if !self.client.brackets_pastes {
+                out.extend(b"\x1b[?2004l");
+            }
+        }
+    }
+
+    fn undone(&mut self, region: bool) {
+        if self.kept.is_some() {
+            self.lines_due = true;
+            self.region_due |= region;
+        }
+    }
+
+    /// Sets the region and draws the last rows where the client has undone them.
+    fn mend(&mut self, out: &mut Vec<u8>) {
+        let Some(kept) = self.kept.as_ref().filter(|_| self.waits()) else {
+            return;
+        };
+        out.extend(b"\x1b7");
+        if self.client.origin {
+            out.extend(b"\x1b[?6l");
+        }
+        if self.region_due {
+            // This sends the cursor to the first row.
+            let (top, bottom) = self.client.region(kept.last()).unwrap_or((1, kept.last()));
+            put(out, format_args!("\x1b[{top};{bottom}r"));
+        }
+        if self.lines_due {
+            kept.draw(out);
+        }
+        out.extend(b"\x1b8");
+        (self.region_due, self.lines_due) = (false, false);
+    }
+
+    fn next(&mut self, byte: u8, out: &mut Vec<u8>) {
+        use At::{Csi, Escape, Long, Middle, Osc, Text, Words, WordsEscape};
+        let at = self.at;
+        self.rest = match (at, byte) {
+            (Text, 0x80..=0xbf) => self.rest.saturating_sub(1),
+            (Text, 0xc0..=0xdf) => 1,
+            (Text, 0xe0..=0xef) => 2,
+            (Text, 0xf0..=0xf7) => 3,
+            _ => 0,
+        };
+        self.at = match (at, byte) {
+            // Both end any sequence before its time.
+            (_, 0x18 | 0x1a) => {
+                out.push(byte);
+                Text
+            }
+            (Osc, 0x1b) => {
+                self.string_ends();
+                WordsEscape
+            }
+            (Words, 0x1b) => WordsEscape,
+            (WordsEscape, b'\\') => {
+                out.extend(b"\x1b\\");
+                Text
+            }
+            (WordsEscape, _) => {
+                // Something else cut the string short, and the terminal must not wait for its end.
+                out.extend(b"\x1b\\");
+                self.escape(byte, out)
+            }
+            (_, 0x1b) => Escape,
+            (Escape, _) => self.escape(byte, out),
+            (Middle(_), 0x20..=0x2f) => {
+                out.push(byte);
+                at
+            }
+            (Middle(mark), _) => {
+                out.push(byte);
+                if (mark, byte) == (b'#', b'8') {
+                    self.client.margins = (0, 0);
+                    self.undone(true);
+                }
+                Text
+            }
+            (Csi, 0x40..=0x7e) => {
+                self.control(byte, out);
+                Text
+            }
+            (Csi, 0x20..=0x3f) if self.begun.len() < LONGEST => {
+                self.begun.push(byte);
+                Csi
+            }
+            (Csi, 0x20..=0x3f) => {
+                out.extend(b"\x1b[");
+                out.append(&mut self.begun);
+                out.push(byte);
+                Long
+            }
+            // A control in the middle of a sequence works by itself, and the sequence goes on.
+            (Csi, 0x00..=0x1f) => {
+                out.push(byte);
+                Csi
+            }
+            (Csi, _) => Csi,
+            (Osc, 7) => {
+                out.push(byte);
+                self.string_ends();
+                Text
+            }
+            (Osc, _) => {
+                out.push(byte);
+                if self.begun.len() < LONGEST {
+                    self.begun.push(byte);
+                }
+                Osc
+            }
+            (Long, 0x40..=0x7e) => {
+                out.push(byte);
+                self.undone(true);
+                Text
+            }
+            (Text | Words | Long, _) => {
+                out.push(byte);
+                at
+            }
+        };
+        if self.waits() && self.free() {
+            self.mend(out);
+        }
+    }
+
+    fn escape(&mut self, byte: u8, out: &mut Vec<u8>) -> At {
+        self.begun.clear();
+        if byte == b'[' {
+            return At::Csi;
+        }
+        if byte < 0x20 {
+            out.push(byte);
+            return At::Escape;
+        }
+        out.extend([0x1b, byte]);
+        match byte {
+            b']' => return At::Osc,
+            b'P' | b'_' | b'^' | b'X' => return At::Words,
+            0x20..=0x2f => return At::Middle(byte),
+            b'7' => *self.client.holds_cursor() = true,
+            b'8' => *self.client.holds_cursor() = false,
+            b'c' => {
+                self.client = Client::default();
+                self.undone(true);
+                self.hold_keys(out);
+            }
+            _ => {}
+        }
+        At::Text
+    }
+
+    /// Takes the end of a string. `8;options;address` begins a link, and one without an address
+    /// ends it.
+    fn string_ends(&mut self) {
+        if let Some(link) = self.begun.strip_prefix(b"8;") {
+            let options = link.iter().position(|b| *b == b';');
+            self.client.link = options.is_none_or(|at| at + 1 < link.len());
+        }
+    }
+
+    /// Takes the last byte of `CSI begun last`.
+    fn control(&mut self, last: u8, out: &mut Vec<u8>) {
+        let begun = std::mem::take(&mut self.begun);
+        let end = self.kept.as_ref().map(Kept::last);
+        let numbers = numbers(&begun);
+        match (numbers, last, end) {
+            (Some([row, _]), b'd', Some(end)) if row > end => {
+                return put(out, format_args!("\x1b[{end}d"));
+            }
+            (Some([row, col]), b'H' | b'f', Some(end)) if row > end => {
+                return put(out, format_args!("\x1b[{end};{}H", col.max(1)));
+            }
+            (Some([top, bottom]), b'r', _) => {
+                let before = std::mem::replace(&mut self.client.margins, (top, bottom));
+                if let Some(end) = end {
+                    match self.client.region(end) {
+                        Some((top, bottom)) => put(out, format_args!("\x1b[{top};{bottom}r")),
+                        // No terminal takes a region like this.
+                        None => self.client.margins = before,
+                    }
+                    return;
+                }
+            }
+            (Some([0 | 2, _]), b'J', _) => self.undone(false),
+            (Some(_), b's', _) if begun.is_empty() => *self.client.holds_cursor() = true,
+            (Some(_), b'u', _) if begun.is_empty() => *self.client.holds_cursor() = false,
+            _ => {}
+        }
+        out.extend(b"\x1b[");
+        out.extend(&begun);
+        out.push(last);
+        if numbers.is_none() {
+            self.marked(&begun, last, out);
+        }
+    }
+
+    /// Follows a control that has more than numbers in it.
+    fn marked(&mut self, begun: &[u8], last: u8, out: &mut Vec<u8>) {
+        if let (Some(modes), b'h' | b'l') = (begun.strip_prefix(b"?"), last) {
+            for mode in modes.split(|b| *b == b';') {
+                self.mode(mode, last == b'h', out);
+            }
+            return;
+        }
+        match (begun.last(), last) {
+            (Some(b'!'), b'p') => {
+                let Client {
+                    alternate,
+                    brackets_pastes,
+                    ..
+                } = self.client;
+                self.client = Client {
+                    alternate,
+                    brackets_pastes,
+                    ..Client::default()
+                };
+                self.undone(true);
+                self.hold_keys(out);
+            }
+            // These change every cell of a rectangle.
+            (Some(b'$'), b'r' | b't' | b'v' | b'x' | b'z' | b'{') => self.undone(false),
+            _ if last == b'J' => self.undone(false),
+            _ => {}
+        }
+    }
+
+    fn mode(&mut self, mode: &[u8], on: bool, out: &mut Vec<u8>) {
+        match mode {
+            // Another width clears the screen and sets the region back.
+            b"3" => {
+                self.client.margins = (0, 0);
+                self.undone(true);
+            }
+            b"6" => self.client.origin = on,
+            b"25" => {
+                self.client.hides_cursor = !on;
+                self.hold_keys(out);
+            }
+            b"47" | b"1047" | b"1049" => {
+                self.client.alternate = on;
+                self.undone(true);
+            }
+            b"1048" => *self.client.holds_cursor() = on,
+            b"2004" => {
+                self.client.brackets_pastes = on;
+                self.hold_keys(out);
+            }
+            _ => {}
+        }
+    }
+
+    fn hold_keys(&self, out: &mut Vec<u8>) {
+        if self.kept.as_ref().is_some_and(|kept| kept.keys) {
+            self.turn_keys(true, out);
+        }
+    }
+}
+
+/// The first two numbers of a control, where 0 stands for none. Nothing if it has other marks.
+fn numbers(begun: &[u8]) -> Option<[u16; 2]> {
+    let mut numbers = [0u16; 2];
+    let mut at = 0;
+    for byte in begun {
+        match byte {
+            b'0'..=b'9' => {
+                if let Some(number) = numbers.get_mut(at) {
+                    *number = number
+                        .saturating_mul(10)
+                        .saturating_add(u16::from(byte - b'0'));
+                }
+            }
+            b';' => at += 1,
+            _ => return None,
+        }
+    }
+    Some(numbers)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    const COLS: usize = 12;
+    const ALL: u16 = 10;
+    const LEFT: u16 = 7;
+
+    fn lines() -> Vec<String> {
+        ["one", "two", "three"].map(String::from).to_vec()
+    }
+
+    /// Opened on an empty screen with the cursor in its first row.
+    fn docked(keys: bool) -> (Dock, Vec<u8>) {
+        let (mut dock, mut out) = (Dock::default(), Vec::new());
+        let place = DockPlace {
+            rows: ALL,
+            up: 0,
+            cursor: None,
+        };
+        dock.keep(place, &lines(), keys, &mut out);
+        assert_eq!(dock.rows(), ALL - LEFT);
+        (dock, out)
+    }
+
+    fn passed(dock: &mut Dock, bytes: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        dock.pass(bytes, &mut out);
+        out
+    }
+
+    #[test]
+    fn only_what_reaches_past_the_clients_rows_changes() {
+        const ROWS: &str = "\x0f\x1b(B\x1b[8;1H\x1b[0m\x1b[2Kone\x1b[9;1H\x1b[0m\x1b[2Ktwo\x1b[10;1H\x1b[0m\x1b[2Kthree";
+        let rows = format!("\x1b7{ROWS}\x1b8");
+        let both = format!("\x1b7\x1b[1;7r{ROWS}\x1b8");
+        for (given, expected) in [
+            // What stays within the region, or draws nothing.
+            ("─ text\r\n\t\x08\x07", None),
+            (
+                "\x1b[7;3H\x1b[7d\x1b[99C\x1b[9B\x1b[2K\x1b[3L\x1b[2M\x1b[2S\x1b[T\x1bM\x1bD",
+                None,
+            ),
+            (
+                "\x1b[1J\x1b[3J\x1b[31;1m\x1b[?2026h\x1b[?1000h\x1b[>1u\x1b[<u\x1b[2 q\x1b[6n",
+                None,
+            ),
+            (
+                "\x1b]0;a [2J title\x07\x1bP+q544e\x1b\\\x1b_Ga=T;AA\x1b\\",
+                None,
+            ),
+            // A row past the end is the client's last one.
+            (
+                "\x1b[8;3H\x1b[10;f\x1b[999d",
+                Some("\x1b[7;3H\x1b[7;1H\x1b[7d".into()),
+            ),
+            // So is the end of its region.
+            ("\x1b[r", Some("\x1b[1;7r".into())),
+            (
+                "\x1b[2;5r\x1b[3r\x1b[2;10r",
+                Some("\x1b[2;5r\x1b[3;7r\x1b[2;7r".into()),
+            ),
+            // Its own terminal wouldn't take this one.
+            ("\x1b[8;9r", Some(String::new())),
+            // What clears the last rows is followed by them.
+            ("\x1b[J", Some(format!("\x1b[J{rows}"))),
+            ("\x1b[2Jx", Some(format!("\x1b[2J{rows}x"))),
+            ("\x1b[?1049h", Some(format!("\x1b[?1049h{both}"))),
+            ("\x1b[?25;1049l", Some(format!("\x1b[?25;1049l{both}"))),
+            ("\x1bc", Some(format!("\x1bc{both}"))),
+            ("\x1b[!p", Some(format!("\x1b[!p{both}"))),
+            ("\x1b#8", Some(format!("\x1b#8{both}"))),
+            // The client's cursor to go back to is its own.
+            (
+                "\x1b7\x1b[J\x1b[Hx\x1b8y",
+                Some(format!("\x1b7\x1b[J\x1b[Hx\x1b8{rows}y")),
+            ),
+            (
+                "\x1b[s\x1b[2J\x1b[u",
+                Some(format!("\x1b[s\x1b[2J\x1b[u{rows}")),
+            ),
+            // A link doesn't reach into the last rows.
+            (
+                "\x1b]8;;https://a.b\x1b\\\x1b[Jx\x1b]8;;\x1b\\",
+                Some(format!(
+                    "\x1b]8;;https://a.b\x1b\\\x1b[Jx\x1b]8;;\x1b\\{rows}"
+                )),
+            ),
+        ] {
+            let expected = expected.unwrap_or_else(|| given.to_owned());
+            let whole = passed(&mut docked(false).0, given.as_bytes());
+            assert_eq!(String::from_utf8_lossy(&whole), expected, "{given:?}");
+            let mut dock = docked(false).0;
+            let split: Vec<u8> = given
+                .bytes()
+                .flat_map(|b| passed(&mut dock, &[b]))
+                .collect();
+            assert_eq!(split, whole, "{given:?} byte by byte");
+        }
+    }
+
+    #[test]
+    fn the_clients_cursor_comes_back_as_it_left_it() {
+        for (shown, back) in [
+            ("", "\x1b[?25h\x1b[?2004l"),
+            ("\x1b[?25l\x1b[?2004h", ""),
+            ("\x1b[?25l\x1b[?25h\x1b[?2004h", "\x1b[?25h"),
+        ] {
+            let (mut dock, opened) = docked(true);
+            assert!(opened.ends_with(b"\x1b8\x1b[?25l\x1b[?2004h"));
+            // The client can't bring it into sight in the meantime.
+            let meanwhile = passed(&mut dock, shown.as_bytes());
+            if !shown.is_empty() {
+                assert!(meanwhile.ends_with(b"\x1b[?25l\x1b[?2004h"), "{shown:?}");
+            }
+            let mut out = Vec::new();
+            dock.draw(&lines(), false, &mut out);
+            assert_eq!(String::from_utf8_lossy(&out), back, "{shown:?}");
+        }
+    }
+
+    #[test]
+    fn new_text_waits_for_the_end_of_a_sequence() {
+        for (begun, rest) in [
+            ("\x1b]0;a", " title\x07"),
+            ("\x1b7\x1b[3;3H", "x\x1b8"),
+            ("\x1b]8;;https://a.b\x07x", "\x1b]8;;\x07"),
+        ] {
+            let mut dock = docked(false).0;
+            assert_eq!(passed(&mut dock, begun.as_bytes()), begun.as_bytes());
+            let mut out = Vec::new();
+            dock.draw(&["ONE".into()], false, &mut out);
+            assert!(out.is_empty() && dock.waits() && !dock.free(), "{begun:?}");
+            let after = String::from_utf8(passed(&mut dock, rest.as_bytes())).unwrap();
+            assert!(
+                after.starts_with(rest) && after.contains("ONE"),
+                "{begun:?}"
+            );
+            assert!(!dock.waits() && dock.free(), "{begun:?}");
+        }
+        // A client that never goes back to its cursor doesn't hold the rows forever.
+        let (mut dock, mut out) = (docked(false).0, Vec::new());
+        passed(&mut dock, b"\x1b7");
+        dock.draw(&["ONE".into()], false, &mut out);
+        assert!(out.is_empty());
+        dock.insist(&mut out);
+        assert!(String::from_utf8(out).unwrap().contains("ONE"));
+        // Half a character can't be drawn over.
+        let (mut dock, mut out) = (docked(false).0, Vec::new());
+        passed(&mut dock, "─".as_bytes().split_at(1).0);
+        dock.draw(&["ONE".into()], false, &mut out);
+        dock.insist(&mut out);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn a_client_that_ended_leaves_the_terminal_usable() {
+        for begun in [
+            "",
+            "\x1b[3",
+            "\x1b",
+            "\x1b]0;half",
+            "\x1b(",
+            "\x1b7",
+            "\x1b]8;;a\x07",
+        ] {
+            let (mut dock, mut out) = docked(false);
+            dock.pass(begun.as_bytes(), &mut out);
+            dock.end(&mut out);
+            assert!(dock.free(), "{begun:?}");
+            let place = DockPlace {
+                rows: ALL,
+                up: 0,
+                cursor: None,
+            };
+            dock.keep(place, &[], false, &mut out);
+            let mut screen = VtScreen::new(usize::from(ALL), COLS, 0);
+            screen.feed(&out);
+            assert_eq!(
+                screen.visible_lines(),
+                vec![""; usize::from(ALL)],
+                "{begun:?}"
+            );
+            // The region is gone, so a shell has every row again.
+            screen.feed(b"\x1b[10;1Hend\n");
+            assert_eq!(screen.visible_lines()[8], "end", "{begun:?}");
+        }
+    }
+
+    /// What a client draws. `CSI b` is left out: it repeats the last character of whoever drew
+    /// one, and no client sends it.
+    fn drawing() -> impl Strategy<Value = Vec<u8>> {
+        prop_oneof![
+            4 => "[a-z ─❯日]{1,16}".prop_map(String::into_bytes),
+            2 => prop::sample::select(vec!["\r", "\n", "\r\n", "\t", "\x08", "\x07"])
+                .prop_map(|c| c.as_bytes().to_vec()),
+            6 => (
+                prop::collection::vec(0u16..14, 0..3),
+                prop::sample::select(b"ABCDEFGHJKLMPSTXZ@`adefm".to_vec()),
+            )
+                .prop_map(|(numbers, last)| {
+                    let numbers: Vec<String> = numbers.iter().map(u16::to_string).collect();
+                    format!("\x1b[{}{}", numbers.join(";"), char::from(last)).into_bytes()
+                }),
+            3 => prop::sample::select(vec![
+                "\x1b[r", "\x1b[1;99r", "\x1b[J", "\x1b[2J", "\x1bM", "\x1bD", "\x1bE", "\x1b(B",
+                "\x1b]0;title\x07", "\x1b[?25l", "\x1b[?25h", "\x1b[?2026h", "\x1b[?2026l",
+                "\x1b]8;;a\x07", "\x1b]8;;\x07", "\x1b[4h", "\x1b[4l",
+            ])
+            .prop_map(|control| control.as_bytes().to_vec()),
+        ]
+    }
+
+    /// What a client sends. It undoes itself what it has begun, the way it began it.
+    fn token() -> impl Strategy<Value = Vec<u8>> {
+        let around = |pairs: Vec<(&'static str, &'static str)>, part: BoxedStrategy<Vec<u8>>| {
+            let parts = proptest::collection::vec(part, 0..8);
+            (prop::sample::select(pairs), parts).prop_map(|((begin, end), parts)| {
+                [begin.as_bytes(), &parts.concat(), end.as_bytes()].concat()
+            })
+        };
+        let aside = around(
+            vec![
+                ("\x1b7", "\x1b8"),
+                ("\x1b[s", "\x1b[u"),
+                ("\x1b[?1048h", "\x1b[?1048l"),
+            ],
+            drawing().boxed(),
+        );
+        let drawn = prop_oneof![8 => drawing(), 1 => aside].boxed();
+        let screen = around(
+            vec![
+                ("\x1b[?1049h", "\x1b[?1049l"),
+                ("\x1b[?1047h", "\x1b[?1047l"),
+                ("\x1b[?47h", "\x1b[?47l"),
+            ],
+            drawn.clone(),
+        );
+        let reset = prop::sample::select(vec!["\x1bc", "\x1b[!p"]);
+        prop_oneof![
+            16 => drawn,
+            2 => screen,
+            1 => reset.prop_map(|control| control.as_bytes().to_vec()),
+        ]
+    }
+
+    fn any_output() -> impl Strategy<Value = Vec<u8>> {
+        let bytes = proptest::collection::vec(any::<u8>(), 1..8);
+        proptest::collection::vec(prop_oneof![3 => token(), 1 => bytes], 0..30)
+            .prop_map(|parts| parts.concat())
+    }
+
+    /// The client's rows, and its cursor.
+    fn picture(screen: &VtScreen, rows: usize) -> (Vec<String>, (usize, usize)) {
+        let mut lines = screen.visible_lines();
+        lines.truncate(rows);
+        (lines, screen.cursor())
+    }
+
+    proptest! {
+        /// The person sees what the client would have drawn on a terminal of its size, with
+        /// the last rows below it, however the output is split.
+        #[test]
+        fn the_client_draws_as_on_a_smaller_terminal(
+            tokens in proptest::collection::vec(token(), 0..40),
+            size in 1usize..9,
+        ) {
+            let (mut dock, opened) = docked(false);
+            let mut alone = VtScreen::new(usize::from(LEFT), COLS, 99);
+            let mut both = VtScreen::new(usize::from(ALL), COLS, 99);
+            both.feed(&opened);
+            for chunk in tokens.concat().chunks(size) {
+                alone.feed(chunk);
+                let out = passed(&mut dock, chunk);
+                both.feed(&out);
+                // A sequence that has begun is still on its way.
+                if !dock.between() {
+                    continue;
+                }
+                let rows = usize::from(LEFT);
+                prop_assert_eq!(picture(&both, rows), picture(&alone, rows), "{:?}", tokens);
+                if !dock.waits() {
+                    prop_assert_eq!(&both.visible_lines()[rows..], &lines()[..], "{:?}", tokens);
+                }
+            }
+        }
+
+        /// A client that has the whole terminal is alone with it.
+        #[test]
+        fn nothing_changes_while_no_row_is_kept(output in any_output(), at in 0usize..200) {
+            let mut dock = Dock::default();
+            let (first, second) = output.split_at(at.min(output.len()));
+            let passed = [passed(&mut dock, first), passed(&mut dock, second)].concat();
+            prop_assert_eq!(passed, output);
+        }
+
+        /// Whatever a client sends, the last rows come and go without harm, and it gets its
+        /// terminal back.
+        #[test]
+        fn any_output_leaves_a_whole_terminal(output in any_output(), at in 0usize..200) {
+            let (first, second) = output.split_at(at.min(output.len()));
+            let mut dock = Dock::default();
+            let mut out = passed(&mut dock, first);
+            dock.end(&mut out);
+            let place = DockPlace { rows: ALL, up: 2, cursor: Some((3, 2)) };
+            dock.keep(place, &lines(), true, &mut out);
+            dock.pass(second, &mut out);
+            dock.draw(&["other".into()], false, &mut out);
+            dock.insist(&mut out);
+            dock.end(&mut out);
+            dock.keep(DockPlace { up: 0, cursor: None, ..place }, &[], false, &mut out);
+            prop_assert_eq!(dock.rows(), 0);
+            prop_assert_eq!(passed(&mut dock, &output), output);
+        }
+
+        /// The rows come and go around what the client has drawn: nothing of it is lost, and
+        /// its cursor stays at the same letter.
+        #[test]
+        fn the_picture_moves_as_the_clients_terminal_shrinks(
+            rows in 1usize..usize::from(ALL),
+            at in (1usize..=usize::from(ALL), 1usize..=COLS),
+            alternate: bool,
+        ) {
+            let mut output = String::new();
+            if alternate {
+                output.push_str("\x1b[?1049h");
+            }
+            for row in 1..=rows {
+                output.push_str(&format!("\x1b[{row};1Hrow {row}"));
+            }
+            output.push_str(&format!("\x1b[{};{}H", at.0, at.1));
+            let mut client = VtScreen::new(usize::from(ALL), COLS, 99);
+            let mut terminal = client.clone();
+            client.feed(output.as_bytes());
+            let mut dock = Dock::default();
+            terminal.feed(&passed(&mut dock, output.as_bytes()));
+
+            let mut out = Vec::new();
+            let place = DockPlace::of(&client, ALL, ALL - LEFT);
+            dock.keep(place, &lines(), false, &mut out);
+            terminal.feed(&out);
+            client.resize(usize::from(LEFT), COLS);
+            let left = usize::from(LEFT);
+            prop_assert_eq!(&terminal.visible_lines()[left..], &lines()[..]);
+            if alternate {
+                // The client draws all of this one again.
+                prop_assert_eq!(place.up, 0);
+                prop_assert_eq!(terminal.cursor(), (at.0.min(left) - 1, at.1 - 1));
+            } else {
+                prop_assert_eq!(picture(&terminal, left), picture(&client, left));
+                prop_assert_eq!(terminal.scrollback_len(), client.scrollback_len());
+            }
+
+            let mut out = Vec::new();
+            let place = DockPlace::of(&client, ALL, 0);
+            dock.keep(place, &[], false, &mut out);
+            let before = picture(&terminal, left);
+            terminal.feed(&out);
+            prop_assert_eq!(picture(&terminal, left), before);
+            prop_assert_eq!(&terminal.visible_lines()[left..], &["", "", ""]);
+        }
+    }
+
+    /// Every screen of a client that was recorded, on a terminal with three more rows.
+    #[test]
+    fn recorded_clients_draw_as_on_their_own_terminal() {
+        let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
+        let folders = [
+            folder.to_owned(),
+            format!("{folder}/limits"),
+            format!("{folder}/look"),
+        ];
+        let mut seen = 0;
+        for file in folders
+            .iter()
+            .flat_map(|folder| std::fs::read_dir(folder).unwrap())
+        {
+            let path = file.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            // The names end with the columns and the rows.
+            let size = name.strip_suffix(".raw").and_then(|name| {
+                let (cols, rows) = name.rsplit('-').next()?.split_once('x')?;
+                Some((cols.parse::<usize>().ok()?, rows.parse::<u16>().ok()?))
+            });
+            let Some((cols, rows)) = size else {
+                continue;
+            };
+            let output = std::fs::read(&path).unwrap();
+            let (mut dock, mut opened) = (Dock::default(), Vec::new());
+            let place = DockPlace {
+                rows: rows + 3,
+                up: 0,
+                cursor: None,
+            };
+            dock.keep(place, &lines(), false, &mut opened);
+            let mut alone = VtScreen::new(usize::from(rows), cols, 500);
+            let mut both = VtScreen::new(usize::from(rows) + 3, cols, 500);
+            both.feed(&opened);
+            for chunk in output.chunks(997) {
+                alone.feed(chunk);
+                both.feed(&passed(&mut dock, chunk));
+                if dock.between() {
+                    let rows = usize::from(rows);
+                    assert_eq!(picture(&both, rows), picture(&alone, rows), "{name}");
+                    assert_eq!(both.visible_lines()[rows..], lines(), "{name}");
+                }
+            }
+            assert!(!dock.waits(), "{name}");
+            assert_eq!(both.scrollback_len(), alone.scrollback_len(), "{name}");
+            seen += 1;
+        }
+        assert!(seen > 40, "only {seen} recordings");
+    }
+}
