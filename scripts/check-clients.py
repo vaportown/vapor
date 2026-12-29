@@ -10,20 +10,23 @@ newest one lacks:
 - a word that Vapor's readers look for. The words are the string literals of the readers themselves.
 - an option or a Codex setting that Vapor passes.
 - a question at the first start with Vapor's own options.
+A client puts many sentences together from pieces, so its program doesn't hold them. That's why this also opens some
+dialogs of the newest Claude Code, with a service on this machine in place of Anthropic's. It reports each one that
+Vapor's readers don't find, or find only in part.
 
 Look at each. Then write the new version into clients.json, also after teaching a reader the words of a new version.
 
-It can't see what comes after a sign-in, a sentence that a client puts together from pieces, or a field of a record that
-our code reads into a struct. Nothing that a client writes is passed on: the log, the findings, and the issue hold our
-own words, their places, and version numbers.
+It can't see what else comes after a sign-in, or a field of a record that our code reads into a struct. Nothing that a
+client writes is passed on: the log, the findings, and the issue hold our own words, their places, and version numbers.
 
 Usage: check-clients.py look FOLDER   installs into FOLDER, compares, and writes findings.json there
        check-clients.py tell FILE...  prints what the findings of all systems come to, and exits with 1 if that is anything.
-                                      With TELL set it opens an issue, or adds to the open one.
+                                      With TELL set it opens an issue, adds to the open one, or closes it when nothing is
+                                      missing any more.
 """
-import codecs, concurrent.futures, fcntl, hashlib, json, os, pathlib, platform, pty, re, select, shutil, signal, struct, subprocess, sys
-import termios, time, traceback
-from dataclasses import dataclass
+import codecs, concurrent.futures, contextlib, fcntl, hashlib, http.server, json, multiprocessing, os, pathlib, platform, pty, re, select
+import shutil, signal, struct, subprocess, sys, termios, time, traceback
+from dataclasses import dataclass, field
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE / "trial"))
@@ -34,6 +37,11 @@ LAST = HERE / "clients.json"
 # The code that reads screens and records, and that puts the command lines together.
 READERS = ["vapor-vt/src", "vapor-providers/src", "vapor/src/autopilot.rs", "vapor/src/approvals.rs", "vapor/src/swap.rs",
            "vapor/src/swap"]
+COLUMNS, ROWS = 120, 40
+QUIET = 0.5  # A client that has written nothing for so long waits for somebody.
+PAUSE = 1  # Claude Code can take an Enter that comes along with the text for a line break.
+# Prints what Vapor's readers find in what Claude Code wrote to its terminal.
+READ = ["cargo", "run", "--locked", "-q", "-p", "vapor-vt", "--example", "read_screen", "--", str(COLUMNS), str(ROWS)]
 MADE_UP = "vapor-has-no-such-option"
 VERSION = r"\d+\.\d+\.\d+"
 TITLE = "A client changed under Vapor"
@@ -46,6 +54,7 @@ KINDS = {
     "listed": "It takes an option that its help stopped listing.",
     "setting": "It refuses a setting that it took before.",
     "start": "Its first start with Vapor's own options doesn't ask this question.",
+    "dialog": "Vapor's readers don't find it, or not all of it, so Home can't show or answer it. Or this check couldn't open it.",
     "refusal": "It refuses an option that it doesn't know in other words, or not at all.",
     "check": "Nothing could be compared, so this check needs a repair.",
 }
@@ -61,6 +70,15 @@ class Client:
     refusal: str    # What it says about an option that it doesn't know, as a pattern.
     start: list     # Vapor's own options for a session.
     questions: list  # What it asks without a sign-in, and the key that leads to the next question.
+    dialogs: dict = field(default_factory=dict)  # The same in a session: see Dialog.
+
+
+@dataclass
+class Dialog:
+    typed: str      # What opens it.
+    use: tuple      # The tool that the service asks for then, and what for. FOLDER is where the session works.
+    found: str      # What our reader prints about it.
+    reader: str     # Where our reader is.
 
 
 AGY = "https://storage.googleapis.com/antigravity-public/antigravity-cli/{version}-{build}/" + {
@@ -74,7 +92,18 @@ CLIENTS = {
         ["", "auth status", "auth login"], "unknown option '--{}'",
         ["--model", "opus", "--effort", "xhigh", "--permission-mode", "auto", "--append-system-prompt", "Words",
          "--settings", "{}", "--session-id", "0b0f4d3e-6b1f-4d7c-9a55-0d6f0f1c2a3b"],
-        [("Choose the text style", "\r"), ("Select login method", "")]),
+        [("Choose the text style", "\r"), ("Select login method", "")],
+        {"the question about a folder": Dialog("", (), "folder FOLDER", "vapor-vt/src/folder_question.rs"),
+         "a question of its own": Dialog("Ask me", ("AskUserQuestion", {"questions": [{
+             "question": "Which parser should stay?", "header": "Parser", "multiSelect": False,
+             "options": [{"label": "Old", "description": "Use the old one"}, {"label": "New", "description": "Use the new one"}]}]}),
+             "question Old | New", "vapor-vt/src/claude_question.rs"),
+         "a request to run a command": Dialog("Count", ("Bash", {"command": "wc -l lines > count", "description": "Count the lines"}),
+                                              "request Command wc -l lines > count", "vapor-vt/src/approval.rs"),
+         "a request to write a file": Dialog("Write", ("Write", {"file_path": "FOLDER/notes", "content": "One line"}),
+                                             "request Edit Create file: notes", "vapor-vt/src/approval.rs"),
+         "a side question": Dialog("/btw Which line is empty?", (), "side question", "vapor-vt/src/side_question.rs"),
+         "a panel": Dialog("/config", (), "panel Settings", "vapor-vt/src/panel.rs")}),
     "codex": Client(
         "Codex", "codex", "curl -fsSL https://chatgpt.com/codex/install.sh | sh",
         "curl -fsSL https://chatgpt.com/codex/install.sh | sh -s -- --release {version}",
@@ -155,7 +184,8 @@ def ours(key):
             needs.setdefault(what, []).append(f"crates/{path}:{line}")
     return {"install": {"": []}, "word": words, "option": options, "listed": options, "setting": settings,
             "start": {words: [] for words, _ in client.questions}, "refusal": {command: [] for command in client.commands},
-            "check": {what: [] for what in ("the older version", "the words", "the refusal", "the first start", "everything")}}
+            "dialog": {name: [f"crates/{dialog.reader}"] for name, dialog in client.dialogs.items()},
+            "check": {what: [] for what in ("the older version", "the words", "the refusal", "the first start", "our readers", "the dialogs", "everything")}}
 
 
 # --- What a client has
@@ -269,31 +299,26 @@ def takes(home, key, need):
         return {what: int(answer.result()) for what, answer in asked.items()}
 
 
-def asks(home, key, limit=25):
-    """The questions that a first start with Vapor's own options shows."""
-    client, seen = CLIENTS[key], []
-    pid, terminal = pty.fork()
+@contextlib.contextmanager
+def terminal(home, *command, **more):
+    """Runs a command in a terminal. Gives what reads the next of its output, or nothing after half a second, and what types."""
+    pid, end = pty.fork()
     if pid == 0:
         os.chdir(home)
-        os.execve(program(home, key), [key, *client.start], surroundings(home))
-    fcntl.ioctl(terminal, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
-    screen, until = Screen(120, 40), time.monotonic() + limit
-    text = codecs.getincrementaldecoder("utf-8")("replace")
+        os.execve(command[0], command, surroundings(home) | more)
+    fcntl.ioctl(end, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLUMNS, 0, 0))
+
+    def read():
+        if not select.select([end], [], [], QUIET)[0]:
+            return b""
+        if not (data := os.read(end, 65536)):
+            raise OSError("It ended.")
+        # Codex waits for the answers of a terminal.
+        for question, answer in ((b"\x1b[6n", b"\x1b[1;1R"), (b"\x1b[c", b"\x1b[?62;22c")):
+            os.write(end, answer * data.count(question))
+        return data
     try:
-        while time.monotonic() < until and len(seen) < len(client.questions):
-            if not select.select([terminal], [], [], 0.5)[0]:
-                continue
-            data = os.read(terminal, 65536)
-            if not data:
-                break
-            # Codex waits for the answers of a terminal.
-            for question, answer in ((b"\x1b[6n", b"\x1b[1;1R"), (b"\x1b[c", b"\x1b[?62;22c")):
-                os.write(terminal, answer * data.count(question))
-            screen.feed(text.decode(data))
-            words, answer = client.questions[len(seen)]
-            if words in re.sub(r"\s+", " ", screen.text()):
-                seen.append(words)
-                os.write(terminal, answer.encode())
+        yield read, lambda keys: os.write(end, keys.encode())
     except OSError:
         pass  # It ended.
     finally:
@@ -301,15 +326,129 @@ def asks(home, key, limit=25):
             os.killpg(pid, signal.SIGKILL)
         except OSError:
             pass
-        os.close(terminal)
+        os.close(end)
         os.waitpid(pid, 0)
+
+
+def asks(home, key, limit=25):
+    """The questions that a first start with Vapor's own options shows."""
+    client, seen, until = CLIENTS[key], [], time.monotonic() + limit
+    screen, text = Screen(COLUMNS, ROWS), codecs.getincrementaldecoder("utf-8")("replace")
+    with terminal(home, program(home, key), *client.start) as (read, types):
+        while time.monotonic() < until and len(seen) < len(client.questions):
+            screen.feed(text.decode(read()))
+            words, answer = client.questions[len(seen)]
+            if words in re.sub(r"\s+", " ", screen.text()):
+                seen.append(words)
+                types(answer)
     return seen
+
+
+# --- What Claude Code shows in a session
+
+class Service(http.server.BaseHTTPRequestHandler):
+    """Takes the place of Anthropic's service, which would want a sign-in. The first part of a path names the dialog to open."""
+    def log_message(self, *_):
+        pass
+
+    def do_HEAD(self):
+        self.send_error(404)
+    do_GET = do_HEAD
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers["content-length"]))
+        tool, given = self.server.uses[int(self.path.split("/")[1])] or ("", "")
+        block = {"type": "tool_use", "id": "toolu_1", "name": tool, "input": {}} if tool else {"type": "text", "text": ""}
+        delta = {"type": "input_json_delta", "partial_json": json.dumps(given)} if tool else {"type": "text_delta", "text": "Done."}
+        self.send_response(200)
+        self.send_header("content-type", "text/event-stream")
+        self.end_headers()
+        for event in (
+                {"type": "message_start", "message": {
+                    "id": "msg_1", "type": "message", "role": "assistant", "model": "sample", "content": [], "stop_reason": None,
+                    "stop_sequence": None, "usage": {"input_tokens": 1, "output_tokens": 1}}},
+                {"type": "content_block_start", "index": 0, "content_block": block},
+                {"type": "content_block_delta", "index": 0, "delta": delta},
+                {"type": "content_block_stop", "index": 0},
+                {"type": "message_delta", "delta": {"stop_reason": "tool_use" if tool else "end_turn", "stop_sequence": None},
+                 "usage": {"output_tokens": 1}},
+                {"type": "message_stop"}):
+            self.wfile.write(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode())
+
+
+def reads(output, log=subprocess.DEVNULL):
+    """What our readers find in the output of a client, or nothing if they can't be run."""
+    p = subprocess.run(READ, input=output, stdout=subprocess.PIPE, stderr=log, cwd=HERE.parent)
+    return None if p.returncode else p.stdout.decode().splitlines()
+
+
+def opens(home, name, port, limit=20):
+    """Whether our readers find a dialog that Claude Code opens in a session."""
+    dialogs, folder, config = CLIENTS["claude"].dialogs, home / "session" / "work", home / "session" / "settings"
+    shutil.rmtree(home / "session", ignore_errors=True)
+    folder.mkdir(parents=True)
+    config.mkdir()
+    dialog, output, typed, until = dialogs[name], b"", False, time.monotonic() + limit
+    found = dialog.found.replace("FOLDER", str(folder))
+    (config / ".claude.json").write_text(json.dumps({"hasCompletedOnboarding": True, "projects": {
+        str(folder): {"hasTrustDialogAccepted": bool(dialog.typed)}}}))
+    (config / "settings.json").write_text(json.dumps({"disableDeepLinkRegistration": "disable"}))
+    with terminal(folder, program(home, "claude"), "--permission-mode", "default", CLAUDE_CONFIG_DIR=str(config),
+                  ANTHROPIC_BASE_URL=f"http://127.0.0.1:{port}/{list(dialogs).index(name)}", ANTHROPIC_AUTH_TOKEN="sample",
+                  CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1", CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL="1",
+                  HOME=str(home / "session")) as (read, types):
+        while time.monotonic() < until:
+            new = read()
+            output += new
+            if dialog.typed and not typed:
+                # The start screen can keep moving.
+                if "❯".encode() in output and (not new or time.monotonic() > until - limit * 3 / 4):
+                    types(dialog.typed)
+                    time.sleep(PAUSE)
+                    types("\r")
+                    typed = True
+            elif not new and found in (reads(output) or ()):
+                return True
+        return found in (reads(output) or ())  # A screen that never stands still can show it too.
+    return False
+
+
+def unread(home):
+    """The dialogs of Claude Code that our readers don't find."""
+    try:
+        return lost_dialogs(home)
+    except Exception:
+        traceback.print_exc()
+        return [("check", "our readers")]
+
+
+def lost_dialogs(home):
+    # What they say while they are built belongs in the log. Later it could quote the client.
+    if reads(b"", None) is None:
+        return [("check", "our readers")]
+    dialogs = CLIENTS["claude"].dialogs
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Service) as server:
+        server.uses = json.loads(json.dumps([dialog.use for dialog in dialogs.values()]).replace("FOLDER", str(home / "session" / "work")))
+        # The exception could quote the client.
+        server.handle_error = lambda *_: print("The service couldn't answer a request.", flush=True)
+        # In a process of its own, because one with threads can't start a program in a terminal safely. It ends with this one.
+        owner = os.getpid()
+        server.service_actions = lambda: os.getppid() == owner or os._exit(0)
+        service = multiprocessing.get_context("fork").Process(target=server.serve_forever, daemon=True)
+        service.start()
+        try:
+            # A busy machine can take too long once.
+            lost = [("dialog", name) for name in dialogs if not any(opens(home, name, server.server_port) for _ in range(2))]
+        finally:
+            service.terminate()
+    print(f"Our readers find {len(dialogs) - len(lost)} of {len(dialogs)} dialogs of the newest Claude Code.", flush=True)
+    return [("check", "the dialogs")] if len(lost) == len(dialogs) else lost
 
 
 # --- What the newest version lacks
 
 def compare(key, folder, last):
-    """What the version in clients.json has, and the newest one doesn't."""
+    """What the version in clients.json has and the newest one doesn't, and the newest one's dialogs that our readers don't find."""
     client, need = CLIENTS[key], ours(key)
     old, new = folder / key / "last", folder / key / "newest"
     version = install(new, key, client.newest)
@@ -317,7 +456,7 @@ def compare(key, folder, last):
     if key == "agy":
         # A given version of it can only be fetched with its build number.
         found["build"] = (re.search(rf"/{re.escape(version)}-(\d+)/", run(new, "curl", "-fsS", AGY_NEWEST)[1]) or ["", ""])[1]
-    # Also when both are the same version: then this check has to find nothing, and so it shows every day that it works.
+    # Also when both are the same version: then they have to be alike, and so this check shows every day that it works.
     if not version:
         return found
     if install(old, key, client.given.format(**last)) != last["version"]:
@@ -328,6 +467,7 @@ def compare(key, folder, last):
     found["gone"] += [("listed" if after[kind, what] else kind, what) for kind, what in after if after[kind, what] < before[kind, what]]
     first, asked = asks(old, key), asks(new, key)
     found["gone"] += [("start", words) for words in first if words not in asked]
+    found["gone"] += unread(new) if client.dialogs else []
     if not all(before["refusal", command] for command in client.commands):
         found["gone"].append(("check", "the refusal"))
     if len(first) < len(client.questions):
@@ -422,25 +562,28 @@ def tell(files):
     print(text)
     if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
         pathlib.Path(summary).write_text(text + "\n")
-    if not any(lacks.values()):
-        return 0
     # Without the versions, so that a newer one that lacks the same isn't told again.
     told = sorted((key, *what) for key, where in lacks.items() for what in where)
     mark = f"<!-- {hashlib.sha256(json.dumps(told).encode()).hexdigest()} -->"
     text = f"{text}\n\n[scripts/check-clients.py](../blob/main/scripts/check-clients.py) says how this is found.\n\n{mark}\n"
 
-    def gh(*command, text=None):
+    def gh(*command, text=""):
         return subprocess.run(["gh", "issue", *command], input=text, stdout=subprocess.PIPE, text=True, check=True).stdout
     if os.environ.get("TELL"):
-        issues = json.loads(gh("list", "--app", "github-actions", "--state", "open", "--limit", "100", "--json", "number,title,body,comments"))
+        issues = json.loads(gh("list", "--author", "github-actions[bot]", "--state", "open", "--limit", "100", "--json", "number,title,body,comments"))
         issue = next((issue for issue in issues if issue["title"] == TITLE), None)
-        if not issue:
+        if not told:
+            # An open one would keep the same from being told when it comes back.
+            if issue and len(results) == len(SYSTEMS):
+                print(gh("close", str(issue["number"]), "--comment", "Nothing is missing any more."))
+        elif not issue:
             print(gh("create", "--title", TITLE, "--body-file", "-", text=text))
-        elif not any(mark in body for body in [issue["body"], *(c["body"] for c in issue["comments"] if c["author"]["login"] == "github-actions")]):
+        # What was repaired can go missing again, so only what the issue said last counts.
+        elif mark not in [issue["body"], *(c["body"] for c in issue["comments"] if c["author"]["login"] == "github-actions")][-1]:
             print(gh("comment", str(issue["number"]), "--body-file", "-", text=text))
         else:
             print(f"Issue {issue['number']} says it already.")
-    return 1
+    return int(bool(told))
 
 
 if __name__ == "__main__":

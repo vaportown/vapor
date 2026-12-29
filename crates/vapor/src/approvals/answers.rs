@@ -330,11 +330,11 @@ impl Offers {
             return;
         }
         self.spent = None;
-        let fits = menu.shown.as_ref().is_some_and(|shown| {
+        let fits = menu.answerable().is_some_and(|shown| {
             let detail = shown.detail.as_deref().map_or(0, str::len);
             shown.text.len() + detail <= MAX_TEXT
         });
-        if !fits || menu.choice_count < 2 || menu.once_choice() != Some(menu.selected) {
+        if !fits {
             return;
         }
         self.answers.0.send_modify(|now| {
