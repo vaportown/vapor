@@ -5,7 +5,7 @@
 //! path from a launch, timeout, parse failure or charge back to selection.
 use super::*;
 use automatic::opencode;
-use vapor_providers::digest::{self, Usage};
+use vapor_providers::digest::{self, Skip, Usage};
 
 type Seat = (ModelRoute, AccountRecord, Lease, Headroom);
 enum Helper {
@@ -98,14 +98,6 @@ impl Job<'_> {
                 });
             }
             Err(reason) => reason,
-        };
-        // An absent subscription can be skipped. An enrolled account that is
-        // temporarily busy can still qualify when its capacity returns.
-        let retryable = |reason: &str| {
-            matches!(
-                reason,
-                "capacity" | "model" | "meter" | "price" | automatic::QUOTE_UNAVAILABLE
-            )
         };
         let mut deferred = Vec::new();
         if blocked == "login" || retryable(blocked) {
@@ -366,8 +358,18 @@ fn estimated_usage(input: &Input<'_>) -> Option<Usage> {
     })
 }
 
+// An absent subscription can be skipped. An enrolled account that is
+// temporarily busy can still qualify when its capacity returns.
+fn retryable(reason: &str) -> bool {
+    matches!(
+        reason,
+        "capacity" | "credits" | "model" | "meter" | "price" | automatic::QUOTE_UNAVAILABLE
+    )
+}
+
 // Every attempted estimate must be conclusive before publishing a limit
 // notice. A missed quote is still unknown after a different helper quotes.
+// Paid credits take the place of "capacity", which is less exact.
 fn deferral(previous: &'static str, next: &'static str) -> &'static str {
     use automatic::{QUOTE_EXCEEDED, QUOTE_UNAVAILABLE};
     match (previous, next) {
@@ -375,8 +377,18 @@ fn deferral(previous: &'static str, next: &'static str) -> &'static str {
         (QUOTE_UNAVAILABLE, _) | (_, QUOTE_UNAVAILABLE) => QUOTE_UNAVAILABLE,
         (QUOTE_EXCEEDED, _) | (_, QUOTE_EXCEEDED) => QUOTE_EXCEEDED,
         ("meter", _) | (_, "meter") => "meter",
+        ("credits", _) | (_, "credits") => "credits",
         (_, "capacity") => "capacity",
         _ => previous,
+    }
+}
+
+// Why no login of one client can write. The order of the skipped logins doesn't matter.
+pub(super) fn why_blocked(blocked: &'static str, skips: &[Skip]) -> &'static str {
+    if skips.contains(&Skip::Credits) {
+        deferral(blocked, "credits")
+    } else {
+        blocked
     }
 }
 
@@ -424,17 +436,21 @@ async fn estimate(path: &Path, reference: &pricing::Reference, input: &Input<'_>
         .filter(|&n| n > 0)
 }
 
-pub(super) async fn preflight(account: &AccountRecord, route: &ModelRoute, max: u64) -> bool {
+pub(super) async fn preflight(
+    account: &AccountRecord,
+    route: &ModelRoute,
+    max: u64,
+) -> Result<(), Skip> {
     // A pre-input handshake may launch a client. Never hold the pool or
     // history locks while probing it and never probe a leased subscription.
     if account.active_sessions != 0 || account.provider != route.provider {
-        return false;
+        return Err(Skip::Other);
     }
     let account = account.clone();
     let route = route.clone();
     crate::blocking::run(move || digest::eligible(&account, &route, max))
         .await
-        .unwrap_or(false)
+        .unwrap_or(Err(Skip::Other))
 }
 
 fn healthy(provider: ProviderKind, usage: &vapor_proto::UsageSnapshot, now: u64) -> bool {
@@ -859,6 +875,45 @@ mod tests {
         for prior in ["unqualified", "capacity", "model", QUOTE_EXCEEDED] {
             assert_eq!(deferral(prior, QUOTE_EXCEEDED), QUOTE_EXCEEDED);
         }
+    }
+
+    #[test]
+    fn paid_credits_replace_only_a_wait_for_capacity() {
+        use automatic::{QUOTE_EXCEEDED, QUOTE_UNAVAILABLE};
+
+        let named = |reason| match reason {
+            "capacity" => "credits",
+            other => other,
+        };
+        for other in [
+            "unqualified",
+            "login",
+            "model",
+            "capacity",
+            "meter",
+            "price",
+            QUOTE_UNAVAILABLE,
+            QUOTE_EXCEEDED,
+        ] {
+            assert_eq!(
+                deferral(other, "credits"),
+                named(deferral(other, "capacity"))
+            );
+            assert_eq!(
+                deferral("credits", other),
+                named(deferral("capacity", other))
+            );
+        }
+        for skips in [[Skip::Credits, Skip::Other], [Skip::Other, Skip::Credits]] {
+            assert_eq!(why_blocked("capacity", &skips), "credits");
+            assert_eq!(why_blocked("meter", &skips), "meter");
+        }
+        assert_eq!(why_blocked("capacity", &[Skip::Other]), "capacity");
+        assert!(retryable("credits"));
+        assert!(matches!(
+            summary_failure("credits"),
+            Some(SummaryResult::Credits)
+        ));
     }
 
     #[test]

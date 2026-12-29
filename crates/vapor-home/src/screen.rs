@@ -1763,14 +1763,15 @@ impl Screen {
         let inline = !self.in_grid(Which::Sessions);
         let part = &self.parts[Which::Sessions as usize];
         rows.retain(|id| {
-            if self.home.session(id).is_none() {
-                return false;
-            }
-            if inline && part.expanded(id) {
+            let live = self.home.session(id);
+            let session = live.or_else(|| part.closed_session(id));
+            if (inline && live.is_some() && part.expanded(id))
+                || session.is_some_and(crate::tiles::needs_excerpt)
+            {
                 sessions.push(id.clone());
                 return false;
             }
-            !sessions.contains(id)
+            live.is_some() && !sessions.contains(id)
         });
         sessions.sort_unstable();
         sessions.dedup();

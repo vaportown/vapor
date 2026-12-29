@@ -72,7 +72,8 @@ pub(crate) fn in_group(
         SessionState::Closed if height < 2 => Tone::Dim,
         _ => Tone::Title,
     };
-    let needs = current_subtitle(session);
+    // [sessions.live] Give the second row to the answer as soon as it arrives.
+    let needs = current_subtitle(session) || (height == 2 && local_reply(session, home).is_some());
     // Give a command or question both rows when it needs them.
     let metadata = session.state != SessionState::Closed
         && (height >= 3
@@ -481,28 +482,52 @@ pub fn doing(session: &Session, home: &Home, cx: &Cx) -> String {
             }
             None => "No usage left.".into(),
         },
-        SessionState::Done => session
-            .turn_end
-            .map_or_else(|| summary(session, home), |end| end.label().into()),
-        _ => session.summary.clone(),
+        SessionState::Done => session.turn_end.map_or_else(
+            || summary(session, home).into_owned(),
+            |end| end.label().into(),
+        ),
+        _ => summary(session, home).into_owned(),
     }
 }
 
-/// [sessions.chapters] OpenCode text stays on the screen. Use the first
-/// paragraph of the latest answer while the conversation is in view.
-pub(crate) fn summary(session: &Session, home: &Home) -> String {
-    if session.client == Client::OpenCode
+/// [sessions.live] Only visible rows that need a local summary request words.
+pub(crate) fn needs_excerpt(session: &Session) -> bool {
+    session.client == Client::OpenCode
+        && matches!(session.state, SessionState::Done | SessionState::Closed)
+        && session.turn_end.is_none()
         && session.summary.is_empty()
-        && let Some(last) = past(session, home.recent(&session.id)).last()
-        && matches!(last.kind, MomentKind::Said | MomentKind::Update)
-    {
-        return vapor_core::activity::shorten_message(&last.text);
+}
+
+fn local_reply<'a>(session: &Session, home: &'a Home) -> Option<&'a str> {
+    if !needs_excerpt(session) {
+        return None;
     }
-    session.summary.clone()
+    let last = home.recent(&session.id)?.moments.last()?;
+    matches!(last.kind, MomentKind::Said | MomentKind::Update).then_some(last.text.as_str())
+}
+
+/// [sessions.chapters] Keep the excerpt out of the saved session and search index.
+pub(crate) fn summary<'a>(session: &'a Session, home: &Home) -> Cow<'a, str> {
+    match local_reply(session, home) {
+        Some(text) => Cow::Owned(vapor_core::activity::shorten_message(text)),
+        None => Cow::Borrowed(&session.summary),
+    }
+}
+
+/// The full history can outlive the reader while the preview request travels.
+/// Keep an older OpenCode answer out of the current turn's preview.
+pub(crate) fn past<'a>(session: &Session, recent: Option<&'a Recent>) -> &'a [Moment] {
+    let moments = conversation(session, recent);
+    if session.client == Client::OpenCode
+        && let Some(at) = moments.iter().rposition(|m| m.kind == MomentKind::Asked)
+    {
+        return &moments[at..];
+    }
+    moments
 }
 
 /// A finished step can have no output. Only the open step at the end can be waiting for leave.
-pub(crate) fn past<'a>(session: &Session, recent: Option<&'a Recent>) -> &'a [Moment] {
+pub(crate) fn conversation<'a>(session: &Session, recent: Option<&'a Recent>) -> &'a [Moment] {
     let moments = recent.map_or(&[][..], |recent| &recent.moments[..]);
     match moments.split_last() {
         Some((last, before))
