@@ -78,7 +78,7 @@ impl Pane {
         });
         let (col, row) = found.unwrap_or_else(|| panic!("{on:?} is not in {text}"));
         let col = u16::try_from(col).unwrap() + 2;
-        Input::Tap { col, row }
+        Input::Press { col, row }
     }
 
     /// Whether the keys come here, and how many rows stand here.
@@ -765,7 +765,7 @@ fn a_click_is_a_whole_answer() {
     // The line itself brings somebody to the question.
     pane.wait();
     assert_eq!(
-        pane.below.input(Input::Tap { col: 4, row: 0 }, pane.ms),
+        pane.below.input(Input::Press { col: 4, row: 0 }, pane.ms),
         None
     );
     assert!(pane.below.here());
@@ -887,7 +887,7 @@ proptest! {
                     pane.keys.settle(&mut inputs);
                     inputs.pop()
                 }
-                Step::Tap(col, row) => Some(Input::Tap { col, row }),
+                Step::Tap(col, row) => Some(Input::Press { col, row }),
                 Step::Wheel(by) => Some(Input::Wheel { by, col: 3, row: 1 }),
                 Step::Size(to_cols, to_rows) => {
                     (cols, rows) = (to_cols, to_rows);

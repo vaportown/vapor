@@ -231,7 +231,7 @@ impl Below {
             Input::Key(key) if self.here => return self.key(key, ms),
             Input::Key(CHORD) => self.take(None, ms),
             Input::Paste(text) | Input::PasteStopped(text) => self.paste(&text, ms),
-            Input::Tap { col, row } => return self.tap(col, row, ms),
+            Input::Press { col, row } => return self.tap(col, row, ms),
             Input::Wheel { by, .. } => {
                 (self.scroll.free, self.scroll.tapped) = (true, None);
                 let offset = &mut self.scroll.offset;

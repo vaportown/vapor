@@ -21,6 +21,8 @@ use crate::screen::{self, Effect, Screen};
 use crate::theme::{Colors, Depth, Rgb, Theme};
 use crate::view::Which;
 use crate::voice::Voice;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use std::io;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
@@ -267,6 +269,11 @@ pub trait Host {
     fn size(&self) -> io::Result<Size>;
     /// Writes one whole frame.
     fn write(&mut self, bytes: &[u8]) -> io::Result<()>;
+    /// Hands a text for the clipboard to the window around the terminal. False without one that
+    /// takes it.
+    fn copy_to_window(&mut self, _text: &str) -> io::Result<bool> {
+        Ok(false)
+    }
     /// Gives the screen to the person's editor, and returns the text that it saved, or words
     /// that say why there is none.
     fn edit(&mut self, text: &str) -> Result<String, String>;
@@ -635,7 +642,10 @@ fn drive_loop<'a>(
                     Input::Pictures => own.pictures = options.pictures,
                     input => {
                         // Where the pointer or the person is doesn't matter for the next start.
-                        if !matches!(input, Input::Point { .. } | Input::Focus(_)) {
+                        if !matches!(
+                            input,
+                            Input::Point { .. } | Input::Drag { .. } | Input::Focus(_)
+                        ) {
                             keep_due = keep_due.or(Some(ms + KEEP));
                             if keeper.is_some() && !matches!(input, Input::Wheel { .. }) {
                                 before.get_or_insert_with(|| screen.saved_parts());
@@ -687,7 +697,7 @@ fn drive_loop<'a>(
                 screen.layout_stored(false);
             }
         }
-        let (mut started, mut flash) = (false, None);
+        let (mut started, mut flash, mut copied) = (false, None, None);
         loop {
             // What is on screen can call for something, too.
             screen.prepare();
@@ -739,8 +749,15 @@ fn drive_loop<'a>(
                     }
                     Effect::Started => started = true,
                     Effect::Flash(from, cells) => flash = Some((from, cells)),
+                    Effect::Copy(text) => copied = Some(text),
                     Effect::End(Exit::Restart) => restart = true,
-                    Effect::End(exit) => break 'ended Ended::Exit(exit),
+                    Effect::End(exit) => {
+                        // Somebody can copy and quit before the next frame.
+                        if let Some(text) = copied {
+                            let _ = copy(host, &text);
+                        }
+                        break 'ended Ended::Exit(exit);
+                    }
                 }
             }
         }
@@ -750,6 +767,10 @@ fn drive_loop<'a>(
         if restart && !parser.waiting() && !screen.paste_stopped() {
             let due = screen.restart_at();
             if ms >= due {
+                // The next screen doesn't know what somebody copied right before.
+                if let Some(text) = &copied {
+                    let _ = copy(host, text);
+                }
                 break Ended::Exit(Exit::Restart);
             }
             restart_due = Some(due);
@@ -776,6 +797,11 @@ fn drive_loop<'a>(
         screen.shown(clock.ms());
         feed.drawn(link, &mut screen);
         // Keep the frame terminator last in its write so Tty can recover an interrupted frame.
+        if let Some(text) = copied
+            && let Err(e) = copy(host, &text)
+        {
+            break gone(e)?;
+        }
         // A request can change even when no cells did.
         if let Some(queue) = screen.take_rex_needs()
             && let Some(report) = rex_needs.update(queue)
@@ -811,6 +837,16 @@ fn drive_loop<'a>(
         let _ = into.send(edits.save(last, None));
     }
     Ok(ended)
+}
+
+/// Asks the terminal to put this on the clipboard of the computer that it runs on, which is the
+/// person's own, also over SSH. The Linux window does it itself.
+fn copy(host: &mut dyn Host, text: &str) -> io::Result<()> {
+    if host.copy_to_window(text)? {
+        return Ok(());
+    }
+    let request = format!("\x1b]52;c;{}\x1b\\", STANDARD.encode(text));
+    host.write(request.as_bytes())
 }
 
 /// A terminal that closed is a normal end. Any other failure is an error.
@@ -2447,6 +2483,73 @@ mod tests {
         let (typed, last) = (shown(Some("/src/docs")), shown(None));
         assert!(typed.contains("/src/docs"), "{typed}");
         assert!(last.contains("/src/api"), "{last}");
+    }
+
+    // [screen.select]
+    #[test]
+    fn a_copy_goes_to_the_clipboard_in_a_write_of_its_own() {
+        const TEXT: &str = "fix it\nthen 修复";
+        let home = HomeEvent::All(Box::new(sample::quiet()));
+        let paste = format!("\x1b[200~{TEXT}\x1b[201~");
+        let copies = |keys: &[&str]| {
+            let mut events = vec![
+                (100, Event::Daemon(1, FromDaemon::Event(home.clone()))),
+                (1_000, Event::bytes(paste.as_str())),
+            ];
+            let keys = (2..).map(|n| n * 1_000).zip(keys);
+            events.extend(keys.map(|(ms, key)| (ms, Event::bytes(*key))));
+            let played = play(events, 9_000);
+            let copies = played
+                .written
+                .into_iter()
+                .filter(|w| w.contains("\x1b]52;"));
+            (copies.collect::<Vec<_>>(), played.shown)
+        };
+        let whole = format!("\x1b]52;c;{}\x1b\\", STANDARD.encode(TEXT));
+        let last = format!("\x1b]52;c;{}\x1b\\", STANDARD.encode("then 修复"));
+        // Ctrl+A twice and Ctrl+C.
+        let (sent, shown) = copies(&["\x01", "\x01", "\x03"]);
+        assert_eq!(sent, [whole.as_str()]);
+        assert!(
+            shown.contains("Copied 2 lines") && shown.contains("fix it"),
+            "{shown}"
+        );
+        // Ctrl+A and Ctrl+K, and Ctrl+Y brings it back.
+        let (sent, shown) = copies(&["\x01", "\x0b"]);
+        assert_eq!(sent, [last.as_str()]);
+        assert!(
+            shown.contains("Cut 7 letters") && !shown.contains("then"),
+            "{shown}"
+        );
+        let (sent, shown) = copies(&["\x01", "\x0b", "\x19"]);
+        assert_eq!(sent, [last.as_str()]);
+        assert!(shown.contains("then"), "{shown}");
+        // Nothing goes there unless somebody copies or cuts.
+        assert!(copies(&["\x01", "\x01", "\x15", "\x19"]).0.is_empty());
+        // All of it, copy, clear, and quit, faster than the screen draws.
+        let events = vec![
+            (100, Event::Daemon(1, FromDaemon::Event(home.clone()))),
+            (1_000, Event::bytes(paste.as_str())),
+            (2_000, Event::bytes("\x01\x01\x03\x03\x03\x03")),
+        ];
+        let (ended, played) = play_until(&Options::default(), events, 9_000, &[]);
+        assert_eq!(ended, Ended::Exit(Exit::Quit));
+        assert!(played.written.contains(&whole), "{:?}", played.written);
+        // A new Vapor waits for the selection, and with the next letter it takes over. It doesn't
+        // know what was cut or copied.
+        for cut in ["\x18a", "\x03a"] {
+            let events = vec![
+                (100, Event::Daemon(1, FromDaemon::Event(home.clone()))),
+                (1_000, Event::bytes(paste.as_str())),
+                (2_000, Event::bytes("\x01\x01")),
+                (3_000, Event::Daemon(1, FromDaemon::Restart)),
+                (4_000, Event::bytes(cut)),
+            ];
+            let (ended, played) = play_until(&Options::default(), events, 9_000, &[]);
+            assert_eq!(ended, Ended::Exit(Exit::Restart), "{cut:?}");
+            let copies = played.written.iter().filter(|w| w.contains("\x1b]52;"));
+            assert_eq!(copies.collect::<Vec<_>>(), [&whole], "{cut:?}");
+        }
     }
 
     // [screen.guard]

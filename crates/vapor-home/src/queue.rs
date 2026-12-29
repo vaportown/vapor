@@ -1730,9 +1730,12 @@ impl Part for Queue {
             }
             None if self.writing && self.voice.hears() => {
                 let key = dim("F2 voice").or(1, "F2").tap(speak);
-                vec![key, dim(enter)]
+                [key]
+                    .into_iter()
+                    .chain(enter.split(" · ").map(dim))
+                    .collect()
             }
-            None => vec![dim(enter)],
+            None => enter.split(" · ").map(dim).collect(),
         };
         Foot { left, right }
     }
@@ -2106,12 +2109,16 @@ impl Part for Queue {
         if self.voice.is_open() {
             return true;
         }
+        let drawn = Cx {
+            rows: WRITTEN,
+            ..under(cx)
+        };
         if let Some(field) = self.waiting_field(home) {
-            field.move_to_end();
+            field.tap_beside(&drawn);
             return true;
         }
         if let Some(field) = self.finished_field() {
-            field.move_to_end();
+            field.tap_beside(&drawn);
             return true;
         }
         let Some(index) = self.input_index(home, cx) else {
@@ -2125,8 +2132,16 @@ impl Part for Queue {
         }
         self.on = Some(Choice::Write);
         self.writing = true;
-        self.written.entry(version(need)).or_default().move_to_end();
+        let field = self.written.entry(version(need)).or_default();
+        field.tap_beside(&drawn);
         true
+    }
+
+    fn field(&mut self) -> Option<&mut Field> {
+        if self.writing {
+            return Some(self.written.entry(self.at.clone()?).or_default());
+        }
+        self.finished_field()
     }
 
     fn paste(&mut self, text: &str, home: &Home, cx: &Cx) -> Did {

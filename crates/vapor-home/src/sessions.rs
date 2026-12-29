@@ -513,8 +513,9 @@ impl Sessions {
             (Code::Down, _) => self.go(self.index + 1, &items),
             (Code::PageUp, _) if self.open => self.go(self.index.saturating_sub(page), &items),
             (Code::PageDown, _) if self.open => self.go(self.index + page, &items),
-            (Code::Home, _) if self.open => self.go(0, &items),
-            (Code::End, _) if self.open => self.go(usize::MAX, &items),
+            // Once there are words, both go to the ends of those.
+            (Code::Home, _) if self.open && self.field.is_empty() => self.go(0, &items),
+            (Code::End, _) if self.open && self.field.is_empty() => self.go(usize::MAX, &items),
             (Code::Esc, _) => {
                 if !self.back(home, cx) {
                     return Did::Pass;
@@ -721,12 +722,16 @@ impl Part for Sessions {
         self.open
     }
 
-    fn focus_input(&mut self, _home: &Home, _cx: &Cx) -> bool {
+    fn focus_input(&mut self, _home: &Home, cx: &Cx) -> bool {
         if !self.open {
             return false;
         }
-        self.field.move_to_end();
+        self.field.tap_beside(cx);
         true
+    }
+
+    fn field(&mut self) -> Option<&mut Field> {
+        self.open.then_some(&mut self.field)
     }
 
     /// The highlight goes on from the part above or below. In a wide pane the loop leads it.

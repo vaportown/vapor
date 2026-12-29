@@ -1731,6 +1731,22 @@ impl LivePty {
         self.absorb_before(chunk, answer_query, limit_input::Boundary::Frame, observe)
     }
 
+    /// Takes in a chunk, then passes it on. Claude Code asks about status reports and for the
+    /// terminal's attributes in one write, and it takes the second answer as the last one. So
+    /// Vapor has to answer the first question before the terminal sees either.
+    fn absorb_and_show<W: Write>(
+        &mut self,
+        host: &mut W,
+        chunk: &[u8],
+        answer_query: bool,
+        observe: &mut dyn FnMut(&Self),
+    ) -> Result<bool, String> {
+        let reported = self.absorb_observing(chunk, answer_query, observe);
+        self.show(host, chunk)
+            .map_err(|e| format!("failed to write host output: {e}"))?;
+        Ok(reported)
+    }
+
     /// Observe a complete grid before the next terminal control can
     /// replace it. The caller selects which controls matter for its check.
     fn absorb_before(
@@ -2383,15 +2399,13 @@ impl LivePty {
             }
             match self.rx.try_recv() {
                 Ok(PtyEvent::Output(chunk)) => {
-                    self.show(host, &chunk)
-                        .map_err(|e| format!("failed to write host output: {e}"))?;
                     let mut valid = true;
-                    self.absorb_observing(&chunk, answer_query, &mut |pty| {
+                    self.absorb_and_show(host, &chunk, answer_query, &mut |pty| {
                         valid = valid && frames > 0 && accept(pty);
                         if valid {
                             frames -= 1;
                         }
-                    });
+                    })?;
                     if !valid {
                         return Ok(false);
                     }
@@ -2427,15 +2441,13 @@ impl LivePty {
                     switch_notice
                         .clear(host, &self.screen)
                         .map_err(|e| format!("failed to clear switch notice: {e}"))?;
-                    self.show(host, &chunk)
-                        .map_err(|e| format!("failed to write host output: {e}"))?;
                     let mut valid = true;
-                    reported |= self.absorb_observing(&chunk, answer_query, &mut |_| {
+                    reported |= self.absorb_and_show(host, &chunk, answer_query, &mut |_| {
                         valid = valid && frames > 0;
                         if valid {
                             frames -= 1;
                         }
-                    });
+                    })?;
                     if !valid {
                         return Ok((false, reported));
                     }
@@ -4551,15 +4563,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         limit_input = None;
                         warning_selection = None;
                     }
-                    active
-                        .show(&mut host_out, &chunk)
-                        .map_err(|e| format!("failed to write host output: {e}"))?;
                     client_reported = limit_turns.absorb_output(
                         &mut active,
                         &chunk,
                         self.config.answer_status_query,
                         &mut approver,
                     );
+                    // Only now, for the reason that `absorb_and_show` names.
+                    active
+                        .show(&mut host_out, &chunk)
+                        .map_err(|e| format!("failed to write host output: {e}"))?;
                     context.titles.feed(&chunk);
                     // The person has asked for something, so a refusal counts from here on.
                     active
@@ -13295,6 +13308,7 @@ mod tests {
     mod second_look;
     mod second_reading;
     mod side_question;
+    mod status_question;
     mod wish;
     mod worker;
 

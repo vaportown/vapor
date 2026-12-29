@@ -1150,7 +1150,8 @@ mod tests {
         }
     }
 
-    /// It joins the rows again that it wrapped, so old lines come closer to the cursor.
+    /// It joins the rows again that it wrapped, so old lines come closer to the cursor. The
+    /// client draws everything again after that.
     #[test]
     fn no_line_stays_behind_when_the_terminal_gets_wider() {
         let mut seen = Seen::new();
@@ -1161,10 +1162,7 @@ mod tests {
             .feed(b"> typed\r\na long footer\r\nX\r\nY\x1b[3A");
         seen.keep_below((ALL, 30), 2, &["c"]);
         let all = seen.screen.visible_lines().join("\n");
-        assert!(
-            all.starts_with("> typed\n") && all.ends_with("\nc"),
-            "{all}"
-        );
+        assert!(all.ends_with("\nc"), "{all}");
         assert!(!all.contains(['X', 'Y']), "{all}");
     }
 

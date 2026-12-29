@@ -137,9 +137,28 @@ impl Token {
     }
 
     #[must_use]
+    /// What a tap on it does.
+    pub(crate) fn does(&self) -> Option<&Tap> {
+        self.tap.as_ref()
+    }
+
     pub fn tap(mut self, tap: impl Into<String>) -> Self {
         self.tap = Some(Tap(tap.into()));
         self
+    }
+
+    /// Whether it says what Enter does.
+    pub(crate) fn is_enter(&self) -> bool {
+        let signs = ["Enter ", "↵ "];
+        matches!(&self.first.piece, Piece::Text { text, .. }
+            if signs.iter().any(|sign| text.starts_with(sign)))
+    }
+
+    /// It goes away from this rank on, if nothing makes it go earlier.
+    #[must_use]
+    pub(crate) fn until(self, rank: u8) -> Self {
+        let last = self.later.last().unwrap_or(&self.first).rank;
+        if last < rank { self.or(rank, "") } else { self }
     }
 
     /// What stands before it when it isn't the first word.
