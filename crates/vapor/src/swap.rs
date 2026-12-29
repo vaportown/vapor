@@ -335,6 +335,12 @@ impl WriterRecheck {
         })
     }
 
+    /// The same for work that can end at any moment. The pause between two looks stays short.
+    fn often(self) -> Self {
+        let misses = self.misses.min(5);
+        Self { misses, ..self }
+    }
+
     fn applies(self, now: Instant, generation: u64, screen: ScreenClassification) -> bool {
         self.generation == generation
             && (self.screen == screen
@@ -1730,6 +1736,22 @@ impl LivePty {
         self.absorb_before(chunk, answer_query, limit_input::Boundary::Frame, observe)
     }
 
+    /// Takes in a chunk, then passes it on. Claude Code asks about status reports and for the
+    /// terminal's attributes in one write, and it takes the second answer as the last one. So
+    /// Vapor has to answer the first question before the terminal sees either.
+    fn absorb_and_show<W: Write>(
+        &mut self,
+        host: &mut W,
+        chunk: &[u8],
+        answer_query: bool,
+        observe: &mut dyn FnMut(&Self),
+    ) -> Result<bool, String> {
+        let reported = self.absorb_observing(chunk, answer_query, observe);
+        self.show(host, chunk)
+            .map_err(|e| format!("failed to write host output: {e}"))?;
+        Ok(reported)
+    }
+
     /// Observe a complete grid before the next terminal control can
     /// replace it. The caller selects which controls matter for its check.
     fn absorb_before(
@@ -2382,15 +2404,13 @@ impl LivePty {
             }
             match self.rx.try_recv() {
                 Ok(PtyEvent::Output(chunk)) => {
-                    self.show(host, &chunk)
-                        .map_err(|e| format!("failed to write host output: {e}"))?;
                     let mut valid = true;
-                    self.absorb_observing(&chunk, answer_query, &mut |pty| {
+                    self.absorb_and_show(host, &chunk, answer_query, &mut |pty| {
                         valid = valid && frames > 0 && accept(pty);
                         if valid {
                             frames -= 1;
                         }
-                    });
+                    })?;
                     if !valid {
                         return Ok(false);
                     }
@@ -2424,15 +2444,13 @@ impl LivePty {
                     switch_notice
                         .clear(host, &self.screen)
                         .map_err(|e| format!("failed to clear switch notice: {e}"))?;
-                    self.show(host, &chunk)
-                        .map_err(|e| format!("failed to write host output: {e}"))?;
                     let mut valid = true;
-                    reported |= self.absorb_observing(&chunk, answer_query, &mut |_| {
+                    reported |= self.absorb_and_show(host, &chunk, answer_query, &mut |_| {
                         valid = valid && frames > 0;
                         if valid {
                             frames -= 1;
                         }
-                    });
+                    })?;
                     if !valid {
                         return Ok((false, reported));
                     }
@@ -4522,15 +4540,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         limit_input = None;
                         warning_selection = None;
                     }
-                    active
-                        .show(&mut host_out, &chunk)
-                        .map_err(|e| format!("failed to write host output: {e}"))?;
                     client_reported = limit_turns.absorb_output(
                         &mut active,
                         &chunk,
                         self.config.answer_status_query,
                         &mut approver,
                     );
+                    // Only now, for the reason that `absorb_and_show` names.
+                    active
+                        .show(&mut host_out, &chunk)
+                        .map_err(|e| format!("failed to write host output: {e}"))?;
                     context.titles.feed(&chunk);
                     // The person has asked for something, so a refusal counts from here on.
                     active
@@ -5352,13 +5371,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     continue;
                 }
                 // Claude Code can draw a refusal before it saves the request. The file ends with an
-                // older answer then, and a move from there would have to start again.
+                // older answer then, and a move from there would have to start again. The words can
+                // also outlast their limit, and an agent's view hides that the conversation works.
+                let goes_on = was_answered
+                    || (view.elsewhere && window.as_ref().is_some_and(|w| !w.broke_off()));
                 if active.provider == ProviderKind::Claude
                     && transcript_failure_id.is_none()
-                    && was_answered
-                    && misses < 4
+                    && goes_on
+                    && (misses < 4 || (view.elsewhere && failures.claude_busy()))
                 {
-                    writer_recheck = look_again();
+                    writer_recheck = look_again().map(WriterRecheck::often);
                     continue;
                 }
                 if codex_limit
@@ -11469,6 +11491,8 @@ struct ClaudeSession {
     /// another login change it.
     id: String,
     idle: bool,
+    /// A turn or an agent runs. Beside a command alone, the client says neither of the two.
+    busy: bool,
     /// Where it works. `/cd` and a worktree change it.
     folder: String,
 }
@@ -11496,6 +11520,7 @@ impl ClaudeSession {
         (record["pid"] == pid && vapor_providers::trail::uuid(id)).then(|| Self {
             id: id.to_owned(),
             idle: record["status"] == "idle",
+            busy: record["status"] == "busy",
             folder: record["cwd"].as_str().unwrap_or_default().to_owned(),
         })
     }
@@ -11889,6 +11914,7 @@ impl FailureReader {
             Some(ClaudeSession {
                 id: self.native_id.clone()?,
                 idle: false,
+                busy: false,
                 folder: self.cwd.clone(),
             })
         };
@@ -11903,6 +11929,10 @@ impl FailureReader {
             return launch();
         }
         ClaudeSession::of(root, pid, self.started_at)
+    }
+
+    fn claude_busy(&self) -> bool {
+        self.claude_session().is_some_and(|session| session.busy)
     }
 
     fn read_completed_turn(&mut self, last_output: Instant) -> CompletedTurnRead {
@@ -13263,6 +13293,7 @@ mod tests {
     mod second_look;
     mod second_reading;
     mod side_question;
+    mod status_question;
     mod wish;
     mod worker;
 
@@ -14046,6 +14077,24 @@ mod tests {
             misses = retry.misses;
         }
         assert!(WriterRecheck::after_miss(misses, quiet, 1, refusal).is_none());
+    }
+
+    #[test]
+    fn looks_at_work_that_can_end_at_any_moment_stay_frequent() {
+        let limit = ScreenClassification::ClaudeCode(ClaudeCodeState::ClientResetWait);
+        let quiet = Pace::default().output_quiet;
+        let (mut misses, mut often) = (0, 0);
+        for look in 0..20 {
+            let start = Instant::now();
+            let pause = |retry: WriterRecheck| retry.next.duration_since(start).as_secs();
+            let seldom = WriterRecheck::incomplete(misses, quiet, 1, limit);
+            let again = WriterRecheck::incomplete(often, quiet, 1, limit).often();
+            assert!(pause(again) <= 5, "{look}");
+            assert_eq!(pause(again), pause(seldom).min(5), "{look}");
+            assert!(again.applies(again.next, 1, limit));
+            (misses, often) = (seldom.misses, again.misses);
+        }
+        assert_eq!((misses, often), (20, 5));
     }
 
     #[test]
@@ -16155,6 +16204,7 @@ mod tests {
         let said = ClaudeSession {
             id: current.into(),
             idle: true,
+            busy: false,
             folder: cwd.into(),
         };
         assert_eq!(reader.claude_session(), Some(said));

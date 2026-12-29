@@ -252,12 +252,11 @@ impl LivePty {
                         .notice
                         .clear(host, &self.screen)
                         .map_err(|e| format!("failed to clear switch notice: {e}"))?;
-                    self.show(host, &chunk)
-                        .map_err(|e| format!("failed to write host output: {e}"))?;
                     let mut valid = true;
-                    let reported = self.absorb_observing(&chunk, answer_query, &mut |pty| {
-                        valid = valid && Instant::now() < deadline && current(pty);
-                    });
+                    let reported =
+                        self.absorb_and_show(host, &chunk, answer_query, &mut |pty| {
+                            valid = valid && Instant::now() < deadline && current(pty);
+                        })?;
                     if !valid {
                         break prompt::PromptWait::Changed;
                     }

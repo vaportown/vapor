@@ -1945,7 +1945,7 @@ async fn a_paused_mission_can_open_and_reopen_its_chat() {
 
 #[test]
 fn only_the_current_opening_can_send_while_mission_writes_wait() {
-    use crate::missions::hands::dispatch;
+    use crate::missions::hands::{dispatch, send_if_wanted};
     use vapor_store::sqlite_ffi::SqliteConn;
 
     let bed = Bed::new();
@@ -1955,20 +1955,30 @@ fn only_the_current_opening_can_send_while_mission_writes_wait() {
     let db = SqliteConn::open_file(&path).unwrap();
     let writer = SqliteConn::open_file(&path).unwrap();
     let send = |key: &str| {
-        dispatch(
-            &bed.desk.state,
-            &db,
-            &id,
-            key,
-            || (bed.now(), None),
-            || {
+        let mut checks = 0;
+        let allowed = send_if_wanted(
+            |attempt, send| {
+                checks += 1;
+                dispatch(
+                    &bed.desk.state,
+                    &db,
+                    &id,
+                    key,
+                    attempt,
+                    || (bed.now(), None),
+                    send,
+                )
+            },
+            &mut || {
                 assert!(
                     writer.try_immediate().is_err(),
                     "a pause could slip through"
                 );
             },
         )
-        .unwrap()
+        .unwrap();
+        assert_eq!(checks, 1);
+        allowed
     };
     assert_eq!(send("stale"), None);
     assert_eq!(send(&start.key()), Some(()));
@@ -2000,6 +2010,188 @@ fn only_the_current_opening_can_send_while_mission_writes_wait() {
         )
         .unwrap();
     assert_eq!(send(&start.key()), None);
+}
+
+// [missions.recover] Release the writer between checks. A pause in the gap wins.
+#[test]
+fn a_busy_mission_check_can_recover_before_sending_one_open_request() {
+    use crate::missions::hands::{dispatch, send_if_wanted};
+    use vapor_store::sqlite_ffi::SqliteConn;
+
+    let bed = Bed::new();
+    let id = bed.start("Uploads");
+    let key = bed.pending_start().key();
+    let path = bed.desk.state.database_path().unwrap();
+    let db = SqliteConn::open_file(&path).unwrap();
+    db.set_busy_timeout(std::time::Duration::ZERO).unwrap();
+    let writer = SqliteConn::open_file(&path).unwrap();
+
+    for pause in [false, true] {
+        let mut held = Some(writer.try_immediate().unwrap());
+        let (mut checks, mut requests) = (0, 0);
+        let admitted = send_if_wanted(
+            |attempt, send| {
+                checks += 1;
+                let result = dispatch(
+                    &bed.desk.state,
+                    &db,
+                    &id,
+                    &key,
+                    attempt,
+                    || (bed.now(), None),
+                    send,
+                );
+                if let Some(lock) = held.take() {
+                    assert!(result.is_err());
+                    drop(lock);
+                    if pause {
+                        bed.db()
+                            .set_mission(
+                                &bed.desk.state.host_id().0,
+                                &id,
+                                MissionAct::Pause,
+                                bed.now(),
+                            )
+                            .unwrap();
+                    }
+                }
+                result
+            },
+            &mut || {
+                assert!(writer.try_immediate().is_err());
+                requests += 1;
+            },
+        )
+        .unwrap();
+        assert_eq!(admitted, (!pause).then_some(()));
+        assert_eq!((checks, requests), (2, usize::from(!pause)));
+    }
+}
+
+#[test]
+fn a_failed_mission_check_stops_after_one_retry_and_omits_private_details() {
+    use crate::missions::hands::send_if_wanted;
+
+    let mut checks = 0;
+    let why = send_if_wanted(
+        |_, _| {
+            checks += 1;
+            Err("private details".to_owned())
+        },
+        &mut || panic!("no check succeeded"),
+    )
+    .unwrap_err();
+    assert_eq!(checks, 2);
+    assert!(why.contains("before"));
+    assert!(!why.contains("private details"));
+}
+
+// [missions.stop] Rex can become ready before the scheduler sees --until.
+#[test]
+fn a_worker_opening_obeys_until_on_retry_and_after_resume() {
+    use crate::missions::hands::{Attempt, dispatch, send_if_wanted};
+    use vapor_proto::missions::{AutoStop, Bound, Edit};
+    use vapor_store::sqlite_ffi::SqliteConn;
+
+    let bed = Bed::new();
+    let id = bed.start("Uploads");
+    let key = bed.pending_start().key();
+    let state = &bed.desk.state;
+    let path = state.database_path().unwrap();
+    let db = SqliteConn::open_file(&path).unwrap();
+    db.set_busy_timeout(std::time::Duration::ZERO).unwrap();
+    let set_until = |until| {
+        let edit = Edit {
+            auto_stop: Some(AutoStop::WhenDone {
+                max_checks: None,
+                until: Some(Bound::Set(until)),
+            }),
+            ..Default::default()
+        };
+        bed.db()
+            .edit_mission(&id, &edit, Author::Person, None, bed.now())
+            .unwrap();
+    };
+    let check = |attempt, send: &mut dyn FnMut()| {
+        dispatch(state, &db, &id, &key, attempt, || (bed.now(), None), send)
+    };
+    let allowed = || check(Attempt::First, &mut || ()).unwrap().is_some();
+    let until = bed.now() + 1;
+    set_until(until);
+    assert!(bed.mission(&id).1.plan.report_at.is_none());
+    assert!(allowed());
+
+    let writer = SqliteConn::open_file(&path).unwrap();
+    let mut held = Some(writer.try_immediate().unwrap());
+    let (mut checks, mut sends) = (0, 0);
+    let retry = send_if_wanted(
+        |attempt, send| {
+            checks += 1;
+            let result = check(attempt, send);
+            if let Some(lock_held) = held.take() {
+                assert!(result.is_err());
+                drop(lock_held);
+                *lock(&bed.stand.now) = until;
+            }
+            result
+        },
+        &mut || sends += 1,
+    )
+    .unwrap();
+    let at = allowed();
+
+    // Resume clears the pause while the separate deadline remains in force.
+    let change = |act| {
+        bed.db()
+            .set_mission(&state.host_id().0, &id, act, bed.now())
+            .unwrap()
+    };
+    change(MissionAct::Pause);
+    *lock(&bed.stand.now) += 1;
+    let resumed = change(MissionAct::Resume);
+    assert_eq!(resumed.status, Status::Active);
+    assert_eq!(resumed.auto_stop.unwrap().until, Some(until));
+    let after = allowed();
+    set_until(until + 60);
+    assert!(allowed());
+    assert_eq!(
+        (at, after, retry, checks, sends),
+        (false, false, None, 2, 0)
+    );
+}
+
+// [missions.start-once] SQLite can fail the commit after the request left Vapor.
+#[test]
+fn a_failed_mission_commit_never_repeats_a_worker_request() {
+    use crate::missions::hands::{dispatch, send_if_wanted};
+    use vapor_store::sqlite_ffi::SqliteConn;
+
+    let bed = Bed::new();
+    let id = bed.start("Uploads");
+    let key = bed.pending_start().key();
+    let db = SqliteConn::open_file(&bed.desk.state.database_path().unwrap()).unwrap();
+    let (mut checks, mut requests) = (0, 0);
+    let why = send_if_wanted(
+        |attempt, send| {
+            checks += 1;
+            dispatch(
+                &bed.desk.state,
+                &db,
+                &id,
+                &key,
+                attempt,
+                || (bed.now(), None),
+                send,
+            )
+        },
+        &mut || {
+            requests += 1;
+            db.exec_batch("ROLLBACK").unwrap();
+        },
+    )
+    .unwrap_err();
+    assert_eq!((checks, requests), (1, 1));
+    assert!(why.contains("after"));
 }
 
 #[test]
