@@ -211,6 +211,7 @@ exec """
         nonlocal host
         sock.unlink(missing_ok=True)  # A crash leaves it behind.
         with service_log.open("a") as log:
+            print(f"--- {directory / 'vapord'} starts", file=log, flush=True)
             host = subprocess.Popen([directory / "vapord", "--socket", sock, "--state", home / "pool.json",
                                      "--probe-interval-secs", "0"],
                                     env=env, cwd=work, stdout=log, stderr=log)
