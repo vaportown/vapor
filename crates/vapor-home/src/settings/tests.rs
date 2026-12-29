@@ -294,12 +294,12 @@ fn under_the_names_the_list_uses_the_room_there_is() {
     let list = all(&settings);
     let blanks = |rows: &Rows| rows.lines.iter().filter(|line| is_blank(line)).count();
     for (room, used, blank, short) in [
-        (60, 46, 13, false),
-        (46, 46, 13, false),
-        (45, 34, 1, false),
-        (34, 34, 1, false),
-        (33, 26, 1, true),
-        (4, 26, 1, true),
+        (60, 49, 14, false),
+        (49, 49, 14, false),
+        (48, 36, 1, false),
+        (36, 36, 1, false),
+        (35, 27, 1, true),
+        (4, 27, 1, true),
     ] {
         let rows = rows(&list, 50, room);
         let shown = (rows.lines.len(), blanks(&rows), rows.short);
@@ -326,6 +326,7 @@ Vapor does these without asking.
 [✓] Switch logins at usage limits
   [✓] Also switch to another client
 [✓] Focus Needs you when idle
+[✓] Questions below their session
 [✓] Run Vapor Shepherd
 [ ] Local question hints
     Send question lines to local Ollama.
