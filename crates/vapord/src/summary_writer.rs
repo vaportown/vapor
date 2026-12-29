@@ -443,6 +443,7 @@ pub(crate) async fn qualified_helper(
             .any(|a| a.id == route.account_id && a.active_sessions == 0)
     });
     let mut blocked = None;
+    let mut skips = Vec::new();
     for mut route in free.into_iter().chain(shared) {
         if family == ModelFamily::Sonnet {
             if !choice.accepts(&route.model) || !route.summary_efforts().any(|e| e == choice.effort)
@@ -467,7 +468,8 @@ pub(crate) async fn qualified_helper(
             blocked = Some(why);
             continue;
         }
-        if fallback && !fallback::preflight(account, &route, max_microfuel).await {
+        if fallback && let Err(skip) = fallback::preflight(account, &route, max_microfuel).await {
+            skips.push(skip);
             continue;
         }
         let req = AcquireLeaseRequest {
@@ -500,7 +502,7 @@ pub(crate) async fn qualified_helper(
         }
         let _ = state.release_lease(lease.token).await;
     }
-    Err(blocked.unwrap_or(waiting))
+    Err(fallback::why_blocked(blocked.unwrap_or(waiting), &skips))
 }
 
 pub(crate) struct Headroom {
@@ -1418,6 +1420,7 @@ fn summary_failure(reason: &str) -> Option<SummaryResult> {
     match reason {
         "model" => Some(SummaryResult::Model),
         "capacity" => Some(SummaryResult::Capacity),
+        "credits" => Some(SummaryResult::Credits),
         "login" => Some(SummaryResult::Login),
         "price" => Some(SummaryResult::Price),
         "meter" => Some(SummaryResult::Meter),

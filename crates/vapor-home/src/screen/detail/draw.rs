@@ -59,7 +59,7 @@ impl Cache {
         self.stamp = Some(stamp);
         self.rows.clear();
         let width = usize::from(cx.width).saturating_sub(1);
-        let moments = tiles::past(session, recent);
+        let moments = tiles::conversation(session, recent);
         let said = moments.iter().rposition(|m| m.kind == MomentKind::Said);
         let asked = moments.iter().rposition(|m| m.kind == MomentKind::Asked);
         let moment = |this: &mut Self, title: &str, m: &Moment| {

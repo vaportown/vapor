@@ -2164,6 +2164,51 @@ fn act() -> impl Strategy<Value = Act> {
     ]
 }
 
+// [screen.rows]
+#[test]
+fn a_short_inline_grid_keeps_the_selected_tile_on_redraw() {
+    for height in [12, 13] {
+        for resize_first in [true, false] {
+            let mut stage = Stage::new();
+            stage.act(Act::Open(USAGE, true), 1_000);
+            stage.screen.frame();
+            if resize_first {
+                stage.screen.resize(51, height);
+                stage.screen.frame();
+            }
+            stage.press(Code::Up, 1_000);
+            stage.screen.frame();
+            stage.press(Code::Down, 1_000);
+            stage.screen.frame();
+            if !resize_first {
+                stage.screen.resize(51, height);
+            }
+            let first = stage.screen.frame().clone();
+            assert_eq!(stage.screen.focus, Which::Sessions);
+            assert_eq!(
+                first.main().map(|i| first.rows[i].which),
+                Some(Which::Sessions)
+            );
+            assert_eq!(
+                first.rows.iter().any(|row| row.which == Which::Usage),
+                height == 13
+            );
+            stage.screen.stale = true;
+            assert_eq!(&first, stage.screen.frame());
+            stage.press(Code::Esc, 1_000);
+            assert_eq!(stage.screen.focus, Which::Prompt);
+            assert!(
+                stage
+                    .screen
+                    .frame()
+                    .rows
+                    .iter()
+                    .any(|row| row.which == Which::Usage)
+            );
+        }
+    }
+}
+
 proptest! {
     #[test]
     fn nothing_that_happens_breaks_the_screen(acts in proptest::collection::vec(act(), 0..60)) {
