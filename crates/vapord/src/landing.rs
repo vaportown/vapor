@@ -1801,37 +1801,61 @@ fn record(row: &LandingRow) -> LandingRecord {
     }
 }
 
+// A failed read tells us nothing about the queue. A successful read
+// can confirm a queue exit even when auto-merge needs another attempt.
+enum RecallCheck {
+    Queued { reentered: bool },
+    Finished(Observation),
+    Retry(String),
+}
+
 /// Read before every attempt. A push can leave the request in place, and
 /// someone can replace it between retries without changing the commit.
-async fn verify_recall(forge: &dyn Forge, row: &LandingRow) -> Result<Option<Observation>, String> {
+async fn verify_recall(forge: &dyn Forge, row: &LandingRow) -> Result<RecallCheck, String> {
     let (url, repo, pr) = (row.url.as_str(), row.repo.as_str(), row.pr);
     let (before, current) = forge.merge_status(url, repo, pr).await?;
-    let view = if before.auto_merge && !before.in_merge_queue && before.state != PrState::Merged {
+    let disabling = before.auto_merge && !before.in_merge_queue && before.state != PrState::Merged;
+    let view = if disabling {
         if row.merge_event.is_some() && current.is_none() {
-            return Err("GitHub did not identify the current auto-merge request.".into());
+            return Ok(RecallCheck::Retry(
+                "GitHub did not identify the current auto-merge request.".into(),
+            ));
         }
         if !before.can_recall(row.merge_event.as_deref(), current.as_deref()) {
-            return Ok(Some(Observation::Recall(MergeRecall::Failed)));
+            return Ok(RecallCheck::Finished(Observation::Recall(
+                MergeRecall::Failed,
+            )));
         }
         // GitHub's disable call takes no expected head or event. Make no
         // intervening calls and judge the result by a fresh read, even on error.
         let _ = forge.recall_merge_for_url(url, repo, pr).await;
-        forge.pr_for_url(url, repo, pr).await?
+        match forge.pr_for_url(url, repo, pr).await {
+            Ok(after) => after,
+            // The first read established that the old queue entry ended.
+            Err(error) => return Ok(RecallCheck::Retry(error)),
+        }
     } else {
         before
     };
     if view.state == PrState::Merged {
-        Ok(Some(Observation::RecallMerged {
+        Ok(RecallCheck::Finished(Observation::RecallMerged {
             head_sha: view.head_sha,
         }))
     } else if view.in_merge_queue {
         // Only GitHub can remove a queue entry. This is a definite answer,
         // so waiting for it to leave consumes no failed attempts.
-        Ok(None)
+        // Only the second read can find an entry while disabling.
+        Ok(RecallCheck::Queued {
+            reentered: disabling,
+        })
     } else if view.auto_merge {
-        Err("GitHub still shows auto-merge enabled.".into())
+        Ok(RecallCheck::Retry(
+            "GitHub still shows auto-merge enabled.".into(),
+        ))
     } else {
-        Ok(Some(Observation::Recall(MergeRecall::Recalled)))
+        Ok(RecallCheck::Finished(Observation::Recall(
+            MergeRecall::Recalled,
+        )))
     }
 }
 
@@ -3627,20 +3651,50 @@ impl DaemonState {
         now: u64,
     ) -> Result<Option<Observation>, String> {
         let db = self.vapor_store().map_err(|e| e.to_string())?;
-        match verify_recall(forge, row).await {
-            Ok(Some(answer)) => return Ok(Some(answer)),
-            Ok(None) => {
+        let check = verify_recall(forge, row).await;
+        let warning = match &check {
+            Err(_) | Ok(RecallCheck::Queued { reentered: false }) => row.queue_warning.as_ref(),
+            Ok(_) => {
+                self.clear_queue_warning(&db, row)?;
+                None
+            }
+        };
+        // The queue exit is certain even when the next auto-merge read
+        // must wait. Keep the receipt and the retry count.
+        if matches!(check, Ok(RecallCheck::Retry(_)))
+            && let Ok(mut state) = serde_json::from_str::<LandingState>(&row.state_json)
+            && state.in_merge_queue
+        {
+            state.in_merge_queue = false;
+            if base_detail(&state.detail) == MERGE_QUEUE_WARNING {
+                state.detail.clear();
+            }
+            self.publish_landing(row, &state).await;
+            self.save_landing(&db, row, &state, now, 0, &[])?;
+            self.landing_notes().bump_changed();
+        }
+        match check {
+            Ok(RecallCheck::Finished(answer)) => return Ok(Some(answer)),
+            Ok(RecallCheck::Queued { .. }) => {
                 let mut state = serde_json::from_str::<LandingState>(&row.state_json)
                     .unwrap_or_else(|_| {
                         LandingState::new(&row.repo, row.pr, &row.url, row.merge, row.created)
                     });
-                if state.detail != MERGE_QUEUE_WARNING {
+                if !warning.is_some_and(|w| w.published) {
+                    let warning = match warning {
+                        Some(pending) => pending.id.clone(),
+                        None => db.landing_begin_queue_warning(&row.id)?,
+                    };
                     self.warn_recall(
                         &db,
                         &row.id,
                         &format!("landing-queue/{}", row.id),
+                        Some(&warning),
                         MERGE_QUEUE_WARNING,
                     )?;
+                    db.landing_queue_published(&row.id, &warning)?;
+                }
+                if state.detail != MERGE_QUEUE_WARNING {
                     state.phase = LandingPhase::Merging;
                     state.detail = MERGE_QUEUE_WARNING.into();
                     state.in_merge_queue = true;
@@ -3652,7 +3706,7 @@ impl DaemonState {
                 db.landing_retry(&row.id, now.saturating_add(RETRY_SECS))?;
                 return Ok(None);
             }
-            Err(error) => {
+            Ok(RecallCheck::Retry(error)) | Err(error) => {
                 db.landing_recall_failed(&row.id, now)?;
                 if row.recall_failures + 1 < RECALL_LIMIT {
                     return Err(error);
@@ -3661,11 +3715,26 @@ impl DaemonState {
         }
         let started = row.recall_started.unwrap_or(now);
         let key = format!("landing-recall/{}/{started}", row.id);
-        self.warn_recall(&db, &row.id, &key, "Vapor could not confirm cancellation after 120 attempts. To stop the merge, open the pull request on GitHub and choose Disable auto-merge. If it is in a merge queue, remove it from the queue.")?;
+        self.warn_recall(&db, &row.id, &key, None, "Vapor could not confirm cancellation after 120 attempts. To stop the merge, open the pull request on GitHub and choose Disable auto-merge. If it is in a merge queue, remove it from the queue.")?;
         Ok(Some(Observation::Recall(MergeRecall::Failed)))
     }
 
-    fn warn_recall(&self, db: &VaporStore, id: &str, key: &str, body: &str) -> Result<(), String> {
+    fn clear_queue_warning(&self, db: &VaporStore, row: &LandingRow) -> Result<(), String> {
+        if let Some(warning) = &row.queue_warning {
+            db.landing_clear_queue_warning(&row.id, &warning.id)?;
+            crate::notifications_v2::note_written(self, db);
+        }
+        Ok(())
+    }
+
+    fn warn_recall(
+        &self,
+        db: &VaporStore,
+        id: &str,
+        key: &str,
+        queue_warning: Option<&str>,
+        body: &str,
+    ) -> Result<(), String> {
         use vapor_notify::{
             AnswerPath, Content, How, Need, Origin, Request, RequestAction, Urgency,
         };
@@ -3676,7 +3745,20 @@ impl DaemonState {
         };
         let label = &pr_labels(&row.repo, row.pr)[0];
         let title = format!("Pull request {label} may still merge.");
-        if self.message_landing(&row, key, &format!("{title} {body}"), &readers)? {
+        // A stop between publishing the fallback and recording publication
+        // must not reopen a warning that the person already dismissed.
+        if let Some(warning) = queue_warning
+            && db.notification(warning)?.is_some()
+        {
+            return Ok(());
+        }
+        let copy = queue_warning.map(|warning| format!("{key}/{warning}"));
+        if self.message_landing(
+            &row,
+            copy.as_deref().unwrap_or(key),
+            &format!("{title} {body}"),
+            &readers,
+        )? {
             return Ok(());
         }
 
@@ -3712,7 +3794,11 @@ impl DaemonState {
             group: None,
             refs: Default::default(),
         };
-        db.open_notification(write, &fresh_id()?, key, warning)?
+        let notification = match queue_warning {
+            Some(id) => id.to_owned(),
+            None => fresh_id()?,
+        };
+        db.open_notification(write, &notification, key, warning)?
             .map_err(|refusal| format!("Cannot record the merge warning: {refusal:?}"))?;
         crate::notifications_v2::note_written(self, db);
         Ok(())
@@ -3931,6 +4017,12 @@ impl DaemonState {
             // A registration during this read scheduled another poll. Never
             // use a stale observation to revoke or exercise its new approval.
             return Ok(());
+        }
+        // Queue membership and ownership of auto-merge are independent.
+        if let Observation::Poll { pr, .. } = &seen
+            && (!pr.in_merge_queue || pr.state == PrState::Merged)
+        {
+            self.clear_queue_warning(db, &row)?;
         }
         // [land.commit] A new head or destination needs a fresh request.
         // Persist the withdrawal before notifying or attempting a recall.

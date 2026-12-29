@@ -1618,6 +1618,8 @@ async fn cancellation_waits_for_github_to_drop_or_merge_a_queued_request() {
         let mut world = World::new("merge-queue").await;
         let record = world.session("w1").await;
         let id = world.land("w1").await;
+        world.session("w2").await;
+        assert_eq!(world.land("w2").await, id);
         world.forge.head(SHA_A, Bucket::Pass);
         world.tick().await;
         let mut queued = view(SHA_A);
@@ -1648,6 +1650,14 @@ async fn cancellation_waits_for_github_to_drop_or_merge_a_queued_request() {
         );
         assert!(pending["merge_recall"].is_null());
         assert_eq!(world.forge.recalls().len(), usize::from(merged));
+        let (claimed, text) = world.claim("w2").await.unwrap();
+        assert!(text.contains("Take it out of the queue"));
+        let warning = world
+            .inbox(&record)
+            .into_iter()
+            .find(|r| r.source == "landing-queue")
+            .unwrap();
+        assert_eq!(warning.state, "queued");
         world.forge.set(|a| {
             let pr = a.pr.as_mut().unwrap();
             pr.in_merge_queue = false;
@@ -1665,7 +1675,255 @@ async fn cancellation_waits_for_github_to_drop_or_merge_a_queued_request() {
                 LandingPhase::Abandoned
             }
         );
+        // A wrapper holding the previous claim can acknowledge what it received.
+        assert!(world.claim("w2").await.is_none());
+        if merged {
+            // A lost claim must not put the warning back ahead of the result.
+            let later = world.now + vapor_store::landings::INBOX_CLAIM_SECS;
+            let (_, text) = db.inbox_claim("w2", later).unwrap().unwrap();
+            assert!(text.contains("merged"), "{text}");
+        } else {
+            world.settle("w2", &claimed, "sent").await;
+        }
+        let next = world.claim("w1").await.map(|(key, _)| key);
+        assert_eq!(next, merged.then(|| format!("landing/{id}/merged")));
+        assert!(
+            world
+                .inbox(&record)
+                .iter()
+                .any(|r| r.id == warning.id && r.outcome.as_deref() == Some("stale"))
+        );
     }
+}
+
+// [land.commit] A later queue entry on the same watch needs its own warning.
+#[tokio::test]
+async fn a_queue_warning_can_return_for_a_new_entry_on_the_same_watch() {
+    let (mut world, record, id) = pending_queue_warning().await;
+    let first = world.inbox(&record)[0].id.clone();
+    world.forge.set(|a| a.pr = Ok(view(SHA_A)));
+    world.tick().await;
+    assert_eq!(world.claim("w1").await, None);
+    world.review("w1", SHA_A, "main").await;
+    world.tick().await;
+    assert_eq!(world.register("w1", false).await, id);
+    world
+        .forge
+        .set(|a| a.pr.as_mut().unwrap().in_merge_queue = true);
+    world.tick().await;
+    let (second, _) = world.claim("w1").await.expect("second queue entry");
+    assert!(second.starts_with("landing-queue/"));
+    assert_ne!(first, second);
+}
+
+async fn pending_queue_warning() -> (World, String, String) {
+    queue_warning_on(World::new("queue-watch").await).await
+}
+
+async fn queue_warning_on(mut world: World) -> (World, String, String) {
+    let record = world.session("w1").await;
+    let id = world.land("w1").await;
+    world.forge.head(SHA_A, Bucket::Pass);
+    world.tick().await;
+    assert_eq!(world.register("w1", false).await, id);
+    world
+        .forge
+        .set(|a| a.pr.as_mut().unwrap().in_merge_queue = true);
+    world.tick().await;
+    assert_eq!(world.inbox(&record)[0].source, "landing-queue");
+    (world, record, id)
+}
+
+// [land.commit] A stop can separate clearing the warning from saving the landing.
+#[tokio::test]
+async fn a_queue_warning_can_return_after_an_interrupted_exit() {
+    for began_again in [false, true] {
+        let (world, record, id) = queue_warning_on(World::on_disk("queue-exit").await).await;
+        let old = world.inbox(&record)[0].id.clone();
+        let now = world.now;
+        let pending = {
+            let db = world.state.vapor_store().unwrap();
+            let warning = db.landing(&id).unwrap().unwrap().queue_warning.unwrap();
+            db.landing_clear_queue_warning(&id, &warning.id).unwrap();
+            // A late outcome for the first entry cannot consume the next one.
+            let next = began_again.then(|| db.landing_begin_queue_warning(&id).unwrap());
+            db.landing_queue_published(&id, &warning.id).unwrap();
+            db.landing_clear_queue_warning(&id, &warning.id).unwrap();
+            next
+        };
+        let mut world = world.restart().await;
+        world.now = now;
+        world.tick().await;
+        let (current, _) = world.claim("w1").await.expect("a fresh queue warning");
+        assert_ne!(current, old);
+        assert!(current.starts_with("landing-queue/"));
+        if let Some(warning) = pending {
+            assert_eq!(current, format!("landing-queue/{id}/{warning}"));
+        }
+    }
+}
+
+// [land.commit] A disable attempt can see an exit, then a second entry.
+#[tokio::test]
+async fn a_queue_warning_returns_if_the_request_reenters_during_a_disable() {
+    let (mut world, _, _) = pending_queue_warning().await;
+    let (old, _) = world.claim("w1").await.unwrap();
+    world.settle("w1", &old, "sent").await;
+    world.forge.set(|a| {
+        a.pr.as_mut().unwrap().in_merge_queue = false;
+        let mut queued = view(SHA_A);
+        queued.in_merge_queue = true;
+        a.after_recall = Some(Ok(queued));
+    });
+    world.tick().await;
+    assert_eq!(world.forge.recalls().len(), 1);
+    let (new, _) = world.claim("w1").await.expect("new queue entry");
+    assert!(new.starts_with("landing-queue/"));
+    assert_ne!(new, old);
+}
+
+// [land.commit] A retry concerns auto-merge. The queue exit is known.
+#[tokio::test(start_paused = true)]
+async fn a_queue_warning_leaves_the_display_while_auto_merge_needs_a_retry() {
+    for after_disable in [false, true] {
+        let (mut world, record, id) = pending_queue_warning().await;
+        let prior = world.phase(&record).1;
+        assert!(prior.contains("Take it out of the queue"));
+        world.forge.set(|a| {
+            a.pr.as_mut().unwrap().in_merge_queue = false;
+            if after_disable {
+                a.after_recall = Some(Err("offline".into()));
+            } else {
+                a.event.clear();
+            }
+        });
+        world.tick().await;
+        let db = world.state.vapor_store().unwrap();
+        let row = db.landing(&id).unwrap().unwrap();
+        assert_eq!(row.recall_failures, 1);
+        assert_eq!(row.next_poll, Some(world.now + 30));
+        assert_eq!(row.merge_event.as_deref(), Some("ours"));
+        assert_eq!(world.forge.recalls().len(), usize::from(after_disable));
+        assert_eq!(world.claim("w1").await, None);
+        assert_ne!(world.phase(&record).1, prior);
+        let (_, list) = world.call("GET", "/v1/landings", None).await;
+        assert!(!list.contains(&prior), "{list}");
+        assert!(
+            !serde_json::from_str::<LandingState>(&row.state_json)
+                .unwrap()
+                .in_merge_queue
+        );
+    }
+}
+
+// [land.commit] An approval and a change back to watching don't mean a second entry.
+#[tokio::test]
+async fn one_queue_warning_covers_an_uninterrupted_entry() {
+    let (mut world, record, id) = pending_queue_warning().await;
+    let warning = world.inbox(&record)[0].id.clone();
+    world.review("w1", SHA_A, "main").await;
+    world.tick().await;
+    world.register("w1", false).await;
+    world.tick().await;
+    assert_eq!(world.claim("w1").await.unwrap().0, warning);
+    world.settle("w1", &warning, "sent").await;
+    assert_eq!(world.claim("w1").await, None, "{id}");
+}
+
+// [land.commit] A new approval can resume ordinary polls during a withdrawal.
+#[tokio::test]
+async fn a_queue_warning_expires_even_when_auto_merge_stays_enabled() {
+    let (mut world, _, id) = pending_queue_warning().await;
+    world.review("w1", SHA_A, "main").await;
+    world
+        .forge
+        .set(|a| a.pr.as_mut().unwrap().in_merge_queue = false);
+    world.tick().await;
+    let row = world
+        .state
+        .vapor_store()
+        .unwrap()
+        .landing(&id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.merge_event.as_deref(), Some("ours"));
+    assert!(auto_merge(&world));
+    assert_eq!(world.claim("w1").await, None);
+}
+
+// [land.commit] A queue exit does not authorize cancelling somebody else's request.
+#[tokio::test]
+async fn a_queue_warning_expires_when_a_different_merge_request_takes_over() {
+    let (mut world, _, _) = pending_queue_warning().await;
+    world.forge.set(|a| {
+        a.pr.as_mut().unwrap().in_merge_queue = false;
+        a.event = "replacement".into();
+    });
+    world.tick().await;
+    assert!(auto_merge(&world));
+    assert!(world.forge.recalls().is_empty());
+    assert_eq!(world.claim("w1").await, None);
+}
+
+// [land.commit] A watch may have lost its receipt before a later confirmed merge.
+#[tokio::test]
+async fn a_merge_retires_the_queue_warning_with_or_without_a_receipt() {
+    for receipt in [false, true] {
+        let (mut world, _, id) = pending_queue_warning().await;
+        world.review("w1", SHA_A, "main").await;
+        if !receipt {
+            world
+                .state
+                .vapor_store()
+                .unwrap()
+                .landing_merge_sha(&id, None)
+                .unwrap();
+        }
+        world
+            .forge
+            .set(|a| a.pr.as_mut().unwrap().state = PrState::Merged);
+        world.tick().await;
+        assert_eq!(
+            world.claim("w1").await.unwrap().0,
+            format!("landing/{id}/merged")
+        );
+    }
+}
+
+// [land.commit] The person gets the warning when the session has gone away.
+#[tokio::test]
+async fn a_queue_warning_waits_for_confirmation_after_a_restart() {
+    let mut world = World::on_disk("queue-warning").await;
+    world.session("w1").await;
+    let id = world.land("w1").await;
+    world.forge.head(SHA_A, Bucket::Pass);
+    world.tick().await;
+    let path = format!("/v1/landings/{id}");
+    assert_eq!(world.call("DELETE", &path, None).await.0, 202);
+    world.end_session("w1");
+    world.state.persist_tasks().await.unwrap();
+    world
+        .forge
+        .set(|a| a.pr.as_mut().unwrap().in_merge_queue = true);
+    world.tick().await;
+    let now = world.now;
+    let mut world = world.restart().await;
+    world.now = now;
+    let db = world.state.vapor_store().unwrap();
+    let key = format!("landing-queue/{id}");
+    let warning = db.unresolved_notification(&key).unwrap().unwrap();
+    world.forge.set(|a| a.pr = Err("offline".into()));
+    world.tick().await;
+    assert_eq!(
+        db.unresolved_notification(&key).unwrap().unwrap().id,
+        warning.id
+    );
+    let mut merged = view(SHA_A);
+    merged.state = PrState::Merged;
+    world.forge.set(|a| a.pr = Ok(merged));
+    world.tick().await;
+    assert_eq!(db.landing(&id).unwrap().unwrap().phase, "merged");
+    assert!(db.unresolved_notification(&key).unwrap().is_none());
 }
 
 // The caller has already made one failed attempt. Stop just before the last.

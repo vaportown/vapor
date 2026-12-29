@@ -31,6 +31,10 @@ CREATE TABLE IF NOT EXISTS landings (
     -- First failure identifies the warning. Only failed attempts count.
     recall_started INTEGER DEFAULT NULL,
     recall_failures INTEGER NOT NULL DEFAULT 0,
+    -- One warning per uninterrupted stay in the merge queue. A restart
+    -- between assigning the ID and posting must reuse the same ID.
+    queue_warning TEXT,
+    queue_published INTEGER NOT NULL DEFAULT 0,
     -- What the landing reducer remembers between polls.
     state_json TEXT NOT NULL,
     created INTEGER NOT NULL,
