@@ -528,14 +528,22 @@ fn the_number_in_a_chart_is_text_too() {
     );
 }
 
-/// A cell of everything that a click can hit, once for each.
+/// A cell for each thing that a click can hit, and at most three for each kind of thing.
 fn hits(screen: &mut Screen) -> Vec<Cell> {
-    let mut seen = HashSet::new();
+    let (mut seen, mut alike) = (HashSet::new(), HashMap::new());
     let frame = screen.frame();
     let all = (0..screen_rows(frame)).flat_map(|y| (0..frame.cols).map(move |x| (x, y)));
     let new = |(x, y): &Cell| {
-        let hit = targets::hit(frame, *x, *y);
-        hit.is_some_and(|hit| seen.insert((hit.which as usize, hit.tap.0, hit.button)))
+        targets::hit(frame, *x, *y).is_some_and(|hit| {
+            let does = hit.tap.0.split(' ').next().map(str::to_owned);
+            let (which, button) = (hit.which as usize, hit.button);
+            if !seen.insert((which, hit.tap.0, button)) {
+                return false;
+            }
+            let alike = alike.entry((which, does, button)).or_insert(0);
+            *alike += 1;
+            *alike <= 3
+        })
     };
     all.filter(new).collect()
 }

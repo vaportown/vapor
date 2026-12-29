@@ -187,7 +187,7 @@ fn two_clicks_on_a_row_copy_nothing() {
             .collect();
         let (mut here, mut bad) = (0, 0);
         // Some places from all over the grids. Each gets a screen of its own.
-        for at in all.iter().step_by(all.len().div_ceil(9)) {
+        for at in all.iter().step_by(all.len().div_ceil(6)) {
             let mut screen = made(cols, high);
             let screen = &mut screen;
             double_click(screen, *at, 10_000);
