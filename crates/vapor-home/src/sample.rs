@@ -314,6 +314,7 @@ pub fn morning(closed: usize) -> Home {
     let closed = closed.map(|(n, from)| Session {
         id: format!("closed-{n}"),
         state: SessionState::Closed,
+        archive_revision: None,
         place: Place::Nowhere,
         updated: NOW - 9 * HOUR * (n as Secs + 1),
         ..from.clone()
@@ -649,6 +650,7 @@ fn sessions() -> (Vec<Session>, Vec<Chapter>) {
                     cut_off: false,
                     turn_end: None,
                     uses_current_settings: false,
+                    archive_revision: (state == Done && !group.is_empty()).then_some(i as u64),
                     // The one that has most to do.
                     ultra: effort == Effort::Max,
                     repository: None,
@@ -706,6 +708,7 @@ fn sessions() -> (Vec<Session>, Vec<Chapter>) {
                 cut_off: false,
                 turn_end: None,
                 uses_current_settings: false,
+                archive_revision: None,
                 ultra: false,
                 repository: None,
                 branch: Some("main".into()),

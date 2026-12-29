@@ -33,7 +33,7 @@ impl Screen {
         let Some(session) = self.reading_session().and_then(|id| self.home.session(id)) else {
             return;
         };
-        if !session.finished() || self.replies.finished() {
+        if !session.finished() || self.replies.read_only() {
             return;
         }
         let updated = session.updated;
