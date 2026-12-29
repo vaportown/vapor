@@ -351,6 +351,11 @@ pub(crate) async fn report(
             .menus
             .questions
             .offer(&id, pid, r, pending)?;
+        // [queue.changed] A withdrawal has no poll to own the wake if the
+        // HTTP call is cancelled. Publish it with the removal.
+        if changed && wait.is_none() {
+            touch(&reader);
+        }
         drop(_report);
         let poll = wait.map(|rx| Poll {
             state: reader,
@@ -361,12 +366,11 @@ pub(crate) async fn report(
     })
     .await
     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
-    if wait.is_some() {
-        ready.open();
-    }
-    if changed || wait.is_some() {
-        touch(&state);
-    }
+    let Some(mut poll) = wait else {
+        return Ok(Json(q::Reply { answer: None }));
+    };
+    ready.open();
+    touch(&state);
     if changed {
         let preview = state
             .notifications()
@@ -406,14 +410,10 @@ pub(crate) async fn report(
             });
         }
     }
-    let answer = if let Some(mut poll) = wait {
-        timeout(HOLD, &mut poll.receiver)
-            .await
-            .ok()
-            .and_then(Result::ok)
-    } else {
-        None
-    };
+    let answer = timeout(HOLD, &mut poll.receiver)
+        .await
+        .ok()
+        .and_then(Result::ok);
     Ok(Json(q::Reply { answer }))
 }
 

@@ -1784,6 +1784,57 @@ async fn only_the_current_client_question_can_receive_a_choice() {
     tokio::join!(person, reply);
 }
 
+// [queue.changed] The call withdrawing a form can disconnect while the
+// daemon processes its last report. No further feed event is guaranteed.
+#[tokio::test]
+async fn a_cancelled_question_withdrawal_wakes_the_screen() {
+    use crate::{events_v2::HostRule, tokens::Writer};
+    use axum::{Extension, extract::State};
+    use std::task::{Context, Waker};
+
+    let state = state();
+    session(&state, "q1").await;
+    client_question(&state);
+    let fallback = read(&state);
+    let call = |message: serde_json::Value| {
+        questions::report(
+            State(state.clone()),
+            Extension(Writer::Wrapper {
+                session: "q1".into(),
+            }),
+            Extension(HostRule::Socket),
+            Some(Extension(ConnectInfo(wrapper()))),
+            message.to_string().into(),
+        )
+    };
+    let mut first = Box::pin(call(json!({"session_id":"q1","instance":INSTANCE,
+        "form":{"id":1,"original":"Which file?", "input":{"choices":["A","B"]}}})));
+    tokio::select! {
+        _ = &mut first => panic!("the form ended early"),
+        _ = until(&state, |ns| ns[0].kind == NeedKind::Question) => {}
+    }
+    let wake = state.home_signal().subscribe();
+    {
+        // Submit the job, but drop the HTTP handler before the job can run.
+        let _block = state.report_lock();
+        let mut last = Box::pin(call(json!({"session_id":"q1","instance":INSTANCE,
+            "took":{"id":1,"pressed":false}})));
+        assert!(
+            last.as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+    }
+    assert!(first.await.unwrap().0.answer.is_none());
+    // Removal releases the first poll. Wait for the rest of the write.
+    drop(state.report_lock());
+    assert_eq!(read(&state), fallback);
+    assert!(
+        wake.has_changed().unwrap(),
+        "the feed missed the withdrawal"
+    );
+}
+
 // [queue.unsure] A timed poll can expire without the client renewing it.
 #[tokio::test(start_paused = true)]
 async fn when_the_last_poll_ends_only_the_session_can_receive_the_answer() {
