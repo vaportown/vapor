@@ -307,8 +307,8 @@ pub(crate) fn keys(words: &[(&str, Hit)]) -> Vec<Piece> {
 
 /// A reason without its last sentence while the list of models is open. Tab closes the list then.
 pub(crate) fn in_the_list(why: String, open: bool) -> String {
-    match why.split_once(" Press Tab") {
-        Some((first, _)) if open => first.into(),
+    match why.split_once("Press Tab") {
+        Some((first, _)) if open => first.trim_end().into(),
         _ => why,
     }
 }
@@ -547,6 +547,12 @@ pub(crate) fn keys_of(cx: &Cx, enter: Enter, open: bool) -> Vec<Token> {
     let does = Token::new(Tone::Dim, format!("{key} {does}")).tap(hit.tap());
     let does = does.or(95, "");
     undo.into_iter().chain([does]).collect()
+}
+
+/// Esc makes the name after a command ordinary text, as it does in the list of names.
+pub(crate) fn esc_text() -> Token {
+    let text = Token::new(Tone::Dim, "Esc text").tap(Hit::Undo.tap());
+    text.or(5, "Esc").or(6, "")
 }
 
 /// Leads to the page with every key, as long as nothing else needs the room.

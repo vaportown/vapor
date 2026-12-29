@@ -472,6 +472,22 @@ fn unlock(selected: Selection, check: Check) -> Result<Preview, String> {
     }
 }
 
+// [prompt.names] [prompt.start]
+#[test]
+fn enter_on_a_name_after_a_command_checks_the_price_as_in_the_list() {
+    let mut t = Try::empty();
+    crate::sample::name_models(&mut t.home);
+    release(&mut t.home, MODEL);
+    let (updates, events) = channel();
+    t.prompt.paid.source = Some((unlock, updates));
+    t.paste(&format!("/model {} {WORK}", FAMILY.name().to_lowercase()));
+    t.press("enter");
+    assert_eq!((t.text(), t.sent.len()), (WORK, 0));
+    wake(&events);
+    t.prompt.changed(&t.home, &t.cx);
+    assert!(t.foot().contains("start paid"), "{}", t.foot());
+}
+
 // [prompt.start] [screen.guard] [screen.restart]
 #[test]
 fn paid_restore_and_early_enter_cannot_request_an_interactive_check() {

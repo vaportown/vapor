@@ -19,7 +19,7 @@ fn listing(t: &Try) -> bool {
 }
 
 /// The draft is in the prompt and nothing was sent.
-fn waits(t: &Try, draft: &str, after: &str) {
+pub(super) fn waits(t: &Try, draft: &str, after: &str) {
     assert!(t.sent.is_empty(), "{after} sent {:?}", t.sent);
     assert_eq!(t.text(), draft, "{after}");
 }
@@ -32,7 +32,7 @@ fn all_words(t: &Try) -> String {
 }
 
 /// The next Enter starts the draft once, on this choice.
-fn starts_on(t: &mut Try, wanted: &str, after: &str) {
+pub(super) fn starts_on(t: &mut Try, wanted: &str, after: &str) {
     t.press("enter");
     let starts = t.starts();
     let [(_, prompt, choice)] = &starts[..] else {
@@ -164,10 +164,10 @@ fn enter_on_a_command_in_front_of_the_draft_never_sends_it() {
 #[test]
 fn a_name_that_nobody_has_after_a_command_never_sends_the_draft() {
     for (command, says) in [
-        ("/model space sonet", "No model is called sonet."),
-        ("/effort space hihg", "No effort level is called hihg."),
-        ("/effort space sonnet", "No effort level is called sonnet."),
-        ("/model space persistent", "No model is called persistent."),
+        ("/model space sonet", "/model doesn't know sonet."),
+        ("/effort space hihg", "/effort doesn't know hihg."),
+        ("/effort space sonnet", "/effort doesn't know sonnet."),
+        ("/model space persistent", "/model doesn't know persistent."),
     ] {
         let words = command.replace(" space ", " ");
         // Right behind the name, in the draft, and at its end.
@@ -181,7 +181,7 @@ fn a_name_that_nobody_has_after_a_command_never_sends_the_draft() {
                 draft.starts_with(&words) && draft.ends_with(TEXT),
                 "{draft}"
             );
-            assert!(t.foot().ends_with("Enter choose"), "{}", t.foot());
+            assert_eq!(row(&t), "nothing", "{}", t.foot());
             t.press("enter");
             waits(&t, &draft, command);
             assert_eq!(t.prompt.field.at(), at, "{command} {then}");
@@ -217,7 +217,7 @@ fn a_mistyped_name_counts_once_it_is_right() {
     t.press("home space left /model space sonet enter back enter");
     waits(&t, &format!("/model sone {TEXT}"), "another wrong name");
     assert!(
-        t.line().starts_with("No model is called sone."),
+        t.line().starts_with("/model doesn't know sone."),
         "{}",
         t.line()
     );
@@ -229,15 +229,16 @@ fn a_new_choice_asks_again_about_a_wrong_name() {
     // The client would take that name for its own command, so the draft waits once more.
     for choose in ["tab down enter", "tab 1 enter", "shift+tab"] {
         let mut t = Try::new();
+        t.cx.width = 100;
         t.press("home space left /model space sonet enter");
         assert!(t.foot().ends_with("Enter start"), "{}", t.foot());
         t.press(choose);
-        assert!(t.foot().ends_with("Enter choose"), "{choose}: {}", t.foot());
+        assert_eq!(row(&t), "nothing", "{choose}: {}", t.foot());
         t.press("enter");
         let draft = format!("/model sonet {TEXT}");
         waits(&t, &draft, choose);
         let said = t.line();
-        assert!(said.starts_with("No model is called sonet."), "{said}");
+        assert!(said.starts_with("/model doesn't know sonet."), "{said}");
         t.press("enter");
         let starts = t.starts();
         assert_eq!(starts[0].1, draft.trim(), "{choose}");
@@ -270,7 +271,7 @@ fn an_unfinished_name_away_from_the_cursor_is_not_guessed() {
     t.press("home space left /model space son right right enter");
     waits(&t, &format!("/model son {TEXT}"), "an unfinished name");
     assert!(
-        t.line().starts_with("No model is called son."),
+        t.line().starts_with("/model doesn't know son."),
         "{}",
         t.line()
     );
@@ -278,7 +279,7 @@ fn an_unfinished_name_away_from_the_cursor_is_not_guessed() {
     let mut t = in_folder(&PATHS);
     t.press("/model space sonet space see space @README.md");
     assert!(matches!(t.prompt.under, Under::Names { .. }));
-    assert!(t.foot().ends_with("Enter choose"), "{}", t.foot());
+    assert_eq!(row(&t), "nothing", "{}", t.foot());
     t.press("enter");
     waits(&t, "/model sonet see @README.md", "a file at the end");
     assert!(matches!(t.prompt.under, Under::Nothing));
@@ -402,12 +403,12 @@ fn a_name_that_nobody_can_read_is_not_repeated() {
         t.press("/model space");
         t.paste(&name);
         let draft = t.text().to_owned();
-        assert!(t.foot().ends_with("Enter choose"), "{}", t.foot());
+        assert_eq!(row(&t), "nothing", "{}", t.foot());
         t.press("enter");
         waits(&t, &draft, "a long name");
         assert_eq!(
             t.line(),
-            "No model has that name. Press Enter again to send it anyway."
+            "/model doesn't know that name. Press Enter again to send it anyway."
         );
         t.press("enter");
         assert_eq!(t.starts()[0].1, draft.trim());
@@ -422,12 +423,13 @@ fn the_cost_of_a_paid_model_waits_for_the_name_after_a_command() {
     a_paid_model_is_chosen(&mut t);
     let cost = t.foot();
     t.press("home space left /model space sonet");
-    assert!(t.foot().ends_with("Enter choose"), "{}", t.foot());
+    assert_eq!(row(&t), "nothing", "{}", t.foot());
+    assert_ne!(t.foot(), cost);
     t.press("enter");
     let draft = format!("/model sonet {TEXT}");
     waits(&t, &draft, "the first enter");
     assert!(
-        t.line().starts_with("No model is called sonet."),
+        t.line().starts_with("/model doesn't know sonet."),
         "{}",
         t.line()
     );
@@ -559,6 +561,47 @@ fn the_last_row_says_what_enter_does_with_a_name() {
     }
 }
 
+/// The last word of the last row, or nothing when Enter has none. The question about a name says
+/// itself that Enter sends the prompt.
+pub(super) fn row(t: &Try) -> String {
+    let foot = t.foot();
+    let does = foot.rsplit_once("Enter ").map(|(_, does)| does.trim());
+    let does = does.map(|does| {
+        does.strip_prefix("again to send it anyway.")
+            .map_or(does, |_| "start")
+    });
+    does.unwrap_or("nothing").to_owned()
+}
+
+/// Presses Enter, and says in the words of the last row what it did. The heading was right, too.
+pub(super) fn enter(t: &mut Try, said: &str) -> String {
+    let shown = names::words(&t.prompt.shown(&t.home).choice(&t.home));
+    let state = |t: &Try| {
+        let choice = names::words(&t.prompt.pick.choice(&t.home));
+        let under = mem::discriminant(&t.prompt.under);
+        (t.text().to_owned(), choice, under)
+    };
+    let (before, started) = (state(t), t.starts().len());
+    t.press("enter");
+    let after = state(t);
+    let starts = t.starts();
+    if let Some(start) = starts.get(started) {
+        assert_eq!(start.2, shown, "{before:?}");
+        return "start".into();
+    }
+    if matches!(t.prompt.under, Under::OpenRouter(..)) {
+        return "search".into();
+    }
+    if said == "run" {
+        return "run".into();
+    }
+    if before == after {
+        return "nothing".into();
+    }
+    assert_eq!(after.1, shown, "{before:?}");
+    "choose".into()
+}
+
 /// Nobody has its price yet, so the prompt asks for it.
 fn a_paid_model_is_chosen(t: &mut Try) {
     let (updates, _) = std::sync::mpsc::channel();
@@ -571,7 +614,7 @@ fn a_paid_model_is_chosen(t: &mut Try) {
 }
 
 /// Search OpenRouter is the choice, and its list is closed.
-fn search_is_chosen(t: &mut Try) {
+pub(super) fn search_is_chosen(t: &mut Try) {
     crate::sample::name_models(&mut t.home);
     t.press("tab down down down right right right ctrl+c");
     assert!(t.prompt.pick.choice(&t.home).searches_openrouter());
@@ -616,18 +659,8 @@ fn enter_does_what_the_last_row_says_for_every_name_and_choice() {
                 if cost && matches!(t.prompt.under, Under::Nothing) {
                     continue;
                 }
-                let foot = t.foot();
-                let said = foot.rsplit(' ').next().unwrap().to_owned();
-                t.press("enter");
-                let does = if !t.starts().is_empty() {
-                    "start"
-                } else if matches!(t.prompt.under, Under::OpenRouter(..)) {
-                    "search"
-                } else if name.contains('/') && said == "run" {
-                    "run"
-                } else {
-                    "choose"
-                };
+                let (foot, said) = (t.foot(), row(&t));
+                let does = enter(&mut t, &said);
                 assert_eq!(said, does, "{before}, {keys}: {foot}");
                 seen.insert((before, said));
             }
@@ -639,6 +672,7 @@ fn enter_does_what_the_last_row_says_for_every_name_and_choice() {
         .flat_map(all)
         .collect();
     wanted.insert(("default", "start".into()));
+    wanted.insert(("default", "nothing".into()));
     wanted.insert(("connections", "choose".into()));
     wanted.insert(("connections", "run".into()));
     assert!(wanted.is_subset(&seen), "{seen:?}");

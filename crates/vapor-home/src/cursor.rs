@@ -426,6 +426,15 @@ impl Field {
         })
     }
 
+    /// The same text with the cursor at the same letter, but without the steps to undo.
+    pub(crate) fn light(&self) -> Self {
+        Self {
+            all: self.all.clone(),
+            at: self.at,
+            ..Self::default()
+        }
+    }
+
     /// A copy of everything, for [`Field::go_back`].
     pub(crate) fn whole(&self) -> Cut {
         Cut {

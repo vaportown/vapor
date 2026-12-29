@@ -468,20 +468,163 @@ fn a_list_keeps_enter_while_the_last_words_come() {
     assert_eq!((t.text(), t.sent.len()), ("Fix it.", 0));
 }
 
+const SONET: &str = "/model doesn't know sonet. Press Enter again to send it anyway.";
+
 // [prompt.voice] [prompt.names]
 #[test]
 fn a_mistyped_name_holds_the_spoken_words_too() {
     let (mut t, voice) = listening("/model sonet ");
     t.draft(&voice, "fix it");
-    assert!(t.foot().ends_with("Enter choose"), "{}", t.foot());
+    assert!(t.foot().ends_with("Enter finish"), "{}", t.foot());
     t.press("enter");
     t.words(&voice, "Fix it.");
     t.hear(&voice, OVER);
     assert_eq!((t.text(), t.sent.len()), ("/model sonet Fix it.", 0));
-    let said = t.line();
-    assert!(said.starts_with("No model is called sonet."), "{said}");
+    assert_eq!(t.line(), SONET);
     t.press("enter");
     assert_eq!(t.prompts(), ["/model sonet Fix it."]);
+}
+
+// [prompt.voice] [prompt.names]
+#[test]
+fn an_enter_that_comes_with_the_last_words_answers_no_question() {
+    let spoken = || {
+        let (mut t, voice) = listening("/model sonet ");
+        t.draft(&voice, "fix it");
+        t.press("enter");
+        // The voice is faster than the loop, so nobody has read the question.
+        voice.say(r#"{"is":"words","text":"Fix it."}"#);
+        voice.say(OVER);
+        (t, voice)
+    };
+    let presses: [(&str, fn(&mut Try)); 2] = [
+        ("Enter", |t| drop(t.press("enter"))),
+        ("a tap", |t| {
+            let did = t.prompt.tap(&Tap(Hit::Start.tap()), &t.home, &t.cx);
+            t.note(did);
+        }),
+    ];
+    for (what, press) in presses {
+        let (mut t, _voice) = spoken();
+        press(&mut t);
+        assert_eq!(
+            (t.text(), t.sent.len()),
+            ("/model sonet Fix it.", 0),
+            "{what}"
+        );
+        assert_eq!(t.line(), SONET, "{what}");
+        press(&mut t);
+        assert_eq!(t.prompts(), ["/model sonet Fix it."], "{what}");
+    }
+    // Any other key does its own work.
+    let (mut t, _voice) = spoken();
+    t.press("X");
+    assert_eq!(t.text(), "/model sonet Fix it.X");
+    // So it does behind words that nobody saw before that Enter.
+    let (mut t, voice) = listening("/model sonet ");
+    t.press("enter");
+    t.words(&voice, "Fix it.");
+    t.hear(&voice, OVER);
+    t.press("X");
+    assert_eq!(t.text(), "/model sonet Fix it.X");
+
+    // When the loop was faster, the question has to be on screen for a moment first.
+    for (after, counts) in [(10, false), (150, false), (350, false), (450, true)] {
+        let voice = Voice::pretend();
+        let mut screen = screen(&voice);
+        for (at, letter) in "/model sonet ".chars().enumerate() {
+            let key = Key::plain(Code::Char(letter));
+            screen.input(Input::Key(key), 1_000 + 10 * at as u64);
+        }
+        screen.input(Input::Key(Key::plain(Code::F2)), 2_000);
+        voice.say(LISTENS);
+        screen.learned(2_100);
+        screen.frame();
+        screen.input(Input::Key(Key::plain(Code::Enter)), 3_000);
+        voice.say(r#"{"is":"words","text":"Fix it."}"#);
+        voice.say(OVER);
+        screen.learned(5_000);
+        screen.frame();
+        screen.input(Input::Key(Key::plain(Code::Enter)), 5_000 + after);
+        let expected: &[&str] = if counts {
+            &["/model sonet Fix it."]
+        } else {
+            &[]
+        };
+        assert_eq!(started(&mut screen), expected, "{after} ms");
+    }
+}
+
+// [prompt.voice] [prompt.names]
+#[test]
+fn words_typed_ahead_stand_in_the_question_that_the_spoken_ones_left() {
+    for seen in ["fix it", ""] {
+        let (mut t, voice) = listening("/model sonet ");
+        if !seen.is_empty() {
+            t.draft(&voice, seen);
+        }
+        t.press("enter and space test space it");
+        t.words(&voice, "Fix it.");
+        t.hear(&voice, OVER);
+        let whole = "/model sonet Fix it.\nand test it";
+        assert_eq!((t.text(), t.sent.len()), (whole, 0), "“{seen}”");
+        assert_eq!(t.line(), SONET);
+        // The question was about all that stands here.
+        t.press("enter");
+        assert_eq!(t.prompts(), [whole]);
+    }
+
+    // Without that question, nobody has answered it.
+    let (mut t, voice) = (drawing(), Voice::pretend());
+    t.prompt.voice = Dictation::new(voice.clone(), true);
+    t.press("esc ctrl+a ctrl+a");
+    t.paste("/model sonet ");
+    t.press("enter");
+    assert_eq!(t.line(), SONET);
+    t.press("@neon space f2");
+    voice.say(LISTENS);
+    t.press("enter x");
+    t.words(&voice, "Fix it.");
+    t.hear(&voice, OVER);
+    assert_eq!(t.text(), "/model sonet Fix it.\nx");
+    assert!(t.line().contains("back at 6pm"), "{}", t.line());
+    assert!(t.prompt.untaken(&t.home).is_some());
+
+    // A name in those words isn't answered, and neither is one that came after a start.
+    let (mut t, voice) = listening("Fix it.");
+    t.press("enter");
+    t.paste("/model sonet and test it");
+    t.words(&voice, "");
+    t.hear(&voice, OVER);
+    assert_eq!(t.prompts(), ["Fix it."]);
+    assert!(!t.prompt.unread);
+    t.reply(HomeReply::Started { id: "s1".into() });
+    t.press("enter");
+    assert_eq!(t.prompts().len(), 1);
+    assert_eq!(t.line(), SONET);
+}
+
+// [prompt.voice] [prompt.names]
+#[test]
+fn the_row_of_the_voice_says_what_enter_does_with_a_name() {
+    for (typed, spoken, does, left) in [
+        ("/model ", "sonnet fix it", "choose", "fix it"),
+        ("/effort ", "high fix it", "choose", "fix it"),
+        ("/model ", "openrouter fix it", "search", "fix it"),
+        ("/model ", "sonet fix it", "finish", "/model sonet fix it"),
+        ("/effort ", "fix it", "finish", "/effort fix it"),
+    ] {
+        let (mut t, voice) = listening(typed);
+        t.draft(&voice, spoken);
+        let foot = t.foot();
+        assert!(foot.ends_with(&format!("Enter {does}")), "{spoken}: {foot}");
+        t.press("enter");
+        t.words(&voice, spoken);
+        t.hear(&voice, OVER);
+        assert_eq!((t.text(), t.sent.len()), (left, 0), "{typed}{spoken}");
+        let search = matches!(t.prompt.under, Under::OpenRouter(..));
+        assert_eq!(search, does == "search", "{typed}{spoken}");
+    }
 }
 
 #[test]

@@ -108,7 +108,7 @@ def names(home):
 
 @journey("prompt.names", limit=100)
 def commands(home):
-    """A command does what its key does, and any other word after a slash goes to the client."""
+    """A command does what its key does, and any other word after a slash goes to the client. A draft behind a model that nobody has waits."""
     home.login("claude")
     home.begin()
     me = home.screen()
@@ -124,6 +124,21 @@ def commands(home):
     new = home.client("/review")
     home.check(new["first"] == "/review the last change", f"the client got “{new['first']}”")
     home.check(choice(new["args"])[1] == "low", f"it runs {choice(new['args'])}")
+    me.type("Fix the upload")
+    me.key("home")
+    me.type("/model sonet ")
+    me.key("enter")
+    me.sees("❯ /model sonet Fix the upload", "/model doesn't know sonet.")
+    me.picture("no-such-model")
+    me.key("left", "backspace", "backspace")
+    me.type("net")
+    me.key("enter")  # It only takes the name.
+    me.sees("❯ Fix the upload", "· Sonnet")
+    me.key("enter")
+    me.sees("Started Sonnet")
+    new = home.client("Fix the upload")
+    home.check(new["first"] == "Fix the upload", f"the client got “{new['first']}”")
+    home.check("sonnet" in str(choice(new["args"])[0]), f"it runs {choice(new['args'])}")
 
 
 @journey("prompt.models", limit=100)

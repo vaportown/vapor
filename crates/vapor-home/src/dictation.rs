@@ -562,10 +562,10 @@ fn correct(field: &mut Field, mut draft: Draft, words: &str) -> (Draft, bool) {
     let text = format!("{before}{}", new.text());
     // The words from before can be the same and still bring back where they came from.
     if new.text() != old || draft.said && words.is_empty() {
-        // The cursor goes behind words that take the place of what is selected, and otherwise it
-        // stays where the person goes on.
-        let selected = !draft.said && field.selected() == Some(old) && field.sides().0 == before;
-        let fits = if selected {
+        // The cursor goes behind words that come where it stands or that take the place of what
+        // is selected. Otherwise it stays where the person goes on.
+        let selected = field.selected().unwrap_or_default();
+        let fits = if !draft.said && selected == old && field.sides().0 == before {
             field.insert(new.text())
         } else {
             field.mend(draft.from..draft.text.len(), new)

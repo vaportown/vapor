@@ -7,7 +7,7 @@
 //! Only a known name or command counts. Anything else stays in the prompt, so a client gets its
 //! own `/review`.
 
-use crate::cursor::Field;
+use crate::cursor::{Cut, Field};
 use crate::files::Found;
 use crate::picker::{has_connections, models, recent, restricted};
 use serde::{Deserialize, Serialize};
@@ -347,9 +347,31 @@ pub(crate) fn asked(field: &Field) -> Option<(Range<usize>, String)> {
         apart.then_some((command, after.trim_start()))
     })?;
     let name = after.split(char::is_whitespace).next()?;
+    if name.is_empty() || field.folded(start) {
+        return None;
+    }
     let end = text.len() - after.len() + name.len();
-    let seen = !name.is_empty() && !field.folded(start);
-    seen.then(|| (start..end, format!("{command}{name}")))
+    // Quotes and a comma belong to the sentence. Nobody can see a name in a folded paste.
+    let name = name.trim_matches(|c: char| c.is_ascii_punctuation());
+    let name = if field.folded(end - 1) { "" } else { name };
+    Some((start..end, format!("{command}{name}")))
+}
+
+/// What the name in [`asked`] stands for, if anybody has it.
+pub(crate) fn taken(command: &str, home: &Home) -> Option<Word> {
+    let letters = letters(command);
+    matches(command, home)
+        .into_iter()
+        .find(|word| word.is(letters))
+}
+
+/// Takes a name out of the text. The cursor stays at its letter.
+pub(crate) fn leave_out(field: &mut Field, mut name: Range<usize>) {
+    // The space that set it apart goes too, unless a folded paste holds it.
+    if field.text()[name.end..].starts_with(' ') && !field.folded(name.end) {
+        name.end += 1;
+    }
+    field.mend(name, Cut::default());
 }
 
 /// Takes the names off the start and the end of text that came in one piece. A name in the
@@ -540,6 +562,13 @@ mod tests {
             ),
             (" /effort \thigh", Some(("/effort \thigh", "/effort high"))),
             ("/model\nopus", Some(("/model\nopus", "/model opus"))),
+            ("/model opus, go", Some(("/model opus,", "/model opus"))),
+            ("/model \"opus\"", Some(("/model \"opus\"", "/model opus"))),
+            (
+                "/model gpt-6.3!",
+                Some(("/model gpt-6.3!", "/model gpt-6.3")),
+            ),
+            ("/model - go", Some(("/model -", "/model "))),
             ("/model", None),
             ("/model ", None),
             ("/models are here", None),
