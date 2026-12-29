@@ -576,6 +576,8 @@ impl Prompt {
         let mut pick = self.pick.clone();
         if let Some(name) = self.lit(home) {
             pick.take(&name, home);
+            // The Enter that takes the name also leaves a picked folder, see `leave_picked`.
+            while self.field.session().is_some() && pick.undo_project(home) {}
         }
         pick
     }

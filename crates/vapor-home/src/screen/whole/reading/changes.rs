@@ -315,6 +315,47 @@ fn a_highlight_outlives_the_age_beside_it() {
     assert!(wrong.is_empty(), "the highlight went away in: {wrong:#?}");
 }
 
+// [screen.select]
+/// A drag over several rows takes their ages, too, and one of them goes up on the way.
+#[test]
+fn a_drag_over_rows_outlives_their_ages() {
+    let mut tried = 0;
+    for (cols, high) in [(80, 48), (156, 82), (315, 87)] {
+        let start = || {
+            let mut screen = opened(sample::busy(), true, cols, high);
+            pass(&mut screen, 9_000);
+            screen
+        };
+        let minutes = |spot: &crate::layout::Spot| {
+            let What::Words(text, _) = &spot.what else {
+                return false;
+            };
+            let age = text.as_str().trim().strip_suffix('m');
+            age.is_some_and(|age| age.parse::<u32>().is_ok())
+        };
+        // The drag starts inside the title, so the row is selected in part.
+        let aged = |row: &Row| {
+            let title = row.spots.iter().find(|spot| spot.width > 8)?;
+            let has = row.spots.iter().any(minutes);
+            has.then_some((title.x + 3, row.y))
+        };
+        let rows: Vec<Cell> = start().frame().rows.iter().filter_map(aged).collect();
+        for from in rows {
+            let end = (from.0 + 6, from.1 + 1);
+            let screen = &mut start();
+            down(screen, from, 10_000);
+            drag(screen, end, 10_300);
+            assert!(screen.selection.reads(), "{cols}: {from:?}");
+            let old = text(screen);
+            a_minute(screen, 10_500);
+            assert_ne!(text(screen), old);
+            assert!(screen.selection.reads(), "{cols}: {from:?}");
+            tried += 1;
+        }
+    }
+    assert!(tried > 6, "{tried}");
+}
+
 #[test]
 fn ctrl_c_after_a_minute_does_not_clear_the_draft() {
     for cols in [80, 164, 240] {
@@ -804,6 +845,116 @@ fn a_key_that_was_on_its_way_is_still_about_the_highlight() {
     assert_eq!(screen.reading_session(), Some("s0"));
     key(screen, Code::Esc, false, 12_000);
     assert_eq!(screen.reading_session(), None);
+}
+
+/// Where at least nine blank cells stand between the words of a row.
+fn gaps(screen: &mut Screen) -> Vec<Cell> {
+    let rows = &screen.frame().rows;
+    let two = |row: &Row| {
+        let gap = |two: &[crate::layout::Spot]| {
+            let end = two[0].x + two[0].width;
+            (two[1].x >= end + 9).then_some((end + 2, row.y))
+        };
+        row.spots.windows(2).filter_map(gap).collect::<Vec<_>>()
+    };
+    rows.iter().flat_map(two).collect()
+}
+
+// [screen.select]
+/// The highlight before it goes away while the button is down for one that takes no letters.
+#[test]
+fn a_drag_back_to_its_start_copies_no_older_words() {
+    let screen = &mut pinned(false, 80);
+    hears(screen, "s0", 1_000, said("One old line\n\nAnd more"), 1_000);
+    screen.settle(9_000);
+    let older = cells(screen, Region::Main, "old line");
+    select(screen, older, 10_000);
+    assert_eq!(copied(screen), ["old line"]);
+    let (from, _) = cells(screen, Region::Main, "more");
+    down(screen, from, 12_000);
+    hears(
+        screen,
+        "s0",
+        1_001,
+        said("One new line\n\nAnd more"),
+        12_100,
+    );
+    pass(screen, 18_000);
+    let shown = text(screen);
+    assert!(shown.contains("new line"), "{shown}");
+    let (from, to) = cells(screen, Region::Main, "more");
+    drag(screen, to, 18_100);
+    drag(screen, from, 18_200);
+    up(screen, from, 18_300);
+    assert_eq!(copied(screen), [""; 0]);
+}
+
+/// Every session goes away, and so do their rows.
+fn all_go(screen: &mut Screen, ms: u64) {
+    let change = HomeChange {
+        version: screen.home.version + 1,
+        needs: Some(Vec::new()),
+        gone: screen.home.sessions.iter().map(|s| s.id.clone()).collect(),
+        ..HomeChange::default()
+    };
+    screen.daemon(FromDaemon::Event(HomeEvent::Change(Box::new(change))), ms);
+}
+
+// [screen.select]
+/// Only blank cells are selected, and their row goes away while the button is down.
+#[test]
+fn blank_cells_that_go_away_leave_the_clipboard_alone() {
+    let start = || {
+        let mut screen = opened(sample::busy(), true, 164, 48);
+        pass(&mut screen, 9_000);
+        screen
+    };
+    let mut gone = 0;
+    for from in gaps(&mut start()) {
+        let screen = &mut start();
+        let to = (from.0 + 5, from.1);
+        down(screen, from, 10_000);
+        drag(screen, to, 10_300);
+        let read = screen.selection.reads();
+        all_go(screen, 10_500);
+        pass(screen, 16_000);
+        gone += usize::from(read && !screen.selection.reads());
+        up(screen, to, 17_000);
+        assert_eq!(copied(screen), [""; 0], "{from:?}");
+    }
+    assert!(gone > 3, "{gone}");
+}
+
+// [screen.fast]
+/// The pointer rests below a list, so its next rows come by themselves. Then the age that the
+/// highlight begins on changes. The highlight goes away, and nothing is left to do until the
+/// button goes up.
+#[test]
+fn the_screen_rests_while_the_button_stays_down() {
+    let start = || {
+        let mut screen = opened(sample::busy(), true, 80, 48);
+        key(&mut screen, Code::Char('f'), true, 1_000);
+        screen.resize(80, 18);
+        pass(&mut screen, 9_000);
+        screen
+    };
+    let mut gone = 0;
+    for from in on_words(&mut start()).into_iter().filter(|(x, _)| *x > 60) {
+        let screen = &mut start();
+        down(screen, from, 10_000);
+        drag(screen, (from.0, 17), 10_300);
+        let mut wakes = 0;
+        while let Some(due) = screen.selection.wake_at() {
+            if wakes == 1 {
+                screen.clock(sample::NOW + 200_000, 3_600);
+            }
+            pass(screen, due);
+            wakes += 1;
+            assert!(wakes < 100, "{from:?}: {:?}", screen.selection.wake_at());
+        }
+        gone += usize::from(wakes > 1 && !screen.selection.reads());
+    }
+    assert!(gone > 1, "{gone}");
 }
 
 // [screen.select]

@@ -548,6 +548,7 @@ impl Screen {
         }
         // What was copied before is another matter.
         self.selection.taken = None;
+        self.selection.lost = None;
         let waiting = self.selection.waiting.as_mut();
         self.selection.reading = waiting.and_then(|waiting| waiting.reading.take());
         self.stale = true;
@@ -592,7 +593,7 @@ impl Screen {
             self.stale = true;
             self.selection.taken = None;
             // While somebody holds the button for long, new rows can push the words away.
-            let lost = || Some(self.selection.lost.as_ref()?.1.clone());
+            let lost = || Some(self.selection.lost.as_ref()?.1.clone()).filter(|t| !t.is_empty());
             match self.selection.read().or_else(lost) {
                 None => self.stop_reading(),
                 Some(text) if saw => self.copied(cursor::Cut::quote(text)),
@@ -806,9 +807,8 @@ impl Screen {
 
     /// The pointer rests beyond the text, and it is time for the next rows.
     pub(super) fn pull(&mut self) {
-        if let Some(press) = self.selection.press
-            && let Some((cell, due)) = press.pull
-            && self.ms >= due
+        if let Some(press) = &mut self.selection.press
+            && let Some((cell, _)) = press.pull.take_if(|(_, due)| self.ms >= *due)
         {
             self.catch_up();
             self.keep_still();
