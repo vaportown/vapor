@@ -42,11 +42,9 @@ fn fields() -> Vec<(&'static str, Screen)> {
 
     let mut home = sample::busy();
     home.needs.clear();
-    add(
-        "the search",
-        opened(home, true, 80, 40),
-        &[Input::Key(find)],
-    );
+    let find = [Input::Key(find)];
+    add("the search", opened(home.clone(), true, 80, 40), &find);
+    add("the search above tiles", opened(home, true, 164, 48), &find);
 
     let mut home = sample::quiet();
     let questions = sample::busy().needs.into_iter();
@@ -113,6 +111,10 @@ fn rows(screen: &mut Screen) -> Vec<(Row, Vec<char>)> {
     let rows = rows.filter(written);
     let rows = rows.map(|row| {
         let cells = shown.lines().nth(row.y.into()).unwrap_or_default().chars();
+        // Other columns can have the same words.
+        let own = row.margins.from..row.margins.end();
+        let cells = (0..).zip(cells);
+        let cells = cells.map(|(x, letter)| if own.contains(&x) { letter } else { ' ' });
         (row.clone(), cells.collect())
     });
     rows.collect()
@@ -239,7 +241,7 @@ fn every_field_selects_copies_cuts_and_puts_back_in_the_same_way() {
             _ => ("Ctrl+C copy", "Ctrl+X cut"),
         };
         // What was copied stands there until the next key.
-        key(screen, Code::Left, false, 13_600);
+        key(screen, Code::End, false, 13_600);
         select(screen, "the", 14_000);
         tap_key(screen, copy, 15_000);
         assert_eq!(copied(screen), ["the"], "{name}");
@@ -275,6 +277,13 @@ fn every_field_selects_copies_cuts_and_puts_back_in_the_same_way() {
         key(screen, Code::Char('z'), true, 19_200);
         says(screen, TEXT);
         assert_eq!(copied(screen), NONE, "{name}");
+
+        // Home and End, or Cmd with an arrow, go to the ends of the line.
+        for (ms, code, letter) in [(20_000, Code::Home, 'a'), (21_000, Code::End, 'z')] {
+            key(screen, code, false, ms);
+            screen.input(pressed(letter), ms + 100);
+        }
+        says(screen, &format!("a{TEXT}z"));
     }
 }
 
@@ -654,34 +663,111 @@ fn command_keys_on_a_list_leave_the_draft_alone() {
     }
 }
 
-// [screen.select] [queue.changed]
+/// This session runs somewhere else, or nowhere any more.
+fn move_session(screen: &mut Screen, id: &str, place: Place, ms: u64) {
+    let mut session = screen.home.session(id).unwrap().clone();
+    session.place = place;
+    let change = HomeChange {
+        version: screen.home.version + 1,
+        sessions: vec![session],
+        ..HomeChange::default()
+    };
+    screen.daemon(FromDaemon::Event(HomeEvent::Change(Box::new(change))), ms);
+}
+
+// [screen.select] [screen.tap] [queue.changed] [sessions.open]
 #[test]
-fn no_key_reaches_the_draft_that_the_reader_of_a_request_hides() {
-    let home = sample::busy();
-    let asks = |need: &&Need| need.session.as_deref() == Some("s2");
-    let version = queue::version(home.needs.iter().find(asks).unwrap());
-    let mut screen = opened(home, true, 60, 22);
-    let screen = &mut screen;
-    screen.frame();
-    screen.read_session("s2".into());
-    screen.input(Input::Paste("Keep this draft".into()), 1_000);
-    press(screen, Code::Esc, 2_000);
-    screen.read_from("s2".into(), Some(version));
-    let before = text(screen);
-    assert!(!before.contains("Keep this draft"), "{before}");
-    let ctrl = |letter| (Code::Char(letter), true);
-    let command = [Code::All, Code::Copy, Code::Cut, Code::Undo, Code::Erase];
-    let keys = "aaxkuwyz".chars().map(ctrl);
-    let keys = keys.chain(command.map(|code| (code, false)));
-    for (ms, (code, held)) in (3..).map(|n| n * 1_000).zip(keys) {
-        key(screen, code, held, ms);
-        assert_eq!(copied(screen), NONE, "{code:?}");
-        assert_eq!(text(screen), before, "{code:?}");
+fn nothing_reaches_the_draft_that_a_reader_hides() {
+    const DRAFT: &str = "Keep this draft";
+    for (ended, cols) in [(false, 60), (false, 120), (true, 60), (true, 120)] {
+        let id = if ended { "s0" } else { "s2" };
+        let mut screen = if ended {
+            replies::pinned(true, cols)
+        } else {
+            opened(sample::busy(), true, cols, 23)
+        };
+        let screen = &mut screen;
+        screen.frame();
+        screen.read_session(id.into());
+        screen.input(Input::Paste(DRAFT.into()), 1_000);
+        // The cursor stands in front, so a stray click beside the text would move it.
+        let back = Key {
+            shift: true,
+            ..Key::plain(Code::Home)
+        };
+        screen.input(Input::Key(back), 1_100);
+        let field = screen.replies.field().unwrap();
+        assert_eq!((field.selected(), field.at()), (Some(DRAFT), 0));
+        let place = screen.home.session(id).unwrap().place.clone();
+        if ended {
+            // The session ends while its reply is open.
+            move_session(screen, id, Place::Nowhere, 2_000);
+        } else {
+            let asks = |need: &&Need| need.session.as_deref() == Some(id);
+            let version = queue::version(screen.home.needs.iter().find(asks).unwrap());
+            screen.read_from(id.into(), Some(version));
+        }
+        let before = text(screen);
+        for hidden in [DRAFT, "selected"] {
+            assert!(!before.contains(hidden), "{ended} {cols}\n{before}");
+        }
+
+        // Ctrl+A archives a session that has ended.
+        let held = if ended { "xkuwyz" } else { "aaxkuwyz" };
+        let held = held.chars().map(|letter| (Code::Char(letter), true));
+        let plain = [
+            Code::All,
+            Code::Copy,
+            Code::Cut,
+            Code::Undo,
+            Code::Erase,
+            Code::Backspace,
+            Code::Char('x'),
+        ];
+        let keys = held.chain(plain.map(|code| (code, false)));
+        let mut acts: Vec<Vec<Input>> = keys
+            .map(|(code, ctrl)| {
+                let key = Key {
+                    ctrl,
+                    ..Key::plain(code)
+                };
+                vec![Input::Key(key)]
+            })
+            .collect();
+        acts.push(vec![Input::Paste("more ".into())]);
+        // A click and a drag wherever nothing stands that a tap opens.
+        let across = screen.columns.conversation();
+        for col in [across.from, across.end() - 1] {
+            for row in 0..screen.rows {
+                if targets::hit(screen.frame(), col, row).is_none() {
+                    let to = (across.from + across.end()) / 2;
+                    acts.push(vec![Input::Press { col, row }, Input::Release { col, row }]);
+                    acts.push(vec![
+                        Input::Press { col, row },
+                        Input::Drag { col: to, row },
+                        Input::Release { col: to, row },
+                    ]);
+                }
+            }
+        }
+        let mut ms = 3_000;
+        for act in acts {
+            ms += 1_000;
+            for input in &act {
+                screen.input(input.clone(), ms);
+            }
+            assert_eq!(copied(screen), NONE, "{ended} {cols} {act:?}");
+            assert_eq!(text(screen), before, "{ended} {cols} {act:?}");
+        }
+
+        if ended {
+            move_session(screen, id, place, ms + 1_000);
+        }
+        press(screen, Code::Esc, ms + 2_000);
+        screen.read_session(id.into());
+        let field = screen.replies.field().unwrap();
+        assert_eq!((field.text(), field.at()), (DRAFT, 0), "{ended} {cols}");
     }
-    press(screen, Code::Esc, 30_000);
-    screen.read_session("s2".into());
-    let draft = text(screen);
-    assert!(draft.contains("Keep this draft"), "{draft}");
 }
 
 // [screen.select] [prompt.choice]

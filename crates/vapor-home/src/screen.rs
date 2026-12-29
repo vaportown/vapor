@@ -2250,7 +2250,12 @@ impl Screen {
             self.set_fold(which, !self.folded(which));
             return;
         }
+        // Once a search has words, Home and End go to the ends of those.
+        let field = self.parts[which as usize].field();
+        let edits = field.is_some_and(|field| !field.is_empty())
+            && matches!(key.code, Code::Home | Code::End);
         if plain
+            && !edits
             && self.in_grid(which)
             && !self.folded(which)
             && !self.mission_detail()
