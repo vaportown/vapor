@@ -571,8 +571,8 @@ fn a_drag_from_empty_space_reaches_the_word_under_the_pointer() {
             screen.resize(screen.cols - 7 * (n % 2), 40);
             screen.frame();
             screen.shown(ms - 1_000);
-            let last = rows(screen).last().unwrap().0.y;
-            let empty = (6 + 5 * (n % 4), last + 1 + n / 4);
+            let last = rows(screen).pop().unwrap().0;
+            let empty = (last.start + 5 * (n % 4), last.y + 1 + n / 4);
             down(screen, empty, ms);
             // Something else can stand there, and a search has one row.
             let typing = screen.frame().rows.iter().any(|row| row.cursor.is_some());
