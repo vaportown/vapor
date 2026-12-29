@@ -659,7 +659,7 @@ fn no_key_reaches_the_draft_that_the_reader_of_a_request_hides() {
 // [screen.select] [prompt.choice]
 #[test]
 fn a_selection_leaves_what_enter_starts_and_where_in_view() {
-    for cols in [40, 48, 60, 80, 120] {
+    for cols in [36, 40, 48, 60, 80, 92, 96, 120] {
         for rows in [8, 24, 40] {
             let mut screen = opened(sample::quiet(), true, cols, rows);
             let screen = &mut screen;
@@ -668,7 +668,7 @@ fn a_selection_leaves_what_enter_starts_and_where_in_view() {
             key(screen, Code::All, false, 11_000);
             let after = text(screen);
             // The smallest panes show the folder again when the selection ends.
-            let room = |word| word != "/src" || cols > 48;
+            let room = |word| word != "/src" || cols >= 48;
             for word in ["Opus", "/src", "start"] {
                 assert!(
                     after.contains(word) || !before.contains(word) || !room(word),

@@ -391,15 +391,16 @@ impl Screen {
         let field = self.parts[self.focus as usize].field()?;
         let says = Token::new(Tone::Text, self.selection.says(field)?);
         let (says, keys) = if let Some(text) = field.selected() {
-            // Both stay where a finger is the only way to them.
+            // Both stay where a finger is the only way to them. The names of their keys go
+            // before the folder does.
             let keys = vec![
                 Token::new(Tone::Dim, "Ctrl+C copy")
                     .or(20, "⌃C copy")
-                    .or(70, "copy")
+                    .or(55, "copy")
                     .tap(COPY),
                 Token::new(Tone::Dim, "Ctrl+X cut")
                     .or(20, "⌃X cut")
-                    .or(70, "cut")
+                    .or(55, "cut")
                     .tap(CUT),
                 Token::new(Tone::Dim, "Esc deselect").or(10, "").tap(DROP),
             ];

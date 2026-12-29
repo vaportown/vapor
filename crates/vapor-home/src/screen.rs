@@ -1283,7 +1283,7 @@ impl Screen {
         }) = selected.filter(|_| !paid)
         {
             // Enter goes on with all of the text. What it does stays in the row as long as it
-            // fits, and so does the folder, which a low pane has nowhere else.
+            // fits, and so does the folder, which a low or a narrow pane has nowhere else.
             let opens_folders = |token: &Token| token.does().is_some_and(prompt::opens_folders);
             let folder = left.into_iter().find(opens_folders);
             left = says;
