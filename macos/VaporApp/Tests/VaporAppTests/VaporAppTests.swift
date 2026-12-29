@@ -1273,16 +1273,16 @@ final class VaporAppTests: XCTestCase {
                 }
             )
             defer { session.stop(waitForExit: true) }
-            // Keep the same deadline for both child startup and the round trip.
-            let deadline = Date().addingTimeInterval(5)
-            guard XCTWaiter.wait(for: [ready], timeout: 5) == .completed else {
+            // The first Python on a busy Mac can need more than five seconds to start.
+            // That says nothing about the round trip, which keeps a limit of its own.
+            guard XCTWaiter.wait(for: [ready], timeout: 30) == .completed else {
                 return XCTFail("The child did not reach the input prompt.")
             }
             session.reduceMotion(false)
             session.reduceMotion(false)
             session.reduceMotion(true)
             session.write(Data("draft\n".utf8))
-            wait(for: [done], timeout: max(0, deadline.timeIntervalSinceNow))
+            wait(for: [done], timeout: 5)
             session.reduceMotion(false)
         }
     }
