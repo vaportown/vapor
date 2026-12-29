@@ -98,20 +98,18 @@ impl IdleInhibitor {
 /// Starts `command` so that it goes on without this program, and gives it the time to ask.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn detach(command: &std::process::Command) {
-    use std::process::{Command, Stdio};
     // The shell ends at once, so nobody has to wait for the command. launchd ends what is in the
     // group of a daemon that ended.
-    let mut shell = Command::new("/bin/sh");
+    let mut shell = std::process::Command::new("/bin/sh");
     shell
         .args(["-c", "\"$@\" &", "sh"])
         .arg(command.get_program())
         .args(command.get_args());
-    let started = crate::process::own_group(&mut shell)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    if started.is_ok() {
+    let shell = crate::process::own_group(&mut shell);
+    // The next daemon matters more than this.
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let late = || std::time::Instant::now() >= until;
+    if crate::command_output::status(shell, late).is_ok() {
         std::thread::sleep(MOMENT);
     }
 }
@@ -304,6 +302,7 @@ mod platform {
     use std::io;
     use std::process::{Child, Command, Stdio};
 
+    const PROGRAM: &str = "/usr/bin/caffeinate";
     const DISPLAY: &str = "-di";
 
     // Only -s is limited to AC power. -w ties either request to the daemon's lifetime.
@@ -315,7 +314,7 @@ mod platform {
     }
 
     fn command(flag: &str, pid: u32) -> Command {
-        let mut command = Command::new("/usr/bin/caffeinate");
+        let mut command = Command::new(PROGRAM);
         command.args([flag, "-w", &pid.to_string()]);
         command
     }
@@ -323,31 +322,24 @@ mod platform {
     /// The requests of [`command`] that the process `pid` holds, each by its helper's process and
     /// its flag. Someone who starts the daemon with `caffeinate` has a request of their own in
     /// it, which is not among them.
-    fn requests_of(pid: u32) -> Vec<(u32, String)> {
-        if !crate::process::has_children(pid) {
-            return Vec::new();
-        }
-        let request = format!("/usr/bin/caffeinate -[a-z]+ -w {pid}");
-        let listed = Command::new("/usr/bin/pgrep")
-            .args(["-P", &pid.to_string(), "-l", "-f", "-x", &request])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output();
-        let listed = listed.map(|found| found.stdout).unwrap_or_default();
-        let helper = |line: &str| {
-            let mut words = line.split(' ');
-            Some((words.next()?.parse().ok()?, words.nth(1)?.to_owned()))
+    fn requests_of(pid: u32) -> Vec<(i32, String)> {
+        let own = pid.to_string();
+        let request = |helper| match &crate::process::arguments(helper)[..] {
+            [program, flag, wait, of] if program == PROGRAM && wait == "-w" && *of == own => {
+                Some((helper, flag.clone()))
+            }
+            _ => None,
         };
-        let lines = String::from_utf8_lossy(&listed);
-        lines.lines().filter_map(helper).collect()
+        let helpers = crate::process::children(pid).into_iter();
+        helpers.filter_map(request).collect()
     }
 
     pub fn end_requests_of(pid: u32) {
         for (helper, _) in requests_of(pid) {
             // SAFETY: both calls take plain numbers. A child that nobody waited for keeps its own.
             unsafe {
-                libc::kill(helper.cast_signed(), libc::SIGKILL);
-                libc::waitpid(helper.cast_signed(), std::ptr::null_mut(), 0);
+                libc::kill(helper, libc::SIGKILL);
+                libc::waitpid(helper, std::ptr::null_mut(), 0);
             }
         }
     }
@@ -356,7 +348,7 @@ mod platform {
     pub fn bridge(pid: u32, seconds: u32) {
         let requests = requests_of(pid);
         if !requests.is_empty() {
-            let mut again = Command::new("/usr/bin/caffeinate");
+            let mut again = Command::new(PROGRAM);
             again
                 .args(requests.iter().map(|(_, flag)| flag))
                 .args(["-t", &seconds.to_string()]);
@@ -507,7 +499,7 @@ mod platform {
             let left = |group: &[&str]| {
                 let same = "/usr/bin/caffeinate (-di -s|-s -di) -t 20";
                 let found = Command::new("/usr/bin/pgrep")
-                    .args(["-P", "1", "-f", "-x"])
+                    .args(["-q", "-P", "1", "-f", "-x"])
                     .args(group)
                     .arg(same)
                     .status();

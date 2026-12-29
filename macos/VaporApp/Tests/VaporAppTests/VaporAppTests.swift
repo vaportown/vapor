@@ -821,7 +821,7 @@ final class VaporAppTests: XCTestCase {
         let owner = VaporPopoverController(daemonClient: DaemonClient(
             endpoint: .tcp(host: "127.0.0.1", port: server.port), tokenProvider: { "test-local-token" }))
         func show(_ mode: WakeMode) {
-            owner.wake = WakeState(support: "display", mode: mode)
+            owner.wake = WakeState(mode: mode, support: "display")
         }
         func warned() -> Bool { owner.buildContextMenu().item(withTitle: say) != nil }
 
