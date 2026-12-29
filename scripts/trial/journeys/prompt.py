@@ -49,7 +49,7 @@ def select(home):
     me.sees("Describe the work")
     me.paste("Fix the upload\nThen run every test")
     me.select("the upload")
-    me.sees("10 letters selected", "Ctrl+C copy")
+    me.sees("10 letters selected", "C copy")  # The column is narrow, so the key is ⌃C.
     me.picture("selected")
     me.key("ctrl+c")
     me.copied("the upload")

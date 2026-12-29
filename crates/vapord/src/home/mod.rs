@@ -80,9 +80,10 @@ pub(crate) fn touch(state: &DaemonState) {
 
 /// Reads every part. The feed sets the version.
 pub(crate) fn read(state: &DaemonState) -> Home {
-    let needs = needs::read(state);
+    let mut needs = needs::read(state);
     let (groups, sessions, chapters, closed, recently_closed) = sessions::read(state, &needs);
     let missions = missions::read(state, &sessions, &needs);
+    needs::with_missions(&mut needs, &missions);
     let now = DaemonState::now_secs();
     let (usage, models, choices) = usage::screen(state, now, state.logins_now(now));
     let update = state.home_signal().update.lock().unwrap().clone();

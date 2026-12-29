@@ -439,10 +439,20 @@ mod tests {
         empty.work.clear();
         frames.push(event(Some(&connected), &mut empty).unwrap());
         let mut skipped = empty.clone();
-        skipped.needs.push(need("c"));
+        skipped.needs.push(Need {
+            kind: NeedKind::CheckSession,
+            text: "Review the prompt in the session.".into(),
+            ..need("c")
+        });
         event(Some(&empty), &mut skipped).unwrap();
         let mut latest = skipped.clone();
-        latest.needs.push(need("d"));
+        latest.needs.push(Need {
+            kind: NeedKind::MissionResult,
+            session: None,
+            mission: Some("m".into()),
+            text: "Mission finished".into(),
+            ..need("d")
+        });
         work.owner = vapor_proto::work::Subject::Mission("m".into());
         latest.work.push(work);
         frames.push(event(Some(&skipped), &mut latest).unwrap());

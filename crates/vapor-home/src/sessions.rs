@@ -255,7 +255,7 @@ impl Sessions {
         let request = if needs == 1 { "needs you" } else { "need you" };
         let working_tone = if active { Tone::Flow } else { Tone::Dim };
         for (count, word, mark, tone) in [
-            (needs, request, "?", Tone::Caution),
+            (needs, request, "!", Tone::Caution),
             (done, "done", "✓", Tone::Good),
             (idle, "idle", "○", Tone::Dim),
             (landing, "landing", "↗", Tone::Flow),

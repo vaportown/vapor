@@ -1245,8 +1245,8 @@ fn a_daemon_that_restarts_moves_nothing_and_one_that_stays_away_is_missed() {
     assert_eq!(stage.screen.wake_at(), Some(4_000));
     stage.screen.settle(3_999);
     assert_eq!(stage.text(), before);
-    // It is back.
-    stage.needs(2, Vec::new(), 3_999);
+    // The new connection starts with a snapshot.
+    stage.event(HomeEvent::All(Box::new(home())), 3_999);
     assert_eq!(stage.screen.wake_at(), None);
     // The next time it stays away. Nothing moves while the person types.
     stage.screen.daemon(away(lost, false), 5_000);
@@ -1257,7 +1257,7 @@ fn a_daemon_that_restarts_moves_nothing_and_one_that_stays_away_is_missed() {
     stage.screen.settle(8_300);
     assert_eq!(stage.screen.wake_at(), None);
     assert!(stage.text().concat().contains(lost));
-    stage.needs(3, Vec::new(), 9_000);
+    stage.event(HomeEvent::All(Box::new(home())), 9_000);
     assert_eq!(stage.text(), before);
 }
 
