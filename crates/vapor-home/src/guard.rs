@@ -180,6 +180,10 @@ impl Host for Tty {
         result
     }
 
+    fn copy_to_window(&mut self, text: &str) -> io::Result<bool> {
+        self.shared.terminal.copy_to_desktop(text)
+    }
+
     fn edit(&mut self, text: &str) -> Result<String, String> {
         self.pause();
         // The terminal can send signals from leave until raw mode is back.

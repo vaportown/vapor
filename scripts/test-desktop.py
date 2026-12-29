@@ -3,17 +3,24 @@
 
 """Exercise the Linux host on a private X server, with no service or account."""
 
+from ctypes import CDLL, c_char_p, c_ulong, c_void_p
+import faulthandler
 import os
 from pathlib import Path
 import runpy
+import signal
 import subprocess
 import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
+THIS = [sys.executable, "-I", __file__]
 host = runpy.run_path(str(ROOT / "crates/vapor/src/command/desktop.py"), run_name="desktop")
 GLib = host["GLib"]
+Vte = host["Vte"]
 Desktop = host["Desktop"]
+# More than X11 hands over at once.
+LONG = 150_000 * "€"
 
 
 def journey(command, steps):
@@ -32,7 +39,7 @@ def journey(command, steps):
             if not original:
                 original.append((app.pid, app.terminal))
             assert original[0] == (app.pid, app.terminal), "The resize started a new terminal"
-            last[0] = app.terminal.get_text_format(host["Vte"].Format.TEXT) or ""
+            last[0] = app.terminal.get_text_format(Vte.Format.TEXT) or ""
             expected, step = steps[0][:2]
             if callable(expected):
                 if not expected(app, last[0]):
@@ -63,7 +70,10 @@ def journey(command, steps):
 
     GLib.timeout_add(35, poll)
     timer = GLib.timeout_add_seconds(20, fail)
+    # A window that hangs doesn't get to that timer.
+    faulthandler.dump_traceback_later(40, exit=True)
     status = app.run(["vapor"])
+    faulthandler.cancel_dump_traceback_later()
     if result == ["done"]:
         GLib.source_remove(timer)
     assert not steps and result == ["done"] and status == 0 and not app.failure, (
@@ -85,7 +95,7 @@ def ask_clipboard(found):
 
 
 def copied(words):
-    """Wait until a program that pastes would get exactly these words."""
+    """Wait until the clipboard has exactly these words."""
     found = []
 
     def there(app, _):
@@ -93,6 +103,75 @@ def copied(words):
         return found[-1:] == [words]
 
     return there
+
+
+def pasted(words):
+    """Wait until another program would paste exactly these words."""
+    tries = []
+
+    def there(*_):
+        if tries and tries[0][0].poll() is None:
+            return False
+        if tries:
+            program, output = tries.pop()
+            output.seek(0)
+            if program.returncode == 0 and output.read().decode() == words:
+                return True
+        output = tempfile.TemporaryFile()
+        tries.append((subprocess.Popen([*THIS, "--paste"], stdout=output), output))
+        return False
+
+    return there
+
+
+def paste():
+    """What a program that copied nothing gets from the clipboard."""
+    signal.alarm(5)
+    host["Gtk"].init()
+    found = []
+    while not any(found):
+        # At first it doesn't know yet what the clipboard has.
+        asked = len(found)
+        ask_clipboard(found)
+        while len(found) == asked:
+            GLib.MainContext.default().iteration(True)
+    sys.stdout.buffer.write(found[-1].encode())
+
+
+def slow_manager():
+    """A clipboard manager on X11 that keeps a closing program waiting until its own input ends."""
+    signal.alarm(30)
+    x11 = CDLL("libX11.so.6")
+    pointer, number = c_void_p, c_ulong
+    for name, result, *arguments in (
+        ("XOpenDisplay", pointer, c_char_p),
+        ("XDefaultRootWindow", number, pointer),
+        ("XCreateSimpleWindow", number, pointer, *8 * [number]),
+        ("XInternAtom", number, pointer, c_char_p, number),
+        ("XSetSelectionOwner", number, pointer, *3 * [number]),
+        ("XNextEvent", number, pointer, pointer),
+        ("XSendEvent", number, pointer, *3 * [number], pointer),
+        ("XSync", number, pointer, number),
+    ):
+        getattr(x11, name).restype = result
+        getattr(x11, name).argtypes = arguments
+    display = x11.XOpenDisplay(None)
+    root = x11.XDefaultRootWindow(display)
+    window = x11.XCreateSimpleWindow(display, root, 0, 0, 1, 1, 0, 0, 0)
+    manager = x11.XInternAtom(display, b"CLIPBOARD_MANAGER", 0)
+    x11.XSetSelectionOwner(display, manager, window, 0)
+    x11.XSync(display, 0)
+    print("ready", flush=True)
+    event = (number * 24)()
+    # The kind of an event is the lower half of its first number. 30 is a request.
+    while event[0] & 0xFFFFFFFF != 30:
+        x11.XNextEvent(display, event)
+    print("asked", flush=True)
+    sys.stdin.read()
+    asks, selection, target, _, time = event[5:10]
+    answer = (number * 24)(31, 0, 0, display, asks, selection, target, 0, time)
+    x11.XSendEvent(display, asks, 0, 0, answer)
+    x11.XSync(display, 0)
 
 
 def check_host():
@@ -107,15 +186,18 @@ assert stat.S_ISFIFO(pipe.st_mode) and not os.get_blocking(63)
 assert os.environ["VAPOR_DESKTOP_MOTION_PIPE"] == f"{pipe.st_dev}:{pipe.st_ino}"
 assert os.environ["VAPOR_DESKTOP_REDUCE_MOTION"] in ("0", "1")
 copies = os.fstat(62)
-assert stat.S_ISFIFO(copies.st_mode) and os.get_blocking(62)
+assert stat.S_ISFIFO(copies.st_mode) and not os.get_blocking(62)
 assert os.environ["VAPOR_DESKTOP_COPY_PIPE"] == f"{copies.st_dev}:{copies.st_ino}"
+os.set_blocking(62, True)
 print('ready', flush=True)
 for code, name in [(15, 'review'), (6, 'search'), (113, 'done')]:
     if os.read(0, 1) != bytes([code]):
         raise SystemExit(3)
     if code == 15:
         assert os.read(63, 128).endswith(b"1")
-        os.write(62, b"first\\0" + 100000 * "ö".encode() + b"\\0rest")
+        text = memoryview(b"first\\0" + 150_000 * "€".encode() + b"\\0rest")
+        while text:
+            text = text[os.write(62, text):]
     if code == 6:
         assert os.read(63, 128) == b"0"
     print(name, flush=True)
@@ -134,15 +216,71 @@ os.write(62, b" of it\\0")
         app.terminal.get_settings().set_property("gtk-enable-animations", True)
         app.search.emit("clicked")
 
+    def ctrl_shift_c(app):
+        types = host["Gdk"].ModifierType
+        both = types.CONTROL_MASK | types.SHIFT_MASK
+        assert app.shortcut(None, host["Gdk"].KEY_C, 0, both)
+
+    def select_all(app):
+        app.terminal.select_all()
+        ctrl_shift_c(app)
+
+    found = []
+
+    def selected(app, _):
+        ask_clipboard(found)
+        words = app.terminal.get_text_selected(Vte.Format.TEXT) or ""
+        return "review" in words and found[-1:] == [words]
+
+    def copy_and_close(app):
+        """Only the last whole text counts, and closing the pipe loses none."""
+        app.terminal.unselect_all()
+        copies = host["DesktopCopies"](app.terminal)
+        _, (writer,), _ = copies.prepare()
+        os.write(writer, b"an earlier one\0the last one\0half of")
+        os.close(writer)
+        copies.close()
+
+    manager = subprocess.Popen(
+        [*THIS, "--manager"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
+    )
+    assert manager.stdout.readline() == "ready\n"
+    closing = []
+
+    def quit_slowly(app):
+        """While a clipboard manager takes its time, the window is gone and a new one can open."""
+
+        def look():
+            if app.copies.reader is not None:
+                return True
+            owned = app.get_dbus_connection().call_sync(
+                "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+                "NameHasOwner", GLib.Variant("(s)", (app.get_application_id(),)),
+                None, 0, 1000, None,
+            )
+            closing.append((app.window.get_visible(), *owned.unpack()))
+            manager.stdin.close()
+            return False
+
+        GLib.timeout_add(35, look)
+        app.send(b"q")
+
     journey(
         [sys.executable, "-I", "-c", child],
         [
             ("ready", reduce),
             ("review", lambda app: None),
-            (copied(100000 * "ö"), restore_motion),
-            ("search", lambda app: app.send(b"q")),
+            (copied(LONG), lambda app: None),
+            (pasted(LONG), ctrl_shift_c),
+            # Nothing is selected, so what was copied stays.
+            (copied(LONG), select_all),
+            (selected, copy_and_close),
+            (copied("the last one"), restore_motion),
+            ("search", quit_slowly),
         ],
     )
+    assert closing == [(False, False)], closing
+    assert manager.stdout.read() == "asked\n" and manager.wait(5) == 0
     found = []
     ask_clipboard(found)
     GLib.timeout_add_seconds(5, lambda: found.append("no answer"))
@@ -194,10 +332,7 @@ def check_screen(binary):
         ],
     )
     # A fresh process must read the preference. Restore it through the same controls.
-    subprocess.run(
-        [sys.executable, "-I", __file__, "--restore", binary],
-        check=True,
-    )
+    subprocess.run([*THIS, "--restore", binary], check=True)
     assert saved.read_text() == "default"
 
 
@@ -218,8 +353,9 @@ def restore(binary):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 3 and sys.argv[1] == "--restore":
-        restore(sys.argv[2])
+    parts = {"--restore": restore, "--paste": paste, "--manager": slow_manager}
+    if sys.argv[1:] and sys.argv[1] in parts:
+        parts[sys.argv[1]](*sys.argv[2:])
         sys.exit(0)
     with tempfile.TemporaryDirectory() as home:
         os.environ["HOME"] = home

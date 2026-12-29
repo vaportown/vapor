@@ -275,6 +275,11 @@ pub trait Host {
     fn size(&self) -> io::Result<Size>;
     /// Writes one whole frame.
     fn write(&mut self, bytes: &[u8]) -> io::Result<()>;
+    /// Hands a text for the clipboard to the window around the terminal. False without one that
+    /// takes it.
+    fn copy_to_window(&mut self, _text: &str) -> io::Result<bool> {
+        Ok(false)
+    }
     /// Gives the screen to the person's editor, and returns the text that it saved, or words
     /// that say why there is none.
     fn edit(&mut self, text: &str) -> Result<String, String>;
@@ -839,7 +844,7 @@ fn drive_loop<'a>(
 /// Asks the terminal to put this on the clipboard of the computer that it runs on, which is the
 /// person's own, also over SSH. The Linux window does it itself.
 fn copy(host: &mut dyn Host, text: &str) -> io::Result<()> {
-    if terminal::copy_to_desktop(text) {
+    if host.copy_to_window(text)? {
         return Ok(());
     }
     let request = format!("\x1b]52;c;{}\x1b\\", STANDARD.encode(text));

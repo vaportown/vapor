@@ -90,10 +90,9 @@ class DesktopCopies:
 
     def prepare(self):
         try:
-            self.reader, writer = os.pipe2(os.O_CLOEXEC)
+            self.reader, writer = os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
         except OSError:
             return ["VAPOR_DESKTOP_COPY_PIPE="], [], []
-        os.set_blocking(self.reader, False)
         self.source = GLib.io_add_watch(
             self.reader, GLib.PRIORITY_DEFAULT, GLib.IOCondition.IN | GLib.IOCondition.HUP, self.ready
         )
@@ -118,7 +117,12 @@ class DesktopCopies:
                 return False
             *whole, self.text = (self.text + part).split(b"\0")
             if whole:
-                self.terminal.get_clipboard().set(whole[-1].decode(errors="replace"))
+                # As bytes. A long string that GTK converts itself doesn't reach other programs on
+                # X11.
+                text = GLib.Bytes.new(whole[-1].decode(errors="replace").encode())
+                self.terminal.get_clipboard().set_content(
+                    Gdk.ContentProvider.new_for_bytes("text/plain;charset=utf-8", text)
+                )
 
     def close(self):
         if self.reader is None:
@@ -214,6 +218,19 @@ class Desktop(Gtk.Application):
         if self.motion:
             self.motion.close()
             self.copies.close()
+        if self.window:
+            # GTK can wait ten seconds for a clipboard manager. Don't keep a dead window on screen,
+            # and let a new launch open its own.
+            self.window.set_visible(False)
+            if bus := self.get_dbus_connection():
+                try:
+                    bus.call_sync(
+                        "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+                        "ReleaseName", GLib.Variant("(s)", (self.get_application_id(),)),
+                        None, 0, 1000, None,
+                    )
+                except GLib.Error:
+                    pass
         Gtk.Application.do_shutdown(self)
 
     def started(self, term, pid, error, *_):
@@ -244,7 +261,8 @@ class Desktop(Gtk.Application):
         if mods != Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK:
             return False
         if key in (Gdk.KEY_C, Gdk.KEY_c):
-            self.terminal.copy_clipboard_format(Vte.Format.TEXT)
+            if self.terminal.get_has_selection():
+                self.terminal.copy_clipboard_format(Vte.Format.TEXT)
         elif key in (Gdk.KEY_V, Gdk.KEY_v):
             self.terminal.paste_clipboard()
         else:
