@@ -53,6 +53,8 @@ CREATE TABLE IF NOT EXISTS landing_sessions (
     registered INTEGER NOT NULL,
     muted INTEGER NOT NULL DEFAULT 0,
     wants_merge INTEGER NOT NULL DEFAULT 0,
+    -- Review warnings through this withdrawal predate this registration or approval.
+    reviewed_through INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY(landing_id, session)
 ) WITHOUT ROWID;
 -- The waiter gets first chance to acknowledge a line. A restart loses

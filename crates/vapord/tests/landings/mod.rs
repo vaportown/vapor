@@ -421,6 +421,17 @@ impl World {
         reply["landing"]["id"].as_str().unwrap().to_owned()
     }
 
+    async fn review(&self, wrapper: &str, head: &str, base: &str) {
+        let request = json!({
+            "repo": REPO, "pr": PR, "url": "", "session_id": wrapper,
+            "merge": true, "upgrade_merge": true, "expected_head_sha": head, "expected_base": base
+        });
+        let (status, reply) = self
+            .call("POST", "/v1/landings/reviewed", Some(request))
+            .await;
+        assert_eq!(status, 200, "{reply}");
+    }
+
     /// Moves the clock a minute on, past every poll interval, and ticks.
     async fn tick(&mut self) {
         self.now += 60;
@@ -2787,6 +2798,150 @@ async fn a_failure_on_a_commit_that_was_replaced_is_never_typed() {
         ),
         "{text}"
     );
+}
+
+// [land.commit] A busy wrapper can miss both a push and the merge that follows it.
+#[tokio::test]
+async fn a_review_warning_gives_way_to_the_merge_after_restart() {
+    let mut world = World::on_disk("review-merged").await;
+    let record = world.session("w1").await;
+    let id = world.land("w1").await;
+    world.forge.head(SHA_B, Bucket::Pending);
+    world.tick().await;
+    let warning = format!("landing-recall/{id}/review-1");
+    assert_eq!(world.inbox(&record)[0].id, warning);
+    assert!(world.forge.merges().is_empty());
+    let now = world.now;
+    let mut world = world.restart().await;
+    world.now = now;
+    world
+        .forge
+        .set(|a| a.pr.as_mut().unwrap().state = PrState::Merged);
+    world.tick().await;
+    assert_eq!(world.phase(&record).0, LandingPhase::Advisory);
+    let (key, text) = world.claim("w1").await.unwrap();
+    assert_eq!(key, format!("landing/{id}/merged"), "{text}");
+    assert_eq!(world.inbox(&record)[0].outcome.as_deref(), Some("stale"));
+    world.settle("w1", &key, "sent").await;
+    assert_eq!(world.claim("w1").await, None);
+}
+
+// [land.commit] A tick queues the merge line before saving the observed state.
+#[tokio::test]
+async fn a_review_warning_cannot_overtake_a_merge_while_the_tick_is_being_saved() {
+    use vapor_store::landings::InboxPut;
+    let mut world = World::new("review-publishing").await;
+    let record = world.session("w1").await;
+    let id = world.land("w1").await;
+    world.forge.head(SHA_B, Bucket::Pending);
+    world.tick().await;
+    let merged = format!("landing/{id}/merged");
+    let db = world.state.vapor_store().unwrap();
+    assert!(
+        db.inbox_put(
+            &InboxPut {
+                id: &merged,
+                session: &record,
+                wrapper_session: "w1",
+                text: "Pull request merged.",
+                source: "landing",
+            },
+            world.now
+        )
+        .unwrap()
+    );
+    assert_eq!(world.inbox(&record).len(), 2);
+    assert_eq!(world.claim("w1").await, None);
+    world
+        .forge
+        .set(|a| a.pr.as_mut().unwrap().state = PrState::Merged);
+    world.tick().await;
+    assert_eq!(world.claim("w1").await.unwrap().0, merged);
+    world.settle("w1", &merged, "sent").await;
+    assert_eq!(world.claim("w1").await, None);
+}
+
+// [land.commit] Reauthorizing an open pull request makes the previous warning stale.
+#[tokio::test]
+async fn a_review_warning_expires_on_fresh_approval_before_another_poll() {
+    let mut world = World::new("review-renewed").await;
+    let record = world.session("w1").await;
+    let id = world.land("w1").await;
+    world
+        .forge
+        .set(|a| a.pr.as_mut().unwrap().base_ref = "release".into());
+    world.tick().await;
+    assert_eq!(
+        world.inbox(&record)[0].id,
+        format!("landing-recall/{id}/review-1")
+    );
+    world.review("w1", SHA_A, "release").await;
+    assert_eq!(world.claim("w1").await, None);
+    assert_eq!(world.inbox(&record)[0].outcome.as_deref(), Some("stale"));
+    assert!(world.forge.merges().is_empty());
+}
+
+// [land.commit] Both a new review and a different watcher leaving can
+// change the stored row while this wrapper is busy.
+#[tokio::test]
+async fn only_the_latest_review_warning_reaches_the_remaining_watcher() {
+    use vapor_store::landings::LandingLeave;
+    let mut world = World::new("review-readers").await;
+    let first = world.session("w1").await;
+    let second = world.session("w2").await;
+    let id = world.land("w1").await;
+    assert_eq!(world.land("w2").await, id);
+    world.forge.head(SHA_B, Bucket::Pending);
+    world.tick().await;
+    world.review("w1", SHA_B, "main").await;
+    world.forge.head(SHA_A, Bucket::Pending);
+    world.tick().await;
+    let pending = world.inbox(&second);
+    assert_eq!(pending.len(), 2);
+    let db = world.state.vapor_store().unwrap();
+    assert_eq!(
+        db.landing_leave(&id, &first, world.now).unwrap(),
+        LandingLeave::Left
+    );
+    assert_eq!(world.claim("w1").await, None);
+    let (key, text) = world.claim("w2").await.unwrap();
+    assert_eq!(key, pending[1].id);
+    assert_eq!(text, pending[1].text);
+    assert!(text.contains("vaportown/vapor#84"), "{text}");
+    world.settle("w2", &key, "sent").await;
+    assert_eq!(world.claim("w2").await, None);
+    assert!(world.forge.merges().is_empty());
+}
+
+// [land.commit] Both paths leave an open watch without permission to merge.
+// A prior notification must not revive when this happens before the next claim.
+#[tokio::test]
+async fn a_review_warning_cannot_return_after_rejoining_or_stepping_back_to_watch() {
+    use vapor_store::landings::LandingLeave;
+    for rejoin in [false, true] {
+        let mut world = World::new("review-watch").await;
+        let record = world.session("w1").await;
+        let id = world.land("w1").await;
+        if rejoin {
+            world.session("w2").await;
+            world.land("w2").await;
+        }
+        world.forge.head(SHA_B, Bucket::Pending);
+        world.tick().await;
+        assert_eq!(world.inbox(&record).len(), 1);
+        let db = world.state.vapor_store().unwrap();
+        if rejoin {
+            assert_eq!(
+                db.landing_leave(&id, &record, world.now).unwrap(),
+                LandingLeave::Left
+            );
+        } else {
+            world.review("w1", SHA_B, "main").await;
+        }
+        assert_eq!(world.register("w1", false).await, id);
+        assert!(!db.landing(&id).unwrap().unwrap().merge);
+        assert_eq!(world.claim("w1").await, None, "rejoin={rejoin}");
+    }
 }
 
 #[tokio::test]

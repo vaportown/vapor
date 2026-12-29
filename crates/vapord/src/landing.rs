@@ -2213,6 +2213,42 @@ fn notice_key(id: &str) -> Option<(&str, &str)> {
     ))
 }
 
+// [land.commit] A numeric recall key means that GitHub could not confirm
+// cancellation. That warning can outlive the watch. Only review-N expires.
+fn review_warning(message: &InboxRow) -> Option<(&str, &str)> {
+    if message.source != "landing-recall" {
+        return None;
+    }
+    let (id, key) = message
+        .id
+        .strip_prefix("landing-recall/")?
+        .split_once('/')?;
+    Some((id, key.strip_prefix("review-")?))
+}
+
+fn review_needed(row: &LandingRow, record: &str, key: &str) -> bool {
+    let number = match key.split_once("/to/") {
+        Some((number, recipient)) if recipient == record => number,
+        Some(_) => return false,
+        None => key,
+    };
+    let Ok(withdrawal) = number.parse::<u64>() else {
+        return false;
+    };
+    !row.merge
+        && row.next_poll.is_some()
+        && row.cancel_requested.is_none()
+        && matches!(
+            phase_of(row),
+            LandingPhase::Checking | LandingPhase::Failed | LandingPhase::Merging
+        )
+        && withdrawal <= row.withdrawals
+        && row
+            .sessions
+            .iter()
+            .any(|s| !s.muted && s.session == record && s.reviewed_through < withdrawal)
+}
+
 /// Settles what waits for a wrapper session and picks the line to type, for
 /// [`VaporStore::inbox_claim_with`].
 ///
@@ -2236,7 +2272,10 @@ pub(crate) fn plan_inbox(
 ) -> Result<InboxPlan, String> {
     let mut lines: HashMap<&str, Vec<usize>> = HashMap::new();
     for (at, row) in waiting.iter().enumerate() {
-        if let Some((id, _)) = notice_key(&row.id).filter(|_| row.source == MESSAGE_SOURCE) {
+        if let Some((id, _)) = notice_key(&row.id)
+            .filter(|_| row.source == MESSAGE_SOURCE)
+            .or_else(|| review_warning(row))
+        {
             lines.entry(id).or_default().push(at);
         }
     }
@@ -2248,20 +2287,34 @@ pub(crate) fn plan_inbox(
     let mut pairs: HashMap<usize, usize> = HashMap::new();
     for (id, rows) in &mut lines {
         let row = landing(id)?;
-        // A previous host may have queued a line after a reset. Exclude
-        // muted recipients before judging, pairing or batching its lines.
-        if let Some(landing) = &row {
-            rows.retain(|&at| {
-                let muted = landing
+        // A withdrawn review and a failed check may both need attention.
+        // Keep the latest applicable warning apart from the check messages.
+        let mut review = None;
+        rows.retain(|&at| {
+            let message = &waiting[at];
+            if let Some((_, key)) = review_warning(message) {
+                if !row
+                    .as_ref()
+                    .is_some_and(|watch| review_needed(watch, &message.session, key))
+                {
+                    fates[at] = Some(LineFate::Stale);
+                } else if let Some(older) = review.replace(at) {
+                    fates[older] = Some(LineFate::Superseded);
+                }
+                return false;
+            }
+            // A previous host may have queued a line after a reset.
+            let muted = row.as_ref().is_some_and(|watch| {
+                watch
                     .sessions
                     .iter()
-                    .any(|s| s.muted && s.session == waiting[at].session);
-                if muted {
-                    fates[at] = Some(LineFate::Stale);
-                }
-                !muted
+                    .any(|s| s.muted && s.session == message.session)
             });
-        }
+            if muted {
+                fates[at] = Some(LineFate::Stale);
+            }
+            !muted
+        });
         if rows.is_empty() {
             continue;
         }
@@ -2281,6 +2334,15 @@ pub(crate) fn plan_inbox(
             .iter()
             .map(|at| notice_key(&waiting[*at].id).map_or("", |(_, key)| key))
             .collect();
+        // The supervisor can queue the merge before saving its new phase.
+        // A wrapper claiming between those writes must not ask for a review.
+        if let Some(at) = review
+            && keys
+                .iter()
+                .any(|key| matches!(Line::parse(key), Some(Line::Merged | Line::AdvisoryFailed)))
+        {
+            fates[at] = Some(LineFate::Superseded);
+        }
         let mut kept = None;
         let mut merged_at = None;
         for ((at, key), fate) in rows.iter().zip(&keys).zip(judge_lines(&keys, now)) {
@@ -3892,14 +3954,14 @@ impl DaemonState {
             && let Some(review) = &row.review
             && (review.head != pr.head_sha || review.base != pr.base_ref)
         {
-            if !db.landing_revoke_review(id, review, now)? {
+            let Some(withdrawal) = db.landing_revoke_review(id, review, now)? else {
                 return Ok(());
-            }
+            };
             row.merge = false;
             let (row, readers) = self
                 .landing_with_readers(db, id)?
                 .ok_or("The watch ended.")?;
-            let key = format!("landing-recall/{id}/review-{}", row.withdrawals);
+            let key = format!("landing-recall/{id}/review-{withdrawal}");
             let message = review_withdrawn(&pr_labels(&row.repo, row.pr)[0]);
             self.message_landing(&row, &key, &message, &readers)?;
             notes.bump_changed();
@@ -5584,6 +5646,52 @@ mod tests {
         db
     }
 
+    // [land.commit] A lost claim returns to the queue. Cancellation failures
+    // must reach the session even after the landing has disappeared.
+    #[test]
+    fn an_expired_review_warning_does_not_hide_a_recall_failure() {
+        use vapor_store::landings::{INBOX_CLAIM_SECS, InboxPut};
+        let db = VaporStore::open_in_memory("host").unwrap();
+        let put = |key: &str, source: &str| {
+            assert!(
+                db.inbox_put(
+                    &InboxPut {
+                        id: key,
+                        session: "r",
+                        wrapper_session: "w",
+                        text: "Check the pull request.",
+                        source,
+                    },
+                    100
+                )
+                .unwrap()
+            );
+        };
+        let old = "landing-recall/l-gone/review-1/to/r";
+        put(old, "landing-recall");
+        // A wrapper from before the upgrade claimed the warning and disappeared.
+        assert_eq!(db.inbox_claim("w", 100).unwrap().unwrap().0, old);
+        put("landing-recall/l-gone/review-bad", "landing-recall");
+        let recall = "landing-recall/l-gone/100/to/r";
+        put(recall, "landing-recall");
+        let queue = "landing-queue/l-gone";
+        put(queue, "landing-queue");
+        let later = 101 + INBOX_CLAIM_SECS;
+        for key in [recall, queue] {
+            let (id, _) = db
+                .inbox_claim_with("w", later, plan_inbox)
+                .unwrap()
+                .unwrap();
+            assert_eq!(id, key);
+            assert!(db.inbox_settle("w", &id, "sent", later).unwrap());
+        }
+        assert!(
+            db.inbox_claim_with("w", later, plan_inbox)
+                .unwrap()
+                .is_none()
+        );
+    }
+
     #[test]
     fn a_line_handed_out_again_carries_nothing_so_a_late_settle_reaches_only_it() {
         use vapor_store::landings::INBOX_CLAIM_SECS;
@@ -5639,6 +5747,7 @@ mod tests {
             wrapper_session: Some("w".to_owned()),
             registered: 90,
             muted: true,
+            reviewed_through: 0,
         });
         let plan = plan_inbox(&db.inbox("r").unwrap(), &mut |id| {
             if id == "l-a" {

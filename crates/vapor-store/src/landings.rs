@@ -56,6 +56,7 @@ pub(crate) fn migrate(conn: &SqliteConn) -> Result<(), String> {
         "ALTER TABLE landing_sessions ADD COLUMN muted INTEGER NOT NULL DEFAULT 0",
         // A session can leave without withdrawing another caller's request.
         "ALTER TABLE landing_sessions ADD COLUMN wants_merge INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE landing_sessions ADD COLUMN reviewed_through INTEGER NOT NULL DEFAULT 0",
         // A person waiting outside any session also owns a watch.
         "ALTER TABLE landings ADD COLUMN person_watch INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE landings ADD COLUMN person_merge INTEGER NOT NULL DEFAULT 0",
@@ -69,7 +70,8 @@ pub(crate) fn migrate(conn: &SqliteConn) -> Result<(), String> {
     // [land.commit] Older watches lack a reviewed target. Withdraw once and
     // wake the supervisor to recall any queued merge using its saved receipt.
     // After a rollback, 0.7.85 can change only the shared merge bit. Reconcile
-    // the owners after withdrawing unbound requests.
+    // the owners after withdrawing unbound requests. An approval granted
+    // by an older daemon also retires earlier review warnings.
     conn.exec_batch(
         "UPDATE landings SET merge = 0, withdrawals = withdrawals + 1, next_poll = 0
          WHERE merge AND next_poll IS NOT NULL
@@ -82,6 +84,10 @@ pub(crate) fn migrate(conn: &SqliteConn) -> Result<(), String> {
          WHERE next_poll IS NOT NULL AND NOT EXISTS (
              SELECT 1 FROM landing_sessions WHERE landing_id = landings.id
          );
+         UPDATE landing_sessions AS reader SET reviewed_through = watch.withdrawals
+         FROM landings AS watch
+         WHERE reader.landing_id = watch.id AND watch.merge AND watch.next_poll IS NOT NULL
+           AND reader.reviewed_through < watch.withdrawals;
          UPDATE landing_sessions SET wants_merge = 1 WHERE landing_id IN (
              SELECT id FROM landings WHERE next_poll IS NOT NULL AND merge
              AND NOT person_merge AND NOT EXISTS (
@@ -154,6 +160,8 @@ pub struct LandingSession {
     /// Set when the wrapper started a new conversation (`/new` or `/clear`) so
     /// this earlier landing stops messaging that terminal without cancelling.
     pub muted: bool,
+    /// Review warnings up to this withdrawal predate a fresh approval or this reader.
+    pub reviewed_through: u64,
 }
 
 /// The exact commit and destination authorized by a merge request.
@@ -347,7 +355,7 @@ fn landing_row(conn: &SqliteConn, row: &SqlRow) -> Result<LandingRow, String> {
     let id = row.get_string(0);
     let sessions = conn
         .query(
-            "SELECT session, wrapper_session, registered, muted FROM landing_sessions \
+            "SELECT session, wrapper_session, registered, muted, reviewed_through FROM landing_sessions \
              WHERE landing_id = ?1 ORDER BY registered, session",
             &[id.as_str().into()],
         )?
@@ -357,6 +365,7 @@ fn landing_row(conn: &SqliteConn, row: &SqlRow) -> Result<LandingRow, String> {
             wrapper_session: s.get_opt_string(1),
             registered: s.get_u64(2),
             muted: s.get_i64(3) != 0,
+            reviewed_through: s.get_u64(4),
         })
         .collect();
     Ok(LandingRow {
@@ -657,6 +666,12 @@ impl VaporStore {
                              next_poll = ?3 WHERE id = ?1",
                             &[id.as_str().into(), new.merge_method.into(), now.into()],
                         )?;
+                        // [land.commit] Retire earlier warnings for every reader,
+                        // even if the owner switches back to watching before delivery.
+                        conn.execute(
+                            "UPDATE landing_sessions SET reviewed_through = ?2 WHERE landing_id = ?1",
+                            &[id.as_str().into(), row.get_u64(6).into()],
+                        )?;
                     } else if !new.merge && new.preserve_merge {
                         conn.execute(
                             "UPDATE landings SET updated = ?2, next_poll = ?2 \
@@ -730,10 +745,11 @@ impl VaporStore {
             }
             if let Some((session, wrapper)) = new.session {
                 conn.execute(
-                    "INSERT INTO landing_sessions (landing_id, session, wrapper_session, registered, muted, wants_merge)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6 AND (SELECT merge FROM landings WHERE id = ?1))
+                    "INSERT INTO landing_sessions (landing_id, session, wrapper_session, registered, muted, wants_merge, reviewed_through)
+                     SELECT ?1, ?2, ?3, ?4, ?5, ?6 AND merge, withdrawals FROM landings WHERE id = ?1
                      ON CONFLICT(landing_id, session) DO UPDATE SET
                      wrapper_session = excluded.wrapper_session, registered = excluded.registered, muted = 0,
+                     reviewed_through = CASE WHEN muted THEN excluded.reviewed_through ELSE reviewed_through END,
                      wants_merge = CASE WHEN ?7 THEN wants_merge ELSE excluded.wants_merge END
                      WHERE excluded.muted = 0",
                     &[id.as_str().into(), session.into(), opt_text(wrapper), now.into(), muted.into(),
@@ -993,19 +1009,20 @@ impl VaporStore {
 
     /// Drop requests tied to a superseded review, preserving watches and any
     /// auto-merge receipt so the supervisor can attempt withdrawal after a restart.
+    /// Return this withdrawal's number before another reader can leave or reapprove.
     pub fn landing_revoke_review(
         &self,
         id: &str,
         review: &LandingReview,
         now: u64,
-    ) -> Result<bool, String> {
+    ) -> Result<Option<u64>, String> {
         let guard = self.lock();
         let revoked = guard.conn.with_tx(|conn| {
-            let changed = conn.execute(
+            let changed = conn.query(
                 "UPDATE landings SET merge=0, person_merge=0, withdrawals=withdrawals+1,
                  updated=?4, next_poll=?4
                  WHERE id=?1 AND merge AND reviewed_head=?2 AND reviewed_base=?3
-                 AND cancel_requested IS NULL AND next_poll IS NOT NULL",
+                 AND cancel_requested IS NULL AND next_poll IS NOT NULL RETURNING withdrawals",
                 &[
                     id.into(),
                     review.head.as_str().into(),
@@ -1013,13 +1030,14 @@ impl VaporStore {
                     now.into(),
                 ],
             )?;
-            if changed != 0 {
-                conn.execute(
-                    "UPDATE landing_sessions SET wants_merge=0 WHERE landing_id=?1",
-                    &[id.into()],
-                )?;
-            }
-            Ok(changed != 0)
+            let Some(row) = changed.first() else {
+                return Ok(None);
+            };
+            conn.execute(
+                "UPDATE landing_sessions SET wants_merge=0 WHERE landing_id=?1",
+                &[id.into()],
+            )?;
+            Ok(Some(row.get_u64(0)))
         })?;
         self.record_commit();
         Ok(revoked)
@@ -1814,7 +1832,8 @@ mod tests {
                 .conn
                 .exec_batch(
                     "ALTER TABLE landings DROP COLUMN reviewed_head;
-                     ALTER TABLE landings DROP COLUMN reviewed_base;",
+                     ALTER TABLE landings DROP COLUMN reviewed_base;
+                     ALTER TABLE landing_sessions DROP COLUMN reviewed_through;",
                 )
                 .unwrap();
         }
@@ -1823,6 +1842,7 @@ mod tests {
         assert!(!row.merge);
         assert_eq!(row.withdrawals, 1);
         assert_eq!(row.sessions[0].session, "a");
+        assert_eq!(row.sessions[0].reviewed_through, 0);
         assert_eq!(row.merge_sha.as_deref(), Some("aaa1"));
         assert_eq!(row.merge_event.as_deref(), Some("receipt"));
         assert_eq!(db.landing_due(HOST, 13, 1).unwrap(), [row]);
@@ -1859,6 +1879,53 @@ mod tests {
         );
     }
 
+    // [land.commit] A previous daemon approved the next head but did not record
+    // which warnings it replaced. Switching to watch-only must not revive them.
+    #[test]
+    fn an_upgrade_retires_review_warnings_through_the_live_approval() {
+        let dir = crate::TestDir::new("landing-earlier-approval");
+        let path = dir.join("vapor.db");
+        let request = NewLanding {
+            upgrade_merge: true,
+            ..new("watch", 84, "a")
+        };
+        let mut review = LandingReview {
+            head: "a".repeat(40),
+            base: "main".into(),
+        };
+        {
+            let db = VaporStore::open(&path, HOST).unwrap();
+            db.landing_join_after_lookup(&request, true, 10, None, None, Some(&review))
+                .unwrap();
+            assert_eq!(
+                db.landing_revoke_review("watch", &review, 10).unwrap(),
+                Some(1)
+            );
+            let before = db.landing("watch").unwrap();
+            review.head = "b".repeat(40);
+            db.landing_join_after_lookup(&request, true, 10, None, before.as_ref(), Some(&review))
+                .unwrap();
+            db.lock()
+                .conn
+                .exec_batch("ALTER TABLE landing_sessions DROP COLUMN reviewed_through")
+                .unwrap();
+        }
+        let db = VaporStore::open(&path, HOST).unwrap();
+        let active = db.landing("watch").unwrap().unwrap();
+        assert!(active.merge);
+        assert_eq!(active.review, Some(review));
+        assert_eq!(active.sessions[0].reviewed_through, 1);
+        let watch = NewLanding {
+            merge: false,
+            upgrade_merge: false,
+            ..request
+        };
+        db.landing_register(&watch, 10).unwrap();
+        let after = db.landing("watch").unwrap().unwrap();
+        assert!(!after.merge);
+        assert_eq!(after.sessions[0].reviewed_through, 1);
+    }
+
     // [land.commit]
     #[test]
     fn a_review_survives_restart_and_a_late_poll_cannot_replace_it() {
@@ -1890,7 +1957,7 @@ mod tests {
         };
         db.landing_join_after_lookup(&replacement, true, 11, None, Some(&before), Some(&other))
             .unwrap();
-        assert!(!db.landing_revoke_review("watch", &first, 12).unwrap());
+        assert_eq!(db.landing_revoke_review("watch", &first, 12).unwrap(), None);
         assert!(
             !db.landing_begin_merge("watch", &first.head, Some("main"))
                 .unwrap()
