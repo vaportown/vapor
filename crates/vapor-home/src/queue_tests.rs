@@ -4561,6 +4561,97 @@ fn a_mission_question_cannot_open_a_missing_mission_or_send_an_answer_instead() 
     );
 }
 
+// [queue.first] [screen.widths] [queue.changed]
+#[test]
+fn the_selected_request_uses_spare_rows_above_usage() {
+    let mut home = sample::busy();
+    let report = (1..=8)
+        .map(|n| format!("Report line {n}\n"))
+        .collect::<String>();
+    let title = vapor_core::missions::stop::COMPLETION_TITLE;
+    home.needs = vec![
+        Need {
+            text: format!("{title}\n{report}"),
+            ..finished_mission("")
+        },
+        store(),
+    ];
+    home.missions[0].id = "m-done".into();
+    for cols in [40, 60, 80, 122, 180] {
+        let event = |home: Home| FromDaemon::Event(HomeEvent::All(Box::new(home)));
+        let mut screen = at_the_queue((cols, 52), event(home.clone()));
+        let frame = screen.frame();
+        assert!(in_queue(frame, "Report line 8").is_some(), "{cols}");
+        assert!(in_queue(frame, "Open mission").is_some(), "{cols}");
+        assert!(in_queue(frame, "Show actions").is_some(), "{cols}");
+        assert!(in_queue(frame, "Archive").is_none(), "{cols}");
+        assert!(place(frame, "Usage").is_some(), "{cols}");
+        assert_eq!(answered(&mut screen, pressed(Code::Enter), 3_000), NONE);
+        assert!(in_queue(screen.frame(), "Archive").is_some(), "{cols}");
+        assert_eq!(answered(&mut screen, pressed(Code::Esc), 3_500), NONE);
+        let mut changed = home.clone();
+        changed.version += 1;
+        changed.needs[0].seen = "2".into();
+        changed.needs[0].text = "Revised report".into();
+        screen.daemon(event(changed), 4_000);
+        let frame = screen.frame();
+        assert!(in_queue(frame, "Report line").is_none());
+        assert!(in_queue(frame, "Revised report").is_some());
+        assert_eq!(answered(&mut screen, pressed(Code::Enter), 4_100), NONE);
+    }
+}
+
+// [queue.first] Expanding a request keeps the other visible requests on screen.
+#[test]
+fn a_tall_request_keeps_the_other_requests_in_view() {
+    let mut home = sample::busy();
+    home.needs = vec![keys()];
+    for n in 1..=6 {
+        let name = format!("Request {n}");
+        home.needs
+            .push(need(&name, &name, "Continue?", Reply::Pane));
+    }
+    for rows in [3, 100] {
+        home.needs[0].text = "Next line\n".repeat(rows);
+        let mut screen = at_the_queue(
+            (80, 80),
+            FromDaemon::Event(HomeEvent::All(Box::new(home.clone()))),
+        );
+        let frame = screen.frame();
+        assert!(in_queue(frame, "Request 6").is_some(), "{rows}");
+        assert!(place(frame, "Usage").is_some());
+    }
+}
+
+// [queue.show-all] [screen.rows]
+#[test]
+fn a_long_request_reaches_usage_and_keeps_the_reader_for_overflow() {
+    let mut home = sample::busy();
+    let report = (1..=100).map(|n| format!("Step {n}\n")).collect::<String>();
+    home.needs = vec![Need {
+        text: report,
+        ..keys()
+    }];
+    let mut screen = at_the_queue((150, 76), FromDaemon::Event(HomeEvent::All(Box::new(home))));
+    for rows in [76, 48, 62] {
+        screen.resize(150, rows);
+        let frame = screen.frame();
+        let (_, last) = in_queue(frame, "Show all").unwrap();
+        let (_, usage) = place(frame, "Usage").unwrap();
+        assert!(
+            usage > last && usage - last <= 3,
+            "{rows}: {last} to {usage}"
+        );
+        assert!(in_queue(frame, "Step 10").is_some());
+        assert!(in_queue(frame, "Step 100").is_none());
+        assert!(in_queue(frame, "Allow once").is_none());
+    }
+    assert_eq!(answered(&mut screen, pressed(Code::Enter), 3_000), NONE);
+    assert!(in_queue(screen.frame(), "Allow once").is_some());
+    assert_eq!(answered(&mut screen, pressed(Code::PageDown), 3_500), NONE);
+    assert!(place(screen.frame(), "Step 1").is_none());
+}
+
 // [queue.show-all] [screen.widths]
 #[test]
 fn the_whole_mission_result_fits_in_the_preview_or_show_all() {

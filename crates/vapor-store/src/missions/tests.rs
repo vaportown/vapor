@@ -2460,6 +2460,36 @@ fn a_late_report_retires_the_result_but_a_replayed_entry_does_not() {
 
 // [queue.changed] [missions.stop]
 #[test]
+fn a_personal_follow_up_retires_success_once_even_after_a_restart() {
+    for upgrade in [false, true] {
+        let db = store();
+        let (mission, result) = stop_for_review(&db, false);
+        let mut message = line(Author::Person, EntryKind::Message, "Check the other site.");
+        message.key = Some("other-site".into());
+        let id = &mission.id;
+        if upgrade {
+            let mut old = message.clone();
+            old.key =
+                Some(serde_json::to_string(&("log", &message.session, "other-site")).unwrap());
+            db.write_missions(|c| append(c, id, &old, NOW)).unwrap();
+            db.reconcile_mission_results(HOST, NOW, |_, history| {
+                matches!(history, StopHistory::Finished(changes) if !changes.is_empty())
+            }).unwrap();
+        } else {
+            db.add_to_mission(id, &message, NOW).unwrap();
+        }
+        let paused = db.mission_record(id).unwrap().unwrap();
+        assert!(!paused.done && paused.status_line.is_empty());
+        assert_eq!(paused.status, Status::Paused);
+        assert!(db.needs_you().unwrap().is_empty());
+        cannot_archive(&db, id, &result);
+        db.add_to_mission(id, &message, NOW + 1).unwrap();
+        assert_eq!(db.mission_record(id).unwrap().unwrap(), paused);
+    }
+}
+
+// [queue.changed] [missions.stop]
+#[test]
 fn a_returned_message_retires_success_before_the_next_look() {
     let db = store();
     let (m, old) = stop_for_review(&db, false);
