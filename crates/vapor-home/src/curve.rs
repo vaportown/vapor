@@ -12,16 +12,40 @@ use crate::theme::{Colors, Look, Paint, Paper};
 use crate::view::{Cx, Line, Piece, Tone};
 use std::ops::Range;
 use std::sync::Arc;
-use vapor_core::usage_outlook::curves::{DAY_AHEAD, DAY_BACK, WEEK_AHEAD, WEEK_BACK};
-use vapor_proto::home::{Curve, Login, Secs};
+use vapor_core::usage_outlook::curves::{ALL_AHEAD, DAY_AHEAD, DAY_BACK, WEEK_AHEAD, WEEK_BACK};
+use vapor_proto::home::{Curve, Login, Refill, Secs};
 
 /// How far a curve reaches before and after its last reading. All curves of a kind share this,
 /// so that they compare at a glance.
 type Reach = (Secs, Secs);
 const WEEK: Reach = (WEEK_BACK, WEEK_AHEAD);
 const DAY: Reach = (DAY_BACK, DAY_AHEAD);
-/// What all logins have left together matters from now on.
 const AHEAD: Reach = (0, WEEK_AHEAD);
+
+/// Keep the usual scale unless a later refill needs the rest of the week.
+fn ahead(curve: &Curve) -> Reach {
+    let span = curve.step.saturating_mul(curve.ahead.len() as u64);
+    if span > WEEK_AHEAD {
+        (0, ALL_AHEAD)
+    } else {
+        AHEAD
+    }
+}
+
+/// Only use rises that can be drawn, in time order. A delayed or malformed
+/// point must not turn the line back on itself or appear in the caption.
+pub(crate) fn refills(curve: &Curve) -> impl Iterator<Item = &Refill> {
+    let span = curve.step.saturating_mul(curve.ahead.len() as u64);
+    let end = curve.read.saturating_add(span.min(ALL_AHEAD));
+    let mut last = curve.read;
+    curve.refills.iter().filter(move |r| {
+        if !(last..=end).contains(&r.at) || r.before >= r.after || r.after > 1_000 {
+            return false;
+        }
+        last = r.at;
+        true
+    })
+}
 
 /// How much of the text's color each thing has.
 const LINE: f32 = 1.0;
@@ -36,6 +60,8 @@ pub enum Form {
     Large,
     /// All logins together. Only here nothing else says how much is left, so it has the words.
     All,
+    /// The same in a single row, with the words before it.
+    Row,
 }
 
 impl Form {
@@ -45,6 +71,7 @@ impl Form {
         match self {
             Self::Large => [0.1, 0.16, 0.24],
             Self::All => [0.11, 0.18, 0.265],
+            Self::Row => [0.1, 0.15, 0.17],
         }
     }
 
@@ -53,6 +80,7 @@ impl Form {
         match self {
             Self::Large => &[0.0, 1.0],
             Self::All => &[0.0, 0.5, 1.0],
+            Self::Row => &[0.0],
         }
     }
 
@@ -75,16 +103,50 @@ pub struct Slice {
 }
 
 /// What all logins have left together from now on, and under it the names of the days.
-pub fn all(curve: &Curve, (cells, rows): (u16, u16), utc_offset: i32) -> Vec<Piece> {
-    let mut pieces = slices(curve, Form::All, AHEAD, (cells, rows));
-    pieces.push(days(curve.read, AHEAD, cells, utc_offset));
+pub fn all(
+    curve: &Curve,
+    (cells, rows): (u16, u16),
+    utc_offset: i32,
+    refill: Option<Secs>,
+) -> Vec<Piece> {
+    let reach = ahead(curve);
+    let mut pieces = slices(curve, Form::All, reach, (cells, rows));
+    pieces.push(days(curve.read, reach, cells, utc_offset, refill));
     pieces
+}
+
+/// `100%` and a gap, so that a curve in one row keeps its place.
+const WORDS: u16 = 5;
+/// The fewest cells in which that row has room for the curve.
+pub const LEAST: u16 = WORDS + 6;
+
+/// The same in one row. The words in front say how much is left now, and a place that is too
+/// narrow for the curve has only those.
+pub fn row(curve: &Curve, cells: u16) -> Vec<Piece> {
+    let Some(left) = curve.past.last() else {
+        return Vec::new();
+    };
+    let tone = Tone::Remaining(rounded(*left));
+    let words = percent(*left);
+    match cells.checked_sub(WORDS) {
+        Some(rest) if cells >= LEAST => {
+            let words = format!("{words:<width$}", width = usize::from(WORDS));
+            let words = Piece::new(tone, words);
+            [
+                vec![words],
+                slices(curve, Form::Row, ahead(curve), (rest, 1)),
+            ]
+            .concat()
+        }
+        _ if words.len() <= cells.into() => vec![Piece::new(tone, words)],
+        _ => Vec::new(),
+    }
 }
 
 /// The limit of a login's week, as wide as the column and this many rows high. One more row has
 /// the names of the days. There is nothing before the first reading.
 pub fn week(login: &Login, rows: u16, cx: &Cx) -> Vec<Line> {
-    let names = |read| days(read, WEEK, cx.width, cx.utc_offset);
+    let names = |read| days(read, WEEK, cx.width, cx.utc_offset, None);
     large(login.week.as_ref(), WEEK, rows, cx, names)
 }
 
@@ -126,16 +188,24 @@ fn slices(curve: &Curve, form: Form, reach: Reach, (cells, rows): (u16, u16)) ->
 // ---- Names under a curve ----
 
 /// The days, each name in the middle of its day. One that begins now says so.
-fn days(read: Secs, reach: Reach, cells: u16, utc_offset: i32) -> Piece {
+fn days(read: Secs, reach: Reach, cells: u16, utc_offset: i32, refill: Option<Secs>) -> Piece {
     // The first day of the clock was a Thursday.
     const NAMES: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
     let periods = (24 * 3_600, 12 * 3_600);
-    axis(read, reach, periods, &NAMES, cells, utc_offset)
+    axis(read, reach, periods, &NAMES, cells, utc_offset, refill)
 }
 
 fn hours(read: Secs, cells: u16, utc_offset: i32) -> Piece {
     const NAMES: [&str; 4] = ["3am", "9am", "3pm", "9pm"];
-    axis(read, DAY, (6 * 3_600, 3 * 3_600), &NAMES, cells, utc_offset)
+    axis(
+        read,
+        DAY,
+        (6 * 3_600, 3 * 3_600),
+        &NAMES,
+        cells,
+        utc_offset,
+        None,
+    )
 }
 
 /// Writes a name at one moment of each period. A name that has no room is left out.
@@ -146,22 +216,38 @@ fn axis(
     names: &[&str],
     cells: u16,
     utc_offset: i32,
+    refill: Option<Secs>,
 ) -> Piece {
     let here = read.cast_signed() + i64::from(utc_offset);
+    let named = refill.map(|at| (at.cast_signed() + i64::from(utc_offset)).div_euclid(period));
     let (back, ahead) = (back.cast_signed(), ahead.cast_signed());
     let mut words = String::new();
     if back == 0 && cells >= 3 {
         words.push_str("now");
     }
+    let mut before_last = 0;
     for n in (here - back).div_euclid(period)..=(here + ahead).div_euclid(period) {
         let name = names[n.rem_euclid(names.len() as i64) as usize];
         let since = n * period + moment - (here - back);
         let middle = since as f32 / (back + ahead) as f32 * f32::from(cells);
-        let from = (middle - name.len() as f32 / 2.0).round();
+        let mut from = (middle - name.len() as f32 / 2.0).round();
         let free = words.len() + usize::from(!words.is_empty());
-        if from < free as f32 || from as usize + name.len() > usize::from(cells) {
+        // Move a name one cell to clear "now" if it stays on the same day.
+        if back == 0 && ahead == ALL_AHEAD as i64 && cells >= 27 && from + 1.0 == free as f32 {
+            from += 1.0;
+        }
+        if from as usize + name.len() > usize::from(cells) {
             continue;
         }
+        if from < free as f32 {
+            // A narrow chart may have room for only one of two days.
+            // Keep the day named in the caption, at its own position.
+            if Some(n) != named || before_last == 0 || from <= before_last as f32 {
+                continue;
+            }
+            words.truncate(before_last);
+        }
+        before_last = words.len();
         words.push_str(&" ".repeat(from as usize - words.len()));
         words.push_str(name);
     }
@@ -183,11 +269,25 @@ impl Slice {
         let step = self.curve.step as f32;
         let path = |first: f32, left: &mut dyn Iterator<Item = &u16>| {
             let mut path: Vec<Point> = Vec::new();
+            let mut refills = refills(&self.curve).peekable();
             for (n, left) in (0..=u16::MAX).zip(left) {
                 let x = (back + (first + f32::from(n)) * step) / all;
                 let left = f32::from((*left).min(1_000)) / 1_000.0;
                 if !(0.0..=1.0).contains(&x) {
                     continue;
+                }
+                // A login can spend its refill before the next hourly point.
+                // Both the picture and the dots need the rise at its own time.
+                if self.begins_now() && n > 0 {
+                    while let Some(rise) = refills.peek() {
+                        let at = (rise.at - self.curve.read) as f32 / all;
+                        if at > x {
+                            break;
+                        }
+                        path.push((at, f32::from(rise.before) / 1_000.0));
+                        path.push((at, f32::from(rise.after) / 1_000.0));
+                        refills.next();
+                    }
                 }
                 let before = path.last().map(|point| point.1);
                 path.extend(before.filter(|before| *before < left).map(|b| (x, b)));
@@ -390,7 +490,8 @@ impl Slice {
 
     /// For a host that shows only text. The words around a curve say the same.
     pub fn text(&self) -> String {
-        let left = self.curve.past.last().filter(|_| self.row == 0);
+        let says = self.row == 0 && self.form != Form::Row;
+        let left = self.curve.past.last().filter(|_| says);
         left.map_or_else(String::new, |left| format!("[~{}]", percent(*left)))
     }
 }

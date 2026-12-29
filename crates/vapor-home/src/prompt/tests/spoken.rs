@@ -434,6 +434,8 @@ fn a_list_keeps_enter_while_the_last_words_come() {
         ("fix it", "space @fold enter", "Fix it. "),
         ("fix it", "space @fold enter si enter", "Fix it. "),
         ("fix it", "\\ enter", "Fix it.\n"),
+        ("fix it", "tab down enter", "Fix it."),
+        ("fix it", "space @so enter", "Fix it. "),
         ("", "tab down enter", "Fix it."),
         ("", "@so enter", "Fix it."),
         ("", "/mod enter", "Fix it."),
@@ -443,7 +445,11 @@ fn a_list_keeps_enter_while_the_last_words_come() {
     }
     // Here it starts what the heading said, with the last words in it.
     let usual = after("fix it", "enter").starts()[0].2.clone();
-    for keys in ["tab down enter", "space @so enter", "shift+tab enter"] {
+    for keys in [
+        "tab down enter enter",
+        "space @so enter enter",
+        "shift+tab enter",
+    ] {
         let mut typed = Try::empty();
         typed.paste("Fix it.");
         typed.press(keys);
@@ -990,6 +996,125 @@ fn spoken_words_take_the_place_of_a_selection() {
                 assert_eq!(left, "mend foo bar", "{select}, {end}, {early}");
             }
         }
+    }
+}
+
+/// What a recording took away comes back as it was, when the recognizer takes back all that it
+/// guessed and after Esc.
+// [prompt.voice] [screen.select] [sessions.options]
+#[test]
+fn a_recording_that_ends_in_nothing_keeps_the_limits_of_a_closed_session() {
+    for end in ["hush", "right", "enter", "esc"] {
+        // The recognizer can also guess the same words.
+        for (beside, guess) in [
+            (false, "mend"),
+            (false, "Fix"),
+            (true, "mend"),
+            (true, "LookFix"),
+        ] {
+            let (mut t, voice) = heard("");
+            t.give_back("Fix", "old");
+            if beside {
+                t.press("ctrl+a ctrl+k Look ctrl+y");
+            }
+            let text = t.text().to_owned();
+            t.press("ctrl+a ctrl+a f2");
+            voice.say(LISTENS);
+            match end {
+                "esc" => t.words(&voice, guess),
+                _ => t.draft(&voice, guess),
+            }
+            if end == "hush" {
+                t.prompt.hush();
+            } else {
+                t.press(end);
+            }
+            t.draft(&voice, "");
+            t.hear(&voice, OVER);
+            if end == "enter" {
+                assert!(
+                    matches!(t.sent.as_slice(), [HomeRequest::Start { prompt, from, .. }]
+                        if *prompt == text && from.as_deref() == Some("old")),
+                    "{:?}",
+                    t.sent
+                );
+                continue;
+            }
+            assert_eq!(t.text(), text, "{end}");
+            if beside {
+                // Only the words that came from it bring the limits.
+                t.press("ctrl+e back back back");
+                t.owns("Look", None, end);
+            } else {
+                t.owns("Fix", Some("old"), end);
+            }
+        }
+    }
+}
+
+/// The selection takes letters from the closed request and from the words beside it.
+// [prompt.voice] [screen.select] [sessions.options]
+#[test]
+fn a_recording_that_ends_in_nothing_leaves_the_words_beside_a_closed_request_alone() {
+    for end in ["hush", "right", "esc"] {
+        for (keys, text, of) in [
+            ("ctrl+a right right right back back back", "Look", None),
+            ("ctrl+e back back back back", "Fix", Some("old")),
+        ] {
+            let (mut t, voice) = heard("");
+            t.give_back("Fix", "old");
+            t.press("Look left left left shift+left shift+left f2");
+            voice.say(LISTENS);
+            t.draft(&voice, "so");
+            if end == "hush" {
+                t.prompt.hush();
+            } else {
+                t.press(end);
+            }
+            t.draft(&voice, "");
+            t.hear(&voice, OVER);
+            assert_eq!(t.text(), "FixLook", "{end}");
+            t.press(keys);
+            t.owns(text, of, end);
+        }
+    }
+}
+
+/// The pane lost the focus, something else took the place of what was selected, and then the last
+/// words come. Both stay.
+// [prompt.voice] [screen.select]
+#[test]
+fn words_that_come_behind_a_paste_stay_beside_it() {
+    for select in FIX {
+        let (mut t, voice) = heard("fix foo bar");
+        t.press(select);
+        t.press("f2");
+        voice.say(LISTENS);
+        t.prompt.hush();
+        t.paste("mend");
+        t.words(&voice, "now");
+        t.hear(&voice, OVER);
+        let text = t.text();
+        assert!(text.contains("mend") && text.contains("now"), "{text}");
+        assert!(text.ends_with(" foo bar"), "{text}");
+    }
+}
+
+/// Whoever goes on after the last words stands behind them, whichever end of the selection the
+/// cursor was at.
+// [prompt.voice] [screen.select]
+#[test]
+fn the_cursor_goes_behind_words_that_took_the_place_of_a_selection() {
+    for select in FIX {
+        let (mut t, voice) = heard("fix foo bar");
+        t.press(select);
+        t.press("f2");
+        voice.say(LISTENS);
+        t.prompt.hush();
+        t.words(&voice, "mend");
+        t.hear(&voice, OVER);
+        t.press("X");
+        assert_eq!(t.text(), "mendX foo bar", "{select}");
     }
 }
 

@@ -70,16 +70,17 @@ fn fresh(cols: u16, prepare: Prepare) -> (Screen, Receiver<Event>) {
 fn open(cols: u16, prepare: Prepare) -> (Screen, Receiver<Event>) {
     let (mut screen, events) = fresh(cols, prepare);
     screen.input(Input::Key(Key::plain(Code::Tab)), 300);
-    // Down visits each visible row. Narrow panes can wrap a client over several rows.
+    // Down visits each visible row. Narrow panes can wrap a client over several rows. The last
+    // row names the release of the highlighted model.
     for _ in 0..24 {
-        if draw(&mut screen).contains("choose") {
+        if draw(&mut screen).contains(MODEL) {
             break;
         }
         screen.input(Input::Key(Key::plain(Code::Down)), 300);
     }
     assert!(events.try_recv().is_err());
     let text = draw(&mut screen);
-    assert!(text.contains("choose"), "{text}");
+    assert!(text.contains(MODEL) && text.contains("choose"), "{text}");
     screen.input(enter(), 900);
     assert!(starts(&mut screen).is_empty());
     (screen, events)
@@ -399,6 +400,39 @@ fn paid_search_keeps_the_selected_id_until_a_reviewed_enter() {
                 if choice.openrouter_model.as_ref() == Some(&review.model)
                    && review.model.as_str() == MODEL));
     }
+}
+
+// [prompt.models] [prompt.choice]
+#[test]
+fn a_tap_that_leaves_the_search_asks_for_the_price_in_the_new_folder() {
+    let mut t = Try::new();
+    t.cx.tall = true;
+    crate::sample::name_models(&mut t.home);
+    release(&mut t.home, MODEL);
+    t.home.choices.folders = vec!["/src/api".into(), "/src/site".into()];
+    let (updates, events) = channel();
+    t.prompt.paid.source = Some((quote, updates));
+    let answer = std::sync::Arc::default();
+    t.prompt.openrouter.pending = std::sync::Arc::downgrade(&answer);
+    t.press("tab");
+    t.tap("Kimi K3");
+    wake(&events);
+    t.prompt.changed(&t.home, &t.cx);
+    assert!(t.foot().contains("start paid"), "{}", t.drawn(80));
+    t.press("tab");
+    t.tap("/src/api");
+    t.press("down enter");
+    t.tap("Search OpenRouter");
+    assert!(matches!(t.prompt.under, Under::OpenRouter(..)));
+    let mut lines = t.lines().into_iter();
+    let draft = lines.find(|line| line.key == "prompt").unwrap();
+    t.prompt.tap_at(&draft.tap.unwrap(), 4, &t.home, &t.cx);
+    assert_eq!(folder(&t), "/src/site");
+    wake(&events);
+    t.prompt.changed(&t.home, &t.cx);
+    assert!(t.foot().contains("start paid"), "{}", t.drawn(80));
+    assert!(t.sent.is_empty());
+    assert_eq!(t.text(), TEXT);
 }
 
 // [prompt.choice] [screen.guard]

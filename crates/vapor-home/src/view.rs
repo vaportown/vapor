@@ -19,7 +19,7 @@
 //! - It selects, copies, and cuts in the text field that a part gives out in [`Part::field`].
 //! - It cuts what doesn't fit and drops control characters, so any text is safe in a piece.
 
-use crate::cursor::Field;
+use crate::cursor::{Cut, Field};
 use crate::curve::Slice;
 use crate::fit::{self, Token};
 use std::ops::Range;
@@ -60,7 +60,8 @@ pub enum Tone {
     Working,
     /// A session at work, with its client's pattern and recent output.
     Spin(crate::motion::Spinner),
-    /// Text about active work, lit one letter at a time.
+    /// Words about work that goes on after a turn, such as a landing. Green, and a gray light
+    /// passes behind them from time to time. No light ever changes the words.
     Flow,
     /// The count that lights once when a request arrives.
     Pulse,
@@ -665,6 +666,9 @@ pub trait Part {
     /// must be quick and must not change anything.
     fn lines(&self, home: &Home, cx: &Cx) -> Vec<Line>;
 
+    /// Extra rows for the selected request after measuring the lists in their usual places.
+    fn set_spare_rows(&mut self, _rows: usize) {}
+
     /// The heading above these rows, or none when there is nothing to say. A part can have a
     /// heading and no rows, such as sessions in a very low pane. The heading has the highlight
     /// then, and Enter goes to the part as always. Only the queue's "All clear" leads nowhere.
@@ -713,6 +717,14 @@ pub trait Part {
     /// one. The loop drags in it, copies from it, and gives it what another field cut.
     fn field(&mut self) -> Option<&mut Field> {
         None
+    }
+
+    /// Gives that field what another one cut, and what went to the clipboard. Ctrl+Y or a paste
+    /// comes next.
+    fn lend(&mut self, cut: &Cut, clip: &Cut) {
+        if let Some(field) = self.field() {
+            field.lend(cut, clip);
+        }
     }
 
     fn paste(&mut self, _text: &str, _home: &Home, _cx: &Cx) -> Did {

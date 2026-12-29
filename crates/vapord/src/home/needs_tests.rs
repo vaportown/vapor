@@ -10,7 +10,7 @@ use tower::ServiceExt;
 use vapor_events::Trust;
 use vapor_notify::menu::{self, Menu, Report, Took};
 use vapor_notify::{Origin, Urgency};
-use vapor_proto::home::{ACT, Client, HomeRequest};
+use vapor_proto::home::{ACT, Client, HomeRequest, Role};
 use vapor_proto::missions::Author;
 use vapor_proto::{
     AccountId, AdoptSessionRequest, AttentionKind, PoolEvent, ProviderKind, SessionActivity,
@@ -193,6 +193,8 @@ async fn session_summary_does_not_turn_a_dialog_into_a_question() {
         ("Check the session for a request", CLIENT_DIALOG),
         ("dialog open", CLIENT_DIALOG),
         (" Dialog Open ", CLIENT_DIALOG),
+        ("input needed", CLIENT_QUESTION),
+        ("permission prompt", CLIENT_CHOICES),
         (CLIENT_DIALOG, CLIENT_DIALOG),
         (CLIENT_QUESTION, CLIENT_QUESTION),
     ] {
@@ -462,7 +464,6 @@ async fn a_request_says_why_vapor_left_it_to_the_person() {
 // [missions.turn]
 #[tokio::test]
 async fn only_confirmed_permission_choices_reach_the_mission_log() {
-    use vapor_proto::home::Role;
     use vapor_proto::missions::{EntryKind, FACET, facet};
 
     let state = state();
@@ -928,24 +929,45 @@ fn open_result(state: &DaemonState, id: &str) -> String {
 // [missions.stop] [queue.changed] The screen can be older than the worker's latest report.
 #[tokio::test]
 async fn a_resumed_worker_prevents_archiving_from_an_older_screen() {
+    holds_result(Role::Worker).await;
+}
+
+// [missions.chat] [queue.changed]
+#[tokio::test]
+async fn a_busy_chat_prevents_archiving_from_an_older_screen() {
+    holds_result(Role::Chat).await;
+}
+
+async fn holds_result(role: Role) {
     use vapor_core::missions::{Manager, StopOutcome};
+    use vapor_proto::missions::{FACET, facet};
     let (_dir, state, id) = mission_fixture();
-    let worker = session(&state, "w1").await;
-    state.emit_event(PoolEvent::SessionStatus {
-        session_id: SessionId("w1".into()),
-        activity: SessionActivity::Idle,
-        attention: None,
-        detail: None,
-    });
+    let session = session(&state, "s1").await;
+    state
+        .change_session(&session, |task| {
+            task.facets.insert(FACET.into(), facet(&id, role));
+        })
+        .await;
+    let idle = |detail| {
+        state.emit_event(PoolEvent::SessionStatus {
+            session_id: SessionId("s1".into()),
+            activity: SessionActivity::Idle,
+            attention: None,
+            detail,
+        });
+    };
+    idle(None);
     let mut manager = Manager::default();
     manager.stop.outcome = Some(StopOutcome::Finished);
-    manager.workers.push(
-        serde_json::from_value(json!({
-            "name": "w1", "brief": "Build it.", "model": "sol",
-            "stage": {"ended":{"why":"closed","closing":false}}, "session": worker, "ran": true
-        }))
-        .unwrap(),
-    );
+    if role == Role::Worker {
+        manager.workers.push(
+            serde_json::from_value(json!({
+                "name": "w1", "brief": "Build it.", "model": "sol",
+                "stage": {"ended":{"why":"closed","closing":false}}, "session": session, "ran": true
+            }))
+            .unwrap(),
+        );
+    }
     let raw = vapor_store::sqlite_ffi::open_raw_for_tests(state.database_path().unwrap()).unwrap();
     raw.execute(
         "UPDATE missions SET status='paused',done=1,check_at=NULL,manager=?1 WHERE id=?2",
@@ -960,9 +982,17 @@ async fn a_resumed_worker_prevents_archiving_from_an_older_screen() {
             .find(|n| n.id == request)
     };
     let notice = screen().unwrap();
+    let archive = || {
+        answer(
+            &state,
+            request.clone(),
+            notice.seen.clone(),
+            Given::One("0".into()),
+        )
+    };
     // [queue.changed] A native hook can block before the wrapper reports
     // a change in activity. It lives only for this client connection.
-    let (_, agent) = state.tokens().issue("w1", "report").unwrap().unwrap();
+    let (_, agent) = state.tokens().issue("s1", "report").unwrap().unwrap();
     let field = json!({"prompt":"Which target?","labels":["Desktop","Phone"],"many":false});
     let mut call = Box::pin(post(
         &state,
@@ -976,19 +1006,20 @@ async fn a_resumed_worker_prevents_archiving_from_an_older_screen() {
         _ = until(&state, |ns| ns.iter().any(|n| n.id.starts_with("native-"))) => {}
     }
     assert!(screen().is_none());
-    let act = answer(
-        &state,
-        request.clone(),
-        notice.seen.clone(),
-        Given::One("0".into()),
-    )
-    .await;
-    assert_eq!(act, Err(changed()));
+    assert_eq!(archive().await, Err(changed()));
     drop(call);
     assert_eq!(screen().unwrap().seen, notice.seen);
-    prompts(&state, "w1", None);
-    let act = answer(&state, request.clone(), notice.seen, Given::One("0".into())).await;
-    assert_eq!(act, Err(changed()));
+
+    // [sessions.live] The prompt looks idle while the client decides
+    // whether to start another turn.
+    idle(Some(vapor_proto::home::TurnEnd::Checking.label().into()));
+    assert!(screen().is_none());
+    assert_eq!(archive().await, Err(changed()));
+    idle(None);
+    assert_eq!(screen().unwrap().seen, notice.seen);
+
+    prompts(&state, "s1", None);
+    assert_eq!(archive().await, Err(changed()));
     let db = state.vapor_store().unwrap();
     assert!(
         db.notification(&request)
@@ -999,6 +1030,10 @@ async fn a_resumed_worker_prevents_archiving_from_an_older_screen() {
             .is_none()
     );
     assert!(screen().is_none());
+    assert_eq!(
+        db.mission_record(&id).unwrap().unwrap().status,
+        vapor_proto::missions::Status::Paused
+    );
 }
 
 // [missions.stop] [queue.changed] An interruption during startup cannot
@@ -1102,6 +1137,37 @@ async fn an_answer_reaches_the_asker_only_for_the_words_the_person_saw() {
     assert_eq!(resolution.value, Some(json!("Postgres")));
     let again = answer(&state, id, asked.seen, given).await;
     assert_eq!(again, Err(No::new(Refusal::Gone, "Already answered.")));
+}
+
+// [missions.stop] Only the lifecycle notice gets the new heading after an upgrade.
+#[test]
+fn a_saved_result_explains_the_pause_without_rewriting_the_report() {
+    let state = state();
+    let db = state.vapor_store().unwrap();
+    let mut content = content("Mission finished", None, CHOICE);
+    content.need = Asks::Review;
+    content.origin.signal = "manager".into();
+    content.origin.how = How::Declared;
+    content.refs.mission = Some("m-weekly".into());
+    content.body = Some("Mission finished with two findings.".into());
+    let id = open(&state, content, 1);
+    let mut row = db.notification(&id).unwrap().unwrap();
+    let review = need(&state, Some(&db), &row, None).unwrap();
+    assert!(review.text.starts_with("Mission finished\n"));
+    row.key = "mission/m-weekly/notice/lifecycle".into();
+    let result = need(&state, Some(&db), &row, None).unwrap();
+    assert!(
+        result
+            .text
+            .starts_with(vapor_core::missions::stop::COMPLETION_TITLE)
+    );
+    assert!(
+        result
+            .text
+            .ends_with("\nMission finished with two findings.")
+    );
+    assert_eq!(result.seen, review.seen);
+    assert_eq!(result.reply, review.reply);
 }
 
 #[test]
@@ -1312,22 +1378,67 @@ async fn sessions_cannot_change_the_computers_idle_behavior() {
 
 // [screen.foot] [screen.person-only]
 #[tokio::test]
-async fn the_local_person_can_turn_both_idle_requests_on_and_off() {
+async fn both_idle_requests_follow_the_local_person_through_a_restart() {
+    use std::time::Duration;
+    use vapor_os::keep_awake::IdleInhibitor;
     use vapor_proto::home::WakeMode::{Automatic, Awake, Unlocked};
-    let state = state();
-    if !vapor_os::keep_awake::IdleInhibitor::DISPLAY {
+    if !IdleInhibitor::DISPLAY {
         return;
     }
-    for (from, to) in [(Automatic, Awake), (Awake, Unlocked), (Unlocked, Automatic)] {
+    let limit = Duration::from_secs(10);
+    let home = tempfile::tempdir().unwrap();
+    let file = home.path().join(vapor_proto::settings::Saved::FILE);
+    let service = || {
+        let state = state().with_home_dir(home.path().into());
+        crate::awake::start(&state);
+        state
+    };
+    let ask = async |state: &DaemonState, from, to| {
         let request = HomeRequest::SetWake { from, to };
-        let (status, reply) = post(&state, OUTSIDE, "person", ACT, &request).await;
+        let (status, reply) = post(state, OUTSIDE, "person", ACT, &request).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(
-            serde_json::from_slice::<HomeReply>(&reply).unwrap(),
-            HomeReply::Done
-        );
+        serde_json::from_slice::<HomeReply>(&reply).unwrap()
+    };
+    // An update can replace the program in the same process. The Mac then keeps its request.
+    let mut left = IdleInhibitor::acquire().unwrap();
+    let mut state = service();
+    let ended = async {
+        while left.is_held() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(limit, ended)
+        .await
+        .expect("no switch could turn it off");
+    for (from, to) in [(Automatic, Awake), (Awake, Unlocked), (Unlocked, Automatic)] {
+        assert_eq!(ask(&state, from, to).await, HomeReply::Done);
         assert_eq!(crate::home::read(&state).wake.mode, to);
+        let saved = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(saved.contains("wake"), to != Automatic, "{saved}");
+        // An update starts another service. The switch comes back without a key press.
+        state = service();
+        let mut changes = state.home_signal().subscribe();
+        let restored = async {
+            while crate::home::read(&state).wake.mode != to {
+                changes.changed().await.unwrap();
+            }
+        };
+        tokio::time::timeout(limit, restored)
+            .await
+            .unwrap_or_else(|_| panic!("{to:?} is gone after the restart"));
     }
+    // The switch still works when Vapor can't save it, and the person learns why.
+    std::fs::write(&file, "{").unwrap();
+    let HomeReply::Refused { why, say } = ask(&state, Automatic, Awake).await else {
+        panic!("the file can't be read")
+    };
+    assert_eq!(why, Refusal::Unsaved);
+    assert!(
+        say.starts_with("Vapor may forget this when it restarts."),
+        "{say}"
+    );
+    assert_eq!(crate::home::read(&state).wake.mode, Awake);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "{");
 }
 
 // [queue.changed] [queue.answer-once]

@@ -34,12 +34,14 @@ pub const INBOX_COALESCED: &str = "coalesced";
 pub const INBOX_READER_KEEP_SECS: u64 = 90 * 24 * 60 * 60;
 
 const LANDING_COLUMNS: &str = "id, host, repo, pr, url, merge, merge_method, phase, head_sha, \
-    merge_sha, state_json, created, updated, next_poll, cancel_requested, merge_event, withdrawals, recall_started, recall_failures, reviewed_head, reviewed_base";
+    merge_sha, state_json, created, updated, next_poll, cancel_requested, merge_event, withdrawals, recall_started, recall_failures, reviewed_head, reviewed_base, queue_warning, queue_published";
 
 /// Bring existing landing and inbox tables up to date without rebuilding them.
 /// Another process opening the same file may add it first, between the check and
 /// this: the column is there either way.
 pub(crate) fn migrate(conn: &SqliteConn) -> Result<(), String> {
+    const ADD_WARNING: &str = "ALTER TABLE landings ADD COLUMN queue_warning TEXT";
+    let mut legacy_queue = false;
     for column in [
         "ALTER TABLE landings ADD COLUMN reviewed_head TEXT",
         "ALTER TABLE landings ADD COLUMN reviewed_base TEXT",
@@ -47,6 +49,8 @@ pub(crate) fn migrate(conn: &SqliteConn) -> Result<(), String> {
         "ALTER TABLE landings ADD COLUMN merge_event TEXT DEFAULT NULL",
         "ALTER TABLE landings ADD COLUMN recall_started INTEGER DEFAULT NULL",
         "ALTER TABLE landings ADD COLUMN recall_failures INTEGER NOT NULL DEFAULT 0",
+        ADD_WARNING,
+        "ALTER TABLE landings ADD COLUMN queue_published INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE landings ADD COLUMN merge_method TEXT NOT NULL DEFAULT 'squash'",
         // The message whose typed line carries this one's news: set while both
         // are claimed, so settling that message settles this one.
@@ -56,12 +60,14 @@ pub(crate) fn migrate(conn: &SqliteConn) -> Result<(), String> {
         "ALTER TABLE landing_sessions ADD COLUMN muted INTEGER NOT NULL DEFAULT 0",
         // A session can leave without withdrawing another caller's request.
         "ALTER TABLE landing_sessions ADD COLUMN wants_merge INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE landing_sessions ADD COLUMN reviewed_through INTEGER NOT NULL DEFAULT 0",
         // A person waiting outside any session also owns a watch.
         "ALTER TABLE landings ADD COLUMN person_watch INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE landings ADD COLUMN person_merge INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE landings ADD COLUMN withdrawals INTEGER NOT NULL DEFAULT 0",
     ] {
         match conn.exec_batch(column) {
+            Ok(()) if column == ADD_WARNING => legacy_queue = true,
             Err(err) if err.contains("duplicate column") => {}
             other => other?,
         }
@@ -69,7 +75,8 @@ pub(crate) fn migrate(conn: &SqliteConn) -> Result<(), String> {
     // [land.commit] Older watches lack a reviewed target. Withdraw once and
     // wake the supervisor to recall any queued merge using its saved receipt.
     // After a rollback, 0.7.85 can change only the shared merge bit. Reconcile
-    // the owners after withdrawing unbound requests.
+    // the owners after withdrawing unbound requests. An approval granted
+    // by an older daemon also retires earlier review warnings.
     conn.exec_batch(
         "UPDATE landings SET merge = 0, withdrawals = withdrawals + 1, next_poll = 0
          WHERE merge AND next_poll IS NOT NULL
@@ -82,6 +89,10 @@ pub(crate) fn migrate(conn: &SqliteConn) -> Result<(), String> {
          WHERE next_poll IS NOT NULL AND NOT EXISTS (
              SELECT 1 FROM landing_sessions WHERE landing_id = landings.id
          );
+         UPDATE landing_sessions AS reader SET reviewed_through = watch.withdrawals
+         FROM landings AS watch
+         WHERE reader.landing_id = watch.id AND watch.merge AND watch.next_poll IS NOT NULL
+           AND reader.reviewed_through < watch.withdrawals;
          UPDATE landing_sessions SET wants_merge = 1 WHERE landing_id IN (
              SELECT id FROM landings WHERE next_poll IS NOT NULL AND merge
              AND NOT person_merge AND NOT EXISTS (
@@ -89,8 +100,90 @@ pub(crate) fn migrate(conn: &SqliteConn) -> Result<(), String> {
                  WHERE owner.landing_id = landings.id AND owner.wants_merge
              )
          );",
-    )
+    )?;
+    // Import acknowledgments once. During later upgrades the current
+    // warning ID takes precedence over detail saved before a queue exit.
+    if legacy_queue {
+        conn.exec_batch(
+            "UPDATE landings AS l SET queue_warning = 'legacy-' || id, queue_published = 1
+             WHERE phase = 'merging' AND next_poll IS NOT NULL
+               AND CASE WHEN json_valid(state_json) THEN json_extract(state_json, '$.in_merge_queue') END
+               AND (EXISTS (SELECT 1 FROM notifications
+                            WHERE key = 'landing-queue/' || l.id AND state = 'resolved')
+                 OR EXISTS (SELECT 1 FROM session_inbox AS i
+                            WHERE i.source = 'landing-queue' AND i.state = 'delivered'
+                              AND (i.id = 'landing-queue/' || l.id
+                                   OR i.id = 'landing-queue/' || l.id || '/to/' || i.session)));",
+        )?;
+    }
+    // Older daemons could leave an instruction to remove a pull request
+    // from the queue after saving a confirmed exit. A missing or failed
+    // recall, or an unreadable result, does not establish an exit.
+    let warnings = conn.query(
+        "SELECT key FROM notifications WHERE key GLOB 'landing-queue/*' AND state <> 'resolved'
+         UNION ALL SELECT id FROM session_inbox WHERE id GLOB 'landing-queue/*'
+           AND source = 'landing-queue' AND state IN ('queued', 'claimed') AND outcome IS NULL",
+        &[],
+    )?;
+    let ids: std::collections::BTreeSet<_> = warnings
+        .iter()
+        .filter_map(|row| row.text(0).split('/').nth(1))
+        .collect();
+    for id in ids {
+        if let Some(row) = conn
+            .query_cached(
+                "SELECT host FROM landings WHERE id = ?1 AND (
+               phase IN ('merged', 'advisory') OR
+               (phase = 'abandoned' AND CASE WHEN json_valid(state_json)
+                 THEN json_extract(state_json, '$.recall') = 'recalled' END))",
+                &[id.into()],
+            )?
+            .first()
+        {
+            clear_queue_warning(conn, row.text(0), id)?;
+        } else {
+            // Adopt a pending copy. A subsequent poll can prove the exit
+            // even when the previous daemon discarded its merge receipt.
+            conn.execute(
+                "UPDATE landings SET queue_warning = 'legacy-' || id, queue_published = 1
+                 WHERE id = ?1 AND queue_warning IS NULL",
+                &[id.into()],
+            )?;
+        }
+    }
+    Ok(())
 }
+
+fn clear_queue_warning(conn: &SqliteConn, host: &str, id: &str) -> Result<(), String> {
+    conn.execute(
+        "UPDATE landings SET queue_warning = NULL, queue_published = 0 WHERE id = ?1",
+        &[id.into()],
+    )?;
+    let key = format!("landing-queue/{id}");
+    let write = crate::notifications::Write {
+        host,
+        request_id: None,
+        writer: "",
+        trust: vapor_events::Trust::Internal,
+        now: vapor_events::Timestamp::from_millis(crate::now_ms()),
+    };
+    // A wrapper can acknowledge a live claim until it expires. Cover both
+    // the original unsuffixed key and every copy of this watch's warning.
+    conn.execute(
+        "UPDATE session_inbox SET outcome = ?2,
+           state = CASE WHEN state = 'queued' THEN 'failed' ELSE state END,
+           settled_at = CASE WHEN state = 'queued' THEN ?3 END
+         WHERE source = 'landing-queue' AND state IN ('queued', 'claimed')
+           AND (id = ?1 OR (id >= ?1 || '/' AND id < ?1 || '0'))",
+        &[
+            key.as_str().into(),
+            INBOX_STALE.into(),
+            (write.now.millis() / 1000).into(),
+        ],
+    )?;
+    crate::notifications::clear_in(conn, &write, &key)
+}
+
 const INBOX_COLUMNS: &str = "id, session, wrapper_session, text, source, state, created, \
     claimed_at, settled_at, outcome";
 const INBOX_MODE: &str = "(SELECT delivery_mode FROM session_inbox_meta WHERE message_id = i.id)";
@@ -154,6 +247,8 @@ pub struct LandingSession {
     /// Set when the wrapper started a new conversation (`/new` or `/clear`) so
     /// this earlier landing stops messaging that terminal without cancelling.
     pub muted: bool,
+    /// Review warnings up to this withdrawal predate a fresh approval or this reader.
+    pub reviewed_through: u64,
 }
 
 /// The exact commit and destination authorized by a merge request.
@@ -161,6 +256,13 @@ pub struct LandingSession {
 pub struct LandingReview {
     pub head: String,
     pub base: String,
+}
+
+/// A warning starts with a durable ID. An interrupted delivery retries that ID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueueWarning {
+    pub id: String,
+    pub published: bool,
 }
 
 /// One stored landing.
@@ -187,6 +289,7 @@ pub struct LandingRow {
     /// The first failed attempt to withdraw the current request.
     pub recall_started: Option<u64>,
     pub recall_failures: u64,
+    pub queue_warning: Option<QueueWarning>,
     /// The reducer's state.
     pub state_json: String,
     pub created: u64,
@@ -328,6 +431,24 @@ pub struct InboxRow {
     pub delivery_mode: MessageDeliveryMode,
 }
 
+impl InboxRow {
+    /// [land.commit] The watch and withdrawal key of a request to review again.
+    /// A numeric recall key warns that GitHub could not confirm cancellation.
+    pub fn review_warning(&self) -> Option<(&str, &str)> {
+        if self.source != "landing-recall" {
+            return None;
+        }
+        let (id, key) = self.id.strip_prefix("landing-recall/")?.split_once('/')?;
+        Some((id, key.strip_prefix("review-")?))
+    }
+
+    /// [missions.limit] Pull request and monitor updates that wait with a
+    /// mission worker. A failed cancellation can need attention at any time.
+    pub fn is_worker_wake(&self) -> bool {
+        matches!(self.source.as_str(), "landing" | "monitor") || self.review_warning().is_some()
+    }
+}
+
 fn opt_u64(row: &SqlRow, idx: usize) -> Option<u64> {
     row.0
         .get(idx)
@@ -347,7 +468,7 @@ fn landing_row(conn: &SqliteConn, row: &SqlRow) -> Result<LandingRow, String> {
     let id = row.get_string(0);
     let sessions = conn
         .query(
-            "SELECT session, wrapper_session, registered, muted FROM landing_sessions \
+            "SELECT session, wrapper_session, registered, muted, reviewed_through FROM landing_sessions \
              WHERE landing_id = ?1 ORDER BY registered, session",
             &[id.as_str().into()],
         )?
@@ -357,6 +478,7 @@ fn landing_row(conn: &SqliteConn, row: &SqlRow) -> Result<LandingRow, String> {
             wrapper_session: s.get_opt_string(1),
             registered: s.get_u64(2),
             muted: s.get_i64(3) != 0,
+            reviewed_through: s.get_u64(4),
         })
         .collect();
     Ok(LandingRow {
@@ -383,6 +505,10 @@ fn landing_row(conn: &SqliteConn, row: &SqlRow) -> Result<LandingRow, String> {
             .get_opt_string(19)
             .zip(row.get_opt_string(20))
             .map(|(head, base)| LandingReview { head, base }),
+        queue_warning: row.get_opt_string(21).map(|id| QueueWarning {
+            id,
+            published: row.get_i64(22) != 0,
+        }),
         sessions,
     })
 }
@@ -657,6 +783,12 @@ impl VaporStore {
                              next_poll = ?3 WHERE id = ?1",
                             &[id.as_str().into(), new.merge_method.into(), now.into()],
                         )?;
+                        // [land.commit] Retire earlier warnings for every reader,
+                        // even if the owner switches back to watching before delivery.
+                        conn.execute(
+                            "UPDATE landing_sessions SET reviewed_through = ?2 WHERE landing_id = ?1",
+                            &[id.as_str().into(), row.get_u64(6).into()],
+                        )?;
                     } else if !new.merge && new.preserve_merge {
                         conn.execute(
                             "UPDATE landings SET updated = ?2, next_poll = ?2 \
@@ -730,10 +862,11 @@ impl VaporStore {
             }
             if let Some((session, wrapper)) = new.session {
                 conn.execute(
-                    "INSERT INTO landing_sessions (landing_id, session, wrapper_session, registered, muted, wants_merge)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6 AND (SELECT merge FROM landings WHERE id = ?1))
+                    "INSERT INTO landing_sessions (landing_id, session, wrapper_session, registered, muted, wants_merge, reviewed_through)
+                     SELECT ?1, ?2, ?3, ?4, ?5, ?6 AND merge, withdrawals FROM landings WHERE id = ?1
                      ON CONFLICT(landing_id, session) DO UPDATE SET
                      wrapper_session = excluded.wrapper_session, registered = excluded.registered, muted = 0,
+                     reviewed_through = CASE WHEN muted THEN excluded.reviewed_through ELSE reviewed_through END,
                      wants_merge = CASE WHEN ?7 THEN wants_merge ELSE excluded.wants_merge END
                      WHERE excluded.muted = 0",
                     &[id.as_str().into(), session.into(), opt_text(wrapper), now.into(), muted.into(),
@@ -993,19 +1126,20 @@ impl VaporStore {
 
     /// Drop requests tied to a superseded review, preserving watches and any
     /// auto-merge receipt so the supervisor can attempt withdrawal after a restart.
+    /// Return this withdrawal's number before another reader can leave or reapprove.
     pub fn landing_revoke_review(
         &self,
         id: &str,
         review: &LandingReview,
         now: u64,
-    ) -> Result<bool, String> {
+    ) -> Result<Option<u64>, String> {
         let guard = self.lock();
         let revoked = guard.conn.with_tx(|conn| {
-            let changed = conn.execute(
+            let changed = conn.query(
                 "UPDATE landings SET merge=0, person_merge=0, withdrawals=withdrawals+1,
                  updated=?4, next_poll=?4
                  WHERE id=?1 AND merge AND reviewed_head=?2 AND reviewed_base=?3
-                 AND cancel_requested IS NULL AND next_poll IS NOT NULL",
+                 AND cancel_requested IS NULL AND next_poll IS NOT NULL RETURNING withdrawals",
                 &[
                     id.into(),
                     review.head.as_str().into(),
@@ -1013,13 +1147,14 @@ impl VaporStore {
                     now.into(),
                 ],
             )?;
-            if changed != 0 {
-                conn.execute(
-                    "UPDATE landing_sessions SET wants_merge=0 WHERE landing_id=?1",
-                    &[id.into()],
-                )?;
-            }
-            Ok(changed != 0)
+            let Some(row) = changed.first() else {
+                return Ok(None);
+            };
+            conn.execute(
+                "UPDATE landing_sessions SET wants_merge=0 WHERE landing_id=?1",
+                &[id.into()],
+            )?;
+            Ok(Some(row.get_u64(0)))
         })?;
         self.record_commit();
         Ok(revoked)
@@ -1080,6 +1215,50 @@ impl VaporStore {
         )?;
         self.record_commit();
         Ok(changed > 0)
+    }
+
+    /// [land.commit] Remember the warning before the first inbox write.
+    /// Polls and approvals during one queue entry share its ID.
+    pub fn landing_begin_queue_warning(&self, id: &str) -> Result<String, String> {
+        let warning = crate::notifications::fresh_id()?;
+        self.write_tx(|conn| {
+            conn.query(
+                "UPDATE landings SET queue_warning = coalesce(queue_warning, ?2)
+                 WHERE id = ?1 AND next_poll IS NOT NULL RETURNING queue_warning",
+                &[id.into(), warning.as_str().into()],
+            )?
+            .first()
+            .map(|row| row.get_string(0))
+            .ok_or_else(|| "The watch ended.".to_owned())
+        })
+    }
+
+    /// Only the current entry can accept a publication receipt.
+    pub fn landing_queue_published(&self, id: &str, warning: &str) -> Result<(), String> {
+        self.write_tx(|conn| {
+            conn.execute(
+                "UPDATE landings SET queue_published = 1 WHERE id = ?1 AND queue_warning = ?2",
+                &[id.into(), warning.into()],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// GitHub confirmed an exit. Retire the marker, pending messages, and
+    /// the person's fallback together, even before the next landing save.
+    pub fn landing_clear_queue_warning(&self, id: &str, warning: &str) -> Result<(), String> {
+        self.write_tx(|conn| {
+            if !conn
+                .query_cached(
+                    "SELECT 1 FROM landings WHERE id = ?1 AND queue_warning = ?2",
+                    &[id.into(), warning.into()],
+                )?
+                .is_empty()
+            {
+                clear_queue_warning(conn, &self.device.host, id)?;
+            }
+            Ok(())
+        })
     }
 
     /// Count only failed attempts, including those before a restart.
@@ -1300,7 +1479,8 @@ impl VaporStore {
 
     /// Queues a message. Returns `false`, storing nothing, when a message was
     /// already stored under `put.id`, whatever became of it. Also deletes messages
-    /// older than [`INBOX_KEEP_SECS`], except pending notices for unread work.
+    /// older than [`INBOX_KEEP_SECS`], except recent mission claims and receipts
+    /// and pending notices for unread work.
     pub fn inbox_put(&self, put: &InboxPut<'_>, now: u64) -> Result<bool, String> {
         self.inbox_put_with_meta(put, None, now)
     }
@@ -1359,14 +1539,21 @@ impl VaporStore {
                 message_id = Self::landing_message_id(conn, put.id, put.session)?;
             }
             let cutoff = [now.saturating_sub(INBOX_KEEP_SECS).into()];
-            // A hold or pause can outlast inbox retention. Preserve the
-            // original claim ID until this delivery settles or is superseded.
+            // [missions.recover] [work.request] Work notices share the stored
+            // source with mission instructions. Only instructions need recent
+            // delivery evidence after a pause. Keep unread work until opened.
             conn.execute(
                 "DELETE FROM session_inbox WHERE created < ?1 AND NOT (
-                    source = 'mission' AND state IN ('queued', 'claimed') AND EXISTS (
-                        SELECT 1 FROM work_delivery d JOIN work_records w ON w.id = d.work
-                        WHERE d.message = session_inbox.id AND d.session = session_inbox.session
-                          AND d.opened IS NULL AND w.open = 1
+                    source = 'mission' AND (
+                        (id GLOB 'mission/*' AND (
+                            (state = 'claimed' AND COALESCE(claimed_at, 0) >= ?1)
+                            OR (state = 'delivered' AND COALESCE(settled_at, 0) >= ?1)
+                        ))
+                        OR (state IN ('queued', 'claimed') AND EXISTS (
+                            SELECT 1 FROM work_delivery d JOIN work_records w ON w.id = d.work
+                            WHERE d.message = session_inbox.id AND d.session = session_inbox.session
+                              AND d.opened IS NULL AND w.open = 1
+                        ))
                     )
                  )",
                 &cutoff,
@@ -1497,8 +1684,7 @@ impl VaporStore {
                 let told = match row.source.as_str() {
                     "mission" => crate::missions::may_tell(conn, &row.session, &row.id, now)?,
                     "work" => crate::work::delivery::may_tell(conn, row, now)?,
-                    // A check that failed or a monitor wake gives a worker something to do too.
-                    "landing" | "monitor" => !crate::missions::rests(conn, &row.session, now)?,
+                    _ if row.is_worker_wake() => !crate::missions::rests(conn, &row.session, now)?,
                     _ => true,
                 };
                 if !told {
@@ -1510,6 +1696,10 @@ impl VaporStore {
             let mut expired = Vec::new();
             waiting.retain(|row| {
                 if withheld.contains(&row.id) {
+                    return false;
+                }
+                if row.outcome.as_deref() == Some(INBOX_STALE) {
+                    expired.push((row.id.clone(), INBOX_STALE.to_owned()));
                     return false;
                 }
                 if InboxMessage::live_deadline(&row.id, row.delivery_mode, row.created)
@@ -1559,6 +1749,7 @@ impl VaporStore {
             if claimed == 0 {
                 return Ok(None);
             }
+            crate::missions::tell_changed(conn, &claim.id)?;
             for carried in claim.carries.iter().filter(|id| **id != claim.id) {
                 conn.execute(
                     "UPDATE session_inbox SET state = 'claimed', claimed_at = ?3, carrier = ?4 \
@@ -1626,6 +1817,9 @@ impl VaporStore {
                 ],
             )?;
             if changed > 0 {
+                if outcome == InboxSettle::SENT {
+                    crate::missions::tell_changed(conn, id)?;
+                }
                 conn.execute(
                     "UPDATE session_inbox SET state = ?3, outcome = ?4, settled_at = ?5, \
                      carrier = NULL WHERE carrier = ?1 AND wrapper_session = ?2 \
@@ -1814,7 +2008,8 @@ mod tests {
                 .conn
                 .exec_batch(
                     "ALTER TABLE landings DROP COLUMN reviewed_head;
-                     ALTER TABLE landings DROP COLUMN reviewed_base;",
+                     ALTER TABLE landings DROP COLUMN reviewed_base;
+                     ALTER TABLE landing_sessions DROP COLUMN reviewed_through;",
                 )
                 .unwrap();
         }
@@ -1823,6 +2018,7 @@ mod tests {
         assert!(!row.merge);
         assert_eq!(row.withdrawals, 1);
         assert_eq!(row.sessions[0].session, "a");
+        assert_eq!(row.sessions[0].reviewed_through, 0);
         assert_eq!(row.merge_sha.as_deref(), Some("aaa1"));
         assert_eq!(row.merge_event.as_deref(), Some("receipt"));
         assert_eq!(db.landing_due(HOST, 13, 1).unwrap(), [row]);
@@ -1859,6 +2055,129 @@ mod tests {
         );
     }
 
+    // [land.commit] Only a recorded exit retires a warning from an older daemon.
+    #[test]
+    fn an_upgrade_retires_only_queue_warnings_with_a_confirmed_outcome() {
+        let db = VaporStore::open_in_memory(HOST).unwrap();
+        for (pr, phase, state_json, cleared) in [
+            (1, "merged", "{}", true),
+            (2, "advisory", "{}", true),
+            (3, "abandoned", r#"{"recall":"recalled"}"#, true),
+            (4, "abandoned", r#"{"recall":"failed"}"#, false),
+            (5, "abandoned", "{", false),
+            (6, "merging", "{}", false),
+        ] {
+            let id = format!("l-{pr}");
+            db.landing_register(&new(&id, pr, "record-1"), 3).unwrap();
+            let pending = (phase == "merging").then_some(30);
+            let end = LandingSave {
+                state_json,
+                ..save(&id, phase, pending)
+            };
+            assert!(db.landing_save(&end, 4).unwrap());
+            let key = format!("landing-queue/{id}/to/record-1");
+            let warning = InboxPut {
+                source: "landing-queue",
+                ..put(&key, "Check the queue.")
+            };
+            assert!(db.inbox_put(&warning, 5).unwrap());
+            migrate(&db.lock().conn).unwrap();
+            let recovered = db.landing(&id).unwrap().unwrap().queue_warning;
+            assert_eq!(recovered.is_some_and(|w| w.published), !cleared);
+            let rows = db.inbox("record-1").unwrap();
+            let row = rows.iter().find(|r| r.id == key).unwrap();
+            assert_eq!(
+                row.outcome.as_deref(),
+                cleared.then_some(INBOX_STALE),
+                "{phase} {state_json}"
+            );
+        }
+    }
+
+    // [land.commit] Upgrading during one queue entry cannot repeat a warning.
+    #[test]
+    fn an_upgrade_keeps_a_delivered_queue_warning_during_the_same_entry() {
+        let db = VaporStore::open_in_memory(HOST).unwrap();
+        db.landing_register(&new("l-1", 1, "record-1"), 3).unwrap();
+        let active = LandingSave {
+            state_json: r#"{"in_merge_queue":true}"#,
+            ..save("l-1", "merging", Some(40))
+        };
+        db.landing_save(&active, 4).unwrap();
+        let warning = InboxPut {
+            source: "landing-queue",
+            ..put("landing-queue/l-1", "Check the queue.")
+        };
+        assert!(db.inbox_put(&warning, 5).unwrap());
+        let (key, _) = db.inbox_claim("wrapper-1", 6).unwrap().unwrap();
+        assert!(db.inbox_settle("wrapper-1", &key, "sent", 7).unwrap());
+        {
+            let guard = db.lock();
+            guard
+                .conn
+                .exec_batch(
+                    "ALTER TABLE landings DROP COLUMN queue_warning;
+                 ALTER TABLE landings DROP COLUMN queue_published;",
+                )
+                .unwrap();
+            migrate(&guard.conn).unwrap();
+        }
+        let saved = || db.landing("l-1").unwrap().unwrap().queue_warning;
+        let current = saved().expect("the same entry");
+        assert!(current.published);
+        db.landing_clear_queue_warning("l-1", &current.id).unwrap();
+        // A later migration after an interrupted exit must not readopt the key.
+        migrate(&db.lock().conn).unwrap();
+        assert_eq!(saved(), None);
+    }
+
+    // [land.commit] A previous daemon approved the next head but did not record
+    // which warnings it replaced. Switching to watch-only must not revive them.
+    #[test]
+    fn an_upgrade_retires_review_warnings_through_the_live_approval() {
+        let dir = crate::TestDir::new("landing-earlier-approval");
+        let path = dir.join("vapor.db");
+        let request = NewLanding {
+            upgrade_merge: true,
+            ..new("watch", 84, "a")
+        };
+        let mut review = LandingReview {
+            head: "a".repeat(40),
+            base: "main".into(),
+        };
+        {
+            let db = VaporStore::open(&path, HOST).unwrap();
+            db.landing_join_after_lookup(&request, true, 10, None, None, Some(&review))
+                .unwrap();
+            assert_eq!(
+                db.landing_revoke_review("watch", &review, 10).unwrap(),
+                Some(1)
+            );
+            let before = db.landing("watch").unwrap();
+            review.head = "b".repeat(40);
+            db.landing_join_after_lookup(&request, true, 10, None, before.as_ref(), Some(&review))
+                .unwrap();
+            db.lock()
+                .conn
+                .exec_batch("ALTER TABLE landing_sessions DROP COLUMN reviewed_through")
+                .unwrap();
+        }
+        let db = VaporStore::open(&path, HOST).unwrap();
+        let active = db.landing("watch").unwrap().unwrap();
+        assert!(active.merge);
+        assert_eq!(active.review, Some(review));
+        assert_eq!(active.sessions[0].reviewed_through, 1);
+        let watch = NewLanding {
+            merge: false,
+            upgrade_merge: false,
+            ..request
+        };
+        db.landing_register(&watch, 10).unwrap();
+        let after = db.landing("watch").unwrap().unwrap();
+        assert!(!after.merge);
+        assert_eq!(after.sessions[0].reviewed_through, 1);
+    }
+
     // [land.commit]
     #[test]
     fn a_review_survives_restart_and_a_late_poll_cannot_replace_it() {
@@ -1890,7 +2209,7 @@ mod tests {
         };
         db.landing_join_after_lookup(&replacement, true, 11, None, Some(&before), Some(&other))
             .unwrap();
-        assert!(!db.landing_revoke_review("watch", &first, 12).unwrap());
+        assert_eq!(db.landing_revoke_review("watch", &first, 12).unwrap(), None);
         assert!(
             !db.landing_begin_merge("watch", &first.head, Some("main"))
                 .unwrap()

@@ -253,12 +253,12 @@ impl Sessions {
         let mut tokens = Vec::new();
         let mut compact = String::new();
         let request = if needs == 1 { "needs you" } else { "need you" };
-        let working_tone = if active { Tone::Flow } else { Tone::Dim };
+        let working_tone = if active { Tone::Working } else { Tone::Dim };
         for (count, word, mark, tone) in [
             (needs, request, "!", Tone::Caution),
             (done, "done", "✓", Tone::Good),
             (idle, "idle", "○", Tone::Dim),
-            (landing, "landing", "↗", Tone::Flow),
+            (landing, "landing", "↗", Tone::Working),
             (working, "working", "●", working_tone),
         ] {
             if count == 0 {
@@ -512,8 +512,9 @@ impl Sessions {
             (Code::Down, _) => self.go(self.index + 1, &items),
             (Code::PageUp, _) if self.open => self.go(self.index.saturating_sub(page), &items),
             (Code::PageDown, _) if self.open => self.go(self.index + page, &items),
-            (Code::Home, _) if self.open => self.go(0, &items),
-            (Code::End, _) if self.open => self.go(usize::MAX, &items),
+            // Once there are words, both go to the ends of those.
+            (Code::Home, _) if self.open && self.field.is_empty() => self.go(0, &items),
+            (Code::End, _) if self.open && self.field.is_empty() => self.go(usize::MAX, &items),
             (Code::Esc, _) => {
                 if !self.back(home, cx) {
                     return Did::Pass;
