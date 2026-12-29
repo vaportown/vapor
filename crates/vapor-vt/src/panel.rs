@@ -41,7 +41,7 @@ pub enum ClaudePanel {
 /// What `lines`, the whole of a terminal `cols` wide, show in place of Claude Code's editor.
 ///
 /// The last row at the left edge is the dialog's rule. Its title is indented by two spaces, and
-/// tabs can follow. The requests that Claude Code names itself are indented by one. A title that
+/// tabs can follow. The requests that Claude Code names itself have another indent. A title that
 /// is a command keeps only the command, so the words of a side question stay out.
 #[must_use]
 pub fn claude_panel(lines: &[String], cols: usize) -> Option<ClaudePanel> {
@@ -699,6 +699,17 @@ mod tests {
             .concat(),
             // The transcript, and an editor for something else than a message.
             &[DIALOG, "  Showing detailed transcript · ctrl+o to toggle"],
+            &[
+                DIALOG,
+                "  Effort",
+                "",
+                "  esc to close",
+                "",
+                DIALOG,
+                "⏺ That was the panel.",
+                DIALOG,
+                "  Showing detailed transcript · ctrl+o to toggle",
+            ],
             &[DIALOG, "! ", DIALOG, "  ! for shell mode"],
             &[
                 DIALOG,

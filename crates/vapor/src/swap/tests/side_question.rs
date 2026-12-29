@@ -53,6 +53,7 @@ struct Session {
     _reader: ScriptedReader,
     written: BufWriter,
     tracker: StatusTracker,
+    approval: Option<ApprovalNotice>,
     start: Instant,
     second: u64,
 }
@@ -66,6 +67,7 @@ impl Session {
             _reader,
             written,
             tracker: StatusTracker::new(SessionId("s".into()), start, pace),
+            approval: None,
             start,
             second: 0,
         }
@@ -80,9 +82,10 @@ impl Session {
                 self.tracker.set_base(base);
             }
             let question = self.pty.pending_question(&view, false);
+            let (tracker, approval) = (&mut self.tracker, self.approval);
             let (mut last, mut out) = (None, Vec::new());
             self.pty
-                .sync_permission(&mut self.tracker, question, None, &mut out, &mut last)
+                .sync_permission(tracker, question, approval, &mut out, &mut last)
                 .unwrap();
             let now = self.start + Duration::from_secs(at);
             self.tracker.poll(now, at, false)
@@ -376,6 +379,10 @@ fn a_question_on_the_screen_keeps_its_own_words() {
             Some(new),
         ),
         (
+            asks(parser) + &report("blocked", "dialog open"),
+            Some(vapor_proto::CLIENT_QUESTION),
+        ),
+        (
             asks(parser) + &report("blocked:kind=question", "Is token=fixture-value old?"),
             Some("Is token=[redacted] old?"),
         ),
@@ -399,14 +406,18 @@ fn a_question_on_the_screen_keeps_its_own_words() {
         let expected = expected.and_then(|words| waits(AttentionKind::Question, words));
         assert_eq!(session.shows(&frame), Vec::from_iter(expected), "{frame}");
     }
-    // The person can answer it although Vapor has text that it couldn't send.
-    let mut session = Session::new();
-    session.pty.blocked_handoff =
-        PromptDelivery::Refused(TypedTextRefused::Control).blocked("fixture", false);
-    let expected = waits(AttentionKind::Question, old);
-    let told = session.shows(&(asks(parser) + named));
-    assert_eq!(told, Vec::from_iter(expected));
-    assert!(session.written.text().is_empty());
+    // The person can answer it although Vapor has text that it couldn't send, or doesn't know yet
+    // that the approval before it is over.
+    let refused = PromptDelivery::Refused(TypedTextRefused::Control).blocked("fixture", false);
+    for (blocked, approval) in [(refused, None), (None, Some(ApprovalNotice::Reviewing))] {
+        let mut session = Session::new();
+        session.pty.blocked_handoff = blocked;
+        session.approval = approval;
+        let expected = waits(AttentionKind::Question, old);
+        let told = session.shows(&(asks(parser) + named));
+        assert_eq!(told, Vec::from_iter(expected), "{approval:?}");
+        assert!(session.written.text().is_empty());
+    }
 }
 
 /// Vapor answers this question itself once it can read it. The title is all that a wrong picture
