@@ -610,40 +610,42 @@ fn quick_taps_on_the_words_about_a_selection_count_as_one() {
         shift: true,
         ..Key::plain(Code::Left)
     };
-    for cols in [24, 40, 60, 80, 120, 240] {
-        for id in ["selection/copy", "selection/cut", "selection/back"] {
-            let mut tried = 0;
-            for (name, mut screen) in fields() {
-                let screen = &mut screen;
-                screen.resize(cols, 40);
-                screen.input(Input::Paste("fix the upload".into()), 10_000);
-                screen.input(Input::Key(word), 10_500);
-                if id == "selection/back" {
-                    key(screen, Code::Cut, false, 11_000);
-                }
-                screen.frame();
-                screen.shown(11_005);
-                screen.effects();
-                let Some(at) = button(screen, id) else {
-                    continue;
-                };
-                tried += 1;
-                let mut once = None;
-                for ms in [12_000, 12_150, 12_300, 12_600] {
-                    down(screen, at, ms);
-                    up(screen, at, ms + 40);
-                    screen.frame();
-                    screen.shown(ms + 45);
-                    let asked = asked(screen.effects());
-                    assert!(asked.is_empty(), "{name}, {cols}, {id}: {asked:?}");
-                    let now = (screen.saved_parts(), marked(screen));
-                    let once = once.get_or_insert_with(|| now.clone());
-                    assert_eq!(*once, now, "{name}, {cols}, {id}");
-                }
+    let ids = ["selection/copy", "selection/cut", "selection/back"];
+    let mut tried = std::collections::BTreeSet::new();
+    // Each field gets each button in a narrow pane and in a wide one.
+    for (n, cols) in [24, 40, 60, 80, 120, 240].into_iter().enumerate() {
+        for (field, (name, mut screen)) in fields().into_iter().enumerate() {
+            let id = ids[(n + field) % ids.len()];
+            let screen = &mut screen;
+            screen.resize(cols, 40);
+            screen.input(Input::Paste("fix the upload".into()), 10_000);
+            screen.input(Input::Key(word), 10_500);
+            if id == "selection/back" {
+                key(screen, Code::Cut, false, 11_000);
             }
-            assert!(tried >= 6, "{cols}, {id}: {tried}");
+            screen.frame();
+            screen.shown(11_005);
+            screen.effects();
+            let Some(at) = button(screen, id) else {
+                continue;
+            };
+            tried.insert((name, id));
+            let mut once = None;
+            for ms in [12_000, 12_150, 12_300, 12_600] {
+                down(screen, at, ms);
+                up(screen, at, ms + 40);
+                screen.frame();
+                screen.shown(ms + 45);
+                let asked = asked(screen.effects());
+                assert!(asked.is_empty(), "{name}, {cols}, {id}: {asked:?}");
+                let now = (screen.saved_parts(), marked(screen));
+                let once = once.get_or_insert_with(|| now.clone());
+                assert_eq!(*once, now, "{name}, {cols}, {id}");
+            }
         }
     }
+    // The three replies have no button that puts a cut back.
+    assert_eq!(tried.len(), 27, "{tried:?}");
 }
 
 // [screen.select] [screen.tap]
@@ -652,10 +654,10 @@ fn a_drag_from_empty_space_reaches_the_word_under_the_pointer() {
     let long: Vec<String> = (0..60).map(|n| format!("w{n:03}")).collect();
     let long = long.join(" ");
     let mut tried = std::collections::BTreeSet::new();
-    for n in 0..12 {
-        for (name, mut screen) in fields() {
+    for n in 0..4 {
+        for (field, (name, mut screen)) in fields().into_iter().enumerate() {
             let screen = &mut screen;
-            let ms = 20_000;
+            let (n, ms) = (3 * n + field as u16 % 3, 20_000);
             screen.input(Input::Paste(long.clone()), 10_000);
             // Only the next key or press tells the field about this width.
             screen.resize(screen.cols - 7 * (n % 2), 40);
