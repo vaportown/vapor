@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 
 """The update from an earlier 0.8 to the programs under test, and the way back. Skipped while these are that release themselves."""
-import json, time
+import json, sqlite3, time
 from collections import Counter
 
 from home import comes, processes, until
@@ -179,4 +179,72 @@ def mission(home):
     screen.sees("The screen test is fixed.", within=120)
     briefs = [call for call in home.calls("prompt") if "Fix the screen test" in call["prompt"]]
     home.check(len(briefs) == 1, f"its worker was started {len(briefs)} times")
+    me.all_well()
+
+
+def counted(me):
+    """For each login: tenths of a percent an hour, now and usually, and how many points its curve has behind it."""
+    return {login["id"].split(":")[0]: (login.get("speed"), login.get("usual_speed"), len((login.get("week") or {}).get("past", [])))
+            for login in me.feed()["usage"]["logins"]}
+
+
+@journey("usage.login", "usage.line", limit=290)
+def usage(home):
+    """The rates, the forecasts, and the curves of the logins stay through the update, the way back, and a second update. The earlier version
+    counted the readings of Codex only from its own start on, as 0.8.19 did after its update, and showed nothing for that login."""
+    home.approvals("off")
+    home.window = (80, 50)
+    resets, used, week = 100, 60, 7 * 86400
+    me = Person(home, clients=("claude", "codex"), since="0.8.20", five=20, week=used, week_resets=resets)
+    names = until(lambda: (feed := me.feed()["usage"]["logins"]) and len(feed) == 2 and all(login.get("read") for login in feed) and [login["id"] for login in feed],
+                  "Vapor doesn't read both logins", 100)
+    home.vapor("daemon", "stop")
+    now = int(time.time())
+    begins = now + resets * 3600 - week
+    with sqlite3.connect(home.root / ".local/share/vapor/vapor.db") as db:
+        db.execute("delete from usage_readings")
+        times = range(begins + 60, now - 300, 1800)
+        for name in names:
+            db.executemany("insert into usage_readings values (?,?,?,?,?,?,?,?)",
+                           [(name, at, min(at + 1740, now - 200), round(100 * used * (n + 1) / len(times)), begins + week, week, None, None) for n, at in enumerate(times)])
+    db.close()
+    file = home.root / ".config/vapor/pool.json"
+    pool = json.loads(file.read_text())
+    series = json.loads(pool["metadata"]["usage_series"])
+    home.say("0.8.20 counts from:", {name: round((now - one["since"]) / 60) for name, one in series.items()}, "minutes ago")
+    for name, one in series.items():
+        if name.startswith("claude:"):
+            one["since"] = begins
+    pool["metadata"]["usage_series"] = json.dumps(series)
+    file.write_text(json.dumps(pool))
+    home.vapor("daemon", "start")
+    me.runs(me.old)
+    before = until(lambda: (seen := counted(me))["claude"][2] and seen, lambda: f"0.8.20 has no curve for Claude: {counted(me)}", 60)
+
+    def whole():
+        """What is known about each login, once every one has a curve."""
+        seen = counted(me)
+        return seen if all(points for _, _, points in seen.values()) else None
+    home.say("in 0.8.20:", before)
+    home.check(before["codex"] == (None, None, 0), f"0.8.20 has something for Codex: {before['codex']}")
+    screen = me.open()
+    screen.picture("before")
+    screen.end()
+    for time_ in ("first", "second"):
+        screen = me.update()
+        began = time.monotonic()
+        after = until(whole, lambda: f"something is missing after the {time_} update: {counted(me)}", 60)
+        home.say(f"after the {time_} update, {time.monotonic() - began:.0f} s later:", after)
+        for client, (speed, usual, points) in after.items():
+            home.check(speed and usual and points > 10, f"after the {time_} update {client} has {(speed, usual, points)}")
+        home.check(abs(after["claude"][1] - before["claude"][1]) <= 1, f"Claude's usual rate was {before['claude'][1]} and is {after['claude'][1]}")
+        screen.sees("empty ~")
+        screen.picture(f"closed-{time_}")
+        screen.tap("USAGE")
+        screen.sees("Rate", "%/h", "empty ~")
+        screen.picture(f"opened-{time_}")
+        screen.key("esc")
+        screen.end()
+        if time_ == "first":
+            me.go_back()
     me.all_well()

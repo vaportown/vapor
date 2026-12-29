@@ -11,6 +11,7 @@ from pathlib import Path
 
 from home import comes, until
 from journeys import journey
+from journeys.usage import ROW
 
 WORK = {"Fix the upload": [["work", 2], ["say", "The retry starts too early."], ["did", "read", "src/upload.rs"], ["work", 1], ["limit", "five", 7200]]}
 
@@ -488,8 +489,10 @@ def free_reset(home):
     me.picture("claimed")
     said = until(lambda: [r for r in home.calls("step") if r["step"] == "say"][1:], "the session doesn't go on after the claimed reset", 200)[0]["at"]
     home.check(said - claimed < 45, f"the session goes on {said - claimed:.0f} s after the claimed reset, with the next reading of every login")
-    me.sees("1 idle", "100%", within=60)
+    me.sees("1 idle", within=60)
     me.misses("No login has room", "free reset")
+    me.tap(ROW.format("ana"), row=-1, cols=54)
+    me.sees("100% left", within=60)
     me.picture("after")
     home.check(len(home.calls("reset claimed")) == 1 and len(home.calls("prompt")) == 2, "it claimed or went on more than once")
 

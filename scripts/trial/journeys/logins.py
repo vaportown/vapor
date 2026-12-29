@@ -43,7 +43,9 @@ def reads(me, words):
 
 
 def keep_separate(me):
-    me.sees("ben 59%", within=100)  # The first reading changes this login's buttons, and Vapor ignores a tap on a button that has just changed.
+    # The first reading changes this login's buttons, and Vapor ignores a tap on a button that has just changed.
+    me.home.wait_for_logins(2)
+    me.misses("not read")
     me.tap(" ben ", row=-1)
     me.tap("Keep separate…")
     reads(me, "Shared guidance and automatic switches stop here")

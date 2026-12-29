@@ -58,7 +58,7 @@ def reject(home):
         raise Miss(f"typing in the prompt answered a request: {answers(home)}")
     me.tap("Reject")
     me.sees("git push origin notes", "Rename the settings page")
-    me.misses("rm -rf build")
+    me.misses("rm -rf build", cols=54)
     me.tap("Reject")
     me.misses("Reject")
     me.picture("both-rejected")

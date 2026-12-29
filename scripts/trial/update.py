@@ -178,6 +178,7 @@ print(json.dumps(answer))'
         # The installed release and the candidate can expect different formats.
         released = {f"0.8.{n}": n + 1 for n in range(6)}
         released.update({f"0.8.{n}": 7 for n in range(6, 14)})
+        released["0.8.20"] = 14
         version = self.version()
         number = FORMAT if version == self.new else released.get(version, FORMAT)
         return self.ask("GET", f"/v1/home/feed?format={number}", read=lambda answer: json.loads(answer.readline()))["all"]
@@ -214,7 +215,7 @@ print(json.dumps(answer))'
         screen = self.home.screen(f"screen-{self.screens}")
         screen.sees("Describe the work", within=60)  # Vapor itself waits that long for the new service.
         # The prompt comes first, and the rest a moment later.
-        until(lambda: any(words in screen.text() for words in ("Keep these", "Add a login…")), "the screen has only the prompt", 40)
+        until(lambda: any(words in screen.text() for words in ("Keep these", "USAGE")), "the screen has only the prompt", 40)
         if "Keep these" in screen.text():  # What Vapor does by itself, listed once, with the person's own values.
             screen.picture("list")
             time.sleep(0.6)  # A new row takes no Enter for 400 ms.
