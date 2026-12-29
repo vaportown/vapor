@@ -126,10 +126,14 @@ fn terminal_reason(reason: &Value) -> bool {
 }
 
 fn generation_ended(data: &Value, charge: Usd) -> bool {
-    if data["cancelled"] == true
-        || terminal_reason(&data["finish_reason"])
-        || terminal_reason(&data["native_finish_reason"])
+    let reasons = [&data["finish_reason"], &data["native_finish_reason"]];
+    if reasons
+        .iter()
+        .any(|reason| !reason.is_null() && !terminal_reason(reason))
     {
+        return false;
+    }
+    if data["cancelled"] == true || reasons.iter().any(|reason| !reason.is_null()) {
         return true;
     }
     // If OpenRouter omitted both finish_reason fields on a dropped or failed
@@ -142,6 +146,37 @@ fn generation_ended(data: &Value, charge: Usd) -> bool {
 }
 
 pub fn recovery_charge(response: &Value, id: &str, model: &str, canonical: &str) -> Option<Usd> {
+    Some(recovered(response, id, model, canonical)?.charge)
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Recovered {
+    pub charge: Usd,
+    end: End,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum End {
+    Interrupted,
+    Completed(&'static str),
+    Unconfirmed,
+}
+
+impl Recovered {
+    /// Only matching outcomes permit a retry or release a buffered tool.
+    /// The ledger can count a receipt even when neither action is safe.
+    pub fn confirms(self, stream: &Stream) -> bool {
+        match self.end {
+            End::Interrupted => stream.finish_reason.is_none(),
+            End::Completed(reason) => {
+                stream.has_finished() && stream.finish_reason.as_deref() == Some(reason)
+            }
+            End::Unconfirmed => false,
+        }
+    }
+}
+
+pub fn recovered(response: &Value, id: &str, model: &str, canonical: &str) -> Option<Recovered> {
     let data = &response["data"];
     if !valid_generation(id)
         || data["id"] != id
@@ -157,7 +192,37 @@ pub fn recovery_charge(response: &Value, id: &str, model: &str, canonical: &str)
     if !generation_ended(data, charge) {
         return None;
     }
-    Some(charge)
+    // The cost alone does not authorize a second generation. A refusal,
+    // successful completion, or unknown finish can settle without a retry.
+    let mut interrupted = data["cancelled"] == true;
+    for reason in [&data["finish_reason"], &data["native_finish_reason"]] {
+        if reason.is_null() {
+            continue;
+        }
+        match reason.as_str() {
+            Some(
+                "error" | "timeout" | "network_error" | "cancelled" | "canceled" | "server_error",
+            ) => interrupted = true,
+            _ => {
+                interrupted = false;
+                break;
+            }
+        }
+    }
+    let end = if interrupted {
+        End::Interrupted
+    } else if data["cancelled"] != true
+        && let Some(reason) = ["stop", "length", "tool_calls"].into_iter().find(|reason| {
+            data["finish_reason"] == *reason
+                && (data["native_finish_reason"].is_null()
+                    || data["native_finish_reason"] == *reason)
+        })
+    {
+        End::Completed(reason)
+    } else {
+        End::Unconfirmed
+    };
+    Some(Recovered { charge, end })
 }
 
 pub const INVALID: &str =
@@ -196,7 +261,7 @@ fn trailing_accounting_choice(choice: &Value, prior: &str) -> bool {
 
 /// OpenRouter sends one JSON value per data line. No partial event reaches
 /// the terminal. The broker records the generation before forwarding a delta
-/// and waits for both a final receipt and [DONE] before releasing its hold.
+/// and waits for a final receipt before releasing its hold.
 #[derive(Default)]
 pub struct Stream {
     line: Vec<u8>,
@@ -204,9 +269,16 @@ pub struct Stream {
     cost: Option<Usd>,
     finish_reason: Option<String>,
     done: bool,
+    temporary_error: bool,
 }
 
 impl Stream {
+    /// The stream ended with a provider error on this generation.
+    /// A paid retry also needs a separate receipt.
+    pub fn temporary_error(&self) -> bool {
+        self.temporary_error
+    }
+
     pub fn push(&mut self, bytes: &[u8], offer: &Offer) -> Result<Vec<Value>, &'static str> {
         self.decode(bytes, Some(offer), &offer.id)
     }
@@ -222,6 +294,9 @@ impl Stream {
         model: &str,
     ) -> Result<Vec<Value>, &'static str> {
         let mut events = Vec::new();
+        if self.temporary_error {
+            return Ok(events);
+        }
         for part in bytes.split_inclusive(|b| *b == b'\n') {
             if self.line.len().saturating_add(part.len()) > LINE_LIMIT {
                 return Err(INVALID);
@@ -251,6 +326,18 @@ impl Stream {
                     self.done = true;
                 } else {
                     let event: Value = serde_json::from_slice(body).map_err(|_| INVALID)?;
+                    // A conflicting body invalidates even an ID saved from the header.
+                    if self
+                        .generation
+                        .as_deref()
+                        .is_some_and(|previous| event["id"] != previous)
+                        || !event["model"].as_str().is_some_and(|reported| {
+                            offer.map_or(reported == model, |o| o.recognizes(reported))
+                        })
+                    {
+                        self.generation = None;
+                        return Err(INVALID);
+                    }
                     let id = event["id"]
                         .as_str()
                         .filter(|id| {
@@ -263,19 +350,26 @@ impl Stream {
                             }
                         })
                         .ok_or(INVALID)?;
-                    let reported = event["model"].as_str().ok_or(INVALID)?;
-                    if !offer.map_or(reported == model, |o| o.recognizes(reported))
-                        || !event["error"].is_null()
-                        || self
-                            .generation
-                            .as_deref()
-                            .is_some_and(|previous| previous != id)
-                    {
-                        return Err(INVALID);
-                    }
                     let choices = event["choices"].as_array().ok_or(INVALID)?;
                     self.generation.get_or_insert_with(|| id.to_owned());
                     if choices.len() > 1 {
+                        return Err(INVALID);
+                    }
+                    if !event["error"].is_null() {
+                        self.temporary_error = offer.is_some()
+                            && self.finish_reason.is_none()
+                            && choices
+                                .first()
+                                .is_some_and(|c| c["finish_reason"] == "error")
+                            && matches!(
+                                event["error"]["code"].as_u64(),
+                                Some(408 | 429 | 500 | 502 | 503 | 504)
+                            );
+                        if self.temporary_error {
+                            // Earlier deltas in the same read must pass tool review.
+                            self.line.clear();
+                            return Ok(events);
+                        }
                         return Err(INVALID);
                     }
                     if let Some(choice) = choices.first() {
@@ -634,8 +728,56 @@ mod tests {
     }
 
     #[test]
+    fn a_conflicting_stream_cannot_supply_a_recovery_id() {
+        let offer = offer();
+        for (id, model) in [("gen-8", "a/model"), ("gen-7", "other/model")] {
+            let mut stream = Stream {
+                generation: Some("gen-7".into()),
+                ..Stream::default()
+            };
+            let event = json!({"id":id,"model":model,"choices":[]});
+            assert_eq!(
+                stream.push(format!("data: {event}\n\n").as_bytes(), &offer),
+                Err(INVALID)
+            );
+            assert!(stream.generation.is_none());
+        }
+    }
+
+    #[test]
+    fn a_temporary_error_belongs_to_the_selected_generation() {
+        let offer = offer();
+        for (code, model, retry) in [
+            (502, "a/model", true),
+            (401, "a/model", false),
+            (503, "other/model", false),
+        ] {
+            let event = json!({"id":"gen-7","model":model,
+                "error":{"code":code,"message":"untrusted"},
+                "choices":[{"index":0,"delta":{},"finish_reason":"error"}]});
+            let wire = format!("data: {event}\n\n");
+            for split in 0..wire.len() {
+                let mut stream = Stream::default();
+                let bytes = wire.as_bytes();
+                let result = stream
+                    .push(&bytes[..split], &offer)
+                    .and_then(|_| stream.push(&bytes[split..], &offer));
+                assert_eq!(result.is_ok(), retry);
+                assert_eq!(stream.temporary_error(), retry);
+                assert!(stream.receipt().is_none());
+            }
+        }
+    }
+
+    #[test]
     fn initial_cost_without_a_finish_signal_does_not_settle_a_hold() {
         for running in [
+            json!({"data":{"id":"gen-7","model":"a/model","total_cost":0.004,
+                "is_byok":false,"finish_reason":"running","native_finish_reason":"error"}}),
+            json!({"data":{"id":"gen-7","model":"a/model","total_cost":0.004,
+                "is_byok":false,"generation_time":100,"finish_reason":"running"}}),
+            json!({"data":{"id":"gen-7","model":"a/model","total_cost":0.004,
+                "is_byok":false,"generation_time":100,"native_finish_reason":"pending"}}),
             json!({"data":{"id":"gen-7","model":"a/model","total_cost":0,"is_byok":false,
                 "cancelled":false,"finish_reason":null}}),
             json!({"data":{"id":"gen-7","model":"a/model","total_cost":0,"is_byok":false,
@@ -759,6 +901,7 @@ mod tests {
             prop_assert_eq!(whole.receipt(),split.receipt());
             prop_assert_eq!(whole.finished_receipt(),split.finished_receipt());
             prop_assert_eq!(whole.has_finished(),split.has_finished());
+            prop_assert_eq!(whole.temporary_error(),split.temporary_error());
         }
     }
 }

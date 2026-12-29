@@ -7891,7 +7891,9 @@ test -z "$text"
         // next 0.4 s is recorded. A message goes in within 0.1 s of a prompt it may be
         // typed at. Read the key and paint the turn in the same process.
         // Leaving the draft on screen while formatting the key can trigger
-        // the retry for clients that swallow Enter.
+        // the retry for clients that swallow Enter. Send more than one PTY
+        // read of output with the turn. The extra returns leave the same
+        // working screen visible as the reader catches up.
         let menu =
             samples::CLAUDE_COMMAND_APPROVAL.replace(samples::APPROVAL_COMMAND, "rm -rf ~/x");
         let script = format!(
@@ -7915,7 +7917,7 @@ test -z "$text"
                alarm 10;\n\
                print STDERR $draft;\n\
                sysread(STDIN, my $key, 1) == 1 or exit 2;\n\
-               print STDERR $working;\n\
+               print STDERR $working, \"\\r\" x 8192;\n\
                print $key;\n\
              ' '{draft}' '{working}' 2>&3 | od -An -tx1 | tr -d ' \\n')\n\
              sleep 0.1\n\

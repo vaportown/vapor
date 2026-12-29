@@ -11,7 +11,7 @@ use hyper::{Request, Response, StatusCode, header};
 use serde_json::Value;
 use std::time::Duration;
 use tokio::net::TcpStream;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout, timeout_at};
 use tokio_rustls::{TlsConnector, rustls::pki_types::ServerName};
 use vapor_os::secrets::openrouter::Login;
 use vapor_providers::opencode::{
@@ -27,6 +27,10 @@ pub(super) const INVALID: &str =
     "OpenRouter returned an unexpected response. Review vapor opencode usage.";
 pub(super) const DENIED: &str =
     "OpenRouter refused this connection. Check access or run vapor opencode login.";
+pub(super) const RATE_LIMITED: &str =
+    "OpenRouter is rate limiting this connection. Try again later.";
+pub(super) const OLLAMA_UNAVAILABLE: &str =
+    "Cannot reach Ollama on 127.0.0.1:11434. Start Ollama and try again.";
 const HOST: &str = "openrouter.ai";
 const AICHARTS_HOST: &str = "aicharts.io";
 const TIME: Duration = Duration::from_secs(30);
@@ -42,6 +46,16 @@ pub(super) enum Router {
     Fixture(std::net::SocketAddr),
 }
 
+#[derive(Debug)]
+pub(super) enum ChatError {
+    Unsent(&'static str),
+    Uncertain,
+}
+
+fn outgoing(request: Request<Full<Bytes>>) -> Request<crate::http1::Body> {
+    request.map(|body| body.map_err(|never| match never {}).boxed_unsync())
+}
+
 async fn send(
     stream: impl crate::http1::Stream + 'static,
     request: Request<Full<Bytes>>,
@@ -49,8 +63,9 @@ async fn send(
     let mut tx = crate::http1::sender(Box::new(stream))
         .await
         .map_err(|_| UNAVAILABLE)?;
-    let request = request.map(|body| body.map_err(|never| match never {}).boxed_unsync());
-    tx.send_request(request).await.map_err(|_| UNAVAILABLE)
+    tx.send_request(outgoing(request))
+        .await
+        .map_err(|_| UNAVAILABLE)
 }
 
 pub(super) async fn bounded(body: Incoming, limit: usize) -> Result<Bytes, &'static str> {
@@ -70,7 +85,7 @@ pub(super) fn problem(status: StatusCode) -> &'static str {
         404 => {
             "OpenRouter could not find this model or a host within the quoted price. Refresh the model list."
         }
-        429 => "OpenRouter is rate limiting this connection. Try again later.",
+        429 => RATE_LIMITED,
         400 | 413 | 422 => {
             "OpenRouter rejected this request. Try a shorter prompt or a different model."
         }
@@ -95,6 +110,21 @@ impl Router {
         body: Option<Bytes>,
         limit: Duration,
     ) -> Result<Response<Incoming>, &'static str> {
+        self.dispatch(path, login, body, limit)
+            .await
+            .map_err(|error| match error {
+                ChatError::Unsent(reason) => reason,
+                ChatError::Uncertain => UNAVAILABLE,
+            })
+    }
+
+    async fn dispatch(
+        self,
+        path: &str,
+        login: Option<&Login>,
+        body: Option<Bytes>,
+        limit: Duration,
+    ) -> Result<Response<Incoming>, ChatError> {
         let mut request = Request::builder()
             .method(if body.is_some() { "POST" } else { "GET" })
             .uri(path)
@@ -105,15 +135,17 @@ impl Router {
             let mut auth = Zeroizing::new(Vec::with_capacity(7 + login.bearer().len()));
             auth.extend_from_slice(b"Bearer ");
             auth.extend_from_slice(login.bearer());
-            let mut auth = header::HeaderValue::from_bytes(&auth).map_err(|_| DENIED)?;
+            let mut auth =
+                header::HeaderValue::from_bytes(&auth).map_err(|_| ChatError::Unsent(DENIED))?;
             auth.set_sensitive(true);
             request = request.header(header::AUTHORIZATION, auth);
         }
         let request = request
             .body(Full::new(body.unwrap_or_default()))
-            .map_err(|_| INVALID)?;
-        timeout(limit, async {
-            match self {
+            .map_err(|_| ChatError::Unsent(INVALID))?;
+        let deadline = Instant::now() + limit;
+        let connect = async {
+            let stream: Box<dyn crate::http1::Stream> = match self {
                 Self::OpenRouter => {
                     let tls =
                         TlsConnector::from(vapor_tls::client_config().map_err(|_| UNAVAILABLE)?);
@@ -121,22 +153,25 @@ impl Router {
                     let socket = TcpStream::connect((HOST, 443))
                         .await
                         .map_err(|_| UNAVAILABLE)?;
-                    let stream = tls.connect(name, socket).await.map_err(|_| UNAVAILABLE)?;
-                    send(stream, request).await
+                    Box::new(tls.connect(name, socket).await.map_err(|_| UNAVAILABLE)?)
                 }
                 #[cfg(test)]
                 Self::Fixture(addr) => {
                     assert!(addr.ip().is_loopback());
-                    send(
-                        TcpStream::connect(addr).await.map_err(|_| UNAVAILABLE)?,
-                        request,
-                    )
-                    .await
+                    Box::new(TcpStream::connect(addr).await.map_err(|_| UNAVAILABLE)?)
                 }
-            }
-        })
-        .await
-        .map_err(|_| UNAVAILABLE)?
+            };
+            crate::http1::sender(stream).await.map_err(|_| UNAVAILABLE)
+        };
+        let mut tx = timeout_at(deadline, connect)
+            .await
+            .map_err(|_| ChatError::Unsent(UNAVAILABLE))?
+            .map_err(ChatError::Unsent)?;
+        // Once Hyper has the request, a lost reply can hide a charge.
+        timeout_at(deadline, tx.send_request(outgoing(request)))
+            .await
+            .map_err(|_| ChatError::Uncertain)?
+            .map_err(|_| ChatError::Uncertain)
     }
 
     pub(super) async fn exchange(
@@ -318,8 +353,8 @@ impl Router {
         self,
         login: &Login,
         body: Bytes,
-    ) -> Result<Response<Incoming>, &'static str> {
-        self.request_with_timeout(
+    ) -> Result<Response<Incoming>, ChatError> {
+        self.dispatch(
             "/api/v1/chat/completions",
             Some(login),
             Some(body),
@@ -333,7 +368,6 @@ pub(super) async fn ollama(
     path: &'static str,
     body: Option<Bytes>,
 ) -> Result<Response<Incoming>, &'static str> {
-    const LOCAL: &str = "Cannot reach Ollama on 127.0.0.1:11434. Start Ollama and try again.";
     let req = Request::builder()
         .method(if body.is_some() { "POST" } else { "GET" })
         .uri(path)
@@ -341,13 +375,70 @@ pub(super) async fn ollama(
         .header(header::CONTENT_TYPE, "application/json")
         .header(header::CONNECTION, "close")
         .body(Full::new(body.unwrap_or_default()))
-        .map_err(|_| LOCAL)?;
+        .map_err(|_| OLLAMA_UNAVAILABLE)?;
     timeout(Duration::from_secs(120), async {
         let socket = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, 11434))
             .await
-            .map_err(|_| LOCAL)?;
-        send(socket, req).await.map_err(|_| LOCAL)
+            .map_err(|_| OLLAMA_UNAVAILABLE)?;
+        send(socket, req).await.map_err(|_| OLLAMA_UNAVAILABLE)
     })
     .await
-    .map_err(|_| LOCAL)?
+    .map_err(|_| OLLAMA_UNAVAILABLE)?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncReadExt;
+    use tokio::net::{TcpListener, TcpSocket};
+
+    fn login() -> Login {
+        Login::new(
+            "0123456789abcdef0123456789abcdef",
+            b"synthetic-upstream-credential",
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_refused_connection_leaves_the_chat_unsent() {
+        // Reserve the port without listening so another test cannot claim it.
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.bind(([127, 0, 0, 1], 0).into()).unwrap();
+        let router = Router::Fixture(socket.local_addr().unwrap());
+        assert!(matches!(
+            router.chat_interactive(&login(), Bytes::new()).await,
+            Err(ChatError::Unsent(UNAVAILABLE))
+        ));
+    }
+
+    #[tokio::test]
+    async fn losing_a_reply_or_waiting_out_the_header_deadline_keeps_the_hold() {
+        for stall in [false, true] {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let router = Router::Fixture(listener.local_addr().unwrap());
+            let login = login();
+            let chat = router.chat_interactive(&login, Bytes::from_static(b"{}"));
+            tokio::pin!(chat);
+            let peer = tokio::select! {
+                _ = &mut chat => panic!("chat ended before the POST"),
+                peer = async {
+                    let (mut peer, _) = timeout(Duration::from_secs(10), listener.accept()).await.unwrap().unwrap();
+                    let mut method = [0; 4];
+                    peer.read_exact(&mut method).await.unwrap();
+                    assert_eq!(&method, b"POST");
+                    peer
+                } => peer,
+            };
+            let result = if stall {
+                tokio::time::pause();
+                tokio::time::advance(CHAT_TIME).await;
+                timeout(Duration::from_secs(1), chat).await.unwrap()
+            } else {
+                drop(peer);
+                chat.await
+            };
+            assert!(matches!(result, Err(ChatError::Uncertain)));
+        }
+    }
 }
