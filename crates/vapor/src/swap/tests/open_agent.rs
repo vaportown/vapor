@@ -115,29 +115,41 @@ fn a_paid_turn_behind_an_open_agent_stops_on_the_return() {
     let list = "\x1b[9;1H  ◯ main\r\n  ⏺ reviewer  Look for empty input";
     let draft = format!("{paid}{list}\x1b[4;3HLook again.");
     for agent in open_agent(&paid).into_iter().chain([draft]) {
-        let (mut client, _reader, written, _) = idle_handoff_client();
-        let router = InputRouter::new(Arc::clone(&client.writer));
-        let config = RunnerConfig::new(client.provider, &client.cwd);
-        let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
-        // The answer came after the last tool of the turn.
-        let id = "11111111-2222-4333-8444-000000000005";
-        let dir = tempfile::tempdir().unwrap();
-        let project = (dir.path().join("projects")).join(claude::slug_for_cwd(&client.cwd));
-        fs::create_dir_all(&project).unwrap();
-        let row = serde_json::json!({"type":"assistant","timestamp":"2026-12-01T10:00:00.000Z",
-            "sessionId":id,"message":{"id":"msg_1","role":"assistant","model":"claude-opus-5-6",
-            "content":[{"type":"text","text":"The inputs are fine."}]}});
-        fs::write(project.join(format!("{id}.jsonl")), format!("{row}\n")).unwrap();
-        let mut reader = FailureReader::new(&client, &client.cwd);
-        reader.child_pid = None;
-        reader.native_id = Some(id.into());
-        reader.config_dir = Some(dir.path().to_owned());
-        for (frame, keys) in [(&agent, ""), (&paid, "\x1b")] {
-            client.draw(frame.as_bytes());
-            let view = ScreenView::read(&client);
-            assert!(at_work(view.classification), "{frame:?}");
-            runner.stop_paid_turn(&mut client, &view, &router, &mut reader);
-            assert_eq!(written.text(), keys, "{frame:?}");
+        // The turn ran before, or the client begins it by itself behind the transcript. An Enter
+        // opens that and another one leads back. Neither of them agrees to pay.
+        for before in [None, Some(CLAUDE_LIMIT_WAIT)] {
+            let (mut client, _reader, written, _) = idle_handoff_client();
+            let router = InputRouter::new(Arc::clone(&client.writer));
+            let mut config = RunnerConfig::new(client.provider, &client.cwd);
+            config.pace.idle_settle = Duration::ZERO;
+            let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
+            // An answer after the last tool of the turn, and from after every look.
+            let id = "11111111-2222-4333-8444-000000000005";
+            let dir = tempfile::tempdir().unwrap();
+            let project = (dir.path().join("projects")).join(claude::slug_for_cwd(&client.cwd));
+            fs::create_dir_all(&project).unwrap();
+            let row = serde_json::json!({"type":"assistant","timestamp":"2126-12-01T10:00:00.000Z",
+                "sessionId":id,"message":{"id":"msg_1","role":"assistant",
+                "model":"claude-opus-5-6",
+                "content":[{"type":"text","text":"The inputs are fine."}]}});
+            fs::write(project.join(format!("{id}.jsonl")), format!("{row}\n")).unwrap();
+            let mut reader = FailureReader::new(&client, &client.cwd);
+            reader.child_pid = None;
+            reader.native_id = Some(id.into());
+            reader.config_dir = Some(dir.path().to_owned());
+            let mut sent = String::new();
+            for (keys, frame, escape) in (before.map(|frame| ("", frame, "")).into_iter())
+                .chain([("\x1b[B\x1b[B\r", &*agent, ""), ("\x1b[A\r", &paid, "\x1b")])
+            {
+                router.forward(keys.as_bytes());
+                router.input.typed_long_ago();
+                client.draw(frame.as_bytes());
+                let view = ScreenView::read(&client);
+                runner.stop_paid_turn(&mut client, &view, &router, &mut reader);
+                sent += keys;
+                sent += escape;
+                assert_eq!(written.text(), sent, "{before:?} {frame:?}");
+            }
         }
     }
 }
