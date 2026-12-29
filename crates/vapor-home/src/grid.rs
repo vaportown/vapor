@@ -218,6 +218,12 @@ impl Grid {
         changed
     }
 
+    /// Puts another paper behind this cell. Its letter, color, and weight stay the same.
+    pub(crate) fn shade(&mut self, at: (u16, u16), paper: Option<Paint>) -> bool {
+        let look = self.cells.get(self.place(at)).map(|cell| cell.look);
+        look.is_some_and(|look| self.light(at, Look { paper, ..look }))
+    }
+
     /// Adds the bytes for these cells, and for nothing else.
     pub fn only(&self, cells: &[(u16, u16)], out: &mut String) {
         let mut pen = Pen::default();

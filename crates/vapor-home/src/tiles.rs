@@ -685,7 +685,7 @@ pub(crate) fn updated(session: &Session, live: &[Live], cx: &Cx) -> (Tone, Strin
         return (Tone::Good, "Done".into());
     }
     if session.state == SessionState::Done && session.turn_end == Some(TurnEnd::Landing) {
-        return (Tone::Flow, "Landing".into());
+        return (Tone::Working, "Landing".into());
     }
     let at = reported(session, live).0;
     if session.state == SessionState::Closed {

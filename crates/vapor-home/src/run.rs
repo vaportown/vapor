@@ -2662,6 +2662,41 @@ mod tests {
         assert_eq!(writes(true, &Options::default(), false), 0);
     }
 
+    // [screen.rows] [screen.fast]
+    #[test]
+    fn the_light_behind_a_landing_goes_when_the_person_leaves() {
+        // Writes between the moment they leave, if they do, and ten seconds later.
+        let writes = |leaves: bool| {
+            let until = |end| {
+                let mut home = sample::busy();
+                home.needs.clear();
+                home.missions.clear();
+                home.live.clear();
+                for session in &mut home.sessions {
+                    session.state = vapor_proto::home::SessionState::Done;
+                    session.turn_end = Some(vapor_proto::home::TurnEnd::Landing);
+                }
+                let home = HomeEvent::All(Box::new(home));
+                let colors = "\x1b]10;rgb:ed/ed/ed\x1b\\\x1b]11;rgb:0a/0a/0a\x1b\\";
+                let mut events = vec![
+                    (50, Event::bytes(colors)),
+                    (100, Event::Daemon(1, FromDaemon::Event(home))),
+                ];
+                if leaves {
+                    events.push((5_000, Event::bytes("\x1b[O")));
+                }
+                let moves = Options {
+                    motion: true,
+                    ..Options::default()
+                };
+                play_with(&moves, events, end).written.len()
+            };
+            until(15_000) - until(4_999)
+        };
+        assert!(writes(false) > 20);
+        assert_eq!(writes(true), 1, "one write restores what was lit");
+    }
+
     // [screen.fast]
     #[test]
     fn a_live_desktop_change_stops_the_clock_without_overriding_the_terminal() {

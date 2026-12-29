@@ -51,7 +51,7 @@ const SPEAK: &str = "right right right f2";
 const MIXED_CONNECTION: &str = "tab up up up up up";
 
 const HELP: &str = "look [--width N] [--height N] [--dark | --light] [--plain] [--color]
-     [--frame N] [--state busy|view|proposal|widgets|activity|projects|team|nine|eleven|too-soon|evening|answered|one|many|crowd|stopped|old-daemon|rough|morning|quiet|awake|unlocked|low]
+     [--frame N] [--state busy|view|proposal|widgets|activity|landing|projects|team|nine|eleven|too-soon|evening|answered|one|many|crowd|stopped|old-daemon|rough|morning|quiet|awake|unlocked|low]
      [--state careful|queue|needs|dialog|twenty|long-request|spoken|download|offline|prompt]
      [--state started|uncounted|voice|voice-paused|voice-asks|voice-denied|used-up|instead]
      [--state first-run|sign-in|no-rex|defaults|key|remote-control]
@@ -152,6 +152,7 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         ("proposal", "proposal", "", "", ""),
         ("widgets", "widgets", "", "", ""),
         ("activity", "activity", "", "", ""),
+        ("landing", "landing", "", "", ""),
         ("projects", "projects", "", "", ""),
         ("quiet", "quiet", "", "", ""),
         ("unlocked", "unlocked", "", "", ""),
@@ -192,6 +193,7 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
     let large = [
         ("busy", "busy", "", "", ""),
         ("activity", "activity", "", "", ""),
+        ("landing", "landing", "", "", ""),
         ("projects", "projects", "", "", ""),
         ("quiet", "quiet", "", "", ""),
         ("unlocked", "unlocked", "", "", ""),
@@ -590,6 +592,7 @@ impl Shot {
             }
             "team" => (team(), ""),
             "activity" => (activity(), ""),
+            "landing" => (landing(), ""),
             "projects" => (projects(), ""),
             "nine" => (sample::nine(), "Fix the flaky upload test"),
             "eleven" => (sample::eleven(), ""),
@@ -1076,6 +1079,37 @@ fn activity() -> Home {
                 });
             }
         }
+    }
+    home
+}
+
+/// Two agents at work above four pull requests that are landing.
+fn landing() -> Home {
+    let mut home = activity();
+    home.live.truncate(2);
+    let pulls = [
+        (
+            "Choose a layout for the settings page",
+            "demo/site#8 checks passed",
+        ),
+        (
+            "Compare the two map libraries",
+            "demo/maps#17 2/3 checks passed",
+        ),
+        (
+            "Publish the release notes",
+            "demo/site#9 checks passed · demo/docs#103 merging",
+        ),
+        (
+            "Check the migration on a fresh database",
+            "demo/api#42 checks running after a failure",
+        ),
+    ];
+    for (s, (title, summary)) in home.sessions[3..].iter_mut().zip(pulls) {
+        s.title = title.into();
+        s.state = SessionState::Done;
+        s.turn_end = Some(vapor_proto::home::TurnEnd::Landing);
+        s.summary = summary.into();
     }
     home
 }

@@ -125,7 +125,7 @@ fn goes_on(session: &Session, live: &[Live]) -> (Vec<Token>, Vec<Token>) {
             Live::Output { count, .. } => {
                 let seconds = vapor_proto::home::OUTPUT_WINDOW;
                 right.push(
-                    Token::new(Tone::Flow, format!("{count} output tokens/{seconds}s"))
+                    Token::new(Tone::Working, format!("{count} output tokens/{seconds}s"))
                         .or(2, format!("{count} out/{seconds}s"))
                         .or(5, ""),
                 );
