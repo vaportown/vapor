@@ -242,7 +242,7 @@ final class VaporAppTests: XCTestCase {
         XCTAssertEqual(state.version, 2)
         XCTAssertEqual(state.needs.count, 1)
         XCTAssertEqual(state.needs[0].kind, .missionResult)
-        XCTAssertEqual(NotificationCoordinator.makePayload(for: state.needs[0]).subtitle, "Mission finished")
+        XCTAssertEqual(NotificationCoordinator.makePayload(for: state.needs[0]).subtitle, "Mission result")
         XCTAssertEqual(state.needs[0].openTarget, "m1")
 
         // Out-of-order version gap is rejected so the watcher reopens cleanly.

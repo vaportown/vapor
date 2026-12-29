@@ -1104,6 +1104,37 @@ async fn an_answer_reaches_the_asker_only_for_the_words_the_person_saw() {
     assert_eq!(again, Err(No::new(Refusal::Gone, "Already answered.")));
 }
 
+// [missions.stop] Only the lifecycle notice gets the new heading after an upgrade.
+#[test]
+fn a_saved_result_explains_the_pause_without_rewriting_the_report() {
+    let state = state();
+    let db = state.vapor_store().unwrap();
+    let mut content = content("Mission finished", None, CHOICE);
+    content.need = Asks::Review;
+    content.origin.signal = "manager".into();
+    content.origin.how = How::Declared;
+    content.refs.mission = Some("m-weekly".into());
+    content.body = Some("Mission finished with two findings.".into());
+    let id = open(&state, content, 1);
+    let mut row = db.notification(&id).unwrap().unwrap();
+    let review = need(&state, Some(&db), &row, None).unwrap();
+    assert!(review.text.starts_with("Mission finished\n"));
+    row.key = "mission/m-weekly/notice/lifecycle".into();
+    let result = need(&state, Some(&db), &row, None).unwrap();
+    assert!(
+        result
+            .text
+            .starts_with(vapor_core::missions::stop::COMPLETION_TITLE)
+    );
+    assert!(
+        result
+            .text
+            .ends_with("\nMission finished with two findings.")
+    );
+    assert_eq!(result.seen, review.seen);
+    assert_eq!(result.reply, review.reply);
+}
+
 #[test]
 fn a_mission_question_shows_the_full_text_once() {
     let mut asked = content("Which day should we use?", None, TEXT);
