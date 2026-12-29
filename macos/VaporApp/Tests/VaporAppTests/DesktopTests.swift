@@ -667,8 +667,8 @@ final class DesktopTests: XCTestCase {
                 _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
             }
         }
-        terminal.insertText("Fix the flaky upload", replacementRange: NSRange(location: NSNotFound, length: 0))
-        awaitText("Fix the flaky upload", in: engine)
+        terminal.insertText("Water the tulip bed", replacementRange: NSRange(location: NSNotFound, length: 0))
+        awaitText("Water the tulip bed", in: engine)
 
         // Words of a row that opens something. The drag copies them, and nothing opens.
         let title = try place("Rotate the signing keys")
@@ -678,11 +678,11 @@ final class DesktopTests: XCTestCase {
         XCTAssertTrue(shows("SESSIONS"))
 
         // A double click takes a word of the prompt, and Command-C copies it.
-        let word = try place("flaky")
+        let word = try place("tulip")
         for _ in 0..<2 { try drag((word.0 + 1, word.1), (word.0 + 1, word.1)) }
         awaitText("5 letters", in: engine)
         XCTAssertTrue(terminal.performKeyEquivalent(with: try key("c", code: 0x08, in: terminal)))
-        copied("flaky")
+        copied("tulip")
 
         // A button acts when the pointer is still on it at the end.
         wait(0.6)
