@@ -939,10 +939,22 @@ pub trait CellWidth {
 
 impl CellWidth for str {
     fn width(&self) -> usize {
-        if self.is_ascii() {
-            return unicode_width::UnicodeWidthStr::width(self);
+        let (mut rest, mut all) = (self, 0);
+        loop {
+            // Most of a text takes a cell for each byte. Only the last of these letters can join
+            // what follows.
+            let plain = rest.bytes().take_while(|b| (b' '..=b'~').contains(b));
+            let plain = plain.count();
+            if plain == rest.len() {
+                return all + plain;
+            }
+            let apart = plain.saturating_sub(1);
+            let Some((letter, cells)) = letters(&rest[apart..]).next() else {
+                return all + plain;
+            };
+            all += apart + cells;
+            rest = &rest[apart + letter.len()..];
         }
-        letters(self).map(|(_, cells)| cells).sum()
     }
 }
 
@@ -1103,6 +1115,7 @@ mod tests {
         ) {
             let width = unicode_width::UnicodeWidthStr::width;
             let whole: Vec<_> = text.graphemes(true).map(|g| (g, width(g))).collect();
+            prop_assert_eq!(text.width(), whole.iter().map(|(_, cells)| cells).sum::<usize>());
             prop_assert_eq!(letters(&text).collect::<Vec<_>>(), whole);
         }
 
