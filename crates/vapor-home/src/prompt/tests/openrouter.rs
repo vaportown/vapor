@@ -119,7 +119,7 @@ fn openrouter_search_filters_the_catalog_and_keeps_the_draft_until_enter() {
         t.refuse("Try again.");
         assert_eq!(t.text(), TEXT);
         assert!(t.head().contains("lab/coder-pro"));
-        t.press("tab up enter");
+        t.press("tab up enter enter");
         assert!(
             matches!(t.sent.last(), Some(HomeRequest::Start { choice, .. })
             if choice.openrouter_model.is_none() && choice.target != Target::Model(Family::OpenRouter))
