@@ -57,7 +57,8 @@ pub enum Tone {
     Working,
     /// A session at work, with its client's pattern and recent output.
     Spin(crate::motion::Spinner),
-    /// Text about active work, lit one letter at a time.
+    /// Words about work that goes on after a turn, such as a landing. Green, and a gray light
+    /// passes behind them from time to time. No light ever changes the words.
     Flow,
     /// The count that lights once when a request arrives.
     Pulse,
