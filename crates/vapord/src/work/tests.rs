@@ -93,6 +93,28 @@ const OK: StatusCode = StatusCode::OK;
 const NO: StatusCode = StatusCode::FORBIDDEN;
 const CONFLICT: StatusCode = StatusCode::CONFLICT;
 
+// [sessions.open] [work.request] A closing session cannot take a new review.
+#[tokio::test]
+async fn work_cannot_be_assigned_while_its_pane_is_reserved_to_finish() {
+    let f = Fixture::new();
+    let (_, author) = f.session("author", "app", None);
+    let (_, peer) = f.session("peer", "app", None);
+    let mut task = f.state.get_task("peer").unwrap();
+    task.rex_block = Some("pane".into());
+    task.state = TaskState::Idle;
+    f.state.hold_tasks().upsert(task.clone());
+    let reservation = f.state.reserve_finish(&task).unwrap();
+    f.send(&author, start(), OK).await;
+    let assign = change(
+        1,
+        json!({"target":{"head":"a".repeat(40),"reviewer":"peer"}}),
+    );
+    f.send(&author, assign.clone(), CONFLICT).await;
+    f.send(&peer, start(), CONFLICT).await;
+    drop(reservation);
+    f.send(&author, assign, OK).await;
+}
+
 // [work.request]
 #[tokio::test]
 async fn review_reveals_only_the_assignment_and_requires_the_named_session() {
@@ -323,4 +345,132 @@ async fn project_history_and_export_respect_the_actor_and_folder() {
         f.send(&writer, json!({"action":"list"}), OK).await["items"],
         json!([])
     );
+}
+
+// [work.request] Only the wrapper of this local session can propose items.
+// Prose has no way to choose the owner, start an operation, or resolve a wait.
+#[tokio::test]
+async fn a_settled_answer_can_only_open_its_own_review_items() {
+    use crate::http::Peer;
+    use axum::extract::ConnectInfo;
+    use vapor_proto::work::FOLLOWUPS;
+    let f = Fixture::new();
+    let (wrapper, inner) = f.session("author", "app", None);
+    let mut task = f.state.get_task("author").unwrap();
+    let pid = std::process::id();
+    f.state
+        .register_wrapper(&SessionId("author".into()), Some(f.state.host_id()), pid)
+        .await
+        .unwrap();
+    task.pid = Some(pid);
+    task.state = TaskState::Idle;
+    f.state.hold_tasks().upsert(task);
+    let send = |token: &str, sender: u32, body: Value| {
+        let mut request = Request::post(FOLLOWUPS)
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(Peer::Process(sender)));
+        crate::http::router(f.state.clone()).oneshot(request)
+    };
+    let answer = vapor_core::obligations::extract(
+        "Finish",
+        "Remaining work:\n- Publish the preview once approved.\n- Remove the temporary checkout.",
+    )
+    .unwrap();
+    let body = json!(answer);
+    for token in [&*inner, "person"] {
+        assert_eq!(send(token, pid, body.clone()).await.unwrap().status(), NO);
+    }
+    assert_eq!(
+        send(&wrapper, pid + 1, body.clone())
+            .await
+            .unwrap()
+            .status(),
+        NO
+    );
+    for bad in [
+        json!({"items":[]}),
+        json!({"items":[{"action":"\u{1b}bad"}]}),
+        json!({"items":[{"action":"password=example-private-0992"}]}),
+        json!({"items":[{"action":"ok"}],"owner":"another"}),
+    ] {
+        assert!(
+            send(&wrapper, pid, bad)
+                .await
+                .unwrap()
+                .status()
+                .is_client_error()
+        );
+    }
+    assert!(cards(&f.state).is_empty());
+    for _ in 0..2 {
+        assert_eq!(
+            send(&wrapper, pid, body.clone()).await.unwrap().status(),
+            StatusCode::NO_CONTENT
+        );
+    }
+    let cards = cards(&f.state);
+    let db = f.state.vapor_store().unwrap();
+    for record in db.work_list(None).unwrap() {
+        work::start(&record.key, &record.title, &record.next).unwrap();
+    }
+    assert_eq!(cards.len(), 2);
+    assert!(
+        cards
+            .iter()
+            .all(|card| card.owner == Subject::Session("author".into()))
+    );
+    assert!(cards.iter().any(|card| card.status.contains("approved")));
+}
+
+// [sessions.open]
+#[tokio::test]
+async fn only_a_fresh_proposal_from_the_current_wrapper_can_reach_the_finish_checks() {
+    use crate::http::Peer;
+    use axum::extract::ConnectInfo;
+    use vapor_proto::work::{COMPLETE, Finish};
+    let f = Fixture::new();
+    let (wrapper, client) = f.session("owner", "app", None);
+    let mut task = f.state.get_task("owner").unwrap();
+    let pid = std::process::id();
+    f.state
+        .register_wrapper(&SessionId("owner".into()), Some(f.state.host_id()), pid)
+        .await
+        .unwrap();
+    task.pid = Some(pid);
+    task.rex_block = Some("one".into());
+    task.state = TaskState::Idle;
+    f.state.hold_tasks().upsert(task.clone());
+    let propose = |token: &str, peer: u32, age: u64| {
+        let finish = Finish {
+            asked: [0; 32],
+            digest: [0; 32],
+            observed_ms: crate::events_v2::now().millis().saturating_sub(age),
+            reviewed: true,
+        };
+        let req = Request::post(COMPLETE)
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {token}"))
+            .extension(ConnectInfo(Peer::Process(peer)))
+            .body(Body::from(serde_json::to_vec(&finish).unwrap()))
+            .unwrap();
+        crate::http::router(f.state.clone()).oneshot(req)
+    };
+    for (token, peer) in [("person", pid), (&*client, pid), (&*wrapper, pid + 1)] {
+        assert_eq!(
+            propose(token, peer, 0).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    for age in [0, 5_000] {
+        assert_eq!(
+            propose(&wrapper, pid, age).await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
+    }
+    assert_eq!(f.state.get_task("owner").unwrap(), task);
 }

@@ -28,7 +28,7 @@ def in_the_list(home):
     for prompt, model, folder in (("Name the page", "sol", "atlas"), ("Rotate the keys", "sonnet", "oak"),
                                   ("Sort the photos", "opus", "zoo")):
         home.start_session(prompt, model, folder=folder)
-    me.sees("1 working", "2 done")
+    me.sees("1 working", "2 idle")
     me.key("ctrl+f")
     titles = ["Name the page", "Rotate the keys", "Sort the photos"]
 
@@ -62,7 +62,7 @@ def in_the_list(home):
     until(lambda: home.client("Sort the photos")["state"] == "menu", "The client didn't ask")
     home.check(home.app.front_tab() == active, "The request took focus from the session")
     me.key("esc", "esc")
-    me.sees("1 needs you", "2 done")
+    me.sees("1 needs you", "2 idle")
     ordered(["Sort the photos", "Name the page", "Rotate the keys"])
     me.picture("needs-you")
     home.check(own() == before, f"the person's own groups were {before} and are {own()}")
@@ -125,7 +125,7 @@ def chapters(home):
     me = home.screen()
     me.size(*home.window)
     home.start_session("Fix the upload", "opus")
-    me.sees("1 done")
+    me.sees("1 idle")
     summaries = comes(lambda: home.calls("summary"), 90)
     if not summaries:
         with sqlite3.connect(database) as store:
@@ -189,7 +189,7 @@ def titles(home):
     me.sees("1 working")
     home.check(not home.calls("summary"), "A writer received an unfinished turn")
     home.tell(first, "steps", steps=[["say", "The upload queue retries failed images."]])
-    me.sees("1 done")
+    me.sees("1 idle")
     until(lambda: home.calls("summary"), lambda: missing(1), 95)
     titled("Mobile upload retries", "first")
     for turn, request, title in [(2, follow, "Mobile upload retries"), (3, change, "Release notes")]:
@@ -219,6 +219,7 @@ def codex_chapter(home):
     home.vapor("harness", "add", "--provider", "codex", "--config-dir", str(ben), "--email", "ben@example.com")
     me = home.screen()
     me.size(*home.window)
+    me.tap("USAGE")
 
     def both_logins():
         # Rex can show the Codex icon in place of the client name.
@@ -228,18 +229,21 @@ def codex_chapter(home):
     until(both_logins, "Usage did not show both Codex logins")
     # Rex's Remote Control hint can also mention Settings above the usage panel.
     me.tap("Settings", row=-1)
+    # At 80 by 24 the price can be below the fold. Read it before opting in.
+    me.sees("SETTINGS")
+    me.key("end")
     me.sees("[ ] Summarize sessions", "Claude, Codex, or", "Antigravity, at most 20 cents a day.")
     me.picture("readers")
     me.tap("Summarize sessions")
-    me.sees("[✓] Summarize sessions")
-    me.key("esc")
+    me.sees("[✓] Summarize sessions", "[ ] Close finished sessions")
+    me.key("esc", "esc")
     me.size(156, 60)
     time.sleep(2)  # The session must start after the second the person said yes.
     home.plan(**{"Check the upload": [["work", 2], ["say", "The upload retries after the lock is released."]]})
     home.start_session("Check the upload", "sol")
     busy = home.client("Check the upload")["login"]
     expected = {"ana@example.com": "Upload checks", "ben@example.com": "Upload tests"}[busy]
-    me.sees("1 done")
+    me.sees("1 idle")
     database = home.root / ".local/share/vapor/vapor.db"
     if not comes(lambda: expected in me.text(), 100):
         with sqlite3.connect(database) as store:

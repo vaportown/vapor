@@ -24,7 +24,7 @@ def open_login(me):
 
 def open_settings(me):
     me.tap("Settings", row=-1, cols=52)
-    me.sees("Model quality", "close")
+    me.sees("New sessions", "close")
     if "Renew sign-ins" not in me.text():
         me.key("end")
 
@@ -74,7 +74,7 @@ def all_sizes(home):
     for prompt, model in (("Compare the two map libraries", "neon"), ("Draft the release notes", "sonnet"), *zip(DAY, ("opus", "sol", "opus"))):
         home.start_session(prompt, model)
     home.act(do="start", key="views", prompt="Keep the test suite green", choice={"target": "mission", "folder": str(home.root / "work")})
-    me.sees("1 active", "NEEDS YOU · 2", "1 working", "2 done", "59%", within=40)
+    me.sees("1 active", "NEEDS YOU · 2", "1 working", "2 idle", "59%", within=40)
     # The first-run guide takes the mission row at 104 columns.
     if "Turn on Remote Control in Rex" in me.text(52):
         me.tap("Not now", cols=52)

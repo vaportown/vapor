@@ -255,6 +255,16 @@ fn scoped_router(
             .merge(crate::events_v2::guarded_read(
                 crate::prompt_history::routes()
                     .route(
+                        vapor_proto::work::COMPLETE,
+                        post(crate::home::finish::propose)
+                            .layer(axum::extract::DefaultBodyLimit::max(1024)),
+                    )
+                    .route(
+                        vapor_proto::work::FOLLOWUPS,
+                        post(crate::work::followups)
+                            .layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
+                    )
+                    .route(
                         vapor_proto::work::ROUTE,
                         post(crate::work::handle)
                             .layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),

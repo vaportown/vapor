@@ -424,7 +424,11 @@ fn dispatch(
         return Err(Error::CONFLICT);
     }
     state
-        .with_approval_task(id, |task| {
+        .with_tasks(|tasks| {
+            let task = tasks.by_id(id).ok_or(Error::NOT_FOUND)?;
+            if matches!(action, Action::Send(_)) && !tasks.accepts_work(id) {
+                return Err(Error::CONFLICT);
+            }
             let (subject, pid) = binding(state, task)?;
             if subject.session_id != wrapper
                 || caller.is_some_and(|(p, _)| p != pid)

@@ -825,6 +825,10 @@ fn a_late_or_busy_review_leaves_the_rex_connection_alone() {
         Err(Miss::Unsent)
     ));
     assert!(matches!(
+        link.send(JUMP, "finish", json!({"clock": true})),
+        Err(Miss::Unsent)
+    ));
+    assert!(matches!(
         link.send(JUMP, "close", json!({"ended_only": true})),
         Err(Miss::Unsent)
     ));
@@ -833,4 +837,85 @@ fn a_late_or_busy_review_leaves_the_rex_connection_alone() {
     let _late = link.send(Duration::ZERO, "focus", json!({})).unwrap();
     link.now().check();
     assert!(link.now().commands.is_none());
+}
+
+// [sessions.open] Neither a stale receipt nor a stale connection permits
+// the second request. A missing or uncertain answer never means closed.
+#[tokio::test(start_paused = true)]
+async fn finish_needs_the_same_connection_pane_and_explicit_confirmation() {
+    let state = DaemonState::new(Default::default(), None, None);
+    let link = state.rex_link();
+    let seen = serde_json::from_value(json!({"groups": groups()})).unwrap();
+    let snapshot = || Arc::new(arrange(&seen, |_| false, |_| None));
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let mut sent = BufReader::new(file.reopen().unwrap())
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(&line.unwrap()).unwrap());
+    link.now().layout = Some(snapshot());
+    link.now().commands = Some(file.reopen().unwrap());
+    let receipt = |group: &str| {
+        link.now()
+            .marks
+            .session_panes
+            .insert("b-1".into(), (group.into(), 0));
+    };
+    link.rex.send_replace(Rex::Connected);
+    assert!(!finish(&state, "b-1", 5, || true).await);
+    receipt("s-2");
+    assert!(!finish(&state, "b-1", 5, || true).await);
+    receipt("s-1");
+    assert!(!finish(&state, "b-1", 0, || true).await);
+    link.rex.send_replace(Rex::Connecting);
+    assert!(!finish(&state, "b-1", 5, || true).await);
+    link.rex.send_replace(Rex::Connected);
+    assert!(sent.next().is_none());
+
+    let reply = |ask: &Value, done: Value| {
+        let id = ask["id"].as_u64().unwrap();
+        let waiting = link.now().waiting.remove(&id).unwrap();
+        assert!(waiting.optional);
+        waiting.tell.send(Ok(done)).unwrap();
+    };
+    for scenario in [
+        "reconnect",
+        "moved",
+        "disconnected",
+        "slow",
+        "lost",
+        "unknown",
+        "closed",
+    ] {
+        let connected = std::cell::Cell::new(true);
+        let mut pending = std::pin::pin!(finish(&state, "b-1", 5, || connected.get()));
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        let clock = sent.next().unwrap();
+        assert_eq!(clock["run"], "finish");
+        assert_eq!(clock["clock"], true);
+        reply(&clock, json!({"at": 4.5}));
+        match scenario {
+            "reconnect" => link.now().layout = Some(snapshot()),
+            "moved" => receipt("s-2"),
+            "disconnected" => connected.set(false),
+            "slow" => time::advance(Duration::from_millis(251)).await,
+            _ => {
+                assert!(futures_util::poll!(&mut pending).is_pending());
+                let ask = sent.next().unwrap();
+                assert_eq!(
+                    ask,
+                    json!({
+                        "id": ask["id"], "run": "finish", "group": "s-1", "tab": "w-1",
+                        "block": "b-1", "pid": 5, "at": 4.5,
+                    })
+                );
+                match scenario {
+                    "lost" => link.now().waiting.clear(),
+                    "unknown" => reply(&ask, json!({})),
+                    _ => reply(&ask, json!({"closed": true})),
+                }
+            }
+        }
+        assert_eq!(pending.await, scenario == "closed", "{scenario}");
+        assert!(sent.next().is_none());
+        receipt("s-1");
+    }
 }
