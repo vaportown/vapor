@@ -1133,7 +1133,7 @@ fn a_person_who_types_first_loses_no_message_that_waits() {
 /// The ten minutes are for a client that doesn't take the message, not for a long turn.
 #[test]
 fn a_message_waits_for_the_end_of_a_turn_that_takes_hours() {
-    use vapor_vt::samples::{CLAUDE_IDLE, CLAUDE_WORKING};
+    use vapor_vt::samples::{CLAUDE_COMMAND_APPROVAL, CLAUDE_IDLE, CLAUDE_WORKING};
     let (mut pty, _tx, written, pace) = idle_handoff_client();
     let router = InputRouter::new(Arc::clone(&pty.writer));
     let mut reader = FailureReader::new(&pty, "/work");
@@ -1158,9 +1158,15 @@ fn a_message_waits_for_the_end_of_a_turn_that_takes_hours() {
     for minute in 0..=180 {
         assert!(tick(&mut pty, minute * 60) == keeper::Update::Waiting);
     }
+    assert!(pty.blocked_handoff.is_none());
+    // A question can cover the editor for longer. Vapor says that a message waits, and keeps it.
+    pty.draw(CLAUDE_COMMAND_APPROVAL.as_bytes());
+    assert!(tick(&mut pty, 190 * 60) == keeper::Update::Notice);
+    pty.draw(CLAUDE_WORKING.as_bytes());
+    assert!(tick(&mut pty, 191 * 60) == keeper::Update::Waiting);
     assert!(written.text().is_empty());
     pty.draw(CLAUDE_IDLE.as_bytes());
-    tick(&mut pty, 180 * 60 + 1);
+    tick(&mut pty, 191 * 60 + 1);
     assert!(written.text().starts_with(&text), "{}", written.text());
 }
 
@@ -1224,6 +1230,18 @@ fn a_client_that_is_busy_for_a_moment_has_not_taken_the_text_in_its_editor() {
         pty.draw(CLAUDE_WORKING.as_bytes());
         assert!(tick(&mut pty, 1_803) == accepted);
         assert!(pty.keeper.is_none());
+        assert_eq!(written.text(), "\r");
+        // A client can lose the text as well. Vapor says so after ten minutes, and the next turn
+        // ends its watch.
+        let mut keep = keeper::Keeper::new(kind, text, 0, now);
+        keep.wrote(Some(pty.last_change), false, now);
+        pty.keeper = Some(Box::new(keep));
+        pty.draw(CLAUDE_IDLE.as_bytes());
+        assert!(tick(&mut pty, 1_804) == keeper::Update::Notice);
+        pty.draw(with_text(CLAUDE_WORKING).as_bytes());
+        assert!(tick(&mut pty, 1_805) == keeper::Update::Waiting);
+        pty.draw(CLAUDE_WORKING.as_bytes());
+        assert!(tick(&mut pty, 1_806) == accepted);
         assert_eq!(written.text(), "\r");
     }
 }

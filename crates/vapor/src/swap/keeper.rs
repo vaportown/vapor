@@ -357,9 +357,9 @@ impl LivePty {
             || (complete && at_work(view.classification));
         let typed = pending.pasted_on.is_some();
         // A resumed client also works for a moment without a turn. Work is a receipt only after
-        // Enter, and once the text has left the editor.
+        // Enter or the notice below, and once the text has left the editor.
         let sent = kind == Kind::Own
-            || pending.entered
+            || (pending.entered || typed && pending.expired)
                 && vapor_vt::prompt_echo_while_working(
                     to_vt_provider(self.provider),
                     &self.screen,
