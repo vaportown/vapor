@@ -1312,6 +1312,27 @@ fn notification_context_can_point_out_a_decision_but_cannot_offer_an_answer() {
     assert!(verified.contains("Run the checks again?") && !verified.contains("Possible question"));
 }
 
+// [queue.unsure] Losing an approval menu does not turn an earlier
+// question in the transcript into the reason the session needs attention.
+#[test]
+fn notification_context_keeps_a_suspended_permission_separate_from_a_question() {
+    let question = "Should I continue with the first option?";
+    let mut home = dialog(question);
+    home.needs[0].seen = "permission-instance-1".into();
+    let need = &home.needs[0];
+    let moment = &home.recent[0].moments[0];
+    assert_eq!(message(need, moment), [("Latest update", question)]);
+    let text = drawn(entered(&home).preview(&key(need), &home, &cx(60)));
+    assert!(
+        text.contains("Read message") && text.contains("Latest update"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("Possible question") && !text.contains("Allow once"),
+        "{text}"
+    );
+}
+
 // [queue.person-answers] [queue.changed] [sessions.open]
 #[test]
 fn notification_context_returns_to_the_same_request_without_selecting_an_answer() {

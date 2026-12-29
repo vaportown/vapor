@@ -743,6 +743,7 @@ fn missing_prompt(need: &Need) -> bool {
     matches!(need.kind, NeedKind::Question | NeedKind::CheckSession)
         && need.session.is_some()
         && need.reply == Reply::Pane
+        && !need.seen.starts_with("permission-")
         && need.detail.is_none()
         && matches!(
             need.text.as_str(),
