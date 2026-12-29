@@ -69,6 +69,8 @@ with tempfile.TemporaryDirectory(prefix="vapor-release-", dir="/tmp") as tempora
     # Surface size deltas before subprocess smoke tests. Keep the original
     # ABI and help checks even when the size check fails.
     sizes = subprocess.run([sys.executable, "scripts/runtime-sizes.py", target, str(extracted)], timeout=30)
+    vapor_bytes = (extracted / "vapor").read_bytes()
+    assert b"/registry/src/index.crates.io-" not in vapor_bytes, "runtime embeds the runner's Cargo registry path"
     if target == "aarch64-apple-darwin":
         subprocess.run([
             sys.executable, "scripts/check-apple-sqlite-abi.py",
@@ -78,7 +80,6 @@ with tempfile.TemporaryDirectory(prefix="vapor-release-", dir="/tmp") as tempora
         ], check=True, timeout=45)
         # The job that built `vapor` still has the helpers that it put inside.
         if args.package_only:
-            vapor_bytes = (extracted / "vapor").read_bytes()
             for name, env in (("vapor-voice", "VAPOR_VOICE"), ("vapor-guide", "VAPOR_GUIDE")):
                 original = Path(os.environ[env]).read_bytes()
                 header = name.encode() + b"\0" + len(original).to_bytes(4, "little")

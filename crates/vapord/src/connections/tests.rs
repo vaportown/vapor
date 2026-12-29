@@ -187,6 +187,7 @@ async fn only_a_program_of_the_session_acts_in_its_name() {
 #[tokio::test]
 async fn a_named_process_counts_only_when_it_holds_the_connection() {
     use axum::http::{HeaderMap, HeaderValue, header::AUTHORIZATION};
+    use std::io::{Read, Write};
     use std::process::{Command, Stdio};
     use vapor_os::peer::loopback_client_pid;
     use vapor_proto::home::PROCESS;
@@ -196,18 +197,30 @@ async fn a_named_process_counts_only_when_it_holds_the_connection() {
     let connect = || {
         let socket = std::net::TcpStream::connect(server).unwrap();
         let client = socket.local_addr().unwrap();
-        (socket, client)
+        let (stream, from) = listener.accept().unwrap();
+        assert_eq!(from, client);
+        (socket, stream, client)
     };
     // This process stands in for the screen. The agent's connection is held by the agent alone.
-    let (_held, client) = connect();
+    let (_held, _screen, client) = connect();
     let screens = Peer::Tcp { server, client };
-    let (socket, client) = connect();
+    let (socket, mut request, client) = connect();
     let agents = Peer::Tcp { server, client };
     let mut agent = Command::new("cat")
-        .stdin(std::os::fd::OwnedFd::from(socket))
-        .stdout(Stdio::null())
+        .arg("-u")
+        .stdin(Stdio::piped())
+        .stdout(std::os::fd::OwnedFd::from(socket))
         .spawn()
         .unwrap();
+    // Seeing a socket during spawn cannot prove the child kept it. Wait for a byte
+    // from that process, and keep its input pipe open through the ownership checks.
+    request
+        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        .unwrap();
+    agent.stdin.as_mut().unwrap().write_all(b"x").unwrap();
+    let mut sent = [0];
+    request.read_exact(&mut sent).unwrap();
+    assert_eq!(&sent, b"x");
     // A program that another test starts has a copy of this process's sockets for a moment.
     let settled = |_| loopback_client_pid(server, client) == Some(agent.id());
     assert!((0..10_000).any(settled));
@@ -252,8 +265,8 @@ async fn a_named_process_counts_only_when_it_holds_the_connection() {
         assert_eq!(peer.named_by(&headers(Some(&screen))), peer);
         assert!(refused(peer, Some(&screen)));
     }
-    agent.kill().unwrap();
-    agent.wait().unwrap();
+    end(agent);
+    assert_eq!(agents.named_by(&headers(Some(&worker))), agents);
 }
 
 // An agent that reads the local token must not be able to answer what it asked.
@@ -718,29 +731,38 @@ async fn a_session_s_tokens_go_only_to_its_own_wrapper() {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_session_s_token_counts_only_from_its_own_programs() {
-    let (wrapper, agent) = wrapper_and_agent();
+    let (mut wrapper, agent) = wrapper_and_agent();
     let state = daemon_with_a_session(wrapper.id()).await;
     let (_, token) = state.tokens().issue("wrapper-1", "r").unwrap().unwrap();
-    for (to, body) in [
+    let requests = [
         (
             ("POST", "/v2/notifications"),
             json!({"request_id": "q1", "title": "May I?"}),
         ),
         (("POST", "/v1/mission"), json!({"do": "list", "all": false})),
         (("GET", "/v1/history/auto-summaries/check"), Value::Null),
-    ] {
+    ];
+    for (to, body) in &requests {
         for (peer, counts) in [
             (Peer::Process(agent), true),
             (Peer::Process(std::process::id()), false),
             (Peer::Process(1), false),
             (Peer::Unknown, false),
         ] {
-            let (status, said) = send(&state, to, Some(&token), peer, &body).await;
+            let (status, said) = send(&state, *to, Some(&token), peer, body).await;
             let expected = if counts { 200 } else { 403 };
             assert_eq!(status, expected, "{to:?} {peer:?} {said}");
         }
     }
-    end(wrapper);
+    // The session ends, and its agent runs on until this input closes.
+    let _input = wrapper.stdin.take();
+    wrapper.kill().unwrap();
+    wrapper.wait().unwrap();
+    assert_ne!(vapor_os::process::is_alive(agent), Some(false));
+    for (to, body) in &requests {
+        let (status, said) = send(&state, *to, Some(&token), Peer::Process(agent), body).await;
+        assert_eq!(status, 403, "{to:?} {said}");
+    }
 }
 
 /// A client runs in a terminal of its own, and what it starts can outlive it.

@@ -646,6 +646,31 @@ fn restoring_a_short_window_keeps_the_focused_session_heading_visible() {
     walk(1, Just((here, day, acts, false)));
 }
 
+// [screen.fast]
+#[test]
+fn a_highlight_that_moves_to_a_folded_session_puts_every_tile_in_place_at_once() {
+    let here = Here {
+        clients: [Client::Claude, Client::Codex, Client::Antigravity]
+            .map(|client| (client, Found::NotInstalled))
+            .into(),
+        ..computer(false)
+    };
+    let day = |home, counts| Day {
+        home,
+        words: Vec::new(),
+        counts,
+    };
+    let acts = vec![
+        Act::Resize(219, 50),
+        Act::Wait(400),
+        Act::Day(day(0, [12, 0, 0, 0])),
+        Act::Tap(116, 0),
+        Act::Day(day(3, [0; 4])),
+        Act::Wait(400),
+    ];
+    walk(1, Just((here, day(0, [0, 1, 0, 0]), acts, false)));
+}
+
 /// What setup finds, the first day, what happens then, and whether there are pictures.
 type Way = (Here, Day, Vec<Act>, bool);
 

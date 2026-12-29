@@ -6,6 +6,7 @@ pub mod approval;
 pub mod capacity;
 pub mod choice;
 pub mod codes;
+pub mod completion;
 #[allow(clippy::large_enum_variant)]
 pub mod contracts;
 pub mod dispatch;
@@ -21,6 +22,7 @@ pub mod mission_routing;
 pub mod missions;
 pub mod monitors;
 pub mod naming;
+pub mod obligations;
 pub mod order;
 pub mod project;
 pub mod question;

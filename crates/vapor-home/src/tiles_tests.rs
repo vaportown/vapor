@@ -77,6 +77,39 @@ fn upload_tile(rows: u16) -> Vec<Line> {
     tile(&session, Some(&upload()), &busy(), &cx(49, rows))
 }
 
+// [sessions.live]
+#[test]
+fn a_landing_rerun_replaces_the_old_check_in_the_tile_and_preview() {
+    let mut session = session(SessionState::Done);
+    session.title = "Upload".into();
+    session.turn_end = Some(TurnEnd::Landing);
+    session.summary = "demo/client#8 rerun passed".into();
+    let mut home = busy();
+    home.live = vec![Now {
+        id: session.id.clone(),
+        live: vec![Live::Pull {
+            number: 8,
+            state: PullState::Failed,
+            passed: 2,
+            checks: 3,
+        }],
+    }];
+    for width in [40, 80] {
+        let cx = cx(width, 20);
+        for rows in [
+            tile(&session, None, &home, &cx),
+            preview(&session, None, &[], &home, &cx),
+        ] {
+            let shown = text(&rows).join("\n");
+            assert!(
+                shown.contains("Landing · demo/client#8 rerun passed"),
+                "{shown}"
+            );
+            assert!(!shown.contains("checks failed"), "{shown}");
+        }
+    }
+}
+
 // [sessions.options]
 #[test]
 fn the_preview_explains_missing_settings_before_reopening() {
@@ -550,6 +583,13 @@ fn a_waiting_session_has_the_sign_and_the_name_of_its_request() {
             "permission",
         ),
         (NeedKind::Question, false, Tone::Text, "?", "question"),
+        (
+            NeedKind::CheckSession,
+            false,
+            Tone::Caution,
+            "▣",
+            "session prompt",
+        ),
         (NeedKind::SignIn, false, Tone::Text, "◇", "sign-in"),
     ] {
         let need = Need {
@@ -1209,29 +1249,21 @@ proptest! {
 }
 
 #[test]
-fn the_words_above_a_request_never_hide_a_step() {
+fn the_words_beside_a_request_never_hide_a_step() {
     let moments = upload().moments;
     let said = |moment: &Moment| moment.kind == MomentKind::Said;
     let at = moments.iter().rposition(said).unwrap();
     assert!(at + 1 < moments.len());
 
-    let (rows, rest) = last_words(&moments[..=at], 60, 6);
-    assert_eq!(text(&rows).join(" "), moments[at].text);
-    assert_eq!(rest[..], moments[..at]);
-    // What happened after the words is in the record without them.
-    let (_, rest) = last_words(&moments, 60, 6);
-    assert_eq!(
-        (&rest[..at], &rest[at..]),
-        (&moments[..at], &moments[at + 1..])
-    );
-    // Words that are cut above it stand there in full.
-    let (rows, rest) = last_words(&moments, 20, 2);
-    assert_eq!((rows.len(), text(&rows)[1].ends_with('…')), (2, true));
-    assert_eq!(rest[..], moments);
-
-    let silent: Vec<_> = moments.iter().filter(|m| !said(m)).cloned().collect();
-    let (rows, rest) = last_words(&silent, 60, 6);
-    assert_eq!((rows, &rest[..]), (Vec::new(), &silent[..]));
+    assert_eq!(last_words(&moments), Some(&moments[at]));
+    let silent: Vec<_> = moments
+        .iter()
+        .filter(|m| !said(m) && m.kind != MomentKind::Update)
+        .cloned()
+        .collect();
+    assert_eq!(steps(&moments)[..], silent);
+    assert_eq!(last_words(&silent), None);
+    assert_eq!(steps(&silent)[..], silent);
 }
 
 #[test]

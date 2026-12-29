@@ -36,6 +36,8 @@ pub enum Form {
     Large,
     /// All logins together. Only here nothing else says how much is left, so it has the words.
     All,
+    /// The same in a single row, with the words before it.
+    Row,
 }
 
 impl Form {
@@ -45,6 +47,7 @@ impl Form {
         match self {
             Self::Large => [0.1, 0.16, 0.24],
             Self::All => [0.11, 0.18, 0.265],
+            Self::Row => [0.1, 0.15, 0.17],
         }
     }
 
@@ -53,6 +56,7 @@ impl Form {
         match self {
             Self::Large => &[0.0, 1.0],
             Self::All => &[0.0, 0.5, 1.0],
+            Self::Row => &[0.0],
         }
     }
 
@@ -79,6 +83,30 @@ pub fn all(curve: &Curve, (cells, rows): (u16, u16), utc_offset: i32) -> Vec<Pie
     let mut pieces = slices(curve, Form::All, AHEAD, (cells, rows));
     pieces.push(days(curve.read, AHEAD, cells, utc_offset));
     pieces
+}
+
+/// `100%` and a gap, so that a curve in one row keeps its place.
+const WORDS: u16 = 5;
+/// The fewest cells in which that row has room for the curve.
+pub const LEAST: u16 = WORDS + 6;
+
+/// The same in one row. The words in front say how much is left now, and a place that is too
+/// narrow for the curve has only those.
+pub fn row(curve: &Curve, cells: u16) -> Vec<Piece> {
+    let Some(left) = curve.past.last() else {
+        return Vec::new();
+    };
+    let tone = Tone::Remaining(rounded(*left));
+    let words = percent(*left);
+    match cells.checked_sub(WORDS) {
+        Some(rest) if cells >= LEAST => {
+            let words = format!("{words:<width$}", width = usize::from(WORDS));
+            let words = Piece::new(tone, words);
+            [vec![words], slices(curve, Form::Row, AHEAD, (rest, 1))].concat()
+        }
+        _ if words.len() <= cells.into() => vec![Piece::new(tone, words)],
+        _ => Vec::new(),
+    }
 }
 
 /// The limit of a login's week, as wide as the column and this many rows high. One more row has
@@ -390,7 +418,8 @@ impl Slice {
 
     /// For a host that shows only text. The words around a curve say the same.
     pub fn text(&self) -> String {
-        let left = self.curve.past.last().filter(|_| self.row == 0);
+        let says = self.row == 0 && self.form != Form::Row;
+        let left = self.curve.past.last().filter(|_| says);
         left.map_or_else(String::new, |left| format!("[~{}]", percent(*left)))
     }
 }

@@ -586,7 +586,7 @@ fn resolve_owner_session(
     state: &DaemonState,
     writer: &Writer,
     requested: Option<&str>,
-) -> Result<String, (StatusCode, String)> {
+) -> Result<(String, String), (StatusCode, String)> {
     let requested = requested.map(str::trim).filter(|s| !s.is_empty());
     match writer {
         Writer::Session { session } | Writer::Wrapper { session } => {
@@ -605,7 +605,7 @@ fn resolve_owner_session(
                     "A session can manage monitors only for itself.".to_owned(),
                 ));
             }
-            Ok(wrapper)
+            Ok((record_id, wrapper))
         }
         Writer::Person => {
             let Some(target) = requested else {
@@ -615,13 +615,13 @@ fn resolve_owner_session(
                         .to_owned(),
                 ));
             };
-            let Some((_, wrapper)) = state.resolve_live_session(target) else {
+            let Some(binding) = state.resolve_live_session(target) else {
                 return Err((
                     StatusCode::NOT_FOUND,
                     format!("session `{target}` is not running on this host"),
                 ));
             };
-            Ok(wrapper)
+            Ok(binding)
         }
     }
 }
@@ -652,7 +652,7 @@ async fn create_monitor(
     let (status, disposition, record) = crate::blocking::run(move || {
         let peer = raw_peer.map(|p| p.named_by(&headers));
         check_person_origin(&state, &writer, peer)?;
-        let wrapper = resolve_owner_session(&state, &writer, requested_session.as_deref())?;
+        let (owner, wrapper) = resolve_owner_session(&state, &writer, requested_session.as_deref())?;
         let now = DaemonState::now_secs();
         let next_check = match validated.target {
             MonitorTarget::Timer => now.saturating_add(validated.interval_secs),
@@ -684,6 +684,9 @@ async fn create_monitor(
         let db = state
             .vapor_store()
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let _delivery = state.admit_delivery(&owner, Some(&record.session_id)).ok_or_else(|| {
+            (StatusCode::CONFLICT, "The session changed or is closing. Choose a running session.".to_owned())
+        })?;
         let inserted = db
             .monitor_insert(&record, MAX_ACTIVE_PER_SESSION)
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;

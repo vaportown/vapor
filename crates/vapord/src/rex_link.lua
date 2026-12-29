@@ -274,6 +274,44 @@ function run.review(ask)
   return show({ session_id = ask.screen, window_id = tab }, { client.client_id }, 250)
 end
 
+-- [sessions.open] Count the target in a fresh view. An unknown active tab,
+-- a move, or an ambiguous layout cannot confirm either presence or absence.
+local function in_background(ask)
+  local view = rex.call("session.view", { session_id = ask.group })
+  if not view or view.session_id ~= ask.group or type(view.active_window_id) ~= "string" or
+     view.active_window_id == "" or view.active_window_id == ask.tab then return end
+  local active, tabs, matches = 0, 0, 0
+  for _, window in ipairs(view.windows or {}) do
+    if window.window_id == view.active_window_id then active = active + 1 end
+    if window.window_id == ask.tab then tabs = tabs + 1 end
+    for _, layer in ipairs(window.layers or {}) do
+      for _, pane in ipairs(layer.blocks or {}) do
+        if pane.block_id == ask.block then
+          if window.window_id ~= ask.tab then return end
+          matches = matches + 1
+        end
+      end
+    end
+  end
+  if active == 1 and tabs <= 1 and matches <= 1 then return matches end
+end
+
+-- [sessions.open] A live wrapper may leave only its own background pane.
+-- Check the clock after both calls, including any time spent in the pipe.
+function run.finish(ask)
+  if ask.clock then return { at = os.clock() } end
+  if type(ask.at) ~= "number" or type(ask.pid) ~= "number" or ask.pid <= 0 or
+     not fresh[ask.group] or not placed[ask.block] then return {} end
+  local pane = process(ask.group, ask.block)
+  if not pane or type(pane.child) ~= "table" or type(pane.foreground) ~= "table" or
+     foreground_vapor(pane) ~= ask.pid or in_background(ask) ~= 1 then return {} end
+  local elapsed = os.clock() - ask.at
+  if not fresh[ask.group] or elapsed < 0 or elapsed > 0.25 then return {} end
+  local closed = rex.call("block.close", { session_id = ask.group, block_id = ask.block })
+  if closed and in_background(ask) == 0 then return { closed = true } end
+  return {}
+end
+
 function run.focus(ask)
   local focused, why = rex.call("session.focus_block", { session_id = ask.group, block_id = ask.block })
   if not focused then return nil, why end

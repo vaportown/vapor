@@ -203,7 +203,7 @@ def tests_judged(home, *clients):
         until(lambda: (client, "say") in [(r["client"], r["step"]) for r in home.calls("step")], f"nobody allows {client} to run the tests", 40)
     # The preview says "Ran make check", which is right.
     home.check("Allow once" not in me.text(), "it asks the person about the tests")
-    me.sees(f"{len(clients)} done")
+    me.sees(f"{len(clients)} idle")
     me.picture("tests-allowed")
     for client in clients:
         home.start_session(f"Read the keys with {client}", MODELS[client])

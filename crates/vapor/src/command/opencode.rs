@@ -129,6 +129,16 @@ fn read_optional(path: &Path) -> Option<Result<String, String>> {
     }
 }
 
+fn saved_settings(home: Option<&Path>) -> SavedSettings {
+    match home.and_then(|dir| read_optional(&dir.join(SavedSettings::FILE))) {
+        None => SavedSettings::default(),
+        Some(Ok(text)) => {
+            SavedSettings::read(Some(&text)).unwrap_or_else(|_| SavedSettings::careful())
+        }
+        Some(Err(_)) => SavedSettings::careful(),
+    }
+}
+
 pub(super) fn resolve_policy(
     home: Option<&Path>,
     env: impl Fn(&str) -> Option<String>,
@@ -150,13 +160,7 @@ pub(super) fn resolve_policy(
     } else {
         resolved.mode
     };
-    let saved_settings = match home.and_then(|dir| read_optional(&dir.join(SavedSettings::FILE))) {
-        None => SavedSettings::default(),
-        Some(Ok(text)) => {
-            SavedSettings::read(Some(&text)).unwrap_or_else(|_| SavedSettings::careful())
-        }
-        Some(Err(_)) => SavedSettings::careful(),
-    };
+    let saved_settings = saved_settings(home);
     let mut continue_turns = saved_settings.continue_turns.unwrap_or(true)
         && env_on(env("VAPOR_AUTO_CONTINUE").as_deref())
         && !flags.no_auto_continue;
@@ -650,7 +654,7 @@ fn profile(root: &Path, missing: MissingBinary) -> Result<Option<Profile>, Strin
     }))
 }
 
-fn describe(review: Review, automation: Automation) {
+fn describe(review: Review, automation: Automation, paid: bool) {
     match (review, automation.auto_approve) {
         (Review::Supervised, true) => {
             eprintln!("Auto-approving edits, commands, and web access in OpenCode (--auto).");
@@ -669,10 +673,15 @@ fn describe(review: Review, automation: Automation) {
         "Up to {} model steps per prompt, including tool replies.",
         review.steps_with(automation)
     );
-    if automation.continue_turns {
+    if !automation.continue_turns {
+        eprintln!("Continuation is off. OpenCode stops at output limits and interruptions.");
+    } else if paid {
         eprintln!("Continuation is on within your weekly allowance.");
+        eprintln!(
+            "Vapor can retry an interrupted paid step once after verifying the receipt. Both attempts can cost money."
+        );
     } else {
-        eprintln!("Continuation is off. Review output limits before continuing.");
+        eprintln!("Continuation is on. OpenCode can retry an interrupted step.");
     }
 }
 
@@ -718,7 +727,7 @@ async fn start_local(
         "Folder · {:?}",
         std::env::current_dir().map_err(|e| e.to_string())?
     );
-    describe(target.review(), policy.automation);
+    describe(target.review(), policy.automation, false);
     if !confirm("Start in this folder? [y/N]")? {
         return Ok(None);
     }
@@ -810,7 +819,7 @@ async fn start_cloud(
             "Non-curated OpenRouter model: review edits, commands, and web access in OpenCode (pass --auto to auto-approve)."
         );
     }
-    describe(offers.catalog.review(&id), policy.automation);
+    describe(offers.catalog.review(&id), policy.automation, true);
     let Some(switches) = models::review(&others)? else {
         return Ok(None);
     };

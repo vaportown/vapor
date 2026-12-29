@@ -186,6 +186,7 @@ fn paid_start_requires_the_visible_quote_at_the_time_of_the_key_or_tap() {
             "safety",
             "Review",
             "24",
+            "retry may cost extra",
             "start paid",
         ] {
             assert!(text.contains(required), "{cols} {required}\n{text}");
@@ -635,6 +636,7 @@ fn paid_retry_requires_a_new_review_even_if_the_key_is_unchanged() {
     t.prompt.changed(&t.home, &t.cx);
     assert_eq!(t.sent.len(), 1);
     let text = t.drawn(80);
+    assert!(!text.contains("retry may cost extra"), "{text}");
     for word in [
         "$1.12",
         "No weekly limit",

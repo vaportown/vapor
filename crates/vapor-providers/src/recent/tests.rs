@@ -124,6 +124,56 @@ fn with(mut row: Value, key: &str, value: Value) -> Value {
     row
 }
 
+// [queue.unsure] The first line of a block can be an indented example.
+// Keep that indentation all the way from the client to the question check.
+#[test]
+fn notification_context_preserves_indented_examples_in_assistant_blocks() {
+    let code = "    Should I continue with the first option?";
+    let mut claude = says(json!({"type":"text","text":code}));
+    claude["message"]["stop_reason"] = json!("tool_use");
+    let codex = json!({"type":"event_msg","payload":{"type":"item_completed","item":{
+        "type":"AgentMessage","phase":"commentary","content":[{"type":"Text","text":code}]
+    }}});
+    let agy = json!({"type":"PLANNER_RESPONSE","content":code});
+    for (client, row, kind) in [
+        (ProviderKind::Claude, claude, MomentKind::Update),
+        (ProviderKind::Codex, codex, MomentKind::Update),
+        (ProviderKind::Antigravity, agy, MomentKind::Said),
+    ] {
+        let mut bench = Bench::new(client);
+        bench.add(&lines(&[row]));
+        bench.read();
+        let moments = bench.record.moments();
+        assert_eq!(moments[0].kind, kind);
+        assert_eq!(moments[0].text, code, "{client:?}");
+        assert_eq!(vapor_core::question::possible(&moments[0].text), None);
+    }
+}
+
+// [sessions.open] Codex can resume the same conversation in a new file.
+#[test]
+fn a_new_rollout_keeps_the_full_reader_and_its_receipt_rules() {
+    let words = "x".repeat(TEXT + 1);
+    let item = json!({"type":"AgentMessage", "phase":"final_answer","content":[
+        {"type":"text","text":words},{"type":"text","text":"    Tests passed."}
+    ]});
+    let row = json!({"type":"event_msg","payload":{"type":"item_completed","item":item}});
+    for (receipt, ending) in [(false, "    Tests passed."), (true, "Tests passed.")] {
+        let mut first = Bench::new(ProviderKind::Codex);
+        let next = Bench::new(ProviderKind::Codex);
+        next.add(&lines(std::slice::from_ref(&row)));
+        first.record = if receipt {
+            first.record.for_receipt()
+        } else {
+            first.record.for_detail()
+        };
+        first.record.rollouts = Some(SystemTime::UNIX_EPOCH);
+        first.record.follow_rollout(|| Some(next.record));
+        first.read();
+        assert_eq!(first.record.moments()[0].text, format!("{words}\n{ending}"));
+    }
+}
+
 fn claude(home: &Path) -> Vec<Value> {
     let (parse, notes) = ("/work/app/src/parse.rs", home.join("notes.md"));
     let hunk = json!([{"oldStart": 1, "lines": [" same", "-old", "+new", "+more"]}]);
@@ -1432,6 +1482,31 @@ fn put(row: &mut Value, at: &mut usize, value: &Value) {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(96))]
 
+    // [queue.unsure] A public text block can follow tool or internal blocks.
+    // Only the reader keeps its indentation. Other consumers keep their
+    // usual normalized words.
+    #[test]
+    fn notification_context_preserves_each_public_block(
+        pad in 0usize..10,
+        content in "[a-z]{1,48}",
+    ) {
+        let words = format!("{}{content}", " ".repeat(pad));
+        let blocks = json!([
+            {"type":"text","text":"First line "},
+            {"type":"thinking","text":"hidden"},
+            {"type":"tool_use","text":"hidden"},
+            null,
+            {"type":"text","text":words}
+        ]);
+        let row = json!({"type":"assistant","message":{"content":blocks}});
+        let read = format!("First line\n{words}");
+        let normalized = format!("First line\n{content}");
+        prop_assert_eq!(crate::claude::recent_turn(&row).unwrap().text, read.as_str());
+        prop_assert_eq!(crate::codex::recent_answer(&blocks).unwrap(), read.as_str());
+        prop_assert_eq!(crate::claude::parse_claude_turn(&row).unwrap().text, normalized.as_str());
+        prop_assert_eq!(crate::codex::extract_text_content(&blocks, false).unwrap(), normalized);
+    }
+
     #[test]
     fn no_text_can_act_on_the_screen(
         text in "[\\x00-\\x20\\x7f-\\x9f\\[\\];m7a-c\u{e9}\u{6f22}\u{202e}\u{2028}\u{200f}]{0,200}",
@@ -1533,6 +1608,36 @@ fn totals_foreign_answers_and_the_previous_turn_do_not_light_up_a_session() {
     bench.add(&lines(&[json!({"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"text","text":"Next"}]}}})]));
     bench.read();
     assert_eq!(bench.record.output(1_767_225_600), 0);
+}
+
+// [queue.unsure] [sessions.open]
+#[test]
+fn notification_context_reads_the_last_update_past_the_preview_and_word_budgets() {
+    let update = format!(
+        "{}Which release should I check?",
+        "A test passed.\n".repeat(4096)
+    );
+    let mut row = says(json!({"type":"text","text":update}));
+    row["message"]["stop_reason"] = "tool_use".into();
+    let log = lines(&[
+        asks("Run the tests"),
+        row,
+        calls("run", "Bash", json!({"command":"make test"})),
+    ]);
+    let mut bench = Bench::new(ProviderKind::Claude);
+    bench.record = bench.record.for_detail();
+    bench.add(b"{bad}\n");
+    let (head, tail) = log.split_at(log.len() / 2);
+    bench.add(head);
+    bench.read_far();
+    assert_eq!(bench.record.moments().len(), 1);
+    bench.add(tail);
+    bench.read_far();
+    let moments = bench.record.moments();
+    assert_eq!(moments[1].kind, MomentKind::Update);
+    assert_eq!(moments[1].text.len(), update.len());
+    assert_eq!(moments[1].text, update);
+    assert_eq!(moments[2].kind, MomentKind::Ran);
 }
 
 // [sessions.open] Keep the complete answer when reading a selected conversation.

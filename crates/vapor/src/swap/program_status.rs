@@ -33,6 +33,7 @@ struct ReportedRecord {
     id: Option<String>,
     status: Status,
     modal_dialog: bool,
+    named_question: bool,
     // Supervision also treats errors and answered questions as idle.
     claude_state: Option<ProgramStatus>,
 }
@@ -72,6 +73,8 @@ impl ReportedStatuses {
     pub(super) fn update(&mut self, report: StatusReport) {
         let status = Status::from_report(&report);
         let modal_dialog = is_modal_dialog_report(&report);
+        let named_question = report.kind == Some(BlockedKind::Question)
+            && matches!(&status.attention, Some((AttentionKind::Question, text)) if text != vapor_proto::CLIENT_QUESTION);
         let known = self.records.iter().position(|r| r.id == report.id);
         let before = known.map(|index| self.records[index].status.activity);
         if report.id.is_none() && before != Some(status.activity) {
@@ -90,6 +93,7 @@ impl ReportedStatuses {
             id: report.id,
             status,
             modal_dialog,
+            named_question,
             claude_state: (report.app == "claude-code").then_some(report.state),
         });
     }
@@ -121,6 +125,11 @@ impl ReportedStatuses {
         self.records
             .iter()
             .all(|record| record.status.activity == SessionActivity::Idle || record.modal_dialog)
+    }
+
+    /// Whether the client itself waits at a dialog that it doesn't name.
+    pub(super) fn unnamed_dialog(&self) -> bool {
+        self.records.iter().any(|record| record.modal_dialog)
     }
 
     /// [`Self::allows_limit_dialog`] once the limit menu has outlasted the grace period:
@@ -230,8 +239,10 @@ impl ReportedStatuses {
     }
 
     pub(super) fn current(&self) -> Status {
-        // Present an actionable record before active work, then idle. At equal priority use
-        // a stable ID order so an identical replay cannot move attention between questions.
+        // [queue.unsure] Prefer a question with text to the generic dialog.
+        // A background sign-in or permission has its own timing and cannot
+        // replace that dialog. Preserve the stable order among equal requests.
+        let dialog = self.unnamed_dialog();
         self.records
             .iter()
             .min_by_key(|record| {
@@ -240,7 +251,11 @@ impl ReportedStatuses {
                     SessionActivity::Working => 1,
                     SessionActivity::Idle => 2,
                 };
-                (priority, record.id.as_deref())
+                (
+                    priority,
+                    !(dialog && record.named_question),
+                    record.id.as_deref(),
+                )
             })
             .map_or_else(Status::idle, |record| record.status.clone())
     }
@@ -249,6 +264,82 @@ impl ReportedStatuses {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // [queue.unsure] [queue.changed]
+    #[test]
+    fn background_work_never_hides_a_question_or_an_unidentified_dialog() {
+        let report = |state, text: &str| {
+            let mut report = StatusReport::from_vapor(state, text);
+            report.app = "claude-code".into();
+            report
+        };
+        let mut pane = ReportedStatuses::default();
+        let mut job = report(ProgramStatus::Working, "Run tests");
+        job.id = Some("build".into());
+        pane.update(job);
+        assert!(!pane.background_only());
+        pane.update(report(ProgramStatus::Done, ""));
+        assert!(pane.background_only());
+
+        let mut question = report(ProgramStatus::Blocked, "Which build?");
+        question.id = Some("worker/1".into());
+        question.kind = Some(BlockedKind::Question);
+        pane.update(question.clone());
+        assert!(!pane.background_only());
+        let dialog = report(ProgramStatus::Blocked, "dialog open");
+        pane.update(dialog.clone());
+        assert_eq!(pane.current(), Status::from_report(&question));
+        assert!(!pane.background_only());
+        pane.clear(Some("worker"));
+        assert_eq!(pane.current(), Status::from_report(&dialog));
+        assert!(!pane.background_only());
+        pane.update(report(ProgramStatus::Done, ""));
+        assert!(pane.background_only());
+        pane.clear(Some("build"));
+        assert!(!pane.background_only());
+    }
+
+    // [queue.unsure] [queue.changed]
+    #[test]
+    fn notification_context_keeps_the_dialog_kind_until_a_question_has_words() {
+        let mut dialog = StatusReport::from_vapor(ProgramStatus::Blocked, "dialog open");
+        dialog.app = "claude-code".into();
+        let mut pane = ReportedStatuses::default();
+        pane.update(dialog.clone());
+        for (kind, text) in [
+            (Some(BlockedKind::Auth), "Sign in"),
+            (Some(BlockedKind::Permission), "Run a command"),
+            (Some(BlockedKind::Question), "dialog open"),
+            (None, "Another dialog"),
+        ] {
+            let mut other = StatusReport::from_vapor(ProgramStatus::Blocked, text);
+            other.id = Some("worker".into());
+            other.kind = kind;
+            pane.update(other);
+            assert_eq!(pane.current(), Status::from_report(&dialog));
+        }
+    }
+
+    // [queue.unsure] [queue.changed]
+    #[test]
+    fn notification_context_prefers_a_named_request_until_it_clears() {
+        let mut dialog = StatusReport::from_vapor(ProgramStatus::Blocked, "dialog open");
+        dialog.app = "claude-code".into();
+        let mut request = StatusReport::from_vapor(ProgramStatus::Blocked, "Which build?");
+        request.kind = Some(BlockedKind::Question);
+        request.id = Some("worker/1".into());
+        let mut pane = ReportedStatuses::default();
+        pane.update(dialog.clone());
+        pane.update(request.clone());
+        pane.update(dialog.clone());
+        assert_eq!(pane.current(), Status::from_report(&request));
+        assert!(!pane.allows_limit_dialog());
+        pane.clear(Some("worker"));
+        assert_eq!(pane.current(), Status::from_report(&dialog));
+        assert!(pane.allows_limit_dialog());
+        pane.clear(None);
+        assert_eq!(pane.current(), Status::idle());
+    }
 
     #[test]
     fn replay_keeps_the_same_question_visible_until_its_owner_clears_it() {

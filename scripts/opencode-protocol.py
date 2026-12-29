@@ -77,7 +77,28 @@ class Router(BaseHTTPRequestHandler):
         model = body["model"]
         self.server.models.append(model)
         attempt = len(self.server.models)
-        if attempt > 4:
+        if hasattr(self.server, "retried") and attempt in (5, 6, 7):
+            # Vapor returns a temporary error before headers or midway
+            # through a stream. OpenCode must retry the same model step.
+            self.server.retried.append(body["messages"])
+            if attempt == 5:
+                self.send_response(503)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"error":{"code":503,"message":"Busy"}}')
+                return
+            if attempt == 6:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                chunk = dict(id="gen-6", object="chat.completion.chunk", created=1,
+                             model=model, choices=[dict(index=0, finish_reason=None,
+                                                        delta=dict(role="assistant", content="Part"))])
+                self.wfile.write(("data: " + json.dumps(chunk) + "\n\n").encode())
+                self.wfile.write(b'data: {"error":{"code":503,"message":"Interrupted"}}\n\n'
+                                 b'data: [DONE]\n\n')
+                return
+        if attempt > 7:
             self.send_error(400)
             return
         self.send_response(200)
@@ -256,6 +277,10 @@ def exercise(api, router):
     require("tokens" not in turns[3] and router.receipts["gen-4"] == (10, 2),
             "Expected a late receipt missing from the interrupted transcript")
     require(not api(permissions)["data"], "Rejected permission survived")
+    api(path + "/prompt", dict(text="Recover this step", id="msg_fixture5"))
+    require(idle("msg_fixture5")["outcome"] == "succeeded", "Native retry failed")
+    require(len(router.retried) == 3 and router.retried == [router.retried[0]] * 3,
+            "OpenCode changed the messages during a retry")
     return dict(session=session, pending=pending, before=before, after=after)
 
 
@@ -264,6 +289,7 @@ def replay(binary, provider):
         router.provider = provider
         router.base = "/api/v1" if provider == "openrouter" else "/v1"
         router.paths, router.models, router.receipts = [], [], {}
+        router.retried = []
         router.streaming = threading.Event()
         router.release = threading.Event()
         router.late = threading.Event()
@@ -277,9 +303,9 @@ def replay(binary, provider):
             worker.join()
         discovery = (["/api/v1/models/user?output_modalities=all"] if provider == "openrouter"
                      else ["/api/tags", "/api/show", "/api/show"])
-        require(router.paths == discovery + [router.base + "/chat/completions"] * 4,
+        require(router.paths == discovery + [router.base + "/chat/completions"] * 7,
                 "Unexpected provider requests")
-        require(router.models == ["fixture/one"] + ["fixture/two"] * 3,
+        require(router.models == ["fixture/one"] + ["fixture/two"] * 6,
                 f"Unexpected model sequence ({len(router.models)} calls)")
         return observations
 

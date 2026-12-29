@@ -35,14 +35,22 @@ pause intact. Use vapor mission show ID to read the log and see the next run.
 Use vapor mission pause ID to stop new runs. The disk watch is separate.
 You can also turn the default Shepherd on or off with vapor settings shepherd on|off.
 
-Run sweep to inspect local sessions, Rex panes, Git worktrees, pull requests,
-and landings without changing files, processes, or branches. Use --since (for
-example 24h, 7d, or all) to bound ended sessions, --stale (default 30m) for
-stalled sessions, --dir to narrow to one folder, and --no-missions
-to skip mission workers and worktrees. Sweep excludes the calling session and
-reports unavailable Rex or Git checks as unknown. For upgrades, --dir selects
-the folder’s project, including its linked worktrees. A stalled_upgrade lacks
-a receipt after --stale. An expired_upgrade needs a new decision before a run.
+With Shepherd on, a mission checks space before creating a Git worktree.
+It budgets the tracked files plus a reserve of 10% of the volume, up to
+64 GiB. A watch on that volume sets the reserve instead. The worker waits
+and retries if space falls short, a reading fails, or the watch awaits
+recovery. Workers can reuse their worktrees. Check build output separately.
+
+Run sweep to inspect local sessions, Rex panes, Git worktrees, open work
+requests, pull requests, and landings without changing files, processes, or
+branches. Use --since (for example 24h, 7d, or all) to bound ended sessions,
+--stale (default 30m) for stalled sessions, --dir to narrow to one folder,
+and --no-missions to skip mission workers and worktrees. Sweep excludes the
+calling session and reports unavailable Rex or Git checks as unknown.
+
+For work requests and upgrades, --dir selects the folder’s project, including
+its linked worktrees. A stalled_upgrade lacks a receipt after --stale.
+An expired_upgrade needs a new decision before a run.
 Check the original job with vapor work show before acting.
 
 With switching on, stalled_limit flags a session idle past --stale after a

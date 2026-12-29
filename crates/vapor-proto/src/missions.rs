@@ -361,6 +361,38 @@ pub enum Schedule {
     },
 }
 
+/// [missions.stop] [missions.limit] A worker instruction can quote a whole
+/// setting. Only a decision from the mission editor changes the policy.
+pub mod edit_log {
+    pub const REPLACED_PLAN: &str = "Replaced the mission plan.";
+    pub const CLEARED_CHECKS: &str = "Removed the required project checks.";
+    pub const REQUIRED_CHECKS: &str = "Required project checks (";
+    pub const CHANGED_TITLE: &str = "Changed the title.";
+    pub const CHANGED_FOLDER: &str = "Changed the folder.";
+    pub const CHANGED_SCHEDULE: &str = "Changed the schedule.";
+    pub const CHANGED_WORKER_LIMIT: &str = "Changed the worker limit.";
+    pub const CHANGED_MODELS: &str = "Changed the allowed models.";
+
+    /// The editor puts the fuel limit and auto-stop last, in that order.
+    /// Stop at the first other line, even if a later sentence quotes a setting.
+    pub(super) fn policies(text: &str) -> impl Iterator<Item = &str> {
+        text.split_inclusive(". ")
+            .map(str::trim_end)
+            .skip_while(|s| {
+                matches!(
+                    *s,
+                    REPLACED_PLAN
+                        | CLEARED_CHECKS
+                        | CHANGED_TITLE
+                        | CHANGED_FOLDER
+                        | CHANGED_SCHEDULE
+                        | CHANGED_WORKER_LIMIT
+                        | CHANGED_MODELS
+                ) || (s.starts_with(REQUIRED_CHECKS) && s.ends_with(")."))
+            })
+    }
+}
+
 /// The most fuel that a mission may use in seven days.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -401,16 +433,27 @@ impl Limit {
     pub fn logged(self) -> String {
         match self {
             Self::Off => Self::TOOK_AWAY.into(),
-            Self::Fuel(fuel) => format!("{}{fuel} fuel in seven days.", Self::SET),
+            Self::Fuel(fuel) => format!("{}{fuel}{}", Self::SET, Self::UNIT),
         }
     }
 
     /// Whether an entry of the log says so, maybe among other changes.
     pub fn is_logged(text: &str) -> bool {
-        text.contains(Self::SET) || text.contains(Self::TOOK_AWAY)
+        edit_log::policies(text)
+            .next()
+            .is_some_and(Self::is_setting)
+    }
+
+    fn is_setting(text: &str) -> bool {
+        text == Self::TOOK_AWAY
+            || text
+                .strip_prefix(Self::SET)
+                .and_then(|setting| setting.strip_suffix(Self::UNIT))
+                .is_some_and(|amount| amount.parse::<u32>().is_ok())
     }
 
     const SET: &str = "Set the limit to ";
+    const UNIT: &str = " fuel in seven days.";
     const TOOK_AWAY: &str = "Took the limit away.";
 }
 
@@ -526,12 +569,22 @@ impl AutoStop {
 
     /// Whether an entry of the log says so, maybe among other changes.
     pub fn is_logged(text: &str) -> bool {
-        text.contains(Self::SET) || text.contains(Self::TOOK_AWAY)
+        edit_log::policies(text)
+            .find(|change| !Limit::is_setting(change))
+            .is_some_and(|change| {
+                change == Self::TOOK_AWAY
+                    || change.strip_prefix(Self::SET).is_some_and(|tail| {
+                        tail == "." || (tail.starts_with(" (") && tail.ends_with(")."))
+                    })
+            })
     }
 
     const SET: &str = "Set auto-stop when done";
     const TOOK_AWAY: &str = "Turned auto-stop off.";
 }
+
+/// The manager's final result after an automatic stop.
+pub const LIFECYCLE: &str = "lifecycle";
 
 /// A progress notice never asserts completion.
 pub const PROGRESS_REPORT: &str = "progress-report";

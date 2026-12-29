@@ -590,7 +590,8 @@ pub fn classify_claude_code_lines(lines: &[String]) -> ClaudeCodeState {
 /// - `Working`: the composer's status rows offer `esc to interrupt`, or a progress row sits
 ///   at the margin right above the composer.
 /// - `EmptyInputBox`: the composer is empty, or holds the client's own words with the cursor on
-///   their first letter, where the client keeps it.
+///   their first letter, where the client keeps it. A composer that writes to an open agent or to
+///   the person's team is none.
 /// - `LimitDialog`: with no composer on screen, the screen ends in the client's limit menu.
 /// - `Unknown`: anything else, including a draft or a credit notice without a running turn.
 fn claude_code_state(
@@ -1689,10 +1690,21 @@ mod tests {
             screen
         };
         const SUGGESTS: &str = "\x1b[4;3H\x1b[2mRun the tests again.\x1b[m\x1b[3G";
+        // Under the cursor that Claude Code draws itself, the first letter is in reverse video.
+        const UNDER_ITS_CURSOR: &str =
+            "\x1b[4;3H\x1b[7mR\x1b[27m\x1b[2mun the tests again.\x1b[22m\x1b[3G";
         for again in [
             &[SUGGESTS][..],
+            &[UNDER_ITS_CURSOR],
+            &[SUGGESTS, UNDER_ITS_CURSOR],
+            // The pane loses the focus, and then its letter is all that the client draws again.
+            &[UNDER_ITS_CURSOR, "\x1b[4;3H\x1b[2mR\x1b[22m\x1b[3G"],
+            &[SUGGESTS, "\x1b[4;3H\x1b[7mR\x1b[27m\x1b[3G"],
             // One that is cut off at the edge.
             &["\x1b[4;3H\x1b[2mLook at the made-up configur…\x1b[m\x1b[3G"],
+            // The client writes its hint in an agent's editor with a capital.
+            &["\x1b[4;3H\x1b[2mmessage @ana that the build is green\x1b[m\x1b[3G"],
+            &["\x1b[4;3H\x1b[2mMessage the team about it\x1b[m\x1b[3G"],
             // Drawn a second time, over another suggestion, and after a draft was deleted.
             &[SUGGESTS, SUGGESTS],
             &[
@@ -1730,7 +1742,11 @@ mod tests {
                 "taken over, and Home",
                 &["\x1b[4;3HRun the tests again.", "\x1b[4;3H"],
             ),
-            ("the cursor behind it", &["\x1b[4;23H"]),
+            // Words that are dictated can change until they have ordinary ink.
+            (
+                "the cursor behind it, as after dictated words",
+                &["\x1b[4;23H"],
+            ),
             ("the cursor inside it", &["\x1b[4;4H"]),
             ("one letter in other ink", &["\x1b[4;7Ht\x1b[3G"]),
             (
@@ -1744,6 +1760,14 @@ mod tests {
                 ],
             ),
             ("a shell command", &["\x1b[4;1H!\x1b[4;3H"]),
+            (
+                "a draft under the client's own cursor",
+                &["\x1b[4;3H\x1b[7mR\x1b[27mun the tests again.\x1b[3G"],
+            ),
+            (
+                "one letter under the client's own cursor",
+                &["\x1b[4;3H\x1b[7mR\x1b[27m\x1b[K\x1b[3G"],
+            ),
         ] {
             let mut screen = suggested.clone();
             let epoch = screen.screen_epoch();
@@ -1762,6 +1786,237 @@ mod tests {
         let pasted = screen(&[SUGGESTS, "\x1b[4;3HLook at the log.\x1b[K"]);
         let echo = prompt_echo(claude, &pasted, "Look at the log.");
         assert_eq!(echo, Some(PromptEcho::Complete));
+    }
+
+    /// Claude Code 2.1.358 with an agent's transcript open, after `last`. `editor` is what stands
+    /// in the editor, and `status` the rows under it.
+    fn open_agent(last: &str, editor: &str, status: &str) -> VtScreen {
+        let task = "Look for empty input";
+        feed_screen(
+            16,
+            80,
+            &format!(
+                "❯ Look for an empty input.\r\n\r\n{last}\r\n\r\n{} {task} ─\r\n\
+                 ❯\u{a0}{editor}\r\n{}\r\n{status}\r\n\r\n  ◯ main\r\n  ⏺ general-purpose  \
+                 {task}   13s · ↑ 19 tokens\x1b[6;3H",
+                "─".repeat(57),
+                "─".repeat(80),
+            ),
+        )
+    }
+
+    /// The client's own `words` in that editor: without the focus, with it, after it was lost, and
+    /// without colour.
+    fn drawn_in_an_open_agent(words: &str) -> [String; 4] {
+        let (first, rest) = words.split_at(1);
+        let with_focus = format!("\x1b[7m{first}\x1b[27m\x1b[2m{rest}\x1b[22m");
+        [
+            format!("\x1b[2m{words}\x1b[22m"),
+            with_focus.clone(),
+            format!("{with_focus}\x1b[6;3H\x1b[2m{first}\x1b[22m"),
+            format!("\x1b[7m{first}\x1b[27m{rest}"),
+        ]
+    }
+
+    /// What is typed there goes to the agent, also after it has finished, and the conversation
+    /// never gets it.
+    #[test]
+    fn an_editor_for_something_else_is_no_empty_editor() {
+        let claude = ProviderKind::ClaudeCode;
+        for (words, elsewhere) in [
+            ("Message @general-purpose…", true),
+            ("Message @reviewer, or…", true),
+            // The client has a chat for a team, too.
+            ("Message the team in builds…", true),
+            // A narrow terminal cuts the words off.
+            ("Message @gen…", true),
+            ("Message the t…", true),
+            ("Message …", true),
+            ("Message…", true),
+            // A message that the client is about to put into the editor.
+            ("Taking your message back…", false),
+            ("Taking your message bac…", false),
+            ("Taking…", false),
+        ] {
+            for (way, drawn) in drawn_in_an_open_agent(words).iter().enumerate() {
+                for (last, keys) in [
+                    ("⏺ Found no empty input.", ""),
+                    ("✶ Looking… (11s · ↓ 19 tokens)", " · esc to stop"),
+                ] {
+                    let status =
+                        format!("  ⏵⏵ accept edits on (shift+tab to cycle){keys} · ↓ to manage");
+                    let mut screen = open_agent(last, drawn, &status);
+                    assert!(!has_empty_working_composer(claude, &screen), "{drawn:?}");
+                    let state = classify_claude_code(&screen);
+                    if keys.is_empty() {
+                        assert_eq!(state, ClaudeCodeState::Unknown, "{drawn:?}");
+                        assert!(shows_draft(claude, &screen), "{drawn:?}");
+                    } else {
+                        assert_eq!(state, ClaudeCodeState::Working, "{drawn:?}");
+                    }
+                    // Without ink these can be the person's words.
+                    let says = elsewhere && way < 3;
+                    assert_eq!(screen.claude_writes_elsewhere(), says, "{drawn:?}");
+                    screen.feed(b"\x1b[?2026h");
+                    assert!(!screen.claude_writes_elsewhere(), "half a frame: {drawn:?}");
+                    let mut resized = open_agent(last, drawn, &status);
+                    resized.resize(16, 79);
+                    assert!(!resized.claude_writes_elsewhere(), "cut rows: {drawn:?}");
+                }
+            }
+        }
+        for own in ["", "\x1b[2mrun the tests again\x1b[22m", "Look again."] {
+            let screen = open_agent("⏺ Done.", own, "  ? for shortcuts");
+            assert!(!screen.claude_writes_elsewhere(), "{own:?}");
+        }
+    }
+
+    /// Claude Code 2.1.358 says under an agent's editor, too, that a limit stopped the session.
+    /// Nothing is lost there when another login takes over.
+    #[test]
+    fn a_limit_shows_under_the_editor_of_an_open_agent() {
+        const LIMIT: &str = "  ⚠ Usage limit reached · limit resets 2am\r\n    \
+                             Continuing automatically at 2am · esc to cancel\r\n  \
+                             ⏵⏵ accept edits on (shift+tab to cycle) · ↓ to manage";
+        const CREDITS: &str = "  Now using usage credits\r\n  ? for shortcuts";
+        let claude = ProviderKind::ClaudeCode;
+        let at = |editor: &str, status| open_agent("⏺ Found no empty input.", editor, status);
+        let words = [
+            "Message @general-purpose…",
+            "Message the team in builds…",
+            "Message …",
+        ];
+        for words in words {
+            let [without_focus, with_focus, focus_lost, without_colour] =
+                drawn_in_an_open_agent(words);
+            for drawn in [&without_focus, &with_focus, &focus_lost] {
+                let screen = at(drawn, LIMIT);
+                assert_eq!(
+                    classify_claude_code(&screen),
+                    ClaudeCodeState::ClientResetWait,
+                    "{drawn:?}"
+                );
+                assert_eq!(
+                    screen.claude_limit_notice(),
+                    Some(ClaudeLimitNotice::Refusal)
+                );
+                let paid = at(drawn, CREDITS);
+                assert_eq!(classify_claude_code(&paid), ClaudeCodeState::Unknown);
+                assert!(paid.claude_rests_on_credits(), "{drawn:?}");
+                // A turn that is paid with credits can run on while the agent is open.
+                let turn = open_agent("✶ Looking… (11s · ↓ 19 tokens)", drawn, CREDITS);
+                assert_eq!(classify_claude_code(&turn), ClaudeCodeState::Working);
+                for screen in [screen, paid, turn] {
+                    assert!(!shows_draft(claude, &screen), "{drawn:?}");
+                    assert!(!has_empty_working_composer(claude, &screen), "{drawn:?}");
+                    // It isn't the conversation's editor all the same.
+                    assert!(screen.claude_writes_elsewhere(), "{drawn:?}");
+                }
+            }
+            let screen = at(&without_colour, LIMIT);
+            assert_eq!(classify_claude_code(&screen), ClaudeCodeState::Unknown);
+            assert!(shows_draft(claude, &screen), "{without_colour:?}");
+        }
+        // These are somebody's words.
+        let back = drawn_in_an_open_agent("Taking your message back…");
+        for drawn in back.iter().map(String::as_str).chain(["Look again."]) {
+            let screen = at(drawn, LIMIT);
+            assert_eq!(classify_claude_code(&screen), ClaudeCodeState::Unknown);
+            assert!(shows_draft(claude, &screen), "{drawn:?}");
+            assert!(!screen.claude_writes_elsewhere(), "{drawn:?}");
+        }
+        for own in ["", "\x1b[2mrun the tests again\x1b[22m"] {
+            let screen = at(own, LIMIT);
+            assert_eq!(
+                classify_claude_code(&screen),
+                ClaudeCodeState::ClientResetWait
+            );
+            assert!(!screen.claude_writes_elsewhere(), "{own:?}");
+        }
+    }
+
+    /// Claude Code 2.1.358 holds a message that comes during a turn above its editor. It gives
+    /// it to the model with the next tool result, and its editor shows only a hint until then.
+    #[test]
+    fn a_message_that_claude_holds_for_the_turn_leaves_its_editor_empty() {
+        let claude = ProviderKind::ClaudeCode;
+        let hint = "Press up to edit queued messages";
+        let screen = |cols: usize, turn: bool, editor: &str| {
+            let rule = "─".repeat(cols);
+            let (spinner, keys) = if turn {
+                ("✳ Counting… (4s · ↓ 40 tokens)", " · esc to int…")
+            } else {
+                ("✻ Counted for 4s", "")
+            };
+            feed_screen(
+                14,
+                cols,
+                &format!(
+                    "⏺ Bash(count the parts)\r\n  ⎿  Running…\r\n\r\n❯ Look at the log.\r\n\
+                     \x20 ⎿  Queued · ctrl+x ctrl+s\r\n\r\n{spinner}\r\n\r\n{rule}\r\n\
+                     ❯\u{a0}{editor}\r\n{rule}\r\n  ⏵⏵ auto mode on{keys}\x1b[10;3H"
+                ),
+            )
+        };
+        let typed = "Look at the log again.";
+        for (cols, shown) in [
+            (100, hint),
+            (
+                100,
+                "Press up to edit queued messages, Enter to send them now",
+            ),
+            (40, hint),
+            (33, "Press up to edit queued messag…"),
+            (30, "Press up to edit queued mes…"),
+        ] {
+            let under_its_cursor = format!("\x1b[7mP\x1b[27m\x1b[2m{}\x1b[22m", &shown[1..]);
+            let under_the_terminals = format!("\x1b[2m{shown}\x1b[22m");
+            let without_colour = format!("\x1b[7mP\x1b[27m{}", &shown[1..]);
+            let focus_lost = format!("{under_its_cursor}\x1b[10;3H\x1b[2mP\x1b[22m");
+            for drawn in [
+                &under_its_cursor,
+                &under_the_terminals,
+                &focus_lost,
+                &without_colour,
+            ] {
+                let held = screen(cols, true, drawn);
+                assert_eq!(
+                    classify_claude_code(&held),
+                    ClaudeCodeState::Working,
+                    "{cols}: {drawn:?}"
+                );
+                assert!(
+                    has_empty_working_composer(claude, &held),
+                    "{cols}: {drawn:?}"
+                );
+                assert_eq!(prompt_echo_while_working(claude, &held, shown), None);
+                // Another message can be typed over it.
+                let mut again = held;
+                again.feed(format!("\x1b[10;3H{typed}\x1b[K").as_bytes());
+                assert!(!has_empty_working_composer(claude, &again));
+                assert_eq!(
+                    prompt_echo_while_working(claude, &again, typed),
+                    Some(PromptEcho::Complete)
+                );
+            }
+            // Outside a turn the client holds nothing. Without ink these are the person's words.
+            let idle = screen(cols, false, &without_colour);
+            assert_eq!(classify_claude_code(&idle), ClaudeCodeState::Unknown);
+            assert!(shows_draft(claude, &idle), "{cols}");
+        }
+        for draft in [
+            "Press up",
+            "Press up to edit…",
+            "Press up to edit queued messages later",
+            "Press up to edit the parts…",
+        ] {
+            let draft = screen(100, true, draft);
+            assert!(!has_empty_working_composer(claude, &draft));
+        }
+        // The person typed the same words, and the cursor stands behind them.
+        let mut same = screen(100, true, hint);
+        same.feed(b"\x1b[10;35H");
+        assert!(!has_empty_working_composer(claude, &same));
     }
 
     #[test]

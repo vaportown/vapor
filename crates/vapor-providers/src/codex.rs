@@ -991,33 +991,22 @@ fn public_text(s: &str, user: bool) -> bool {
 }
 
 pub(crate) fn extract_text_content(content: &Value, user: bool) -> Option<String> {
-    let public = |s: &str| public_text(s, user);
-    if let Some(s) = content.as_str() {
-        let trimmed = s.trim();
-        return public(trimmed).then(|| trimmed.to_string());
-    }
+    text_blocks(content, user, str::trim)
+}
 
-    let arr = content.as_array()?;
-    let mut parts = Vec::new();
-    for item in arr {
-        let item_type = item.get("type").and_then(Value::as_str);
-        if matches!(
-            item_type,
-            Some("text" | "Text" | "input_text" | "output_text")
-        ) && let Some(text) = item.get("text").and_then(Value::as_str)
-        {
-            let trimmed = text.trim();
-            if public(trimmed) {
-                parts.push(trimmed);
-            }
-        }
-    }
+pub(crate) fn recent_answer(content: &Value) -> Option<String> {
+    text_blocks(content, false, str::trim_end)
+}
 
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join("\n"))
-    }
+fn text_blocks(content: &Value, user: bool, trim: fn(&str) -> &str) -> Option<String> {
+    crate::message_text(
+        content,
+        |kind| matches!(kind, "text" | "Text" | "input_text" | "output_text"),
+        |text| {
+            let text = trim(text);
+            public_text(text, user).then_some(text)
+        },
+    )
 }
 
 /// Stages only the file the wrapper identified. Losing that file must not

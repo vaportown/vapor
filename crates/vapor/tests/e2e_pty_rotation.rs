@@ -7574,8 +7574,9 @@ test -z "$text"
 
     /// Runs a session over the mock client `script` with one message waiting in its
     /// inbox, offered twice, and once more when its outcome is first reported, as the
-    /// daemon does when a report is lost. Returns what the client printed and every
-    /// outcome the session reported.
+    /// daemon does when a report is lost. The client can read in the file `asks` what the
+    /// session waits for. Returns what the client printed and every outcome the session
+    /// reported.
     fn run_inbox(dir: &Path, script: &str) -> (String, Vec<(String, &'static str)>) {
         run_inbox_message(
             dir,
@@ -7661,8 +7662,18 @@ test -z "$text"
             signal: None,
         };
         let (events, sink) = event_log();
+        let asks = dir.join("asks");
         let outcome = PtySessionRunner::new(config, store)
-            .with_event_callback(sink)
+            .with_event_callback(move |event| {
+                if let PoolEvent::SessionStatus {
+                    attention: Some(why),
+                    ..
+                } = &event
+                {
+                    fs::write(&asks, &why.message).unwrap();
+                }
+                sink(event);
+            })
             .with_spawn_customizer(move |_, mut spec| {
                 spec.program = script_str.clone();
                 spec
@@ -7879,6 +7890,156 @@ test -z "$text"
         );
     }
 
+    /// Claude Code answers `/btw` in a panel that nobody closes for a sender. It holds an ordinary
+    /// message above its editor until the next tool result, and a hint takes the message's place.
+    /// A client that stalls gets no second Enter, which could send the message and stop the turn.
+    fn real_pty_inbox_types_a_question_for_claude_code_into_its_turn() {
+        let dir = unique_temp_dir("inbox-claude-turn");
+        let mut message = InboxMessage::simple("msg/status/1", "[from build] Which checks passed?");
+        message.delivery_mode = vapor_proto::MessageDeliveryMode::BtwSideChat;
+        let expected = format!("Vapor: {}", message.text);
+        let rule = "─".repeat(80);
+        let frame = |name, held: &str, editor: &str, keys: &str| {
+            frame_file(
+                &dir,
+                name,
+                &format!(
+                    "\x1b[2J\x1b[H⏺ Bash(make check)\r\n  ⎿  Running…\r\n\r\n{held}\
+                     ✳ Checking… (4s · ↓ 40 tokens)\r\n\r\n{rule}\r\n❯\u{a0}\x1b7{editor}\r\n{rule}\r\n  \
+                     ⏵⏵ auto mode on (shift+tab to cycle){keys}\x1b8"
+                ),
+            )
+        };
+        let keys = " · esc to interrupt · ← for agents";
+        let working = frame("working", "", "", keys);
+        let draft = frame("draft", "", &expected, "");
+        let held = frame(
+            "held",
+            &format!("❯ {expected}\r\n  ⎿  Queued · ctrl+x ctrl+s to send now\r\n\r\n"),
+            // The first letter stands under the cursor that the client draws itself.
+            "\x1b[7mP\x1b[27m\x1b[2mress up to edit queued messages\x1b[22m",
+            keys,
+        );
+        let script = format!(
+            "#!/bin/sh\n\
+             {WATCHDOG}\n\
+             stty raw -echo min 0 time 40\n\
+             cat '{working}'\n\
+             {READ_TEXT}\n\
+             [ \"$text\" = '{expected}' ] || exit 2\n\
+             cat '{draft}'\n\
+             {READ_ENTER}\n\
+             sleep 0.9\n\
+             cat '{draft}'\n\
+             sleep 0.1\n\
+             cat '{held}'\n\
+             stty raw -echo min 0 time 12\n\
+             {READ_TEXT}\n\
+             test -z \"$text\"\n"
+        );
+        let (_, settled) = run_inbox_message(
+            &dir,
+            &script,
+            (ProviderKind::Claude, None),
+            80,
+            Duration::from_secs(60),
+            message,
+            None,
+        );
+        let id = "msg/status/1".to_owned();
+        assert_eq!(
+            settled,
+            [(id.clone(), InboxSettle::SENT), (id, InboxSettle::SENT)]
+        );
+    }
+
+    // [queue.unsure]
+    /// Work that ended behind the person's own `/btw` waits until they close its panel. Vapor
+    /// says which key does that and leaves the panel alone. The person copies the answer first,
+    /// and that key is no draft that would keep a message out of the editor afterwards.
+    fn real_pty_inbox_goes_on_after_the_person_closes_a_side_question() {
+        let dir = unique_temp_dir("inbox-side-question");
+        let rule = "▔".repeat(100);
+        let panel = |name, above: &str| {
+            frame_file(
+                &dir,
+                name,
+                &format!(
+                    "\x1b[2J\x1b[H❯ Check the parser.\r\n\r\n⏺ It accepts an empty list.\r\n\r\n\
+                     {above}\r\n{rule}\r\n  /btw Which empty input failed?\r\n\r\n    \
+                     1. The one without a newline.\r\n\r\n  c to copy · f to fork · esc to close"
+                ),
+            )
+        };
+        let said =
+            |state, words| format!("\\033]7501;state={state}:app=claude-code:msg={words}\\007");
+        let frames = inbox_frames(&dir);
+        let script = format!(
+            "#!/bin/sh\n\
+             {WATCHDOG}\n\
+             stty raw -echo min 1 time 0\n\
+             cat '{panel}'\n\
+             printf '{blocked}'\n\
+             until [ -s '{asks}' ]; do sleep 0.02; done\n\
+             cat '{update}'\n\
+             {first}\n\
+             {second}\n\
+             [ \"$first$second\" = 631b ] || exit 2\n\
+             stty raw -echo min 0 time 90\n\
+             printf '{done}'\n\
+             cat '{idle}'\n\
+             {READ_TEXT}\n\
+             [ \"$text\" = '{INBOX_E2E_TYPED}' ] || exit 3\n\
+             cat '{draft}'\n\
+             {READ_ENTER}\n\
+             cat '{working}'\n\
+             sleep 0.1\n",
+            panel = panel("panel", ""),
+            blocked = said("blocked", "ZGlhbG9nIG9wZW4="), // "dialog open"
+            asks = dir.join("asks").display(),
+            update = panel(
+                "update",
+                "Background update waiting while this panel is open"
+            ),
+            first = read_key("first"),
+            second = read_key("second"),
+            idle = frames.idle,
+            done = said("done", ""),
+            draft = frames.draft,
+            working = frames.working,
+        );
+        let (_, settled, events) = run_inbox_events(
+            &dir,
+            &script,
+            (ProviderKind::Claude, None),
+            100,
+            Duration::from_millis(60),
+            InboxMessage::simple(
+                INBOX_E2E_ID,
+                "Check lint failed on abc1234.\n  Log: /tmp/lint.log",
+            ),
+            Some(("Background update waiting", b"c\x1b")),
+        );
+        let waits = events.iter().filter_map(|event| match event {
+            PoolEvent::SessionStatus { attention, .. } => attention.as_ref(),
+            _ => None,
+        });
+        assert_eq!(
+            waits
+                .map(|why| (why.kind, why.message.as_str()))
+                .collect::<Vec<_>>(),
+            [(
+                AttentionKind::Question,
+                "Press Esc in this session to close its /btw panel. Its work waits until then."
+            )]
+        );
+        let id = INBOX_E2E_ID.to_string();
+        assert_eq!(
+            settled,
+            [(id.clone(), InboxSettle::SENT), (id, InboxSettle::SENT)]
+        );
+    }
+
     /// A message the daemon holds for the session is typed and submitted once the prompt
     /// is empty, not into the approval menu that stood before it, and not a second time
     /// when the daemon offers it again.
@@ -7891,7 +8052,9 @@ test -z "$text"
         // next 0.4 s is recorded. A message goes in within 0.1 s of a prompt it may be
         // typed at. Read the key and paint the turn in the same process.
         // Leaving the draft on screen while formatting the key can trigger
-        // the retry for clients that swallow Enter.
+        // the retry for clients that swallow Enter. Send more than one PTY
+        // read of output with the turn. The extra returns leave the same
+        // working screen visible as the reader catches up.
         let menu =
             samples::CLAUDE_COMMAND_APPROVAL.replace(samples::APPROVAL_COMMAND, "rm -rf ~/x");
         let script = format!(
@@ -7915,7 +8078,7 @@ test -z "$text"
                alarm 10;\n\
                print STDERR $draft;\n\
                sysread(STDIN, my $key, 1) == 1 or exit 2;\n\
-               print STDERR $working;\n\
+               print STDERR $working, \"\\r\" x 8192;\n\
                print $key;\n\
              ' '{draft}' '{working}' 2>&3 | od -An -tx1 | tr -d ' \\n')\n\
              sleep 0.1\n\
@@ -10568,18 +10731,37 @@ perl -0777 -MIO::Select -e '
         let menu = frame_file(&dir, "limit", samples::CLAUDE_LIMIT_MENU);
         let launched = dir.join("b-launched");
         let script_a = dir.join("mock_claude_a.sh");
-        // A walks through the menu as Claude does: Down moves the pointer, Enter on the
-        // wait choice starts the client's own wait. Any other key fails the test.
+        // Have all three frames in hand before offering the menu. Starting a new
+        // process between Enter and the redraw let a retry see the old menu.
         write_executable_script(
             &script_a,
             &format!(
-                "#!/bin/sh\n{WATCHDOG}\nstty raw -echo\ncat '{first}'\n\
-                 key=$(dd bs=3 count=1 2>/dev/null)\n\
-                 [ \"$key\" = \"$(printf '\\033[B')\" ] || {{ printf 'BAD_KEY_1'; exit 5; }}\n\
-                 cat '{second}'\n\
-                 key=$(dd bs=1 count=1 2>/dev/null)\n\
-                 [ \"$key\" = \"$(printf '\\r')\" ] || {{ printf 'BAD_KEY_2'; exit 6; }}\n\
-                 printf '\\033]0;CHOSE_WAIT\\007'\ncat '{waiting}'\nsleep 30\n"
+                r#"#!/bin/sh
+{WATCHDOG}
+stty raw -echo
+perl -0777 -e '
+    use strict;
+    $| = 1;
+    my ($first, $second, $waiting) = <>;
+    sub key {{
+        my ($want, $step) = @_;
+        for my $byte (split //, $want) {{
+            my $got;
+            unless (sysread(STDIN, $got, 1) && $got eq $byte) {{
+                print "BAD_KEY_$step";
+                exit(4 + $step);
+            }}
+        }}
+    }}
+    print $first;
+    key("\e[B", 1);
+    print $second;
+    key("\r", 2);
+    my $frame = $waiting . "\e]0;CHOSE_WAIT\a";
+    syswrite(STDOUT, $frame) == length($frame) or exit 7;
+    sleep 30;
+' '{first}' '{second}' '{waiting}'
+"#
             ),
         );
         // B is at its limit when first launched, and has room the next time.
@@ -14306,6 +14488,45 @@ cat handoffs/* >> received 2>/dev/null || :
         let start: String = given.chars().take(3000).collect();
         assert_eq!(given.matches(WAITS).count(), 1, "{start}");
         assert!(!given.contains(TAKEN_BACK), "{start}");
+    }
+
+    // [limit.switch]
+    /// The person looks at the transcript of an agent when Claude Code 2.1.358 reaches its limit.
+    /// The empty editor writes to that agent then, and the session goes on elsewhere all the same.
+    /// The client says so below the editor, or, before 2.1.332, only in its record.
+    fn real_pty_claude_limit_moves_a_session_whose_agent_is_open() {
+        const NOTICE: &str = "  ⚠ Usage limit reached · limit resets 2am\r\n    \
+                              Continuing automatically at 2am · esc to cancel\r\n";
+        let history = claude_turn("Look for an empty input.", 1);
+        for (label, hint, notice) in [
+            (
+                "open-agent-notice",
+                "\x1b[7mM\x1b[27m\x1b[2message @general-purpose…\x1b[22m",
+                NOTICE,
+            ),
+            (
+                "open-agent-record",
+                "\x1b[2mMessage @general-purpose…\x1b[22m",
+                "",
+            ),
+        ] {
+            let task = "Look for empty input";
+            let screen = format!(
+                "\x1b[2J\x1b[H⏺ Found no empty input.\r\n\r\n{} {task} ─\r\n❯\u{a0}{hint}\r\n{}\r\n\
+                 {notice}  ⏵⏵ accept edits on (shift+tab to cycle) · ↓ to manage\r\n\r\n  ◯ main\r\n  \
+                 ⏺ general-purpose  {task}   14s · ↑ 52 tokens\x1b[4;3H",
+                "─".repeat(57),
+                "─".repeat(80),
+            );
+            let session = AtLimit {
+                screen: &screen,
+                recorded: notice.is_empty(),
+                ..AtLimit::after(&history)
+            };
+            let (given, limits) = session.run(label);
+            assert_eq!(given, CONTINUE_PROMPT, "{label}");
+            assert_eq!(limits, ["claude:a"], "{label}");
+        }
     }
 
     /// Claude Code 2.1.357 goes on with paid credits and says so above its editor. A tool of
@@ -18652,6 +18873,7 @@ exec perl -e '
         real_pty_claude_limit_after_a_long_turn_continues_the_unfinished_request,
         real_pty_claude_limit_while_working_on_a_message_from_vapor_continues_that_work,
         real_pty_claude_message_that_waits_in_the_client_goes_along_at_the_limit,
+        real_pty_claude_limit_moves_a_session_whose_agent_is_open,
         real_pty_claude_work_goes_on_after_a_second_limit_right_behind_the_first,
         real_pty_claude_limit_after_an_old_answer_starts_no_work,
         real_pty_claude_limit_while_its_agents_run_continues_the_request_in_codex,
@@ -18772,6 +18994,8 @@ exec perl -e '
         real_pty_inbox_submits_a_wrapped_notice_when_codex_changes_shortcuts,
         real_pty_inbox_uses_a_free_working_codex_editor_without_an_idle_wait,
         real_pty_inbox_confirms_the_codex_side_question_without_typing_into_it,
+        real_pty_inbox_types_a_question_for_claude_code_into_its_turn,
+        real_pty_inbox_goes_on_after_the_person_closes_a_side_question,
         real_pty_inbox_types_a_queued_message_at_the_empty_prompt_and_not_into_a_menu,
         real_pty_inbox_types_a_message_in_place_of_the_clients_suggestion,
         real_pty_rotation_sends_a_handoff_that_the_replacement_folds,

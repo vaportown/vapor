@@ -27,6 +27,54 @@ use vapor_store::{VaporStore, work::WorkConditions};
 const DENIED: &str = "Choose work owned by this session or assigned for its review.";
 const FOLDER: &str = "Choose a local session or mission in the same project.";
 
+/// [work.request] Local wrapper reports contain no destination. Derive the
+/// session from the scoped credential and its process.
+pub(crate) async fn followups(
+    State(state): State<DaemonState>,
+    Extension(writer): Extension<Writer>,
+    peer: Origin,
+    PrivateJson(answer): PrivateJson<vapor_proto::work::Answer>,
+) -> Result<StatusCode, StatusCode> {
+    let Writer::Wrapper { session } = writer else {
+        return Err(StatusCode::FORBIDDEN);
+    };
+    let peer = peer.map(|p| p.0.0);
+    crate::blocking::run(move || {
+        let (id, _) = crate::home::needs::verified_wrapper(&state, &session, peer)
+            .ok_or(StatusCode::FORBIDDEN)?;
+        let task = state.get_task(&id).ok_or(StatusCode::GONE)?;
+        if mission_of(&task).is_some() || task.session_id.as_ref().is_none_or(|s| s.0 != session) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let project = project(&task.cwd).ok_or(StatusCode::CONFLICT)?;
+        let private = |s: &str| vapor_search::history::scrub(s) != s;
+        if !vapor_core::obligations::valid(&answer)
+            || answer
+                .items
+                .iter()
+                .any(|item| private(&item.action) || item.wait.as_deref().is_some_and(private))
+        {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let db = state
+            .vapor_store()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let delivery = state
+            .admit_delivery(&id, Some(&session))
+            .ok_or(StatusCode::CONFLICT)?;
+        let changed = db
+            .work_followups(&id, &project, &answer, DaemonState::now_secs())
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        drop(delivery);
+        if changed {
+            crate::home::touch(&state);
+        }
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+}
+
 pub(crate) async fn handle(
     State(state): State<DaemonState>,
     Extension(writer): Extension<Writer>,
@@ -238,6 +286,14 @@ impl<'a> Scope<'a> {
             }
         }
         let recipient = delivery::recipient(self, &record, revision, edit)?;
+        let _delivery = recipient
+            .as_ref()
+            .map(|r| {
+                self.state
+                    .admit_delivery(&r.session, Some(&r.wrapper))
+                    .ok_or(FOLDER)
+            })
+            .transpose()?;
         self.db.work_change_with_delivery(
             id,
             revision,
@@ -375,6 +431,12 @@ impl<'a> Scope<'a> {
                 if self.project.as_ref().is_some_and(|p| p != &project) {
                     return Err(FOLDER.into());
                 }
+                let _delivery = match owner {
+                    Subject::Session(id) => {
+                        Some(self.state.admit_delivery(id, None).ok_or(FOLDER)?)
+                    }
+                    Subject::Mission(_) => None,
+                };
                 vec![self.db.work_start_until(
                     owner,
                     &project,

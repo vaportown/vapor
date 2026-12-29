@@ -9,7 +9,7 @@ vapor notification ls
 
 A question can hold a password, and so can its answer. So inside a session, `vapor notification` reads only what that session asked.
 
-Check who asked before you reply. Acknowledging a question tells Vapor you saw it. It stays in the count until someone answers it or the request closes. If you cannot see the choices for a terminal prompt, open its pane and answer there.
+Check who asked before you reply. Acknowledging a question tells Vapor you saw it. It stays in the count until someone answers it or the request closes. If you cannot see the choices for a terminal prompt, open its pane and answer there. A side question that you asked with `/btw` in Claude Code can hold the session too. Its panel keeps the keyboard, and work that finishes behind it waits. The item then asks you to press Esc in that pane.
 
 ## Try a question you can answer yourself
 

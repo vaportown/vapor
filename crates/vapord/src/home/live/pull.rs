@@ -71,6 +71,46 @@ struct Checks {
     merged_at: Option<Secs>,
 }
 
+/// [sessions.live] Render only known reasons, never forge-provided job text.
+pub(in crate::home) fn landing_line(row: &vapor_store::landings::SessionLanding) -> Option<String> {
+    if !vapor_core::landing::valid_repo(&row.repo) {
+        return None;
+    }
+    let checks: Checks = serde_json::from_str(&row.state_json).unwrap_or_default();
+    let detail = crate::landing::base_detail(&checks.detail);
+    let label = match row.phase {
+        LandingPhase::Merged | LandingPhase::Abandoned => return None,
+        LandingPhase::Advisory => "merged, checking other jobs".into(),
+        LandingPhase::Failed => match detail {
+            vapor_core::landing::RERUN_CONFLICT => "checks passed, merge conflicts",
+            vapor_core::landing::RERUN_INCOMPLETE => "rerun incomplete",
+            vapor_core::landing::RERUN_PASSED => "rerun passed",
+            vapor_core::landing::RERUN_PENDING => "rerunning checks",
+            _ => "checks failed",
+        }
+        .into(),
+        _ if row.cancelling => "cancelling".into(),
+        // A narrow tile may cut off the repository name.
+        _ if detail == vapor_core::landing::WORKFLOW_ACTION => {
+            return Some(format!("CI needs action on {}#{}", row.repo, row.pr));
+        }
+        _ if detail == "held by the hold label" => "held".into(),
+        _ if detail == "draft" => "draft".into(),
+        _ if detail.starts_with("has merge conflicts") => "merge conflicts".into(),
+        _ if detail.contains("review") => "waiting for review".into(),
+        _ if detail == "the merge could not be queued" => "merge refused".into(),
+        _ if checks.checks_total > checks.checks_passed => format!(
+            "{}/{} checks passed",
+            checks.checks_passed, checks.checks_total
+        ),
+        LandingPhase::Merging if row.queued => "merge queued".into(),
+        LandingPhase::Merging => "merging".into(),
+        LandingPhase::Checking if checks.required_ready => "checks passed".into(),
+        LandingPhase::Checking => "checking".into(),
+    };
+    Some(format!("{}#{} {label}", row.repo, row.pr))
+}
+
 impl Pull {
     fn of(row: &LandingRow) -> Option<Self> {
         let checks: Checks = serde_json::from_str(&row.state_json).unwrap_or_default();

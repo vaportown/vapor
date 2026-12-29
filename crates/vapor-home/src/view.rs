@@ -561,6 +561,11 @@ impl Which {
 pub enum Then {
     /// Pin this session and give its reply field the keyboard.
     Detail(String),
+    /// Read the conversation and return to this version of the request.
+    ReadMessage {
+        session: String,
+        request: (String, String),
+    },
     Views,
     View(vapor_proto::views::Subject),
     /// Send this. The reply comes back to the same part.

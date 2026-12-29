@@ -202,6 +202,7 @@ final class VaporAppTests: XCTestCase {
             XCTAssertEqual(state.version, [1, 2, 3, 3, 1][index])
         }
         XCTAssertEqual(state.rex, .connected)
+        XCTAssertEqual(state.needs.map(\.kind), [.checkSession, .missionResult])
     }
 
     // [missions.list]
@@ -221,7 +222,7 @@ final class VaporAppTests: XCTestCase {
         {"all":{"version":1,"rex":"connected","needs":[{"id":"n1","kind":"permission","from":"Rotate keys","session":"s-1","text":"Run make keys","reply":{"with":"one","answers":[{"id":"allow","label":"Allow"}]},"since":100,"seen":"v1"}],"missions":[{"id":"m1","title":"Check DNS","state":{"waiting_for_usage":{"until":999}},"status":"Waiting","failed":false}]}}
         """
         let changeLine = """
-        {"change":{"version":2,"needs":[{"id":"n2","kind":"review","from":"Check DNS","mission":"m1","text":"Mission finished","failed":false,"reply":{"with":"one","answers":[{"id":"archive","label":"Archive"}]},"since":200,"seen":"v2"}]}}
+        {"change":{"version":2,"needs":[{"id":"n2","kind":"mission_result","from":"Check DNS","mission":"m1","text":"Mission finished","failed":false,"reply":{"with":"one","answers":[{"id":"archive","label":"Archive"}]},"since":200,"seen":"v2"}]}}
         """
         let decoder = JSONDecoder()
         var state = HomeFeedState()
@@ -240,7 +241,8 @@ final class VaporAppTests: XCTestCase {
         XCTAssertTrue(state.apply(second))
         XCTAssertEqual(state.version, 2)
         XCTAssertEqual(state.needs.count, 1)
-        XCTAssertEqual(state.needs[0].kind, .review)
+        XCTAssertEqual(state.needs[0].kind, .missionResult)
+        XCTAssertEqual(NotificationCoordinator.makePayload(for: state.needs[0]).subtitle, "Mission finished")
         XCTAssertEqual(state.needs[0].openTarget, "m1")
 
         // Out-of-order version gap is rejected so the watcher reopens cleanly.
@@ -251,12 +253,172 @@ final class VaporAppTests: XCTestCase {
 
     // MARK: Notification Coordinator
 
+    // [queue.unsure] [missions.stop]
+    func testBannerOnlyClaimsWhatTheRequestEstablishes() {
+        let pane = Need(id: "pane", kind: .checkSession, from: "Build", session: "s",
+                        mission: "m", text: "Waiting for your answer", reply: .pane)
+        let report = Need(id: "report", kind: .review, from: "Build", mission: "m",
+                          text: "Mission report\nTwo workers remain.", reply: .one([]))
+        let error = Need(id: "error", kind: .review, from: "Build", session: "s",
+                         mission: "m", text: "A worker stopped.", failed: true)
+        for (need, expected) in [(pane, "Check the session"), (report, "Ready for review"), (error, "Needs review")] {
+            let payload = NotificationCoordinator.makePayload(for: need)
+            XCTAssertEqual(payload.subtitle, expected)
+            XCTAssertFalse(payload.body.contains("Waiting for your answer"))
+            XCTAssertEqual(payload.target, need.session ?? need.mission)
+            XCTAssertEqual(payload.isBlocking, need.id == "pane")
+        }
+    }
+
     func testLiveQuestionTextStaysOutOfBanners() {
         let need = Need(id: "q", kind: .question, from: "Build", session: "s",
                         text: "private canary", reply: .text, seen: "question-instance-1")
         let banner = NotificationCoordinator.makePayload(for: need)
         XCTAssertFalse(banner.body.contains("canary"))
-        XCTAssertFalse(banner.subtitle.isEmpty)
+        XCTAssertEqual(banner.subtitle, "Needs an answer")
+    }
+
+    // [queue.changed] Losing a form and waiting for a receipt both retire its banner.
+    func testAnAnswerOrDisconnectWithdrawsTheQuestionWithoutAnotherAlert() {
+        for answered in [true, false] {
+            let deliverer = RecordingDeliverer()
+            let coordinator = NotificationCoordinator(deliverer: deliverer)
+            func show(_ items: [Need]) {
+                coordinator.process(needs: items, connection: .connected(rex: .connected),
+                                    isPopoverVisible: false, isRexFrontmost: false)
+            }
+            func item(_ kind: NeedKind, _ reply: NeedReply, _ seen: String) -> Need {
+                Need(id: "q", kind: kind, from: "Build", session: "s",
+                     text: "Continue?", reply: reply, seen: seen)
+            }
+            show([])
+            show([item(.question, .text, "question-1")])
+            XCTAssertEqual(deliverer.delivered.map(\.subtitle), ["Needs an answer"])
+            if answered {
+                show([item(.checkSession, .one([]), "question-1")])
+                XCTAssertEqual(deliverer.removed, [["vapor.need.q"]])
+            }
+            show([item(.checkSession, .pane, "1")])
+            XCTAssertEqual(deliverer.removed, [["vapor.need.q"]])
+            XCTAssertEqual(deliverer.delivered.count, 1)
+            if !answered {
+                show([item(.question, .text, "question-1")])
+                XCTAssertEqual(deliverer.delivered.count, 1)
+            }
+            show([item(.question, .text, "question-2")])
+            XCTAssertEqual(deliverer.delivered.count, 2)
+        }
+    }
+
+    // [queue.unsure] An interrupted form keeps its version while its controls are away.
+    func testSuspendedFormWithdrawsItsBannerAndResumesWithoutAnAlert() {
+        let deliverer = RecordingDeliverer()
+        let coordinator = NotificationCoordinator(deliverer: deliverer)
+        func show(_ items: [Need]) {
+            coordinator.process(needs: items, connection: .connected(rex: .connected),
+                                isPopoverVisible: false, isRexFrontmost: false)
+        }
+        let form = Need(id: "q", kind: .question, from: "Build", text: "Which file?", seen: "question-1")
+        let pane = Need(id: "q", kind: .checkSession, from: "Build", text: "Open session",
+                        reply: .pane, seen: form.seen)
+        show([])
+        show([form])
+        show([pane])
+        XCTAssertEqual(deliverer.removed, [["vapor.need.q"]])
+        show([pane])
+        show([form])
+        XCTAssertEqual(deliverer.delivered.count, 1)
+        show([Need(id: "q", kind: .question, from: "Build", text: "Which branch?", seen: "question-2")])
+        XCTAssertEqual(deliverer.delivered.count, 2)
+
+        // A question first seen in Rex has yet to alert outside it.
+        show([])
+        coordinator.process(needs: [form], connection: .connected(rex: .connected),
+                            isPopoverVisible: false, isRexFrontmost: true)
+        show([pane])
+        XCTAssertEqual(deliverer.delivered.count, 2)
+        show([form])
+        XCTAssertEqual(deliverer.delivered.count, 3)
+    }
+
+    // [queue.changed] A renewal must neither leave the command on screen
+    // during the gap nor sound another alert when its choices return.
+    func testPermissionPollRenewalWithdrawsTheBannerAndAlertsOnlyForANewMenu() {
+        let deliverer = RecordingDeliverer()
+        let coordinator = NotificationCoordinator(deliverer: deliverer)
+        func show(_ items: [Need]) {
+            coordinator.process(needs: items, connection: .connected(rex: .connected),
+                                isPopoverVisible: false, isRexFrontmost: false)
+        }
+        func command(_ number: Int) -> Need {
+            Need(id: "p", kind: .permission, from: "Build", session: "s",
+                 text: number == 1 ? "Run cargo test" : "Run cargo build",
+                 reply: .one([Answer(id: "allow_once", label: "Allow once")]),
+                 seen: "permission-instance-\(number)")
+        }
+        let away = Need(id: "p", kind: .checkSession, from: "Build", session: "s",
+                        text: "Open session", reply: .pane, seen: command(1).seen)
+        show([])
+        show([command(1)])
+        show([away])
+        XCTAssertEqual(deliverer.removed, [["vapor.need.p"]])
+        show([away])
+        show([command(1)])
+        XCTAssertEqual(deliverer.delivered.count, 1)
+        show([command(2)])
+        XCTAssertEqual(deliverer.delivered.map(\.subtitle), ["Needs permission", "Needs permission"])
+        XCTAssertEqual(deliverer.delivered.last?.body, "Run cargo build")
+    }
+
+    // [queue.changed] On a broken feed the watcher can supply its previous snapshot.
+    func testLostFeedWithdrawsStaleBannersAndWaitsForFreshVersions() {
+        for loss in [DaemonConnectionState.offline("Disconnected"), .offline("Feed out of sync."), .formatMismatch] {
+            let deliverer = RecordingDeliverer()
+            let coordinator = NotificationCoordinator(deliverer: deliverer)
+            @discardableResult
+            func show(_ items: [Need], _ connection: DaemonConnectionState = .connected(rex: .connected)) -> BadgeState {
+                coordinator.process(needs: items, hasSnapshot: connection != .formatMismatch, connection: connection,
+                                    isPopoverVisible: false, isRexFrontmost: false)
+            }
+            let form = Need(id: "q", kind: .question, from: "Build", text: "Which file?", seen: "question-1")
+            show([])
+            show([form])
+            XCTAssertEqual(show(loss == .formatMismatch ? [] : [form], loss).totalNeeds, 0)
+            XCTAssertEqual(deliverer.removed, [["vapor.need.q"]])
+            XCTAssertEqual(show([form]).blockingCount, 1)
+            XCTAssertEqual(deliverer.delivered.count, 1)
+            show([Need(id: "q", kind: .question, from: "Build", text: "Which branch?", seen: "question-2")])
+            XCTAssertEqual(deliverer.delivered.count, 2)
+        }
+    }
+
+    // [missions.stop] A temporarily missing mission cannot announce the same result twice.
+    func testMissionResultReturnsAfterAnEmptyFrameWithoutAnotherAlert() {
+        let deliverer = RecordingDeliverer()
+        let coordinator = NotificationCoordinator(deliverer: deliverer)
+        func show(_ items: [Need]) {
+            coordinator.process(needs: items, connection: .connected(rex: .connected),
+                                isPopoverVisible: false, isRexFrontmost: false)
+        }
+        func result(_ version: String) -> Need {
+            Need(id: "m", kind: .missionResult, from: "Build", mission: "one", text: "Done", seen: version)
+        }
+        show([])
+        show([result("1")])
+        show([])
+        XCTAssertEqual(deliverer.removed, [["vapor.need.m"]])
+        show([result("1")])
+        XCTAssertEqual(deliverer.delivered.count, 1)
+        show([result("2")])
+        XCTAssertEqual(deliverer.delivered.count, 2)
+
+        // Startup can list the result before the mission read has warmed up.
+        let restored = NotificationCoordinator(deliverer: deliverer)
+        for items in [[result("2")], [], [result("2")]] {
+            restored.process(needs: items, connection: .connected(rex: .connected),
+                             isPopoverVisible: false, isRexFrontmost: false)
+        }
+        XCTAssertEqual(deliverer.delivered.count, 2)
     }
 
     // [queue.next] [queue.changed]
@@ -406,7 +568,7 @@ final class VaporAppTests: XCTestCase {
         // Popover open suppresses pop-up banners while keeping badge accurate.
         let finishedMission = Need(
             id: "mis-done",
-            kind: .review,
+            kind: .missionResult,
             from: "Check DNS",
             mission: "m-dns",
             text: "DNS records verified",
@@ -426,7 +588,7 @@ final class VaporAppTests: XCTestCase {
         // Mission failed notifies and clears resolved `perm-1`.
         let failedMission = Need(
             id: "mis-fail",
-            kind: .review,
+            kind: .missionResult,
             from: "Overnight build",
             mission: "m-build",
             text: "Reached check limit",
@@ -1092,27 +1254,35 @@ final class VaporAppTests: XCTestCase {
             pipe = os.fstat(63)
             assert stat.S_ISFIFO(pipe.st_mode) and not os.get_blocking(63)
             assert os.environ["VAPOR_DESKTOP_MOTION_PIPE"] == f"{pipe.st_dev}:{pipe.st_ino}"
-        assert input() == "draft"
+        assert input(">") == "draft"
         if not os.environ.get("VAPOR_REDUCE_MOTION"):
             assert os.read(63, 128) == b"01"
         """
         for override in ["", "1", "0"] {
+            let ready = XCTestExpectation(description: "Child is reading from its terminal")
             let done = XCTestExpectation(description: "Child received only the draft on its terminal")
             let session = try PTYSession(
                 executablePath: "/usr/bin/python3", arguments: ["-I", "-c", child],
                 environment: ["VAPOR_REDUCE_MOTION": override], reduceMotion: true,
-                onOutput: { _ in },
+                onOutput: { data in
+                    if data.first == UInt8(ascii: ">") { ready.fulfill() }
+                },
                 onExit: { code in
                     XCTAssertEqual(code, 0)
                     done.fulfill()
                 }
             )
             defer { session.stop(waitForExit: true) }
+            // Keep the same deadline for both child startup and the round trip.
+            let deadline = Date().addingTimeInterval(5)
+            guard XCTWaiter.wait(for: [ready], timeout: 5) == .completed else {
+                return XCTFail("The child did not reach the input prompt.")
+            }
             session.reduceMotion(false)
             session.reduceMotion(false)
             session.reduceMotion(true)
             session.write(Data("draft\n".utf8))
-            wait(for: [done], timeout: 5)
+            wait(for: [done], timeout: max(0, deadline.timeIntervalSinceNow))
             session.reduceMotion(false)
         }
     }

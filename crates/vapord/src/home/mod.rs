@@ -14,6 +14,7 @@ pub(crate) mod actions;
 pub(crate) mod connections;
 pub(crate) mod disk;
 mod feed;
+pub(crate) mod finish;
 mod live;
 pub(crate) mod missions;
 pub(crate) mod models;
@@ -79,9 +80,10 @@ pub(crate) fn touch(state: &DaemonState) {
 
 /// Reads every part. The feed sets the version.
 pub(crate) fn read(state: &DaemonState) -> Home {
-    let needs = needs::read(state);
+    let mut needs = needs::read(state);
     let (groups, sessions, chapters, closed, recently_closed) = sessions::read(state, &needs);
     let missions = missions::read(state, &sessions, &needs);
+    needs::with_missions(&mut needs, &missions);
     let now = DaemonState::now_secs();
     let (usage, models, choices) = usage::screen(state, now, state.logins_now(now));
     let update = state.home_signal().update.lock().unwrap().clone();
@@ -185,6 +187,7 @@ async fn act(
         return Json(reply.unwrap_or(HomeReply::Done)).into_response();
     }
     if let HomeRequest::Look {
+        drafts,
         sessions,
         rows,
         detail,
@@ -193,6 +196,7 @@ async fn act(
         // The words go only to the screen that asks.
         let screen = peer.map(|peer| peer.named_by(&headers));
         let view = recent::View {
+            drafts: drafts.clone(),
             detail: *detail,
             tiles: sessions.clone(),
             rows: rows.clone(),
@@ -241,10 +245,16 @@ pub(crate) async fn carry_out(state: &DaemonState, request: HomeRequest) -> Home
             }
             _ => Err(projects::changed()),
         },
+        HomeRequest::ArchiveSession { session, updated } => {
+            finish::archive(state, &session, updated).await
+        }
         HomeRequest::Open { session, from } => match missions::chat(state, session).await {
             Ok(session) => actions::open(state, session, from).await,
             Err(no) => Err(no),
         },
+        HomeRequest::ArchivePane { session, seen } => {
+            sessions::archive(state, &session, seen).await
+        }
         HomeRequest::Answer { need, seen, given } => needs::answer(state, need, seen, given).await,
         HomeRequest::Later { need } => needs::later(state, need).await,
         HomeRequest::SetWake { from, to } => crate::awake::set(state, from, to).await,

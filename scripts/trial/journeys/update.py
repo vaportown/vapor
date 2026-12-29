@@ -95,7 +95,7 @@ def sessions_go_on(home):
     screen.type("Say goodbye")
     screen.key("enter")
     home.client("Say goodbye", 40)
-    screen.sees("Say goodbye", "4 done")
+    screen.sees("Say goodbye", "4 idle")
     screen.picture("a-new-session")
     me.over(*every)
     me.all_well()

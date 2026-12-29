@@ -697,6 +697,7 @@ async fn a_look_from_before_the_first_snapshot_stays_off_the_new_feed() {
         Some(Look {
             number,
             request: HomeRequest::Look {
+                drafts: Vec::new(),
                 detail: false,
                 sessions: vec!["a".into()],
                 rows: Vec::new(),
@@ -744,6 +745,7 @@ fn a_lost_look_is_retried_and_a_newer_one_supersedes_it() {
     assert!(is_all(next(&from)));
 
     let look = HomeRequest::Look {
+        drafts: Vec::new(),
         detail: false,
         sessions: vec!["a".into()],
         rows: Vec::new(),
@@ -757,6 +759,7 @@ fn a_lost_look_is_retried_and_a_newer_one_supersedes_it() {
     assert_eq!((retry, again), (head, body));
 
     let empty = HomeRequest::Look {
+        drafts: Vec::new(),
         detail: false,
         sessions: Vec::new(),
         rows: Vec::new(),
@@ -784,6 +787,7 @@ fn a_failed_look_is_retried_but_a_denied_look_stops() {
     assert!(is_all(next(&from)));
 
     let look = HomeRequest::Look {
+        drafts: Vec::new(),
         detail: false,
         sessions: Vec::new(),
         rows: Vec::new(),
@@ -815,6 +819,7 @@ fn an_earlier_daemon_gets_only_the_latest_look_after_a_failure() {
     answer(&mut feed, 200, &all());
     assert!(is_all(next(&from)));
     let look = |id: &str| HomeRequest::Look {
+        drafts: Vec::new(),
         detail: false,
         sessions: vec![id.to_owned()],
         rows: Vec::new(),
@@ -1095,6 +1100,7 @@ fn home_observations_hide_request_and_reply_content_and_skip_live_queries() {
     assert!(
         home_observation(
             &HomeRequest::Look {
+                drafts: Vec::new(),
                 detail: true,
                 sessions: vec!["private".into()],
                 rows: vec![]

@@ -30,7 +30,7 @@ def models(home):
         new = home.client(prompt)
         got = choice(new["args"])
         home.check(new["client"] == client and model in str(got[0]) and got[1] == "low", f"{name} low started {new['client']} with {got}")
-    me.sees("3 done")
+    me.sees("3 idle")
     me.picture("three-started")
     for client in ("agy", "codex", "claude"):
         me.key("up")

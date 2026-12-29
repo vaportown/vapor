@@ -779,6 +779,8 @@ fn drive_loop<'a>(
         {
             break gone(e)?;
         }
+        screen.shown(clock.ms());
+        feed.drawn(link, &mut screen);
         // Keep the frame terminator last in its write so Tty can recover an interrupted frame.
         // A request can change even when no cells did.
         if let Some(queue) = screen.take_rex_needs()
@@ -787,8 +789,6 @@ fn drive_loop<'a>(
         {
             break gone(e)?;
         }
-        screen.shown(clock.ms());
-        feed.drawn(link, &screen);
     };
     let mut last = painter.close();
     if let Some(clear) = rex_needs.update(&[]) {
@@ -1010,7 +1010,7 @@ impl Feed {
         true
     }
 
-    fn drawn(&mut self, link: &dyn Link, screen: &Screen) {
+    fn drawn(&mut self, link: &dyn Link, screen: &mut Screen) {
         // Changes deferred while the person types still count against the limit.
         if screen.wake_at().is_some() {
             return;
@@ -1021,6 +1021,7 @@ impl Feed {
         } else if self.seen == progress.drawn + BACKLOG {
             // Drain this opening before another one can fill the queue.
             drop(progress);
+            screen.missed_feed();
             self.open(link);
         }
     }
@@ -1188,7 +1189,17 @@ mod tests {
         let mut reader = feed.limit.reader();
         let mut screen = Screen::new(screen::parts(), None, None);
         screen.input(Input::Paste("typing".into()), 100);
-        for version in 1..=BACKLOG {
+        let mut home = sample::quiet();
+        let mut question = a_question().needs.remove(0);
+        question.text = "Which file?".into();
+        question.seen = "question-1".into();
+        question.session = None;
+        home.needs.push(question);
+        assert!(reader.admit());
+        first
+            .send(FromDaemon::Event(HomeEvent::All(Box::new(home))))
+            .unwrap();
+        for version in 2..=BACKLOG {
             assert!(reader.admit());
             first.send(change(version)).unwrap();
         }
@@ -1210,11 +1221,21 @@ mod tests {
         }
         assert!(replied);
         assert_eq!(feed.seen, BACKLOG);
-        feed.drawn(&link, &screen);
+        feed.drawn(&link, &mut screen);
         assert!(feeds.try_recv().is_err(), "changes still wait behind a key");
         screen.settle(1_000);
-        feed.drawn(&link, &screen);
+        let shows_question = |screen: &mut Screen| {
+            screen.frame().rows.iter().any(|row| row.spots.iter().any(|spot| {
+                matches!(&spot.what, crate::layout::What::Words(words, _) if words.as_str().contains("Which file?"))
+            }))
+        };
+        assert!(shows_question(&mut screen));
+        feed.drawn(&link, &mut screen);
         let new = feeds.try_recv().unwrap();
+        // [queue.changed] No new frame has arrived. The dropped updates could
+        // have withdrawn the question, so the screen must already redraw it.
+        assert!(screen.wake_at().is_some_and(|due| due <= 1_000));
+        assert!(!shows_question(&mut screen));
         assert!(!reader.admit(), "the previous feed is closed");
         assert!(!feed.accept(1));
         // A terminal that keeps up can read past the limit without another opening.
@@ -1226,7 +1247,7 @@ mod tests {
                 panic!("expected a feed event")
             };
             assert!(feed.accept(opened));
-            feed.drawn(&link, &screen);
+            feed.drawn(&link, &mut screen);
         }
         assert!(feeds.try_recv().is_err());
     }
@@ -1254,7 +1275,7 @@ mod tests {
             screen.settle(n * 1_000);
             screen.effects();
             screen.frame();
-            feed.drawn(&link, &screen);
+            feed.drawn(&link, &mut screen);
         }
     }
 

@@ -814,6 +814,12 @@ impl Manager {
         entry.seq <= mission.read_to || self.read_ahead.contains(&entry.seq)
     }
 
+    fn pending_entries(&self, read_to: u64, last_line: u64) -> u64 {
+        last_line
+            .saturating_sub(read_to)
+            .saturating_sub(self.read_ahead.len() as u64)
+    }
+
     /// Login selection and the turn must agree on whether this is another repair.
     /// A scheduled check after two repairs still uses the usual effort.
     pub fn repairs_for(&self, mission: &MissionRecord, unread: &[Entry]) -> Option<u32> {
@@ -1051,6 +1057,30 @@ pub fn finished(mission: &MissionRecord, manager: &Manager) -> bool {
         && mission.done
         && manager.stop.asked.is_none()
         && manager.stop.outcome == Some(StopOutcome::Finished)
+        && !manager.has_pending_work()
+}
+
+/// [missions.stop] A worker can start another turn in its pane before the
+/// manager sees it. Activity in the mission chat alone keeps the result.
+pub fn finished_with_sessions(
+    mission: &MissionRecord,
+    manager: &Manager,
+    session: impl Fn(&str) -> Option<SessionState>,
+) -> bool {
+    finished(mission, manager)
+        && !manager.workers.iter().any(|w| {
+            // A reopen keeps the worker's session ID. The manager adopts
+            // that pane on its next pass, unless it is closing the old one.
+            matches!(w.stage, Stage::Open | Stage::Ended { closing: false, .. })
+                && matches!(
+                    w.session.as_deref().and_then(&session),
+                    Some(
+                        SessionState::Working
+                            | SessionState::NeedsYou
+                            | SessionState::WaitingForUsage { .. }
+                    )
+                )
+        })
 }
 
 /// What the list shows. `asked` says whether a question of this mission is open.
@@ -1062,7 +1092,9 @@ pub fn shown(
 ) -> MissionState {
     match mission.status {
         Status::Paused if manager.stop.asked.is_some() => return MissionState::NeedsYou,
-        Status::Paused if finished(mission, manager) => return MissionState::Done,
+        Status::Paused if finished_with_sessions(mission, manager, &session) => {
+            return MissionState::Done;
+        }
         Status::Paused => return MissionState::Paused,
         Status::Archived => return MissionState::Archived,
         Status::Active => {}
@@ -1093,7 +1125,7 @@ pub fn shown(
         MissionState::WaitingForUsage {
             until: manager.pace.until,
         }
-    } else if mission.done {
+    } else if mission.done && mission.auto_stop.is_none() {
         MissionState::Done
     } else if let Some(full) = manager.limit.full {
         MissionState::WaitingForUsage {
@@ -1335,6 +1367,22 @@ impl<'a> View<'a> {
             );
         }
         let name = work.act(by, act)?;
+        // [missions.stop] A failed stop can already have unfinished work. Only a
+        // new assignment retires its Archive action. A repeated rule adds no line.
+        let assigned = match act {
+            Act::Start { .. } | Act::Tell { .. } | Act::Wait { .. } => true,
+            Act::Track { key, .. } => work
+                .step
+                .manager
+                .watches
+                .objectives
+                .get(key)
+                .is_some_and(watches::Objective::open),
+            _ => false,
+        };
+        if assigned && !work.step.lines.is_empty() {
+            work.retire_completion();
+        }
         let step = work.finish().ok_or(NO_CHANGE)?;
         Ok((step, name))
     }
@@ -2318,10 +2366,10 @@ impl<'a> Work<'a> {
         let waking: Vec<&Entry> = unread.clone().filter(|e| self.wakes(e)).collect();
         let due = (!self.step.manager.watches.quiet || self.step.manager.wake.judging)
             && self.step.manager.look_at.is_some_and(|at| at <= now);
-        let pending = mission
-            .last_line
-            .saturating_sub(mission.read_to)
-            .saturating_sub(self.view.manager.read_ahead.len() as u64);
+        let pending = self
+            .view
+            .manager
+            .pending_entries(mission.read_to, mission.last_line);
         if !due && waking.is_empty() {
             // All personal decisions are in the snapshot, even beyond the
             // first page. Permission receipts don't fill the backlog either.
@@ -2476,7 +2524,7 @@ impl<'a> Work<'a> {
         if !self.step.done || !self.active() {
             return false;
         }
-        if let Some(why) = self.supervision() {
+        if let Some(why) = self.step.manager.supervision() {
             self.step.done = false;
             self.step.manager.done = 0;
             self.step.status_line = why.into();
@@ -2544,7 +2592,10 @@ impl<'a> Work<'a> {
             .reviewed(&self.view.manager.watches);
         // A pending wait vetoes completion. Keep the chosen next review
         // instead of repeatedly calling the manager to check the same veto.
-        let held = answer.done.then(|| self.supervision()).flatten();
+        let held = answer
+            .done
+            .then(|| self.step.manager.supervision())
+            .flatten();
         let status = held.map_or(status, String::from);
         self.step.done = answer.done && held.is_none();
         let blocked = self.block_unverified_completion();

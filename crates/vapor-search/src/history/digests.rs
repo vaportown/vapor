@@ -429,7 +429,10 @@ fn validate_digest(s: &DigestSource, digest: &DigestText) -> Result<(), String> 
     if ((s.turn == 1 || s.local_status.is_some()) && digest.finalized.is_some())
         || s.local_status
             .is_some_and(|label| digest.short_turn != label)
-        || !admissible(&digest.short_turn, 512)
+        || !admissible(
+            &digest.short_turn,
+            vapor_proto::chapters::TURN_SUMMARY_CHARS,
+        )
         || !valid_pair(&digest.chapter)
         || !distinct_title(
             &digest.chapter.title,

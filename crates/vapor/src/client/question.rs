@@ -57,7 +57,6 @@ impl Link {
 
     pub(crate) fn publish(&self, form: Option<Form>, receipt: Option<Took>) {
         self.0.send_modify(|s| {
-            s.form = form;
             s.took = receipt
                 .or_else(|| {
                     s.answer.take().map(|a| Took {
@@ -65,7 +64,15 @@ impl Link {
                         pressed: false,
                     })
                 })
-                .or(s.took);
+                .or(s.took)
+                .or(match (&s.form, &form) {
+                    (Some(old), None) => Some(Took {
+                        id: old.id,
+                        pressed: false,
+                    }),
+                    _ => None,
+                });
+            s.form = form;
             s.answer = None;
         });
     }
@@ -91,6 +98,34 @@ impl Link {
             }
         });
     }
+}
+
+// [queue.changed] A withdrawal can reach the daemon after the next form.
+#[test]
+fn withdrawing_an_unanswered_question_names_the_exact_form() {
+    let link = Link::default();
+    let show = |id| {
+        link.publish(
+            Some(Form {
+                id,
+                original: "Which target?".into(),
+                input: vapor_notify::question::Input::Text,
+            }),
+            None,
+        )
+    };
+    show(1);
+    link.publish(None, None);
+    show(2);
+    let exchange = link.0.borrow();
+    assert_eq!(
+        exchange.took,
+        Some(Took {
+            id: 1,
+            pressed: false
+        })
+    );
+    assert_eq!(exchange.form.as_ref().unwrap().id, 2);
 }
 
 pub(super) fn watch(

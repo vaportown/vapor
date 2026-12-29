@@ -23,6 +23,8 @@ use vapor_store::notifications::{Write, fresh_id};
 const PERIOD: Duration = Duration::from_secs(60);
 const MAX_AGE_MS: u64 = 90_000;
 const RETRY_MS: u64 = 300_000;
+// Leave room for writes after checkout without excluding small volumes.
+const MAX_DEFAULT_RESERVE: u64 = 64 << 30;
 
 #[derive(Debug, Default)]
 pub(super) struct Monitor {
@@ -82,6 +84,65 @@ async fn load(state: &DaemonState) -> Result<Option<Watch>, No> {
     })
     .await
     .map_err(failed)?
+}
+
+/// Called on the mission worker's blocking thread, only for a new checkout.
+/// A watch may refer to another mount. Read the actual destination after
+/// estimating, even if the most recent scheduled sample reported room.
+pub(crate) fn check_worktree(
+    state: &DaemonState,
+    destination: &Path,
+    estimate: impl FnOnce() -> Option<u64>,
+) -> Result<(), String> {
+    if !crate::settings::shepherd_active(state)? {
+        return Ok(());
+    }
+    let bytes = estimate();
+    let unreadable = "Shepherd couldn't read the disk watch. Vapor will retry.";
+    let watch = state
+        .vapor_store()
+        .map_err(|_| unreadable)?
+        .disk_watch()
+        .map_err(|_| unreadable)?;
+    let space = disk::space(destination);
+    let last = state.home_signal().disk.last.borrow();
+    worktree_fits(bytes, space, watch.as_ref(), last.as_ref())
+}
+
+fn worktree_fits(
+    bytes: Option<u64>,
+    space: Option<Space>,
+    watch: Option<&Watch>,
+    last: Option<&Sample>,
+) -> Result<(), String> {
+    use vapor_core::capacity::{Decision, Request};
+
+    let space = space.ok_or("Shepherd couldn't read the worktree volume. Check the mount and write access. Vapor will retry.")?;
+    let mut reserve = space.total_bytes.div_ceil(10).min(MAX_DEFAULT_RESERVE);
+    if let Some(w) = watch.filter(|w| w.identity.0 == space.identity.0) {
+        let pending = last
+            .filter(|s| s.generation == w.generation)
+            .and_then(|s| s.pending);
+        if pending
+            .map_or(w.low_since_ms(), |p| p.low_since_ms)
+            .is_some()
+        {
+            return Err("Shepherd is waiting for two readings at the recovery threshold. Check the watched folder and free space. Vapor will retry.".into());
+        }
+        reserve = w.reserve;
+    }
+    let bytes = bytes.ok_or("Shepherd couldn't estimate the worktree size. Check that Git can read the full tree. Vapor will retry.")?;
+    let decision = Request::new(Some(bytes), reserve, 0)
+        .map(|request| request.check(Some(space.available_bytes)));
+    match decision {
+        Some(Decision::Fits { .. }) => Ok(()),
+        Some(Decision::Short { .. }) => Err(format!(
+            "The new worktree needs {} MiB plus a {} MiB reserve. Free space on the worktree volume. Vapor will retry.",
+            bytes.div_ceil(1 << 20),
+            reserve.div_ceil(1 << 20),
+        )),
+        _ => Err("Shepherd couldn't calculate the space needed. Check the reserve and worktree size. Vapor will retry.".into()),
+    }
 }
 
 fn report(state: &DaemonState, w: Option<Watch>) -> HomeReply {
@@ -359,6 +420,79 @@ mod tests {
     async fn sample(state: &DaemonState, time: u64, free: Option<u64>) {
         let w = load(state).await.unwrap().unwrap();
         record(state, &w, time, free).unwrap();
+    }
+
+    // [shepherd.disk]
+    #[tokio::test]
+    async fn worktree_reserve_follows_the_volume_and_waits_for_recovery() {
+        let root = tempfile::tempdir().unwrap();
+        let state = DaemonState::new(
+            Default::default(),
+            Some(root.path().join("pool.json")),
+            None,
+        )
+        .with_home_dir(root.path().into());
+        act(&state, enable(root.path())).await.unwrap();
+        let space = disk::space(&root.path().join("worktrees/new")).unwrap();
+        assert!(space.ancestor);
+        let fits = |n, volume| {
+            let watch = state.vapor_store().unwrap().disk_watch().unwrap();
+            let last = state.home_signal().disk.last.borrow();
+            let dest = Space {
+                available_bytes: n,
+                total_bytes: 1 << 40,
+                identity: (volume, 0),
+                ..space
+            };
+            worktree_fits(Some(4), Some(dest), watch.as_ref(), last.as_ref()).is_ok()
+        };
+        let volume = space.identity.0;
+        assert!(!fits(33, volume));
+        assert!(fits(34, volume));
+        assert!(!fits((64 << 30) + 3, volume ^ 1));
+        assert!(fits((64 << 30) + 4, volume ^ 1));
+        let small = Space {
+            total_bytes: 101,
+            available_bytes: 15,
+            ..space
+        };
+        assert!(worktree_fits(Some(4), Some(small), None, None).is_ok());
+        assert!(worktree_fits(Some(5), Some(small), None, None).is_err());
+        sample(&state, 1, Some(29)).await;
+        sample(&state, 2, Some(42)).await;
+        assert!(!fits(42, volume));
+        assert!(fits((64 << 30) + 4, volume ^ 1));
+        sample(&state, 3, None).await;
+        sample(&state, 4, Some(42)).await;
+        assert!(!fits(42, volume));
+        sample(&state, 5, Some(42)).await;
+        assert!(fits(42, volume));
+        assert!(worktree_fits(None, Some(space), None, None).is_err());
+        assert!(worktree_fits(Some(0), None, None, None).is_err());
+        assert!(worktree_fits(Some(u64::MAX), Some(space), None, None).is_err());
+    }
+
+    // [shepherd.disk]
+    #[tokio::test]
+    async fn worktree_check_respects_shepherd_setup_and_pause() {
+        let root = tempfile::tempdir().unwrap();
+        let state = DaemonState::new(
+            Default::default(),
+            Some(root.path().join("pool.json")),
+            None,
+        )
+        .with_home_dir(root.path().into());
+        let path = root.path().join("worktrees/new");
+        check_worktree(&state, &path, || panic!("before setup")).unwrap();
+        crate::home::missions::set_shepherd(&state, true)
+            .await
+            .unwrap();
+        assert!(check_worktree(&state, &path, || Some(u64::MAX)).is_err());
+        crate::home::missions::set_shepherd(&state, false)
+            .await
+            .unwrap();
+        check_worktree(&state, &path, || panic!("after pause")).unwrap();
+        assert!(!path.exists());
     }
 
     // [shepherd.disk]

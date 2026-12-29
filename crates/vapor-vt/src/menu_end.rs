@@ -14,6 +14,7 @@ use crate::rows::{
     above_title_rule, enter_answers, hint_clauses, is_blank, is_decorative, menu_option,
     starts_with_ci, strip_box_frame,
 };
+use crate::side_question::claude_side_question_open;
 use crate::{ProviderKind, antigravity_screen, claude_screen, codex_screen};
 
 /// The most rows that a narrow terminal wraps the key row into, and the most rows under the
@@ -32,7 +33,9 @@ pub fn menu_waits(provider: ProviderKind, lines: &[String], cols: usize) -> bool
     match provider {
         ProviderKind::ClaudeCode => {
             let lines = above_title_rule(lines);
-            claude_screen::composer(lines).is_none()
+            // An answer to a side question can have numbered lines. Its keys choose none of them.
+            !claude_side_question_open(lines)
+                && claude_screen::composer(lines).is_none()
                 && (ends_in_keys(lines, cols, '❯') || ends_in_choices(lines, '❯', true))
         }
         // In Codex a draft of numbered lines looks like choices.

@@ -1245,8 +1245,8 @@ fn a_daemon_that_restarts_moves_nothing_and_one_that_stays_away_is_missed() {
     assert_eq!(stage.screen.wake_at(), Some(4_000));
     stage.screen.settle(3_999);
     assert_eq!(stage.text(), before);
-    // It is back.
-    stage.needs(2, Vec::new(), 3_999);
+    // The new connection starts with a snapshot.
+    stage.event(HomeEvent::All(Box::new(home())), 3_999);
     assert_eq!(stage.screen.wake_at(), None);
     // The next time it stays away. Nothing moves while the person types.
     stage.screen.daemon(away(lost, false), 5_000);
@@ -1257,7 +1257,7 @@ fn a_daemon_that_restarts_moves_nothing_and_one_that_stays_away_is_missed() {
     stage.screen.settle(8_300);
     assert_eq!(stage.screen.wake_at(), None);
     assert!(stage.text().concat().contains(lost));
-    stage.needs(3, Vec::new(), 9_000);
+    stage.event(HomeEvent::All(Box::new(home())), 9_000);
     assert_eq!(stage.text(), before);
 }
 
@@ -1928,11 +1928,13 @@ fn in_view(stage: &mut Stage, ms: u64) -> Option<InView> {
             Effect::Ask(
                 _,
                 HomeRequest::Look {
+                    drafts,
                     sessions,
                     rows,
                     detail,
                 },
             ) => InView {
+                drafts,
                 sessions,
                 rows,
                 detail,
@@ -2007,6 +2009,7 @@ fn a_row_asks_what_goes_on_and_the_preview_asks_for_the_words_too() {
     let look = |sessions: &[&str], rows: &[&str]| {
         let own = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect();
         Some(InView {
+            drafts: Vec::new(),
             detail: false,
             sessions: own(sessions),
             rows: own(rows),

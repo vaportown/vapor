@@ -11,7 +11,7 @@ use vapor_proto::{
     TrackedPrRecord,
 };
 
-use crate::landing::{PrState, sanitize_check_name};
+use crate::landing::{PrState, sanitize_check_name, valid_sha};
 
 /// Default age (48 hours) after which an unchanged open PR is flagged stale.
 pub const DEFAULT_STALE_AFTER_SECS: u64 = 48 * 60 * 60;
@@ -24,6 +24,7 @@ pub struct PrLiveObservation {
     pub head_sha: String,
     pub conflicting: bool,
     pub failed_check: Option<String>,
+    pub action_required: bool,
     /// Timestamp of the newest external review or comment not authored by the PR author.
     pub latest_external_activity_at: Option<u64>,
     pub latest_external_author: Option<String>,
@@ -130,7 +131,10 @@ pub fn build_revival_packet(
         ),
         _ => String::new(),
     };
-    let evaluation_prompt = if action == TrackedPrAction::MergedFollowup {
+    let evaluation_prompt = if action == TrackedPrAction::ActionRequired {
+        // A blocked workflow calls for inspection only, including after the session exits.
+        summary.clone()
+    } else if action == TrackedPrAction::MergedFollowup {
         format!(
             "Merged pull request {}#{} ({}). {} Verify current main in the target repository before applying the follow-up.{}",
             record.repo, record.pr, record.url, summary, followup_clause
@@ -235,8 +239,9 @@ pub fn evaluate_tracked_pr(
     // Priority order for open pull requests:
     // 1. Merge conflict
     // 2. Failing check
-    // 3. Unseen external review/comment (newer than `last_review_notified_at`)
-    // 4. Stale unchanged PR (only when `updated_at_secs > 0`)
+    // 3. Check that requires action
+    // 4. Unseen external review/comment (newer than `last_review_notified_at`)
+    // 5. Stale unchanged PR (only when `updated_at_secs > 0`)
     let mut new_review_ts: Option<u64> = None;
     let candidate = if obs.conflicting {
         let sha_key = bounded_key_part(&record.head_sha, 40);
@@ -266,6 +271,20 @@ pub fn evaluate_tracked_pr(
         );
         Some((
             TrackedPrAction::ChecksFailed,
+            key,
+            MessageDeliveryMode::MainTurn,
+            summary,
+        ))
+    } else if obs.action_required && valid_sha(&obs.head_sha) {
+        let key = format!("shepherd/{}/action-required/{}", record.id, obs.head_sha);
+        let summary = format!(
+            "GitHub requires action on a workflow for pull request {}#{} at commit {}. Inspect the workflow on GitHub. This notice grants no permission to approve or run a workflow.",
+            record.repo,
+            record.pr,
+            short_sha(&obs.head_sha)
+        );
+        Some((
+            TrackedPrAction::ActionRequired,
             key,
             MessageDeliveryMode::MainTurn,
             summary,
@@ -382,6 +401,7 @@ mod tests {
             head_sha: rec.head_sha.clone(),
             conflicting: false,
             failed_check: None,
+            action_required: false,
             latest_external_activity_at: Some(2_000),
             latest_external_author: Some("ystreet".into()),
             latest_external_excerpt: Some("Please remove the Co-Authored-By. LGTM.".into()),
@@ -433,6 +453,59 @@ mod tests {
     }
 
     #[test]
+    fn action_required_is_a_reminder_once_per_head_and_never_a_failed_check() {
+        let mut rec = sample_record(TrackedPrKind::External, None);
+        let mut obs = PrLiveObservation {
+            state: PrState::Open,
+            is_draft: false,
+            head_sha: rec.head_sha.clone(),
+            conflicting: false,
+            failed_check: None,
+            action_required: true,
+            latest_external_activity_at: None,
+            latest_external_author: None,
+            latest_external_excerpt: None,
+            updated_at_secs: 1_000,
+        };
+        let first = evaluate_tracked_pr(&mut rec, &obs, true, 2_000, 0);
+        let [
+            ShepherdEffect::NotifyLiveSession {
+                key, mode, text, ..
+            },
+        ] = first.as_slice()
+        else {
+            panic!("expected one live reminder")
+        };
+        assert_eq!(*mode, MessageDeliveryMode::MainTurn);
+        assert!(key.ends_with(&obs.head_sha));
+        assert!(text.contains("requires action") && !text.contains("failed"));
+        assert_eq!(rec.last_action, TrackedPrAction::ActionRequired);
+        assert!(!rec.checks_failed);
+        assert!(evaluate_tracked_pr(&mut rec, &obs, true, 2_001, 0).is_empty());
+
+        // A retry clears the reason without forgetting the reminder for this commit.
+        obs.action_required = false;
+        assert!(evaluate_tracked_pr(&mut rec, &obs, true, 2_002, 0).is_empty());
+        assert_eq!(rec.last_action, TrackedPrAction::None);
+        obs.action_required = true;
+        assert!(evaluate_tracked_pr(&mut rec, &obs, true, 2_003, 0).is_empty());
+
+        obs.head_sha = "b".repeat(40);
+        let next = evaluate_tracked_pr(&mut rec, &obs, false, 2_004, 0);
+        let [ShepherdEffect::EmitRevival { packet }] = next.as_slice() else {
+            panic!("expected a reminder for the new commit")
+        };
+        assert_eq!(packet.action, TrackedPrAction::ActionRequired);
+        assert!(packet.event_key.ends_with(&obs.head_sha));
+        assert_eq!(packet.evaluation_prompt, packet.summary);
+        assert!(!rec.checks_failed);
+        obs.failed_check = Some("build".into());
+        let _ = evaluate_tracked_pr(&mut rec, &obs, true, 2_005, 0);
+        assert!(rec.checks_failed);
+        assert_eq!(rec.last_action, TrackedPrAction::ChecksFailed);
+    }
+
+    #[test]
     fn zero_updated_at_never_triggers_false_stale_and_check_name_is_sanitized() {
         let mut rec = sample_record(TrackedPrKind::Internal, None);
         let zero_updated = PrLiveObservation {
@@ -441,6 +514,7 @@ mod tests {
             head_sha: rec.head_sha.clone(),
             conflicting: false,
             failed_check: None,
+            action_required: false,
             latest_external_activity_at: None,
             latest_external_author: None,
             latest_external_excerpt: None,
@@ -488,6 +562,7 @@ mod tests {
             head_sha: rec.head_sha.clone(),
             conflicting: true,
             failed_check: None,
+            action_required: false,
             latest_external_activity_at: None,
             latest_external_author: None,
             latest_external_excerpt: None,
@@ -526,6 +601,7 @@ mod tests {
             head_sha: rec.head_sha.clone(),
             conflicting: false,
             failed_check: None,
+            action_required: false,
             latest_external_activity_at: None,
             latest_external_author: None,
             latest_external_excerpt: None,
@@ -550,6 +626,7 @@ mod tests {
         fn repeated_identical_sweeps_never_duplicate_effects(
             conflicting in any::<bool>(),
             failed in any::<bool>(),
+            action_required in any::<bool>(),
             review_ts in proptest::option::of(1_000u64..10_000),
             origin_live in any::<bool>(),
         ) {
@@ -560,6 +637,7 @@ mod tests {
                 head_sha: rec.head_sha.clone(),
                 conflicting,
                 failed_check: failed.then(|| "CI/Fast".into()),
+                action_required,
                 latest_external_activity_at: review_ts,
                 latest_external_author: Some("reviewer".into()),
                 latest_external_excerpt: Some("Please check edge case".into()),

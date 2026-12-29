@@ -76,7 +76,9 @@ impl Band {
             (Cue::Request(_), Tone::Pulse) if row.which == Which::Queue => {}
             (Cue::Output { .. }, Tone::Title) if row.which == Which::Sessions && row.marked => {}
             (Cue::Review(_), Tone::Good)
-                if row.which == Which::Sessions && row.marked && text.as_str().trim() == "✓" => {}
+                if row.which == Which::Sessions
+                    && row.marked
+                    && matches!(text.as_str().trim(), "○" | "✓") => {}
             _ => return None,
         }
         let shades = paper.band(paper.look(*tone))?;
@@ -1101,6 +1103,7 @@ mod tests {
         for (which, cue, tone, text) in [
             (Which::Queue, Cue::Request(0), Tone::Pulse, "3"),
             (Which::Sessions, Cue::Review(0), Tone::Good, "✓"),
+            (Which::Sessions, Cue::Review(0), Tone::Good, "○"),
         ] {
             let row = Line {
                 marked: which == Which::Sessions,

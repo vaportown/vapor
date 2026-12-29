@@ -244,7 +244,7 @@ pub(crate) fn session_row(task: &TaskRecord) -> String {
         task.project,
         task.provider.as_str(),
         task.title,
-        task.headline
+        vapor_proto::home::session_message(&task.headline)
     ))
 }
 
@@ -395,7 +395,7 @@ mod tests {
 
     #[test]
     fn a_session_is_one_row_of_plain_words() {
-        let task: TaskRecord = serde_json::from_value(serde_json::json!({
+        let mut task: TaskRecord = serde_json::from_value(serde_json::json!({
             "id":"a","title":"Repair\nbot\u{1b}[31m\u{202e}","state":"working","provider":"codex","project":"Terminal",
             "prompt":"PRIVATE","cwd":"/private","rex_session":"demo","headline":"Review","created_at_secs":12,"updated_at_secs":20
         })).unwrap();
@@ -404,6 +404,10 @@ mod tests {
         assert!(
             !row.contains(['\n', '\u{1b}', '\u{202e}']) && !row.to_lowercase().contains("private")
         );
+        assert!(row.ends_with("Review"));
+        // [queue.unsure] An older daemon can keep a dialog's placeholder after work resumes.
+        task.headline = "Waiting for your answer".into();
+        assert!(!session_row(&task).contains("your answer"));
     }
 
     #[test]

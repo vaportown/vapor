@@ -33,7 +33,7 @@ Use `--external` for work in another project. Inside Vapor, `track` picks up the
 
 By default, `vapord` checks active records every 15 minutes. On an open change the [decision order](../crates/vapor-core/src/shepherd.rs) is a merge conflict, a failed check, new feedback from a reviewer, then inactivity.
 
-- **Session running.** Conflicts, failed checks, and post-merge reminders wait for a main prompt. A review or inactivity reminder can arrive via `/btw`. A review alert points to the discussion. Read the comment on GitHub and treat it as external input.
+- **Session running.** Conflicts, failed checks, and post-merge reminders wait for a main prompt. A review or inactivity reminder can arrive via `/btw` in Codex or Antigravity. In Claude Code it waits for a main prompt too. A review alert points to the discussion. Read the comment on GitHub and treat it as external input.
 - **Session ended.** Check the recorded commit against the latest one on GitHub before you resume work. See `vapor prs --help` for how to list and acknowledge pending reminders.
 - **Upstream change merged.** Vapor triggers the registered follow-up once. For the parser example, check which version contains the fix, rerun the empty-input case, then decide whether to remove the workaround.
 
@@ -68,23 +68,25 @@ Put flags before `--` when the message begins with a dash, as in `vapor msg send
 
 | Mode | When to use it | When the message can arrive |
 | --- | --- | --- |
-| `btw` (default) | A question the other session can answer on the side | Via `/btw` during a turn if the recipient supports it. Otherwise it waits for a free main prompt. |
+| `btw` (default) | A question the other session can answer during a turn | During a turn, via `/btw` in Codex and Antigravity and as an ordinary message in Claude Code. |
 | `main` | A new instruction that should wait its turn | After the foreground turn finishes, even if background work continues. |
 | `urgent` | A blocker that requires attention during a turn | During foreground work when the person is free. |
 
 For `btw` and `urgent`, the host wakes the recipient when it queues a message. The wrapper can type into the first free editor it recognizes during a turn. It checks the full draft before pressing Enter. Both modes expire two minutes after the host queues the message, even if a side question falls back to a main prompt. The inbox records the outcome as `expired`. Use `--mode main` for work that can wait longer.
 
+Claude Code holds a message that arrives during a turn. Its model reads the message with the next tool result, or as the next prompt if the turn ends first. Vapor leaves Claude Code's own `/btw` to you. That command answers in a panel that keeps the keyboard until you close it, and the conversation sees neither the question nor the answer.
+
 If the host omits the deadline, the wrapper can limit only the time it holds a `btw` or `urgent` message. The wrapper applies [updates](../README.md#update) at an idle prompt.
 
 ### Delivery readiness states
 
-The [delivery rules](../crates/vapor-core/src/messaging.rs) use the state the wrapper reports to `GET /v1/sessions/{id}/inbox`. Every mode waits while the person types, has a draft in the composer, or has an approval open. A prompt that Claude Code suggests in an empty composer isn’t a draft, and the message takes its place.
+The [delivery rules](../crates/vapor-core/src/messaging.rs) use the state the wrapper reports to `GET /v1/sessions/{id}/inbox`. Every mode waits while the person types, has a draft in the composer, or has an approval open. A prompt that Claude Code suggests in an empty composer isn’t a draft, and the message takes its place. While the transcript of one of its agents is open, Claude Code sends what you type to that agent. Messages for the session wait until you go back to the main conversation.
 
 | Reported state | Delivery |
 | --- | --- |
 | `idle_prompt` | All modes can arrive at an empty prompt. |
 | `turn_done_background_running` | All modes can arrive if the wrapper reports that the foreground prompt is free. |
-| `actively_working` | Only supported side questions and urgent messages can arrive. |
+| `actively_working` | Urgent messages can arrive, and side questions in Codex, Antigravity, and Claude Code. |
 | `human_active` | Every message waits. |
 
 When Vapor detects `/new` in Codex or Antigravity, or `/clear` in Claude Code, the host retires queued messages and mutes earlier pull request notices for that conversation. The watches continue. If the host lacks inbox reset support, the wrapper pauses session messages and pull request notices, including new ones. Check `vapor land --list` and GitHub. Delivery can resume after a conversation reset succeeds on an updated host.

@@ -11,10 +11,14 @@ use super::{
     local::Device,
     login,
     loopback::{self, Answer},
-    wallet::{Wallet, now},
+    wallet::{self, Wallet, now},
 };
 use crate::command::{FileLock, connection_session::check_unbound};
+mod answers;
 mod forms;
+mod recovery;
+pub(super) use recovery::Activity;
+use recovery::{Failure, History, Turn};
 pub mod summary;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use futures_util::FutureExt;
@@ -24,7 +28,6 @@ use hyper::{
     body::{Bytes, Frame, Incoming},
     header,
 };
-use ring::digest::{SHA256, digest};
 use serde_json::{Value, json};
 use std::{
     convert::Infallible,
@@ -32,11 +35,11 @@ use std::{
     path::Path,
     process::Command,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 use tokio::{
     net::TcpListener,
-    sync::{mpsc, watch},
+    sync::{broadcast, mpsc, watch},
     task::JoinSet,
     time::timeout,
 };
@@ -45,7 +48,7 @@ use vapor_providers::opencode::{
     allowance::{EXHAUSTED, Ledger, PAUSED, PENDING, Usd},
     request::{INVALID, Prompt, Review},
     routing::{Catalog, Offer},
-    usage::{Balance, LOCAL, Stream, Usage},
+    usage::{self, Balance, LOCAL, Recovered, Stream, Usage},
 };
 
 const REFUSED: &str = "Only the OpenCode process started by Vapor can use this session.";
@@ -159,25 +162,43 @@ impl Cloud {
         let Some(id) = hold.generation.as_deref() else {
             return Ok(());
         };
-        for wait_ms in [0_u64, 250, 500] {
-            if wait_ms > 0 {
-                tokio::time::sleep(Duration::from_millis(wait_ms)).await;
-            }
-            let Ok(receipt) = self.router.generation(&self.login, id).await else {
-                continue;
-            };
-            if let Some(charge) = vapor_providers::opencode::usage::recovery_charge(
-                &receipt,
+        if let Some(receipt) = self
+            .receipt(
                 id,
                 &hold.model,
                 hold.canonical.as_deref().unwrap_or(&hold.model),
-            ) {
-                self.wallet
-                    .update(|ledger| ledger.settle(hold.number, charge, false))?;
-                return Ok(());
-            }
+            )
+            .await
+        {
+            self.wallet
+                .update(|ledger| ledger.settle(hold.number, receipt.charge, false))?;
         }
         Ok(())
+    }
+
+    // OpenRouter can return 404 for several seconds after a stream ends.
+    // Bound the whole wait, including HTTP timeouts, while holding the wallet.
+    async fn receipt(&self, id: &str, model: &str, canonical: &str) -> Option<Recovered> {
+        timeout(Duration::from_secs(20), async {
+            for ms in [0, 250, 750, 1500, 3000, 5000] {
+                if ms != 0 && matches!(self.router, Router::OpenRouter) {
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                }
+                match self.router.generation(&self.login, id).await {
+                    Ok(data) => {
+                        if let Some(total) = usage::recovered(&data, id, model, canonical) {
+                            return Some(total);
+                        }
+                    }
+                    Err(api::DENIED | api::INVALID) => break,
+                    Err(_) => {}
+                }
+            }
+            None
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     async fn reserve(&self, model: &str) -> Result<Debit, &'static str> {
@@ -233,6 +254,71 @@ impl Debit {
         })
     }
 
+    // The first body frame may never arrive. Bind it to the same ID as
+    // the response header before exposing any model output.
+    fn decoder(&self, headers: &hyper::HeaderMap) -> Result<Stream, &'static str> {
+        let mut stream = Stream::default();
+        let mut ids = headers.get_all("x-generation-id").iter();
+        if let Some(value) = ids.next() {
+            let id = value.to_str().map_err(|_| PENDING)?;
+            if ids.next().is_some() || !usage::valid_generation(id) {
+                return Err(PENDING);
+            }
+            self.generation(id)?;
+            stream.generation = Some(id.into());
+        }
+        Ok(stream)
+    }
+
+    fn push(&self, stream: &mut Stream, bytes: &[u8]) -> Result<Vec<Value>, &'static str> {
+        let recorded = stream.generation.is_some();
+        let events = stream.push(bytes, &self.offer);
+        match (recorded, stream.generation.as_deref()) {
+            (false, Some(id)) => self.generation(id)?,
+            (true, None) => {
+                // The body contradicted a saved ID. Leave the full hold for
+                // manual review, including after restart or a usage refresh.
+                self.wallet.update(|ledger| {
+                    ledger.hold(self.number)?.generation = None;
+                    Ok(())
+                })?;
+                return Err(PENDING);
+            }
+            _ => {}
+        }
+        events
+    }
+
+    async fn rejection(&self, response: Response<Incoming>) -> Result<Failure, &'static str> {
+        let status = response.status();
+        if response.headers().contains_key("x-generation-id") {
+            return Err(PENDING);
+        }
+        let reason = api::problem(status);
+        let failure = match status.as_u16() {
+            400 | 401 | 402 | 403 | 404 | 413 | 422 => reason.into(),
+            429 | 503 => {
+                // A proxy can lose an accepted POST. Only an explicit refusal
+                // without evidence of a generation can authorize another POST.
+                let failure = Failure::rejected(reason, response.headers());
+                let body = api::bounded(response.into_body(), 64 * 1024)
+                    .await
+                    .map_err(|_| PENDING)?;
+                let error: Value = serde_json::from_slice(&body).map_err(|_| PENDING)?;
+                if error["error"]["code"] != status.as_u16()
+                    || !error["id"].is_null()
+                    || !error["usage"].is_null()
+                {
+                    return Err(PENDING);
+                }
+                failure
+            }
+            _ => return Err(PENDING),
+        };
+        self.wallet.update(|l| l.reject(self.number))?;
+        Ok(failure)
+    }
+
     fn settle_charge(&self, charge: Usd) -> Result<(), &'static str> {
         self.wallet
             .update(|ledger| ledger.settle(self.number, charge, false))?;
@@ -243,138 +329,144 @@ impl Debit {
     }
 
     async fn settle(&self, stream: &Stream, cloud: Option<&Cloud>) -> Result<(), &'static str> {
-        let inline = if stream.ended() {
-            stream.receipt()
-        } else {
-            stream.finished_receipt()
-        };
-        if let Some(charge) = inline {
+        if let Some(charge) = stream.finished_receipt() {
             return self.settle_charge(charge);
         }
-        // When a stream finishes cleanly without an inline usage.cost chunk,
-        // fetch the generation receipt before failing the completed turn.
-        if stream.has_finished()
-            && let (Some(cloud), Some(id)) = (cloud, stream.generation.as_deref())
+        if let (Some(cloud), Some(id)) = (cloud, stream.generation.as_deref())
+            && let Some(receipt) = cloud
+                .receipt(id, &self.offer.id, &self.offer.canonical)
+                .await
         {
-            for wait_ms in [0_u64, 200, 400] {
-                if wait_ms > 0 {
-                    tokio::time::sleep(Duration::from_millis(wait_ms)).await;
-                }
-                if let Ok(receipt) = cloud.router.generation(&cloud.login, id).await
-                    && let Some(charge) = vapor_providers::opencode::usage::recovery_charge(
-                        &receipt,
-                        id,
-                        &self.offer.id,
-                        &self.offer.canonical,
-                    )
-                {
-                    return self.settle_charge(charge);
-                }
+            self.settle_charge(receipt.charge)?;
+            if receipt.confirms(stream) {
+                return Ok(());
             }
+            return Err(recovery::INTERRUPTED);
         }
         Err(PENDING)
     }
 }
 
-/// A request to the model and its answer. When the answer ends with a call to a tool, OpenCode
-/// runs that and asks again.
-struct Turn {
-    works: watch::Sender<bool>,
-    goes_on: bool,
-}
-
-impl Turn {
-    fn begin(works: &watch::Sender<bool>) -> Self {
-        works.send_replace(true);
-        Self {
-            works: works.clone(),
-            goes_on: false,
-        }
-    }
-}
-
-impl Drop for Turn {
-    fn drop(&mut self) {
-        self.works.send_replace(self.goes_on);
-    }
-}
-
 const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+const MAX_TOOL_BYTES: usize = 8 * 1024 * 1024;
+
+struct Upstream {
+    interruption: Failure,
+    body: Incoming,
+    decoder: Stream,
+    debit: Option<Debit>,
+}
 
 async fn relay(
-    mut source: Incoming,
+    upstream: Upstream,
     tx: &mpsc::Sender<Bytes>,
     session: &Session,
-    debit: Option<&Debit>,
-    turn: &mut Turn,
-) -> Result<(), &'static str> {
-    let mut stream = Stream::default();
+) -> Result<(Activity, Option<String>), Failure> {
+    let Upstream {
+        interruption,
+        mut body,
+        decoder: mut stream,
+        debit,
+    } = upstream;
     let mut stopped = None;
-    let interrupted = if debit.is_some() { PENDING } else { LOCAL };
-    let model = debit.map_or_else(|| session.target.model(), |d| d.offer.id.as_str());
+    let mut next = Activity::Idle;
+    let mut answered = false;
+    let mut tool_finish = false;
+    let mut tools = Vec::new();
+    let model = debit
+        .as_ref()
+        .map_or_else(|| session.target.model(), |d| d.offer.id.as_str());
     let review = session.target.review();
-    let automation = session.policy.automation;
-    let cloud = match &session.target {
-        Target::Cloud(cloud) => Some(cloud),
-        Target::Local(_) => None,
-    };
-    while let Some(frame) = timeout(STREAM_IDLE_TIMEOUT, source.frame())
-        .await
-        .map_err(|_| interrupted)?
-    {
-        let Ok(data) = frame.map_err(|_| interrupted)?.into_data() else {
+    let mut deadline = tokio::time::Instant::now() + STREAM_IDLE_TIMEOUT;
+    'read: loop {
+        let frame = tokio::select! {
+            biased;
+            () = tx.closed() => break,
+            frame = tokio::time::timeout_at(deadline, body.frame()) => frame,
+        };
+        let Ok(Some(Ok(frame))) = frame else { break };
+        let Ok(data) = frame.into_data() else {
             continue;
         };
-        let fresh = stream.generation.is_none();
-        let events = match debit {
-            Some(d) => stream.push(&data, &d.offer),
+        let events = match &debit {
+            Some(d) => d.push(&mut stream, &data),
             None => stream.local(&data, model),
         };
-        // Save the ID before forwarding even the first byte. If delivery is
-        // interrupted, a later usage check can reconcile this exact generation.
-        if fresh && let (Some(d), Some(id)) = (debit, stream.generation.as_deref()) {
-            d.generation(id)?;
-        }
         for mut value in events? {
-            // Stop sending deltas immediately, then drain the same
-            // generation to account for its final receipt.
+            // Keepalive comments cannot keep a stalled generation alive.
+            deadline = tokio::time::Instant::now() + STREAM_IDLE_TIMEOUT;
             if stopped.is_some() {
                 continue;
             }
-            if let Err(reason) = review.check_delta_with(&value, automation.continue_turns) {
+            let choice = &value["choices"][0];
+            let finish = &choice["finish_reason"];
+            let continues = finish == "length" && session.continues();
+            if let Err(reason) = review.check_delta_with(&value, continues) {
                 stopped = Some(reason);
                 continue;
             }
-            let finish = &value["choices"][0]["finish_reason"];
-            turn.goes_on |=
-                finish == "tool_calls" || (automation.continue_turns && finish == "length");
+            answered |= finish == "stop";
+            tool_finish |= finish == "tool_calls";
+            if tool_finish || continues {
+                next = Activity::Working;
+            }
+            if finish == "error" || finish == "content_filter" {
+                stopped = Some(recovery::INTERRUPTED);
+                continue;
+            }
+            let stage = !tools.is_empty()
+                || choice["delta"]["tool_calls"]
+                    .as_array()
+                    .is_some_and(|calls| !calls.is_empty());
             value["model"] = Value::from(model);
-            tx.send(Bytes::from(format!("data: {value}\n\n")))
-                .await
-                .map_err(|_| interrupted)?;
+            let event = format!("data: {value}\n\n");
+            // Text streams as it arrives. Never give OpenCode a tool from
+            // an attempt that can be retried, including partial arguments.
+            if stage {
+                if tools.len().saturating_add(event.len()) > MAX_TOOL_BYTES {
+                    stopped = Some(INVALID);
+                    continue;
+                }
+                tools.extend_from_slice(event.as_bytes());
+            } else if tx.send(Bytes::from(event)).await.is_err() {
+                break 'read;
+            }
         }
-        if stream.ended() {
-            if let Some(d) = debit {
-                d.settle(&stream, cloud).await?;
-            }
-            if let Some(reason) = stopped {
-                return Err(reason);
-            }
-            let _ = tx.send(Bytes::from_static(b"data: [DONE]\n\n")).await;
-            return Ok(());
+        if stream.ended() || stream.temporary_error() {
+            break;
         }
     }
-    if let Some(d) = debit
-        && stream.has_finished()
-    {
-        d.settle(&stream, cloud).await?;
-        if let Some(reason) = stopped {
-            return Err(reason);
+    // Close a stalled upstream before requesting its terminal receipt.
+    // An explicit [DONE] without a finish reason is a protocol violation.
+    drop(body);
+    if tx.is_closed() {
+        // A cancelled tool must never restart. Keep an unknown debit on hold.
+        if let (Some(d), Target::Cloud(cloud)) = (&debit, &session.target) {
+            d.settle(&stream, Some(cloud)).await?;
         }
-        let _ = tx.send(Bytes::from_static(b"data: [DONE]\n\n")).await;
-        return Ok(());
+        return Ok((Activity::Idle, None));
     }
-    Err(interrupted)
+    let finished = stream.has_finished();
+    if stream.ended() && !finished {
+        return Err((if debit.is_some() { PENDING } else { LOCAL }).into());
+    }
+    if let (Some(d), Target::Cloud(cloud)) = (&debit, &session.target) {
+        d.settle(&stream, Some(cloud)).await?;
+    }
+    if let Some(reason) = stopped {
+        return Err(reason.into());
+    }
+    if !finished || (debit.is_none() && !stream.ended()) {
+        return Err(interruption);
+    }
+    if !tools.is_empty() {
+        if !tool_finish {
+            return Err(INVALID.into());
+        }
+        tx.send(Bytes::from(tools)).await.map_err(|_| REFUSED)?;
+    }
+    let answer = (answered && next == Activity::Idle).then(|| model.to_owned());
+    Ok((next, answer))
 }
 
 fn response(status: StatusCode, value: Value) -> Answer {
@@ -386,22 +478,43 @@ fn response(status: StatusCode, value: Value) -> Answer {
         .expect("constant JSON response")
 }
 
-fn stream(source: Incoming, session: Arc<Session>, debit: Option<Debit>, mut turn: Turn) -> Answer {
+fn stream(upstream: Upstream, session: Arc<Session>, mut turn: Turn) -> Answer {
     let (tx, rx) = mpsc::channel::<Bytes>(8);
     tokio::spawn(async move {
-        let failed = tokio::select! {
-            () = tx.closed() => true,
-            result = relay(source, &tx, &session, debit.as_ref(), &mut turn) => {
-                if let Err(reason) = result {
-                    let error = json!({"error":{"message":reason,"code":400}});
-                    let event = format!("data: {error}\n\ndata: [DONE]\n\n");
-                    let _ = tx.send(Bytes::from(event)).await;
-                }
-                result.is_err()
+        let started_ms = SystemTime::UNIX_EPOCH
+            .elapsed()
+            .ok()
+            .and_then(|d| u64::try_from(d.as_millis()).ok());
+        let result = relay(upstream, &tx, &session).await;
+        if tx.is_closed() {
+            if let Err(failure) = result
+                && !matches!(failure.reason, recovery::INTERRUPTED | REFUSED)
+            {
+                turn.outcome = Activity::Failed(failure.reason);
+            }
+            drop(turn);
+            return;
+        }
+        let (end, model) = match result {
+            Ok((activity, model)) => {
+                turn.outcome = activity;
+                (Bytes::from_static(b"data: [DONE]\n\n"), model)
+            }
+            Err(failure) => {
+                let code = turn.fail(&session, &failure).as_u16();
+                let error = json!({"error":{"message":failure.reason,"code":code}});
+                (
+                    Bytes::from(format!("data: {error}\n\ndata: [DONE]\n\n")),
+                    None,
+                )
             }
         };
-        turn.goes_on &= !failed;
         drop(turn);
+        if tx.send(end).await.is_ok()
+            && let (Some(started), Some(model)) = (started_ms, model)
+        {
+            let _ = session.stops.send((started, model));
+        }
     });
     let body = futures_util::stream::unfold(rx, |mut rx| async move {
         let chunk = rx.recv().await?;
@@ -483,13 +596,16 @@ struct Session {
     target: Target,
     client: Client,
     policy: SessionPolicy,
-    last_paid: Mutex<Option<[u8; 32]>>,
+    history: Arc<tokio::sync::Mutex<History>>,
+    home: Option<std::path::PathBuf>,
     /// Whether the model is at work.
-    works: watch::Sender<bool>,
+    works: watch::Sender<Activity>,
     /// The model of the last request accepted by the provider.
     selected: watch::Sender<String>,
     /// The person's first request.
     asked: watch::Sender<Option<String>>,
+    /// Match each successful stop to its own model even if the next request uses another.
+    stops: broadcast::Sender<(u64, String)>,
 }
 
 impl Session {
@@ -512,20 +628,27 @@ impl Session {
         if request.method() != Method::POST || path != endpoint {
             return Err(REFUSED);
         }
-        let bytes = api::bounded(request.into_body(), 16 * 1024 * 1024)
+        let (prompt, model) = api::bounded(request.into_body(), 16 * 1024 * 1024)
             .await
-            .map_err(|_| INVALID)?;
-        let raw: Value = serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
-        let review = self.target.review();
-        let model = match &self.target {
-            Target::Cloud(cloud) => cloud
-                .offers()
-                .find(|offer| raw["model"] == offer.id)
-                .map(|offer| offer.id.as_str())
-                .ok_or(INVALID)?,
-            Target::Local(_) => self.target.model(),
-        };
-        let prompt = Prompt::parse(raw, model, review)?;
+            .map_err(|_| INVALID)
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).map_err(|_| INVALID))
+            .and_then(|raw| {
+                let model = match &self.target {
+                    Target::Cloud(cloud) => cloud
+                        .offers()
+                        .find(|offer| raw["model"] == offer.id)
+                        .map(|offer| offer.id.as_str())
+                        .ok_or(INVALID)?,
+                    Target::Local(_) => self.target.model(),
+                };
+                Prompt::parse(raw, model, self.target.review()).map(|prompt| (prompt, model))
+            })
+            .inspect_err(|&reason| {
+                if let Ok(mut history) = self.history.try_lock() {
+                    history.invalidate();
+                    self.works.send_replace(Activity::Failed(reason));
+                }
+            })?;
         self.asked.send_if_modified(|asked| {
             let first = asked.is_none();
             if first {
@@ -533,66 +656,107 @@ impl Session {
             }
             first
         });
-        let turn = Turn::begin(&self.works);
+        let mut turn = Turn::begin(self, &prompt, model).await?;
+        match self.open(prompt, source, &mut turn).await {
+            Ok(upstream) => Ok(stream(upstream, self.clone(), turn)),
+            Err(failure) => {
+                let status = turn.fail(self, &failure);
+                let mut reply = response(
+                    status,
+                    json!({"error":{"message":failure.reason,"code":status.as_u16()}}),
+                );
+                if status == StatusCode::SERVICE_UNAVAILABLE
+                    && let Some(delay) = failure.retry_after()
+                {
+                    reply
+                        .headers_mut()
+                        .insert(header::RETRY_AFTER, delay.into());
+                }
+                Ok(reply)
+            }
+        }
+    }
+
+    fn continues(&self) -> bool {
+        self.policy.automation.continue_turns
+            && super::saved_settings(self.home.as_deref())
+                .continue_turns
+                .unwrap_or(true)
+    }
+
+    async fn open(
+        &self,
+        prompt: Prompt,
+        source: SocketAddr,
+        turn: &mut Turn,
+    ) -> Result<Upstream, Failure> {
+        turn.check_retry(self)?;
+        let model = turn.model.as_str();
         let (upstream, debit) = match &self.target {
             Target::Cloud(cloud) => {
-                let d = cloud.reserve(model).await?;
-                let mut body = prompt.body(model, Some(&d.offer));
-                let hash = digest(
-                    &SHA256,
-                    &serde_json::to_vec(&body["messages"]).map_err(|_| REFUSED)?,
-                );
-                let key: [u8; 32] = hash.as_ref().try_into().expect("SHA256 length");
-                let data = serde_json::to_vec(&body.take()).map_err(|_| REFUSED)?;
-                if !self.client.owns(source) {
+                let d = cloud.reserve(model).await.map_err(Failure::unsent)?;
+                let data = serde_json::to_vec(&prompt.body(&d.offer.id, Some(&d.offer)))
+                    .map_err(|_| REFUSED)?;
+                let check = turn
+                    .check_duplicate()
+                    .and_then(|()| turn.check_retry(self))
+                    .and_then(|()| self.client.owns(source).then_some(()).ok_or(REFUSED));
+                if let Err(reason) = check {
                     d.wallet.update(|l| l.reject(d.number))?;
-                    return Err(REFUSED);
+                    return Err(reason.into());
                 }
-                // The debit owns the single-flight lock until the response
-                // settles. Keep ambiguous sends protected from client retries.
-                let previous = {
-                    let mut last = self.last_paid.lock().map_err(|_| REFUSED)?;
-                    if last.as_ref() == Some(&key) {
-                        d.wallet.update(|l| l.reject(d.number))?;
-                        return Err(DUPLICATE);
-                    }
-                    last.replace(key)
-                };
-                let result = cloud
+                let previous = turn.history.last_paid.replace(turn.key);
+                let result = match cloud
                     .router
                     .chat_interactive(&cloud.login, data.into())
                     .await
-                    .map_err(|_| PENDING)?;
-                let status = result.status();
-                if status != StatusCode::OK {
-                    if matches!(
-                        status.as_u16(),
-                        400 | 401 | 402 | 403 | 404 | 413 | 422 | 429
-                    ) {
+                {
+                    Ok(result) => result,
+                    Err(api::ChatError::Uncertain) => return Err(PENDING.into()),
+                    Err(api::ChatError::Unsent(reason)) => {
                         d.wallet.update(|l| l.reject(d.number))?;
-                        *self.last_paid.lock().map_err(|_| REFUSED)? = previous;
-                        return Err(api::problem(status));
+                        turn.history.last_paid = previous;
+                        return Err(Failure::unsent(reason));
                     }
-                    return Err(PENDING);
+                };
+                if result.status() != StatusCode::OK {
+                    let failure = d.rejection(result).await?;
+                    turn.history.last_paid = previous;
+                    return Err(failure);
                 }
                 (result, Some(d))
             }
             Target::Local(device) => {
-                super::local::recheck(device).await?;
+                super::local::recheck(device)
+                    .await
+                    .map_err(Failure::unsent)?;
+                turn.check_retry(self)?;
+                if !self.client.owns(source) {
+                    return Err(REFUSED.into());
+                }
                 let data = serde_json::to_vec(&device.request(prompt)).map_err(|_| REFUSED)?;
-                let result = api::ollama("/v1/chat/completions", Some(data.into())).await?;
+                let result = api::ollama("/v1/chat/completions", Some(data.into()))
+                    .await
+                    .map_err(Failure::unsent)?;
+                if matches!(result.status().as_u16(), 408 | 429 | 500 | 502 | 503 | 504) {
+                    return Err(Failure::rejected(LOCAL, result.headers()));
+                }
                 if result.status() != StatusCode::OK {
-                    return Err(super::local::rejection(result).await);
+                    return Err(super::local::rejection(result).await.into());
                 }
                 (result, None)
             }
+        };
+        let decoder = match &debit {
+            Some(d) => d.decoder(upstream.headers())?,
+            None => Stream::default(),
         };
         if !upstream
             .headers()
             .get(header::CONTENT_TYPE)
             .is_some_and(|v| v.as_bytes().starts_with(b"text/event-stream"))
         {
-            return Err(if debit.is_some() { PENDING } else { LOCAL });
+            return Err((if debit.is_some() { PENDING } else { LOCAL }).into());
         }
         self.selected.send_if_modified(|last| {
             if last == model {
@@ -601,7 +765,12 @@ impl Session {
             model.clone_into(last);
             true
         });
-        Ok(stream(upstream.into_body(), self.clone(), debit, turn))
+        Ok(Upstream {
+            interruption: Failure::interrupted(debit.is_some(), upstream.headers()),
+            body: upstream.into_body(),
+            debit,
+            decoder,
+        })
     }
 
     async fn serve(self: &Arc<Self>, socket: tokio::net::TcpStream, source: SocketAddr) {
@@ -633,16 +802,24 @@ pub(in crate::command) struct Running {
 }
 
 impl Running {
-    pub(super) fn questions(
+    pub(super) fn watch<F: Fn(vapor_proto::work::Answer)>(
         &self,
         client: crate::VaporClient,
         session: String,
-    ) -> impl Future<Output = ()> + use<> {
+        on_answer: Option<F>,
+    ) -> impl Future<Output = ()> + use<F> {
         let endpoint = self.forms.as_ref().map(forms::Server::endpoint);
         let works = self.works();
+        let answers = on_answer.map(|send| (self.session.stops.subscribe(), send));
+        let provider = self.session.target.provider();
         async move {
             if let Some(endpoint) = endpoint {
-                endpoint.watch(client, session, works).await;
+                let questions = endpoint.watch(client, session, works);
+                if let Some((stops, send)) = answers {
+                    tokio::join!(questions, endpoint.followups(stops, provider, send));
+                } else {
+                    questions.await;
+                }
             }
         }
     }
@@ -655,7 +832,7 @@ impl Running {
     }
 
     /// Follows whether the model is at work.
-    pub(super) fn works(&self) -> watch::Receiver<bool> {
+    pub(super) fn works(&self) -> watch::Receiver<Activity> {
         self.session.works.subscribe()
     }
 
@@ -722,9 +899,11 @@ pub(super) async fn start(
         target,
         client,
         policy,
-        last_paid: Mutex::new(None),
-        works: watch::Sender::new(false),
+        history: Default::default(),
+        home: Some(home.to_owned()),
+        works: watch::Sender::new(Activity::Starting),
         asked: watch::Sender::default(),
+        stops: broadcast::Sender::new(8),
     });
     Ok(Running {
         child,

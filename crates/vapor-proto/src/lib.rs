@@ -62,10 +62,11 @@ impl ProviderKind {
         }
     }
 
-    /// Returns whether harnesses for this provider support `/btw` side-chat delivery.
+    /// Whether Vapor asks a session of this client on the side with `/btw`. Claude Code has the
+    /// command, but its panel holds the keyboard until the person closes it.
     #[must_use]
     pub const fn supports_btw(self) -> bool {
-        matches!(self, Self::Claude | Self::Codex | Self::Antigravity)
+        matches!(self, Self::Codex | Self::Antigravity)
     }
 
     /// Returns whether harnesses for this provider can run concurrently on one host
@@ -872,6 +873,15 @@ impl TaskAttention {
 /// A request closed without a new report from the client. The session
 /// remains active, but this does not establish work or a successful switch.
 pub const AWAITING_CLIENT: &str = "Waiting for client status";
+
+/// [queue.unsure] The client reports a dialog but gives no kind or prompt.
+pub const CLIENT_DIALOG: &str = "Vapor couldn’t read the prompt. Open the session.";
+
+/// The client reports a question without its text or controls.
+pub const CLIENT_QUESTION: &str = "Open the session to read the question.";
+
+/// [queue.unsure] A menu is visible, but its choices may have nothing to do with permission.
+pub const CLIENT_CHOICES: &str = "Open the session to review the choices.";
 
 /// Wrapper status reported while walking candidate logins at a limit.
 pub const SWITCHING_LOGIN: &str = "Looking for a login with room";

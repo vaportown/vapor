@@ -107,33 +107,15 @@ fn own(home: &Home, session: &Session) -> bool {
         || session.state == SessionState::Closed && home.missions.iter().any(archived)
 }
 
-const fn in_rex(session: &Session) -> bool {
-    matches!(session.place, Place::Rex { .. })
-}
-
-/// Open sessions in Rex, in the same categories as the list.
-fn tally<'a>(sessions: impl Iterator<Item = &'a Session>) -> (usize, usize, usize) {
-    let (mut needs, mut done, mut working) = (0, 0, 0);
-    for session in sessions {
-        match session.section() {
-            SessionSection::NeedsYou => needs += 1,
-            SessionSection::Done => done += 1,
-            SessionSection::Working => working += 1,
-            SessionSection::Closed => {}
-        }
-    }
-    (needs, done, working)
-}
-
-fn open_in_rex(home: &Home) -> impl Iterator<Item = &Session> {
-    let sessions = home.sessions.iter();
-    sessions.filter(move |session| own(home, session) && in_rex(session))
+// [sessions.open] Finished answers stay in the list after their Rex panes close.
+const fn in_main(session: &Session) -> bool {
+    matches!(session.place, Place::Rex { .. }) || session.finished()
 }
 
 pub(crate) fn has_open(home: &Home) -> bool {
     home.sessions
         .iter()
-        .any(|s| own(home, s) && s.place != Place::Nowhere)
+        .any(|s| own(home, s) && (in_main(s) || s.place == Place::Elsewhere))
 }
 
 /// The group that shows a session.
@@ -147,6 +129,7 @@ fn group(session: &Session) -> &str {
 /// What Enter does with a session.
 const fn does(session: &Session) -> &'static str {
     match (session.cut_off, session.state) {
+        _ if session.finished() => "read answer",
         (true, _) => "go on",
         (_, SessionState::Closed) => "open again",
         _ => "details",
@@ -164,10 +147,10 @@ fn open_view(id: String) -> Did {
 }
 
 pub(crate) fn readable(session: &Session) -> bool {
-    session.state != SessionState::Closed && !session.cut_off
+    session.finished() || session.state != SessionState::Closed && !session.cut_off
 }
 
-/// Read a live session in place. Closed sessions keep the recovery path.
+/// Read a live session or finished answer in place. Closed sessions keep the recovery path.
 fn open(home: &Home, id: &str) -> Did {
     match home.session(id) {
         Some(session) if readable(session) => Did::And(Then::Detail(id.into())),
@@ -215,14 +198,10 @@ impl Sessions {
     fn listed<'a>(&'a self, home: &'a Home) -> Listed<'a> {
         let mut list = Listed::default();
         for session in self.all(home).filter(|s| self.shows(s)) {
-            if self.searches() || self.show == Show::Closed {
+            if self.searches() || self.show == Show::Closed || in_main(session) {
                 list.main.push(session);
-            } else {
-                match session.place {
-                    Place::Rex { .. } => list.main.push(session),
-                    Place::Elsewhere => list.outside.push(session),
-                    Place::Nowhere => {}
-                }
+            } else if session.place == Place::Elsewhere {
+                list.outside.push(session);
             }
         }
         if self.searches() || self.show == Show::Closed {
@@ -256,32 +235,47 @@ impl Sessions {
         if self.show == Show::Closed {
             return vec![Token::new(Tone::Dim, "Closed").gap(" · ")];
         }
-        let (needs, done, working) = tally(open_in_rex(home));
+        let (mut needs, mut done, mut idle, mut landing, mut working) = (0, 0, 0, 0, 0);
+        let mut active = false;
+        for session in home.sessions.iter().filter(|s| own(home, s) && in_main(s)) {
+            match session.section() {
+                SessionSection::NeedsYou => needs += 1,
+                SessionSection::Done => done += 1,
+                SessionSection::Idle => idle += 1,
+                SessionSection::Landing => landing += 1,
+                SessionSection::Working => {
+                    working += 1;
+                    active |= session.state == SessionState::Working;
+                }
+                SessionSection::Closed => {}
+            }
+        }
         let mut tokens = Vec::new();
-        if needs > 0 {
-            let verb = if needs == 1 { "needs" } else { "need" };
-            tokens.push(
-                Token::new(Tone::Caution, format!("{needs} {verb} you"))
-                    .or(3, format!("?{needs}"))
-                    .gap(" · "),
-            );
+        let mut compact = String::new();
+        let request = if needs == 1 { "needs you" } else { "need you" };
+        let working_tone = if active { Tone::Flow } else { Tone::Dim };
+        for (count, word, mark, tone) in [
+            (needs, request, "!", Tone::Caution),
+            (done, "done", "✓", Tone::Good),
+            (idle, "idle", "○", Tone::Dim),
+            (landing, "landing", "↗", Tone::Flow),
+            (working, "working", "●", working_tone),
+        ] {
+            if count == 0 {
+                continue;
+            }
+            let short = format!("{mark}{count}");
+            compact.push_str(&short);
+            let mut token = Token::new(tone, format!("{count} {word}"));
+            if word == "working" {
+                token = token.or(2, format!("{count} work"));
+            }
+            let rank = if word == request { 3 } else { 4 };
+            tokens.push(token.or(rank, short).or(5, ""));
         }
-        if done > 0 {
-            tokens.push(
-                Token::new(Tone::Dim, format!("{done} done"))
-                    .or(4, format!("○{done}"))
-                    .gap(" · "),
-            );
-        }
-        if working > 0 {
-            let active = open_in_rex(home).any(|s| s.state == SessionState::Working);
-            let tone = if active { Tone::Flow } else { Tone::Dim };
-            tokens.push(
-                Token::new(tone, format!("{working} working"))
-                    .or(2, format!("{working} work"))
-                    .or(4, format!("●{working}"))
-                    .gap(" · "),
-            );
+        // A phone can have all five counts and no room between them.
+        if !compact.is_empty() {
+            tokens.push(Token::none().or(5, compact).gap(" "));
         }
         tokens
     }
@@ -292,18 +286,30 @@ impl Sessions {
             return "nothing found".into();
         }
         let shown = self.all(home).filter(|session| self.shows(session));
-        let (closed, open): (Vec<_>, Vec<_>) =
-            shown.partition(|session| session.state == SessionState::Closed);
-        let (closed, open) = (closed.len(), open.len());
+        let (mut closed, mut open, mut done) = (0, 0, 0);
+        for session in shown {
+            if session.finished() {
+                done += 1;
+            } else if session.state == SessionState::Closed {
+                closed += 1;
+            } else {
+                open += 1;
+            }
+        }
         // The daemon sends no more than this, so there may be others.
         let more = if closed >= CLOSED { "+" } else { "" };
-        if self.show == Show::Closed || open == 0 && closed > 0 {
-            format!("{closed}{more} closed")
-        } else if closed == 0 {
-            format!("{open} open")
-        } else {
-            format!("{open} open · {closed}{more} closed")
+        if self.show == Show::Closed {
+            return format!("{closed}{more} closed");
         }
+        [
+            (open > 0 || done == 0 && closed == 0).then(|| format!("{open} open")),
+            (done > 0).then(|| format!("{done} done")),
+            (closed > 0).then(|| format!("{closed}{more} closed")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ")
     }
 }
 

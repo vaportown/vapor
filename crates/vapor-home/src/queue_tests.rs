@@ -208,7 +208,7 @@ fn wrapped_choices_need_a_fresh_selection_after_the_question_changes() {
     let pane = cx(46);
     assert_eq!(
         press_in(&mut queue, &home, &[Code::Enter], &pane),
-        say(CHOOSE)
+        say(CHOOSE_ROWS)
     );
     assert_eq!(press_in(&mut queue, &home, &[Code::Down], &pane), Did::Done);
     assert_eq!(queue.on, Some(Choice::Answer(0)));
@@ -218,7 +218,7 @@ fn wrapped_choices_need_a_fresh_selection_after_the_question_changes() {
     queue.changed(&home, &pane);
     assert_eq!(
         press_in(&mut queue, &home, &[Code::Enter], &pane),
-        say(CHOOSE)
+        say(CHOOSE_ROWS)
     );
 }
 
@@ -297,6 +297,154 @@ fn wrapped_choices_wait_for_the_reader_and_leave_its_review_guard_intact() {
         say("Read these rows first.")
     );
     assert_eq!(queue.page.unwrap().0, 0);
+}
+
+/// A long question from a mission manager, and a short request after it. Beside a preview, its
+/// first rows stand above choices that take four rows. Open mission has the last one to itself.
+fn sheets(care: bool) -> Home {
+    let reply = Reply::One {
+        answers: answers(&[
+            ("shrink", "Yes, shrink the photos to fit one sheet"),
+            ("second", "No, print the photos on page two"),
+            ("text", "Print the recipe text alone"),
+            ("other", "Other…"),
+        ]),
+    };
+    let text = format!(
+        "Should a recipe that runs past one sheet keep its photos in print?\n{}",
+        "The longest recipe fills a sheet before its photos.\n".repeat(16)
+    );
+    let request = Need {
+        care,
+        client: None,
+        session: None,
+        mission: Some("m0".into()),
+        ..need("sheets", "Print the recipe book", &text, reply)
+    };
+    let mut home = home([request, store()]);
+    home.missions = sample::busy().missions;
+    home.missions[0].id = "m0".into();
+    home
+}
+
+// [screen.widths] [queue.person-answers]
+#[test]
+fn wrapped_choices_beside_a_preview_follow_all_four_arrows() {
+    let home = sheets(false);
+    let mut queue = entered(&home);
+    let pane = column(24);
+    let shown = drawn(queue.lines(&home, &pane));
+    assert!(shown.contains("more lines"), "{shown}");
+    for (code, selected) in [
+        (Code::Down, "[No, print the photos on page two]"),
+        (Code::Down, "[Print the recipe text alone]"),
+        (Code::Right, "[Other…]"),
+        (Code::Down, "[Open mission]"),
+        (Code::Up, "[Print the recipe text alone]"),
+        (Code::Up, "[No, print the photos on page two]"),
+        (Code::Up, "[Yes, shrink the photos to fit one sheet]"),
+        (Code::Left, "[Yes, shrink the photos to fit one sheet]"),
+    ] {
+        assert_eq!(press_in(&mut queue, &home, &[code], &pane), Did::Done);
+        let rows = drawn(queue.lines(&home, &pane));
+        assert!(
+            rows.contains(selected),
+            "{code:?} expected {selected}\n{rows}"
+        );
+    }
+    // Down leaves the item after its last row. The answers of the next one share a row.
+    press_in(&mut queue, &home, &[Code::Down; 4], &pane);
+    let next = drawn(queue.lines(&home, &pane));
+    assert!(next.contains("[Redis]"), "{next}");
+    assert!(!next.contains("Up next"), "{next}");
+}
+
+// [screen.widths] [queue.person-answers]
+#[test]
+fn the_heading_above_the_next_items_names_exactly_the_arrows_that_choose() {
+    let home = sheets(true);
+    let pane = column(24);
+    let way = [
+        (None, "↓ choose"),
+        (Some(Code::Down), "↓ choose"),
+        (Some(Code::Down), "↑↓ choose"),
+        (Some(Code::Right), "↑↓ choose"),
+        (Some(Code::Right), "↑↓ choose"),
+        // Enter opens the field under Other…, and Up closes it.
+        (Some(Code::Enter), "↑↓ switch"),
+        (Some(Code::Up), "↑↓ choose"),
+        (Some(Code::Down), "↑ choose"),
+    ];
+    let codes: Vec<_> = way.iter().filter_map(|(code, _)| *code).collect();
+    for (n, (_, keys)) in way.iter().enumerate() {
+        let codes = &codes[..n];
+        let there = || {
+            let mut queue = entered(&home);
+            press_in(&mut queue, &home, codes, &pane);
+            queue
+        };
+        let shown = drawn(there().lines(&home, &pane));
+        let heading = format!("|{keys} · L later");
+        assert!(shown.contains(&heading), "{codes:?} {heading}\n{shown}");
+        for (arrow, code) in [('↑', Code::Up), ('↓', Code::Down)] {
+            let mut queue = there();
+            let before = queue.on;
+            press_in(&mut queue, &home, &[code], &pane);
+            let chosen = queue.is_at(&home.needs[0]) && queue.on != before;
+            let named = keys.contains("choose") && keys.contains(arrow);
+            assert_eq!(chosen, named, "{arrow} after {codes:?}\n{shown}");
+        }
+    }
+}
+
+// [screen.widths] [queue.person-answers]
+#[test]
+fn the_arrows_switch_items_while_a_spoken_answer_waits_for_its_last_words() {
+    let home = home([branches(), store()]);
+    let pane = column(24);
+    let silent = drawn(entered(&home).lines(&home, &pane));
+    assert!(silent.contains("|↓ choose · L later"), "{silent}");
+    // The answer still waits when the person looks at the next item and comes back.
+    for codes in [&[Code::Enter][..], &[Code::Enter, Code::Down, Code::Up]] {
+        let (mut queue, voice) = speaking_to(&home, 2);
+        press_in(&mut queue, &home, codes, &pane);
+        assert_eq!(voice.now().state, State::Finishing, "{codes:?}");
+        assert!(queue.is_at(&home.needs[0]));
+        let shown = drawn(queue.lines(&home, &pane));
+        assert!(shown.contains("|↑↓ switch · L later"), "{codes:?}\n{shown}");
+        press_in(&mut queue, &home, &[Code::Down], &pane);
+        assert!(queue.is_at(&home.needs[1]), "{codes:?}");
+    }
+}
+
+// [screen.widths] [queue.person-answers]
+#[test]
+fn the_foot_and_enter_name_exactly_the_arrows_that_choose_a_first_answer() {
+    for (need, width, keys) in [
+        (branches(), 46, "←↓→ choose"),
+        (branches(), 110, "←→ choose"),
+        (store(), 46, "←→ choose"),
+    ] {
+        let home = home([Need { care: true, ..need }]);
+        let foot = foot(&entered(&home), &home, width);
+        assert!(foot.ends_with(keys), "{width}: {foot}");
+        let enter = press_in(&mut entered(&home), &home, &[Code::Enter], &cx(width));
+        let Did::And(Then::Say(said)) = enter else {
+            panic!("{width}: {enter:?}");
+        };
+        for (arrow, code) in [
+            ('←', Code::Left),
+            ('↑', Code::Up),
+            ('↓', Code::Down),
+            ('→', Code::Right),
+        ] {
+            let mut queue = entered(&home);
+            press_in(&mut queue, &home, &[code], &cx(width));
+            let chosen = queue.on == Some(Choice::Answer(0));
+            assert_eq!(chosen, foot.contains(arrow), "{width}: {arrow} in {foot}");
+            assert_eq!(chosen, said.contains(arrow), "{width}: {arrow} in {said}");
+        }
+    }
 }
 
 /// The row with the highlight.
@@ -1032,6 +1180,350 @@ fn script() -> Home {
     home
 }
 
+fn dialog(message: &str) -> Home {
+    let mut home = script();
+    home.usage.outlook = Outlook::NotRead;
+    home.sessions[0].state = SessionState::NeedsYou;
+    home.needs[0].kind = NeedKind::CheckSession;
+    home.needs[0].text = vapor_proto::CLIENT_DIALOG.into();
+    home.needs[0].reply = Reply::Pane;
+    home.needs[0].detail = None;
+    let steps = &mut home.recent[0].moments;
+    steps[0].kind = MomentKind::Update;
+    steps[0].text = message.into();
+    steps[1].kind = MomentKind::Ran;
+    steps[1].text = "make test".into();
+    home
+}
+
+// [queue.first] [queue.unsure] [screen.widths]
+#[test]
+fn notification_context_follows_the_request_and_keeps_the_last_line() {
+    let message = format!(
+        "{}\nLast result: all tests passed.",
+        "Another build is running.\n".repeat(10)
+    );
+    let home = dialog(&message);
+    let need = &home.needs[0];
+    for width in [40, 60, 80] {
+        for rows in [14, 40] {
+            let lines = entered(&home).preview(&key(need), &home, &Cx { rows, ..cx(width) });
+            let text = drawn(lines.clone());
+            let first = text.find("Another build").unwrap();
+            assert!(text.find("Later").unwrap() < first, "{text}");
+            assert!(text.contains("Latest update"), "{text}");
+            assert_eq!(text.matches("Another build").count(), 10, "{text}");
+            assert_eq!(text.matches("Last result").count(), 1, "{text}");
+            assert!(
+                !text.contains("Possible question") && !text.contains('…'),
+                "{text}"
+            );
+            assert!(
+                lines
+                    .iter()
+                    .filter(|line| line.text().contains("build"))
+                    .all(|line| !line.asks)
+            );
+            assert!(text.contains("make test"), "{text}");
+        }
+    }
+}
+
+// [queue.unsure] [queue.changed]
+#[test]
+fn notification_context_does_not_turn_an_earlier_turn_into_the_request() {
+    let mut home = dialog("Which release should I use?");
+    let name = key(&home.needs[0]);
+    let steps = &mut home.recent[0].moments;
+    steps[0].kind = MomentKind::Said;
+    steps.push(Moment {
+        kind: MomentKind::Asked,
+        text: "Run the next test".into(),
+        ..steps[0].clone()
+    });
+    let text = drawn(entered(&home).preview(&name, &home, &cx(WIDE)));
+    assert!(
+        !text.contains("Which release") && !text.contains("Possible question"),
+        "{text}"
+    );
+    assert!(text.contains("Open") && text.contains("Later"));
+}
+
+// [queue.unsure] [queue.person-answers]
+#[test]
+fn notification_context_can_point_out_a_decision_but_cannot_offer_an_answer() {
+    let question = "Should I continue with the first option?";
+    let message = format!("{}\n{question}", "The tests passed.\n".repeat(12));
+    let mut home = dialog(&message);
+    let name = key(&home.needs[0]);
+    let preview = |home: &Home| drawn(entered(home).preview(&name, home, &cx(60)));
+    let text = preview(&home);
+    assert!(
+        text.find("Possible question")
+            .is_some_and(|p| p < text.find("The tests passed.").unwrap()),
+        "{text}"
+    );
+    assert_eq!(text.matches(question).count(), 1, "{text}");
+    assert!(text.contains("Open") && text.contains("Read message") && !text.contains("Allow once"));
+    // The preview in a short window must show the question with its heading.
+    let mut screen = at_the_queue(
+        (219, 14),
+        FromDaemon::Event(HomeEvent::All(Box::new(home.clone()))),
+    );
+    assert!(
+        place(screen.frame(), question).is_some(),
+        "{:?}",
+        on_screen(screen.frame())
+    );
+    for quoted in [
+        format!("> {question}"),
+        format!("    {question}"),
+        format!("```\n{question}\n```"),
+    ] {
+        home.recent[0].moments[0].text = quoted;
+        assert!(!preview(&home).contains("Possible question"));
+    }
+    home.recent[0].moments[0].text = format!("{question}\n> {question}");
+    assert!(preview(&home).contains(&format!("> {question}")));
+    home.recent[0].moments[0].text = message;
+    home.needs[0].text = vapor_proto::CLIENT_QUESTION.into();
+    assert!(preview(&home).contains("Possible question"));
+    // [queue.unsure] A menu can be a model picker. A question in
+    // the last update does not identify what the menu is for.
+    home.needs[0].text = vapor_proto::CLIENT_CHOICES.into();
+    let menu = preview(&home);
+    assert!(
+        menu.contains("review the choices") && menu.contains("Read message"),
+        "{menu}"
+    );
+    assert!(
+        !menu.contains("Possible question") && !menu.contains("Allow once"),
+        "{menu}"
+    );
+    home.needs[0].text = "Run the checks again?".into();
+    assert!(!preview(&home).contains("Possible question"));
+    let mut older = home.recent[0].moments[0].clone();
+    older.kind = MomentKind::Said;
+    older.text = question.into();
+    home.recent[0].moments.insert(0, older);
+    home.recent[0].moments[1].text = "Work continues.".into();
+    home.needs[0].reply = keys().reply;
+    let verified = preview(&home);
+    assert!(verified.contains("Run the checks again?") && !verified.contains("Possible question"));
+}
+
+// [queue.unsure] Losing an approval menu does not turn an earlier
+// question in the transcript into the reason the session needs attention.
+#[test]
+fn notification_context_keeps_a_suspended_permission_separate_from_a_question() {
+    let question = "Should I continue with the first option?";
+    let mut home = dialog(question);
+    home.needs[0].seen = "permission-instance-1".into();
+    let need = &home.needs[0];
+    let moment = &home.recent[0].moments[0];
+    assert_eq!(message(need, moment), [("Latest update", question)]);
+    let text = drawn(entered(&home).preview(&key(need), &home, &cx(60)));
+    assert!(
+        text.contains("Read message") && text.contains("Latest update"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("Possible question") && !text.contains("Allow once"),
+        "{text}"
+    );
+}
+
+// [queue.person-answers] [queue.changed] [sessions.open]
+#[test]
+fn notification_context_returns_to_the_same_request_without_selecting_an_answer() {
+    let mut home = dialog(&format!("{}…", "x".repeat(Recent::PREVIEW)));
+    home.needs[0].text = "First request".into();
+    home.needs.push(Need {
+        id: "other".into(),
+        text: "Second request".into(),
+        reply: keys().reply,
+        ..home.needs[0].clone()
+    });
+    for back in [
+        pressed(Code::Esc),
+        Input::Key(Key {
+            ctrl: true,
+            ..Key::plain(Code::Char('g'))
+        }),
+    ] {
+        let mut screen = at_the_queue(
+            (80, 30),
+            FromDaemon::Event(HomeEvent::All(Box::new(home.clone()))),
+        );
+        let (col, row) = place(screen.frame(), "Second request").unwrap();
+        screen.input(Input::Tap { col, row }, 3_000);
+        let (col, row) = place(screen.frame(), "Read message").unwrap();
+        screen.input(Input::Tap { col, row }, 4_000);
+        assert!(
+            place(screen.frame(), "Second request").is_some(),
+            "{:?}",
+            on_screen(screen.frame())
+        );
+        assert!(place(screen.frame(), "First request").is_none());
+        assert!(screen.reading_session().is_some());
+        screen.input(back, 5_000);
+        assert!(place(screen.frame(), "Allow once").is_some());
+        assert_eq!(screen.reading_session(), None);
+        assert_eq!(answered(&mut screen, pressed(Code::Enter), 6_000), NONE);
+    }
+}
+
+// [queue.unsure] [sessions.open] [screen.tap] [screen.widths]
+#[test]
+fn notification_context_opens_the_reader_without_answering() {
+    for cols in [40, 60, 80, 120, 219] {
+        let home = dialog("The tests are running.");
+        let id = home.sessions[0].id.clone();
+        let mut screen = at_the_queue(
+            (cols, 24),
+            FromDaemon::Event(HomeEvent::All(Box::new(home))),
+        );
+        let (col, row) = place(screen.frame(), "Read message")
+            .unwrap_or_else(|| panic!("{cols}: {:?}", on_screen(screen.frame())));
+        screen.input(Input::Tap { col, row }, 3_000);
+        screen.frame();
+        assert_eq!(screen.reading_session(), Some(id.as_str()), "{cols}");
+        let sent = asked(&mut screen);
+        assert!(sent.iter().any(|r| matches!(r, HomeRequest::Look { sessions, detail: true, .. } if sessions.first() == Some(&id))), "{cols}: {sent:?}");
+        assert!(
+            !sent
+                .iter()
+                .any(|r| matches!(r, HomeRequest::Answer { .. } | HomeRequest::Open { .. }))
+        );
+        screen.input(pressed(Code::Esc), 4_000);
+        assert!(place(screen.frame(), "Read message").is_some(), "{cols}");
+        assert_eq!(screen.reading_session(), None);
+    }
+}
+
+// [queue.unsure] Hints and delivery status can arrive without a replacement
+// prompt or any change in the transcript.
+#[test]
+fn notification_context_refreshes_the_same_request_as_the_client_reports_more() {
+    let mut home = dialog("The tests finished.");
+    let change = |home: &Home| {
+        FromDaemon::Event(HomeEvent::Change(Box::new(vapor_proto::home::HomeChange {
+            version: home.version,
+            needs: Some(home.needs.clone()),
+            ..Default::default()
+        })))
+    };
+    home.needs[0].text = "Choose a build.".into();
+    home.needs[0].detail = Some("Waiting for controls.".into());
+    let mut screen = at_the_queue(
+        (60, 24),
+        FromDaemon::Event(HomeEvent::All(Box::new(home.clone()))),
+    );
+    let (col, row) = place(screen.frame(), "Read message").unwrap();
+    screen.input(Input::Tap { col, row }, 3_000);
+    assert!(place(screen.frame(), "Waiting for controls.").is_some());
+    home.version += 1;
+    home.needs[0].detail = Some("Possible question · Debug or release?".into());
+    screen.daemon(change(&home), 4_000);
+    assert!(place(screen.frame(), "Possible question · Debug or release?").is_some());
+    home.version += 1;
+    home.needs[0].text = "Confirming your answer.".into();
+    screen.daemon(change(&home), 5_000);
+    assert!(place(screen.frame(), "Confirming your answer.").is_some());
+    assert!(place(screen.frame(), "Choose a build.").is_none());
+}
+
+// [sessions.open] [screen.widths] The first feed carries a preview.
+// Selecting the reader asks for the whole update, even on a narrow screen.
+#[test]
+fn notification_context_follows_a_full_update_to_its_last_line() {
+    let text = format!("{}Final result", "The tests passed.\n".repeat(300));
+    let mut home = dialog(&text);
+    let mut full = home.recent[0].clone();
+    home.recent[0].keep_preview();
+    let preview = drawn(entered(&home).preview(&key(&home.needs[0]), &home, &cx(60)));
+    assert!(
+        preview.contains("Read message") && !preview.contains('…'),
+        "{preview}"
+    );
+    let version = home.version + 1;
+    let mut screen = at_the_queue((40, 20), FromDaemon::Event(HomeEvent::All(Box::new(home))));
+    let (col, row) = place(screen.frame(), "Read message").unwrap();
+    screen.input(Input::Tap { col, row }, 3_000);
+    assert!(!on_screen(screen.frame()).contains("passed."));
+    let _ = asked(&mut screen);
+    full.seq += 1;
+    let change = vapor_proto::home::HomeChange {
+        version,
+        recent: vec![full],
+        ..Default::default()
+    };
+    screen.daemon(
+        FromDaemon::Event(HomeEvent::Change(Box::new(change))),
+        4_000,
+    );
+    screen.frame();
+    for cols in [40, 60, 80, 219] {
+        screen.resize(cols, 24);
+        screen.frame();
+        let col = crate::columns::Columns::of(cols).conversation().left + 4;
+        screen.input(
+            Input::Wheel {
+                by: 1000,
+                col,
+                row: 5,
+            },
+            5_000 + u64::from(cols),
+        );
+        assert!(
+            place(screen.frame(), "Final result").is_some(),
+            "{cols}: {:?}",
+            on_screen(screen.frame())
+        );
+    }
+}
+
+// [queue.changed] [screen.tap] [sessions.open]
+#[test]
+fn notification_context_can_be_read_to_the_end_before_a_replacement_arrives() {
+    let mut home = dialog(&format!(
+        "{}\nLast result",
+        "The tests passed.\n".repeat(65)
+    ));
+    let event = |h: &Home| FromDaemon::Event(HomeEvent::All(Box::new(h.clone())));
+    let mut screen = at_the_queue((219, 30), event(&home));
+    let (col, row) = place(screen.frame(), "Read message").unwrap();
+    assert!(place(screen.frame(), "Last result").is_none());
+    let wheel = {
+        let (col, row) = place(screen.frame(), "The tests passed.").unwrap();
+        move |by| Input::Wheel { by, col, row }
+    };
+    screen.input(wheel(100), 3_000);
+    assert!(
+        place(screen.frame(), "Last result").is_some(),
+        "{:?}",
+        on_screen(screen.frame())
+    );
+    screen.input(wheel(-100), 3_500);
+    screen.frame();
+    screen.input(pressed(Code::Right), 4_000);
+    screen.frame();
+    screen.input(pressed(Code::Enter), 5_000);
+    screen.frame();
+    assert!(screen.reading_session().is_some());
+    home.needs[0].seen = "new".into();
+    home.needs[0].text = "Continue with the next build?".into();
+    home.needs[0].reply = keys().reply;
+    home.version += 1;
+    screen.daemon(event(&home), 6_000);
+    assert!(place(screen.frame(), "This request changed or ended.").is_some());
+    screen.input(pressed(Code::Esc), 7_000);
+    screen.frame();
+    assert_eq!(screen.reading_session(), None);
+    assert_eq!(answered(&mut screen, Input::Tap { col, row }, 7_001), NONE);
+    assert_eq!(answered(&mut screen, pressed(Code::Enter), 8_000), NONE);
+}
+
 #[test]
 fn a_waiting_command_leaves_the_last_read_in_the_queue_preview() {
     let mut home = script();
@@ -1117,7 +1609,7 @@ fn a_long_request_stands_beside_its_answers() {
 
     // Without room for all of it at once, it is read page by page, and only then answered. The
     // agent's words have no say in that, because they can arrive after the request.
-    let last = "\n\n   I read how the keys are made.\n\n!";
+    let last = "\n\n   Latest message\n   I read how the keys are made.";
     let mut home = home;
     home.needs[0].detail = None;
     let need = &home.needs[0];
@@ -1129,19 +1621,25 @@ fn a_long_request_stands_beside_its_answers() {
         };
         let list = drawn(queue.lines(&home, &low));
         let whole = queue.preview(&key(need), &home, &small(rows));
-        let used = whole.len();
+        let buttons = whole
+            .iter()
+            .position(|line| line.text().contains("Later"))
+            .unwrap();
         let whole = drawn(whole);
         assert!(whole.contains("host-11"));
         if whole.contains("Allow once") {
             fits += 1;
-            assert!(used <= usize::from(rows), "{rows}: {whole}");
+            assert!(buttons < usize::from(rows), "{rows}: {whole}");
             assert!(list.ends_with("10 more lines\n   [Allow once]   Reject    Later    Open"));
         } else {
             assert_eq!(fits, 0);
-            assert!(whole.ends_with("\n    Later    Open"));
+            assert!(whole.contains("\n    Later    Open"));
             assert!(list.ends_with(" host-2\n   [Show all (12 lines)]   Later    Open"));
         }
-        assert_eq!(whole.contains(last), fits > 2, "{rows}: {whole}");
+        assert!(
+            whole.contains(last) && whole.find("Later") < whole.find(last),
+            "{rows}: {whole}"
+        );
     }
     assert!(fits > 2);
 }
@@ -1242,14 +1740,15 @@ fn a_title_that_the_queue_cuts_is_read_in_the_preview() {
     let lines = queue.preview(&name, &home, &at(NOW));
     let title = "   Rotate the signing keys on every host that uses the old
    ones, tell the teams that sign with them, and remove the old
-   keys from the vault afterwards, together with every copy of…
+   keys from the vault afterwards, together with every copy of
+   them
 ";
     assert!(drawn(lines.clone()).starts_with(title));
     // Someone who answers has seen all of it, and a longer wait moves none of it.
-    assert!(lines[..3].iter().all(|line| line.asks));
+    assert!(lines[..4].iter().all(|line| line.asks));
     let later = queue.preview(&name, &home, &at(NOW + 40_000_000));
-    let left = lines[..3].iter().map(|line| &line.left);
-    assert!(left.eq(later[..3].iter().map(|line| &line.left)));
+    let left = lines[..4].iter().map(|line| &line.left);
+    assert!(left.eq(later[..4].iter().map(|line| &line.left)));
 }
 
 #[test]
@@ -1500,6 +1999,12 @@ fn an_error_does_not_look_like_finished_work() {
     };
     let row = |sign| format!(">{sign} Compare two libraries |Cdx · 4m");
     let foot = |kind| format!("{kind} · The session  ↵ open");
+    // [missions.stop] A progress report can name a mission that is running.
+    let progress = Need {
+        mission: Some("m-check".into()),
+        ..look.clone()
+    };
+    assert_eq!(told(progress).0, row("•"));
     assert_eq!(told(look), (row("✓"), foot("To look at")));
     assert_eq!(told(error), (row("✗"), foot("Problem")));
 }
@@ -2749,6 +3254,7 @@ fn a_long_request_is_answered_while_all_of_it_stands_beside_the_list() {
         let sessions = vec!["s0".to_owned()];
         let rows = Vec::new();
         assert!(asked(&mut screen).contains(&HomeRequest::Look {
+            drafts: Vec::new(),
             sessions,
             rows,
             detail: false
@@ -3875,7 +4381,7 @@ fn mission_choices() -> Reply {
 
 fn finished_mission(result: &str) -> Need {
     Need {
-        kind: NeedKind::Review,
+        kind: NeedKind::MissionResult,
         client: None,
         session: None,
         mission: Some("m-done".into()),
@@ -3886,6 +4392,91 @@ fn finished_mission(result: &str) -> Need {
             mission_choices(),
         )
     }
+}
+
+// [queue.unsure] [queue.changed] [screen.widths]
+#[test]
+fn a_dialog_and_a_result_are_not_two_questions() {
+    let dialog = Need {
+        kind: NeedKind::CheckSession,
+        mission: Some("m-build".into()),
+        ..need(
+            "dialog",
+            "w1 · Build · Test",
+            vapor_proto::CLIENT_DIALOG,
+            Reply::Pane,
+        )
+    };
+    let result = finished_mission("DNS verified.");
+    for width in [PHONE, 56, WIDE, 118] {
+        let mut home = home([dialog.clone(), result.clone()]);
+        let mut queue = entered(&home);
+        let heading_before = heading(&queue, &home, width);
+        assert!(
+            !heading_before.contains("ask") && !heading_before.contains("question"),
+            "{heading_before}"
+        );
+        if width >= WIDE {
+            assert!(
+                heading_before.contains("1 prompt · 1 result"),
+                "{heading_before}"
+            );
+        }
+        let drawn = draw(&queue, &home, width);
+        assert!(drawn.contains("▣ w1 · Build"), "{drawn}");
+        assert!(stops(&home.needs[0]));
+        assert!(!stops(&home.needs[1]));
+        let open = ask(HomeRequest::Open {
+            session: "dialog-session".into(),
+            from: None,
+        });
+        assert_eq!(
+            press_in(&mut queue, &home, &[Code::Enter], &cx(width)),
+            open
+        );
+
+        // The same worker supplies a live form, then withdraws it.
+        home.needs[0] = Need {
+            id: dialog.id.clone(),
+            seen: "question-1".into(),
+            session: dialog.session.clone(),
+            mission: dialog.mission.clone(),
+            from: dialog.from.clone(),
+            ..store()
+        };
+        queue.changed(&home, &cx(width));
+        let live = draw(&queue, &home, width);
+        assert!(live.contains("? w1 · Build"), "{live}");
+        assert!(live.contains("Redis"), "{live}");
+        home.needs.remove(0);
+        queue.changed(&home, &cx(width));
+        let after = draw(&queue, &home, width);
+        assert!(
+            after.contains("✓ Verify DNS") && !after.contains("Redis"),
+            "{after}"
+        );
+    }
+}
+
+// [queue.first] [screen.widths]
+#[test]
+fn the_worker_and_mission_share_a_heading_before_the_task_wraps() {
+    let home = home([Need {
+        kind: NeedKind::CheckSession,
+        mission: Some("m-docs".into()),
+        ..need(
+            "dialog",
+            "w11 · Index the docs · Fix the release log",
+            vapor_proto::CLIENT_DIALOG,
+            Reply::Pane,
+        )
+    }]);
+    let queue = entered(&home);
+    let narrow = draw(&queue, &home, PHONE);
+    assert!(narrow.contains("▣ w11 · Index the docs |"), "{narrow}");
+    assert!(narrow.contains("Fix the release log"), "{narrow}");
+    let wide = draw(&queue, &home, WIDE);
+    assert!(wide.contains(&home.needs[0].from), "{wide}");
 }
 
 // [queue.first] [missions.list] [screen.tap] [screen.widths]
@@ -4007,7 +4598,7 @@ fn the_whole_mission_result_fits_in_the_preview_or_show_all() {
 fn mission_lifecycle_notices_render_and_answer_at_narrow_and_wide_sizes() {
     let finished = finished_mission("DNS propagation verified.");
     let failed = Need {
-        kind: NeedKind::Review,
+        kind: NeedKind::MissionResult,
         client: None,
         session: None,
         mission: Some("m-fail".into()),
@@ -4266,6 +4857,166 @@ fn a_terminal_draft_never_becomes_a_saved_or_reusable_answer() {
         assert!(!draw(&queue, &screen, width).contains("Canary"));
         assert!(!queue.save().to_string().contains("Canary"));
     }
+}
+
+fn client_question() -> Need {
+    Need {
+        seen: "question-1".into(),
+        text: "Which file?".into(),
+        ..name()
+    }
+}
+
+fn suspended(need: &Need) -> Need {
+    Need {
+        kind: NeedKind::CheckSession,
+        text: "Open session".into(),
+        reply: Reply::Pane,
+        ..need.clone()
+    }
+}
+
+// [queue.unsure] [queue.changed] The wrapper can renew a poll after the last one ended.
+#[test]
+fn a_suspended_question_keeps_its_draft_only_until_withdrawal_or_replacement() {
+    let q = client_question();
+    let live = home([q.clone()]);
+    let away = home([suspended(&q)]);
+    let replacement = home([Need {
+        seen: "question-2".into(),
+        ..q.clone()
+    }]);
+    for width in [PHONE, WIDE] {
+        let cx = cx(width);
+        for next in [&live, &replacement, &home([])] {
+            let mut queue = entered(&live);
+            read(&mut queue, &live, &cx);
+            assert_eq!(queue.paste("Canary", &live, &cx), Did::Done);
+            queue.changed(&away, &cx);
+            queue.changed(&away, &cx);
+            let waiting = draw(&queue, &away, width);
+            assert!(waiting.contains("Canary") && waiting.contains("Waiting for"));
+            assert!(!waiting.contains("Which file?"));
+            assert!(!queue.save().to_string().contains("Canary"));
+            assert_eq!(queue.paste("2", &away, &cx), Did::Done);
+            assert_eq!(press_in(&mut queue, &away, &[Code::Enter], &cx), Did::Done);
+            queue.changed(next, &cx);
+            if next == &live {
+                read(&mut queue, &live, &cx);
+                assert!(draw(&queue, &live, width).contains("Canary2"));
+                assert_eq!(
+                    press_in(&mut queue, &live, &[Code::Enter], &cx),
+                    ask(said(&q, "Canary2"))
+                );
+            } else {
+                assert!(queue.written.is_empty());
+                queue.changed(&live, &cx);
+                assert!(!draw(&queue, &live, width).contains("Canary"));
+            }
+        }
+    }
+}
+
+// [queue.changed] Even an Enter waiting on the last dictated words expires with the form.
+#[test]
+fn a_suspended_question_cancels_a_pending_voice_send() {
+    let q = client_question();
+    let live = home([q.clone()]);
+    let away = home([suspended(&q)]);
+    for next in [&away, &live] {
+        let (mut queue, voice) = speaking(&live);
+        press(&mut queue, &live, &[Code::Enter]);
+        queue.changed(&away, &cx(WIDE));
+        assert_eq!(hear(&mut queue, next, &voice, &[WORDS, OVER]), None);
+        assert_eq!(answer_to(&queue, &q), "Settings and themes.");
+    }
+}
+
+// [queue.unsure] [queue.person-answers] A dropped feed cannot vouch for an active form.
+#[test]
+fn a_stale_feed_hides_the_client_form_until_a_new_snapshot() {
+    let q = client_question();
+    for cols in [40, 80, 120] {
+        let missed = vapor_proto::home::HomeChange {
+            version: 99,
+            ..Default::default()
+        };
+        let pause = vapor_proto::home::HomeChange {
+            version: 1,
+            needs: Some(vec![suspended(&q)]),
+            ..Default::default()
+        };
+        for loss in [
+            FromDaemon::Offline {
+                words: "Disconnected".into(),
+                stuck: false,
+            },
+            FromDaemon::Event(HomeEvent::Change(Box::new(missed))),
+            FromDaemon::Event(HomeEvent::Change(Box::new(pause))),
+            feed([suspended(&q)]),
+        ] {
+            let offline = matches!(loss, FromDaemon::Offline { .. });
+            let mut screen = at_the_queue((cols, 32), feed([q.clone()]));
+            screen.input(Input::Paste("Canary".into()), 3_000);
+            assert!(in_queue(screen.frame(), "Canary").is_some());
+            screen.daemon(loss, 3_100);
+            assert!(in_queue(screen.frame(), "Which file?").is_none());
+            assert!(in_queue(screen.frame(), "Canary").is_some());
+            assert_eq!(answered(&mut screen, pressed(Code::Enter), 3_200), NONE);
+            screen.input(Input::Paste("secret".into()), 3_300);
+            screen.input(pressed(Code::Char('x')), 3_400);
+            screen.settle(4_000);
+            if offline {
+                // The first delta on a new connection has no base, even with a matching number.
+                let delta = vapor_proto::home::HomeChange {
+                    version: 1,
+                    needs: Some(vec![q.clone()]),
+                    ..Default::default()
+                };
+                screen.daemon(FromDaemon::Event(HomeEvent::Change(Box::new(delta))), 4_100);
+                assert!(screen.effects().contains(&Effect::Reopen));
+            }
+            assert!(in_queue(screen.frame(), "Which file?").is_none());
+            assert!(in_queue(screen.frame(), "Canarysecretx").is_some());
+            assert!(
+                !serde_json::to_string(&screen.save(None))
+                    .unwrap()
+                    .contains("secret")
+            );
+            assert_eq!(answered(&mut screen, pressed(Code::Enter), 5_000), NONE);
+            screen.daemon(feed([q.clone()]), 6_000);
+            assert!(in_queue(screen.frame(), "Canarysecretx").is_some());
+            assert_eq!(answered(&mut screen, pressed(Code::Enter), 7_000), ["name"]);
+        }
+    }
+}
+
+// [queue.changed] Permissions lose their controls. An explicit request keeps its own draft.
+#[test]
+fn a_stale_feed_separates_a_permission_from_a_durable_question() {
+    let mut screen = at_the_queue((80, 32), feed([name(), keys()]));
+    screen.input(Input::Paste("Keep me".into()), 3_000);
+    // Another session's suspended question waits for a pause in typing.
+    let other = Need {
+        id: "other".into(),
+        ..suspended(&client_question())
+    };
+    screen.daemon(feed([name(), keys(), other]), 3_100);
+    assert_eq!(screen.save(None).home.unwrap().needs.len(), 2);
+    screen.daemon(
+        FromDaemon::Offline {
+            words: "Disconnected".into(),
+            stuck: true,
+        },
+        4_000,
+    );
+    assert!(in_queue(screen.frame(), "Keep me").is_some());
+    screen.input(pressed(Code::Down), 5_000);
+    assert!(in_queue(screen.frame(), "Allow once").is_none());
+    assert_eq!(answered(&mut screen, pressed(Code::Enter), 6_000), NONE);
+    screen.daemon(feed([name(), keys()]), 7_000);
+    screen.input(pressed(Code::Up), 8_000);
+    assert!(in_queue(screen.frame(), "Keep me").is_some());
 }
 
 // [queue.changed]

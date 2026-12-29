@@ -135,6 +135,7 @@ impl Bed {
 pub(in crate::home) fn view(tiles: &[&str], rows: &[&str]) -> View {
     let own = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect();
     View {
+        drafts: Vec::new(),
         detail: false,
         tiles: own(tiles),
         rows: own(rows),
@@ -1369,6 +1370,7 @@ async fn only_the_person_can_look() {
     let look = |token| {
         let (sessions, rows) = (vec!["a".to_owned()], vec!["b".to_owned()]);
         let look = serde_json::to_vec(&HomeRequest::Look {
+            drafts: Vec::new(),
             sessions,
             rows,
             detail: false,
@@ -1382,6 +1384,7 @@ async fn only_the_person_can_look() {
     let numbered = async |number: u64, sessions| {
         let rows = Vec::new();
         let body = serde_json::to_vec(&HomeRequest::Look {
+            drafts: Vec::new(),
             sessions,
             rows,
             detail: false,
@@ -1463,24 +1466,31 @@ async fn visible_work_shows_recent_output_once_and_stops_at_turn_end() {
 // [sessions.open] Pinning and leaving change the amount read even when
 // the file and selected session haven't changed.
 #[tokio::test(start_paused = true)]
-async fn session_detail_reads_the_whole_answer_only_while_pinned() {
+async fn session_detail_reads_the_whole_answer_and_update_only_while_pinned() {
     let bed = Bed::new().await;
     let message = format!("{}End of the answer", "line of text\n".repeat(640));
     bed.append(&format!(".claude/projects/-work-api/{TALK}.jsonl"),
         &json!({"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":message}]}}));
+    let update = format!("{}End of the update", "a completed step\n".repeat(640));
+    bed.append(&format!(".claude/projects/-work-api/{TALK}.jsonl"),
+        &json!({"type":"assistant","message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"text","text":update}]}}));
     let mut screen = Screen::open(&bed, None).await;
     bed.look(None, &["a"]);
     assert!(screen.next().await);
-    let preview = screen.words("a").last().unwrap().to_string();
-    assert!(preview.ends_with('…'));
+    let preview: Vec<_> = screen.words("a").into_iter().map(str::to_owned).collect();
+    assert_eq!(preview.len(), 3);
+    assert!(preview[1..].iter().all(|s| s.ends_with('…')));
     let mut detail = view(&["a"], &[]);
     detail.detail = true;
     bed.state.home_signal().looks.update(None, detail, None);
     assert!(screen.next().await);
-    assert_eq!(screen.words("a"), ["One", message.as_str()]);
+    assert_eq!(
+        screen.words("a"),
+        ["One", message.as_str(), update.as_str()]
+    );
     bed.look(None, &["a"]);
     assert!(screen.next().await);
-    assert_eq!(screen.words("a"), ["One", preview.as_str()]);
+    assert_eq!(screen.words("a"), preview);
 }
 
 // [sessions.open]
@@ -1966,4 +1976,155 @@ async fn opencode_uses_only_the_active_profile_and_exact_conversation() {
         .unwrap();
     bed.put(row);
     assert!(read().is_empty());
+}
+
+// [sessions.open] The client normalizes each block before reporting a
+// completion. The live transcript can show its indentation independently.
+#[tokio::test]
+async fn notification_context_preserves_the_clients_completion_receipt() {
+    use sha2::{Digest, Sha256};
+    let bed = Bed::new().await;
+    let blocks = json!([
+        {"type":"text","text":"All requested work is complete."},
+        {"type":"text","text":"    Tests passed."}
+    ]);
+    bed.append(
+        &format!(".claude/projects/-work-api/{TALK}.jsonl"),
+        &json!({"type":"assistant","message":{"role":"assistant","content":blocks,"stop_reason":"end_turn"}}),
+    );
+    bed.put(talks("b", "codex", OTHER));
+    let path = format!(".codex/sessions/2026/12/22/rollout-2026-12-22T10-00-00-{OTHER}.jsonl");
+    for item in [
+        json!({"type":"UserMessage","content":[{"type":"text","text":"One"}]}),
+        json!({"type":"AgentMessage","phase":"final_answer","content":blocks}),
+    ] {
+        bed.append(
+            &path,
+            &json!({"type":"event_msg","payload":{"type":"item_completed","item":item}}),
+        );
+    }
+    let digest = |words: &str| <[u8; 32]>::from(Sha256::digest(words.as_bytes()));
+    for id in ["a", "b"] {
+        let state = bed.state.clone();
+        crate::blocking::run(move || {
+            let words = conversation(&state, id).unwrap();
+            let displayed = &words.last().unwrap().text;
+            assert_eq!(
+                displayed,
+                "All requested work is complete.\n    Tests passed."
+            );
+            let proof = digest("All requested work is complete.\nTests passed.");
+            assert!(matches_finish(&state, id, digest("One"), proof), "{id}");
+            assert!(!matches_finish(
+                &state,
+                id,
+                digest("One"),
+                digest(displayed)
+            ));
+        })
+        .await
+        .unwrap();
+    }
+}
+
+// [sessions.open]
+#[tokio::test(start_paused = true)]
+async fn done_keeps_only_a_receipt_and_shows_the_full_verified_reply_on_return() {
+    use crate::home::{actions, finish};
+    use sha2::{Digest, Sha256};
+    use vapor_proto::home::HomeReply;
+    let bed = Bed::new().await;
+    let reply = format!(
+        "All requested work is complete.\n{}End of answer",
+        "Fixture text.\n".repeat(560)
+    );
+    let digest: [u8; 32] = Sha256::digest(reply.as_bytes()).into();
+    let (first, rest) = reply.split_once('\n').unwrap();
+    bed.append(
+        &format!(".claude/projects/-work-api/{TALK}.jsonl"),
+        &json!({"type":"assistant","message":{"role":"assistant","content":[
+            {"type":"text","text":first},{"type":"text","text":format!("    {rest}")}
+        ]}}),
+    );
+    let mut done = bed.state.get_task("a").unwrap();
+    done.state = vapor_proto::TaskState::Idle;
+    finish::mark(&mut done, 23, digest);
+    assert!(
+        !serde_json::to_string(&done)
+            .unwrap()
+            .contains("Fixture text")
+    );
+    bed.put(done);
+    let row = || sessions::read(&bed.state, &[]).1.remove(0);
+    assert!(row().finished());
+    assert_eq!(row().updated, 23);
+    let mut screen = Screen::open(&bed, None).await;
+    let mut detail = view(&["a"], &[]);
+    detail.detail = true;
+    bed.state
+        .home_signal()
+        .looks
+        .update(None, detail.clone(), None);
+    assert!(screen.next().await);
+    assert_eq!(screen.words("a"), [reply.as_str()]);
+    bed.state.home_signal().looks.update(None, detail, None);
+    assert!(screen.next().await);
+    assert_eq!(screen.words("a"), [reply.as_str()]);
+    assert!(finish::archive(&bed.state, "a", 22).await.is_err());
+    assert!(row().finished());
+    assert!(matches!(
+        finish::archive(&bed.state, "a", 23).await,
+        Ok(HomeReply::Done)
+    ));
+    let archived = bed.state.get_task("a").unwrap();
+    assert_eq!(actions::ended(&archived), Some(actions::Ended::Closed));
+    assert_eq!(sessions::state_of(&archived), SessionState::Closed);
+    assert!(sessions::read(&bed.state, &[]).1.is_empty());
+}
+
+// [sessions.open] A busy client or a newer request cannot be closed on an older reply.
+#[tokio::test]
+async fn each_native_reader_can_verify_a_proposal_and_reject_a_late_one() {
+    use sha2::{Digest, Sha256};
+    let bed = Bed::new().await;
+    let answer = "Yes, it is safe to close this session.\n\nThe changes merged.";
+    let request = "Can I close this?";
+    let digest: [u8; 32] = Sha256::digest(answer.as_bytes()).into();
+    for provider in ["codex", "antigravity", "claude"] {
+        let append = |asked: bool, text: &str| {
+            match provider {
+            "codex" => {
+                let kind=if asked {"UserMessage"}else{"AgentMessage"};
+                let item=json!({"type":kind,"content":[{"type":"text","text":text}]});
+                let name=format!("rollout-2026-12-22T10-00-00-{OTHER}.jsonl");
+                bed.append(&format!(".codex/sessions/2026/12/22/{name}"),
+                    &json!({"type":"event_msg","payload":{"type":"item_completed","item":item}}));
+            }
+            "antigravity" => {
+                let kind=if asked {"USER_INPUT"}else{"PLANNER_RESPONSE"};
+                let step=if text==request {1}else if asked {3}else{2};
+                for name in ["transcript.jsonl","transcript_full.jsonl"] {
+                    bed.append(&format!(".gemini/antigravity-cli/brain/{OTHER}/.system_generated/logs/{name}"),
+                        &json!({"step_index":step,"type":kind,"status":"DONE","content":text}));
+                }
+            }
+            _ if asked => bed.asks(OTHER,text),
+            _ => bed.append(&format!(".claude/projects/-work-api/{OTHER}.jsonl"),
+                 &json!({"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":text}]}})),
+        }
+        };
+        bed.put(talks("b", provider, OTHER));
+        let matches = |asked, proof| {
+            let state = bed.state.clone();
+            crate::blocking::run(move || matches_finish(&state, "b", asked, proof))
+        };
+        let asked = Sha256::digest(request.as_bytes()).into();
+        append(true, request);
+        append(false, answer);
+        assert!(matches(asked, digest).await.unwrap(), "{provider}");
+        assert!(!matches(asked, [0; 32]).await.unwrap(), "{provider}");
+        assert!(!matches([0; 32], digest).await.unwrap(), "{provider}");
+        append(true, "Wait for the next build.");
+        assert!(!matches(asked, digest).await.unwrap(), "{provider}");
+    }
 }

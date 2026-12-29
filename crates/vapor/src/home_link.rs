@@ -632,9 +632,11 @@ fn home_observation(request: &HomeRequest, reply: &HomeReply) -> Option<Event> {
         } => Feature::HomeSettings,
         HomeRequest::View { edit: Some(_), .. } => Feature::HomeView,
         HomeRequest::Open { .. } => Feature::HomeOpen,
-        HomeRequest::Input { .. }
+        HomeRequest::ArchivePane { .. }
+        | HomeRequest::Input { .. }
         | HomeRequest::View { .. }
         | HomeRequest::FindClosed { .. }
+        | HomeRequest::ArchiveSession { .. }
         | HomeRequest::Look { .. }
         | HomeRequest::ShowNeed { .. }
         | HomeRequest::Show { .. }

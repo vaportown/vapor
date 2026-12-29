@@ -1115,19 +1115,27 @@ impl Status {
                     }
                     Some(BlockedKind::Auth) => (AttentionKind::Auth, "Sign-in required"),
                     Some(BlockedKind::Question) => {
-                        (AttentionKind::Question, "Waiting for your answer")
+                        (AttentionKind::Question, vapor_proto::CLIENT_QUESTION)
                     }
                     // An untyped block can be any dialog. Keep it for the person.
-                    None => (AttentionKind::Question, "Check the session for a request"),
+                    None => (AttentionKind::Question, vapor_proto::CLIENT_DIALOG),
                 };
-                let said = report
-                    .message
-                    .as_deref()
-                    .or(report.title.as_deref())
-                    .map(str::trim)
-                    // Claude Code says "dialog open" about every dialog.
-                    .filter(|text| !text.is_empty() && !text.eq_ignore_ascii_case("dialog open"));
-                Self::needs_you(kind, said.unwrap_or(fallback))
+                // [queue.unsure] Claude Code can name the request in the title
+                // while the message only reports that a dialog opened.
+                let useful =
+                    |text: &&str| !text.is_empty() && !text.eq_ignore_ascii_case("dialog open");
+                let title = report.title.as_deref().map(str::trim).filter(useful);
+                let message = report.message.as_deref().map(str::trim).filter(useful);
+                let words = match (title, message) {
+                    (Some(title), Some(body))
+                        if kind == AttentionKind::Question && !body.starts_with(title) =>
+                    {
+                        Cow::Owned(format!("{title}\n{body}"))
+                    }
+                    _ => Cow::Borrowed(message.or(title).unwrap_or(fallback)),
+                };
+                // This status can also become a saved notification.
+                Self::needs_you(kind, vapor_core::secrets::redact_secrets(&words))
             }
         }
     }
@@ -1341,21 +1349,26 @@ fn above_prompt(grid: &[Vec<char>]) -> &[Vec<char>] {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ScreenQuestion {
     Answer,
+    /// Claude Code waits until the person closes the answer to `/btw`.
+    SideQuestion,
     Permission(Cow<'static, str>),
 }
 
 impl ScreenQuestion {
     pub(crate) fn kind(&self) -> AttentionKind {
         match self {
-            Self::Answer => AttentionKind::Question,
+            Self::Answer | Self::SideQuestion => AttentionKind::Question,
             Self::Permission(_) => AttentionKind::Permission,
         }
     }
 
     pub(crate) fn message(&self) -> &str {
         match self {
-            Self::Answer => "A question is waiting for you.",
+            Self::Answer => vapor_proto::CLIENT_QUESTION,
             Self::Permission(message) => message,
+            Self::SideQuestion => {
+                "Press Esc in this session to close its /btw panel. Its work waits until then."
+            }
         }
     }
 }
@@ -1556,7 +1569,7 @@ impl StatusTracker {
             return;
         }
         self.set_hold(Some(Status::needs_you(question.kind(), question.message())));
-        self.panel_question = question == ScreenQuestion::Answer;
+        self.panel_question = question.kind() == AttentionKind::Question;
     }
 
     /// The hold's kind, if one is set.
@@ -2229,6 +2242,8 @@ pub struct Inbox {
     unconfirmed: Option<InboxWrite>,
     /// The Vapor before this one didn't say which messages it had.
     unsure: bool,
+    /// The client that takes the messages, once [`Self::suit`] has told.
+    client: Option<vapor_proto::ProviderKind>,
 }
 
 #[cfg(test)]
@@ -2249,6 +2264,7 @@ impl Inbox {
             typing: None,
             unconfirmed: None,
             unsure: false,
+            client: None,
         }
     }
 
@@ -2290,6 +2306,14 @@ impl Inbox {
         })
     }
 
+    /// The line and sender that hold the editor, including while the paste waits.
+    pub(crate) fn current_message(&self) -> Option<&InboxMessage> {
+        self.typing
+            .as_ref()
+            .map(|t| &t.message)
+            .or_else(|| self.waiting.front())
+    }
+
     pub(crate) fn next_is_btw(&self) -> bool {
         self.waiting.front().is_some_and(|message| {
             message.delivery_mode == vapor_proto::MessageDeliveryMode::BtwSideChat
@@ -2314,6 +2338,28 @@ impl Inbox {
                 && received(&t.message.text)
         }) {
             self.settle(sent.message.id, InboxSettle::SENT);
+        }
+    }
+
+    /// Puts every waiting message the way `client` takes it. The daemon has done so already, but
+    /// the session can go on with another client before the message is typed.
+    pub(crate) fn suit(&mut self, client: vapor_proto::ProviderKind) {
+        self.client = Some(client);
+        for message in &mut self.waiting {
+            let mode = vapor_core::messaging::mode_in_session(
+                &message.id,
+                message.delivery_mode,
+                Some(client),
+                client.supports_btw(),
+            );
+            if mode != message.delivery_mode {
+                let line = message.text.strip_prefix("/btw ");
+                let line = line.unwrap_or(&message.text);
+                let line = line.strip_prefix(INBOX_PREFIX).unwrap_or(line);
+                message.text =
+                    vapor_core::messaging::format_wrapper_prompt(INBOX_PREFIX, line, mode);
+                message.delivery_mode = mode;
+            }
         }
     }
 
@@ -2669,6 +2715,15 @@ impl Inbox {
                     }
                     INBOX_UNCONFIRMED
                 }
+                // A busy indicator can cover an unsent draft. After a split
+                // working frame, require a current, empty composer.
+                InboxStep::Started { retry_at: None } => {
+                    if at_empty_prompt && uninterrupted && now < typing.settle_by {
+                        InboxSettle::SENT
+                    } else {
+                        INBOX_UNCONFIRMED
+                    }
+                }
                 InboxStep::Started { .. }
                     if progress && (!reply || (at_empty_prompt && clear_to_submit)) =>
                 {
@@ -2681,7 +2736,6 @@ impl Inbox {
                 {
                     InboxSettle::SENT
                 }
-                InboxStep::Started { retry_at: None } => INBOX_UNCONFIRMED,
                 InboxStep::Started { retry_at: Some(at) } if now < at && may_enter => {
                     return InboxAction::Nothing;
                 }
@@ -2708,6 +2762,11 @@ impl Inbox {
                             && typing.enters < INBOX_ENTER_ATTEMPTS
                             && now < typing.settle_by
                         {
+                            // Claude Code can be slow instead. It holds a message for the turn
+                            // that runs, and another Enter can send that at once and stop the turn.
+                            if working && self.client == Some(vapor_proto::ProviderKind::Claude) {
+                                return InboxAction::Nothing;
+                            }
                             self.unconfirmed = Some(typing.enter(now));
                             return InboxAction::Type(b"\r".to_vec());
                         }
@@ -4280,6 +4339,56 @@ mod tests {
         );
     }
 
+    // [queue.unsure]
+    #[test]
+    fn notification_context_redacts_client_words_before_they_become_a_status() {
+        let mut report = StatusReport::from_vapor(ProgramStatus::Blocked, "dialog open");
+        report.title = Some("Check password=fixture-value".into());
+        for message in ["dialog open", "Check password=fixture-value"] {
+            report.message = Some(message.into());
+            let (_, text) = Status::from_report(&report).attention.unwrap();
+            assert!(!text.contains("fixture-value"));
+        }
+    }
+
+    // [queue.unsure]
+    #[test]
+    fn notification_context_keeps_a_question_behind_a_dialog_marker() {
+        let title = "Which release should I check?";
+        let mut report = StatusReport::from_vapor(ProgramStatus::Blocked, "");
+        report.app = "claude-code".into();
+        for kind in [None, Some(BlockedKind::Question)] {
+            report.kind = kind;
+            report.title = Some(title.into());
+            for msg in [None, Some("  "), Some(" Dialog OPEN "), Some(title)] {
+                report.message = msg.map(str::to_owned);
+                assert_eq!(
+                    Status::from_report(&report),
+                    Status::needs_you(AttentionKind::Question, title)
+                );
+            }
+            report.message = Some("Both builds passed.".into());
+            assert_eq!(
+                Status::from_report(&report),
+                Status::needs_you(
+                    AttentionKind::Question,
+                    format!("{title}\nBoth builds passed.")
+                )
+            );
+        }
+        report.kind = None;
+        report.title = None;
+        report.message = Some("dialog open".into());
+        let status = Status::from_report(&report);
+        assert_eq!(status.activity, SessionActivity::NeedsYou);
+        let (kind, text) = status.attention.unwrap();
+        assert_eq!(kind, AttentionKind::Question);
+        assert!(
+            text.contains("session") && !text.contains("your answer"),
+            "{text}"
+        );
+    }
+
     #[test]
     fn client_reports_map_to_statuses() {
         let mut report = StatusReport::from_vapor(ProgramStatus::Blocked, "");
@@ -4288,12 +4397,15 @@ mod tests {
             report.kind = None;
             assert_eq!(
                 Status::from_report(&report),
-                Status::needs_you(AttentionKind::Question, "Check the session for a request")
+                Status::needs_you(AttentionKind::Question, vapor_proto::CLIENT_DIALOG)
             );
             report.kind = Some(BlockedKind::Question);
             assert_eq!(
                 Status::from_report(&report),
-                Status::needs_you(AttentionKind::Question, "Waiting for your answer")
+                Status::needs_you(
+                    AttentionKind::Question,
+                    "Open the session to read the question."
+                )
             );
         }
         report.kind = None;
@@ -6504,6 +6616,134 @@ mod tests {
         }
     }
 
+    // [queue.answer-once] The reader can already have the next part of a
+    // working redraw when the wrapper checks the first part after Enter.
+    #[test]
+    fn an_inbox_turn_with_unread_output_needs_a_current_receipt() {
+        let modes = TermModes::default();
+        for end in [
+            "working",
+            "idle",
+            "draft",
+            "busy draft",
+            "key",
+            "dialog",
+            "deadline",
+        ] {
+            let (mut inbox, start, entered) = inbox_entered();
+            let busy = Observed {
+                working: true,
+                ..quiet(start, entered + ENTER_DELAY)
+            };
+            let pending = |inbox: &mut Inbox, frame| {
+                inbox.tick_frame(frame, &modes, false, &mut |_| unreachable!())
+            };
+            assert_eq!(pending(&mut inbox, busy), InboxAction::Nothing);
+            let at = entered + ANSWER_GRACE;
+            assert_eq!(
+                pending(&mut inbox, drafted(start, at)),
+                InboxAction::Nothing
+            );
+            let mut last = quiet(start, at + ENTER_DELAY);
+            match end {
+                "working" => last.working = true,
+                "idle" => {}
+                "draft" => last.at_empty_prompt = false,
+                "busy draft" => {
+                    last.working = true;
+                    last.at_empty_prompt = false;
+                }
+                "key" => last.last_typed_ms = Some(last.now_ms),
+                "dialog" => last.clear_to_submit = false,
+                "deadline" => last = quiet(start, Duration::from_secs(100)),
+                _ => unreachable!(),
+            }
+            let expected = if matches!(end, "working" | "idle") {
+                InboxSettle::SENT
+            } else {
+                INBOX_UNCONFIRMED
+            };
+            // Even the original draft must not get a second Enter.
+            assert_eq!(
+                blind(&mut inbox, last),
+                settled(INBOX_ID, expected),
+                "{end}"
+            );
+            inbox.offer(message(INBOX_ID, "Check lint failed."));
+            assert_eq!(blind(&mut inbox, last), settled(INBOX_ID, expected));
+        }
+    }
+
+    // [queue.answer-once] Unread output cannot confirm delivery or allow another Enter.
+    #[test]
+    fn an_unread_working_frame_waits_for_a_receipt_without_a_second_enter() {
+        for next in [
+            "working",
+            "busy draft",
+            "idle",
+            "draft",
+            "dialog",
+            "typing",
+            "typed during work",
+            "late",
+            "expired",
+        ] {
+            let (mut inbox, start, entered) = inbox_entered();
+            let at = entered + Duration::from_millis(5);
+            let working = Observed {
+                working: true,
+                ..quiet(start, at)
+            };
+            let modes = TermModes::default();
+            assert_eq!(
+                inbox.tick_frame(working, &modes, false, &mut |_| unreachable!()),
+                InboxAction::Nothing
+            );
+            assert_eq!(
+                inbox.tick_frame(
+                    drafted(start, at + ENTER_DELAY),
+                    &modes,
+                    false,
+                    &mut |_| unreachable!()
+                ),
+                InboxAction::Nothing
+            );
+            let later = entered + ANSWER_GRACE;
+            let frame = match next {
+                "working" => Observed {
+                    working: true,
+                    ..quiet(start, later)
+                },
+                "busy draft" => turn(start, later),
+                "idle" => quiet(start, later),
+                "draft" => drafted(start, later),
+                "dialog" => Observed {
+                    clear_to_submit: false,
+                    ..quiet(start, later)
+                },
+                "typing" => Observed {
+                    last_typed_ms: Some(working.now_ms),
+                    ..quiet(start, later)
+                },
+                "typed during work" => Observed {
+                    working: true,
+                    last_typed_ms: Some(working.now_ms),
+                    ..quiet(start, later)
+                },
+                _ => quiet(start, entered + Duration::from_secs(90)),
+            };
+            let expected = match next {
+                "working" | "idle" => InboxSettle::SENT,
+                _ => INBOX_UNCONFIRMED,
+            };
+            assert_eq!(
+                inbox.tick_frame(frame, &modes, next != "expired", &mut |_| unreachable!()),
+                settled(INBOX_ID, expected),
+                "{next}"
+            );
+        }
+    }
+
     #[test]
     fn an_entered_inbox_message_that_shows_no_turn_is_settled_by_what_the_screen_shows() {
         // An empty prompt again: the client took it, and the turn was over unseen.
@@ -7010,6 +7250,57 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_turn_of_claude_code_gets_one_enter_for_a_message() {
+        use vapor_proto::ProviderKind::{Claude, Codex};
+        let start = Instant::now();
+        let seen = |after, working, at_empty_prompt| Observed {
+            working,
+            at_empty_prompt,
+            ..quiet(start, after)
+        };
+        let tick = |inbox: &mut Inbox, seen: Observed| {
+            let draft = !seen.at_empty_prompt;
+            inbox.tick(seen, &TermModes::default(), &mut |_| draft)
+        };
+        let entered = |client| {
+            let mut inbox = Inbox::new(Pace::default());
+            let mut msg = message("msg/live", "Status?");
+            msg.delivery_mode = vapor_proto::MessageDeliveryMode::UrgentInterrupt;
+            inbox.offer(msg);
+            inbox.suit(client);
+            let typed = tick(&mut inbox, seen(Duration::ZERO, true, true));
+            assert!(matches!(typed, InboxAction::Type(_)));
+            assert_eq!(tick(&mut inbox, seen(ENTER_DELAY, true, false)), enter());
+            inbox
+        };
+        // The draft is still there when the client had time to take it.
+        let late = ENTER_DELAY + ANSWER_GRACE;
+        assert_eq!(tick(&mut entered(Codex), seen(late, true, false)), enter());
+        let settle_by = ENTER_DELAY + Pace::default().echo_grace() + Duration::from_secs(60);
+        for (after, working, empty, then) in [
+            // A client that stalled takes it at last.
+            (late * 4, true, true, settled("msg/live", InboxSettle::SENT)),
+            // The turn ends first, and so does the reason to wait.
+            (late * 4, false, false, enter()),
+            (
+                settle_by,
+                true,
+                false,
+                settled("msg/live", InboxSettle::LEFT_IN_EDITOR),
+            ),
+        ] {
+            let mut inbox = entered(Claude);
+            for wait in [late, late * 3] {
+                assert_eq!(
+                    tick(&mut inbox, seen(wait, true, false)),
+                    InboxAction::Nothing
+                );
+            }
+            assert_eq!(tick(&mut inbox, seen(after, working, empty)), then);
         }
     }
 

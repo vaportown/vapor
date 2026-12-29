@@ -150,6 +150,20 @@ enum LiveNeeds {
     Reported,
 }
 
+fn client_form(need: &Need) -> bool {
+    need.kind == NeedKind::Permission || need.seen.starts_with("question-")
+}
+
+// [queue.unsure] Keep the identity for drafts, but a command, the line the
+// session waits on, and its controls all require a live feed.
+fn hide_client_forms(needs: &mut [Need]) {
+    for need in needs.iter_mut().filter(|n| client_form(n)) {
+        need.kind = NeedKind::CheckSession;
+        (need.text, need.detail) = (String::new(), None);
+        (need.held, need.reply) = (None, Reply::Pane);
+    }
+}
+
 /// A part, and the key of the lines that belong to one of its items.
 type Item = (Which, String);
 
@@ -195,6 +209,7 @@ struct Look {
 /// The sessions in view, each one in one of the lists.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct InView {
+    drafts: Vec<String>,
     detail: bool,
     /// Those whose last words are in view, too, in a tile or in the preview.
     sessions: Vec<String>,
@@ -210,7 +225,7 @@ impl InView {
     }
 
     const fn is_empty(&self) -> bool {
-        self.sessions.is_empty() && self.rows.is_empty()
+        self.sessions.is_empty() && self.rows.is_empty() && self.drafts.is_empty()
     }
 }
 
@@ -502,7 +517,9 @@ impl Screen {
     /// When something that waits may change the screen, or has to be asked for. What the daemon
     /// says waits while the person types.
     pub fn wake_at(&self) -> Option<u64> {
-        if !self.effects.is_empty() {
+        // A full backlog can interrupt the feed after the terminal drew
+        // its last frame. Retire the controls before another event arrives.
+        if !self.effects.is_empty() || self.missed && self.stale {
             return Some(0);
         }
         let held = self.held.front().map(|_| 0);
@@ -579,13 +596,7 @@ impl Screen {
             // Only a live feed can say which requests the service holds.
             home.wake = Default::default();
             home.update = Update::Quiet;
-        }
-        // A command can hold a password. The line of the session that waits may say it, too.
-        for need in home.iter_mut().flat_map(|home| &mut home.needs) {
-            if need.kind == NeedKind::Permission || need.seen.starts_with("question-") {
-                (need.text, need.detail) = (String::new(), None);
-                (need.held, need.reply) = (None, Reply::Pane);
-            }
+            hide_client_forms(&mut home.needs);
         }
         for session in home.iter_mut().flat_map(|home| &mut home.sessions) {
             if session.state == SessionState::NeedsYou {
@@ -668,7 +679,13 @@ impl Screen {
         let mut lines = if self.folded(which) {
             Vec::new()
         } else if compact {
-            let rows = if self.rows >= 28 { 3 } else { 1 };
+            let rows = match cx.room {
+                // Sessions and missions have their own columns, so the chart only leaves the
+                // queue its rows.
+                Some(room) if self.has_tiles() => room.clamp(1, 3),
+                _ if self.rows >= 28 => 3,
+                _ => 1,
+            };
             part.compact(&self.home, &Cx { rows, ..*cx })
         } else {
             part.lines(&self.home, cx)
@@ -894,7 +911,10 @@ impl Screen {
             return &self.frame;
         }
         if self.panel.is_some() {
-            self.watch(InView::default());
+            self.watch(InView {
+                drafts: self.replies.protected_sessions(),
+                ..InView::default()
+            });
             let frame = self.panel_frame();
             let last = std::mem::replace(&mut self.frame, frame);
             self.replaced(last);
@@ -1480,7 +1500,10 @@ impl Screen {
                 _ => count(lines) + layout::gap(lines, tall) * usize::from(blank),
             };
             let above = usize::from(blank && heading(head) == 0);
-            let prompt = above + count(head) + count(board);
+            // The empty row after the board stays, so that the next part doesn't read as more
+            // of it.
+            let after = usize::from(tall && !blank && count(board) > 0);
+            let prompt = above + count(head) + count(board) + after;
             let lists: usize = parts[1..].iter().map(|(_, lines)| size(lines)).sum();
             let all = rows.saturating_sub(lists);
             let left = all.saturating_sub(prompt + size(&parts[0].1));
@@ -1785,6 +1808,7 @@ impl Screen {
             }
         }
         self.watch(InView {
+            drafts: self.replies.protected_sessions(),
             sessions,
             rows,
             detail: detail.is_some_and(|id| self.home.session(id).is_some()),
@@ -1802,11 +1826,14 @@ impl Screen {
         } else if self.look.wanted != wanted || self.look.due.is_none() {
             self.look.due = Some(self.ms + if self.look.sent.is_some() { LOOK } else { 0 });
         }
-        // [screen.fast] Do not debounce an explicit selection behind a hover.
-        let opening = wanted.detail
-            && wanted.selected() != self.look.sent.as_ref().and_then(InView::selected);
+        // [screen.fast] [sessions.open] A second reader can ask to archive during
+        // the hover delay. Report a selection or a draft starting or clearing at once.
+        let immediate = wanted.detail
+            && self.look.sent.as_ref().is_none_or(|sent| {
+                wanted.selected() != sent.selected() || wanted.drafts != sent.drafts
+            });
         self.look.wanted = wanted;
-        if opening {
+        if immediate {
             self.look.due = Some(self.ms);
         }
     }
@@ -1828,6 +1855,7 @@ impl Screen {
         self.look.sent = Some(look.clone());
         self.look.reset = false;
         let InView {
+            drafts,
             sessions,
             rows,
             detail,
@@ -1844,6 +1872,7 @@ impl Screen {
         // The words come with the feed, so nobody waits for this reply.
         self.asked_so_far += 1;
         let look = HomeRequest::Look {
+            drafts,
             sessions,
             rows,
             detail,
@@ -1907,7 +1936,7 @@ impl Screen {
         if !self.elsewhere {
             self.words_due = self.words_due.map(|_| self.words_at + WORDS);
         }
-        if self.panel_input(&input, arrived) {
+        if (self.panel.is_some() || !self.replies.finished()) && self.panel_input(&input, arrived) {
             return;
         }
         self.after_letters(&input, arrived);
@@ -2842,11 +2871,45 @@ impl Screen {
 
     // ---- What the daemon does ----
 
+    // [queue.changed] Ordinary updates wait for a pause in typing. A lost
+    // connection or a suspended poll must disable the answer before Enter.
+    fn interrupts_form(&self, from: &FromDaemon) -> bool {
+        let active = |n: &Need| client_form(n) && n.reply != Reply::Pane;
+        let suspended = |next: &Need| {
+            queue::suspended_form(next)
+                && self
+                    .home
+                    .needs
+                    .iter()
+                    .any(|n| n.id == next.id && n.seen == next.seen && active(n))
+        };
+        match from {
+            FromDaemon::Offline { .. } => self.home.needs.iter().any(active),
+            FromDaemon::Event(HomeEvent::All(home)) => home.needs.iter().any(suspended),
+            FromDaemon::Event(HomeEvent::Change(change)) => {
+                let version = match self.held.back() {
+                    Some(FromDaemon::Event(HomeEvent::All(home))) => home.version,
+                    Some(FromDaemon::Event(HomeEvent::Change(last))) => last.version,
+                    _ => self.home.version,
+                };
+                if version.checked_add(1) != Some(change.version) {
+                    return self.home.needs.iter().any(active);
+                }
+                change.needs.iter().flatten().any(suspended)
+            }
+            _ => false,
+        }
+    }
+
     pub fn daemon(&mut self, from: FromDaemon, ms: u64) {
         self.ms = ms;
         match from {
             FromDaemon::Event(_) | FromDaemon::Offline { .. } => {
+                let interrupt = ms < self.still_until && self.interrupts_form(&from);
                 self.held.push_back(from);
+                if interrupt {
+                    self.take_in(ms);
+                }
                 self.settle(ms);
             }
             other => self.receive(other, ms),
@@ -2897,16 +2960,30 @@ impl Screen {
         }
     }
 
+    pub(crate) fn missed_feed(&mut self) {
+        self.lost_feed();
+        self.missed = true;
+    }
+
+    fn lost_feed(&mut self) {
+        self.activity = activity::Activity::default();
+        self.live_needs = LiveNeeds::Waiting;
+        // [work.request] Only a live feed can say what to do next.
+        self.home.work.clear();
+        self.replies.disconnected();
+        self.idle.cancel();
+        if self.home.needs.iter().any(client_form) {
+            hide_client_forms(&mut self.home.needs);
+            let cx = self.cx(Which::Queue);
+            self.parts[Which::Queue as usize].changed(&self.home, &cx);
+            (self.by_daemon, self.stale) = (true, true);
+        }
+    }
+
     fn receive(&mut self, event: FromDaemon, ms: u64) {
         match event {
             FromDaemon::Offline { words, stuck } => {
-                self.activity = activity::Activity::default();
-                self.live_needs = LiveNeeds::Waiting;
-                // [work.request] Only a live feed can say what to do next.
-                // Reconnecting starts with the whole screen.
-                self.home.work.clear();
-                self.replies.disconnected();
-                self.idle.cancel();
+                self.lost_feed();
                 // A wake request belongs to that service. A fresh feed owns the switches.
                 self.asked
                     .retain(|_, asked| !matches!(asked.request, HomeRequest::SetWake { .. }));
@@ -3013,6 +3090,17 @@ impl Screen {
             }
             HomeEvent::Change(_) if self.missed => return,
             HomeEvent::Change(mut change) => {
+                // [sessions.open] Drop the preview from the live turn before
+                // applying the final answer, which may arrive in the same event.
+                for session in change.sessions.iter().filter(|s| s.finished()) {
+                    if self
+                        .home
+                        .session(&session.id)
+                        .is_none_or(|s| !s.finished() || s.updated != session.updated)
+                    {
+                        self.home.recent.retain(|r| r.session != session.id);
+                    }
+                }
                 keep_previews(
                     &mut change.recent,
                     self.look.sent.as_ref().and_then(InView::selected),
@@ -3024,18 +3112,15 @@ impl Screen {
                         self.live_needs = LiveNeeds::Changed;
                     }
                 }
-                if self.home.apply(*change).is_err() {
-                    self.activity = activity::Activity::default();
-                    self.live_needs = LiveNeeds::Waiting;
-                    self.idle.cancel();
-                    self.replies.disconnected();
-                    self.missed = true;
-                    self.home.work.clear();
+                // A delta on a new connection cannot extend a previous snapshot.
+                if self.live_needs == LiveNeeds::Waiting || self.home.apply(*change).is_err() {
+                    self.missed_feed();
                     self.effects.push(Effect::Reopen);
                     return;
                 }
             }
         }
+        self.pin_finished();
         if self.home.update != previous {
             self.update_until =
                 (self.home.update != Update::Quiet).then_some(self.ms.saturating_add(10_000));
@@ -3062,8 +3147,15 @@ impl Screen {
         let Some(Asked { part, request }) = self.asked.remove(&number) else {
             return;
         };
+        if self.finished_reply(number, &reply) {
+            return;
+        }
         if let HomeRequest::View { edit, .. } = &request {
             self.view_reply(number, reply, edit.is_some());
+            return;
+        }
+        if let HomeRequest::ArchivePane { session, seen } = request {
+            self.archive_reply(&session, seen, reply);
             return;
         }
         if let HomeRequest::Input { action } = request {
@@ -3139,6 +3231,7 @@ impl Screen {
         if let Did::And(then) | Did::Letter(Some(then)) = did {
             match then {
                 Then::Detail(id) => self.read_session(id),
+                Then::ReadMessage { session, request } => self.read_from(session, Some(request)),
                 Then::Ask(request) => self.ask(part, request),
                 Then::Focus(which) => {
                     self.set_fold(which, false);

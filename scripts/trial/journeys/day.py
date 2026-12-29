@@ -80,7 +80,7 @@ def one_session(home):
     late = home.calls("prompt")[3]["at"] - back
     home.say(f"it went on {late:.0f} s after the reset")
     home.check(0 <= late < 45, f"it went on {late:.0f} s after the reset")
-    me.sees("1 done", within=40)
+    me.sees("1 idle", within=40)
     me.picture("after")
     home.check(not comes(lambda: len(home.calls("prompt")) > 4, 8), "Vapor typed something after the last answer")
     home.vapor("msg", "send", first["session"], "Look at the log, too", "--mode", "main")
@@ -226,7 +226,7 @@ def claude_full(home):
         me.picture(login.split("@")[0] + "-full")
     for s in now:
         home.tell(s, "steps", steps=[["say", "It is done."]])
-    me.sees("4 done", within=60)
+    me.sees("4 idle", within=60)
     me.picture("after")
     home.check(not comes(lambda: len(told()) != texts, 6), f"{len(told())} texts instead of {texts}")
 

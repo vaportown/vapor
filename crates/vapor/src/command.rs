@@ -2778,6 +2778,8 @@ async fn run_provider(
     };
     let register_tx = event_tx.clone();
     let sight_tx = event_tx.clone();
+    let answer_tx = event_tx.clone();
+    let finished_tx = event_tx.clone();
     // Says which installation this process runs on, so only a daemon on the same
     // machine watches its pid.
     let reset_client = client.clone();
@@ -2804,6 +2806,7 @@ async fn run_provider(
     let outcome = tokio::task::spawn_blocking(move || {
         use vapor_providers::session_options::{Choices, WithOptions};
         let register_id = attach_task_id.clone();
+        let in_rex = rex_env.block.is_some();
         let register = move |pid,
                              session_id: &vapor_proto::SessionId,
                              account_id: &AccountId,
@@ -2877,6 +2880,13 @@ async fn run_provider(
         });
         let carry_client = client.clone();
         let turns = config.handoff_dir.with_file_name("next-client.lock");
+        let capture = mission.is_none() && local_access.is_some();
+        let can_finish = capture
+            && opening.is_some()
+            && !native_resume
+            && restore.is_none()
+            && config.resume.is_none()
+            && in_rex;
         let mut runner = PtySessionRunner::new(config, client)
             .with_turns(turns)
             .with_handover(handover)
@@ -2970,6 +2980,16 @@ async fn run_provider(
                 let session = token_session.clone();
                 move || token_client.session_token_for(&session)
             });
+        if can_finish {
+            runner = runner.on_finished_answer(move |session, answer| {
+                let _ = finished_tx.send(ToDaemon::finished(session, answer));
+            });
+        }
+        if capture {
+            runner = runner.on_followup_answer(move |session, answer| {
+                let _ = answer_tx.send(ToDaemon::Followups(session, answer));
+            });
+        }
         if let Some((held, idle, readiness, supports_btw, settle_tx)) = inbox_link {
             runner = runner
                 .with_inbox_readiness(

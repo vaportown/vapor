@@ -152,22 +152,26 @@ impl Sessions {
             Vec::new()
         };
         rows.reserve(2 * shown.len());
-        // A verified handoff has no question card in the queue. Give it
-        // the first free detail row before wrapping or showing summaries.
-        let waiting = |s: &Session| {
+        // A handoff has no question card in the queue. Show those first,
+        // then pull request watches, before wrapping ordinary titles.
+        let waiting = |s: &Session, end| {
             s.state == SessionState::Done
-                && s.turn_end == Some(TurnEnd::Input)
+                && !s.finished()
+                && s.turn_end == Some(end)
                 && self.told_rows(&draw, s) == 0
         };
-        let count = shown.iter().filter(|s| waiting(s)).count().min(spare);
-        let mut handoffs = 0..count;
-        spare -= count;
+        let count = |end| shown.iter().filter(|s| waiting(s, end)).count();
+        let mut handoffs = 0..count(TurnEnd::Input).min(spare);
+        spare -= handoffs.len();
+        let mut watches = 0..count(TurnEnd::Landing).min(spare);
+        spare -= watches.len();
         let mut titles = self.titles(&draw, &shown, &mut spare).into_iter();
         let mut second = 0..spare;
         for session in shown {
             let line = titles.next().unwrap_or_default();
             let second = self.told_rows(&draw, session) > 0
-                || (waiting(session) && handoffs.next().is_some())
+                || (waiting(session, TurnEnd::Input) && handoffs.next().is_some())
+                || (waiting(session, TurnEnd::Landing) && watches.next().is_some())
                 || second.next().is_some();
             self.session(&draw, session, line, second, &mut rows);
         }
@@ -315,10 +319,14 @@ impl Sessions {
             .get(session.id.as_str())
             .copied()
             .unwrap_or_default();
-        // The sign opens the chapters, as the right arrow does. The rest of the row opens the
-        // session.
+        // The sign opens the chapters. A finished row opens its answer anywhere.
         let sign = Token::of(tiles::sign_with(session, home, live)).cells(1);
-        let sign = sign.tap(format!("chapters {}", session.id));
+        let action = if session.finished() {
+            "open"
+        } else {
+            "chapters"
+        };
+        let sign = sign.tap(format!("{action} {}", session.id));
         // A short title leaves the cells that it doesn't need to the other words.
         let group = self.whereabouts(home, session).unwrap_or_default();
         // Reserve the sign, the age, their gaps, and at least eight title cells.

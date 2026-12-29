@@ -118,7 +118,8 @@ impl Offers {
                 policy.approval_mode.as_str(),
                 read_only,
                 automation.auto_approve,
-                automation.continue_turns,
+                // A quote issued before paid retries must be reviewed again.
+                ("allow one paid retry per step", automation.continue_turns),
                 steps,
             ),
         ));

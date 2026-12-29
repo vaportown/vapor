@@ -130,6 +130,11 @@ impl Screen {
             return;
         }
         self.idle.quiet_until = self.ms.saturating_add(60_000);
+        self.focus_request(id);
+    }
+
+    /// Return without choosing an answer or putting the cursor in a draft.
+    pub(super) fn focus_request(&mut self, id: &str) {
         self.side.pointed = None;
         self.scroll.follow();
         self.set_fold(Which::Queue, false);

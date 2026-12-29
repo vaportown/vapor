@@ -97,6 +97,28 @@ enum Outcome {
     DirectBilling,
     Interrupted,
     InterruptedOnce,
+    ToolInterrupted,
+    StreamFailure,
+    ForbiddenStream,
+    Filtered,
+    DeniedTool,
+    RepeatedDrop,
+    RefusedHost,
+    GatewayFailure,
+    ChargedRateLimit,
+    CancelledTool,
+    CompleteTool,
+    ChargeMismatch,
+    HeaderOnly,
+    HeaderMismatch,
+    RateLimited,
+    NoRetry,
+    NoStreamRetry,
+    Preflight,
+    Delayed,
+    NoReceipt,
+    Overspent,
+    LostPrivacy,
     Declined,
     Changed,
     Unavailable,
@@ -110,12 +132,14 @@ enum Outcome {
     NoZdr,
     ZdrDropped,
     Picker,
+    PickerInterrupted,
 }
 
 struct Fixture {
     host: SocketAddr,
     calls: Arc<AtomicUsize>,
     credits: Arc<AtomicUsize>,
+    lookups: Arc<AtomicUsize>,
     handle: tokio::task::JoinHandle<()>,
 }
 impl Drop for Fixture {
@@ -132,10 +156,12 @@ impl Fixture {
         let count = calls.clone();
         let credits = Arc::new(AtomicUsize::new(10));
         let balance = credits.clone();
+        let lookups = Arc::new(AtomicUsize::new(0));
+        let reads = lookups.clone();
+        let preflights = Arc::new(AtomicUsize::new(0));
         let handle = tokio::spawn(async move {
             loop {
-                let Ok(Ok((socket, _))) =
-                    timeout(Duration::from_secs(120), listener.accept()).await
+                let Ok(Ok((socket, _))) = timeout(STREAM_IDLE_TIMEOUT * 2, listener.accept()).await
                 else {
                     break;
                 };
@@ -143,6 +169,8 @@ impl Fixture {
                     let wallet = wallet.clone();
                     let count = count.clone();
                     let balance = balance.clone();
+                    let reads = reads.clone();
+                    let preflights = preflights.clone();
                     async move {
                         let path = req.uri().path_and_query().unwrap().to_string();
                         if path == "/api/v1/auth/keys" {
@@ -159,11 +187,14 @@ impl Fixture {
                         let result = match path.as_str() {
                             "/api/v1/endpoints/zdr" => {
                                 let listing = if matches!(mode, Outcome::NoZdr)
-                                    || (matches!(mode, Outcome::ZdrDropped)
+                                    || (matches!(mode, Outcome::ZdrDropped | Outcome::LostPrivacy)
                                         && count.load(Ordering::SeqCst) > 0)
                                 {
                                     summary::listing()
-                                } else if matches!(mode, Outcome::Picker) {
+                                } else if matches!(
+                                    mode,
+                                    Outcome::Picker | Outcome::PickerInterrupted
+                                ) {
                                     second_zdr(zdr_listing())
                                 } else {
                                     zdr_listing()
@@ -185,6 +216,12 @@ impl Fixture {
                             {
                                 response(StatusCode::PAYMENT_REQUIRED, json!({}))
                             }
+                            "/api/v1/key"
+                                if matches!(mode, Outcome::Preflight)
+                                    && preflights.fetch_add(1, Ordering::SeqCst) == 0 =>
+                            {
+                                response(StatusCode::BAD_GATEWAY, json!({}))
+                            }
                             "/api/v1/key" => response(
                                 StatusCode::OK,
                                 json!({"data":{"usage_weekly":0,"byok_usage_weekly":0,
@@ -192,7 +229,7 @@ impl Fixture {
                             ),
                             "/api/v1/models/user" => {
                                 let mut catalog = models();
-                                if matches!(mode, Outcome::Picker) {
+                                if matches!(mode, Outcome::Picker | Outcome::PickerInterrupted) {
                                     catalog = with_second(catalog);
                                 }
                                 if matches!(mode, Outcome::Changed) {
@@ -214,11 +251,59 @@ impl Fixture {
                                 StatusCode::OK,
                                 json!({"data":{"total_credits":balance.load(Ordering::SeqCst),"total_usage":1}}),
                             ),
-                            "/api/v1/generation?id=gen-fixture-0" => response(
-                                StatusCode::OK,
-                                json!({"data":{
-                                "id":"gen-fixture-0","model":MODEL,"total_cost":0.014,"is_byok":false,"cancelled":true}}),
-                            ),
+                            "/api/v1/generation?id=gen-fixture-1"
+                                if matches!(mode, Outcome::PickerInterrupted) =>
+                            {
+                                response(
+                                    StatusCode::OK,
+                                    json!({"data":{
+                                    "id":"gen-fixture-1","model":SECOND,"total_cost":0.014,"is_byok":false,"cancelled":true}}),
+                                )
+                            }
+                            "/api/v1/generation?id=gen-fixture-1"
+                                if matches!(mode, Outcome::RepeatedDrop) =>
+                            {
+                                response(
+                                    StatusCode::OK,
+                                    json!({"data":{
+                                "id":"gen-fixture-1","model":MODEL,"total_cost":0.001,"is_byok":false,"cancelled":true}}),
+                                )
+                            }
+                            "/api/v1/generation?id=gen-fixture-0" => {
+                                let n = reads.fetch_add(1, Ordering::SeqCst);
+                                if matches!(mode, Outcome::NoReceipt)
+                                    || (matches!(mode, Outcome::Delayed) && n < 3)
+                                    || (matches!(mode, Outcome::Interrupted) && n < 6)
+                                {
+                                    response(StatusCode::NOT_FOUND, json!({}))
+                                } else {
+                                    if matches!(mode, Outcome::Filtered) {
+                                        return Ok(response(
+                                            StatusCode::OK,
+                                            json!({"data":{"id":"gen-fixture-0","model":MODEL,
+                                            "total_cost":0.001,"is_byok":false,"finish_reason":"content_filter"}}),
+                                        ));
+                                    }
+                                    if matches!(mode, Outcome::CompleteWithoutInlineUsage) {
+                                        return Ok(response(
+                                            StatusCode::OK,
+                                            json!({"data":{
+                                            "id":"gen-fixture-0","model":MODEL,"total_cost":0.014,
+                                            "is_byok":false,"finish_reason":"stop"}}),
+                                        ));
+                                    }
+                                    let charge = if matches!(mode, Outcome::Overspent) {
+                                        0.03
+                                    } else {
+                                        0.014
+                                    };
+                                    response(
+                                        StatusCode::OK,
+                                        json!({"data":{
+                                    "id":"gen-fixture-0","model":(if matches!(mode,Outcome::ChargeMismatch) {"other/model"} else {MODEL}),"total_cost":charge,"is_byok":false,"cancelled":true}}),
+                                    )
+                                }
+                            }
                             "/api/v1/chat/completions" => {
                                 let step = count.fetch_add(1, Ordering::SeqCst);
                                 let held = wallet.read().unwrap().pending.unwrap();
@@ -280,17 +365,18 @@ impl Fixture {
                                         .unwrap());
                                 }
                                 let charge = 0.003;
-                                let answer = if matches!(mode, Outcome::Picker) && step == 1 {
+                                let switched = (matches!(mode, Outcome::Picker) && step == 1)
+                                    || (matches!(mode, Outcome::PickerInterrupted) && step > 0);
+                                let answer = if switched {
                                     "switched-result"
                                 } else {
                                     "fixture-result"
                                 };
-                                let (expected, price, hold, tag) =
-                                    if matches!(mode, Outcome::Picker) && step == 1 {
-                                        (SECOND, "0.200", "$0.028262400", "glm/zdr")
-                                    } else {
-                                        (MODEL, "0.100", "$0.015155200", "mistral/zdr")
-                                    };
+                                let (expected, price, hold, tag) = if switched {
+                                    (SECOND, "0.200", "$0.028262400", "glm/zdr")
+                                } else {
+                                    (MODEL, "0.100", "$0.015155200", "mistral/zdr")
+                                };
                                 assert_eq!(body["model"], expected);
                                 assert_eq!(held.maximum.precise(), hold);
                                 assert_eq!(body["provider"]["max_price"]["prompt"], price);
@@ -307,8 +393,35 @@ impl Fixture {
                                 assert_eq!(body["max_tokens"], 4096);
                                 let private = json!({"error":{"message":GRANT}});
                                 match mode {
+                                    Outcome::ChargedRateLimit => response(
+                                        StatusCode::TOO_MANY_REQUESTS,
+                                        json!({"id":"gen-fixture-0","usage":{"cost":0.014},
+                                            "error":{"code":429,"message":GRANT}}),
+                                    ),
+                                    Outcome::RateLimited | Outcome::NoRetry if step == 0 => {
+                                        let mut reply = response(
+                                            StatusCode::TOO_MANY_REQUESTS,
+                                            json!({"error":{"code":429,"message":GRANT}}),
+                                        );
+                                        reply
+                                            .headers_mut()
+                                            .insert(header::RETRY_AFTER, "1".parse().unwrap());
+                                        if matches!(mode, Outcome::NoRetry) {
+                                            reply
+                                                .headers_mut()
+                                                .insert("x-should-retry", "false".parse().unwrap());
+                                        }
+                                        reply
+                                    }
                                     Outcome::Declined if count.load(Ordering::SeqCst) == 1 => {
                                         response(StatusCode::PAYMENT_REQUIRED, private)
+                                    }
+                                    Outcome::RefusedHost if step == 0 => response(
+                                        StatusCode::SERVICE_UNAVAILABLE,
+                                        json!({"error":{"code":503}}),
+                                    ),
+                                    Outcome::GatewayFailure => {
+                                        response(StatusCode::SERVICE_UNAVAILABLE, private)
                                     }
                                     Outcome::Unavailable => {
                                         response(StatusCode::BAD_GATEWAY, private)
@@ -341,6 +454,94 @@ impl Fixture {
                                                 "cost_details":{"upstream_inference_cost":0.03}});
                                         }
                                         let mut wire = format!("data: {event}\n\n");
+                                        if matches!(mode, Outcome::RepeatedDrop)
+                                            || (matches!(mode, Outcome::PickerInterrupted)
+                                                && step == 1)
+                                            || (step == 0
+                                                && matches!(
+                                                    mode,
+                                                    Outcome::ToolInterrupted
+                                                        | Outcome::Delayed
+                                                        | Outcome::NoReceipt
+                                                        | Outcome::NoStreamRetry
+                                                        | Outcome::LostPrivacy
+                                                        | Outcome::Overspent
+                                                        | Outcome::HeaderOnly
+                                                        | Outcome::HeaderMismatch
+                                                        | Outcome::StreamFailure
+                                                        | Outcome::ForbiddenStream
+                                                        | Outcome::Filtered
+                                                        | Outcome::DeniedTool
+                                                        | Outcome::ChargeMismatch
+                                                        | Outcome::CompleteTool
+                                                        | Outcome::CancelledTool
+                                                ))
+                                        {
+                                            let mut partial = event.clone();
+                                            partial["choices"][0]["delta"] =
+                                                json!({"role":"assistant","reasoning":"working"});
+                                            let mut tool = event;
+                                            tool["choices"][0]["delta"] = json!({"tool_calls":[{"index":0,"type":"function","id":"never-run","function":{"name":"shell","arguments":"{"}}]});
+                                            let mut response = Response::builder()
+                                                .header(header::CONTENT_TYPE, "text/event-stream");
+                                            if matches!(mode, Outcome::DeniedTool) {
+                                                tool["choices"][0]["delta"]["tool_calls"][0]["function"]
+                                                    ["name"] = json!("not_allowed");
+                                            }
+                                            wire = format!("data: {partial}\n\ndata: {tool}\n\n");
+                                            if matches!(
+                                                mode,
+                                                Outcome::StreamFailure
+                                                    | Outcome::ForbiddenStream
+                                                    | Outcome::DeniedTool
+                                            ) {
+                                                let code =
+                                                    if matches!(mode, Outcome::ForbiddenStream) {
+                                                        403
+                                                    } else {
+                                                        502
+                                                    };
+                                                let error = json!({"id":generation,"model":model,"error":{"message":GRANT,"code":code},
+                                                    "choices":[{"index":0,"delta":{},"finish_reason":"error"}]});
+                                                wire.push_str(&format!("data: {error}\n\n"));
+                                            }
+                                            if matches!(
+                                                mode,
+                                                Outcome::CompleteTool | Outcome::CancelledTool
+                                            ) {
+                                                if matches!(mode, Outcome::CancelledTool) {
+                                                    receipt
+                                                        .as_object_mut()
+                                                        .unwrap()
+                                                        .remove("usage");
+                                                }
+                                                tool["choices"][0]["delta"]["tool_calls"][0]["function"]
+                                                    ["arguments"] = json!("{}");
+                                                receipt["choices"][0]["finish_reason"] =
+                                                    json!("tool_calls");
+                                                wire = format!(
+                                                    "data: {tool}\n\ndata: {receipt}\n\ndata: [DONE]\n\n"
+                                                );
+                                            }
+                                            if matches!(mode, Outcome::NoStreamRetry) {
+                                                response =
+                                                    response.header("x-should-retry", "false");
+                                            }
+                                            if matches!(mode, Outcome::HeaderOnly) {
+                                                response =
+                                                    response.header("x-generation-id", &generation);
+                                                wire.clear();
+                                            }
+                                            if matches!(mode, Outcome::HeaderMismatch) {
+                                                // The header has a valid receipt. The body contradicts it.
+                                                response =
+                                                    response.header("x-generation-id", &generation);
+                                                wire = wire.replace(&generation, "gen-unrelated");
+                                            }
+                                            return Ok(response
+                                                .body(Full::new(Bytes::from(wire)).boxed_unsync())
+                                                .unwrap());
+                                        }
                                         if matches!(mode, Outcome::DoneWithoutFinish) {
                                             wire.push_str("data: [DONE]\n\n");
                                         } else if matches!(mode, Outcome::CompleteWithoutDone) {
@@ -401,6 +602,7 @@ impl Fixture {
             host,
             calls,
             credits,
+            lookups,
             handle,
         }
     }
@@ -496,9 +698,11 @@ async fn session_with(target: Target, policy: SessionPolicy) -> (Arc<Session>, T
             target,
             client,
             policy,
-            last_paid: Mutex::new(None),
-            works: watch::Sender::new(false),
+            history: Default::default(),
+            home: None,
+            works: watch::Sender::new(Activity::Starting),
             asked: watch::Sender::default(),
+            stops: broadcast::Sender::new(8),
         }),
         listener,
     )
@@ -590,6 +794,7 @@ async fn authenticated_broker_charges_once_and_never_copies_a_prompt_or_credenti
     }
 }
 
+// [work.request] A repeated finish on the charge receipt is one answer.
 #[tokio::test]
 async fn broker_settles_openrouter_trailing_usage_chunk_with_repeated_choice() {
     let manual = SessionPolicy {
@@ -621,6 +826,7 @@ async fn broker_settles_openrouter_trailing_usage_chunk_with_repeated_choice() {
         let wallet = ledger(root.path());
         let fixture = Fixture::serve(wallet.clone(), mode).await;
         let (s, l) = session_with(Target::Cloud(fixture.cloud(wallet.clone())), policy).await;
+        let mut stops = s.stops.subscribe();
         let reply = request(&s, &l, SESSION, "").await;
         assert!(
             reply.contains("fixture-result") && reply.contains(MODEL) && reply.contains("[DONE]"),
@@ -634,7 +840,12 @@ async fn broker_settles_openrouter_trailing_usage_chunk_with_repeated_choice() {
         } else {
             assert!(!reply.contains("\"error\""), "{reply}");
         }
-        assert_eq!(*s.works.borrow(), expected_works);
+        assert_eq!(*s.works.borrow() == Activity::Working, expected_works);
+        assert_eq!(
+            stops.try_recv().is_ok(),
+            matches!(mode, Outcome::TrailingUsage)
+        );
+        assert!(stops.is_empty());
         let ledger = wallet.read().unwrap();
         assert_eq!(ledger.spent.precise(), "$0.003000000");
         assert!(ledger.pending.is_none());
@@ -663,7 +874,7 @@ async fn auto_continuation_forwards_length_and_honors_weekly_allowance() {
             && !first.contains("\"error\""),
         "{first}"
     );
-    assert!(*s.works.borrow());
+    assert_eq!(*s.works.borrow(), Activity::Working);
 
     let second = request_prompt(&s, &l, SESSION, "", "continue after length").await;
     assert!(
@@ -862,6 +1073,7 @@ async fn two_terminals_cannot_both_reserve_the_final_cents() {
     assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
 }
 
+// [work.request]
 #[tokio::test]
 async fn only_an_answer_that_calls_a_tool_leaves_the_model_at_work() {
     let manual = SessionPolicy {
@@ -881,9 +1093,13 @@ async fn only_an_answer_that_calls_a_tool_leaves_the_model_at_work() {
         let fixture = Fixture::serve(wallet.clone(), mode).await;
         let (s, l) = session_with(Target::Cloud(fixture.cloud(wallet)), policy).await;
         let mut seen = s.works.subscribe();
+        let mut stops = s.stops.subscribe();
         request(&s, &l, SESSION, "").await;
         assert!(seen.has_changed().unwrap());
-        assert_eq!(*seen.borrow_and_update(), works);
+        assert_eq!(*seen.borrow_and_update() == Activity::Working, works);
+        assert_eq!(stops.try_recv().is_ok(), matches!(mode, Outcome::Complete));
+        assert!(stops.is_empty());
+        assert_eq!(fixture.calls.load(Ordering::SeqCst), 1);
     }
 }
 
@@ -1000,26 +1216,14 @@ async fn conditional_debits_and_interrupted_stream_recovery() {
 }
 
 #[tokio::test]
-async fn interrupted_stream_auto_reconciles_on_next_prompt_without_wedging_session() {
+async fn a_fresh_prompt_supersedes_an_interrupted_step() {
     let root = tempfile::tempdir().unwrap();
     let wallet = ledger(root.path());
     let fixture = Fixture::serve(wallet.clone(), Outcome::InterruptedOnce).await;
     let (s, l) = session(Target::Cloud(fixture.cloud(wallet.clone()))).await;
-
     let dropped = request_prompt(&s, &l, SESSION, "", "first turn").await;
-    assert!(dropped.contains(PENDING), "{dropped}");
-    assert_eq!(
-        wallet
-            .read()
-            .unwrap()
-            .pending
-            .unwrap()
-            .generation
-            .as_deref(),
-        Some("gen-fixture-0")
-    );
-
-    // A new prompt settles gen-fixture-0 ($0.014) automatically and proceeds.
+    assert!(dropped.contains("\"code\":503"), "{dropped}");
+    assert!(wallet.snapshot().unwrap().pending.is_none());
     let recovered = request_prompt(&s, &l, SESSION, "", "continue after glitch").await;
     assert!(
         recovered.contains("fixture-result")
@@ -1031,6 +1235,399 @@ async fn interrupted_stream_auto_reconciles_on_next_prompt_without_wedging_sessi
     let final_state = wallet.read().unwrap();
     assert!(final_state.pending.is_none());
     assert_eq!(final_state.spent.precise(), "$0.017000000");
+    let late = request_prompt(&s, &l, SESSION, "", "first turn").await;
+    assert!(late.contains(DUPLICATE));
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 2);
+}
+
+// [prompt.models] [settings.on] Another approved model cannot claim the
+// retry or cancel it by submitting the same messages.
+#[tokio::test]
+async fn an_interrupted_step_keeps_its_request_model() {
+    let root = tempfile::tempdir().unwrap();
+    let wallet = ledger(root.path());
+    let fixture = Fixture::serve(wallet.clone(), Outcome::ToolInterrupted).await;
+    let (s, l) = session(Target::Cloud(fixture.cloud(wallet.clone()))).await;
+    let first = request_prompt(&s, &l, SESSION, "", "Next").await;
+    assert!(first.contains("\"code\":503") && first.contains(MODEL));
+    let settled = wallet.read().unwrap();
+    assert_eq!(settled.spent.precise(), "$0.014000000");
+    let other = "fixture/two";
+    let prompt = Prompt::parse(
+        json!({"model":other,"stream":true,"messages":[{"role":"user","content":"Next"}]}),
+        other,
+        s.target.review(),
+    )
+    .unwrap();
+    assert!(matches!(
+        Turn::begin(&s, &prompt, other).await,
+        Err(DUPLICATE)
+    ));
+    assert_eq!(wallet.read().unwrap(), settled);
+    assert!(matches!(*s.works.borrow(), Activity::Retrying { .. }));
+    let retried = request_prompt(&s, &l, SESSION, "", "Next").await;
+    assert!(retried.contains("[DONE]") && retried.contains(MODEL));
+    let paid = wallet.read().unwrap();
+    assert_eq!(paid.spent.precise(), "$0.017000000");
+    assert_eq!(paid.last.unwrap().model, MODEL);
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn a_superseded_retry_cannot_cancel_the_next_one() {
+    let root = tempfile::tempdir().unwrap();
+    let wallet = ledger(root.path());
+    let hold = wallet.exclusive().unwrap();
+    let fixture = Fixture::serve(wallet.clone(), Outcome::Complete).await;
+    let (s, l) = session(Target::Cloud(fixture.cloud(wallet))).await;
+    for prompt in ["first", "second"] {
+        assert!(
+            request_prompt(&s, &l, SESSION, "", prompt)
+                .await
+                .contains("\"code\":503")
+        );
+    }
+    assert!(
+        request_prompt(&s, &l, SESSION, "", "first")
+            .await
+            .contains(DUPLICATE)
+    );
+    assert!(matches!(*s.works.borrow(), Activity::Retrying { .. }));
+    drop(hold);
+    assert!(
+        request_prompt(&s, &l, SESSION, "", "second")
+            .await
+            .contains("fixture-result")
+    );
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_new_prompt_waits_for_cancelled_turn_cleanup() {
+    let root = tempfile::tempdir().unwrap();
+    let wallet = ledger(root.path());
+    let fixture = Fixture::serve(wallet.clone(), Outcome::Complete).await;
+    let (s, l) = session(Target::Cloud(fixture.cloud(wallet))).await;
+    let previous = s.history.lock().await;
+    let mut asked = s.asked.subscribe();
+    let (reply, ()) = tokio::join!(request(&s, &l, SESSION, ""), async {
+        asked.wait_for(Option::is_some).await.unwrap();
+        drop(previous);
+    });
+    assert!(reply.contains("fixture-result"), "{reply}");
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 1);
+}
+
+// OpenCode 2.6.4 retries the same messages on a temporary HTTP or SSE error.
+async fn with_client_retry(s: &Arc<Session>, l: &TcpListener) -> String {
+    let first = request(s, l, SESSION, "").await;
+    assert!(!first.contains("never-run"), "{first}");
+    if first.contains("\"code\":503") {
+        assert!(matches!(*s.works.borrow(), Activity::Retrying { .. }));
+        request(s, l, SESSION, "").await
+    } else {
+        first
+    }
+}
+
+// [settings.on] One OpenCode request can span a temporary failure. Only
+// the completed attempt delivers its tool calls.
+#[tokio::test]
+async fn recovers_without_another_prompt() {
+    for mode in [
+        Outcome::ToolInterrupted,
+        Outcome::Delayed,
+        Outcome::StreamFailure,
+        Outcome::RefusedHost,
+        Outcome::HeaderOnly,
+        Outcome::Preflight,
+        Outcome::RateLimited,
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let wallet = ledger(root.path());
+        let fixture = Fixture::serve(wallet.clone(), mode).await;
+        let (s, l) = session(Target::Cloud(fixture.cloud(wallet.clone()))).await;
+        let reply = if matches!(mode, Outcome::RateLimited) {
+            let first = request(&s, &l, SESSION, "").await;
+            assert!(
+                first.starts_with("HTTP/1.1 503")
+                    && first
+                        .to_ascii_lowercase()
+                        .contains("\r\nretry-after: 1\r\n")
+            );
+            request(&s, &l, SESSION, "").await
+        } else {
+            with_client_retry(&s, &l).await
+        };
+        assert!(
+            reply.contains("fixture-result")
+                && reply.contains("[DONE]")
+                && !reply.contains("\"error\""),
+            "{reply}"
+        );
+        assert!(!reply.contains("never-run"));
+        let state = wallet.snapshot().unwrap();
+        assert!(state.pending.is_none());
+        let recovered = !matches!(
+            mode,
+            Outcome::RateLimited | Outcome::Preflight | Outcome::RefusedHost
+        );
+        assert_eq!(
+            state.spent.precise(),
+            if recovered {
+                "$0.017000000"
+            } else {
+                "$0.003000000"
+            }
+        );
+        assert_eq!(
+            fixture.calls.load(Ordering::SeqCst),
+            if matches!(mode, Outcome::Preflight) {
+                1
+            } else {
+                2
+            }
+        );
+        if matches!(mode, Outcome::Delayed) {
+            assert_eq!(fixture.lookups.load(Ordering::SeqCst), 4);
+        }
+        assert!(request(&s, &l, SESSION, "").await.contains(DUPLICATE));
+    }
+}
+
+#[tokio::test]
+async fn recovery_respects_the_receipt_allowance_and_selected_host() {
+    for mode in [
+        Outcome::Overspent,
+        Outcome::NoReceipt,
+        Outcome::GatewayFailure,
+        Outcome::ChargedRateLimit,
+        Outcome::CancelledTool,
+        Outcome::HeaderMismatch,
+        Outcome::ChargeMismatch,
+        Outcome::ForbiddenStream,
+        Outcome::Filtered,
+        Outcome::DeniedTool,
+        Outcome::LostPrivacy,
+        Outcome::NoRetry,
+        Outcome::NoStreamRetry,
+        Outcome::ToolInterrupted,
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let wallet = ledger(root.path());
+        if matches!(mode, Outcome::ToolInterrupted) {
+            wallet
+                .update(|l| {
+                    l.limit = Usd::budget("0.02");
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let fixture = Fixture::serve(wallet.clone(), mode).await;
+        let (s, l) = session(Target::Cloud(fixture.cloud(wallet.clone()))).await;
+        let stops = s.stops.subscribe();
+        let reply = with_client_retry(&s, &l).await;
+        assert!(
+            reply.contains("\"error\"") && !reply.contains("never-run"),
+            "{reply}"
+        );
+        assert!(stops.is_empty());
+        assert_eq!(fixture.calls.load(Ordering::SeqCst), 1);
+        let state = wallet.snapshot().unwrap();
+        match mode {
+            Outcome::NoReceipt
+            | Outcome::ChargedRateLimit
+            | Outcome::ChargeMismatch
+            | Outcome::GatewayFailure => {
+                assert!(state.pending.is_some())
+            }
+            Outcome::ForbiddenStream | Outcome::Filtered | Outcome::DeniedTool => {
+                assert!(!reply.contains("\"code\":503"))
+            }
+            Outcome::HeaderMismatch => {
+                let account = super::super::Account {
+                    wallet: wallet.clone(),
+                    router: Router::Fixture(fixture.host),
+                };
+                let login = Login::new(ID, GRANT.as_bytes()).unwrap();
+                account.reconcile(&login).await.unwrap();
+                let next = request_prompt(&s, &l, SESSION, "", "another prompt").await;
+                assert!(next.contains(PENDING));
+                assert!(wallet.read().unwrap().pending.unwrap().generation.is_none());
+                assert_eq!(fixture.calls.load(Ordering::SeqCst), 1);
+            }
+            Outcome::CancelledTool => {
+                assert!(state.pending.is_none());
+                assert_eq!(state.spent.precise(), "$0.014000000");
+            }
+            Outcome::Overspent => assert!(state.paused),
+            Outcome::ToolInterrupted => assert!(reply.contains(EXHAUSTED)),
+            Outcome::LostPrivacy => assert!(reply.contains("model selection")),
+            Outcome::NoRetry | Outcome::NoStreamRetry => assert!(state.pending.is_none()),
+            _ => unreachable!(),
+        }
+    }
+}
+
+// [settings.now]
+#[tokio::test]
+async fn turning_continuation_off_stops_the_next_request_but_preserves_the_receipt() {
+    for off_before in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let wallet = ledger(root.path());
+        let fixture = Fixture::serve(wallet.clone(), Outcome::ToolInterrupted).await;
+        let (mut s, l) = session(Target::Cloud(fixture.cloud(wallet.clone()))).await;
+        let session = Arc::get_mut(&mut s).unwrap();
+        session.home = Some(root.path().into());
+        session.policy.automation.continue_turns = !off_before;
+        let reply = request(&s, &l, SESSION, "").await;
+        assert_eq!(reply.contains("\"code\":503"), !off_before);
+        assert!(!reply.contains("never-run"));
+        let config = root.path().join(vapor_proto::settings::Saved::FILE);
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::write(config, r#"{"continue-turns":false}"#).unwrap();
+        let second = request(&s, &l, SESSION, "").await;
+        assert!(second.contains("\"code\":400"), "{second}");
+        assert!(matches!(*s.works.borrow(), Activity::Failed(_)));
+        assert_eq!(fixture.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(wallet.snapshot().unwrap().spent.precise(), "$0.014000000");
+    }
+}
+
+// [settings.on] A stalled provider and a person pressing Stop can
+// leave the same partial tool call. Only the first should prompt a retry.
+#[tokio::test]
+async fn a_stalled_tool_needs_a_receipt_and_a_connected_client_to_retry() {
+    for (cancel, mode) in [
+        (true, Outcome::NoReceipt),
+        (true, Outcome::Complete),
+        (false, Outcome::Complete),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let wallet = ledger(root.path());
+        let fixture = Fixture::serve(wallet.clone(), mode).await;
+        let cloud = fixture.cloud(wallet.clone());
+        let debit = cloud.reserve(MODEL).await.unwrap();
+        let (s, _) = session(Target::Cloud(cloud)).await;
+        let (socket, mut peer) = tokio::io::duplex(4096);
+        let mut sender = crate::http1::sender(Box::new(socket)).await.unwrap();
+        let send = sender.send_request(Request::new(
+            Full::new(Bytes::new())
+                .map_err(|never| match never {})
+                .boxed_unsync(),
+        ));
+        let chunk = |delta: Value| {
+            let event = json!({"id":"gen-fixture-0","model":MODEL,
+                "choices":[{"index":0,"delta":delta,"finish_reason":null}]});
+            format!("data: {event}\n\n")
+        };
+        let text = chunk(json!({"role":"assistant","content":"part"}));
+        let tool =
+            chunk(json!({"tool_calls":[{"index":0,"function":{"name":"shell","arguments":"{"}}]}));
+        let wire = format!("HTTP/1.1 200 OK\r\nContent-Length: 4096\r\n\r\n{text}{tool}");
+        let (response, ()) = tokio::join!(send, async {
+            let mut headers = [0; 1024];
+            assert!(peer.read(&mut headers).await.unwrap() > 0);
+            peer.write_all(wire.as_bytes()).await.unwrap();
+        });
+        let upstream = Upstream {
+            interruption: Failure::interrupted(true, response.as_ref().unwrap().headers()),
+            body: response.unwrap().into_body(),
+            decoder: Stream::default(),
+            debit: Some(debit),
+        };
+        let (tx, mut rx) = mpsc::channel(8);
+        let relay = relay(upstream, &tx, &s);
+        tokio::pin!(relay);
+        tokio::select! {
+            _=&mut relay=>panic!("finished a partial stream"),
+            text=rx.recv()=>assert!(String::from_utf8_lossy(&text.unwrap()).contains("part")),
+        }
+        assert!(
+            wallet
+                .snapshot()
+                .unwrap()
+                .pending
+                .unwrap()
+                .generation
+                .is_some()
+        );
+        assert!(rx.is_empty());
+        if cancel {
+            drop(rx);
+        } else {
+            tokio::time::pause();
+            tokio::time::advance(STREAM_IDLE_TIMEOUT).await;
+            tokio::time::resume();
+        }
+        let result = timeout(Duration::from_secs(10), relay).await.unwrap();
+        if matches!(mode, Outcome::NoReceipt) {
+            assert_eq!(result.unwrap_err().reason, PENDING);
+            assert!(wallet.snapshot().unwrap().pending.is_some());
+            continue;
+        }
+        if cancel {
+            assert!(matches!(result, Ok((Activity::Idle, None))));
+        } else {
+            assert_eq!(result.unwrap_err().reason, recovery::INTERRUPTED);
+        }
+        let state = wallet.snapshot().unwrap();
+        assert_eq!(state.spent.precise(), "$0.014000000");
+        assert!(state.pending.is_none());
+        assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test]
+async fn a_tool_is_delivered_only_once_after_settlement() {
+    let root = tempfile::tempdir().unwrap();
+    let wallet = ledger(root.path());
+    let fixture = Fixture::serve(wallet.clone(), Outcome::CompleteTool).await;
+    let (s, l) = session(Target::Cloud(fixture.cloud(wallet.clone()))).await;
+    let reply = request(&s, &l, SESSION, "").await;
+    assert_eq!(reply.matches("never-run").count(), 1);
+    assert!(!reply.contains("\"error\""));
+    assert!(wallet.snapshot().unwrap().pending.is_none());
+    assert_eq!(*s.works.borrow(), Activity::Working);
+    assert!(request(&s, &l, SESSION, "").await.contains(DUPLICATE));
+}
+
+#[tokio::test]
+async fn a_second_interruption_cannot_bill_a_third_generation() {
+    let root = tempfile::tempdir().unwrap();
+    let wallet = ledger(root.path());
+    let fixture = Fixture::serve(wallet.clone(), Outcome::RepeatedDrop).await;
+    let (s, l) = session(Target::Cloud(fixture.cloud(wallet.clone()))).await;
+    let reply = with_client_retry(&s, &l).await;
+    assert!(
+        reply.contains("\"code\":400") && !reply.contains("never-run"),
+        "{reply}"
+    );
+    assert!(request(&s, &l, SESSION, "").await.contains(DUPLICATE));
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(wallet.snapshot().unwrap().spent.precise(), "$0.015000000");
+}
+
+#[tokio::test]
+async fn wallet_contention_allows_two_retries_without_issuing_a_paid_request() {
+    let root = tempfile::tempdir().unwrap();
+    let wallet = ledger(root.path());
+    let lock = wallet.exclusive().unwrap();
+    let fixture = Fixture::serve(wallet.clone(), Outcome::Complete).await;
+    let (s, l) = session(Target::Cloud(fixture.cloud(wallet.clone()))).await;
+    for code in [503, 503, 400] {
+        let reply = request(&s, &l, SESSION, "").await;
+        assert!(reply.starts_with(&format!("HTTP/1.1 {code}")), "{reply}");
+    }
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
+    assert!(matches!(*s.works.borrow(), Activity::Failed(wallet::BUSY)));
+    drop(lock);
+    assert!(
+        request(&s, &l, SESSION, "")
+            .await
+            .contains("fixture-result")
+    );
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
@@ -1364,6 +1961,11 @@ async fn openrouter_reviews_the_exact_offer_without_spending() {
         vapor_proto::session_approval::PermissionMode::Auto
     );
     assert!(quote.strict_zdr && quote.review.continue_turns);
+    let mut without_retries = policy;
+    without_retries.automation.continue_turns = false;
+    let manual = offers.quote(&selection, &before, without_retries).unwrap();
+    assert!(!manual.review.continue_turns);
+    assert_ne!(manual.review.terms, quote.review.terms);
     assert_eq!(quote.steps, 24);
     assert_eq!(quote.input_per_million, "$0.1");
     assert_eq!(quote.output_per_million, "$0.5");
@@ -1720,7 +2322,9 @@ async fn standalone_openrouter() {
         }
         return;
     }
-    let fixture = Fixture::serve(wallet.clone(), Outcome::Complete).await;
+    // One prompt, a broken tool call, then OpenCode's own retry. Neither the
+    // driver nor Vapor sends a second prompt.
+    let fixture = Fixture::serve(wallet.clone(), Outcome::ToolInterrupted).await;
     let account = super::super::Account {
         wallet: wallet.clone(),
         router: Router::Fixture(fixture.host),
@@ -1817,10 +2421,10 @@ async fn standalone_openrouter() {
     .unwrap()
     .unwrap();
     assert_eq!(attempts, 2);
-    assert_eq!(fixture.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 2);
     let final_state = wallet.read().unwrap();
     assert!(final_state.pending.is_none());
-    assert_eq!(final_state.spent.precise(), "$0.003000000");
+    assert_eq!(final_state.spent.precise(), "$0.017000000");
 
     // [prompt.choice] [prompt.start] Home reviewed the price and folder.
     // The driver supplies no input to the second pane before its first reply.
@@ -1871,7 +2475,7 @@ async fn standalone_openrouter() {
         json!([{"id": MODEL}])
     );
     assert_eq!(super::super::finish(Some(running)).await.unwrap(), 0);
-    assert_eq!(fixture.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 3);
 }
 
 #[tokio::test]
@@ -2039,6 +2643,7 @@ async fn opencode_picker_switches_within_the_reviewed_models() {
         assert_eq!(models[m["id"].as_str().unwrap()]["limit"]["output"], 4096);
     }
     let (s, l) = session(target).await;
+    let mut stops = s.stops.subscribe();
     let send = |model, text| request_model(&s, &l, SESSION, "", text, model);
     assert!(!send("other/model", "Unlisted").await.contains("[DONE]"));
     assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
@@ -2048,6 +2653,115 @@ async fn opencode_picker_switches_within_the_reviewed_models() {
         assert_eq!(wallet.read().unwrap().last.unwrap().model, model);
         assert_eq!(*s.selected.borrow(), model);
     }
+    // [work.request] The history reader can wake after the person switched back.
+    for expected in [MODEL, SECOND, MODEL] {
+        let (_, model) = stops.try_recv().unwrap();
+        assert_eq!(model, expected);
+    }
+    assert!(stops.is_empty());
     assert_eq!(fixture.calls.load(Ordering::SeqCst), 3);
     assert!(wallet.read().unwrap().pending.is_none());
+}
+
+// [settings.on] [prompt.models] The retry belongs to the selected model. The
+// original launch choice cannot take it by sending the same conversation.
+#[tokio::test]
+async fn a_picker_retry_stays_on_the_approved_request_model() {
+    fn assert_receipt(wire: &str, ledger: &Ledger, id: &str, charge: &str) {
+        let receipt = ledger.last.as_ref().unwrap();
+        assert_eq!(receipt.model, SECOND);
+        assert_eq!(receipt.generation.as_deref(), Some(id));
+        assert_eq!(receipt.charge.precise(), charge);
+        let mut saw_completion = false;
+        for data in wire.lines().filter_map(|line| line.strip_prefix("data: ")) {
+            if data == "[DONE]" {
+                continue;
+            }
+            let event: Value = serde_json::from_str(data).unwrap();
+            if event.get("error").is_none() {
+                assert_eq!(event["model"], SECOND);
+                assert_eq!(event["id"], id);
+                saw_completion = true;
+            }
+        }
+        assert!(saw_completion);
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let wallet = ledger(root.path());
+    let fixture = Fixture::serve(wallet.clone(), Outcome::PickerInterrupted).await;
+    let mut cloud = fixture.cloud(wallet.clone());
+    cloud.catalog = cloud.router.catalog(&cloud.login, true).await.unwrap();
+    cloud.switches.push(SECOND.to_owned());
+    let (s, l) = session(Target::Cloud(cloud)).await;
+    let send = |model, text| request_model(&s, &l, SESSION, "", text, model);
+    assert!(send(MODEL, "First").await.contains("[DONE]"));
+    let mut stops = s.stops.subscribe();
+    let broken = send(SECOND, "Next").await;
+    assert!(
+        broken.contains("\"code\":503") && broken.contains(SECOND),
+        "{broken}"
+    );
+    assert!(!broken.contains("never-run"));
+    let before = wallet.read().unwrap();
+    assert_eq!(before.spent.precise(), "$0.017000000");
+    assert_receipt(&broken, &before, "gen-fixture-1", "$0.014000000");
+    assert!(before.pending.is_none());
+    assert!(send(MODEL, "Next").await.contains(DUPLICATE));
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(wallet.read().unwrap(), before);
+    assert!(matches!(*s.works.borrow(), Activity::Retrying { .. }));
+    assert!(stops.is_empty());
+    let reply = send(SECOND, "Next").await;
+    assert!(
+        reply.contains("[DONE]") && reply.contains(SECOND),
+        "{reply}"
+    );
+    assert!(!reply.contains(MODEL));
+    assert_eq!(*s.selected.borrow(), SECOND);
+    assert_eq!(stops.try_recv().unwrap().1, SECOND);
+    assert!(stops.is_empty());
+    let final_state = wallet.read().unwrap();
+    assert_receipt(&reply, &final_state, "gen-fixture-2", "$0.003000000");
+    assert!(final_state.pending.is_none());
+    assert_eq!(final_state.spent.precise(), "$0.020000000");
+    assert!(send(MODEL, "Next").await.contains(DUPLICATE));
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 3);
+}
+
+// [prompt.models] A request on the launch model cannot change which model
+// must appear on the receipt for an earlier hold.
+#[tokio::test]
+async fn a_pending_hold_keeps_its_model_when_the_next_request_switches() {
+    for (generation, matches_hold) in [("gen-fixture-0", false), ("gen-fixture-1", true)] {
+        let root = tempfile::tempdir().unwrap();
+        let wallet = ledger(root.path());
+        let fixture = Fixture::serve(wallet.clone(), Outcome::PickerInterrupted).await;
+        let mut cloud = fixture.cloud(wallet.clone());
+        cloud.catalog = cloud.router.catalog(&cloud.login, true).await.unwrap();
+        cloud.switches.push(SECOND.to_owned());
+        let old = cloud.reserve(SECOND).await.unwrap();
+        old.generation(generation).unwrap();
+        drop(old);
+        let before = wallet.read().unwrap();
+        let hold = before.pending.as_ref().unwrap();
+        assert_eq!(hold.model, SECOND);
+        assert_eq!(
+            hold.canonical.as_deref(),
+            Some("z-ai/glm-5.3-flash-20260826")
+        );
+        let next = cloud.reserve(MODEL).await;
+        if matches_hold {
+            let debit = next.unwrap();
+            let after = wallet.read().unwrap();
+            assert_eq!(after.last.unwrap().model, SECOND);
+            assert_eq!(after.spent.precise(), "$0.014000000");
+            assert_eq!(after.pending.unwrap().model, MODEL);
+            debit.wallet.update(|l| l.reject(debit.number)).unwrap();
+        } else {
+            assert_eq!(next.err(), Some(PENDING));
+            assert_eq!(wallet.read().unwrap(), before);
+        }
+        assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
+    }
 }

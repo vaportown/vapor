@@ -5,7 +5,7 @@
 //! The TUI and this reader connect to that one server. No server discovery,
 //! listening address override, shared password, plugin, or saved permission.
 
-use super::{START, Target, login, peer};
+use super::{Activity, START, Target, login, peer};
 use crate::VaporClient;
 use base64::{
     Engine as _,
@@ -24,10 +24,31 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, BufReader},
     net::TcpStream,
     process::Child,
-    sync::watch,
+    sync::{broadcast, watch},
     time::{sleep, timeout},
 };
 use vapor_notify::question::{DECLINE_TOOL, Field, OpenCode, PERMIT_TOOL};
+
+// Include the user, at most 24 model steps, the idle marker, and room for
+// another prompt to arrive while OpenCode commits the final message.
+const MESSAGES: &str = "message?order=desc&limit=32";
+
+const DEFAULT_RESPONSE_LIMIT: usize = 128 * 1024;
+
+fn session_request(conversation: &str, route: &str) -> (String, usize) {
+    if route.is_empty() {
+        return (
+            format!("/api/session/{conversation}"),
+            DEFAULT_RESPONSE_LIMIT,
+        );
+    }
+    let limit = if route == MESSAGES {
+        2 * 1024 * 1024
+    } else {
+        DEFAULT_RESPONSE_LIMIT
+    };
+    (format!("/api/session/{conversation}/{route}"), limit)
+}
 
 pub(super) struct Server {
     process: Child,
@@ -145,7 +166,7 @@ impl Server {
         eprintln!("Starting OpenCode with {provider}/{model}…");
         tokio::select! {
             _ = self.process.wait() => return Err(START),
-            ready = wait_for_model(provider, model, || self.endpoint.exchange("/api/model/default", None)) => ready?,
+            ready = wait_for_model(provider, model, || self.endpoint.exchange("/api/model/default", None, DEFAULT_RESPONSE_LIMIT)) => ready?,
         }
         tui.arg("--server")
             .arg(format!("http://{}", self.endpoint.address))
@@ -205,16 +226,12 @@ impl Endpoint {
     }
 
     async fn request(&self, path: &str, body: Option<Value>) -> Option<Value> {
-        let path = if path.is_empty() {
-            format!("/api/session/{}", self.conversation)
-        } else {
-            format!("/api/session/{}/{path}", self.conversation)
-        };
-        timeout(Duration::from_secs(2), self.exchange(&path, body))
+        let (path, limit) = session_request(&self.conversation, path);
+        timeout(Duration::from_secs(2), self.exchange(&path, body, limit))
             .await
             .ok()?
     }
-    async fn exchange(&self, path: &str, body: Option<Value>) -> Option<Value> {
+    async fn exchange(&self, path: &str, body: Option<Value>, limit: usize) -> Option<Value> {
         let socket = TcpStream::connect(self.address).await.ok()?;
         let local = socket.local_addr().ok()?;
         let pid = self.pid;
@@ -265,7 +282,7 @@ impl Endpoint {
             if res.status() != 200 {
                 return None;
             }
-            let bytes = Limited::new(res.into_body(), 128 * 1024)
+            let bytes = Limited::new(res.into_body(), limit)
                 .collect()
                 .await
                 .ok()?
@@ -275,6 +292,39 @@ impl Endpoint {
         };
         tokio::pin!(response);
         tokio::select! {reply=&mut response=>reply,end=conn=>{end.ok()?;response.await}}
+    }
+
+    // [work.request] The broker can settle a charge even if the person
+    // interrupted the turn. Wait for OpenCode to confirm its own outcome.
+    // This reads only the private server and never starts another model step.
+    pub(super) async fn followups(
+        &self,
+        mut stops: broadcast::Receiver<(u64, String)>,
+        provider: &str,
+        on_answer: impl Fn(vapor_proto::work::Answer),
+    ) {
+        loop {
+            let (started_ms, model) = match stops.recv().await {
+                Ok(stop) => stop,
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => return,
+            };
+            for pause in [40, 160, 600] {
+                sleep(Duration::from_millis(pause)).await;
+                let Some(messages) = self.request(MESSAGES, None).await else {
+                    continue;
+                };
+                let Some((request, response)) =
+                    super::answers::settled(&messages, started_ms, &model, provider)
+                else {
+                    continue;
+                };
+                if let Some(answer) = vapor_core::obligations::extract(request, &response) {
+                    on_answer(answer);
+                }
+                break;
+            }
+        }
     }
 }
 
@@ -439,11 +489,12 @@ enum Delivery {
     Returned,
 }
 
-fn poll_delay(active: bool, empty: usize) -> Option<Duration> {
+fn poll_delay(active: Activity, empty: usize) -> Option<Duration> {
     match (active, empty) {
+        (Activity::Starting | Activity::Retrying { .. } | Activity::Failed(_), _) => None,
         (_, 0..=3) => Some(Duration::from_millis(650)),
-        (true, _) => Some(Duration::from_secs(5)),
-        (false, _) => None,
+        (Activity::Working, _) => Some(Duration::from_secs(5)),
+        (Activity::Idle, _) => None,
     }
 }
 
@@ -500,13 +551,13 @@ impl Endpoint {
         delivery
     }
 
-    // A second true can be the start of a tool call. Short polling covers
+    // A second Working can be the start of a tool call. Short polling covers
     // the common case. A slow tool can keep a question pending for longer.
     pub(super) async fn watch(
         &self,
         client: VaporClient,
         session: String,
-        mut works: watch::Receiver<bool>,
+        mut works: watch::Receiver<Activity>,
     ) {
         let mut seen = std::collections::HashSet::new();
         let mut empty = 4;
@@ -565,6 +616,36 @@ impl Endpoint {
 mod tests {
     use super::*;
 
+    // [work.request]
+    #[test]
+    fn only_message_history_can_exceed_the_form_limit() {
+        let session = "ses_aaaaaaaaaaaaaaaaaaaaaaaaaa";
+        assert_eq!(
+            session_request(session, ""),
+            (format!("/api/session/{session}"), 128 * 1024)
+        );
+        assert_eq!(
+            session_request(session, "model"),
+            (format!("/api/session/{session}/model"), 128 * 1024)
+        );
+        let (path, limit) = session_request(session, MESSAGES);
+        assert_eq!(path, format!("/api/session/{session}/{MESSAGES}"));
+        let page = format!(r#"{{"data":[{{"text":"{}"}}]}}"#, "x".repeat(128 * 1024));
+        assert!(page.len() <= limit);
+        assert_eq!(limit, 2 * 1024 * 1024);
+        for route in [
+            "form",
+            "permission",
+            "form/reply",
+            "message",
+            "message?limit=32",
+        ] {
+            let (_, limit) = session_request(session, route);
+            assert_eq!(limit, 128 * 1024);
+            assert!(page.len() > limit);
+        }
+    }
+
     // [prompt.choice]
     #[tokio::test(start_paused = true)]
     async fn the_first_prompt_waits_for_the_selected_provider_and_model() {
@@ -595,9 +676,28 @@ mod tests {
 
     #[test]
     fn late_questions_and_unsent_forms_are_polled_while_the_tool_is_running() {
-        assert_eq!(poll_delay(false, 4), None);
-        assert_eq!(poll_delay(true, 4), Some(Duration::from_secs(5)));
-        assert_eq!(poll_delay(true, 0), Some(Duration::from_millis(650)));
+        for state in [
+            Activity::Starting,
+            Activity::Idle,
+            Activity::Failed("Stopped"),
+        ] {
+            assert_eq!(poll_delay(state, 4), None);
+        }
+        assert_eq!(poll_delay(Activity::Failed("Stopped"), 0), None);
+        let retrying = Activity::Retrying {
+            reason: "Try again",
+            until: tokio::time::Instant::now() + Duration::from_secs(2),
+        };
+        assert_eq!(poll_delay(retrying, 0), None);
+        assert_eq!(poll_delay(retrying, 4), None);
+        assert_eq!(
+            poll_delay(Activity::Working, 4),
+            Some(Duration::from_secs(5))
+        );
+        assert_eq!(
+            poll_delay(Activity::Working, 0),
+            Some(Duration::from_millis(650))
+        );
     }
 
     #[test]

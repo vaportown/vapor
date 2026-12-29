@@ -17,13 +17,17 @@ pub(crate) use questions::report as report_question;
 mod steps;
 
 pub(crate) use held::Place;
-pub(crate) use menus::{MAX_BODY as MENU_BODY, report};
+pub(crate) use menus::{MAX_BODY as MENU_BODY, report, wrapper as verified_wrapper};
 
 use super::{No, Reply, actions, sessions, touch};
 use crate::notifications_v2::{self as records, now};
 use crate::state::DaemonState;
 use menus::{Delivery, Shown};
 use serde_json::json;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use vapor_core::approval::needs_care;
 use vapor_events::Timestamp;
 use vapor_notify::machine::MAX_SNOOZE_MS;
@@ -46,6 +50,21 @@ const CHANGED: &str = "It changed. Open the session.";
 const CLOSED: &str = "The session is closed.";
 const UNSURE: &str = "Vapor couldn't tell whether your answer arrived. Open the session.";
 
+/// [queue.unsure] The blocking job can register a poll after the HTTP
+/// call was cancelled. Only the handler that owns its cleanup can open it.
+#[derive(Clone, Debug, Default)]
+struct PollReady(Arc<AtomicBool>);
+
+impl PollReady {
+    fn open(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    fn is_open(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
 /// The live menus, why Vapor left requests to the person, and the last list this daemon could
 /// show. The list is only for display. None of them survives a daemon restart.
 #[derive(Default)]
@@ -54,7 +73,7 @@ pub(crate) struct Menus {
     questions: questions::Questions,
     native: native::Calls,
     pub(crate) held: held::Held,
-    last: vapor_store::locks::Mutex<Vec<Need>>,
+    last: vapor_store::locks::Mutex<Vec<NotificationRow>>,
 }
 
 impl std::fmt::Debug for Menus {
@@ -65,6 +84,18 @@ impl std::fmt::Debug for Menus {
 }
 
 impl Menus {
+    // [queue.changed] A form can arrive before its first status. Once a
+    // prompt changes, only a fresh report can supply the next controls.
+    pub(crate) fn status(&self, task: &TaskRecord, replaced: bool) {
+        let kind = task.attention.as_ref().map(|a| a.kind);
+        if replaced || kind != Some(vapor_proto::AttentionKind::Question) {
+            self.questions.retire(&task.id);
+        }
+        if replaced || kind != Some(vapor_proto::AttentionKind::Permission) {
+            self.live.retire(&task.id);
+        }
+    }
+
     pub(crate) fn forget(&self, session: &str) {
         self.live.forget(session);
         self.questions.forget(session);
@@ -86,21 +117,20 @@ impl std::ops::Deref for Menus {
 pub(crate) fn read(state: &DaemonState) -> Vec<Need> {
     crate::settings::report(state);
     // Order reads across feeds. An older read must not replace a newer one.
-    // Sending an empty list on failure would close every open question.
-    let mut last = state
+    // [queue.changed] Keep the stored requests across read errors. The
+    // current clients supply their forms and choices on every read.
+    let mut rows = state
         .notifications()
         .menus
         .last
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let Ok(db) = state.vapor_store() else {
+    let db = state.vapor_store().ok();
+    if let Some(open) = db.as_ref().and_then(|db| db.needs_you().ok()) {
+        *rows = open;
+    } else {
         state.notifications().retry_read();
-        return last.clone();
-    };
-    let Ok(mut rows) = db.needs_you() else {
-        state.notifications().retry_read();
-        return last.clone();
-    };
+    }
     // A sign-in request can outlive a change to the machine policy. Keep
     // the question in the store, along with questions about active sessions.
     let login_item = |row: &NotificationRow| {
@@ -135,17 +165,52 @@ pub(crate) fn read(state: &DaemonState) -> Vec<Need> {
         )
     };
     let mut needs: Vec<_> = rows
-        .into_iter()
+        .iter()
         .filter_map(|row| {
             let login = row.content.refs.harness.as_deref().map(name);
-            need(state, &db, &row, login)
+            need(state, db.as_ref(), row, login)
         })
         .collect();
-    state.notifications().menus.native.append(&mut needs);
-    if *last != needs {
-        last.clone_from(&needs);
-    }
+    state.notifications().menus.native.append(state, &mut needs);
     needs
+}
+
+/// [queue.first] Two missions can both have a w1. Use the titles from
+/// this frame for native prompts and stored requests alike.
+pub(super) fn with_missions(needs: &mut Vec<Need>, missions: &[wire::Mission]) {
+    if !needs.iter().any(|n| n.mission.is_some()) {
+        return;
+    }
+    let by_id: std::collections::HashMap<_, _> = missions.iter().map(|m| (&m.id, m)).collect();
+    needs.retain_mut(|need| {
+        let Some(mission) = need.mission.as_ref().and_then(|id| by_id.get(id)) else {
+            return need.kind != NeedKind::MissionResult;
+        };
+        // [queue.changed] An edit can commit between these two reads.
+        if need.kind == NeedKind::MissionResult {
+            return if need.failed {
+                mission.failed
+            } else {
+                mission.state == wire::MissionState::Done && mission.next_check.is_none()
+            };
+        }
+        let title = &mission.title;
+        if let Some(session) = &need.session
+            && *title != need.from
+        {
+            need.from = match vapor_proto::missions::short_name(&mission.id, session) {
+                Some(name) => {
+                    let task = need
+                        .from
+                        .strip_prefix(&format!("{name}: "))
+                        .unwrap_or(&need.from);
+                    format!("{name} · {title} · {task}")
+                }
+                None => format!("{title} · {}", need.from),
+            };
+        }
+        true
+    });
 }
 
 /// An error stops one too. Work to look at can wait.
@@ -159,30 +224,54 @@ fn session_ended(refs: &Refs, task: Option<&TaskRecord>) -> bool {
     refs.session.is_some() && task.is_none_or(|task| actions::ended(task).is_some())
 }
 
-fn closed(state: &DaemonState, refs: &Refs) -> bool {
-    let task = refs.session.as_deref().and_then(|id| state.get_task(id));
-    refs.mission.is_none() && session_ended(refs, task.as_ref())
+fn source(state: &DaemonState, refs: &Refs) -> Option<TaskRecord> {
+    refs.session.as_deref().and_then(|id| state.get_task(id))
+}
+
+// [queue.changed] Only the session's status record follows its current prompt.
+// Separately keyed requests can share a session and outlive the prompt.
+fn current_session(state: &DaemonState, row: &NotificationRow) -> Result<Option<TaskRecord>, No> {
+    let content = &row.content;
+    let task = source(state, &content.refs);
+    if row.has_question_deadline() {
+        return Ok(task);
+    }
+    let pause = terminal_pause(row).is_some();
+    if (pause || content.refs.mission.is_none()) && session_ended(&content.refs, task.as_ref()) {
+        return Err(No::new(Refusal::Gone, CLOSED));
+    }
+    if pause
+        && task
+            .as_ref()
+            .is_none_or(|task| !records::current_prompt(task, content))
+    {
+        return Err(changed());
+    }
+    Ok(task)
 }
 
 /// Mission questions and questions with a deadline can outlive their session.
 fn need(
     state: &DaemonState,
-    db: &VaporStore,
+    db: Option<&VaporStore>,
     row: &NotificationRow,
     login: Option<String>,
 ) -> Option<Need> {
-    let content = &row.content;
-    let refs = &content.refs;
-    let task = refs.session.as_deref().and_then(|id| state.get_task(id));
-    let ended = session_ended(refs, task.as_ref());
-    if ended && refs.mission.is_none() && !row.has_question_deadline() {
+    if state.notifications().awaiting_recovery(row) {
         return None;
     }
+    let content = &row.content;
+    let refs = &content.refs;
+    let task = current_session(state, row).ok()?;
     let member = task.as_ref().and_then(mission_of).map(|(id, _)| id.into());
     let mission = refs.mission.clone().or(member);
     let mut need = Need {
         id: row.id.clone(),
-        kind: kind(content.need),
+        kind: if row.result_mission().is_some() {
+            NeedKind::MissionResult
+        } else {
+            kind(content.need)
+        },
         from: from(state, db, login, task.as_ref(), mission.as_deref()),
         client: task.as_ref().map(sessions::client),
         session: refs.session.clone(),
@@ -203,14 +292,21 @@ fn need(
             .map(|at| at.millis() / 1000),
         seen: row.life.updated.millis().to_string(),
     };
-    if ended && row.has_question_deadline() {
+    if row.has_question_deadline() && session_ended(refs, task.as_ref()) {
         need.text.insert_str(0, "The session ended. ");
     }
     steps::offer(state, row, task.as_ref(), &mut need);
     if row.key == "rex/ended-sessions" {
         describe_interruptions(state, &mut need.text);
     }
+    // [queue.unsure] A dialog can be a menu, a question, or another prompt.
+    let hint = wire::client_prompt_hint(&need.text)
+        .or_else(|| content.body.is_none().then_some(vapor_proto::CLIENT_DIALOG));
     if let Some(session) = question(row) {
+        need.kind = NeedKind::CheckSession;
+        if let Some(hint) = hint {
+            need.text = hint.into();
+        }
         state.notifications().menus.questions.show(
             session,
             task.as_ref().and_then(|t| t.pid),
@@ -221,6 +317,7 @@ fn need(
         let menus = &state.notifications().menus;
         match menus.shown(session, task.as_ref().and_then(|task| task.pid)) {
             Shown::Menu { menu, seen } => {
+                need.kind = NeedKind::Permission;
                 let answers = [ALLOW, REJECT].into_iter().filter_map(known).collect();
                 need.reply = wire::Reply::One { answers };
                 let place = held::Place {
@@ -236,7 +333,20 @@ fn need(
                 (need.text, need.detail, need.seen) = (menu.text, menu.detail, seen);
             }
             Shown::Pressed => return None,
-            Shown::Nothing => {}
+            Shown::Nothing if hint.is_none() => {}
+            unread @ (Shown::Suspended(_) | Shown::Nothing) => {
+                if let Shown::Suspended(seen) = unread {
+                    need.seen = seen;
+                }
+                need.kind = NeedKind::CheckSession;
+                // [queue.unsure] A model picker and an approval menu can
+                // carry the same status. Only the live menu identifies an approval.
+                need.text = match hint {
+                    Some(vapor_proto::CLIENT_CHOICES) => vapor_proto::CLIENT_CHOICES,
+                    _ => vapor_proto::CLIENT_DIALOG,
+                }
+                .into();
+            }
         }
     }
     Some(need)
@@ -275,18 +385,22 @@ fn describe_interruptions(state: &DaemonState, text: &mut String) {
     }
 }
 
+fn terminal_pause(row: &NotificationRow) -> Option<&str> {
+    let content = &row.content;
+    let session = content.refs.session.as_deref()?;
+    (content.origin.how == How::Detected
+        && content.origin.signal == "terminal"
+        && row.key == pause_key(session, content.need))
+    .then_some(session)
+}
+
 /// The session whose client asks for permission in its own pane.
 fn prompt(row: &NotificationRow) -> Option<&str> {
-    let session = row.content.refs.session.as_deref()?;
-    (row.key == pause_key(session, Asks::Permission)).then_some(session)
+    terminal_pause(row).filter(|_| row.content.need == Asks::Permission)
 }
 
 fn question(row: &NotificationRow) -> Option<&str> {
-    let session = row.content.refs.session.as_deref()?;
-    (row.content.need == Asks::Question
-        && row.content.origin.how == How::Detected
-        && row.key == pause_key(session, Asks::Question))
-    .then_some(session)
+    terminal_pause(row).filter(|_| row.content.need == Asks::Question)
 }
 
 fn kind(need: Asks) -> NeedKind {
@@ -301,12 +415,12 @@ fn kind(need: Asks) -> NeedKind {
 
 fn from(
     state: &DaemonState,
-    db: &VaporStore,
+    db: Option<&VaporStore>,
     login: Option<String>,
     task: Option<&TaskRecord>,
     mission: Option<&str>,
 ) -> String {
-    let mission = || Some(db.mission_record(mission?).ok()??.title);
+    let mission = || Some(db?.mission_record(mission?).ok()??.title);
     task.map(|task| sessions::title(state, task))
         .or_else(mission)
         .or(login)
@@ -477,7 +591,7 @@ pub(crate) async fn answer(
         return Err(No::new(Refusal::Failed, say));
     }
     if let Some(session) = question(&row) {
-        return questions::submit(state, session, &seen, answer).await;
+        return questions::submit(state, session, &row.id, &seen, answer).await;
     }
     let Some(session) = prompt(&row) else {
         if let Some(opened) = steps::start(state, &row, &seen, &answer).await {
@@ -540,7 +654,7 @@ pub(crate) fn idle_source(
     {
         return None;
     }
-    let n = need(state, &db, &row, None)?;
+    let n = need(state, Some(&db), &row, None)?;
     if n.seen != seen
         || !matches!(n.kind, NeedKind::Permission | NeedKind::Question)
         || n.reply == wire::Reply::Pane
@@ -576,11 +690,8 @@ async fn find(state: &DaemonState, need: String) -> Result<NotificationRow, No> 
     let row = crate::blocking::run(move || store.vapor_store().ok()?.notification(&need).ok());
     match row.await {
         Ok(Some(Some(row))) => match &row.life.resolution {
-            Some(resolution) => Err(ended(state, resolution, &row.content)),
-            None if !row.has_question_deadline() && closed(state, &row.content.refs) => {
-                Err(No::new(Refusal::Gone, CLOSED))
-            }
-            None => Ok(row),
+            Some(resolution) => Err(ended(state, resolution, &row)),
+            None => current_session(state, &row).map(|_| row),
         },
         Ok(Some(None)) => Err(No::new(Refusal::Gone, "It was taken back.")),
         _ => Err(failed()),
@@ -599,7 +710,7 @@ async fn take(
         match records::person_step(&state, &db, &row, &step).map_err(|_| failed())? {
             Ok(Some(_)) => Ok(HomeReply::Done),
             Ok(None) => Err(No::new(Refusal::Gone, "It was taken back.")),
-            Err(Refused::Resolved(resolution)) => Err(ended(&state, &resolution, &row.content)),
+            Err(Refused::Resolved(resolution)) => Err(ended(&state, &resolution, &row)),
             Err(Refused::Stale | Refused::Invalid(_)) => Err(changed()),
         }
     });
@@ -615,16 +726,22 @@ fn failed() -> No {
 }
 
 /// Why an item has no answer to give any more.
-fn ended(state: &DaemonState, resolution: &Resolution, content: &Content) -> No {
+fn ended(state: &DaemonState, resolution: &Resolution, row: &NotificationRow) -> No {
+    let content = &row.content;
     let words = match resolution.reason {
         Reason::Answered => "Already answered.",
         Reason::Cleared if content.origin.signal == "mission_edit" => {
             "The mission changed. This edit was canceled."
         }
+        Reason::Cleared if question(row).is_some() || prompt(row).is_some() => "That prompt ended.",
         Reason::Cleared if content.refs.session.is_some() => "Answered in the session.",
         Reason::Cleared => "Already done.",
         Reason::Expired => "The time to answer is over.",
-        Reason::Withdrawn if closed(state, &content.refs) => CLOSED,
+        Reason::Withdrawn
+            if session_ended(&content.refs, source(state, &content.refs).as_ref()) =>
+        {
+            CLOSED
+        }
         Reason::Withdrawn => "It was taken back.",
         Reason::Superseded => "The question was replaced.",
     };

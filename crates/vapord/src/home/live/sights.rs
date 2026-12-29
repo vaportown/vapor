@@ -53,4 +53,8 @@ impl Sights {
         let sights = state.home_signal().sights.lock();
         sights.get(&wrapper.0).cloned().unwrap_or_default()
     }
+
+    pub(in crate::home) fn busy(&self, wrapper: &str) -> bool {
+        self.lock().contains_key(wrapper)
+    }
 }

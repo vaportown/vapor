@@ -1002,6 +1002,15 @@ async fn session_program(state: &DaemonState) -> Result<String, No> {
         .map_err(|why| No::new(Refusal::Failed, why))
 }
 
+fn note_opening(task: &mut TaskRecord, group: &str, block: &str) {
+    if task.rex_block.is_none()
+        || task.rex_block.as_deref() == Some(block) && task.rex_session.is_empty()
+    {
+        task.rex_session = group.to_owned();
+        task.rex_block = Some(block.to_owned());
+    }
+}
+
 /// Opens the pane of a session whose record is written. The record has the key, so Rex opens
 /// one pane even when Vapor asks again after a lost answer.
 async fn launch(
@@ -1072,10 +1081,7 @@ async fn launch(
     }
     let change = |task: &mut TaskRecord| match &opened {
         // The wrapper may have told Vapor first.
-        Ok(Opened::Pane { group, block }) if task.rex_block.is_none() => {
-            task.rex_session.clone_from(group);
-            task.rex_block = Some(block.clone());
-        }
+        Ok(Opened::Pane { group, block }) => note_opening(task, group, block),
         Err(no) if task.session_id.is_none() => {
             task.state = TaskState::Failed;
             task.headline = if no.0 == Refusal::Changed {
@@ -1656,6 +1662,7 @@ fn open_again(task: &mut TaskRecord, key: &str, prompt: Option<String>) {
     for facet in [
         RESUME_FACET,
         ENDED,
+        super::finish::FACET,
         MISSION_KEY,
         crate::tasks::STAND_IN,
         vapor_proto::dispatch::Launched::FACET,

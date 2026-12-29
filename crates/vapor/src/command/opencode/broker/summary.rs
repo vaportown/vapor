@@ -229,20 +229,11 @@ impl SummaryRoute {
             .chat(&login, bytes.into())
             .await
             .map_err(|_| "usage")?;
-        let status = result.status();
-        if status != StatusCode::OK {
-            if matches!(
-                status.as_u16(),
-                400 | 401 | 402 | 403 | 404 | 413 | 422 | 429
-            ) {
-                debit
-                    .wallet
-                    .update(|l| l.reject(debit.number))
-                    .map_err(|_| "usage")?;
-                return Ok(unbilled());
-            }
-            return Err("usage");
+        if result.status() != StatusCode::OK {
+            debit.rejection(result).await.map_err(|_| "usage")?;
+            return Ok(unbilled());
         }
+        let decoder = debit.decoder(result.headers()).map_err(|_| "usage")?;
         if !result
             .headers()
             .get(header::CONTENT_TYPE)
@@ -251,18 +242,21 @@ impl SummaryRoute {
             return Err("usage");
         }
         let body = result.into_body();
-        timeout(Duration::from_secs(60), receive(body, &debit, input))
-            .await
-            .map_err(|_| "usage")?
+        timeout(
+            Duration::from_secs(60),
+            receive(body, decoder, &debit, input),
+        )
+        .await
+        .map_err(|_| "usage")?
     }
 }
 
 async fn receive(
     mut body: Incoming,
+    mut stream: Stream,
     debit: &Debit,
     input: &Input<'_>,
 ) -> Result<(Attempt, u64), &'static str> {
-    let mut stream = Stream::default();
     let mut answer = String::new();
     let mut usage = None;
     let mut stopped = false;
@@ -272,12 +266,7 @@ async fn receive(
             continue;
         };
         remaining = remaining.checked_sub(data.len()).ok_or("usage")?;
-        let new = stream.generation.is_none();
-        let events = stream.push(&data, &debit.offer);
-        if new && let Some(id) = stream.generation.as_deref() {
-            debit.generation(id).map_err(|_| "usage")?;
-        }
-        for event in events.map_err(|_| "usage")? {
+        for event in debit.push(&mut stream, &data).map_err(|_| "usage")? {
             let choice = &event["choices"][0];
             if let Some(text) = choice["delta"]["content"].as_str() {
                 answer.push_str(text);

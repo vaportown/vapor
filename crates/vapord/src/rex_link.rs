@@ -461,6 +461,63 @@ pub(crate) async fn close_ended(state: &DaemonState, pane: &Pane) {
     let _ = state.rex_link().ask(JUMP, "close", ask).await;
 }
 
+/// [sessions.open] A completed session can give up only its original pane.
+/// The clock and the request must reach the same connection and layout.
+/// Silence, an unconfirmed close, or a busy pipe leaves the decision open.
+pub(crate) async fn finish(
+    state: &DaemonState,
+    block: &str,
+    pid: u32,
+    current: impl Fn() -> bool,
+) -> bool {
+    const FRESH: Duration = Duration::from_millis(250);
+    let link = state.rex_link();
+    let Some(snapshot) = layout(state) else {
+        return false;
+    };
+    let mut matching = snapshot.panes.iter().filter(|pane| pane.block == block);
+    let Some(pane) = matching.next() else {
+        return false;
+    };
+    if matching.next().is_some()
+        || pid == 0
+        || block.is_empty()
+        || pane.group.is_empty()
+        || pane.tab.is_empty()
+    {
+        return false;
+    }
+    let send = |limit, ask| {
+        if !current() || status(state) != Rex::Connected {
+            return None;
+        }
+        let mut now = link.now();
+        let (group, _) = now.marks.session_panes.get(block)?;
+        if group != &pane.group || !Arc::ptr_eq(now.layout.as_ref()?, &snapshot) {
+            return None;
+        }
+        Link::send_to(&mut now, limit, "finish", ask).ok()
+    };
+    let start = time::Instant::now();
+    let Some(clock) = send(FRESH, json!({"clock": true})) else {
+        return false;
+    };
+    let Ok(stamp) = link.answer(clock).await else {
+        return false;
+    };
+    let Some(at) = stamp["at"].as_f64() else {
+        return false;
+    };
+    if at < 0.0 || start.elapsed() > FRESH {
+        return false;
+    }
+    let ask = json!({"at":at, "group":pane.group, "tab":pane.tab, "block":block, "pid":pid});
+    let Some(due) = send(Duration::from_secs(1), ask) else {
+        return false;
+    };
+    matches!(link.answer(due).await, Ok(done) if done["closed"] == true)
+}
+
 /// Take a single connected snapshot. An opening can precede its first layout.
 /// Forget old receipts for absent blocks, including ones closed while offline.
 pub(crate) fn session_panes(
@@ -757,11 +814,15 @@ impl Link {
     }
 
     /// Gives the script a command. It never waits, because others wait for the lock.
-    fn send(&self, limit: Duration, run: &str, mut ask: Value) -> Result<Due, Miss> {
-        let now = &mut *self.now();
+    fn send(&self, limit: Duration, run: &str, ask: Value) -> Result<Due, Miss> {
+        Self::send_to(&mut self.now(), limit, run, ask)
+    }
+
+    fn send_to(now: &mut Now, limit: Duration, run: &str, mut ask: Value) -> Result<Due, Miss> {
         // Whoever asked last may have stopped waiting.
         now.check();
-        let optional = run == "review" || (run == "close" && ask["ended_only"] == true);
+        let optional =
+            matches!(run, "review" | "finish") || (run == "close" && ask["ended_only"] == true);
         if optional && !now.waiting.is_empty() {
             return Err(Miss::Unsent);
         }

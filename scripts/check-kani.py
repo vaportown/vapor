@@ -64,6 +64,7 @@ EXPECTED = {
     ),
     "screen::kani_proofs::proof_ink_of_a_letter_invariants": (
         "a letter joins the part over a blank",
+        "a letter joins the part after it over a blank",
     ),
     "screen::kani_proofs::proof_scrollback_cap_under_repeated_line_feeds": (
         "scrollback cap reached",

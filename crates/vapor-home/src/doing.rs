@@ -41,8 +41,11 @@ pub(crate) fn line(session: &Session, live: &[Live], home: &Home, cx: &Cx, width
             (left, right)
         }
         SessionState::Done | SessionState::Closed => {
-            let mut left = pulls(live);
+            let mut left = pulls(session, live);
             if let (SessionState::Done, Some(end)) = (session.state, session.turn_end) {
+                if tiles::has_landing_summary(session) {
+                    left.push(words(&session.summary));
+                }
                 let label =
                     Token::title(handoff(end).0, end.label(), end.label().width().min(LEAST));
                 left.insert(0, label);
@@ -72,14 +75,18 @@ pub(crate) fn above(session: &Session, home: &Home, width: u16) -> Option<Line> 
     }
     let (left, right) = match session.state {
         SessionState::Working => goes_on(session, live),
-        SessionState::Done | SessionState::Closed => (pulls(live), Vec::new()),
+        SessionState::Done | SessionState::Closed => (pulls(session, live), Vec::new()),
         SessionState::NeedsYou | SessionState::WaitingForUsage { .. } => return None,
     };
     (!left.is_empty() || !right.is_empty()).then(|| fit::line(left, right, width))
 }
 
 /// A pull request goes on, or ends, after the session has stopped.
-fn pulls(live: &[Live]) -> Vec<Token> {
+fn pulls(session: &Session, live: &[Live]) -> Vec<Token> {
+    // Don't pair a current landing result with an older single PR check.
+    if tiles::has_landing_summary(session) {
+        return Vec::new();
+    }
     let pulls = live.iter().filter(|live| matches!(live, Live::Pull { .. }));
     pulls.flat_map(|live| told(live, 0)).collect()
 }
@@ -103,7 +110,7 @@ pub(crate) fn each(session: &Session, home: &Home) -> (Vec<Token>, Vec<Token>) {
     match (change(live, home), session.state) {
         (Some(change), _) => (vec![change], Vec::new()),
         (None, SessionState::Working) => goes_on(session, live),
-        (None, SessionState::Done | SessionState::Closed) => (pulls(live), Vec::new()),
+        (None, SessionState::Done | SessionState::Closed) => (pulls(session, live), Vec::new()),
         (None, _) => (Vec::new(), Vec::new()),
     }
 }

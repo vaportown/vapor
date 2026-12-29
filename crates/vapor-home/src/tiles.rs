@@ -468,6 +468,13 @@ pub fn record(moments: &[Moment], width: u16, most: usize, more: bool) -> Vec<Li
     on(Ground::Soft, 2, width, rows)
 }
 
+/// The summary covers all current watches, including a rerun after a failed check.
+pub(crate) fn has_landing_summary(session: &Session) -> bool {
+    session.state == SessionState::Done
+        && session.turn_end == Some(TurnEnd::Landing)
+        && !session.summary.is_empty()
+}
+
 /// What a session does: its request, why it waits, or its newest summary.
 pub fn doing(session: &Session, home: &Home, cx: &Cx) -> String {
     match session.state {
@@ -482,6 +489,9 @@ pub fn doing(session: &Session, home: &Home, cx: &Cx) -> String {
             }
             None => "No usage left.".into(),
         },
+        SessionState::Done if has_landing_summary(session) => {
+            format!("Landing · {}", session.summary)
+        }
         SessionState::Done => session.turn_end.map_or_else(
             || summary(session, home).into_owned(),
             |end| end.label().into(),
@@ -517,10 +527,16 @@ pub(crate) fn summary<'a>(session: &'a Session, home: &Home) -> Cow<'a, str> {
 /// The full history can outlive the reader while the preview request travels.
 /// Keep an older OpenCode answer out of the current turn's preview.
 pub(crate) fn past<'a>(session: &Session, recent: Option<&'a Recent>) -> &'a [Moment] {
+    if session.client == Client::OpenCode {
+        return turn(session, recent);
+    }
+    conversation(session, recent)
+}
+
+/// A new request supersedes any question from the preceding turn.
+pub(crate) fn turn<'a>(session: &Session, recent: Option<&'a Recent>) -> &'a [Moment] {
     let moments = conversation(session, recent);
-    if session.client == Client::OpenCode
-        && let Some(at) = moments.iter().rposition(|m| m.kind == MomentKind::Asked)
-    {
+    if let Some(at) = moments.iter().rposition(|m| m.kind == MomentKind::Asked) {
         return &moments[at..];
     }
     moments
@@ -541,24 +557,29 @@ pub(crate) fn conversation<'a>(session: &Session, recent: Option<&'a Recent>) ->
     }
 }
 
-/// What the agent said last, in at most `most` rows, and the moments for the record below it.
-/// Words that stand here in full aren't in the record a second time.
-pub fn last_words(moments: &[Moment], width: usize, most: usize) -> (Vec<Line>, Cow<'_, [Moment]>) {
-    let Some(at) = moments
+fn agent_message(moment: &Moment) -> bool {
+    matches!(moment.kind, MomentKind::Said | MomentKind::Update)
+}
+
+pub(crate) fn last_words(moments: &[Moment]) -> Option<&Moment> {
+    moments.iter().rfind(|m| agent_message(m))
+}
+
+/// [queue.unsure] Keep steps on both sides of the message. Earlier
+/// replies can contain questions that have already been answered.
+pub(crate) fn steps(moments: &[Moment]) -> Cow<'_, [Moment]> {
+    let Some(first) = moments.iter().position(agent_message) else {
+        return moments.into();
+    };
+    if first + 1 == moments.len() {
+        return moments[..first].into();
+    }
+    moments
         .iter()
-        .rposition(|m| matches!(m.kind, MomentKind::Said | MomentKind::Update))
-    else {
-        return (Vec::new(), moments.into());
-    };
-    // All of it counts here, also what comes after a long link.
-    let whole = start(&plain(&moments[at].text), width, most + 1).len() <= most;
-    let rest = match (whole, &moments[..at], &moments[at + 1..]) {
-        (false, ..) => moments.into(),
-        (true, before, []) => before.into(),
-        (true, before, since) => [before, since].concat().into(),
-    };
-    let rows = said(&moments[at], width, most).into_iter();
-    (rows.map(|row| words(Tone::Text, row)).collect(), rest)
+        .filter(|m| !agent_message(m))
+        .cloned()
+        .collect::<Vec<_>>()
+        .into()
 }
 
 // ---- Rows ----
@@ -580,6 +601,7 @@ pub(crate) fn sign_with(session: &Session, home: &Home, live: &[Live]) -> Piece 
             Some(need) => return queue::sign(need),
             None => (Tone::Caution, "!"),
         },
+        _ if session.finished() => (Tone::Good, "✓"),
         // As a closed one, it goes on where it was.
         _ if session.cut_off => (Tone::Low, "↺"),
         SessionState::Closed => (Tone::Dim, "↺"),
@@ -591,7 +613,7 @@ pub(crate) fn sign_with(session: &Session, home: &Home, live: &[Live]) -> Piece 
         SessionState::WaitingForUsage { .. } => (Tone::Dim, "%"),
         SessionState::Done => match session.turn_end {
             Some(end) => handoff(end),
-            None if unseen(session, home) => (Tone::Good, "✓"),
+            None if unseen(session, home) => (Tone::Good, "○"),
             None => (Tone::Done, "○"),
         },
     };
@@ -603,10 +625,11 @@ pub(crate) fn handoff(end: TurnEnd) -> (Tone, &'static str) {
     match end {
         TurnEnd::Checking => (Tone::Flow, "◌"),
         TurnEnd::Input => (Tone::Caution, "↵"),
+        TurnEnd::Landing => (Tone::Flow, "↗"),
     }
 }
 
-/// Its work is finished, and nobody has looked at it so far.
+/// A turn awaits review.
 fn unseen(session: &Session, home: &Home) -> bool {
     let review =
         |need: &Need| need.kind == NeedKind::Review && need.session.as_ref() == Some(&session.id);
@@ -658,6 +681,12 @@ pub(crate) fn reported(session: &Session, live: &[Live]) -> (Secs, u64) {
 
 /// Let recent changes stand out without borrowing a status color.
 pub(crate) fn updated(session: &Session, live: &[Live], cx: &Cx) -> (Tone, String) {
+    if session.finished() {
+        return (Tone::Good, "Done".into());
+    }
+    if session.state == SessionState::Done && session.turn_end == Some(TurnEnd::Landing) {
+        return (Tone::Flow, "Landing".into());
+    }
     let at = reported(session, live).0;
     if session.state == SessionState::Closed {
         return (Tone::Dim, time(at, cx.now, cx.utc_offset));
@@ -974,9 +1003,7 @@ fn gist(moments: &[Moment], width: usize, most: usize, height: usize, ink: Tone)
     if activity::summarize(moments) {
         return activity::tile(moments, width, height, ink);
     }
-    let last = moments
-        .iter()
-        .rposition(|m| matches!(m.kind, MomentKind::Said | MomentKind::Update));
+    let last = moments.iter().rposition(agent_message);
     let text = last.map(|at| said(&moments[at], width, most.min(height)));
     let text = text.unwrap_or_default().into_iter();
     let mut rows: Vec<_> = text.map(|row| words(ink, row)).collect();
@@ -1277,6 +1304,7 @@ pub(crate) fn in_full(session: &Session, home: &Home, cx: &Cx) -> Vec<Token> {
             || "needs you".into(),
             |need| queue::called(need).to_lowercase(),
         ),
+        _ if session.finished() => format!("done {}", time(session.updated, cx.now, cx.utc_offset)),
         _ if session.cut_off => "interrupted".into(),
         SessionState::Working => "working".into(),
         SessionState::WaitingForUsage { until } => match until.filter(|until| *until > cx.now) {
@@ -1285,8 +1313,8 @@ pub(crate) fn in_full(session: &Session, home: &Home, cx: &Cx) -> Vec<Token> {
         },
         SessionState::Done => match session.turn_end {
             Some(end) => end.label().to_lowercase(),
-            None if unseen(session, home) => "done, not looked at".into(),
-            None => "done".into(),
+            None if unseen(session, home) => "idle, not looked at".into(),
+            None => "idle".into(),
         },
         SessionState::Closed => {
             format!("closed {}", time(session.updated, cx.now, cx.utc_offset))

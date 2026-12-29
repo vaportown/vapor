@@ -74,6 +74,10 @@ fn window(panel: &Question, selected: usize, total: usize) -> Vec<(String, Step<
 }
 
 impl Questions {
+    pub(super) fn is_quiet(&self) -> bool {
+        self.live.is_none() && self.freeform.is_none()
+    }
+
     // The queue count, heading, and footer can all disappear in the
     // redraw we requested. Keep its notification until that view ends.
     pub(super) fn clipped(&self, pty: &LivePty) -> bool {

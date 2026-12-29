@@ -14,9 +14,12 @@ use vapor_proto::shepherd_sweep::{
     SessionSweepReport, SweepFinding, SweepKind, SweepReason, SweepRexStatus, SweepSeverity,
     SweepSummary, SweepUnknown, WorktreeEvidence,
 };
+use vapor_proto::work::Subject;
 use vapor_proto::{ProviderKind, TaskState, TrackedPrAction};
 
-use crate::landing::{CONFLICTING, RERUN_CONFLICT, RERUN_INCOMPLETE, RERUN_PASSED, RERUN_PENDING};
+use crate::landing::{
+    CONFLICTING, RERUN_CONFLICT, RERUN_INCOMPLETE, RERUN_PASSED, RERUN_PENDING, WORKFLOW_ACTION,
+};
 use crate::secrets::redact_secrets;
 
 /// Grace window before a newly launched session counts as stuck in Launching.
@@ -155,6 +158,15 @@ pub struct LandingFact {
     pub cancel_requested: bool,
 }
 
+/// [work.request] Match the current owner in memory. Never copy request text into a sweep.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkFact {
+    pub id: u64,
+    pub owner: Subject,
+    pub updated: u64,
+    pub blocked: bool,
+}
+
 /// [work.request] The sweep needs neither the test plan nor the runner identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpgradeFact {
@@ -177,6 +189,7 @@ pub struct SweepInput {
     pub prs: Vec<PrFact>,
     pub revivals: Vec<RevivalFact>,
     pub landings: Vec<LandingFact>,
+    pub work: Vec<WorkFact>,
     pub upgrades: Vec<UpgradeFact>,
     pub unknowns: Vec<SweepUnknown>,
     pub worktrees_unreadable: usize,
@@ -249,6 +262,7 @@ fn landing_is_actionable(landing: &LandingFact, live: bool, input: &SweepInput) 
     overdue
         || landing.cancel_requested
         || landing.detail == CONFLICTING
+        || landing.detail == WORKFLOW_ACTION
         || (is_failed_or_blocked_landing(&landing.phase, false) && landing.detail != RERUN_PENDING)
 }
 
@@ -264,6 +278,7 @@ fn landing_next_step(landing: &LandingFact, live: bool) -> &'static str {
             "Checks passed on retry, but the branch has merge conflicts. Check `vapor land --list` and verify the conflicts on GitHub."
         }
         CONFLICTING => "Check `vapor land --list` and verify the merge conflicts on GitHub.",
+        WORKFLOW_ACTION => "Inspect the workflow on GitHub. Vapor keeps watching the pull request.",
         RERUN_INCOMPLETE => {
             "Retry results are incomplete. Compare `vapor land --list` with the jobs on GitHub."
         }
@@ -500,10 +515,7 @@ pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
         }
     }
 
-    let is_excluded = |s: &SessionFact| -> bool {
-        if !s.in_scope {
-            return true;
-        }
+    let exclude_owner = |s: &SessionFact| -> bool {
         if !input.include_missions && s.mission_id.is_some() {
             return true;
         }
@@ -512,6 +524,7 @@ pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
             .as_deref()
             .is_some_and(|ex| matches_session_ref(s, ex))
     };
+    let is_excluded = |s: &SessionFact| !s.in_scope || exclude_owner(s);
 
     // Prefer a mission record for each root. Keep the mission ID and head SHA
     // as lexical tie-breakers. Copy only the selected facts for enrichment.
@@ -1177,6 +1190,84 @@ pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
         });
     }
 
+    // [work.request] Requests span linked checkouts. The collector matches the
+    // project, and the conversation map follows the owner through a resume.
+    // A merge can remove a blocker, but only a work edit closes a request.
+    let mut report_work = |work: u64, since: u64, kind: SweepKind, next: &str| {
+        let age_secs = input.now_secs - since;
+        let reason = match kind {
+            SweepKind::BlockedWork | SweepKind::UnfinishedWork => {
+                SweepReason::Work { work, age_secs }
+            }
+            _ => SweepReason::Upgrade { work, age_secs },
+        };
+        findings.push(SweepFinding {
+            id: format!("{}:{work}:{since}", kind.as_str()),
+            severity: SweepSeverity::Medium,
+            kind,
+            session_id: None,
+            provider: None,
+            title: None,
+            mission_id: None,
+            folder: None,
+            rex_block: None,
+            age_secs,
+            resumable: false,
+            reasons: vec![reason],
+            git: None,
+            next_step: format!("Use `vapor work show {work}` from your terminal. {next}"),
+        });
+    };
+    let stale = |since| {
+        input.stale_after_secs > 0 && input.now_secs.saturating_sub(since) >= input.stale_after_secs
+    };
+    let defer = |index: usize| {
+        let s = sessions[index];
+        exclude_owner(s)
+            || s.is_shepherd_session
+            || (live_health[index] == Some(LiveHealth::Healthy)
+                && (matches!(s.state, TaskState::Working | TaskState::Launching)
+                    || !stale(s.state_since_secs)))
+    };
+    for request in &input.work {
+        if request.updated > input.now_secs {
+            continue;
+        }
+        let report = match &request.owner {
+            Subject::Session(id) if input.exclude_session.as_ref() == Some(id) => false,
+            Subject::Session(id) => match ref_to_idx.get(id.as_str()) {
+                Some(&i) => {
+                    !defer(i)
+                        && (live_health[i] != Some(LiveHealth::Healthy) || stale(request.updated))
+                }
+                None => stale(request.updated),
+            },
+            Subject::Mission(id) => {
+                input.include_missions
+                    && stale(request.updated)
+                    && !sessions
+                        .iter()
+                        .enumerate()
+                        .any(|(i, s)| s.mission_id.as_ref() == Some(id) && defer(i))
+            }
+        };
+        if !report {
+            continue;
+        }
+        let (kind, next) = if request.blocked {
+            (
+                SweepKind::BlockedWork,
+                "Check the blocker and verify any pending result before retrying.",
+            )
+        } else {
+            (
+                SweepKind::UnfinishedWork,
+                "Review the next step and verify the outcome before closing.",
+            )
+        };
+        report_work(request.id, request.updated, kind, next);
+    }
+
     // The start window applies only before a claim. After the runner claims
     // the job, report the age of the unresolved operation, even after handoff.
     for upgrade in &input.upgrades {
@@ -1202,23 +1293,7 @@ pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
             }
             _ => continue,
         };
-        let age_secs = input.now_secs - since;
-        findings.push(SweepFinding {
-            id: format!("{}:{work}:{since}", kind.as_str()),
-            severity: SweepSeverity::Medium,
-            kind,
-            session_id: None,
-            provider: None,
-            title: None,
-            mission_id: None,
-            folder: None,
-            rex_block: None,
-            age_secs,
-            resumable: false,
-            reasons: vec![SweepReason::Upgrade { work, age_secs }],
-            git: None,
-            next_step: format!("Use `vapor work show {work}` from your terminal. {next}"),
-        });
+        report_work(work, since, kind, next);
     }
 
     // Deterministic sort: highest severity first, newest first, then stable ID.
@@ -1276,6 +1351,7 @@ pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
             worktrees_unreadable: input.worktrees_unreadable,
             prs_scanned: input.prs.len(),
             landings_scanned: input.landings.len(),
+            work_scanned: input.work.len(),
             upgrades_scanned: input.upgrades.len(),
             truncated: input.truncated,
         },
@@ -1346,12 +1422,107 @@ mod tests {
             prs: Vec::new(),
             revivals: Vec::new(),
             landings: Vec::new(),
+            work: Vec::new(),
             upgrades: Vec::new(),
             unknowns: Vec::new(),
             worktrees_unreadable: 0,
             truncated: false,
             worker_reports_known: true,
         }
+    }
+
+    // [work.request]
+    #[test]
+    fn unfinished_work_survives_an_idle_session_and_follows_its_successor() {
+        let mut input = base_input();
+        let mut owner = session("owner", TaskState::Idle);
+        owner.state_since_secs = 1;
+        input.sessions.push(owner);
+        let stale = input.now_secs - input.stale_after_secs;
+        input.work = vec![
+            WorkFact {
+                id: 5,
+                updated: stale,
+                owner: Subject::Session("owner".into()),
+                blocked: false,
+            },
+            WorkFact {
+                id: 6,
+                updated: stale + 1,
+                owner: Subject::Session("vapor-owner".into()),
+                blocked: true,
+            },
+        ];
+        let first = evaluate_session_sweep(&input);
+        assert_eq!(first.summary.work_scanned, 2);
+        assert_eq!(first.findings.len(), 1);
+        assert_eq!(first.findings[0].kind, SweepKind::UnfinishedWork);
+        assert!(first.findings[0].next_step.contains("vapor work show 5"));
+        input.now_secs += 1;
+        let second = evaluate_session_sweep(&input);
+        assert_eq!(second.findings.len(), 2);
+        assert_eq!(second.findings[1].id, first.findings[0].id);
+        assert_eq!(second.findings[0].kind, SweepKind::BlockedWork);
+        assert!(second.findings[0].next_step.contains("vapor work show 6"));
+        input.sessions[0].state = TaskState::Exited;
+        input.work[0].updated = input.now_secs;
+        assert_eq!(evaluate_session_sweep(&input).findings.len(), 2);
+        let mut resumed = session("new", TaskState::Working);
+        resumed.resumed_from = Some("owner".into());
+        input.sessions.push(resumed);
+        assert!(evaluate_session_sweep(&input).findings.is_empty());
+        input.sessions[1].state = TaskState::Idle;
+        input.sessions[1].state_since_secs = 1;
+        input.exclude_session = Some("vapor-new".into());
+        assert!(evaluate_session_sweep(&input).findings.is_empty());
+    }
+
+    // [work.request] [shepherd.disk] A successful switch can settle the
+    // limit without completing the request that the session was working on.
+    #[test]
+    fn resolving_a_usage_limit_leaves_the_sessions_unfinished_work_visible() {
+        let mut input = base_input();
+        let mut owner = session("owner", TaskState::Idle);
+        let cutoff = input.now_secs - input.stale_after_secs;
+        owner.state_since_secs = cutoff;
+        owner.unresolved_limit_at_secs = Some(cutoff);
+        input.sessions.push(owner);
+        input.work.push(WorkFact {
+            id: 7,
+            updated: cutoff,
+            owner: Subject::Session("owner".into()),
+            blocked: false,
+        });
+        let both = evaluate_session_sweep(&input);
+        assert_eq!(both.findings.len(), 2);
+        assert_eq!(both.findings[0].kind, SweepKind::StalledLimit);
+        assert_eq!(both.findings[1].kind, SweepKind::UnfinishedWork);
+        input.sessions[0].unresolved_limit_at_secs = None;
+        let after = evaluate_session_sweep(&input);
+        assert_eq!(after.findings, both.findings[1..]);
+    }
+
+    // [work.request]
+    #[test]
+    fn a_working_mission_keeps_its_open_steps_out_of_the_sweep() {
+        let mut input = base_input();
+        input.work.push(WorkFact {
+            id: 3,
+            owner: Subject::Mission("test".into()),
+            updated: 1,
+            blocked: true,
+        });
+        let mut worker = session("worker", TaskState::Working);
+        worker.mission_id = Some("test".into());
+        input.sessions.push(worker);
+        assert!(evaluate_session_sweep(&input).findings.is_empty());
+        input.sessions[0].state = TaskState::Exited;
+        assert_eq!(
+            evaluate_session_sweep(&input).findings[0].kind,
+            SweepKind::BlockedWork
+        );
+        input.include_missions = false;
+        assert!(evaluate_session_sweep(&input).findings.is_empty());
     }
 
     // [work.request]
@@ -1875,6 +2046,11 @@ mod tests {
         input.landings[0].detail.clear();
         input.landings[0].phase = "checking".into();
         assert!(evaluate_session_sweep(&input).findings.is_empty());
+        input.landings[0].detail = WORKFLOW_ACTION.into();
+        let report = evaluate_session_sweep(&input);
+        assert_eq!(report.findings[0].kind, SweepKind::StalledLanding);
+        assert!(report.findings[0].next_step.contains("workflow"));
+        input.landings[0].detail.clear();
         input.landings[0].next_poll_secs = Some(input.now_secs - input.stale_after_secs);
         let report = evaluate_session_sweep(&input);
         assert_eq!(report.findings[0].kind, SweepKind::StalledLanding);

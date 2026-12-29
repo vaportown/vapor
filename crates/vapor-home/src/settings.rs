@@ -32,6 +32,7 @@ pub const ALL: [Setting; Setting::ALL.len()] = [
     Setting::FocusNeeds,
     Setting::Shepherd,
     Setting::QuestionHints,
+    Setting::CloseFinished,
     Setting::SummarizeSessions,
     Setting::LocalSummaries,
     Setting::RenewSignIns,
@@ -392,6 +393,8 @@ impl List {
                     "Write summaries in local Ollama.",
                     "Uses your local model at zero plan cost.",
                 ),
+                // Show where to read the reply even when the footer only has room for the key.
+                Setting::CloseFinished => (setting.says(), ""),
                 setting => halves(setting.says()),
             };
             // The first run asks for a yes to the sentence, so nothing takes its place there.
@@ -417,6 +420,7 @@ impl List {
                         Setting::SummarizeSessions
                             | Setting::LocalSummaries
                             | Setting::QuestionHints
+                            | Setting::CloseFinished
                     ),
                 loud: told.is_none() && approve && on_now,
                 idle,

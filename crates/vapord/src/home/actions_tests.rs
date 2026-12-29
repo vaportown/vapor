@@ -49,7 +49,11 @@ pub(crate) fn opens(asked: &[Value]) -> Vec<&Value> {
     asked.iter().filter(|ask| ask["run"] == "open").collect()
 }
 
-fn add_connection(home: &Path, id: &str, payer: &str) -> vapor_proto::connection::Selection {
+pub(in crate::home) fn add_connection(
+    home: &Path,
+    id: &str,
+    payer: &str,
+) -> vapor_proto::connection::Selection {
     use vapor_providers::connections::{Edit, edit};
     let c = serde_json::from_value(json!({
         "id": id, "source": "codex-api", "model": "code-eu",
@@ -3085,7 +3089,7 @@ mod reviewed_openrouter {
             .unwrap()
             .unwrap();
         assert!(claim.reviewed() && claim.matches(&task, &review, task.created_at_secs));
-        drop(claim);
+        claim.release().unwrap();
 
         // The active model can change before the retry arrives.
         let mut switched = task.clone();
@@ -3437,4 +3441,24 @@ async fn missing_offers_leave_the_saved_family_intact_and_reject_stale_edits() {
     assert!(choices.personal.problems.contains_key(&Client::Codex));
     assert_eq!(choices.default.target, Target::Model(Family::Sonnet));
     assert_eq!(fs::read_to_string(config).unwrap(), bad);
+}
+
+// [sessions.open] A fast wrapper can report its block before Rex acknowledges the opening.
+#[test]
+fn only_the_opened_block_gets_its_group_and_reopening_retires_the_result() {
+    let mut task = crate::home::sessions::tests::task("a");
+    task.rex_block = Some("original".into());
+    note_opening(&mut task, "ignored", "another");
+    assert!(task.rex_session.is_empty());
+    note_opening(&mut task, "group", "original");
+    assert_eq!(task.rex_session, "group");
+    task.facets.insert(
+        NATIVE_SESSION_FACET.into(),
+        json!({"id":CONVERSATION,"provider":"claude","account_id":"claude:a"}),
+    );
+    crate::home::finish::mark(&mut task, 30, [1; 32]);
+    open_again(&mut task, "other", None);
+    assert!(!task.facets.contains_key(crate::home::finish::FACET));
+    assert_eq!(task.facets[RESUME_FACET]["id"], CONVERSATION);
+    assert!(task.facets[RESUME_FACET].get("prompt").is_none());
 }

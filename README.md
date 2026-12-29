@@ -168,7 +168,7 @@ A login is one subscription set up on this machine. Commands call it a harness. 
 
 Switching Codex logins can change which `AGENTS.md` a session reads. Run `vapor doctor` to see what differs. [Keep a work login separate](docs/logins.md#keep-a-work-login-separate) to stop sessions moving to or from it.
 
-To share a personal preference across Claude Code, Codex, and Antigravity, [check who can read it](docs/logins.md#share-a-preference-across-clients). The source build includes `vapor guidance`. Every login of a selected client can read matching instructions, including separate logins.
+Share a preference once across Claude Code, Codex, and Antigravity. The source build lets you [preview what a login can read](docs/logins.md#share-a-preference-across-clients) with `vapor guidance --for LOGIN`. New logins of a selected client receive matching preferences automatically. **Keep separate** turns off future reads.
 
 To set up Vapor without the screen, run these commands. If the client needs you to sign in, it handles that step itself.
 

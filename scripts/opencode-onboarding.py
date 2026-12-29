@@ -134,6 +134,42 @@ def interact(command, env, home, width, steps, status, *, restore=False, read_af
                 child.wait(timeout=5)
 
 
+def replay_openrouter(unit, env, home):
+    # The fixture offers one model. Decline the pin and the first selection,
+    # open checkout twice, then submit one prompt. A partial tool call
+    # must recover without typing again and count both receipts. Then
+    # start a separate paid prompt from Home with retries disabled.
+    for width in (60, 120):
+        root = Path(home, f"paid-{width}")
+        project = Path(home, f"project-{width}")
+        project.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=project, env=env, check=True)
+        paid = dict(env, VAPOR_TEST_OPENCODE_ROOT=str(root))
+        args = [str(unit), "--ignored", "--quiet", "--nocapture", "--exact",
+                "command::opencode::broker::tests::standalone_openrouter"]
+        interact(args, paid, project, width, [
+            (b"vapor opencode --model", b""), (b"mistralai/mistral-5-flash", b""),
+            (b"edits, commands, and web access", b""), (b"24 model steps", b""),
+            (b"start in this folder", b"\r"),
+            (b"number or search", b"missing-model\r"), (b"no matches", b""),
+            (b"number or search", b"mistralai/mistral-5-flash\r"), (b"start in this folder", b"\r"),
+            (b"openrouter choice", b"c\r"), (b"openrouter choice", b"c\r"),
+            (b"openrouter choice", b"m\r"), (b"number or search", b"1\r"),
+            (b"charges can exceed", b""), (b"providers can also bill", b""),
+            (b"both attempts can cost money", b""), (b"start in this folder", b"y\r"),
+            (b"starting opencode with openrouter/", b""),
+            (b"build", b"show folder"), (b"folder", b"\r"),
+            (b"fixture-result", b"\x03\x03"),
+            (b"starting opencode with openrouter/mistralai/mistral-5-flash", b""),
+            (b"fixture-result", b"\x03\x03"),
+        ], 0)
+        receipt = json.loads((root / "allowance.json").read_bytes())
+        require(receipt["pending"] is None and receipt["spent"] == 20_000_000 and
+                receipt["limit"] == 1_000_000_000 and
+                receipt["last"]["model"] == "mistralai/mistral-5-flash",
+                "Wrong model or receipt")
+
+
 def replay(vapor, opencode, home, unit):
     command = [str(vapor), "opencode"]
     bin_dir = Path(home, "bin")
@@ -361,38 +397,7 @@ def replay(vapor, opencode, home, unit):
         play([(b"choose a source", b"o\r"), (b"weekly usd", (0.015, b"5\r", b"\nq\r"))],
              width=width, restore=True)
     if unit:
-        # The fixture offers one model. Decline the pin and the first selection,
-        # open checkout twice, then start by hand and from the Vapor prompt.
-        for width in (60, 120):
-            root = Path(home, f"paid-{width}")
-            project = Path(home, f"project-{width}")
-            project.mkdir()
-            subprocess.run(["git", "init", "-q"], cwd=project, env=env, check=True)
-            paid = dict(env, VAPOR_TEST_OPENCODE_ROOT=str(root))
-            args = [str(unit), "--ignored", "--quiet", "--nocapture", "--exact",
-                    "command::opencode::broker::tests::standalone_openrouter"]
-            interact(args, paid, project, width, [
-                (b"vapor opencode --model", b""), (b"mistralai/mistral-5-flash", b""),
-                (b"edits, commands, and web access", b""), (b"24 model steps", b""),
-                (b"start in this folder", b"\r"),
-                (b"number or search", b"missing-model\r"), (b"no matches", b""),
-                (b"number or search", b"mistralai/mistral-5-flash\r"), (b"start in this folder", b"\r"),
-                (b"openrouter choice", b"c\r"), (b"openrouter choice", b"c\r"),
-                (b"openrouter choice", b"m\r"), (b"number or search", b"1\r"),
-                (b"charges can exceed", b""), (b"providers can also bill", b""),
-                (b"start in this folder", b"y\r"),
-                # The provider name appears during startup. Wait for the client prompt.
-                (b"starting opencode with openrouter/", b""),
-                (b"build", b"show folder"), (b"folder", b"\r"),
-                (b"fixture-result", b"\x03\x03"),
-                (b"starting opencode with openrouter/mistralai/mistral-5-flash", b""),
-                (b"fixture-result", b"\x03\x03"),
-            ], 0)
-            receipt = json.loads((root / "allowance.json").read_bytes())
-            require(receipt["pending"] is None and receipt["spent"] == 6_000_000 and
-                    receipt["limit"] == 1_000_000_000 and
-                    receipt["last"]["model"] == "mistralai/mistral-5-flash",
-                    "Wrong model or receipt")
+        replay_openrouter(unit, env, home)
 
     # Bind the local path before starting the client. Never send a prompt to
     # a person's Ollama service or use their model catalog.

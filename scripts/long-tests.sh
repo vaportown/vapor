@@ -36,11 +36,15 @@ VAPORD_LONG_RUN=(
   missions::desk::tests::a_failed_git_probe_never_starts_a_worker_in_the_original_folder
   missions::desk::tests::a_mission_requires_the_latest_field_pass_across_a_restart
   missions::desk::tests::a_worker_waits_until_git_works_again_and_the_log_says_so_once
+  missions::desk::tests::a_worktree_waits_across_restart_and_retries_on_the_same_branch
   missions::desk::tests::an_ignored_report_keeps_the_workers_copy_after_the_merge_and_the_log_says_where
   missions::git::tests::a_copy_stays_until_its_work_is_merged
   missions::git::tests::a_manager_gets_only_names_and_counts_outside_its_folder
+  missions::git::tests::a_partial_clone_counts_the_files_it_has
   missions::git::tests::an_ignored_report_keeps_the_copy_but_build_caches_can_go
   missions::git::tests::local_cleanup_requires_the_workers_commit_on_the_mission_branch
+  missions::git::tests::low_space_waits_before_making_a_branch_or_directory
+  missions::git::tests::measure_the_checked_out_commit_including_sibling_folders
   probe::tests::a_global_agy_meter_cannot_be_copied_to_multiple_accounts
   probe::tests::a_limit_stays_with_the_account_that_reached_it
   probe::tests::native_claude_probe_lifts_session_limit_on_model_only_cap_and_preserves_timed_hold

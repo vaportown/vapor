@@ -39,7 +39,7 @@ use vapor_home::voice::Voice;
 use vapor_proto::dispatch::Launched;
 use vapor_proto::home::{
     Answer, Choice, Client, Effort, Family, Home, HomeEvent, HomeReply, HomeRequest, Instead,
-    LoginState, Need, NeedKind, Outlook, Reply, Rex, Room, SessionState, Target,
+    LoginState, MomentKind, Need, NeedKind, Outlook, Reply, Rex, Room, SessionState, Target,
 };
 use vapor_proto::views::{Edit, Subject, Submission, View};
 
@@ -51,8 +51,8 @@ const SPEAK: &str = "right right right f2";
 const MIXED_CONNECTION: &str = "tab up up up up up";
 
 const HELP: &str = "look [--width N] [--height N] [--dark | --light] [--plain] [--color]
-     [--frame N] [--state busy|view|proposal|widgets|activity|projects|team|nine|evening|answered|one|many|crowd|stopped|old-daemon|rough|morning|quiet|awake|unlocked|low]
-     [--state careful|queue|needs|twenty|long-request|spoken|download|offline|prompt]
+     [--frame N] [--state busy|view|proposal|widgets|activity|projects|team|nine|eleven|too-soon|evening|answered|one|many|crowd|stopped|old-daemon|rough|morning|quiet|awake|unlocked|low]
+     [--state careful|queue|needs|dialog|twenty|long-request|spoken|download|offline|prompt]
      [--state started|uncounted|voice|voice-paused|voice-asks|voice-denied|used-up|instead]
      [--state first-run|sign-in|no-rex|defaults|key|remote-control]
      [--state connections|mixed|bound|blocked|managed|managed-empty|managed-invalid|managed-stale|mixed-defaults]
@@ -251,6 +251,8 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         ("needs", "needs", "", "", ""),
         ("needs-edit", "needs", "", "", ""),
         ("needs-question", "needs", "", "", ""),
+        ("needs-dialog", "dialog", "", "", ""),
+        ("needs-dialog-read", "dialog", "Read message", "", ""),
         ("needs-sign-in", "needs", "", "", ""),
         ("needs-twenty", "twenty", "", "", ""),
         ("needs-long", "long-request", "", "", ""),
@@ -263,6 +265,8 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         (54, 24, false),
         (54, 40, false),
         (84, 40, false),
+        (219, 14, false),
+        (219, 32, false),
     ];
     // What Vapor does by itself, before the first session and later.
     let settings = [
@@ -588,6 +592,8 @@ impl Shot {
             "activity" => (activity(), ""),
             "projects" => (projects(), ""),
             "nine" => (sample::nine(), "Fix the flaky upload test"),
+            "eleven" => (sample::eleven(), ""),
+            "too-soon" => (sample::too_soon(), ""),
             "evening" => (sample::evening(), ""),
             "prompt" | "voice" | "voice-paused" | "voice-asks" | "voice-denied" => (people(), ""),
             "started" => (people(), "Fix the flaky upload test"),
@@ -600,6 +606,7 @@ impl Shot {
             "morning" => (sample::morning(41), ""),
             "rough" => (sample::rough(), ""),
             "needs" | "spoken" | "download" => (needs(), "Fix the flaky upload test"),
+            "dialog" => (dialog(), ""),
             "twenty" => (twenty(), ""),
             "long-request" => (long_request(), ""),
             "site" => (site(), "Fix the flaky upload test"),
@@ -680,7 +687,7 @@ impl Shot {
                 _ => WakeMode::Automatic,
             };
         }
-        if home.usage.curve.is_some() {
+        if home.usage.curve.is_some() || self.state == "too-soon" {
             use vapor_proto::home::{TokenRate, Trend};
             home.usage.rates = Some([
                 TokenRate {
@@ -802,6 +809,7 @@ impl Shot {
         let queue = [
             "queue",
             "needs",
+            "dialog",
             "twenty",
             "long-request",
             "spoken",
@@ -1238,6 +1246,29 @@ fn needs() -> Home {
         let session = sessions.find(|session| need.session.as_ref() == Some(&session.id));
         need.client = session.map(|session| session.client);
     }
+    home
+}
+
+/// The client only reported a dialog. The latest update ends with a question.
+fn dialog() -> Home {
+    let mut home = needs();
+    let prompt = &mut home.needs[0];
+    prompt.kind = NeedKind::CheckSession;
+    prompt.text = vapor_proto::CLIENT_DIALOG.into();
+    prompt.reply = Reply::Pane;
+    prompt.care = false;
+    prompt.held = None;
+    let recent = home
+        .recent
+        .iter_mut()
+        .find(|r| Some(&r.session) == prompt.session.as_ref())
+        .unwrap();
+    let last = recent.moments.last_mut().unwrap();
+    last.kind = MomentKind::Update;
+    last.text = "The test run finished. Both hosts accepted the new key.\n\n\
+        The backup host uses the old key for its nightly upload. I can switch it after the next upload, \
+        or I can pause the job for a minute and switch it today.\n\n\
+        Should I wait for the next upload or pause the job?".into();
     home
 }
 

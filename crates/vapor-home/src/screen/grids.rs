@@ -183,7 +183,8 @@ impl Screen {
         } else {
             Height::Low
         };
-        let wall = Wall::new(section.tiles.groups, across, rows.len(), height);
+        let place = |groups| Wall::new(groups, across, rows.len(), height);
+        let mut wall = place(section.tiles.groups);
         let cx = self.cx(which);
         let focused = cx.focused && !self.mission_detail();
         let grid = if which == Which::Missions {
@@ -198,9 +199,11 @@ impl Screen {
                 .at
                 .as_ref()
                 .map_or((0, grid.scroll.offset), |at| (at.1, at.2));
-            if let Some(place) = wall.near(column, top) {
-                part.go_to(&place.key, &self.home, &cx);
-                at = Some(place.key.clone());
+            if let Some(key) = wall.near(column, top).map(|near| near.key.clone()) {
+                part.go_to(&key, &self.home, &cx);
+                // A folded group with the highlight stands among the others, so the tiles can move.
+                wall = place(part.tiles(&self.home, &cx).groups);
+                at = Some(key);
             }
         }
         let at = at.filter(|_| focused);

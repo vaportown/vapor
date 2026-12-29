@@ -42,6 +42,7 @@ use axum::{
 use serde::Deserialize;
 use vapor_core::messaging::{
     DeliveryDecision, SENDERS, can_deliver, format_courteous_message, max_inbox_text_chars,
+    mode_in_session,
 };
 use vapor_proto::{
     InboxMessage, InboxSettle, MessageDeliveryMode, ReplySessionMessageRequest,
@@ -241,6 +242,9 @@ impl DaemonState {
             source: sender(key),
         };
         let db = self.vapor_store()?;
+        let Some(_delivery) = self.admit_delivery(record_id, Some(&wrapper)) else {
+            return Ok(Queued::NoSession);
+        };
         if put.source == "ask" {
             db.enqueue_ask_answer(&put, Self::now_secs())
         } else {
@@ -348,9 +352,13 @@ impl DaemonState {
             source: sender(key),
         };
         let db = self.vapor_store()?;
+        let Some(delivery) = self.admit_delivery(&record_id, Some(&wrapper)) else {
+            return Ok(Queued::NoSession);
+        };
         let added = db
             .inbox_put_with_meta(&put, Some(&meta), now)
             .map_err(io::Error::other)?;
+        drop(delivery);
         if added {
             if InboxMessage::is_live(key, meta.delivery_mode) {
                 self.approval_controls().wake_inbox(&record_id, &wrapper);
@@ -574,12 +582,12 @@ impl DaemonState {
             return Ok(None);
         }
         let db = self.vapor_store()?;
-        // An idle wrapper without side chat receives a main prompt. Use the
-        // prefix that it will actually type and preserve urgent delivery.
-        let effective_mode = |mode| match mode {
-            MessageDeliveryMode::BtwSideChat if !supports_btw => MessageDeliveryMode::MainTurn,
-            mode => mode,
-        };
+        // Decide by the client that the session has now. A wrapper from an earlier version says
+        // that Claude Code takes side questions. Limits follow the prefix that will be typed.
+        let client = self
+            .live_wrapper_task(wrapper_session)
+            .map(|task| task.provider);
+        let effective_mode = |id: &str, mode| mode_in_session(id, mode, client, supports_btw);
         let uncounted = crate::missions::uncounted(self, &db, wrapper_session);
         let assignments = if !uncounted
             && can_deliver(MessageDeliveryMode::MainTurn, readiness, supports_btw)
@@ -598,25 +606,17 @@ impl DaemonState {
                 let mut deliverable = Vec::with_capacity(waiting.len());
                 let mut refused = Vec::new();
                 for row in waiting {
-                    // A mission that may be at its limit gives no more work, and neither
-                    // does a check that failed.
+                    // Keep worker updates together until the mission can take more work.
                     if row.source == "work" && !assignments.contains(&row.id) {
                         continue;
                     }
-                    let held = uncounted
-                        && [
-                            "mission",
-                            vapor_core::landing::MESSAGE_SOURCE,
-                            vapor_core::monitors::MESSAGE_SOURCE,
-                        ]
-                        .contains(&row.source.as_str());
-                    if held
-                        || can_deliver(row.delivery_mode, readiness, supports_btw)
-                            == DeliveryDecision::Defer
+                    let held = uncounted && (row.source == "mission" || row.is_worker_wake());
+                    let mode = effective_mode(&row.id, row.delivery_mode);
+                    if held || can_deliver(mode, readiness, supports_btw) == DeliveryDecision::Defer
                     {
                         continue;
                     }
-                    let limit = max_inbox_text_chars(effective_mode(row.delivery_mode));
+                    let limit = max_inbox_text_chars(mode);
                     if vapor_proto::selection_effects::inbox_line_exact(&row.text, limit).is_err() {
                         refused.push((row.id.clone(), InboxSettle::TOO_LONG.to_owned()));
                     } else {
@@ -629,7 +629,7 @@ impl DaemonState {
             })
             .map_err(io::Error::other)?;
         Ok(claimed.map(|mut message| {
-            message.delivery_mode = effective_mode(message.delivery_mode);
+            message.delivery_mode = effective_mode(&message.id, message.delivery_mode);
             message
         }))
     }
@@ -872,13 +872,18 @@ mod tests {
 
     /// A daemon with one harness and one session adopted from wrapper `wrapper`.
     async fn adopted(wrapper: &str) -> (DaemonState, String) {
+        adopted_in(wrapper, ProviderKind::Claude).await
+    }
+
+    async fn adopted_in(wrapper: &str, provider: ProviderKind) -> (DaemonState, String) {
         let state = DaemonState::new(Default::default(), None, None);
+        let login = AccountId(format!("{}:work", provider.as_str()));
         state
             .upsert_account(AccountRecord {
                 facets: Default::default(),
-                id: AccountId("claude:work".into()),
+                id: login.clone(),
                 label: "work".into(),
-                provider: ProviderKind::Claude,
+                provider,
                 host_id: None,
                 pinned_host: None,
                 config_dir: None,
@@ -896,8 +901,8 @@ mod tests {
                 pid: std::process::id(),
                 host_id: Some(state.host_id().clone()),
                 session_id: SessionId(wrapper.into()),
-                account_id: AccountId("claude:work".into()),
-                provider: ProviderKind::Claude,
+                account_id: login,
+                provider,
                 cwd: "/work/project".into(),
                 rex_session: None,
                 rex_block: None,
@@ -1269,8 +1274,12 @@ mod tests {
         assert_eq!(call(&router, get(idle)).await.1, "null");
         login.usage.as_mut().unwrap().weekly.as_mut().unwrap().used = BasisPoints(8_000);
         state.upsert_account(login).await.unwrap();
-        for key in ["shepherd/btw_side_chat", "shepherd/urgent_interrupt"] {
-            let (_, body) = call(&router, get(working)).await;
+        // Claude Code takes nothing on the side, so that reminder waits for the prompt.
+        for (key, path) in [
+            ("shepherd/btw_side_chat", idle),
+            ("shepherd/urgent_interrupt", working),
+        ] {
+            let (_, body) = call(&router, get(path)).await;
             let next: InboxMessage = serde_json::from_str(&body).unwrap();
             assert_eq!(next.id, key);
             assert!(
@@ -1357,7 +1366,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_wrapper_that_would_clip_an_old_side_message_gets_the_next_whole_line() {
-        let (state, record) = adopted("wrapper-1").await;
+        let (state, record) = adopted_in("wrapper-1", ProviderKind::Codex).await;
         let db = state.vapor_store().unwrap();
         legacy_side_messages(
             &state,
@@ -1386,7 +1395,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_side_question_keeps_its_original_deadline_when_falling_back_to_main() {
-        let (state, record) = adopted("wrapper-1").await;
+        let (state, record) = adopted_in("wrapper-1", ProviderKind::Codex).await;
         legacy_side_messages(&state, &record, &[("msg/fits", 24)]);
         let row = state
             .vapor_store()
@@ -1431,7 +1440,7 @@ mod tests {
     #[tokio::test]
     async fn a_legacy_question_waits_for_an_idle_main_turn_without_side_chat() {
         use SessionDeliveryState::{ActivelyWorking, HumanActive, IdlePrompt};
-        let (state, record) = adopted("wrapper-1").await;
+        let (state, record) = adopted_in("wrapper-1", ProviderKind::Codex).await;
         legacy_side_messages(&state, &record, &[("msg/fits", 493), ("msg/over", 494)]);
         let db = state.vapor_store().unwrap();
         for (readiness, supports_btw) in [(HumanActive, true), (ActivelyWorking, false)] {
@@ -1549,8 +1558,8 @@ mod tests {
                 pid: std::process::id(),
                 host_id: Some(state.host_id().clone()),
                 session_id: SessionId("wrapper-target".into()),
-                account_id: AccountId("claude:work".into()),
-                provider: ProviderKind::Claude,
+                account_id: AccountId("codex:work".into()),
+                provider: ProviderKind::Codex,
                 cwd: "/work/project".into(),
                 rex_session: None,
                 rex_block: None,
@@ -1687,7 +1696,7 @@ mod tests {
         let reply_resp: SendSessionMessageResponse = serde_json::from_str(&reply_body).unwrap();
         assert!(reply_resp.queued);
 
-        // When supports_btw=false and session is idle, BtwSideChat downgrades to MainTurn.
+        // Claude Code gets the reply in its conversation, before it expires.
         let (status, asker_inbox) = call(
             &router,
             Request::get(
@@ -1700,7 +1709,11 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{asker_inbox}");
         let asker_msg: InboxMessage = serde_json::from_str(&asker_inbox).unwrap();
-        assert_eq!(asker_msg.delivery_mode, MessageDeliveryMode::MainTurn);
+        assert_eq!(
+            asker_msg.delivery_mode,
+            MessageDeliveryMode::UrgentInterrupt
+        );
+        assert!(asker_msg.expires_at_secs.is_some());
         assert!(asker_msg.text.contains("PR #290 is green and queued."));
         assert_eq!(asker_msg.from_session.as_deref(), Some("wrapper-target"));
 
@@ -1761,6 +1774,92 @@ mod tests {
             MessageDeliveryMode::UrgentInterrupt
         );
         assert!(urgent_msg.text.contains("Stop build now."));
+    }
+
+    // Claude Code answers `/btw` in a panel that holds the keyboard until someone closes it, and
+    // its conversation gets neither the question nor the answer.
+    #[tokio::test]
+    async fn a_question_for_claude_code_arrives_in_its_conversation() {
+        use SessionDeliveryState::{ActivelyWorking, HumanActive, IdlePrompt};
+        let (state, record) = adopted("wrapper-1").await;
+        let side = |id: &str| {
+            let meta = InboxMessageMeta {
+                delivery_mode: MessageDeliveryMode::BtwSideChat,
+                ..Default::default()
+            };
+            let queued = state.queue_session_message_with_meta(&record, id, "Which failed?", meta);
+            assert_eq!(queued.unwrap(), Queued::Queued);
+        };
+        let claim = |readiness, supports_btw| {
+            state
+                .claim_session_message("wrapper-1", readiness, supports_btw)
+                .unwrap()
+        };
+        // A wrapper from an earlier version says that it can ask on the side.
+        for supports_btw in [true, false] {
+            for (n, readiness) in [ActivelyWorking, IdlePrompt].into_iter().enumerate() {
+                for id in [
+                    format!("msg/{supports_btw}-{n}"),
+                    format!("reply/{supports_btw}/{n}"),
+                ] {
+                    side(&id);
+                    assert_eq!(claim(HumanActive, supports_btw), None);
+                    let message = claim(readiness, supports_btw).unwrap();
+                    assert_eq!(message.id, id);
+                    assert_eq!(message.delivery_mode, MessageDeliveryMode::UrgentInterrupt);
+                    assert!(message.expires_at_secs.is_some());
+                    state
+                        .settle_session_message("wrapper-1", &id, InboxSettle::SENT)
+                        .unwrap();
+                }
+            }
+            // A reminder doesn't expire, so it can wait for the prompt.
+            let id = format!("shepherd/{supports_btw}");
+            side(&id);
+            assert_eq!(claim(ActivelyWorking, supports_btw), None);
+            let message = claim(IdlePrompt, supports_btw).unwrap();
+            assert_eq!(message.id, id);
+            assert_eq!(message.delivery_mode, MessageDeliveryMode::MainTurn);
+            state
+                .settle_session_message("wrapper-1", &id, InboxSettle::SENT)
+                .unwrap();
+        }
+    }
+
+    // The session goes on with another client in the same pane. Its record follows.
+    #[tokio::test]
+    async fn a_question_follows_the_client_that_the_session_has_now() {
+        let (state, record) = adopted_in("wrapper-1", ProviderKind::Codex).await;
+        let (mut from, mut to) = (ProviderKind::Codex, ProviderKind::Claude);
+        for (id, mode) in [
+            ("msg/one", MessageDeliveryMode::UrgentInterrupt),
+            ("msg/two", MessageDeliveryMode::BtwSideChat),
+        ] {
+            state.emit_event(PoolEvent::SessionStarted {
+                session_id: SessionId("wrapper-1".into()),
+                account_id: AccountId(format!("{}:work", to.as_str())),
+                provider: to,
+                cwd: "/work/project".into(),
+                started_at_secs: DaemonState::now_secs(),
+            });
+            assert_eq!(state.get_task(&record).unwrap().provider, to);
+            let meta = InboxMessageMeta {
+                delivery_mode: MessageDeliveryMode::BtwSideChat,
+                ..Default::default()
+            };
+            state
+                .queue_session_message_with_meta(&record, id, "Which failed?", meta)
+                .unwrap();
+            let message = state
+                .claim_session_message("wrapper-1", SessionDeliveryState::ActivelyWorking, true)
+                .unwrap()
+                .unwrap();
+            assert_eq!((message.id.as_str(), message.delivery_mode), (id, mode));
+            state
+                .settle_session_message("wrapper-1", id, InboxSettle::SENT)
+                .unwrap();
+            std::mem::swap(&mut from, &mut to);
+        }
     }
 
     #[tokio::test]

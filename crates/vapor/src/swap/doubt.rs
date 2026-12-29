@@ -77,6 +77,7 @@ impl ScreenView {
             || self.folder_question.is_some()
             || self.account_copy.is_some()
             || self.model_change
+            || self.side_question
     }
 }
 
