@@ -516,7 +516,18 @@ fn a_worker_that_resumes_after_a_stop_retires_the_result_before_any_report() {
                 (id == active).then_some(state)
             })
         };
-        assert_eq!(display("m-dns-chat"), MissionState::Done);
+        // [missions.chat] Talking about the report holds it for review without
+        // undoing the saved stop. A worker starting a turn retires it below.
+        assert_eq!(display("m-dns-chat"), MissionState::Paused);
+        assert_eq!(display("unrelated"), MissionState::Done);
+        for idle in [SessionState::Done, SessionState::Closed] {
+            assert_eq!(
+                shown(&bed.mission, &bed.manager, false, |id| {
+                    (id == "m-dns-chat").then_some(idle)
+                }),
+                MissionState::Done
+            );
+        }
         assert_eq!(display("m-dns-w1"), MissionState::Paused);
         let mut ended = bed.manager.clone();
         // A closing pane can report activity until the wrapper exits. A

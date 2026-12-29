@@ -13,76 +13,73 @@ use crate::view::{CellWidth, FIELD, Form, Ground, Mark, Tone, Which, letters};
 use std::fmt::Write;
 use vapor_os::terminal::Size;
 
-/// Only single-cell marks and the letters of short status labels move.
-/// Keep the original colors so a highlight never builds up across frames.
+/// The sign of something that works. It turns, and its look stays the same.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Moving {
+struct Sign {
     at: (u16, u16),
     tone: Tone,
-    base: Look,
-    lit: Look,
-    offset: usize,
 }
 
-impl Moving {
-    fn draw(self, grid: &mut Grid, step: usize) -> bool {
+impl Sign {
+    fn turn(self, grid: &mut Grid, step: usize) -> bool {
         let y = self.at.1;
-        let mut changed = false;
-        let light = match self.tone {
-            Tone::Working => return grid.turn(self.at, motion::sign(step, y)),
-            Tone::Spin(spinner) => {
-                if self.offset == 0 {
-                    changed = grid.turn(self.at, spinner.frame(step, y));
-                }
-                spinner.lit(step, y.wrapping_add(self.offset as u16))
-            }
-            Tone::Flow => step.wrapping_sub(self.offset) % 16 < 3,
-            _ => return false,
+        let sign = match self.tone {
+            Tone::Spin(spinner) => spinner.frame(step, y),
+            _ => motion::sign(step, y),
         };
-        let look = if light { self.lit } else { self.base };
-        grid.light(self.at, look) || changed
+        grid.turn(self.at, sign)
     }
 }
 
-/// Built only when a pass is visible. Each range is one complete grapheme.
+/// A light behind words, in grays. It never touches the words themselves.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Band {
-    cue: Cue,
-    shades: [Look; 4],
+struct Light {
+    /// What it answers once. Without that, the words tell about work that goes on, and the light
+    /// that crosses the screen passes behind them.
+    cue: Option<Cue>,
+    papers: [Option<Paint>; 4],
     start: (u16, u16),
     width: u16,
+    /// Each is one whole letter.
     letters: Vec<std::ops::Range<u16>>,
 }
 
-impl Band {
-    fn draw(&self, grid: &mut Grid, ms: u64, mut changed: impl FnMut((u16, u16))) {
+impl Light {
+    fn draw(&self, grid: &mut Grid, step: usize, ms: u64, changed: &mut impl FnMut((u16, u16))) {
         let (x, y) = self.start;
         for range in &self.letters {
-            let level = self.cue.level(ms, range.start, self.width);
+            let level = match self.cue {
+                Some(cue) => cue.level(ms, range.start, self.width),
+                None => motion::passing(step, (x + range.start, y)),
+            };
             for offset in range.clone() {
                 let at = (x + offset, y);
-                if grid.light(at, self.shades[level]) && offset == range.start {
+                if grid.shade(at, self.papers[level]) && offset == range.start {
                     changed(at);
                 }
             }
         }
     }
 
-    fn new(cue: Cue, spot: &Spot, row: &Row, paper: &Paper) -> Option<Self> {
+    fn new(cue: Option<Cue>, spot: &Spot, row: &Row, paper: &Paper) -> Option<Self> {
         let What::Words(text, tone) = &spot.what else {
             return None;
         };
-        match (cue, tone) {
-            (Cue::Request(_), Tone::Pulse) if row.which == Which::Queue => {}
-            (Cue::Output { .. }, Tone::Title) if row.which == Which::Sessions && row.marked => {}
-            (Cue::Review(_), Tone::Good)
-                if row.which == Which::Sessions
-                    && row.marked
-                    && matches!(text.as_str().trim(), "○" | "✓") => {}
+        let chosen = row.which == Which::Sessions && row.marked;
+        let most = match (cue, tone) {
+            // The sign of a landing is one cell. It would only blink.
+            (None, Tone::Flow) if spot.width > 1 => spot.width,
+            (Some(Cue::Request(_)), Tone::Pulse) if row.which == Which::Queue => Cue::WIDTH,
+            (Some(Cue::Output { .. }), Tone::Title) if chosen => Cue::WIDTH,
+            (Some(Cue::Review(_)), Tone::Good)
+                if chosen && matches!(text.as_str().trim(), "○" | "✓") =>
+            {
+                Cue::WIDTH
+            }
             _ => return None,
-        }
-        let shades = paper.band(paper.look(*tone))?;
-        let limit = Cue::WIDTH
+        };
+        let papers = paper.light(paper.look(*tone))?;
+        let limit = most
             .min(spot.width)
             .min(row.margins.end().saturating_sub(spot.x));
         let mut width = 0;
@@ -103,7 +100,7 @@ impl Band {
         }
         (!spans.is_empty()).then_some(Self {
             cue,
-            shades,
+            papers,
             start: (spot.x, row.y),
             width,
             letters: spans,
@@ -118,8 +115,8 @@ pub struct Canvas {
     pub pictures: Vec<Shown>,
     pub cursor: Option<(u16, u16)>,
     /// The cells with the sign of something that works.
-    works: Vec<Moving>,
-    band: Option<Band>,
+    works: Vec<Sign>,
+    lights: Vec<Light>,
 }
 
 impl Canvas {
@@ -127,13 +124,13 @@ impl Canvas {
         Self::with_cue(frame, rows, theme, None)
     }
 
-    fn with_cue(frame: &Frame, rows: u16, theme: &Theme, cue: Option<Cue>) -> Self {
+    fn with_cue(frame: &Frame, rows: u16, theme: &Theme, mut cue: Option<Cue>) -> Self {
         let mut canvas = Self {
-            band: None,
             grid: Grid::new(frame.cols, rows),
             pictures: Vec::new(),
             cursor: None,
             works: Vec::new(),
+            lights: Vec::new(),
         };
         let papers = Papers::new(theme);
         let line = papers.own().line();
@@ -178,11 +175,16 @@ impl Canvas {
             }
             for spot in &row.spots {
                 let paper = ground.unwrap_or(own);
-                canvas.put(spot, row, paper, lit);
-                if let Some(cue) = cue
-                    && canvas.band.is_none()
+                canvas.put(spot, row, paper);
+                // A cue lights one place. The highlight already stands out, so nothing else
+                // passes there.
+                if cue.is_some()
+                    && let Some(light) = Light::new(cue, spot, row, paper)
                 {
-                    canvas.band = Band::new(cue, spot, row, paper);
+                    canvas.lights.push(light);
+                    cue = None;
+                } else if !lit {
+                    canvas.lights.extend(Light::new(None, spot, row, paper));
                 }
             }
         }
@@ -195,15 +197,15 @@ impl Canvas {
     }
 
     fn advance(&mut self, step: usize, ms: u64, mut changed: impl FnMut((u16, u16))) {
-        if let Some(band) = &self.band {
-            band.draw(&mut self.grid, ms, &mut changed);
-            if !band.cue.active(ms) {
-                self.band = None;
-            }
+        for light in &self.lights {
+            light.draw(&mut self.grid, step, ms, &mut changed);
         }
-        for cell in &self.works {
-            if cell.draw(&mut self.grid, step) {
-                changed(cell.at);
+        // The last frame of a cue has restored the paper, so nothing has to wake up for it.
+        let goes_on = |light: &Light| light.cue.is_none_or(|cue| cue.active(ms));
+        self.lights.retain(goes_on);
+        for sign in &self.works {
+            if sign.turn(&mut self.grid, step) {
+                changed(sign.at);
             }
         }
     }
@@ -222,7 +224,7 @@ impl Canvas {
         }
     }
 
-    fn put(&mut self, spot: &Spot, row: &Row, paper: &Paper, selected: bool) {
+    fn put(&mut self, spot: &Spot, row: &Row, paper: &Paper) {
         let y = row.y;
         let art = paper.art();
         let end = spot.x.saturating_add(spot.width).min(row.margins.end());
@@ -262,46 +264,11 @@ impl Canvas {
                     let before = &text.as_str()[..text.as_str().len() - word.len()];
                     let x = spot.x.saturating_add(before.width() as u16);
                     if x < end {
-                        let mark = Moving {
+                        self.works.push(Sign {
                             at: (x, y),
                             tone: *tone,
-                            base: look,
-                            lit: if selected { look } else { paper.glow(look) },
-                            offset: 0,
-                        };
-                        self.works.push(mark);
-                        // Only a measured answer lights up the empty space
-                        // between the title and its right-aligned details.
-                        if matches!(tone, Tone::Spin(spin) if spin.has_output())
-                            && !selected
-                            && row.form == Form::Row
-                        {
-                            for pair in row.spots.windows(2) {
-                                let from = pair[0].x.saturating_add(pair[0].width);
-                                let gap = pair[1].x.saturating_sub(from);
-                                if gap >= 5 {
-                                    for offset in [1, 3] {
-                                        self.works.push(Moving {
-                                            at: (from + gap / 4 * offset, y),
-                                            base: paper.plain(),
-                                            offset: usize::from(offset),
-                                            ..mark
-                                        });
-                                    }
-                                }
-                            }
-                        }
+                        });
                     }
-                } else if *tone == Tone::Flow && (!selected || word.trim_end() == "◌") {
-                    let lit = paper.glow(look);
-                    self.works
-                        .extend((spot.x..end).enumerate().map(|(offset, x)| Moving {
-                            at: (x, y),
-                            tone: *tone,
-                            base: look,
-                            lit,
-                            offset,
-                        }));
                 }
                 if art.is_none() {
                     return;
@@ -513,11 +480,11 @@ impl Painter {
         }
         self.clear_pictures(out);
         Canvas {
-            band: None,
             grid: Grid::new(cols, rows),
             pictures: Vec::new(),
             cursor: None,
             works: Vec::new(),
+            lights: Vec::new(),
         }
     }
 
@@ -591,7 +558,7 @@ impl Painter {
         let works = self
             .shown
             .as_ref()
-            .is_some_and(|c| !c.works.is_empty() || c.band.is_some());
+            .is_some_and(|c| !c.works.is_empty() || !c.lights.is_empty());
         let long = if self.elsewhere {
             motion::SLOW
         } else {
@@ -646,6 +613,10 @@ impl Painter {
         self.goes_on(ms);
         let size = (frame.cols, rows);
         let mut new = Canvas::with_cue(frame, rows, &self.theme, cue);
+        if self.elsewhere {
+            // At the edge of someone's view, only the signs turn.
+            new.lights.clear();
+        }
         if self.theme.moves() {
             new.advance(self.step, ms, |_| {});
         }
@@ -1063,9 +1034,9 @@ mod tests {
 
     // [screen.fast] [sessions.live]
     #[test]
-    fn only_measured_output_lights_the_gap_and_no_letter_changes() {
-        let frame = |output| {
-            let spin = motion::Spinner::new(vapor_proto::home::Client::Codex, None, output);
+    fn measured_output_quickens_the_sign_and_moves_nothing_else() {
+        let turns = |output| {
+            let spin = motion::Spinner::new(Client::Codex, None, output);
             let row = Line::new(
                 "s",
                 vec![
@@ -1074,27 +1045,33 @@ mod tests {
                 ],
             )
             .right(vec![Piece::new(Tone::Dim, "now")]);
-            Stack {
+            let frame = Stack {
                 parts: vec![(Which::Sessions, vec![row])],
                 ..Stack::default()
             }
-            .place(48, 6, &mut Scroll::default())
+            .place(48, 6, &mut Scroll::default());
+            let mut canvas = Canvas::new(&frame, 6, &moving());
+            let [sign] = canvas.works[..] else {
+                panic!("{:?}", canvas.works)
+            };
+            let first = looks(&canvas.grid);
+            let mut turns = 0;
+            for step in 0..32 {
+                canvas.advance(step, 0, |at| {
+                    assert_eq!(at, sign.at);
+                    turns += 1;
+                });
+                let mut fresh = Canvas::new(&frame, 6, &moving());
+                fresh.turn(step);
+                assert_eq!(canvas.grid, fresh.grid);
+                assert_eq!(looks(&canvas.grid), first);
+                let text = canvas.grid.text();
+                assert!(text.contains(" Task") && text.contains("now"));
+            }
+            turns
         };
-        let waiting = Canvas::new(&frame(0), 6, &moving());
-        assert_eq!(waiting.works.len(), 1);
-        let frame = frame(230);
-        let mut canvas = Canvas::new(&frame, 6, &moving());
-        assert_eq!(canvas.works.len(), 3);
-        let gap = &canvas.works[1..];
-        assert!(gap.iter().all(|cell| (9..43).contains(&cell.at.0)));
-        for step in 0..32 {
-            canvas.turn(step);
-            let mut fresh = Canvas::new(&frame, 6, &moving());
-            fresh.turn(step);
-            assert_eq!(canvas.grid, fresh.grid);
-            let text = canvas.grid.text();
-            assert!(text.contains(" Task") && text.contains("now"));
-        }
+        let [waiting, slow, fast] = [0, 90, 230].map(turns);
+        assert!(waiting < slow && slow < fast, "{waiting} {slow} {fast}");
     }
 
     // [screen.fast] [sessions.live]
@@ -1127,14 +1104,11 @@ mod tests {
                 assert_eq!(p.wake_at(), None);
                 let base = p.shown.clone().unwrap();
                 assert!(!p.draw_with(&frame, 6, 0, Some(cue)).is_empty());
-                let band = p.shown.as_ref().unwrap().band.as_ref().unwrap();
-                for look in &band.shades[1..] {
-                    let (Some(Paint::Rgb(ink)), Some(Paint::Rgb(paper))) = (look.ink, look.paper)
-                    else {
-                        panic!()
-                    };
-                    assert!(ink.contrast(paper) >= 4.6);
-                }
+                let shown = p.shown.as_ref().unwrap();
+                assert_eq!(shown.lights.len(), 1);
+                let cells = looks(&shown.grid).into_iter().zip(looks(&base.grid));
+                let lit: Vec<_> = cells.filter(|(now, before)| now != before).collect();
+                assert_eq!(lit.len(), 1, "{lit:?}");
                 assert!(!p.step(200).is_empty());
                 assert!(!p.step(400).is_empty());
                 assert_eq!(p.shown.as_ref().unwrap(), &base);
@@ -1146,7 +1120,7 @@ mod tests {
 
     // [screen.fast] [sessions.live] [screen.widths]
     #[test]
-    fn the_band_repaints_whole_letters_on_one_line_and_leaves_no_trace() {
+    fn a_light_passes_behind_whole_letters_on_one_line_and_leaves_no_trace() {
         let title = "e\u{301}鍵👩‍🚀 مرحبا 1234567890界more";
         let row = Line {
             marked: true,
@@ -1186,21 +1160,10 @@ mod tests {
             let mut old = base.grid.clone();
             let mut p = Painter::new(theme);
             p.draw_with(&frame, 6, 0, Some(cue));
-            let band = p.shown.as_ref().unwrap().band.as_ref().unwrap();
-            assert!(band.width <= 24 && band.letters.len() < usize::from(band.width));
-            for look in band.shades {
-                assert_eq!(
-                    Look {
-                        paper: None,
-                        ..look
-                    },
-                    Look::default()
-                );
-                let Some(Paint::Rgb(paper)) = look.paper else {
-                    panic!()
-                };
-                assert!(paper.contrast(colors.ink) >= 4.6);
-            }
+            let [light] = &p.shown.as_ref().unwrap().lights[..] else {
+                panic!()
+            };
+            assert!(light.width <= 24 && light.letters.len() < usize::from(light.width));
             for step in 0..=14 {
                 let ms = step * motion::STEP;
                 let bytes = p.step(ms);
@@ -1248,12 +1211,139 @@ mod tests {
                 ..moving()
             },
         ] {
-            assert!(
-                Canvas::with_cue(&frame, 6, &theme, Some(cue))
-                    .band
-                    .is_none()
-            );
+            let canvas = Canvas::with_cue(&frame, 6, &theme, Some(cue));
+            assert!(canvas.lights.is_empty());
         }
+    }
+
+    // [screen.rows] Words never shimmer. Only the paper behind them does, in gray.
+    #[test]
+    fn a_light_is_gray_and_changes_nothing_about_the_words() {
+        const ROWS: u16 = 48;
+        let spin = motion::Spinner::new(Client::Claude, None, 400);
+        let tones = [
+            Tone::Flow,
+            Tone::Pulse,
+            Tone::Spin(spin),
+            Tone::Working,
+            Tone::Good,
+            Tone::Title,
+            Tone::Text,
+        ];
+        let texts = [
+            "Landing · demo/site#8 2/3 checks passed",
+            "Task",
+            "●",
+            "✓",
+            "↗",
+        ];
+        let part = |which, marked: usize| {
+            let pairs = tones
+                .iter()
+                .flat_map(|tone| texts.map(|text| (*tone, text)));
+            let rows = pairs.enumerate().map(|(i, (tone, text))| Line {
+                marked: i == marked,
+                ..Line::new(i.to_string(), vec![Piece::new(tone, text)])
+                    .right(vec![Piece::new(tone, "Landing")])
+            });
+            let stack = Stack {
+                parts: vec![(which, rows.collect())],
+                ..Stack::default()
+            };
+            stack.place(90, ROWS, &mut Scroll::default())
+        };
+        let colors = |ink, paper| {
+            Some(Colors {
+                ink: Rgb([ink; 3]),
+                paper: Rgb([paper; 3]),
+            })
+        };
+        // The ink of the last one is hard to read, so only words in Vapor's own colors get a light.
+        let inks = [(237, 10), (230, 20), (28, 255), (20, 239), (130, 100)];
+        let themes = inks.map(|(ink, paper)| Theme {
+            colors: colors(ink, paper),
+            ..moving()
+        });
+        // Nobody knows which grays fit unknown colors, and few colors have none.
+        let without = [
+            Theme {
+                colors: None,
+                ..moving()
+            },
+            Theme {
+                depth: Depth::Few,
+                ..moving()
+            },
+        ];
+        let output = Cue::Output {
+            start: 0,
+            until: Cue::PASS,
+        };
+        let marked = |tone: usize, text: usize| tone * texts.len() + text;
+        for (which, row, cue) in [
+            (Which::Sessions, marked(0, 0), None),
+            (Which::Sessions, marked(5, 0), Some(output)),
+            (Which::Sessions, marked(4, 3), Some(Cue::Review(0))),
+            (Which::Queue, marked(1, 0), Some(Cue::Request(0))),
+        ] {
+            let frame = part(which, row);
+            for (theme, lights) in themes
+                .iter()
+                .map(|theme| (theme, true))
+                .chain(without.iter().map(|theme| (theme, false)))
+            {
+                let base = Canvas::new(&frame, ROWS, theme).grid;
+                let (words, before) = (still(&base), looks(&base));
+                let mut canvas = Canvas::with_cue(&frame, ROWS, theme, cue);
+                let mut lit = 0;
+                for step in 0..200 {
+                    canvas.advance(step, step as u64 * motion::STEP, |_| {});
+                    assert_eq!(still(&canvas.grid), words);
+                    let cells = looks(&canvas.grid).into_iter().zip(&before);
+                    for (i, (now, before)) in cells.enumerate() {
+                        let paper = before.paper;
+                        assert_eq!(Look { paper, ..now }, *before, "step {step}, {cue:?}");
+                        if now.paper == paper {
+                            continue;
+                        }
+                        // The highlight stands out already. Only a cue can light its row.
+                        let y = (i / usize::from(frame.cols)) as u16;
+                        let row = frame.rows.iter().find(|row| row.y == y).unwrap();
+                        let tone = tones[row.key.parse::<usize>().unwrap() / texts.len()];
+                        let may = if row.marked {
+                            cue.is_some()
+                        } else {
+                            tone == Tone::Flow
+                        };
+                        assert!(may, "step {step}, {cue:?}, {tone:?}");
+                        lit += 1;
+                        let Some(Paint::Rgb(gray @ Rgb([r, g, b]))) = now.paper else {
+                            panic!("{now:?}")
+                        };
+                        assert!(r == g && g == b, "{gray:?}");
+                        let ink = match now.ink {
+                            Some(Paint::Rgb(ink)) => ink,
+                            _ => theme.colors.unwrap().ink,
+                        };
+                        assert!(gray.contrast(ink) >= 4.6, "{ink:?} on {gray:?}");
+                    }
+                }
+                assert_eq!(lit > 0, lights, "{theme:?}, {cue:?}");
+            }
+        }
+    }
+
+    /// The look of each cell.
+    fn looks(grid: &Grid) -> Vec<Look> {
+        let runs = grid.runs().into_iter();
+        runs.flat_map(|run| std::iter::repeat_n(run.look, run.width.into()))
+            .collect()
+    }
+
+    /// The words, with the same sign for whatever turns.
+    fn still(grid: &Grid) -> String {
+        let turns = |c: char| ('\u{2800}'..='\u{28ff}').contains(&c) || c == '●';
+        grid.text().replace(turns, "●")
     }
 
     // [screen.fast]
@@ -1303,6 +1393,29 @@ mod tests {
         painter.elsewhere = true;
         painter.draw(&at_work(true), 6, 0);
         assert_eq!(painter.wake_at(), Some(motion::SLOW));
+        // No light passes at the edge of someone's view. What it lit is restored at once.
+        let landing = Stack {
+            parts: vec![(
+                Which::Sessions,
+                vec![Line::new(
+                    "s",
+                    vec![Piece::new(Tone::Flow, "Landing · checks passed")],
+                )],
+            )],
+            ..Stack::default()
+        }
+        .place(40, 6, &mut Scroll::default());
+        painter.elsewhere = false;
+        painter.draw(&landing, 6, 0);
+        while painter.shown.as_ref().unwrap().grid == Canvas::new(&landing, 6, &moving()).grid {
+            let at = painter.wake_at().unwrap();
+            painter.step(at);
+        }
+        painter.elsewhere = true;
+        assert_ne!(painter.draw(&landing, 6, 0), "");
+        let shown = painter.shown.as_ref().unwrap();
+        assert_eq!(shown.grid, Canvas::new(&landing, 6, &moving()).grid);
+        assert_eq!(painter.wake_at(), None);
     }
 
     #[test]

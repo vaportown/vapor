@@ -4394,6 +4394,50 @@ fn finished_mission(result: &str) -> Need {
     }
 }
 
+// [missions.chat] [queue.first] [screen.widths] [screen.tap]
+#[test]
+fn a_finished_mission_distinguishes_a_later_idle_chat_from_the_result() {
+    let mut home = sample::busy();
+    let mission = &mut home.missions[0];
+    mission.state = vapor_proto::home::MissionState::Done;
+    mission.next_check = None;
+    let chat = mission.chat.clone().unwrap();
+    let mut result = finished_mission("The records match.");
+    result.mission = Some(mission.id.clone());
+    result.since = NOW - 13 * 3600;
+    home.needs = vec![result.clone()];
+    let pos = home.sessions.iter().position(|s| s.id == chat).unwrap();
+    let queue = entered(&home);
+    home.sessions[pos].updated = result.since;
+    assert!(!draw(&queue, &home, WIDE).contains("Chat idle"));
+    home.sessions[pos].updated = NOW - 60;
+    for cols in [40, 60, 80, 122] {
+        let all = FromDaemon::Event(HomeEvent::All(Box::new(home.clone())));
+        let mut screen = at_the_queue((cols, 30), all);
+        let frame = screen.frame();
+        for words in ["Chat idle", "13h", "The records match."] {
+            assert!(
+                place(frame, words).is_some(),
+                "{cols}: {words} in {:?}",
+                on_screen(frame)
+            );
+        }
+        let (col, row) = place(frame, "Open mission").unwrap();
+        screen.input(Input::Tap { col, row }, 3_000);
+        let frame = screen.frame();
+        assert_eq!(frame.rows[frame.target().unwrap()].key, home.missions[0].id);
+        assert!(!asked(&mut screen).iter().any(|request| matches!(
+            request,
+            HomeRequest::Open { .. } | HomeRequest::Answer { .. }
+        )));
+    }
+    home.sessions[pos].state = SessionState::Working;
+    assert!(!draw(&queue, &home, WIDE).contains("Chat idle"));
+    home.sessions[pos].state = SessionState::Done;
+    home.missions[0].chat = None;
+    assert!(!draw(&queue, &home, WIDE).contains("Chat idle"));
+}
+
 // [queue.unsure] [queue.changed] [screen.widths]
 #[test]
 fn a_dialog_and_a_result_are_not_two_questions() {
