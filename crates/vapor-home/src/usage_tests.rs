@@ -1001,17 +1001,21 @@ fn all_logins_are_empty_only_if_nothing_is_left_where_no_work_can_go() {
             waits: false,
         });
     };
-    let others: [fn(&mut Login); 3] = [
+    let others: [fn(&mut Login); 4] = [
         separate,
         |login| login.by_name = true,
         |login| login.windows.clear(),
+        // Codex can report its five hours alone.
+        |login| login.windows.retain(Window::is_five_hours),
     ];
     for change in others {
         let mut home = busy();
         for login in &mut home.usage.logins {
             login.state = LoginState::Ready;
         }
-        change(&mut home.usage.logins[0]);
+        let login = &mut home.usage.logins[0];
+        change(login);
+        assert!(login.windows.iter().all(|window| window.left > 0));
         assert!(says(&home).contains(some), "{}", says(&home));
     }
 }
