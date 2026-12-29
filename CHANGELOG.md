@@ -11,6 +11,7 @@ The [release page](https://github.com/vaportown/vapor/releases) describes the ve
 - **Go to a session that has a dialog open.** Some clients report an open dialog and don’t say what it asks. Needs you gives such a session a row of its own with **Open** and **Read message**. A question or a permission request that Vapor can read keeps its own answers.
 - **Answer only what is still open.** When a session closes, changes its login, or loses its connection, the buttons of its question or permission request disappear. A request that returns with the connection brings no second alert.
 - **Archive a mission by its latest result.** When a worker resumes, or its task changes after the mission reported a result, that result leaves Needs you. **Archive** refuses a result that is out of date.
+- **Hear the current state of a pull request.** While a session works, its pull request can pass another review, leave the merge queue, or merge. At its next prompt, the session hears the latest result once. Vapor could ask for a review that was already done, or tell you to take a pull request out of a queue that it had left.
 
 ## 0.8.20 (prerelease)
 
