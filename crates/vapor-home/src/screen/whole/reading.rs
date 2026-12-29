@@ -404,7 +404,11 @@ fn the_words_of_the_last_row_are_text_too() {
         });
         let (words, (col, row)) = words.unwrap_or_else(|| panic!("{}", text(screen)));
         let end = (col + words.width() as u16 - 1, row);
-        select(screen, ((col, row), end), 10_000);
+        down(screen, (col, row), 10_000);
+        drag(screen, end, 10_200);
+        // How much is selected isn't said here as long as the pointer is on these words.
+        assert_eq!(lit(screen).trim(), words.trim(), "{cols}x{rows}");
+        up(screen, end, 10_250);
         assert_eq!(copied(screen), [words.trim()], "{cols}x{rows}");
     }
 }
