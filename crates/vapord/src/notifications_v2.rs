@@ -176,6 +176,15 @@ fn body_text(message: &str) -> Option<String> {
     (!text.trim().is_empty()).then_some(text)
 }
 
+/// [queue.changed] A delayed store write must not turn an old terminal
+/// report into a prompt for a different login or a newer request.
+pub(crate) fn current_prompt(task: &TaskRecord, content: &Content) -> bool {
+    task.account_id.as_ref().map(|a| &a.0) == content.refs.harness.as_ref()
+        && task.attention.as_ref().is_some_and(|a| {
+            need_of(a.kind) == content.need && body_text(&a.message) == content.body
+        })
+}
+
 /// The durable record holds a status message. The authenticated wrapper supplies
 /// any live choices to the person's screen separately.
 fn detected(task: &TaskRecord, need: Need, message: &str) -> Content {
@@ -479,6 +488,9 @@ pub(crate) fn reconcile_at_start(state: &DaemonState) -> Result<(), String> {
     }
     let db = state.vapor_store().map_err(|e| e.to_string())?;
     withdraw_ended(state, &db)?;
+    db.reconcile_mission_results(&state.host_id().0, DaemonState::now_secs(), |saved| {
+        vapor_core::missions::Manager::decode(saved).is_ok_and(|manager| manager.has_pending_work())
+    })?;
     wake_readers(state, &db);
     Ok(())
 }
@@ -1247,12 +1259,17 @@ mod tests {
     }
 
     async fn adopt(state: DaemonState, session: &str) -> (DaemonState, String) {
-        let task = state
+        let task = register_terminal(&state, session, "claude:work").await;
+        (state, task.id)
+    }
+
+    async fn register_terminal(state: &DaemonState, session: &str, login: &str) -> TaskRecord {
+        state
             .adopt_session(AdoptSessionRequest {
                 pid: std::process::id(),
                 host_id: Some(state.host_id().clone()),
                 session_id: SessionId(session.into()),
-                account_id: AccountId("claude:work".into()),
+                account_id: AccountId(login.into()),
                 provider: ProviderKind::Claude,
                 cwd: "/w".into(),
                 rex_session: None,
@@ -1260,8 +1277,7 @@ mod tests {
                 native_session_id: None,
             })
             .await
-            .unwrap();
-        (state, task.id)
+            .unwrap()
     }
 
     fn status(state: &DaemonState, session: &str, attention: Option<(AttentionKind, &str)>) {
@@ -1356,6 +1372,65 @@ mod tests {
                 ..ListQuery::default()
             })
             .unwrap()
+    }
+
+    // [queue.changed] A registration can precede the switch report.
+    #[tokio::test]
+    async fn registration_of_a_terminal_session_retires_only_the_previous_logins_question() {
+        let (state, id) = adopted("s1").await;
+        status(&state, "s1", Some((AttentionKind::Question, "Which file?")));
+        let before = needs::read(&state);
+        assert_eq!(before.len(), 1);
+        register_terminal(&state, "s1", "claude:work").await;
+        assert_eq!(needs::read(&state), before);
+        let task = register_terminal(&state, "s1", "claude:other").await;
+        assert_eq!(task.id, id);
+        assert_eq!(task.state, TaskState::Working);
+        assert!(task.attention.is_none());
+        assert!(needs::read(&state).is_empty());
+        assert!(rows(&state, false).is_empty());
+        status(&state, "s1", Some((AttentionKind::Question, "Which file?")));
+        assert_ne!(needs::read(&state)[0].id, before[0].id);
+    }
+
+    // [queue.changed] A switch leaves a separate question from `vapor ask` open.
+    #[tokio::test]
+    async fn registration_of_a_worker_retires_only_the_previous_logins_prompt() {
+        let (state, id) = adopted("s1").await;
+        let mut worker = state.get_task(&id).unwrap();
+        worker.origin = vapor_proto::TaskOrigin::Dispatch;
+        state.hold_tasks().upsert(worker);
+        let register = async |login: &str| {
+            let request = vapor_proto::AttachTaskRequest {
+                pid: std::process::id(),
+                host_id: Some(state.host_id().clone()),
+                session_id: SessionId("s1".into()),
+                account_id: AccountId(login.into()),
+                rex_block: None,
+                native_session_id: None,
+            };
+            state.attach_task(&id, request).await.unwrap().unwrap()
+        };
+        let ask = post_ask(
+            &state,
+            json!({"request_id":"a", "title":"Which branch?", "session":"s1"}),
+        )
+        .await;
+        let declared = needs::read(&state);
+        status(
+            &state,
+            "s1",
+            Some((AttentionKind::Permission, "Run tests?")),
+        );
+        let before = needs::read(&state);
+        assert_eq!(before.len(), 2);
+        register("claude:work").await;
+        assert_eq!(needs::read(&state), before);
+        let task = register("claude:other").await;
+        assert_eq!(task.state, TaskState::Working);
+        assert!(task.attention.is_none());
+        assert_eq!(needs::read(&state), declared);
+        assert_eq!(rows(&state, false), [ask]);
     }
 
     // [queue.next] A full page of newer questions used to hide the oldest one.

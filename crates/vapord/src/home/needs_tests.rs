@@ -942,32 +942,196 @@ async fn the_local_person_can_turn_both_idle_requests_on_and_off() {
 }
 
 // [queue.changed] [queue.answer-once]
-#[tokio::test]
-async fn only_the_current_client_question_can_receive_a_choice() {
-    let state = state();
-    session(&state, "q1").await;
-    let (token, _) = state.tokens().issue("q1", "report").unwrap().unwrap();
+fn client_question(state: &DaemonState) {
     state.emit_event(PoolEvent::SessionStatus {
         session_id: SessionId("q1".into()),
         activity: SessionActivity::NeedsYou,
         attention: Some(TaskAttention {
             kind: AttentionKind::Question,
-            message: "A question is waiting.".into(),
+            message: "Waiting for your answer".into(),
             since_secs: 1,
         }),
         detail: None,
     });
-    let initial = read(&state).remove(0);
-    let path = "/v2/question/timed";
+}
+
+// [queue.changed] The same process can be waiting for a different request.
+#[tokio::test]
+async fn the_next_prompt_cannot_inherit_an_old_questions_choices() {
+    let state = state();
+    session(&state, "q1").await;
+    let (token, _) = state.tokens().issue("q1", "report").unwrap().unwrap();
+    client_question(&state);
     let report = json!({"session_id":"q1", "instance":INSTANCE, "form":{
         "id":1,"original":"Which target?", "input":{"choices":["Desktop","Phone"]}
     }});
+    let mut earlier = Box::pin(post(
+        &state,
+        wrapper(),
+        &token,
+        "/v2/question/timed",
+        &report,
+    ));
+    let first = tokio::select! {
+        _ = &mut earlier => panic!("the first poll ended before an answer"),
+        mut items = until(&state, |ns| ns[0].reply != wire::Reply::Pane) => items.remove(0),
+    };
+    prompts(&state, "q1", None);
+    assert!(read(&state).is_empty());
+    client_question(&state);
+    let second = read(&state).remove(0);
+    assert_ne!(first.id, second.id);
+    assert_eq!(second.kind, NeedKind::CheckSession);
+    assert_eq!(second.reply, wire::Reply::Pane);
+    assert_ne!(first.seen, second.seen);
+    assert!(!second.text.contains("Which target?"));
+    assert!(
+        answer(&state, second.id, first.seen, Given::One("pick-1".into()))
+            .await
+            .is_err()
+    );
+}
+
+// [queue.changed] A worker can close before its detected record is withdrawn.
+#[tokio::test]
+async fn a_closed_worker_keeps_only_the_explicit_mission_question() {
+    let state = state();
+    let session = session(&state, "q1").await;
+    let mut question = content("Send the report?", Some(&session), TEXT);
+    question.refs.mission = Some("m1".into());
+    open(&state, question, 1);
+    client_question(&state);
+    let db = state.vapor_store().unwrap();
+    let mut detected = db
+        .needs_you()
+        .unwrap()
+        .into_iter()
+        .find(|row| row.content.origin.how == How::Detected)
+        .unwrap();
+    detected.content.refs.mission = Some("m1".into());
+    assert!(need(&state, Some(&db), &detected, None).is_some());
+    state
+        .change_session(&session, |task| {
+            task.facets
+                .insert(actions::ENDED.into(), json!(actions::Ended::Closed));
+        })
+        .await;
+    assert!(need(&state, Some(&db), &detected, None).is_none());
+    assert_eq!(read(&state)[0].text, "Send the report?");
+}
+
+// [queue.changed] Closing a dialog doesn't tell Vapor that anyone answered it.
+#[tokio::test]
+async fn a_dismissed_dialog_does_not_claim_an_answer() {
+    let state = state();
+    session(&state, "q1").await;
+    client_question(&state);
+    let old = read(&state).remove(0);
+    prompts(&state, "q1", None);
+    assert_eq!(
+        find(&state, old.id).await,
+        Err(No::new(Refusal::Gone, "That prompt ended."))
+    );
+}
+
+// [queue.changed] The session can move on before its old status is cleared.
+#[tokio::test]
+async fn a_replaced_prompt_does_not_say_its_session_closed() {
+    let state = state();
+    let id = session(&state, "q1").await;
+    client_question(&state);
+    let old = read(&state).remove(0);
+    let mut task = state.get_task(&id).unwrap();
+    task.attention = None;
+    task.state = vapor_proto::TaskState::Working;
+    state.hold_tasks().upsert(task);
+    assert!(read(&state).is_empty());
+    assert_eq!(find(&state, old.id).await, Err(changed()));
+}
+
+// [queue.changed] A failed read cannot keep choices alive after the caller leaves.
+#[tokio::test]
+async fn an_interrupted_queue_rechecks_both_kinds_of_live_question() {
+    let dir = crate::TempDir::new("queue-live");
+    let state = DaemonState::new(Default::default(), Some(dir.join("pool.json")), None)
+        .with_home_dir(dir.to_path_buf());
+    session(&state, "q1").await;
+    let (token, agent) = state.tokens().issue("q1", "report").unwrap().unwrap();
+    client_question(&state);
+    let report = json!({"session_id":"q1", "instance":INSTANCE, "form":{
+        "id":1,"original":"Which target?", "input":{"choices":["Desktop","Phone"]}
+    }});
+    let field = json!({"prompt":"Which job?","labels":["Test","Build"],"many":false});
+    let mut poll = Box::pin(post(
+        &state,
+        wrapper(),
+        &token,
+        "/v2/question/timed",
+        &report,
+    ));
+    let mut call = Box::pin(post(
+        &state,
+        wrapper(),
+        &agent,
+        vapor_notify::question::ASK,
+        &field,
+    ));
+    let shown = tokio::select! {
+        _ = &mut poll => panic!("the client returned early"),
+        _ = &mut call => panic!("the hook returned early"),
+        items = until(&state, |ns| ns.len() == 2 && ns.iter().all(|n| n.kind == NeedKind::Question)) => items,
+    };
+    let raw = vapor_store::sqlite_ffi::open_raw_for_tests(state.database_path().unwrap()).unwrap();
+    raw.execute_batch("ALTER TABLE notifications RENAME TO unavailable")
+        .unwrap();
+    assert!(state.vapor_store().unwrap().needs_you().is_err());
+    assert_eq!(read(&state), shown);
+    drop(call);
+    drop(poll);
+    let after = read(&state);
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].kind, NeedKind::CheckSession);
+    assert_eq!(after[0].reply, wire::Reply::Pane);
+    assert!(!after[0].text.contains("Which target?"));
+    raw.execute_batch("ALTER TABLE unavailable RENAME TO notifications")
+        .unwrap();
+    assert_eq!(read(&state), after);
+}
+
+// [queue.answer-once]
+#[tokio::test]
+async fn only_the_current_client_question_can_receive_a_choice() {
+    let state = state();
+    session(&state, "q1").await;
+    let (token, _) = state.tokens().issue("q1", "report").unwrap().unwrap();
+    client_question(&state);
+    let initial = read(&state).remove(0);
+    let path = "/v2/question/timed";
+    assert_eq!(initial.kind, NeedKind::CheckSession);
+    let report = json!({"session_id":"q1", "instance":INSTANCE, "form":{
+        "id":1,"original":"Which target?", "input":{"choices":["Desktop","Phone"]}
+    }});
+    // [queue.unsure] A disconnected poll cannot receive these choices.
+    let mut interrupted = Box::pin(post(&state, wrapper(), &token, path, &report));
+    let shown = tokio::select! {
+        _ = &mut interrupted => panic!("the first poll ended before an answer"),
+        items = until(&state, |ns| ns[0].seen != initial.seen) => items,
+    };
+    assert_eq!(labels(&shown[0].reply), ["Desktop", "Phone"]);
+    drop(interrupted);
+    let after = read(&state).remove(0);
+    assert_eq!(after.id, initial.id);
+    assert_eq!(after.kind, NeedKind::CheckSession);
+    assert_eq!(after.reply, wire::Reply::Pane);
+    assert!(!after.text.contains("Which target?"));
+
     let show = post(&state, wrapper(), &token, path, &report);
     let person = async {
         let need = until(&state, |needs| needs[0].seen != initial.seen)
             .await
             .remove(0);
         assert_eq!(need.text, "Which target?");
+        assert_eq!(need.kind, NeedKind::Question);
         assert_eq!(labels(&need.reply), ["Desktop", "Phone"]);
         for (seen, choice) in [(initial.seen, "pick-2"), (need.seen.clone(), ALLOW)] {
             assert!(
@@ -994,6 +1158,24 @@ async fn only_the_current_client_question_can_receive_a_choice() {
         );
     };
     tokio::join!(person, reply);
+}
+
+// [queue.unsure] A timed poll can expire without the client renewing it.
+#[tokio::test(start_paused = true)]
+async fn when_the_last_poll_ends_only_the_session_can_receive_the_answer() {
+    let state = state();
+    session(&state, "q1").await;
+    let (token, _) = state.tokens().issue("q1", "report").unwrap().unwrap();
+    client_question(&state);
+    let report = json!({"session_id":"q1", "instance":INSTANCE, "form":{
+        "id":1,"original":"Which target?", "input":{"choices":["Desktop","Phone"]}
+    }});
+    let (status, _) = post(&state, wrapper(), &token, "/v2/question/timed", &report).await;
+    assert_eq!(status, StatusCode::OK);
+    let need = read(&state).remove(0);
+    assert_eq!(need.reply, wire::Reply::Pane);
+    assert_eq!(need.kind, NeedKind::CheckSession);
+    assert!(!need.text.contains("answer"));
 }
 
 // [queue.answer-once]
@@ -1097,6 +1279,9 @@ async fn opencode_needs_a_wrapper_and_a_separate_persons_permission() {
         assert_eq!(status, StatusCode::OK);
         let selection: vapor_notify::question::Selection = serde_json::from_slice(&body).unwrap();
         assert_eq!(selection.values, ["Allow once"]);
+        let confirming = read(&state).remove(0);
+        assert_eq!(confirming.kind, NeedKind::CheckSession);
+        assert!(labels(&confirming.reply).is_empty());
         let receipt = vapor_notify::question::OpenCode::Receipt {
             id: selection.id,
             accepted: true,
@@ -1112,6 +1297,27 @@ async fn opencode_needs_a_wrapper_and_a_separate_persons_permission() {
     };
     tokio::join!(response, person);
     assert!(read(&state).is_empty());
+}
+
+// [queue.changed] The hook's connection can outlive its session.
+#[tokio::test]
+async fn a_native_question_disappears_when_its_worker_is_dismissed() {
+    let state = state();
+    let id = session(&state, "worker").await;
+    let (_, agent) = state.tokens().issue("worker", "report").unwrap().unwrap();
+    let field = json!({"prompt":"Which target?","labels":["Desktop","Phone"],"many":false});
+    let path = vapor_notify::question::ASK;
+    let mut call = Box::pin(post(&state, wrapper(), &agent, path, &field));
+    let shown = tokio::select! {
+        _ = &mut call => panic!("the hook returned before the person answered"),
+        mut items = until(&state, |ns| !ns.is_empty()) => items.remove(0),
+    };
+    assert_eq!(shown.session.as_deref(), Some(id.as_str()));
+    assert!(state.dismiss_task(&id).await.unwrap());
+    assert!(read(&state).is_empty());
+    let late = answer(&state, shown.id, shown.seen, Given::One("0".into())).await;
+    assert_eq!(late.unwrap_err().0, Refusal::Changed);
+    assert_eq!(call.await.0, StatusCode::GONE);
 }
 
 // [queue.answer-once]

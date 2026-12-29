@@ -332,7 +332,14 @@ impl VaporStore {
                 ],
             )?;
             if let Subject::Mission(mission) = owner {
-                missions::work_changed(conn, mission, current.id, Some(folder), now)?;
+                missions::work_changed(
+                    conn,
+                    &self.device.host,
+                    mission,
+                    current.id,
+                    Some(folder),
+                    now,
+                )?;
             }
             Ok(current)
         })
@@ -495,14 +502,14 @@ impl VaporStore {
             notice::changed(conn, &self.device.host, &current, edit, at)?;
             if !current.open() || current.owner != owner {
                 if let Subject::Mission(from) = &owner {
-                    missions::work_changed(conn, from, id, None, at)?;
+                    missions::work_changed(conn, &self.device.host, from, id, None, at)?;
                 }
                 if current.open()
                     && let Subject::Mission(to) = &current.owner
                 {
                     let folder =
                         destination.ok_or("Read the destination mission's folder first.")?;
-                    missions::work_changed(conn, to, id, Some(folder), at)?;
+                    missions::work_changed(conn, &self.device.host, to, id, Some(folder), at)?;
                 }
             }
             Ok(current)

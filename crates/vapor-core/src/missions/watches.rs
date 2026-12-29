@@ -56,7 +56,7 @@ pub struct Objective {
 }
 
 impl Objective {
-    fn open(&self) -> bool {
+    pub(super) fn open(&self) -> bool {
         !matches!(self.state.as_str(), "done" | "dropped")
     }
 }
@@ -572,15 +572,16 @@ impl Work<'_> {
         manager.done = 0;
         self.line(Author::Vapor, EntryKind::Message, message, None);
     }
+}
 
+impl Manager {
     pub(super) fn supervision(&self) -> Option<&'static str> {
-        let manager = &self.step.manager;
-        let state = &manager.watches;
+        let state = &self.watches;
         if state.rules.values().any(|w| w.once) {
             Some("Waiting for a one-time check.")
         } else if state.objectives.values().any(Objective::open) {
             Some("An objective needs evidence or another step.")
-        } else if manager.plan.watches.as_ref().is_some_and(|p| p.maintain) {
+        } else if self.plan.watches.as_ref().is_some_and(|p| p.maintain) {
             Some("The mission continues monitoring.")
         } else {
             None

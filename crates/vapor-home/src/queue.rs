@@ -468,9 +468,11 @@ pub(crate) fn sign(need: &Need) -> Piece {
         NeedKind::Permission if need.care => (Tone::NeedsYou, "!"),
         NeedKind::Permission => (Tone::Caution, "!"),
         NeedKind::Question => (Tone::Text, "?"),
+        NeedKind::CheckSession => (Tone::Caution, "↗"),
         NeedKind::SignIn => (Tone::Text, "◇"),
         NeedKind::Usage => (Tone::Text, "%"),
-        NeedKind::Review => (Tone::Good, "✓"),
+        NeedKind::Review if need.mission.is_some() => (Tone::Text, "•"),
+        NeedKind::Review | NeedKind::MissionResult => (Tone::Good, "✓"),
     };
     Piece::new(tone, sign)
 }
@@ -478,8 +480,7 @@ pub(crate) fn sign(need: &Need) -> Piece {
 /// Whether an agent waits for the answer. Finished work and an empty login are in the queue as
 /// well, and can come first there.
 pub(crate) const fn stops(need: &Need) -> bool {
-    use NeedKind::{Permission, Question, SignIn};
-    matches!(need.kind, Permission | Question | SignIn)
+    need.kind.waits_for_person()
 }
 
 /// Browser steps share the sign-in wire kind with older screens.
@@ -494,10 +495,13 @@ fn browser(need: &Need) -> bool {
 /// The same for the foot, which has more room.
 pub(crate) fn called(need: &Need) -> &'static str {
     match need.kind {
+        NeedKind::MissionResult if need.failed => "Mission failed",
+        NeedKind::MissionResult => "Mission finished",
         _ if need.failed => "Problem",
         NeedKind::Permission if need.care => "High-risk permission",
         NeedKind::Permission => "Permission",
         NeedKind::Question => "Question",
+        NeedKind::CheckSession => "Session prompt",
         NeedKind::SignIn if browser(need) => "Browser",
         NeedKind::SignIn => "Sign-in",
         NeedKind::Usage => "Usage",
@@ -511,9 +515,11 @@ fn kinds(items: &[&Need], short: bool, most: usize) -> String {
     let all = [
         (NeedKind::Permission, false, "permission", "perm"),
         (NeedKind::Question, false, "question", "ask"),
+        (NeedKind::CheckSession, false, "prompt", "prompt"),
         (NeedKind::SignIn, false, "sign-in", "sign-in"),
         (NeedKind::SignIn, true, "browser step", "step"),
         (NeedKind::Usage, false, "usage", "usage"),
+        (NeedKind::MissionResult, false, "result", "result"),
         (NeedKind::Review, false, "to look at", "to look at"),
     ];
     let mut rest = items.len();

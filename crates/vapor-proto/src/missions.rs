@@ -533,6 +533,9 @@ impl AutoStop {
     const TOOK_AWAY: &str = "Turned auto-stop off.";
 }
 
+/// The manager's final result after an automatic stop.
+pub const LIFECYCLE: &str = "lifecycle";
+
 /// A progress notice never asserts completion.
 pub const PROGRESS_REPORT: &str = "progress-report";
 

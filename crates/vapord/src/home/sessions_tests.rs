@@ -341,7 +341,7 @@ fn a_status_that_the_daemon_does_not_know_is_work() {
 
 #[test]
 fn a_session_in_the_queue_waits_for_the_person() {
-    use {NeedKind as Asks, SessionState as Is};
+    use vapor_proto::home::{NeedKind as Asks, SessionState as Is};
     let after = |kind, was| {
         let need = |session: &str, since| Need {
             id: session.into(),
@@ -368,6 +368,7 @@ fn a_session_in_the_queue_waits_for_the_person() {
     };
     // It ran `vapor ask`, and its own record only says that it works since 20.
     assert_eq!(after(Asks::Question, Is::Working), (Is::NeedsYou, 50));
+    assert_eq!(after(Asks::CheckSession, Is::Working), (Is::NeedsYou, 50));
     assert_eq!(after(Asks::SignIn, Is::Working), (Is::NeedsYou, 50));
     // Finished work can wait.
     assert_eq!(after(Asks::Review, Is::Done), (Is::Done, 20));

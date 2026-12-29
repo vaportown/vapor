@@ -1648,6 +1648,12 @@ fn an_error_does_not_look_like_finished_work() {
     };
     let row = |sign| format!(">{sign} Compare two libraries |Cdx · 4m");
     let foot = |kind| format!("{kind} · The session  ↵ open");
+    // [missions.stop] A progress report can name a mission that is running.
+    let progress = Need {
+        mission: Some("m-check".into()),
+        ..look.clone()
+    };
+    assert_eq!(told(progress).0, row("•"));
     assert_eq!(told(look), (row("✓"), foot("To look at")));
     assert_eq!(told(error), (row("✗"), foot("Problem")));
 }
@@ -4023,7 +4029,7 @@ fn mission_choices() -> Reply {
 
 fn finished_mission(result: &str) -> Need {
     Need {
-        kind: NeedKind::Review,
+        kind: NeedKind::MissionResult,
         client: None,
         session: None,
         mission: Some("m-done".into()),
@@ -4033,6 +4039,70 @@ fn finished_mission(result: &str) -> Need {
             &format!("Mission finished\n{result}"),
             mission_choices(),
         )
+    }
+}
+
+// [queue.unsure] [queue.changed] [screen.widths]
+#[test]
+fn a_dialog_and_a_result_are_not_two_questions() {
+    let dialog = Need {
+        kind: NeedKind::CheckSession,
+        mission: Some("m-build".into()),
+        ..need(
+            "dialog",
+            "w1 · Build · Test",
+            "Open the session to review the prompt.",
+            Reply::Pane,
+        )
+    };
+    let result = finished_mission("DNS verified.");
+    for width in [PHONE, 56, WIDE, 118] {
+        let mut home = home([dialog.clone(), result.clone()]);
+        let mut queue = entered(&home);
+        let heading_before = heading(&queue, &home, width);
+        assert!(
+            !heading_before.contains("ask") && !heading_before.contains("question"),
+            "{heading_before}"
+        );
+        if width >= WIDE {
+            assert!(
+                heading_before.contains("1 prompt · 1 result"),
+                "{heading_before}"
+            );
+        }
+        let drawn = draw(&queue, &home, width);
+        assert!(drawn.contains("↗ w1 · Build"), "{drawn}");
+        assert!(stops(&home.needs[0]));
+        assert!(!stops(&home.needs[1]));
+        let open = ask(HomeRequest::Open {
+            session: "dialog-session".into(),
+            from: None,
+        });
+        assert_eq!(
+            press_in(&mut queue, &home, &[Code::Enter], &cx(width)),
+            open
+        );
+
+        // The same worker supplies a live form, then withdraws it.
+        home.needs[0] = Need {
+            id: dialog.id.clone(),
+            seen: "question-1".into(),
+            session: dialog.session.clone(),
+            mission: dialog.mission.clone(),
+            from: dialog.from.clone(),
+            ..store()
+        };
+        queue.changed(&home, &cx(width));
+        let live = draw(&queue, &home, width);
+        assert!(live.contains("? w1 · Build"), "{live}");
+        assert!(live.contains("Redis"), "{live}");
+        home.needs.remove(0);
+        queue.changed(&home, &cx(width));
+        let after = draw(&queue, &home, width);
+        assert!(
+            after.contains("✓ Verify DNS") && !after.contains("Redis"),
+            "{after}"
+        );
     }
 }
 
@@ -4155,7 +4225,7 @@ fn the_whole_mission_result_fits_in_the_preview_or_show_all() {
 fn mission_lifecycle_notices_render_and_answer_at_narrow_and_wide_sizes() {
     let finished = finished_mission("DNS propagation verified.");
     let failed = Need {
-        kind: NeedKind::Review,
+        kind: NeedKind::MissionResult,
         client: None,
         session: None,
         mission: Some("m-fail".into()),

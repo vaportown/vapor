@@ -30,6 +30,7 @@ struct Live {
     pid: u32,
     instance: String,
     revision: u128,
+    request: Option<String>,
     form: Form,
     hint: Option<String>,
     last: Instant,
@@ -50,13 +51,19 @@ impl Questions {
             .remove(session);
     }
     pub(super) fn show(&self, session: &str, pid: Option<u32>, need: &mut Need) {
-        let guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(live) = guard
-            .get(session)
-            .filter(|l| Some(l.pid) == pid && l.last.elapsed() < HOLD + Duration::from_secs(2))
-        else {
+        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(live) = guard.get_mut(session).filter(|l| {
+            Some(l.pid) == pid
+                && (l.waiting.is_some() && l.last.elapsed() < HOLD
+                    || l.sent.as_ref().is_some_and(|sent| !sent.is_closed()))
+        }) else {
             return;
         };
+        // [queue.changed] The first status can follow the form. A later
+        // pause in the same process must never inherit these choices.
+        if live.request.get_or_insert_with(|| need.id.clone()) != &need.id {
+            return;
+        }
         need.seen = live.seen();
         if live.sent.is_some() {
             need.text = "Waiting for the client to confirm your answer.".into();
@@ -96,6 +103,9 @@ impl Questions {
                 wire::Reply::Pane
             }
         };
+        if need.reply != wire::Reply::Pane {
+            need.kind = NeedKind::Question;
+        }
     }
 
     fn offer(
@@ -125,9 +135,10 @@ impl Questions {
                     return Err(StatusCode::CONFLICT);
                 }
                 if l.form == *form {
+                    let reconnected = l.waiting.is_none();
                     l.waiting = Some(tx);
                     l.last = Instant::now();
-                    return Ok((false, Some(rx)));
+                    return Ok((reconnected, Some(rx)));
                 }
             }
         }
@@ -151,6 +162,7 @@ impl Questions {
             Live {
                 pid,
                 instance: r.instance,
+                request: None,
                 form,
                 hint: None,
                 revision,
@@ -166,6 +178,7 @@ impl Questions {
         &self,
         session: &str,
         pid: Option<u32>,
+        request: &str,
         seen: &str,
         answer: Given,
     ) -> Result<oneshot::Receiver<bool>, No> {
@@ -174,6 +187,7 @@ impl Questions {
             .get_mut(session)
             .filter(|l| {
                 Some(l.pid) == pid
+                    && l.request.as_deref() == Some(request)
                     && l.seen() == seen
                     && l.sent.is_none()
                     && l.last.elapsed() < HOLD
@@ -209,21 +223,61 @@ impl Questions {
 }
 
 // [queue.changed] [queue.answer-once]
-pub(super) async fn submit(state: &DaemonState, session: &str, seen: &str, value: Given) -> Reply {
+pub(super) async fn submit(
+    state: &DaemonState,
+    session: &str,
+    request: &str,
+    seen: &str,
+    value: Given,
+) -> Reply {
     let task = state.get_task(session).ok_or_else(changed)?;
     let rx = state
         .notifications()
         .menus
         .questions
-        .send(session, task.pid, seen, value)?;
+        .send(session, task.pid, request, seen, value)?;
     touch(state);
-    match timeout(Duration::from_millis(q::LIFETIME_MS + 1000), rx).await {
+    let outcome = timeout(Duration::from_millis(q::LIFETIME_MS + 1000), rx).await;
+    touch(state);
+    match outcome {
         Ok(Ok(true)) => Ok(HomeReply::Done),
         Ok(Ok(false)) => Err(changed()),
         _ => Err(No::new(
             Refusal::Failed,
             "The client didn't confirm your answer. Vapor won't repeat it.",
         )),
+    }
+}
+
+// [queue.changed] A cancelled or expired poll leaves the prompt in its pane.
+// Keep its highest form id, and never affect a replacement poll.
+struct Poll {
+    state: DaemonState,
+    session: String,
+    receiver: oneshot::Receiver<q::Answer>,
+}
+
+impl Drop for Poll {
+    fn drop(&mut self) {
+        let mut table = self
+            .state
+            .notifications()
+            .menus
+            .questions
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.receiver.close();
+        if let Some(live) = table.get_mut(&self.session)
+            && live
+                .waiting
+                .as_ref()
+                .is_some_and(oneshot::Sender::is_closed)
+        {
+            live.waiting = None;
+            drop(table);
+            touch(&self.state);
+        }
     }
 }
 
@@ -249,7 +303,12 @@ pub(crate) async fn report(
         let (id, pid) = menus::wrapper(&reader, &r.session_id, peer.map(|p| p.0.0))
             .ok_or(StatusCode::FORBIDDEN)?;
         let (changed, wait) = reader.notifications().menus.questions.offer(&id, pid, r)?;
-        Ok::<_, StatusCode>((changed, wait, id))
+        let poll = wait.map(|rx| Poll {
+            state: reader,
+            session: id.clone(),
+            receiver: rx,
+        });
+        Ok::<_, StatusCode>((changed, poll, id))
     })
     .await
     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
@@ -263,7 +322,7 @@ pub(crate) async fn report(
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&id)
-            .filter(|l| l.form.input == Input::Preview)
+            .filter(|l| l.form.input == Input::Preview && l.hint.is_none())
             .map(|l| (l.revision, l.form.original.clone()));
         if let Some((revision, original)) = preview {
             let state = state.clone();
@@ -293,8 +352,11 @@ pub(crate) async fn report(
             });
         }
     }
-    let answer = if let Some(rx) = wait {
-        timeout(HOLD, rx).await.ok().and_then(Result::ok)
+    let answer = if let Some(mut poll) = wait {
+        timeout(HOLD, &mut poll.receiver)
+            .await
+            .ok()
+            .and_then(Result::ok)
     } else {
         None
     };

@@ -202,6 +202,7 @@ final class VaporAppTests: XCTestCase {
             XCTAssertEqual(state.version, [1, 2, 3, 3, 1][index])
         }
         XCTAssertEqual(state.rex, .connected)
+        XCTAssertEqual(state.needs.map(\.kind), [.checkSession, .missionResult])
     }
 
     // [missions.list]
@@ -221,7 +222,7 @@ final class VaporAppTests: XCTestCase {
         {"all":{"version":1,"rex":"connected","needs":[{"id":"n1","kind":"permission","from":"Rotate keys","session":"s-1","text":"Run make keys","reply":{"with":"one","answers":[{"id":"allow","label":"Allow"}]},"since":100,"seen":"v1"}],"missions":[{"id":"m1","title":"Check DNS","state":{"waiting_for_usage":{"until":999}},"status":"Waiting","failed":false}]}}
         """
         let changeLine = """
-        {"change":{"version":2,"needs":[{"id":"n2","kind":"review","from":"Check DNS","mission":"m1","text":"Mission finished","failed":false,"reply":{"with":"one","answers":[{"id":"archive","label":"Archive"}]},"since":200,"seen":"v2"}]}}
+        {"change":{"version":2,"needs":[{"id":"n2","kind":"mission_result","from":"Check DNS","mission":"m1","text":"Mission finished","failed":false,"reply":{"with":"one","answers":[{"id":"archive","label":"Archive"}]},"since":200,"seen":"v2"}]}}
         """
         let decoder = JSONDecoder()
         var state = HomeFeedState()
@@ -240,7 +241,8 @@ final class VaporAppTests: XCTestCase {
         XCTAssertTrue(state.apply(second))
         XCTAssertEqual(state.version, 2)
         XCTAssertEqual(state.needs.count, 1)
-        XCTAssertEqual(state.needs[0].kind, .review)
+        XCTAssertEqual(state.needs[0].kind, .missionResult)
+        XCTAssertEqual(NotificationCoordinator.makePayload(for: state.needs[0]).subtitle, "Mission finished")
         XCTAssertEqual(state.needs[0].openTarget, "m1")
 
         // Out-of-order version gap is rejected so the watcher reopens cleanly.
@@ -251,12 +253,61 @@ final class VaporAppTests: XCTestCase {
 
     // MARK: Notification Coordinator
 
+    // [queue.unsure] [missions.stop]
+    func testBannerOnlyClaimsWhatTheRequestEstablishes() {
+        let pane = Need(id: "pane", kind: .checkSession, from: "Build", session: "s",
+                        mission: "m", text: "Waiting for your answer", reply: .pane)
+        let report = Need(id: "report", kind: .review, from: "Build", mission: "m",
+                          text: "Mission report\nTwo workers remain.", reply: .one([]))
+        let error = Need(id: "error", kind: .review, from: "Build", session: "s",
+                         mission: "m", text: "A worker stopped.", failed: true)
+        for (need, expected) in [(pane, "Check the session"), (report, "Ready for review"), (error, "Needs review")] {
+            let payload = NotificationCoordinator.makePayload(for: need)
+            XCTAssertEqual(payload.subtitle, expected)
+            XCTAssertFalse(payload.body.contains("Waiting for your answer"))
+            XCTAssertEqual(payload.target, need.session ?? need.mission)
+            XCTAssertEqual(payload.isBlocking, need.id == "pane")
+        }
+    }
+
     func testLiveQuestionTextStaysOutOfBanners() {
         let need = Need(id: "q", kind: .question, from: "Build", session: "s",
                         text: "private canary", reply: .text, seen: "question-instance-1")
         let banner = NotificationCoordinator.makePayload(for: need)
         XCTAssertFalse(banner.body.contains("canary"))
-        XCTAssertFalse(banner.subtitle.isEmpty)
+        XCTAssertEqual(banner.subtitle, "Needs an answer")
+    }
+
+    // [queue.changed] Losing a form and waiting for a receipt both retire its banner.
+    func testAnAnswerOrDisconnectWithdrawsTheQuestionWithoutAnotherAlert() {
+        for answered in [true, false] {
+            let deliverer = RecordingDeliverer()
+            let coordinator = NotificationCoordinator(deliverer: deliverer)
+            func show(_ items: [Need]) {
+                coordinator.process(needs: items, connection: .connected(rex: .connected),
+                                    isPopoverVisible: false, isRexFrontmost: false)
+            }
+            func item(_ kind: NeedKind, _ reply: NeedReply, _ seen: String) -> Need {
+                Need(id: "q", kind: kind, from: "Build", session: "s",
+                     text: "Continue?", reply: reply, seen: seen)
+            }
+            show([])
+            show([item(.question, .text, "question-1")])
+            XCTAssertEqual(deliverer.delivered.map(\.subtitle), ["Needs an answer"])
+            if answered {
+                show([item(.checkSession, .one([]), "question-1")])
+                XCTAssertEqual(deliverer.removed, [["vapor.need.q"]])
+            }
+            show([item(.checkSession, .pane, "1")])
+            XCTAssertEqual(deliverer.removed, [["vapor.need.q"]])
+            XCTAssertEqual(deliverer.delivered.count, 1)
+            if !answered {
+                show([item(.question, .text, "question-1")])
+                XCTAssertEqual(deliverer.delivered.count, 1)
+            }
+            show([item(.question, .text, "question-2")])
+            XCTAssertEqual(deliverer.delivered.count, 2)
+        }
     }
 
     // [queue.next] [queue.changed]
@@ -406,7 +457,7 @@ final class VaporAppTests: XCTestCase {
         // Popover open suppresses pop-up banners while keeping badge accurate.
         let finishedMission = Need(
             id: "mis-done",
-            kind: .review,
+            kind: .missionResult,
             from: "Check DNS",
             mission: "m-dns",
             text: "DNS records verified",
@@ -426,7 +477,7 @@ final class VaporAppTests: XCTestCase {
         // Mission failed notifies and clears resolved `perm-1`.
         let failedMission = Need(
             id: "mis-fail",
-            kind: .review,
+            kind: .missionResult,
             from: "Overnight build",
             mission: "m-build",
             text: "Reached check limit",

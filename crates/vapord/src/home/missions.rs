@@ -21,14 +21,14 @@ use axum::{Extension, Json, Router};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use vapor_core::missions::{
-    Count, Manager, Stage, StopOutcome, Worker as Hired, for_a_model, model_for, shown,
+    Count, Manager, Stage, StopOutcome, Worker as Hired, finished, for_a_model, model_for, shown,
 };
 use vapor_core::naming::title_from_intent;
 use vapor_core::secrets::redact_secrets;
 use vapor_proto::TaskState;
 use vapor_proto::home::{
-    Choice, Family, HomeReply, LogKind, LogLine, Mission, MissionAct, MissionState, Need, NeedKind,
-    Refusal, Role, Secs, Session, SessionState, Target,
+    Choice, Family, HomeReply, LogKind, LogLine, Mission, MissionAct, MissionState, Need, Refusal,
+    Role, Secs, Session, SessionState, Target,
 };
 use vapor_proto::missions::{
     self as wire, Act, Author, Entry, EntryKind, Limit, MissionRecord, Shown, Status, StopPolicy,
@@ -98,7 +98,10 @@ pub(crate) fn read(state: &DaemonState, sessions: &[Session], needs: &[Need]) ->
         .vapor_store()
         .map_err(|e| e.to_string())
         .and_then(|db| db.list_missions(None, LINES))
-        .unwrap_or_default();
+        .unwrap_or_else(|_| {
+            state.notifications().retry_read();
+            Vec::new()
+        });
     for listed in &mut missions {
         state.mission_memory().show_checks(&mut listed.mission);
     }
@@ -127,6 +130,20 @@ pub(crate) fn read(state: &DaemonState, sessions: &[Session], needs: &[Need]) ->
 fn for_display(listed: &Listed) -> (std::borrow::Cow<'_, MissionRecord>, Manager) {
     let mut mission = std::borrow::Cow::Borrowed(&listed.mission);
     let (manager, problem) = Manager::read(&listed.manager, 0);
+    // [missions.stop] A manager's provisional answer can precede the last worker.
+    if mission.done
+        && mission.auto_stop.is_some()
+        && mission.status != Status::Archived
+        && !finished(&mission, &manager)
+        && mission
+            .checks
+            .as_ref()
+            .is_none_or(|checks| checks.problem.is_none())
+    {
+        let mission = mission.to_mut();
+        mission.done = false;
+        mission.status_line = "Vapor hasn’t confirmed the result.".into();
+    }
     if let Some(problem) = problem {
         let mission = mission.to_mut();
         if mission.status != Status::Archived {
@@ -208,7 +225,8 @@ fn on_the_screen(
         every: mission.every_secs,
         auto_stop: mission.auto_stop,
         checks: mission.checks.clone(),
-        failed: manager.stop.outcome == Some(StopOutcome::Failed),
+        failed: mission.status == Status::Paused
+            && manager.stop.outcome == Some(StopOutcome::Failed),
     }
 }
 
@@ -220,7 +238,7 @@ fn state_of(
 ) -> MissionState {
     let asked = needs
         .iter()
-        .any(|n| n.kind == NeedKind::Question && n.mission.as_ref() == Some(&mission.id));
+        .any(|n| n.kind.waits_for_person() && n.mission.as_ref() == Some(&mission.id));
     let state = |id: &str| sessions.iter().find(|s| s.id == id).map(|s| s.state);
     shown(mission, manager, asked, state)
 }

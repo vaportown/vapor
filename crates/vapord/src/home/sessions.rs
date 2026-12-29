@@ -24,8 +24,8 @@ use vapor_core::find::{CLOSED, Found, Query};
 use vapor_core::naming::title_from_intent;
 use vapor_proto::dispatch::Launched;
 use vapor_proto::home::{
-    Chapter, Client, Effort, Family, Group, HomeReply, Need, NeedKind, Place, Refusal, Role,
-    SUMMARY_FUEL, Secs, Session, SessionState,
+    Chapter, Client, Effort, Family, Group, HomeReply, Need, Place, Refusal, Role, SUMMARY_FUEL,
+    Secs, Session, SessionState,
 };
 use vapor_proto::missions::mission_of;
 use vapor_proto::settings::SummaryReaders;
@@ -1004,10 +1004,8 @@ fn groups(layout: Option<&Layout>, sessions: &[Session]) -> Vec<Group> {
 /// A session that ran `vapor ask` looks busy in its own record. So the list goes by the queue,
 /// and shows the same time.
 fn wait_for_answers(needs: &[Need], sessions: &mut [Session]) {
-    use NeedKind::{Permission, Question, SignIn};
     // Finished work can wait, and a session without usage already says so.
-    let stops = |need: &&Need| matches!(need.kind, Permission | Question | SignIn);
-    for need in needs.iter().filter(stops) {
+    for need in needs.iter().filter(|need| need.kind.waits_for_person()) {
         let asks = |session: &&mut Session| need.session.as_ref() == Some(&session.id);
         if let Some(session) = sessions.iter_mut().find(asks) {
             session.state = SessionState::NeedsYou;

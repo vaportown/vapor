@@ -1685,6 +1685,280 @@ fn lifecycle_notice_archive_action_archives_mission_and_keep_paused_leaves_it_pa
     assert_eq!(after2.status, Status::Paused);
 }
 
+fn stop_for_review(db: &VaporStore, failed: bool) -> (MissionRecord, NotificationRow) {
+    let m = start(db, if failed { "failed" } else { "finished" });
+    let mut stop = step(&m);
+    stop.status = Status::Paused;
+    stop.done = !failed;
+    stop.status_line = if failed {
+        "Time ran out."
+    } else {
+        "All checks passed."
+    }
+    .into();
+    stop.check_at = None;
+    stop.notices.push(NewNotice {
+        key: LIFECYCLE.into(),
+        title: if failed {
+            "Mission failed"
+        } else {
+            "Mission finished"
+        }
+        .into(),
+        body: stop.status_line.clone(),
+        failed,
+        choices: vec!["Archive".into(), "Keep paused".into()],
+    });
+    assert!(db.step_mission(HOST, &stop, NOW).unwrap());
+    let notice = open_questions(db)
+        .into_iter()
+        .find(|n| n.content.refs.mission.as_ref() == Some(&m.id))
+        .unwrap();
+    (db.mission_record(&m.id).unwrap().unwrap(), notice)
+}
+
+// [missions.stop] [queue.changed]
+#[test]
+fn a_result_must_match_the_stopped_mission() {
+    let db = store();
+    let m = start(&db, "pending");
+    let mut next = step(&m);
+    next.notices.push(NewNotice {
+        key: "lifecycle".into(),
+        title: "Mission finished".into(),
+        body: "Passed.".into(),
+        failed: false,
+        choices: vec!["Archive".into(), "Keep paused".into()],
+    });
+    for (status, done, failed) in [
+        (Status::Active, true, false),
+        (Status::Paused, false, false),
+        (Status::Paused, true, true),
+        (Status::Active, false, true),
+    ] {
+        next.status = status;
+        next.done = done;
+        next.check_at = (status == Status::Active).then_some(NOW);
+        next.notices[0].failed = failed;
+        assert!(db.step_mission(HOST, &next, NOW).is_err());
+        assert_eq!(db.mission_record(&m.id).unwrap().unwrap(), m);
+        assert!(db.needs_you().unwrap().is_empty());
+    }
+}
+
+// [missions.chat] [queue.changed]
+#[test]
+fn interrupting_the_withdrawal_rolls_back_the_brief_and_keeps_the_result() {
+    let db = store();
+    let (m, notice) = stop_for_review(&db, false);
+    db.write_missions(|c| {
+        c.exec_batch(
+            "CREATE TEMP TRIGGER interrupt BEFORE UPDATE ON notifications
+         BEGIN SELECT RAISE(ABORT, 'interrupted'); END;",
+        )
+    })
+    .unwrap();
+    let edit = Edit {
+        brief: Some("Ship the next release.".into()),
+        ..Edit::default()
+    };
+    assert!(
+        db.edit_mission(&m.id, &edit, Author::Person, None, NOW + 1)
+            .is_err()
+    );
+    assert_eq!(db.mission_record(&m.id).unwrap().unwrap(), m);
+    assert_eq!(db.needs_you().unwrap(), [notice]);
+}
+
+// [queue.changed] Older writers could leave Archive open over a changed brief.
+#[test]
+fn a_stale_archive_cannot_archive_the_replacement_work() {
+    let db = store();
+    let (m, old) = stop_for_review(&db, false);
+    db.write_missions(|c| {
+        c.exec_batch("UPDATE missions SET done=0,status_line='',revision=revision+1")
+    })
+    .unwrap();
+    cannot_archive(&db, &m.id, &old);
+    assert!(db.needs_you().unwrap().is_empty());
+}
+
+// [missions.stop] Older versions could add a worker to a completed mission.
+#[test]
+fn startup_retires_a_success_with_pending_assignments() {
+    let db = store();
+    let (_, result) = stop_for_review(&db, false);
+    db.reconcile_mission_results(HOST, NOW, |_| false).unwrap();
+    assert_eq!(db.needs_you().unwrap(), [result]);
+    db.reconcile_mission_results(HOST, NOW + 1, |saved| {
+        assert_eq!(saved, "{}");
+        true
+    })
+    .unwrap();
+    assert!(db.needs_you().unwrap().is_empty());
+}
+
+// [queue.changed] An upgrade can find a mix of old and current results.
+#[test]
+fn startup_retires_only_superseded_mission_results() {
+    let db = store();
+    let (m, stale) = stop_for_review(&db, false);
+    db.write_missions(|c| {
+        c.exec_batch("UPDATE missions SET done=0,status_line='',revision=revision+1")
+    })
+    .unwrap();
+    stop_for_review(&db, true);
+    let mut report = step(&db.mission_record(&m.id).unwrap().unwrap());
+    report.notices.push(NewNotice {
+        key: vapor_proto::missions::PROGRESS_REPORT.into(),
+        title: "Mission report".into(),
+        body: "Waiting for the next build.".into(),
+        failed: false,
+        choices: vec![],
+    });
+    assert!(db.step_mission(HOST, &report, NOW).unwrap());
+    let mut expected = db.needs_you().unwrap();
+    assert_eq!(expected.len(), 3);
+    expected.retain(|n| n.id != stale.id);
+    assert_eq!(expected.len(), 2);
+    for now in [NOW + 1, NOW + 2] {
+        db.reconcile_mission_results(HOST, now, |_| false).unwrap();
+        assert_eq!(db.needs_you().unwrap(), expected);
+    }
+}
+
+fn cannot_archive(db: &VaporStore, id: &str, old: &NotificationRow) {
+    let answer = Step::Answer {
+        given: Given {
+            action: "choose".into(),
+            value: Some("Archive".into()),
+            text: None,
+        },
+        seen: Some(old.life.updated),
+    };
+    assert!(matches!(
+        db.notification_step(by_vapor(HOST, NOW + 9), &old.id, &answer)
+            .unwrap(),
+        Err(vapor_notify::Refusal::Resolved(_))
+    ));
+    let mission = db.mission_record(id).unwrap().unwrap();
+    assert_eq!(mission.status, Status::Paused);
+    assert!(!mission.done);
+    if old.content.need == Need::Review {
+        assert!(mission.status_line.is_empty());
+    }
+}
+
+// [queue.changed] [missions.chat] [work.request]
+#[test]
+fn changed_work_retires_the_old_archive_action_before_the_manager_runs() {
+    for failed in [false, true] {
+        for change in ["brief", "folder", "plan", "checks", "work"] {
+            let db = store();
+            let (m, old) = stop_for_review(&db, failed);
+            let mut edit = Edit::default();
+            match change {
+                "brief" => edit.brief = Some("Verify the next build.".into()),
+                "folder" => edit.folder = Some("/src/next".into()),
+                "plan" => {
+                    edit.plan = Some(Plan {
+                        report_at: Some(NOW + 3600),
+                        ..Plan::default()
+                    })
+                }
+                "checks" => {
+                    edit.require_checks = Some(vec!["dns".into()]);
+                    db.edit_mission_checks(&m, &edit, &pins(), NOW + 1).unwrap();
+                }
+                "work" => {
+                    db.work_start(
+                        &vapor_proto::work::Subject::Mission(m.id.clone()),
+                        "repo",
+                        "review",
+                        "Review",
+                        "Read the new build log.",
+                        NOW + 1,
+                        &m.folder,
+                    )
+                    .unwrap();
+                }
+                _ => unreachable!(),
+            }
+            if !matches!(change, "checks" | "work") {
+                db.edit_mission(&m.id, &edit, Author::Person, None, NOW + 1)
+                    .unwrap();
+            }
+            assert!(db.needs_you().unwrap().is_empty(), "{change}");
+            cannot_archive(&db, &m.id, &old);
+        }
+    }
+}
+
+// [missions.stop] A resume and pause can both commit between manager looks.
+#[test]
+fn resuming_and_pausing_before_the_next_look_retires_success() {
+    for action in [MissionAct::Resume, MissionAct::Archive] {
+        let db = store();
+        let (m, _) = stop_for_review(&db, false);
+        db.set_mission(HOST, &m.id, action, NOW + 1).unwrap();
+        let paused = db
+            .set_mission(HOST, &m.id, MissionAct::Pause, NOW + 2)
+            .unwrap();
+        assert!(!paused.done);
+        assert_ne!(paused.status_line, m.status_line);
+        assert!(db.needs_you().unwrap().is_empty());
+    }
+}
+
+// [missions.stop] [queue.changed]
+#[test]
+fn a_late_worker_problem_retires_the_result_but_a_replayed_entry_does_not() {
+    let db = store();
+    let m = start(&db, "finished");
+    let mut issue = NewEntry {
+        author: Author::Worker,
+        kind: EntryKind::Problem,
+        text: "Build failed.".into(),
+        session: Some("w1".into()),
+        key: Some("first".into()),
+    };
+    db.add_to_mission(&m.id, &issue, NOW).unwrap();
+    let (stopped, old) = stop_for_review(&db, false);
+    db.add_to_mission(&m.id, &issue, NOW + 1).unwrap();
+    assert_eq!(db.mission_record(&m.id).unwrap().unwrap(), stopped);
+    issue.key = Some("next".into());
+    db.add_to_mission(&m.id, &issue, NOW + 2).unwrap();
+    assert!(db.needs_you().unwrap().is_empty());
+    cannot_archive(&db, &m.id, &old);
+}
+
+// [queue.changed] [missions.stop]
+#[test]
+fn a_rename_or_a_failed_edit_preserves_the_result_and_its_actions() {
+    let db = store();
+    let (m, notice) = stop_for_review(&db, false);
+    let edit = |change| db.edit_mission(&m.id, &change, Author::Person, None, NOW + 1);
+    edit(Edit {
+        title: Some("New title".into()),
+        ..Edit::default()
+    })
+    .unwrap();
+    assert!(
+        edit(Edit {
+            brief: Some(" ".into()),
+            ..Edit::default()
+        })
+        .is_err()
+    );
+    assert_eq!(db.needs_you().unwrap(), std::slice::from_ref(&notice));
+    assert!(db.mission_record(&m.id).unwrap().unwrap().done);
+    answer(&db, &notice, "choose", Some("Archive"));
+    assert_eq!(
+        db.mission_record(&m.id).unwrap().unwrap().status,
+        Status::Archived
+    );
+}
+
 // [missions.chat] A check may finish during review. A pause or edit must
 // cancel the request, even when the person later restores the same settings.
 #[test]

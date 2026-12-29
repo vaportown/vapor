@@ -186,7 +186,7 @@ fn by(conn: &SqliteConn, clause: &str, value: &str) -> Result<Option<Notificatio
     .transpose()
 }
 
-fn unresolved(conn: &SqliteConn, key: &str) -> Result<Option<NotificationRow>, String> {
+pub(crate) fn unresolved(conn: &SqliteConn, key: &str) -> Result<Option<NotificationRow>, String> {
     by(conn, "key = ?1 AND state <> 'resolved'", key)
 }
 
@@ -739,24 +739,31 @@ impl VaporStore {
         let Some(row) = by(conn, "id = ?1", id)? else {
             return Ok(Ok(None));
         };
-        // Settle the deadline in the same transaction even if the timer was
-        // suspended. A late person action receives the recorded disposition.
-        if matches!(step, Step::Answer { .. })
-            && row.life.resolution.is_none()
-            && row
+        // [queue.changed] Check the saved action in the same transaction,
+        // even if an older writer left it open or the timer was suspended.
+        if matches!(step, Step::Answer { .. }) && row.life.resolution.is_none() {
+            let expired = row
                 .content
                 .request
                 .as_ref()
                 .and_then(|r| r.expires)
-                .is_some_and(|expiry| expiry <= w.now)
-        {
-            let (expired, _) = step_in(conn, &w, row, &Step::Due)?
-                .map_err(|_| "due notification refused its deadline")?;
-            let reason = expired
-                .life
-                .resolution
-                .ok_or("notification deadline did not resolve")?;
-            return Ok(Err(Refusal::Resolved(reason)));
+                .is_some_and(|expiry| expiry <= w.now);
+            let close = if expired {
+                Some(Step::Due)
+            } else if row.stale_mission_result(conn)? {
+                Some(Step::Resolve(Reason::Cleared))
+            } else {
+                None
+            };
+            if let Some(close) = close {
+                let (closed, _) = step_in(conn, &w, row, &close)?
+                    .map_err(|_| "the notification refused to close")?;
+                let reason = closed
+                    .life
+                    .resolution
+                    .ok_or("the notification stayed open")?;
+                return Ok(Err(Refusal::Resolved(reason)));
+            }
         }
         if matches!(step, Step::Answer { .. })
             && row.life.resolution.is_none()

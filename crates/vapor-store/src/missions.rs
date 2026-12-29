@@ -23,8 +23,8 @@ use vapor_notify::{
 use vapor_proto::TaskRecord;
 use vapor_proto::home::{MissionAct, Secs};
 use vapor_proto::missions::{
-    ANSWER, Author, AutoStop, Bound, Edit, Entry, EntryKind, Limit, MissionRecord, NO_ANSWER,
-    Schedule, Shepherd, Status, StopPolicy,
+    ANSWER, Author, AutoStop, Bound, Edit, Entry, EntryKind, LIFECYCLE, Limit, MissionRecord,
+    NO_ANSWER, Schedule, Shepherd, Status, StopPolicy,
 };
 use vapor_proto::missions::{Checks, Launch, Plan, check_ids};
 use vapor_proto::verification::Requirement;
@@ -494,6 +494,7 @@ fn append(conn: &SqliteConn, id: &str, new: &NewEntry, now: Secs) -> Result<u64,
 /// manager step that read the mission before work changed hands.
 pub(crate) fn work_changed(
     conn: &SqliteConn,
+    host: &str,
     id: &str,
     work: u64,
     destination: Option<&str>,
@@ -508,6 +509,7 @@ pub(crate) fn work_changed(
         {
             return Err("Read the mission again. It moved, was archived, or is missing.".into());
         }
+        withdraw_result(conn, host, id, now)?;
         format!(
             "Work {work} is open. Ask a worker to run vapor work show {work} and report the next step. The request grants no permission."
         )
@@ -673,6 +675,37 @@ fn question_key(mission: &str, key: &str) -> String {
 
 fn notice_key(mission: &str, key: &str) -> String {
     format!("mission/{mission}/notice/{key}")
+}
+
+impl NotificationRow {
+    /// [missions.stop] A progress report or a worker's review can also name the mission.
+    pub fn result_mission(&self) -> Option<&str> {
+        let content = &self.content;
+        let id = content.refs.mission.as_deref()?;
+        (content.origin.how == How::Declared
+            && content.origin.signal == "manager"
+            && content.refs.session.is_none()
+            && matches!(content.need, Need::Review | Need::Error)
+            && self.key == notice_key(id, LIFECYCLE))
+        .then_some(id)
+    }
+
+    pub(crate) fn stale_mission_result(&self, conn: &SqliteConn) -> Result<bool, String> {
+        let Some(id) = self.result_mission() else {
+            return Ok(false);
+        };
+        let success = self.content.need == Need::Review;
+        Ok(conn
+            .query_cached(
+                "SELECT 1 FROM missions WHERE id=?1 AND status='paused' AND done=?2",
+                &[id.into(), success.into()],
+            )?
+            .is_empty())
+    }
+}
+
+fn withdraw_result(conn: &SqliteConn, host: &str, id: &str, now: Secs) -> Result<(), String> {
+    notifications::clear_in(conn, &by_vapor(host, now), &notice_key(id, LIFECYCLE))
 }
 
 fn saved_plan(conn: &SqliteConn, id: &str) -> Result<(serde_json::Value, Plan), String> {
@@ -998,7 +1031,12 @@ pub(crate) fn settled(
     }
     let notice_prefix = notice_key(id, "");
     if question.key.starts_with(&notice_prefix) {
-        if end.reason == Reason::Answered && words(end) == "Archive" && status != "archived" {
+        if question.result_mission().is_some()
+            && end.reason == Reason::Answered
+            && end.action.as_deref() == Some("choose")
+            && end.value.as_ref().and_then(serde_json::Value::as_str) == Some("Archive")
+            && status == "paused"
+        {
             proposal::withdraw(conn, id, now_secs)?;
             withdraw_all(conn, host, id, now_secs)?;
             conn.execute_cached(
@@ -1100,6 +1138,34 @@ impl VaporStore {
         work: impl FnOnce(&SqliteConn) -> Result<T, String>,
     ) -> Result<T, String> {
         self.write_tx(work)
+    }
+
+    /// [queue.changed] Older daemons could leave a result open after an edit
+    /// or queue work on a stopped mission. The manager owns its saved format.
+    pub fn reconcile_mission_results(
+        &self,
+        host: &str,
+        now: Secs,
+        pending: impl Fn(&str) -> bool,
+    ) -> Result<(), String> {
+        self.write_missions(|conn| {
+            for row in conn.query_cached(
+                "SELECT n.key, CAST(m.manager AS BLOB) FROM notifications n
+                 LEFT JOIN missions m ON n.mission=m.id WHERE n.state<>'resolved'
+                 AND n.signal='manager' AND n.session IS NULL AND n.mission IS NOT NULL
+                 AND n.need IN ('review','error')",
+                &[],
+            )? {
+                if let Some(result) = notifications::unresolved(conn, row.text(0))?
+                    && let Some(id) = result.result_mission()
+                    && (result.stale_mission_result(conn)?
+                        || (result.content.need == Need::Review && pending(manager_text(&row, 1))))
+                {
+                    withdraw_result(conn, host, id, now)?;
+                }
+            }
+            Ok(())
+        })
     }
 
     /// Looks up a start by its original key, even if the folder has since moved.
@@ -1349,8 +1415,23 @@ impl VaporStore {
             ),
         };
         self.write_missions(|conn| {
-            get(conn, id)?;
-            append_with_key(conn, id, new, key, now)
+            let old = get(conn, id)?;
+            let seq = append_with_key(conn, id, new, key, now)?;
+            // [missions.stop] A worker may report a problem after the final
+            // turn. A replay of a line the manager already read changes nothing.
+            if seq > old.last_line
+                && old.status == Status::Paused
+                && old.done
+                && new.author == Author::Worker
+                && matches!(new.kind, EntryKind::Problem | EntryKind::Result)
+            {
+                conn.execute_cached(
+                    "UPDATE missions SET done=0,status_line='' WHERE id=?1",
+                    &[id.into()],
+                )?;
+                withdraw_result(conn, &self.device.host, id, now)?;
+            }
+            Ok(seq)
         })
     }
 
@@ -1652,7 +1733,9 @@ impl VaporStore {
         if let Some(brief) = brief {
             log(EntryKind::Brief, brief.clone())?;
         }
-        let reconsider = scope_changed || checks_changed || plan_changed;
+        let reset_stop = by == Author::Person && auto_stop != old.auto_stop;
+        let reconsider =
+            scope_changed || checks_changed || plan_changed || (reset_stop && old.done);
         let check_at = old.check_at.map(|at| {
             let at = if reconsider { now } else { at };
             let at = run_at.map_or(at, |run| at.min(run));
@@ -1668,7 +1751,7 @@ impl VaporStore {
         conn.execute_cached(
                 "UPDATE missions SET title=?2,brief=?3,folder=?4,every_secs=?5,run_at=?6,
                      check_at=?7,max_workers=?8,models=?9,done=CASE WHEN ?10 THEN 0 ELSE done END,
-                     status_line=CASE WHEN ?12 AND done THEN '' ELSE status_line END,
+                     status_line=CASE WHEN ?10 AND done THEN '' ELSE status_line END,
                      revision=revision+1,
                      brief_revision=CASE WHEN ?10 THEN revision+1 ELSE brief_revision END,
                      updated=CASE WHEN status='archived' THEN updated ELSE max(updated,?11) END WHERE id=?1",
@@ -1686,11 +1769,13 @@ impl VaporStore {
                         .into(),
                     reconsider.into(),
                     now.into(),
-                    checks_changed.into(),
                 ],
             )?;
         if reconsider {
             notice::withdraw(conn, host, id, now)?;
+        }
+        if reconsider || reset_stop {
+            withdraw_result(conn, host, id, now)?;
         }
         if let Some(pins) = changed_pins {
             set_checks(conn, id, pins)?;
@@ -1744,6 +1829,7 @@ impl VaporStore {
         }
         let status_line = match (old.status, status) {
             (Status::Archived, Status::Paused) => OPENED,
+            (_, Status::Active) if old.done => "",
             // Its next line comes from the manager.
             (Status::Paused, Status::Active) if old.status_line.ends_with(RESUME) => "",
             _ => old.status_line.as_str(),
@@ -1767,6 +1853,7 @@ impl VaporStore {
         // Even two changes between looks need a fresh decision about the panes.
         conn.execute_cached(
             "UPDATE missions SET status=?2,check_at=?3,run_at=?4,status_line=?5,busy=1,
+                 done=CASE WHEN ?2='active' OR status='archived' THEN 0 ELSE done END,
                  updated=CASE WHEN ?2='archived' THEN ?6 ELSE updated END WHERE id=?1",
             &[
                 id.into(),
@@ -2150,6 +2237,10 @@ impl VaporStore {
             let old = get(conn, &step.id)?;
             if old.revision != step.revision {
                 return Ok(false);
+            }
+            if step.notices.iter().any(|n| n.key == LIFECYCLE
+                && (step.status != Status::Paused || n.failed == step.done)) {
+                return Err("The result does not match the mission's stop.".into());
             }
             let announces_success = step.notices.iter().any(|notice| {
                 !notice.failed && notice.key != vapor_proto::missions::PROGRESS_REPORT

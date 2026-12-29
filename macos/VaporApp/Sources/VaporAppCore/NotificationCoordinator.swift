@@ -72,7 +72,7 @@ public final class NotificationCoordinator {
 
     private let deliverer: NotificationDelivering
     private var seeded = false
-    private var seenKeys: Set<SeenKey> = []
+    private var lastSeen: [String: String] = [:]
     private var delivered: [SeenKey: String] = [:]
     private(set) var hasDeferredQuestions = false
 
@@ -114,18 +114,28 @@ public final class NotificationCoordinator {
         // [queue.changed] Keep a new unanswered question eligible while the screen is
         // in front. A replacement or withdrawal retires the previous version.
         let quiet = isPopoverVisible || isRexFrontmost
+        var seen: [String: String] = [:]
         var active: Set<SeenKey> = []
         var fresh: Set<SeenKey> = []
         hasDeferredQuestions = false
         for need in needs {
             let key = SeenKey(id: need.id, seen: need.seen)
-            if seeded && !seenKeys.contains(key) {
+            let previous = lastSeen[need.id]
+            // [queue.changed] Withdraw the banner during confirmation or
+            // a disconnect. Remember the form in case the same one returns.
+            if need.kind == .checkSession &&
+                (need.reply == .one([]) || (previous != nil && previous != need.seen)) {
+                seen[need.id] = previous ?? need.seen
+                continue
+            }
+            if seeded && previous != need.seen {
                 if quiet && need.kind == .question {
                     hasDeferredQuestions = true
                     continue
                 }
                 if !quiet { fresh.insert(key) }
             }
+            seen[need.id] = need.seen
             active.insert(key)
         }
         let replacing = Set(fresh.map(\.id))
@@ -137,7 +147,7 @@ public final class NotificationCoordinator {
         if !removed.isEmpty {
             deliverer.removeDelivered(identifiers: removed)
         }
-        seenKeys = active
+        lastSeen = seen
         seeded = true
         for need in needs {
             let key = SeenKey(id: need.id, seen: need.seen)
@@ -157,6 +167,8 @@ public final class NotificationCoordinator {
             subtitle = "Needs permission"
         case .question:
             subtitle = "Needs an answer"
+        case .checkSession:
+            subtitle = "Check the session"
         case .signIn:
             if need.session != nil, case .one(let answers) = need.reply,
                answers.contains(where: { $0.opens && $0.id == "open" }) {
@@ -167,16 +179,15 @@ public final class NotificationCoordinator {
         case .usage:
             subtitle = "Usage limit reached"
         case .review:
-            if need.mission != nil {
-                subtitle = need.failed ? "Mission failed" : "Mission finished"
-            } else {
-                subtitle = need.failed ? "Needs review" : "Ready for review"
-            }
+            subtitle = need.failed ? "Needs review" : "Ready for review"
+        case .missionResult:
+            subtitle = need.failed ? "Mission failed" : "Mission finished"
         case .unknown:
             subtitle = "Needs attention"
         }
 
-        var summary = need.seen.hasPrefix("question-") ? subtitle : compactSingleLine(need.text)
+        let privatePrompt = need.kind == .checkSession || need.seen.hasPrefix("question-")
+        var summary = privatePrompt ? subtitle : compactSingleLine(need.text)
         if let held = need.held?.trimmingCharacters(in: .whitespacesAndNewlines),
            !held.isEmpty,
            !summary.localizedCaseInsensitiveContains(held)

@@ -3,7 +3,7 @@
 
 //! What Vapor's one screen shows, and what a person can ask it to do.
 //!
-//! `GET /v1/home/feed?format=12` answers with one JSON object per line: [`HomeEvent::All`]
+//! `GET /v1/home/feed?format=14` answers with one JSON object per line: [`HomeEvent::All`]
 //! first, then a [`HomeEvent::Change`] whenever something changes. A quiet feed sends
 //! nothing. `POST /v1/home/act` takes one [`HomeRequest`] and answers with a [`HomeReply`].
 //! Only the person's own token may use either route. A session never can.
@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 
 /// Raise this for an incompatible feed and in each release that changes the screen.
 /// Older screens rely on a 426 response to start the installed program.
-pub const FORMAT: u32 = 12;
+pub const FORMAT: u32 = 14;
 
 /// [queue.first] Minimum age of a request and of the last local input.
 pub const IDLE_MS: u64 = 6_000;
@@ -952,12 +952,26 @@ pub enum LineKind {
 #[serde(rename_all = "snake_case")]
 pub enum NeedKind {
     Question,
+    /// [queue.unsure] The client reported a prompt without a live answer form.
+    CheckSession,
     /// Leave to run a command or change a file.
     Permission,
     SignIn,
     Usage,
-    /// Finished work to look at, or an error.
+    /// [missions.stop] The manager recorded a final result for a stopped mission.
+    MissionResult,
+    /// Work to look at, a progress report, or an error.
     Review,
+}
+
+impl NeedKind {
+    /// A session waits for the person even when only its pane has the controls.
+    pub const fn waits_for_person(self) -> bool {
+        matches!(
+            self,
+            Self::Question | Self::CheckSession | Self::Permission | Self::SignIn
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

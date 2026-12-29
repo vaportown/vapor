@@ -10,6 +10,7 @@ use axum::{Extension, Json, extract::State, http::StatusCode};
 use std::{collections::BTreeMap, time::Duration};
 use tokio::sync::oneshot;
 use vapor_notify::question::{DECLINE_TOOL, Field, OpenCode, PERMIT_TOOL, Selection, WAIT_SECS};
+use vapor_proto::{AccountId, SessionId};
 use vapor_store::locks::Mutex;
 
 #[derive(Default)]
@@ -17,6 +18,8 @@ pub(super) struct Calls(Mutex<BTreeMap<String, Pending>>);
 
 struct Pending {
     pid: u32,
+    wrapper: SessionId,
+    login: Option<AccountId>,
     need: Need,
     field: Field,
     send: Option<oneshot::Sender<Vec<String>>>,
@@ -66,17 +69,42 @@ impl Calls {
             .retain(|_, p| p.need.session.as_deref() != Some(session));
     }
 
-    pub(super) fn append(&self, needs: &mut Vec<Need>) {
-        let active = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let mut index = 0;
-        for item in active.values() {
-            if item.later {
-                needs.push(item.need.clone());
-            } else {
-                needs.insert(index, item.need.clone());
-                index += 1;
+    // [queue.changed] Read the task table before locking the calls. Dropping a stale
+    // sender releases the hook even when its connection outlives its wrapper.
+    fn with_current<T>(
+        &self,
+        state: &DaemonState,
+        visit: impl FnOnce(&mut BTreeMap<String, Pending>) -> T,
+    ) -> Option<T> {
+        state.with_tasks(|tasks| {
+            let mut active = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            active.retain(|_, call| {
+                let task = call.need.session.as_deref().and_then(|id| tasks.by_id(id));
+                task.is_some_and(|task| {
+                    task.host_id.as_ref() == Some(state.host_id())
+                        && task.pid == Some(call.pid)
+                        && task.session_id.as_ref() == Some(&call.wrapper)
+                        && task.account_id == call.login
+                        && actions::ended(task).is_none()
+                }) && (call.send.as_ref().is_some_and(|s| !s.is_closed())
+                    || call.receipt.as_ref().is_some_and(|s| !s.is_closed()))
+            });
+            visit(&mut active)
+        })
+    }
+
+    pub(super) fn append(&self, state: &DaemonState, needs: &mut Vec<Need>) {
+        self.with_current(state, |active| {
+            let mut index = 0;
+            for item in active.values() {
+                if item.later {
+                    needs.push(item.need.clone());
+                } else {
+                    needs.insert(index, item.need.clone());
+                    index += 1;
+                }
             }
-        }
+        });
     }
 
     pub(super) async fn answer(
@@ -110,41 +138,38 @@ impl Calls {
         seen: &str,
         value: Given,
     ) -> Result<Option<oneshot::Receiver<bool>>, No> {
-        let (session, pid) = {
-            let active = self.0.lock().unwrap_or_else(|e| e.into_inner());
-            let call = active.get(id).ok_or_else(changed)?;
-            (call.need.session.clone().ok_or_else(changed)?, call.pid)
-        };
-        let task = state.get_task(&session).ok_or_else(changed)?;
-        if task.pid != Some(pid) || actions::ended(&task).is_some() {
-            return Err(changed());
-        }
-        let mut active = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let call = active
-            .get_mut(id)
-            .filter(|p| p.need.seen == seen && p.pid == pid && p.send.is_some())
-            .ok_or_else(changed)?;
-        let answer = call.accepted(value).ok_or_else(changed)?;
-        call.send
-            .take()
-            .ok_or_else(changed)?
-            .send(answer)
-            .map_err(|_| changed())?;
-        if call.confirm {
-            let (tx, rx) = oneshot::channel();
-            call.receipt = Some(tx);
-            call.need.reply = wire::Reply::One { answers: vec![] };
-            call.need.text = "Waiting for OpenCode to confirm.".into();
-            Ok(Some(rx))
-        } else {
-            active.remove(id);
-            Ok(None)
-        }
+        self.with_current(state, |active| {
+            let call = active
+                .get_mut(id)
+                .filter(|p| p.need.seen == seen && p.send.is_some())
+                .ok_or_else(changed)?;
+            let answer = call.accepted(value).ok_or_else(changed)?;
+            call.send
+                .take()
+                .ok_or_else(changed)?
+                .send(answer)
+                .map_err(|_| changed())?;
+            if call.confirm {
+                let (tx, rx) = oneshot::channel();
+                call.receipt = Some(tx);
+                call.need.kind = NeedKind::CheckSession;
+                call.need.reply = wire::Reply::One { answers: vec![] };
+                call.need.text = "Waiting for OpenCode to confirm.".into();
+                Ok(Some(rx))
+            } else {
+                active.remove(id);
+                Ok(None)
+            }
+        })
+        .ok_or_else(changed)?
     }
     pub(super) fn later(&self, state: &DaemonState, id: &str) -> Reply {
-        let mut active = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        active.get_mut(id).ok_or_else(changed)?.later = true;
-        drop(active);
+        self.with_current(state, |active| {
+            active.get_mut(id)?.later = true;
+            Some(())
+        })
+        .flatten()
+        .ok_or_else(changed)?;
         touch(state);
         Ok(HomeReply::Done)
     }
@@ -326,6 +351,8 @@ async fn present(
             id.clone(),
             Pending {
                 pid,
+                wrapper: SessionId(session),
+                login: task.account_id,
                 need,
                 field,
                 send: Some(send),
