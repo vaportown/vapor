@@ -21,7 +21,7 @@ use unicode_segmentation::UnicodeSegmentation;
 /// How often a pointer that rests beyond the text brings the next rows of it.
 const PACE: u64 = 60;
 /// The further out it rests, the more rows come at once, up to this many.
-const MOST: i32 = 5;
+const MOST: usize = 5;
 /// The pointer may slip into the next cell while somebody clicks.
 const SLIP: u64 = 150;
 /// Events of the daemon wait this long for the next step of somebody who holds the button.
@@ -38,6 +38,8 @@ pub(super) struct Selection {
     press: Option<Press>,
     /// What stands under the press, as long as the click waits for the button to go up.
     waiting: Option<Waiting>,
+    /// The text that the last click was on. A second one takes a word only if it is still there.
+    clicked: Option<Reading>,
     /// The press was on empty space, so the cursor stands at the end of the text instead of
     /// under the pointer.
     beside: bool,
@@ -46,8 +48,8 @@ pub(super) struct Selection {
     taken: Option<(String, bool)>,
     /// What is selected of a text to read. It always belongs to the frame as it is.
     reading: Option<Reading>,
-    /// What was selected until its highlight went away by itself, and when that was.
-    lost: Option<(u64, String)>,
+    /// What was selected until its highlight went away by itself, and since when nobody sees it.
+    lost: Option<(Option<u64>, String)>,
     /// When the words about a selection were tapped last.
     tapped: Option<u64>,
 }
@@ -106,6 +108,13 @@ struct Waiting {
 }
 
 impl Selection {
+    /// The terminal has taken the frame. From now on, everybody can see which highlight is gone.
+    pub(super) fn shown(&mut self, ms: u64) {
+        if let Some((since, _)) = &mut self.lost {
+            since.get_or_insert(ms);
+        }
+    }
+
     pub(super) fn wake_at(&self) -> Option<u64> {
         Some(self.press?.pull?.1)
     }
@@ -239,8 +248,11 @@ impl Screen {
                     | Input::NewColors
                     | Input::Pictures => {}
                     _ => {
+                        // Whoever scrolls can still mean a highlight that went.
+                        let lost = self.selection.lost.take().filter(|_| wheel.is_some());
                         self.end_press();
                         self.selection.taken = None;
+                        self.selection.lost = lost;
                     }
                 }
                 let puts_back = match &input {
@@ -340,7 +352,10 @@ impl Screen {
         let frame = &self.frame;
         waiting.reading.take_if(|reading| !reading.follow(frame));
         let on = if waiting.words { On::Words } else { On::Button };
-        let acts = waiting.target.is_some() || last.is_some_and(|last| last.acts);
+        // A click can close a page, and then other words stand here.
+        let clicked = self.selection.clicked.as_ref();
+        let same = matches!((clicked, &waiting.reading), (Some(a), Some(b)) if a.begins_as(b));
+        let acts = waiting.target.is_some() || last.is_some_and(|last| last.acts || !same);
         let clicks = match last {
             Some(last) if !acts => last.clicks.saturating_add(1),
             _ => 1,
@@ -400,25 +415,27 @@ impl Screen {
         let (col, row) = cell;
         let tap = Input::Tap { col, row };
         self.take(tap, ms, arrived, &mut Vec::new().drain(..).peekable());
-        if !self.field().is_some_and(|field| field.is_held()) {
-            return;
+        let held = self.field().is_some_and(|field| field.is_held());
+        if held {
+            self.catch_up();
         }
-        self.catch_up();
         let typed = self.frame.rows.iter().find(|row| row.cursor.is_some());
         let moved = typed.map_or(0, |typed| i32::from(typed.y) - i32::from(row));
         self.selection.press = Some(Press {
             at: arrived,
             cell,
             clicks: 1,
-            down: true,
-            on: On::Field,
+            down: held,
+            on: if held { On::Field } else { On::Button },
             acts: true,
             drags: false,
             to: None,
             moved: if self.selection.beside { 0 } else { moved },
             pull: None,
         });
-        self.keep_still();
+        if held {
+            self.keep_still();
+        }
     }
 
     /// Whether the words about a selection have their place in this row.
@@ -434,6 +451,15 @@ impl Screen {
         let settled = targets.settled(hit.row, arrived) && targets.has_read(hit.row, arrived);
         let key = frame.rows[hit.row].key.clone();
         Some(((hit.which, key, hit.tap), settled))
+    }
+
+    /// Whether a click in this cell hits the same as in the frame that the person saw.
+    pub(super) fn is_as_seen(&self, (col, row): (u16, u16), arrived: u64) -> bool {
+        targets::hit(&self.frame, col, row).is_some_and(|hit| {
+            let key = &self.frame.rows[hit.row].key;
+            let seen = self.aim((col, row), arrived);
+            seen.is_some_and(|((which, of, tap), _)| (which, &of, tap) == (hit.which, key, hit.tap))
+        })
     }
 
     /// What a click in this cell waits for. A field takes it at once, and so does empty space.
@@ -477,9 +503,12 @@ impl Screen {
         let (across, down) = (press.cell.0.abs_diff(cell.0), press.cell.1.abs_diff(cell.1));
         let late = arrived >= press.at + SLIP;
         let begins = if press.on == On::Words {
-            // A click that slips has to open the row and must not copy a few letters of it.
+            // A click that slips has to open the row and must not copy a few letters of it. The
+            // next row can begin right beside the pointer.
             let opens = matches!(&self.selection.waiting, Some(w) if w.target.is_some());
-            down > 1 || across > 3 || late && (down > 0 || across > u16::from(opens))
+            let near = down == 0 || arrived < press.at + HOLD;
+            let slips = opens && near && across <= 1;
+            down > 1 || across > 3 || late && !slips && (down > 0 || across > 0)
         } else {
             down > 0 || across > 1 || late && across > 0
         };
@@ -562,7 +591,9 @@ impl Screen {
         if press.selects() {
             self.stale = true;
             self.selection.taken = None;
-            match self.selection.read() {
+            // While somebody holds the button for long, new rows can push the words away.
+            let lost = || Some(self.selection.lost.as_ref()?.1.clone());
+            match self.selection.read().or_else(lost) {
                 None => self.stop_reading(),
                 Some(text) if saw => self.copied(cursor::Cut::quote(text)),
                 // Meanwhile, somebody may have copied something else.
@@ -598,6 +629,7 @@ impl Screen {
         let mut nothing = Vec::new();
         let more = &mut nothing.drain(..).peekable();
         self.take(Input::Tap { col, row }, ms, arrived, more);
+        self.selection.clicked = waiting.reading;
         self.stale |= self.field().is_some_and(|field| field.release(true));
     }
 
@@ -626,9 +658,13 @@ impl Screen {
 
     /// The pane has another size, and its text other rows. So a highlight goes away by itself.
     pub(super) fn resized(&mut self) {
-        let text = self.selection.read();
+        // Whoever drags the edge of a window changes its size many times.
+        let lost = match self.selection.read() {
+            Some(text) => Some((None, text)),
+            None => self.selection.lost.take(),
+        };
         self.end_press();
-        self.selection.lost = text.map(|text| (self.ms, text));
+        self.selection.lost = lost;
     }
 
     /// Another frame has the same text. What is selected of it stays, unless other words came.
@@ -647,7 +683,7 @@ impl Screen {
         let Some(gone) = gone.filter(Reading::selects) else {
             return false;
         };
-        self.selection.lost = Some((self.ms, gone.text()));
+        self.selection.lost = Some((None, gone.text()));
         true
     }
 
@@ -661,15 +697,16 @@ impl Screen {
             return;
         };
         let feed = self.side.feed.showing() && self.columns.region(press.cell.0) == Region::Side;
-        let scrolls = matches!(&self.selection.reading, Some(r) if r.scrolls());
+        let reading = self.selection.reading.as_ref();
+        let most = reading.map_or(0, |reading| reading.scrolls(&self.frame).min(MOST)) as i32;
         let mut pull = None;
-        if beyond != 0 && scrolls && !feed && self.panel.is_none() {
+        if beyond != 0 && most != 0 && !feed && self.panel.is_none() {
             // However much the pointer moves out there, the rows come at their own pace.
             if let Some((_, due)) = press.pull.filter(|(_, due)| self.ms < *due) {
                 pull = Some((cell, due));
             } else {
                 let (col, row) = press.cell;
-                let by = beyond.clamp(-MOST, MOST) as i16;
+                let by = beyond.clamp(-most, most) as i16;
                 let mut nothing = Vec::new();
                 let more = &mut nothing.drain(..).peekable();
                 self.take(Input::Wheel { by, col, row }, self.ms, self.last_key, more);
@@ -706,7 +743,7 @@ impl Screen {
         // A key that was on its way when the highlight went is still about that. It must not clear
         // or close anything.
         let lost = self.selection.lost.take();
-        let lost = lost.filter(|(at, _)| arrived < at + LOST);
+        let lost = lost.filter(|(since, _)| since.is_none_or(|ms| arrived < ms + LOST));
         if !ours || self.selection.reading.is_none() && lost.is_none() || self.speaks() {
             return false;
         }
@@ -757,7 +794,7 @@ impl Screen {
             return;
         };
         let mut changed = false;
-        for _ in 0..times.min(MOST) {
+        for _ in 0..times.min(MOST as i32) {
             changed |= field.drag(to, col);
         }
         self.stale |= changed;
@@ -819,6 +856,12 @@ impl Screen {
         }
         matches!(self.focus, Which::Prompt | Which::Queue)
             && self.parts[self.focus as usize].is_busy()
+    }
+
+    /// Whether Esc is about what is selected, and not about the page.
+    pub(super) fn esc_deselects(&mut self) -> bool {
+        let marks = |field: &mut Field| field.selected().is_some();
+        !self.speaks() && (self.selection.reads() || self.field().is_some_and(marks))
     }
 
     /// The last row while something is selected, and right after it was copied or cut.

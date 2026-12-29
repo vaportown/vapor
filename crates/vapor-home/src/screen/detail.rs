@@ -789,7 +789,9 @@ impl Screen {
                 self.replies.reader.as_mut().unwrap().scroll(by.into());
             }
             Input::Tap { col, row } => {
-                if self.shown_at.is_none_or(|ms| ms > arrived) {
+                if self.shown_at.is_none_or(|ms| ms > arrived)
+                    && !self.is_as_seen((col, row), arrived)
+                {
                     return true;
                 }
                 if self.columns.side.is_some() && self.columns.region(col) != Region::Side {

@@ -47,7 +47,7 @@ vapor desktop
 ```
 
 - **macOS.** [Build and install Vapor.app](mac-app.md) and use the matching CLI. Click **More options** (⋯) and choose **Open window** in the menu bar view or **Menu bar** in the full window. Command+Return moves the running screen between them. The **Layout** button opens the same review as Ctrl+O.
-- **Linux.** Run the command in a graphical session with GTK 4, VTE for GTK 4, and PyGObject available to `/usr/bin/python3`. On Ubuntu 24.04, the packages are `python3-gi` and `gir1.2-vte-3.91`. Click **Session rows** to preview or the search icon to find a session. Ctrl+Shift+C copies a selection and Ctrl+Shift+V pastes.
+- **Linux.** Run the command in a graphical session with GTK 4, VTE for GTK 4, and PyGObject available to `/usr/bin/python3`. On Ubuntu 24.04, the packages are `python3-gi` and `gir1.2-vte-3.91`. Click **Session rows** to preview or the search icon to find a session. What you copy or cut in the screen, for example with Ctrl+C, goes to the clipboard. Paste it before you close the window, unless your desktop has a clipboard manager. To select text that the screen doesn’t offer, hold Shift while you drag and press Ctrl+Shift+C. Ctrl+Shift+V pastes. After an update, close the window and open it again. The screen in it updates itself, but the window doesn’t.
 - **SSH.** Use `vapor --here` to keep the screen in the current terminal. Press Enter to read a session. Ctrl+R needs Rex on the machine running Vapor to open its pane.
 
 The desktop displays the same terminal program and sends it the same input. Resizing changes how many cells fit. No desktop component keeps a second list of sessions.

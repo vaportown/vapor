@@ -656,10 +656,12 @@ fn log(mission: &Mission, cx: &Cx) -> Vec<Line> {
         for (row, join) in tiles::begin(&tiles::plain(&entry.text), width, ENTRY, 0) {
             let indent = if head.is_empty() { column } else { 2 };
             let mut left = std::mem::take(&mut head);
+            let label = left.len();
             left.push(Piece::new(tone, row));
             lines.push(Line {
                 indent,
                 join,
+                label,
                 ..Line::new("", left)
             });
         }

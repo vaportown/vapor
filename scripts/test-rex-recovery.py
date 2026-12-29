@@ -20,6 +20,7 @@ import re
 import shlex
 import shutil
 import signal
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -212,7 +213,11 @@ exec """
         host = subprocess.Popen([directory / "vapord", "--socket", sock, "--state", home / "pool.json",
                                  "--probe-interval-secs", "0"],
                                 env=env, cwd=work, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        wait_for(lambda: sock.exists() and host.poll() is None, "private Vapor service did not start")
+
+        def accepts():  # Its socket is there a moment before that.
+            with socket.socket(socket.AF_UNIX) as link:
+                return link.connect_ex(str(sock)) == 0
+        wait_for(lambda: accepts() and host.poll() is None, "private Vapor service did not start")
 
     def visits():
         log = root / "visits"

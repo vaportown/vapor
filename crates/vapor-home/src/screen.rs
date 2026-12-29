@@ -855,6 +855,7 @@ impl Screen {
     /// The terminal has taken the complete frame.
     pub(crate) fn shown(&mut self, ms: u64) {
         self.targets.shown(ms);
+        self.selection.shown(ms);
         if self.panel.is_some() {
             self.shown_at.get_or_insert(ms);
             return;
@@ -1301,6 +1302,7 @@ impl Screen {
         }
         let which = self.focus;
         let selected = self.selection_foot();
+        let deselects = self.esc_deselects();
         let Foot {
             mut left,
             mut right,
@@ -1311,7 +1313,14 @@ impl Screen {
                 } else {
                     vec![Token::new(Tone::Dim, "Sessions")]
                 },
-                right: vec![Token::new(Tone::Text, "Esc Back")],
+                right: vec![Token::new(
+                    Tone::Text,
+                    if deselects {
+                        "Esc Deselect"
+                    } else {
+                        "Esc Back"
+                    },
+                )],
             },
             Some(help) if help.preview.is_some() => help::draft_foot(),
             Some(_) => help::foot(),

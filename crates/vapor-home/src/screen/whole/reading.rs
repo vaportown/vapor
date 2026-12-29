@@ -22,6 +22,19 @@ use vapor_proto::home::MomentKind;
 mod changes;
 mod random;
 
+/// Where an open session stands in a window with this many columns.
+fn conversation(cols: u16) -> Region {
+    let side = Columns::of(cols).side;
+    side.map_or(Region::Main, |_| Region::Side)
+}
+
+/// Time passes, a frame is laid out, and the terminal takes it.
+fn pass(screen: &mut Screen, ms: u64) {
+    screen.settle(ms);
+    screen.prepare();
+    screen.shown(ms + 2);
+}
+
 /// The end of a session's title, which a list also shows when it shortens the title.
 const TITLE: &str = "upload test";
 
@@ -333,7 +346,11 @@ fn a_label_is_no_part_of_the_line_beside_it() {
     }
     let setup = opened(sample::defaults(), true, 100, 40);
     let best = "Best uses up your limits sooner.";
+    let mut mission = opened(sample::busy(), true, 240, 87);
+    tap(&mut mission, "mission m1", 1_000);
+    let entry = "Started a worker for the reads. The writes wait until every read is moved.";
     let all = previews.into_iter().chain([
+        (mission, Region::Side, "worker for", entry),
         (found, Region::Side, "the race", "Fix the race"),
         (setup, Region::Main, "limits", best),
     ]);
@@ -979,6 +996,32 @@ fn ctrl_c_copies_what_is_selected_and_leaves_the_draft() {
     assert_eq!(copied(screen), ["flaky upload"]);
 }
 
+// [screen.foot] [screen.select]
+#[test]
+fn the_last_row_says_what_esc_does_next() {
+    for cols in [104, 156, 240] {
+        for typed in [true, false] {
+            let mut screen = pinned(true, cols);
+            let screen = &mut screen;
+            screen.input(Input::Paste("Draft".into()), 1_000);
+            assert!(text(screen).contains("Esc Back"), "{cols}");
+            if typed {
+                key(screen, Code::All, false, 2_000);
+            } else {
+                let words = cells(screen, conversation(cols), "holds the lock");
+                select(screen, words, 2_000);
+            }
+            let shown = text(screen);
+            assert!(shown.contains("Esc Deselect"), "{cols}\n{shown}");
+            assert!(!shown.contains("Esc Back"), "{cols}\n{shown}");
+            press(screen, Code::Esc, 3_000);
+            assert!(text(screen).contains("Esc Back"), "{cols}");
+            press(screen, Code::Esc, 4_000);
+            assert_eq!(screen.reading_session(), None, "{cols}");
+        }
+    }
+}
+
 // [screen.select] [screen.widths]
 #[test]
 fn a_selection_stays_in_its_column() {
@@ -1006,24 +1049,39 @@ fn a_selection_stays_in_its_column() {
 // [screen.tap] [screen.select]
 #[test]
 fn a_click_that_slips_still_opens_the_row() {
-    // How many cells it slips, after how long, and whether that is still a click.
-    for (across, after, click) in [
-        (3, 80, true),
-        (4, 80, false),
-        (1, 300, true),
-        (2, 300, false),
+    // How many cells and rows it slips, after how long, and whether that is still a click.
+    for (across, below, after, click) in [
+        (3, 0, 80, true),
+        (4, 0, 80, false),
+        (1, 0, 300, true),
+        (2, 0, 300, false),
+        (0, 1, 80, true),
+        (0, 1, 160, true),
+        (1, 1, 390, true),
+        (0, 1, 450, false),
+        (0, 2, 80, false),
     ] {
         let mut screen = opened(sample::busy(), true, 80, 48);
         let screen = &mut screen;
         let (at, _) = cells(screen, Region::Tiles, TITLE);
-        let to = (at.0 + across, at.1);
+        let to = (at.0 + across, at.1 + below);
         down(screen, at, 20_000);
         drag(screen, to, 20_000 + after);
-        up(screen, to, 20_020 + after);
-        let name = format!("{across} cells after {after} ms");
+        up(screen, to, 20_005 + after);
+        let name = format!("{across} cells and {below} rows after {after} ms");
         assert_eq!(screen.reading_session().is_some(), click, "{name}");
-        let part = (!click).then(|| TITLE[..=usize::from(across)].to_owned());
-        assert_eq!(copied(screen), Vec::from_iter(part), "{name}");
+        let copies = copied(screen);
+        assert_eq!(copies.len(), usize::from(!click), "{name}");
+        if let Some(copy) = copies.first() {
+            let (line, _) = copy.split_once('\n').unwrap_or((copy, ""));
+            let end = if below == 0 {
+                usize::from(across) + 1
+            } else {
+                TITLE.len()
+            };
+            assert!(line.starts_with(&TITLE[..end]), "{name}: {line:?}");
+            assert!(below > 0 || line.len() == end, "{name}: {line:?}");
+        }
     }
 
     // Over a slow connection, both ends of a click come at once. It drops the highlight and

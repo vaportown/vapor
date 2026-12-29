@@ -777,7 +777,16 @@ fn a_key_that_was_on_its_way_is_still_about_the_highlight() {
     key(screen, Code::Char('c'), true, 11_500);
     assert_eq!((copied(screen).len(), draft(screen)), (0, "".into()));
 
-    // So it is after a click.
+    // The hand that scrolls can go on for a moment.
+    let screen = &mut gone();
+    let (by, col, row) = (1, 3, 20);
+    screen.input(Input::Wheel { by, col, row }, 11_300);
+    pass(screen, 11_310);
+    key(screen, Code::Char('c'), true, 11_500);
+    assert_eq!(copied(screen), ["Reading one.rs"]);
+    assert_eq!(draft(screen), "Draft");
+
+    // After a click, it is about the page.
     let screen = &mut gone();
     let empty = nowhere(screen);
     click(screen, empty, 11_300);
@@ -850,6 +859,136 @@ fn a_new_size_leaves_the_words_to_the_key_that_comes_next() {
     key(screen, Code::Char('c'), true, 12_000);
     assert_eq!(copied(screen), NONE);
     assert_eq!(draft(screen), "");
+
+    // Whoever drags the edge of the window later changes its size more than once.
+    screen.input(Input::Paste("Draft".into()), 13_000);
+    let words = cells(screen, Region::Tiles, TITLE);
+    select(screen, words, 14_000);
+    assert_eq!(copied(screen), [TITLE]);
+    pass(screen, 14_300);
+    for (cols, ms) in [(80, 60_000), (79, 60_050)] {
+        screen.resize(cols, 48);
+        pass(screen, ms);
+    }
+    key(screen, Code::Char('c'), true, 61_000);
+    assert_eq!(copied(screen), [TITLE]);
+    assert_eq!(draft(screen), "Draft");
+}
+
+// [screen.select] [screen.tap]
+#[test]
+fn quick_clicks_that_close_a_page_take_no_word_behind_it() {
+    for (region, words) in [(Region::Tiles, TITLE), (Region::Main, "Up next")] {
+        for clicks in [2, 3] {
+            let mut screen = opened(sample::busy(), true, 80, 48);
+            let screen = &mut screen;
+            let (at, _) = cells(screen, region, words);
+            press(screen, Code::Char('?'), 1_000);
+            pass(screen, 5_000);
+            assert!(screen.help.is_some());
+            for n in 0..clicks {
+                click(screen, at, 10_000 + n * 160);
+                pass(screen, 10_090 + n * 160);
+            }
+            assert!(screen.help.is_none());
+            assert_eq!(copied(screen), NONE, "{clicks} on {words:?}");
+        }
+    }
+}
+
+// [screen.tap]
+/// A new second brings a frame, and the terminal takes 40 ms for it. Meanwhile the button goes up
+/// or down.
+#[test]
+fn a_click_in_a_session_counts_while_a_frame_is_on_its_way() {
+    for cols in [80, 240] {
+        for (down_at, up_at) in [(19_900, 20_010), (20_010, 20_090)] {
+            let mut screen = pinned(false, cols);
+            let screen = &mut screen;
+            screen.clock(sample::NOW + 19, 3_600);
+            pass(screen, 19_000);
+            let ((col, row), _) = cells(screen, conversation(cols), "History");
+            let before = text(screen);
+            let button = [
+                (down_at, Input::Press { col, row }),
+                (up_at, Input::Release { col, row }),
+            ];
+            let mut button = button.into_iter().peekable();
+            while let Some((at, input)) = button.next_if(|(at, _)| *at < 20_000) {
+                screen.input_at(input, at, at);
+                pass(screen, at);
+            }
+            screen.clock(sample::NOW + 20, 3_600);
+            screen.settle(20_000);
+            screen.prepare();
+            screen.shown(20_040);
+            for (at, input) in button {
+                screen.input_at(input, at.max(20_040), at);
+            }
+            assert_ne!(text(screen), before, "{cols}, up at {up_at}");
+        }
+    }
+}
+
+// [screen.select]
+/// The page waits five seconds for a button that is down. Then new rows push the selected words
+/// out of view.
+#[test]
+fn words_that_leave_the_view_are_copied() {
+    let screen = &mut pinned(true, 80);
+    screen.input(Input::Paste("Draft".into()), 1_000);
+    let (tab, _) = cells(screen, Region::Main, "History");
+    click(screen, tab, 2_000);
+    let steps: Vec<_> = (1..=60).map(|n| format!("Step {n} of it")).collect();
+    let mut all = said(&steps.join("\n"));
+    hears(screen, "s0", 2_001, all.clone(), 3_000);
+    let (by, col, row) = (99, 3, 8);
+    screen.input(Input::Wheel { by, col, row }, 4_000);
+    pass(screen, 4_010);
+    let shown = text(screen);
+    let words = steps.iter().rfind(|step| shown.contains(step.as_str()));
+    let words = words.unwrap_or_else(|| panic!("{shown}"));
+    let (from, to) = cells(screen, Region::Main, words);
+    down(screen, from, 10_000);
+    drag(screen, to, 10_300);
+    all.extend((1..=3).map(|n| moment(MomentKind::Said, &format!("And {n} more"))));
+    hears(screen, "s0", 2_002, all, 10_500);
+    pass(screen, 16_000);
+    let shown = text(screen);
+    assert!(!shown.contains(words), "{shown}");
+    up(screen, to, 17_000);
+    assert_eq!(copied(screen), [words.as_str()]);
+    assert!(text(screen).contains("Draft"));
+}
+
+// [screen.select]
+/// A drag beyond its edge brings the next rows no faster than it shows them.
+#[test]
+fn a_drag_out_of_a_low_pane_copies_every_row() {
+    let lines: Vec<_> = (1..=40).map(|n| format!("line {n}")).collect();
+    for rows in [6, 7, 8] {
+        let screen = &mut finished_with(80, &lines.join("\n"));
+        screen.resize(80, rows);
+        pass(screen, 1_000);
+        let (by, col, row) = (-99, 3, 1);
+        screen.input(Input::Wheel { by, col, row }, 2_000);
+        pass(screen, 2_100);
+        let shown = text(screen);
+        let first = lines.iter().position(|line| shown.contains(line.as_str()));
+        let first = first.unwrap_or_else(|| panic!("{rows}\n{shown}"));
+        let (from, _) = cells(screen, Region::Main, &lines[first]);
+        down(screen, from, 10_000);
+        for n in 0..12 {
+            drag(screen, (from.0 + 9, rows - 1), 10_200 + n * 100);
+            pass(screen, 10_200 + n * 100);
+        }
+        up(screen, (from.0 + 9, rows - 1), 11_400);
+        let copies = copied(screen);
+        let copy = copies.first().map_or("", String::as_str);
+        let count = copy.lines().count();
+        assert!(count > usize::from(rows), "{rows}: {copies:?}");
+        assert_eq!(copy, lines[first..first + count].join("\n"), "{rows}");
+    }
 }
 
 /// Blank rows at either end of a highlight don't count, and blank rows alone are nothing.

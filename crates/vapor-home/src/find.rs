@@ -121,9 +121,13 @@ impl Marked {
             let before = missing(n == from && from > 0);
             let words = self.between(rows[n].clone(), tone);
             let after = missing(n + 1 == to && to < rows.len());
+            let begins = rows[n].start;
             let join = match n.checked_sub(1).filter(|_| n > from) {
-                Some(above) if rows[above].end == rows[n].start => Join::Word,
-                above => Join::nth(above.map_or(0, |_| 1)),
+                None => Join::Line,
+                // The row above can end in the blank before a long word.
+                Some(above) if rows[above].end < begins => Join::Space,
+                Some(_) if self.text[..begins].ends_with(' ') => Join::Space,
+                Some(_) => Join::Word,
             };
             (before.into_iter().chain(words).chain(after).collect(), join)
         };
@@ -460,6 +464,21 @@ mod tests {
                 let letters = row.graphemes(true).count();
                 prop_assert!(letters == 1 || row.width() <= width, "{:?}", row);
             }
+        }
+
+        /// Only the number of blanks between two words can change in a copy.
+        #[test]
+        fn the_rows_of_a_title_give_its_words_back(
+            text in r"[a-z./ 鍵é👩‍🚀-]{0,90}",
+            width in 3_usize..30,
+        ) {
+            let mut back = String::new();
+            for (row, join) in Marked::default().plain(&text).rows(Tone::Dim, width, 100) {
+                back.push_str(if join == Join::Space { " " } else { "" });
+                back.push_str(show(&row).trim_end_matches(' '));
+            }
+            let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+            prop_assert_eq!(words(&back), words(&text));
         }
     }
 
