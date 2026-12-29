@@ -907,7 +907,11 @@ impl Prompt {
         }
         let (before, after) = self.field.sides();
         let (start, end) = (before.trim().is_empty(), after.trim().is_empty());
-        let (names, rest) = names::split(text, home, start, end);
+        let (names, rest) = if self.field.comes_back(text) {
+            (Vec::new(), text)
+        } else {
+            names::split(text, home, start, end)
+        };
         let fits = self.field.paste(rest);
         self.history.edited();
         self.pasted(&names, fits, home)
@@ -3325,14 +3329,11 @@ Claude A   1 session                    resets Mon 7pm   71%
             // It keeps them when it goes back, also behind another word.
             ("ctrl+a ctrl+a ctrl+x ctrl+y", "Fix", Some("old")),
             ("ctrl+a ctrl+k Do ctrl+y", "DoFix", Some("old")),
-            // A piece of it brings nothing along, unless it is all that there is. Two cuts in a
-            // row that took all of it are the whole request.
+            // A piece of it brings nothing along, not even to an empty prompt. Two cuts in a row
+            // that took all of it are the whole request.
             ("shift+left ctrl+x ctrl+c Do ctrl+y", "Dox", None),
-            (
-                "shift+left ctrl+x ctrl+a ctrl+a back ctrl+y",
-                "x",
-                Some("old"),
-            ),
+            ("shift+left ctrl+x ctrl+a ctrl+a back ctrl+y", "x", None),
+            ("shift+left ctrl+x ctrl+c ctrl+y Do", "xDo", None),
             ("left ctrl+k ctrl+u Do ctrl+y", "DoFix", Some("old")),
             // What somebody writes beside it has none of them once it is gone again.
             ("ctrl+a ctrl+k Look ctrl+y back back back", "Look", None),
@@ -3525,9 +3526,17 @@ Claude A   1 session                    resets Mon 7pm   71%
         for (keys, pasted, text, of) in [
             ("ctrl+a ctrl+a ctrl+x", "Fix", "Fix", Some("old")),
             ("ctrl+a ctrl+k Do", "Fix", "DoFix", Some("old")),
-            // Other text brings nothing along, and neither does a piece to other words.
+            // Other text brings nothing along, and neither does a piece.
             ("ctrl+a ctrl+a ctrl+x", "Fix it", "Fix it", None),
             ("shift+left ctrl+x ctrl+c Do", "x", "Dox", None),
+            ("shift+left ctrl+x ctrl+c", "x", "x", None),
+            ("left ctrl+k ctrl+u", "x", "x", None),
+            // These keys leave the clipboard alone, so the same words come from elsewhere.
+            ("ctrl+u", "Fix", "Fix", None),
+            ("ctrl+w Do", "Fix", "DoFix", None),
+            ("ctrl+a ctrl+k ctrl+y ctrl+u", "Fix", "Fix", Some("old")),
+            ("ctrl+a ctrl+k Do ctrl+w", "Fix", "Fix", Some("old")),
+            ("ctrl+a ctrl+k Do ctrl+a ctrl+k", "Fix", "Fix", None),
         ] {
             let mut t = closed_request();
             t.press(keys);
@@ -3540,6 +3549,66 @@ Claude A   1 session                    resets Mon 7pm   71%
         t.press("ctrl+a ctrl+a ctrl+x");
         t.paste("Fix\rit");
         t.owns("Fix\nit", Some("old"), "two lines");
+        // It keeps its names, as with Ctrl+Y.
+        for request in ["Check @opus", "@opus check", "Check the @build step"] {
+            for paste in [false, true] {
+                let mut t = Try::empty();
+                t.give_back(request, "old");
+                t.press("ctrl+a ctrl+a ctrl+x");
+                if paste {
+                    t.paste(request);
+                } else {
+                    t.press("ctrl+y");
+                }
+                assert_eq!(t.text(), request, "{paste}");
+                assert_eq!(t.prompt.field.session(), Some("old"), "{request} {paste}");
+            }
+        }
+        // In any other text, a name at the end still chooses, also when it was cut here.
+        let mut t = Try::empty();
+        t.press("Check space @opus ctrl+a ctrl+a ctrl+x");
+        assert_eq!(t.text(), "");
+        t.paste("Check @opus");
+        assert_eq!(t.text().trim(), "Check");
+    }
+
+    // [sessions.options]
+    #[test]
+    fn a_closed_request_stays_the_same_in_an_editor() {
+        // The request, what the editor makes of it, the keys after that, and the text then.
+        for (request, written, keys, text) in [
+            (
+                "Fix the upload",
+                "Look at logs",
+                "ctrl+e back",
+                "Look at log",
+            ),
+            (
+                "Fix the upload.",
+                "Look at the logs.",
+                "ctrl+e back",
+                "Look at the logs",
+            ),
+            (
+                "Fix the upload",
+                "Find the login",
+                "ctrl+a ctrl+d ctrl+d ctrl+d ctrl+d Read",
+                "Read the login",
+            ),
+            (
+                "Fix the upload",
+                "Open the thread",
+                "ctrl+e ctrl+w page",
+                "Open the page",
+            ),
+        ] {
+            let mut t = Try::empty();
+            t.give_back(request, "old");
+            t.prompt.edited(format!("{written}\n"), &t.home, &t.cx);
+            assert_eq!(t.text(), written);
+            t.press(keys);
+            t.owns(text, Some("old"), written);
+        }
     }
 
     // [screen.restart] [sessions.options]
@@ -3604,7 +3673,7 @@ Claude A   1 session                    resets Mon 7pm   71%
         /// request gets them.
         #[test]
         fn second_look_any_keys_keep_a_request_with_its_session(
-            actions in proptest::collection::vec(0_usize..42, 1..90),
+            actions in proptest::collection::vec(0_usize..43, 1..90),
         ) {
             const KEYS: [&str; 19] = [
                 "up", "up", "down", "down",
@@ -3660,9 +3729,9 @@ Claude A   1 session                    resets Mon 7pm   71%
                         t.prompt.key(key, &t.home, &t.cx);
                     }
                     20 => { t.prompt.key(Key::plain(Code::Delete), &t.home, &t.cx); }
-                    // A piece of a request that goes back to other words brings nothing along, and
+                    // A piece of a request that doesn't go back to it brings nothing along, and
                     // then its letters don't tell.
-                    29 | 30 if !before.is_empty() && !t.prompt.field.redoes() => {}
+                    29 | 30 | 41 if t.prompt.field.unmarks() => {}
                     40 => {
                         t.press("ctrl+a ctrl+a");
                         t.press(&word);
@@ -3670,6 +3739,11 @@ Claude A   1 session                    resets Mon 7pm   71%
                     41 => {
                         t.press("ctrl+a ctrl+a ctrl+y");
                         t.prompt.field.let_go();
+                    }
+                    42 => {
+                        let text = t.text().to_owned();
+                        t.press("ctrl+a ctrl+a ctrl+x");
+                        t.paste(&text);
                     }
                     n => { t.press(KEYS[n - 21]); }
                 }

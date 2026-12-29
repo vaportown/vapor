@@ -23,6 +23,8 @@ const SLIP: u64 = 150;
 pub(super) struct Selection {
     /// What any field cut or copied last. Ctrl+Y puts it into each of them.
     cut: cursor::Cut,
+    /// What went to the clipboard last, for when it comes back as a paste.
+    clip: cursor::Cut,
     press: Option<Press>,
     /// The press was on empty space, so the cursor stands at the end of the text instead of
     /// under the pointer.
@@ -134,10 +136,11 @@ impl Screen {
                         self.selection.taken = None;
                     }
                 }
-                if let Input::Key(key) = &input
-                    && key.ctrl
-                    && key.code == Code::Char('y')
-                {
+                let puts_back = match &input {
+                    Input::Key(key) => key.ctrl && key.code == Code::Char('y'),
+                    input => matches!(input, Input::Paste(_) | Input::PasteStopped(_)),
+                };
+                if puts_back {
                     self.lend();
                 }
                 let click = matches!(input, Input::Tap { .. });
@@ -147,10 +150,11 @@ impl Screen {
                 }
             }
         }
-        if let Some((cut, clipboard)) = self.field().and_then(Field::take_cut) {
-            if let Some(text) = clipboard {
+        if let Some((cut, clip)) = self.field().and_then(Field::take_cut) {
+            if let Some(clip) = clip {
                 self.selection.taken = Some((format!("Cut {}", amount(cut.text())), true));
-                self.effects.push(Effect::Copy(text));
+                self.effects.push(Effect::Copy(clip.text().to_owned()));
+                self.selection.clip = clip;
             }
             self.selection.cut = cut;
         }
@@ -366,7 +370,7 @@ impl Screen {
         if copies {
             self.selection.taken = Some((format!("Copied {}", amount(cut.text())), false));
             self.effects.push(Effect::Copy(cut.text().to_owned()));
-            self.selection.cut = cut;
+            (self.selection.clip, self.selection.cut) = (cut.clone(), cut);
         }
         self.still_until = self.ms + HOLD;
         (self.touched, self.quitting) = (true, false);
@@ -465,10 +469,12 @@ impl Screen {
         true
     }
 
-    /// Gives every field what was cut. Outside of a field, Ctrl+Y goes to the prompt, too.
+    /// Gives every field what was cut. Outside of a field, Ctrl+Y and a paste go to the prompt,
+    /// too.
     fn lend(&mut self) {
-        let cut = std::mem::take(&mut self.selection.cut);
-        self.fields().for_each(|field| field.lend(&cut));
-        self.selection.cut = cut;
+        let own = &mut self.selection;
+        let (cut, clip) = (std::mem::take(&mut own.cut), std::mem::take(&mut own.clip));
+        self.fields().for_each(|field| field.lend(&cut, &clip));
+        (self.selection.cut, self.selection.clip) = (cut, clip);
     }
 }
