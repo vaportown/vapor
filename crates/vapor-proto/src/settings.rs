@@ -7,6 +7,7 @@
 //! and words. The daemon knows where each setting lives. One that an earlier Vapor also reads
 //! stays where that version looks for it, and [`Saved`] is the file for the others.
 
+use crate::home::WakeMode;
 use serde::{Deserialize, Serialize};
 
 /// Which readers the person saw named when accepting summaries. Older
@@ -359,6 +360,9 @@ pub struct Saved {
     pub shepherd_declined: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_quality: Option<Word<Quality>>,
+    /// The last choice with Keep awake or Keep unlocked. The next daemon asks the system for it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wake: Option<Word<WakeMode>>,
     /// When the person kept or changed the list of the first run, in Unix seconds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub confirmed: Option<u64>,
@@ -399,6 +403,14 @@ impl Saved {
         match &self.model_quality {
             Some(Word::Known(quality)) => Some(*quality),
             _ => None,
+        }
+    }
+
+    /// Automatic until the person chooses, and for a word that this Vapor doesn't know.
+    pub fn wake(&self) -> WakeMode {
+        match &self.wake {
+            Some(Word::Known(mode)) => *mode,
+            _ => WakeMode::Automatic,
         }
     }
 
@@ -500,6 +512,35 @@ mod tests {
         assert_eq!(Saved::read(Some("{}")).unwrap().quality(), None);
         let known = Saved::read(Some(r#"{"model-quality":"balanced"}"#)).unwrap();
         assert_eq!(known.quality(), Some(Quality::Balanced));
+    }
+
+    // [screen.foot]
+    #[test]
+    fn the_wake_choice_is_one_word_and_an_unknown_one_stays_in_the_file() {
+        use WakeMode::{Automatic, Awake, Unlocked};
+        assert_eq!(Saved::default().wake(), Automatic);
+        assert_eq!(Saved::careful().wake(), Automatic);
+        for (mode, word) in [(Awake, "awake"), (Unlocked, "unlocked")] {
+            let saved = Saved {
+                wake: Some(Word::Known(mode)),
+                ..Saved::default()
+            };
+            let file = serde_json::to_value(&saved).unwrap();
+            assert_eq!(file, serde_json::json!({ "wake": word }));
+            assert_eq!(Saved::read(Some(&file.to_string())).unwrap(), saved);
+            assert_eq!(saved.wake(), mode);
+        }
+        for later in [
+            serde_json::json!("lid-closed"),
+            serde_json::json!({"for": 60}),
+        ] {
+            let file = serde_json::json!({ "claim-resets": false, "wake": later });
+            let mut saved = Saved::read(Some(&file.to_string())).unwrap();
+            assert_eq!(saved.wake(), Automatic);
+            assert_eq!(saved.is_on(Setting::ClaimResets), Some(false));
+            assert!(saved.set(Setting::FocusNeeds, false));
+            assert_eq!(serde_json::to_value(&saved).unwrap()["wake"], later);
+        }
     }
 
     #[test]

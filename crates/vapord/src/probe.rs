@@ -633,8 +633,8 @@ pub(crate) async fn probe_observations(
                 Observation {
                     account,
                     identity: identity.filter(|_| !carried),
-                    // A carried limit can have the old meter's clock, so this
-                    // reading goes on with a series of its plan but starts none.
+                    // A carried limit can have the old meter's clock. This reading goes
+                    // on with a series of its plan. A new plan waits for a whole reading.
                     subscription: subscription
                         .filter(|plan| !carried || last_plan.as_ref() == Some(plan)),
                     codex_plan,

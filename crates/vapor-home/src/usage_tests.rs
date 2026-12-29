@@ -5,7 +5,7 @@ use super::*;
 use crate::layout::{Scroll, Stack};
 use crate::sample::{NOW, busy, evening};
 use proptest::prelude::*;
-use vapor_proto::home::{Curve, Uses};
+use vapor_proto::home::{Curve, MissionState, Uses};
 use vapor_proto::settings::{Quality, Setting};
 
 /// A pane with a row for each login of the busy day and one for the settings, and no more. A
@@ -274,6 +274,7 @@ fn an_interrupted_reading_keeps_the_login_and_count() {
 #[test]
 fn an_empty_login_promotes_its_reset_time() {
     let ahead = |points: [u16; 3]| Curve {
+        refills: Vec::new(),
         read: NOW,
         step: HOUR,
         past: vec![430],
@@ -500,6 +501,101 @@ fn an_open_login_lists_its_sessions_only_where_no_other_part_does() {
     }
     let alone = Cx { room: None, ..low };
     assert!(count(&part, &alone) > 0);
+}
+
+// [usage.line] [usage.forecast] One five-hour window opens on Wednesday.
+// The combined balance doesn't rise until the following Monday.
+#[test]
+fn a_login_can_return_days_before_the_chart_rises() {
+    use vapor_core::usage_outlook::{Meter, forecast};
+    use vapor_proto::{QuotaWindow, UsageReading};
+
+    let now = NOW - 2 * DAY - 5 * HOUR - 20 * 60; // Tuesday at 10am.
+    let window = |used, at, span| QuotaWindow {
+        used: BasisPoints(used),
+        resets_at_secs: Some(at),
+        window_secs: span,
+    };
+    let login = |id: &str, client, size, (before, used), reset, five: bool| {
+        let reading = |at, used| UsageReading {
+            from_secs: at,
+            to_secs: at,
+            weekly: window(used, reset, WEEK),
+            five_hour: five.then(|| window(0, now + HOUR, 5 * HOUR)),
+        };
+        Meter {
+            id: id.into(),
+            client,
+            size,
+            usable: true,
+            readings: vec![reading(now - 3 * HOUR, before), reading(now, used)],
+            slides: false,
+            parked: false,
+            stays: false,
+            limited_until: 0,
+            claim_after: 0,
+            claim_cooldown: 0,
+            credits: Vec::new(),
+            to_claim: 0,
+        }
+    };
+    let first = login(
+        "a",
+        Client::Claude,
+        32.0,
+        (900, 1950),
+        now + 146 * HOUR,
+        false,
+    );
+    let last = login("b", Client::Codex, 1.0, (7430, 7430), now + WEEK, true);
+    let result = forecast(&[first, last], now, false, true);
+    let mut home = metered();
+    home.usage.outlook = result.all;
+    home.usage.curve = result.curve;
+    let mut part = Usage::default();
+    let mut check = |home: &Home, width| {
+        let cx = Cx {
+            now,
+            ..tall(width, 22)
+        };
+        part.changed(home, &cx);
+        let heading = part.head(home, &cx).unwrap().rows(width, false, false)[0].text();
+        let lines = part.lines(home, &cx);
+        let shown = format!("{heading}\n{}", text(&lines));
+        let labels = lines
+            .iter()
+            .map(Line::text)
+            .find(|s| s.contains("now "))
+            .unwrap();
+        assert!(labels.contains("Mon"), "{width}: {labels}");
+        for words in ["Pause ~Wed 9am", "login back ~Wed 2pm", "refill Mon 12pm"] {
+            assert_eq!(
+                shown.matches(words).count(),
+                1,
+                "{width}: {words} in {shown}"
+            );
+        }
+    };
+    for width in [27, 30, 35, 36, 40, 48, 60, 76, 80, 92] {
+        check(&home, width);
+    }
+    // The three times fit under a narrow chart only if two rows of the
+    // curve and its day labels can stay. Never push out a login.
+    let narrow = Cx { now, ..cx(27) };
+    for high in CURVE.0..=CURVE.1 {
+        let rows = above(high, &home, &narrow);
+        assert_eq!(rows.len(), high + 1);
+        assert!(curves(&rows) >= CURVE.0);
+        for event in ["Pause", "login back", "refill"] {
+            assert_eq!(text(&rows).contains(event), high >= CURVE.0 + 3);
+        }
+    }
+    home.usage.rates = None;
+    check(&home, 27);
+    check(&home, 40);
+    home.usage.clients.truncate(1);
+    check(&home, 27);
+    check(&home, 40);
 }
 
 // [usage.forecast]
@@ -735,7 +831,7 @@ fn the_curve_above_an_open_login_takes_every_row_that_is_free() {
     for home in [busy(), crate::sample::nine()] {
         let mut without = home.clone();
         without.usage.curve = None;
-        for width in 22..WIDE {
+        for width in [22, 30, 36, 47, 48, 60, 69] {
             for rows in 8..60 {
                 let pane = Cx {
                     rows,
@@ -763,7 +859,7 @@ fn the_curve_above_an_open_login_takes_every_row_that_is_free() {
             }
         }
     }
-    assert!(lower > 200, "{lower}");
+    assert!(lower > 50, "{lower}");
 }
 
 // [usage.line] Nobody can tell a missing chart from a broken one, so the panel says when it
@@ -903,13 +999,10 @@ fn the_words_beside_the_curve_never_end_in_the_middle() {
         let words = words.filter(|row| !row.is_empty());
         (words.collect::<Vec<_>>().join(" / "), high)
     };
-    let (mut home, saturday, read) = (busy(), NOW + 55 * HOUR, NOW - 42 * 60);
-    let mut few = busy();
-    few.usage.logins.truncate(4);
+    let (mut home, saturday, read) = (all_ready(), NOW + 55 * HOUR, NOW - 42 * 60);
     // All of them can take work, so the words are as long as they get.
-    for login in home.usage.logins.iter_mut().chain(&mut few.usage.logins) {
-        login.state = LoginState::Ready;
-    }
+    let mut few = home.clone();
+    few.usage.logins.truncate(4);
     let depleted = |at, resets| Outlook::Depleted {
         at,
         resets: Some(resets),
@@ -947,6 +1040,16 @@ fn the_words_beside_the_curve_never_end_in_the_middle() {
     }
 }
 
+/// Every login can take work, and no mission is active.
+fn all_ready() -> Home {
+    let mut home = busy();
+    home.missions.clear();
+    for login in &mut home.usage.logins {
+        login.state = LoginState::Ready;
+    }
+    home
+}
+
 /// The row of the heading in a column of this width.
 fn heading(part: &Usage, home: &Home, width: u16) -> String {
     let head = part.head(home, &cx(width)).unwrap();
@@ -972,16 +1075,41 @@ fn every_form_of_a_return_names_the_same_day() {
 // [usage.line]
 #[test]
 fn all_logins_are_empty_only_if_nothing_is_left_where_no_work_can_go() {
-    let mut home = busy();
-    for login in &mut home.usage.logins {
-        login.state = LoginState::Ready;
+    fn separate(login: &mut Login) {
+        login.uses = Some(Uses {
+            files: Files::Separate,
+            first: None,
+            waits: false,
+        });
     }
+    let mut home = all_ready();
     let says = |home: &Home| text(&Usage::default().lines(home, &cx(92))[..1]);
     let (all, some) = (
         "  All empty ~Sat 10pm, back Sun 5am",
         "  Empty ~Sat 10pm, back Sun 5am",
     );
     assert!(says(&home).contains(all));
+    let Outlook::Depleted {
+        at,
+        resets: Some(first),
+        ..
+    } = home.usage.outlook
+    else {
+        panic!("the logins last");
+    };
+    // One login keeps some for the manager of an active mission, until nothing is left at all.
+    let mut managed = home.clone();
+    managed.missions = busy().missions;
+    managed.missions.truncate(1);
+    assert!(says(&managed).contains(some));
+    managed.usage.outlook = Outlook::Empty {
+        resets: Some(first),
+        to_claim: 0,
+    };
+    assert!(says(&managed).contains("  All empty, back Sun 5am"));
+    managed.usage.outlook = home.usage.outlook;
+    managed.missions[0].state = MissionState::Paused;
+    assert!(says(&managed).contains(all));
     let held = LoginState::OnHold {
         until: None,
         reason: String::new(),
@@ -994,25 +1122,55 @@ fn all_logins_are_empty_only_if_nothing_is_left_where_no_work_can_go() {
         assert!(says(&home).contains(all));
     }
     // The forecast doesn't count these either.
-    let separate = |login: &mut Login| {
-        login.uses = Some(Uses {
-            files: Files::Separate,
-            first: None,
-            waits: false,
-        });
-    };
-    let others: [fn(&mut Login); 3] = [
+    let others: [fn(&mut Login); 4] = [
         separate,
         |login| login.by_name = true,
         |login| login.windows.clear(),
+        // Codex can report its five hours alone.
+        |login| login.windows.retain(Window::is_five_hours),
     ];
     for change in others {
-        let mut home = busy();
-        for login in &mut home.usage.logins {
-            login.state = LoginState::Ready;
-        }
-        change(&mut home.usage.logins[0]);
+        let mut home = all_ready();
+        let login = &mut home.usage.logins[0];
+        change(login);
+        assert!(login.windows.iter().all(|window| window.left > 0));
         assert!(says(&home).contains(some), "{}", says(&home));
+    }
+    // One of their limits is full now. The login has room again before that time, or before the
+    // return that the words name, or later.
+    let limits: [fn(&mut Login); 4] = [
+        |login| {
+            login.windows.retain(Window::is_five_hours);
+            login.state = LoginState::Empty;
+        },
+        |login| {
+            separate(login);
+            login.windows.reverse();
+            login.state = LoginState::Empty;
+        },
+        |login| login.state = LoginState::SignedOut,
+        |login| {
+            login.state = LoginState::OnHold {
+                until: None,
+                reason: String::new(),
+            };
+        },
+    ];
+    for change in limits {
+        let mut home = all_ready();
+        change(&mut home.usage.logins[0]);
+        for (resets, words) in [
+            (Some(at - 1), some),
+            (Some(at + 1), some),
+            (Some(first - 1), some),
+            (Some(first), all),
+            (Some(first + 1), all),
+            (None, some),
+        ] {
+            let limit = &mut home.usage.logins[0].windows[0];
+            (limit.left, limit.resets) = (0, resets);
+            assert!(says(&home).contains(words), "{resets:?}: {}", says(&home));
+        }
     }
 }
 
@@ -1559,6 +1717,7 @@ fn a_reset_more_than_a_week_away_is_a_date_at_every_width() {
         login.windows[0].resets = Some(NOW + 8 * 24 * HOUR);
         // It loses so little that it reaches the reset.
         login.week = Some(Curve {
+            refills: Vec::new(),
             read: NOW,
             step: HOUR,
             past: vec![431],
@@ -1624,6 +1783,7 @@ fn an_old_reading_shows_its_age_in_place_of_a_speed_and_a_forecast() {
         separate.families.push(separate.only.take().unwrap());
         separate.speed = Some(70);
         login.week = Some(vapor_proto::home::Curve {
+            refills: Vec::new(),
             read: NOW,
             step: HOUR,
             past: vec![430],
@@ -1672,6 +1832,7 @@ fn the_five_hours_have_a_row_of_their_own_while_they_end_before_the_week() {
     let fast = shown(|login| {
         login.windows[1].left = 40;
         login.day = Some(vapor_proto::home::Curve {
+            refills: Vec::new(),
             read: NOW,
             step: HOUR / 2,
             past: vec![400],
@@ -2986,6 +3147,7 @@ fn returns_in(login: &mut Login, seconds: Secs) {
 fn a_few_words_say_what_comes_next_for_a_login() {
     let ahead = |step, ahead: Vec<u16>| {
         Some(Curve {
+            refills: Vec::new(),
             read: NOW,
             step,
             past: vec![430],

@@ -91,7 +91,7 @@ With no rule or default, `vapor codex` uses a login unless your administrator re
 
 At a limit, a subscription can switch logins. It never switches to a connection. A connection stays on its selected source. The payer label is a reminder. Only your provider or gateway can confirm billing.
 
-[Set up Codex, Claude Code, or Antigravity](docs/connections.md) with flags, a gateway, cloud credentials, or an administrator’s configuration. On Home, press Tab and choose the connection by name. Tab again keeps the choice. Esc in the picker restores the previous one. With a draft, Enter starts the session. Press Ctrl+S to [remember your choice](docs/connections.md#remember-a-connection-for-one-client). Review the payer and confirm without sending.
+[Set up Codex, Claude Code, or Antigravity](docs/connections.md) with flags, a gateway, cloud credentials, or an administrator’s configuration. On Home, press Tab and choose the connection by name. Enter keeps the choice and leaves your draft in the prompt. Esc in the picker restores the previous one. Press Enter again to start the session. Press Ctrl+S to [remember your choice](docs/connections.md#remember-a-connection-for-one-client). Review the payer and confirm without sending.
 
 **Ask your agent**
 

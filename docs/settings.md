@@ -129,6 +129,8 @@ When you turn off **Also switch to another client**, Vapor keeps a copy of that 
 
 Switch changes apply to the next decision, including in open sessions. A client already running its own reviewer can still act before Vapor sees a request. [Missions](missions.md) have their own instructions to keep going. Pause a mission to stop it.
 
+**Keep awake** (F12) and, on a Mac, **Keep unlocked** (Shift+F12) are in the Home footer and the Mac menu bar instead of this list. They act at once. Vapor saves your choice as `wake` in `settings.json` and reads it when its service starts, so an update or a restart leaves the switches as they were.
+
 ## What can override a setting
 
 With `VAPOR_SHEPHERD=0` in the service environment, Vapor skips scheduled Shepherd checks and refuses to enable them. It keeps the saved mission. A [disk watch](missions.md#check-disk-space-before-a-build) has its own controls.

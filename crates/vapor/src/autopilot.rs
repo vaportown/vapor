@@ -26,6 +26,7 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant, SystemTime};
 
 use vapor_core::typed_input::{self, TypedTextRefused};
+use vapor_proto::home::client_prompt_hint;
 use vapor_proto::session_input;
 use vapor_proto::{
     AttentionKind, InboxMessage, InboxSettle, LiveActivity, PoolEvent, SessionActivity, SessionId,
@@ -1122,8 +1123,7 @@ impl Status {
                 };
                 // [queue.unsure] Claude Code can name the request in the title
                 // while the message only reports that a dialog opened.
-                let useful =
-                    |text: &&str| !text.is_empty() && !text.eq_ignore_ascii_case("dialog open");
+                let useful = |text: &&str| client_prompt_hint(text).is_none();
                 let title = report.title.as_deref().map(str::trim).filter(useful);
                 let message = report.message.as_deref().map(str::trim).filter(useful);
                 let words = match (title, message) {
@@ -1348,27 +1348,43 @@ fn above_prompt(grid: &[Vec<char>]) -> &[Vec<char>] {
 /// A menu read off the screen. An answer is never an authorization.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ScreenQuestion {
-    Answer,
-    /// Claude Code waits until the person closes the answer to `/btw`.
-    SideQuestion,
+    /// The client's own question.
+    Answer(String),
+    /// Claude Code waits at something that has no reader of its own. Home calls such a wait a
+    /// prompt of the session, and a permission would promise choices.
+    Titled(String),
     Permission(Cow<'static, str>),
 }
 
 impl ScreenQuestion {
+    /// `asks` is what the client says that it asks.
+    pub(crate) fn answer(asks: Option<&str>) -> Self {
+        Self::Answer(asks.unwrap_or(vapor_proto::CLIENT_QUESTION).to_owned())
+    }
+
+    /// A title can have words of the project.
+    pub(crate) fn titled(title: &str) -> Self {
+        Self::Titled(vapor_core::secrets::redact_secrets(title))
+    }
+
+    /// Claude Code waits until the person closes this panel.
+    pub(crate) fn behind_panel(title: &str) -> Self {
+        Self::titled(&format!(
+            "Press Esc in this session to close its {title} panel. Its work waits until then."
+        ))
+    }
+
     pub(crate) fn kind(&self) -> AttentionKind {
         match self {
-            Self::Answer | Self::SideQuestion => AttentionKind::Question,
+            Self::Answer(_) | Self::Titled(_) => AttentionKind::Question,
             Self::Permission(_) => AttentionKind::Permission,
         }
     }
 
     pub(crate) fn message(&self) -> &str {
         match self {
-            Self::Answer => vapor_proto::CLIENT_QUESTION,
+            Self::Answer(message) | Self::Titled(message) => message,
             Self::Permission(message) => message,
-            Self::SideQuestion => {
-                "Press Esc in this session to close its /btw panel. Its work waits until then."
-            }
         }
     }
 }
@@ -1483,10 +1499,7 @@ impl StatusTracker {
     pub(crate) fn working_question(&mut self, visible: bool) {
         if visible != self.working_question.is_some() {
             self.working_question = visible.then(|| Status {
-                attention: Some((
-                    AttentionKind::Question,
-                    ScreenQuestion::Answer.message().into(),
-                )),
+                attention: Some((AttentionKind::Question, vapor_proto::CLIENT_QUESTION.into())),
                 ..Status::working()
             });
         }
@@ -2139,10 +2152,16 @@ fn mission_prompt(id: &str) -> bool {
     id.starts_with("mission/") && id.contains("#fx=")
 }
 
-// A monitor wake can start work just like a mission prompt. The client
-// has no way to recognize a second submission of the same wake.
+// [missions.turn] Both a numbered worker instruction and a monitor wake
+// can start a turn before the client redraws the editor. Only the older
+// effect keys use the refusal policy in untyped_on_exit.
 fn single_enter(id: &str) -> bool {
-    mission_prompt(id) || id.starts_with("monitor/")
+    mission_prompt(id)
+        || id.starts_with("monitor/")
+        || id
+            .strip_prefix("mission/")
+            .and_then(|tail| tail.split_once('/'))
+            .is_some_and(|(mission, number)| !mission.is_empty() && number.parse::<u64>().is_ok())
 }
 
 /// Only an untyped Mission prompt is safe to refuse when the session ends.
@@ -4392,8 +4411,10 @@ mod tests {
     #[test]
     fn client_reports_map_to_statuses() {
         let mut report = StatusReport::from_vapor(ProgramStatus::Blocked, "");
-        for says_nothing in [None, Some("dialog open".to_string())] {
-            report.message = says_nothing;
+        // [queue.unsure] Claude Code says the last two about words that are too long for a report.
+        let general = ["", "dialog open", "input needed", "permission prompt"];
+        for says_nothing in [None].into_iter().chain(general.map(Some)) {
+            report.message = says_nothing.map(str::to_owned);
             report.kind = None;
             assert_eq!(
                 Status::from_report(&report),
@@ -4406,6 +4427,11 @@ mod tests {
                     AttentionKind::Question,
                     "Open the session to read the question."
                 )
+            );
+            report.kind = Some(BlockedKind::Permission);
+            assert_eq!(
+                Status::from_report(&report),
+                Status::needs_you(AttentionKind::Permission, "Waiting for your approval")
             );
         }
         report.kind = None;
@@ -6516,6 +6542,17 @@ mod tests {
     #[test]
     fn a_mission_prompt_gets_one_enter_even_if_the_receiver_has_not_redrawn() {
         check_one_enter("mission/child#fx=1:1.0");
+    }
+
+    // [missions.turn] A wrapper can see the old draft after the worker accepts Enter.
+    #[test]
+    fn a_worker_instruction_gets_one_enter_even_if_the_receiver_has_not_redrawn() {
+        let id = "mission/m-12345678/1";
+        check_one_enter(id);
+        assert_eq!(untyped_on_exit(id), INBOX_SESSION_ENDED);
+        assert!(!single_enter("mission/m-12345678/weaker"));
+        assert!(!single_enter("mission//1"));
+        assert!(!single_enter("mission/m-12345678/1/2"));
     }
 
     #[test]

@@ -2,12 +2,14 @@
 # SPDX-License-Identifier: MIT
 
 """What the logins have left, in which order Vapor uses them, and what a person can do with one."""
-import re, sqlite3, time
+import json, re, sqlite3, time
 
-from home import comes
+from home import comes, until
 from journeys import journey
 
 DAY = 86400
+# How the row of a login begins. Its name also stands beside a session and at the foot.
+ROW = "      {} "
 
 
 @journey("usage.order", "usage.login", "usage.actions", limit=150)
@@ -17,16 +19,19 @@ def two_logins(home):
     ben = home.login("claude", "ben@example.com", ".claude-ben", five=10, week=30, week_resets=30)
     home.begin()
     home.vapor("harness", "add", "--provider", "claude", "--config-dir", str(ben), "--email", "ben@example.com")
+    home.wait_for_logins(2)
     me = home.screen()
-    me.sees(" ana ", " ben ", "40%", "70%")
-    text = me.text()
+    me.sees(" ana ", " ben ", "next up")
+    me.misses("not read")
+    text = me.text(54)
     logins = text.rsplit("USAGE", 1)[1]
     home.check(logins.index(" ben ") < logins.index(" ana "), "the login that resets first isn't the first one")
+    home.check(logins.index(" ben ") < logins.index("next up") < logins.index(" ana "), "the login that resets first isn't the next one")
     me.picture("both")
     home.start_session("Fix the upload", "opus")
     home.check("ben" in str(home.client("Fix the upload")["login"]), "it didn't start with the login that resets first")
-    me.tap(" ben ", row=-1)
-    me.sees("Hold")
+    me.tap(ROW.format("ben"), row=-1, cols=54)
+    me.sees("Hold", "70% left")
     me.picture("opened")
     me.tap("Hold")
     me.tap("Until you resume it")
@@ -34,10 +39,11 @@ def two_logins(home):
     me.picture("held")
     home.start_session("Name the page", "opus")
     home.check("ana" in str(home.client("Name the page")["login"]), "it started with a login on hold")
-    me.tap(" ana ", row=-1)
+    me.tap(ROW.format("ana"), row=-1, cols=54)
+    me.sees("40% left")
     me.tap("Hold")
     me.tap("Until you resume it")
-    me.sees("Every login is on hold")
+    me.sees("USAGE on hold")
     me.picture("both-held")
     line = me.text().split("Describe the work", 1)[1][:60]
     home.check("no room" not in line, f"the prompt says that a login on hold has no room: {line}")
@@ -46,6 +52,11 @@ def two_logins(home):
 def history(home, *logins):
     """Eight days of made-up readings, a reading for each half hour in which somebody works. The daemon must be stopped.
     `logins` are (ID, hours until the week resets, percent of it used)."""
+    # Vapor counts a new login from its first reading on, but one that it has read before from its first saved reading.
+    file = home.root / ".config/vapor/pool.json"
+    pool = json.loads(file.read_text())
+    pool["metadata"].pop("usage_plans", None)
+    file.write_text(json.dumps(pool))
     db, now = sqlite3.connect(home.root / ".local/share/vapor/vapor.db"), int(time.time())
     with db:
         db.execute("delete from usage_readings")
@@ -61,23 +72,28 @@ def history(home, *logins):
 
 @journey("usage.line", "usage.forecast", limit=120)
 def one_week(home):
-    """The line above the logins, with a week behind it: much is left shortly before the reset, or it runs out before."""
-    for name, resets, used, words in (("expires", 30, 60, "expires"), ("runs-out", 120, 75, "empty")):
+    """The panel with a week behind it: the login lasts until its reset, or it runs out before. The heading and the login's row both say so."""
+    for name, resets, used, words, heading in (("lasts", 30, 60, "lasts to", r"(\d+)% expires \w"), ("runs-out", 120, 75, "empty ~", r"Empty ~\w.*, back \w")):
         home.login("claude", week=used, week_resets=resets, five=20)
-        if name == "expires":
+        if name == "lasts":
             home.begin()
+            home.wait_for_logins(1)
         home.stop("vapord")
         history(home, ("claude:ana-example", resets, used))
         home.start_daemon()
         home.act(do="login", id="claude:ana-example", act="read_again")
         me = home.screen(name)
-        me.sees(" ana ", f"{100 - used}%")
+        me.sees(" ana ", words, "%/h")
         me.picture(name)
-        text = me.text()
-        home.say(name, text[text.index("Describe the work"):][:300])
-        left = re.search(r"(\d+)% expires", text)
-        if name == "expires":
-            home.check(left and int(left[1]) <= 100 - used, f"it says {left and left[0]}, and only {100 - used}% are left")
+
+        def line():
+            return next((row for row in me.rows() if "USAGE" in row), "")
+        said = until(lambda: re.search(heading, line()), lambda: f"the heading says: {line()}")
+        home.say(line().strip())
+        if name == "lasts":
+            home.check(0 < int(said[1]) <= 100 - used, f"it says {said[0]}, and only {100 - used}% are left")
+        me.tap(ROW.format("ana"), row=-1, cols=54)
+        me.sees(f"{100 - used}% left")
         me.end()
 
 
@@ -129,7 +145,8 @@ def free_reset(home):
     home.check(not home.calls("reset claimed"), "it claimed the reset without asking")
     me.tap("Claim it", row=1)
     me.misses("has a free reset", within=60)
-    home.check(comes(lambda: "100%" in me.text(), 45), "the login has no numbers after the claimed reset, because Claude’s week keeps its end")
+    me.tap(ROW.format("ana"), row=-1, cols=54)
+    home.check(comes(lambda: "100% left" in me.text(), 45), "the login has no numbers after the claimed reset, because Claude’s week keeps its end")
     me.picture("claimed")
     home.check(len(home.calls("reset claimed")) == 1, f"it was claimed {len(home.calls('reset claimed'))} times")
 

@@ -407,7 +407,7 @@ fn get(conn: &SqliteConn, id: &str) -> Result<MissionRecord, String> {
 }
 
 /// [queue.changed] The same check runs on a peer observation and under
-/// the writer lock before a success can clear any worker's question.
+/// the writer lock before a success can clear any session's question.
 pub(crate) fn reviewable(
     conn: &SqliteConn,
     id: &str,
@@ -424,13 +424,12 @@ pub(crate) fn reviewable(
     {
         return Ok(false);
     }
-    // A worker can leave a question in the mailbox while its pane is idle.
-    // Mission chat is independent of worker assignments.
+    // [missions.chat] A question from the chat or a worker can outlive its pane.
     Ok(conn
         .query_cached(
             "SELECT 1 FROM notifications WHERE mission=?1 AND state<>'resolved'
-         AND need='question' AND session IS NOT NULL AND session IS NOT ?2 LIMIT 1",
-            &[id.into(), mission.chat.into()],
+         AND need='question' AND session IS NOT NULL LIMIT 1",
+            &[id.into()],
         )?
         .is_empty())
 }
@@ -523,8 +522,8 @@ fn append(conn: &SqliteConn, id: &str, new: &NewEntry, now: Secs) -> Result<u64,
     append_with_key(conn, id, new, new.key.clone(), now).map(|(seq, _)| seq)
 }
 
-// [missions.stop] Reports outside the manager's turn can arrive after its
-// final decision. Replaying an entry it already read changes nothing.
+// [missions.stop] A new request from the person or a late report supersedes
+// a final decision. Replaying an entry the manager read changes nothing.
 fn append_report(
     conn: &SqliteConn,
     host: &str,
@@ -535,8 +534,9 @@ fn append_report(
 ) -> Result<u64, String> {
     let (seq, added) = append_with_key(conn, id, new, key, now)?;
     if added
-        && matches!(new.author, Author::Worker | Author::Chat | Author::Vapor)
-        && matches!(new.kind, EntryKind::Problem | EntryKind::Result)
+        && ((new.author == Author::Person && new.kind == EntryKind::Message)
+            || (matches!(new.author, Author::Worker | Author::Chat | Author::Vapor)
+                && matches!(new.kind, EntryKind::Problem | EntryKind::Result)))
         && conn.execute_cached(
             "UPDATE missions SET done=0,status_line='' WHERE id=?1 AND status='paused' AND done=1",
             &[id.into()],
@@ -1302,6 +1302,7 @@ impl VaporStore {
                         "SELECT seq, CASE WHEN kind='decision' THEN text END
                          FROM mission_log WHERE mission_id=?1 AND seq>?2 AND (
                            (author IN ('worker','chat','vapor') AND kind IN ('problem','result'))
+                           OR (author='person' AND kind='message')
                            OR (author='person' AND kind='decision' AND request_id IS NULL))",
                         &[id.into(), row.get_u64(2).into()],
                     )?
@@ -2540,6 +2541,55 @@ fn work_held(manager: &serde_json::Value, now: Secs) -> bool {
         || (manager["plan"]["github_run"].is_string() && manager["wake"]["observed_at"].is_null())
 }
 
+fn tell_key(key: &str) -> Option<(&str, &str)> {
+    key.strip_prefix("mission/")?.rsplit_once('/')
+}
+
+fn pending_tell(worker: &serde_json::Value, session: &str, key: &str) -> bool {
+    worker["session"] == session
+        && worker["tell"]["delivered"] != true
+        && worker["tell"]["key"] == key
+        && worker["tell"]["at"].is_u64()
+}
+
+/// [missions.turn] A manager that saw no delivery could move the same words
+/// to the next pane. Make it read again if the wrapper claimed the instruction
+/// or confirmed it after the claim expired. A pause can precede confirmation.
+pub(crate) fn tell_changed(conn: &SqliteConn, key: &str) -> Result<(), String> {
+    let Some((id, _)) = tell_key(key) else {
+        return Ok(());
+    };
+    let rows = conn.query_cached(
+        "SELECT CAST(m.manager AS BLOB),i.session,i.state FROM missions m
+         JOIN session_inbox i ON i.id=?2 AND i.source='mission' WHERE m.id=?1",
+        &[id.into(), key.into()],
+    )?;
+    if let Some(row) = rows.first()
+        && let Ok(manager) = serde_json::from_str::<serde_json::Value>(manager_text(row, 0))
+        && let Some(workers) = manager["workers"].as_array()
+        && let Some(index) = workers
+            .iter()
+            .position(|worker| pending_tell(worker, row.text(1), key))
+    {
+        if row.text(2) == "delivered" {
+            // [missions.recover] A pause can outlast inbox retention. Save
+            // the receipt with its instruction before cleanup can erase it.
+            let path = format!("$.workers[{index}].tell.delivered");
+            conn.execute_cached(
+                "UPDATE missions SET manager=json_set(manager,?2,json('true')),
+                 revision=revision+1 WHERE id=?1",
+                &[id.into(), path.into()],
+            )?;
+        } else {
+            conn.execute_cached(
+                "UPDATE missions SET revision=revision+1 WHERE id=?1",
+                &[id.into()],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// A wrapper can poll after a pause, or after the manager moved the same
 /// words to a new pane's first prompt. Check the saved instruction in the
 /// transaction that queues or claims it.
@@ -2549,10 +2599,7 @@ pub(crate) fn may_tell(
     key: &str,
     now: Secs,
 ) -> Result<bool, String> {
-    let Some((id, event)) = key
-        .strip_prefix("mission/")
-        .and_then(|s| s.rsplit_once('/'))
-    else {
+    let Some((id, event)) = tell_key(key) else {
         return Ok(false);
     };
     let rows = conn.query_cached(
@@ -2578,11 +2625,8 @@ pub(crate) fn may_tell(
     Ok(manager["workers"].as_array().is_some_and(|workers| {
         workers.iter().any(|worker| {
             worker["stage"] == "open"
-                && worker["session"] == session
                 && worker["owes"].as_bool() == Some(true)
-                && worker["tell"]["delivered"] != true
-                && worker["tell"]["key"] == key
-                && worker["tell"]["at"].is_u64()
+                && pending_tell(worker, session, key)
         })
     }))
 }

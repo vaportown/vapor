@@ -564,6 +564,7 @@ mod tests {
             settings: None,
             heartbeat: None,
             enters_written: Cell::new(0),
+            codex_history_epoch: Cell::new(None),
             copier: AccountCopier::new(false, None, now, Pace::default()),
             copy_watch: None,
             known_conversations: None,

@@ -3,6 +3,7 @@
 
 use crate::autopilot::Status;
 use std::collections::VecDeque;
+use vapor_proto::home::client_prompt_hint;
 use vapor_proto::{AttentionKind, SessionActivity};
 use vapor_vt::{BlockedKind, ProgramStatus, StatusReport};
 
@@ -132,6 +133,11 @@ impl ReportedStatuses {
         self.records.iter().any(|record| record.modal_dialog)
     }
 
+    /// Whether [`Self::current`] is such a dialog. A question with words comes before it.
+    pub(super) fn waits_at_unnamed_dialog(&self) -> bool {
+        self.first().is_some_and(|record| record.modal_dialog)
+    }
+
     /// [`Self::allows_limit_dialog`] once the limit menu has outlasted the grace period:
     /// running work no longer holds the session, but a permission, question, sign-in, or
     /// other specific block still does.
@@ -239,25 +245,35 @@ impl ReportedStatuses {
     }
 
     pub(super) fn current(&self) -> Status {
+        self.first()
+            .map_or_else(Status::idle, |record| record.status.clone())
+    }
+
+    /// What the client asks the person, in its own words.
+    pub(super) fn question(&self) -> Option<&str> {
+        let (kind, words) = self.first()?.status.attention.as_ref()?;
+        let named = *kind == AttentionKind::Question && client_prompt_hint(words).is_none();
+        named.then_some(words)
+    }
+
+    /// The record that speaks for the session.
+    fn first(&self) -> Option<&ReportedRecord> {
         // [queue.unsure] Prefer a question with text to the generic dialog.
         // A background sign-in or permission has its own timing and cannot
         // replace that dialog. Preserve the stable order among equal requests.
         let dialog = self.unnamed_dialog();
-        self.records
-            .iter()
-            .min_by_key(|record| {
-                let priority = match record.status.activity {
-                    SessionActivity::NeedsYou => 0,
-                    SessionActivity::Working => 1,
-                    SessionActivity::Idle => 2,
-                };
-                (
-                    priority,
-                    !(dialog && record.named_question),
-                    record.id.as_deref(),
-                )
-            })
-            .map_or_else(Status::idle, |record| record.status.clone())
+        self.records.iter().min_by_key(|record| {
+            let priority = match record.status.activity {
+                SessionActivity::NeedsYou => 0,
+                SessionActivity::Working => 1,
+                SessionActivity::Idle => 2,
+            };
+            (
+                priority,
+                !(dialog && record.named_question),
+                record.id.as_deref(),
+            )
+        })
     }
 }
 
@@ -333,12 +349,14 @@ mod tests {
         pane.update(request.clone());
         pane.update(dialog.clone());
         assert_eq!(pane.current(), Status::from_report(&request));
+        assert!(pane.unnamed_dialog() && !pane.waits_at_unnamed_dialog());
         assert!(!pane.allows_limit_dialog());
         pane.clear(Some("worker"));
         assert_eq!(pane.current(), Status::from_report(&dialog));
-        assert!(pane.allows_limit_dialog());
+        assert!(pane.waits_at_unnamed_dialog() && pane.allows_limit_dialog());
         pane.clear(None);
         assert_eq!(pane.current(), Status::idle());
+        assert!(!pane.waits_at_unnamed_dialog());
     }
 
     #[test]

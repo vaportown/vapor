@@ -23,6 +23,7 @@ use crate::defaults;
 use crate::fit::{self, Token};
 use crate::forecast::{self, Lasts, until, when};
 use crate::layout::is_blank;
+use crate::missions;
 use crate::picker::{self, Hit};
 use crate::run::Event;
 use crate::settings::{self, Chosen, Item, List};
@@ -800,22 +801,16 @@ fn words(tone: Tone, text: &str, width: usize) -> Vec<Line> {
 /// there is no curve that these words explain.
 fn dates(home: &Home, (cells, most): (u16, usize), cx: &Cx) -> Vec<Line> {
     let usage = &home.usage;
-    if cells == 0 || usage.curve.is_none() || head::says_all(usage) {
+    if cells == 0 || usage.curve.is_none() {
         return Vec::new();
     }
-    let says = forecast::for_logins(usage, cx.now, cx.utc_offset).unwrap_or_default();
-    // The heading says the same of each client. A login that the forecast leaves out can have
-    // some left.
-    let counted = |login: &Login| {
-        let separate = files(login) == Some(Files::Separate);
-        is_usable(login) && limit(login).is_some() && !login.by_name && !separate
-    };
-    let empty = |login: &Login| {
-        let none = limit(login).is_some_and(|limit| limit.left == 0);
-        counted(login) || login.state == LoginState::Empty || none
-    };
+    let (_, says) = head::heading_and_caption(usage, cx);
+    if says.is_empty() {
+        return Vec::new();
+    }
+    // The heading says the same of each client.
     let says = match says.strip_prefix("Empty") {
-        Some(rest) if usage.logins.iter().all(empty) => format!("All empty{rest}"),
+        Some(rest) if all_empty(home, cx.now) => format!("All empty{rest}"),
         _ => says,
     };
     let first = match usage.outlook {
@@ -839,6 +834,31 @@ fn dates(home: &Home, (cells, most): (u16, usize), cx: &Cx) -> Vec<Line> {
         rows.extend(part);
     }
     rows
+}
+
+/// Every login is empty at the time that the forecast names, and none is back before the return
+/// that it names.
+fn all_empty(home: &Home, now: Secs) -> bool {
+    let (at, first) = match home.usage.outlook {
+        Outlook::Empty { resets, .. } => (now, resets),
+        // While a mission is active, the last login with room keeps a tenth for managers.
+        Outlook::Depleted { at, resets, .. } if !missions::any_active(home) => (at, resets),
+        _ => return false,
+    };
+    // A login that the forecast leaves out can have some left, unless one of its limits is full.
+    let counted = |login: &Login| {
+        let works = is_usable(login) || login.state == LoginState::Empty;
+        let separate = files(login) == Some(Files::Separate);
+        works && week(login).is_some() && !login.by_name && !separate
+    };
+    let full = |limit: &Window| {
+        let back = limit.resets.filter(|back| limit.left == 0 && *back > at);
+        back.is_some_and(|back| first.is_none_or(|first| back >= first))
+    };
+    home.usage.logins.iter().all(|login| {
+        let mut limits = week(login).into_iter().chain(five_hours(login));
+        counted(login) || limits.any(full)
+    })
 }
 
 /// The tokens of the last hour, day, and week, in rows of this many cells. Rate changes have no
@@ -897,8 +917,9 @@ fn has_curve(home: &Home) -> bool {
 /// The curve of all logins in this many rows, and the days under it. Until there is one, a few
 /// words say what is missing.
 fn drawn(home: &Home, (cells, high): (u16, usize), cx: &Cx) -> Vec<Line> {
+    let refill = forecast::separate_refill(&home.usage, cx.now).map(|(_, _, at)| at);
     let mut rows: Vec<_> = match &home.usage.curve {
-        Some(curve) => curve::all(curve, (cells, high as u16), cx.utc_offset)
+        Some(curve) => curve::all(curve, (cells, high as u16), cx.utc_offset, refill)
             .into_iter()
             .map(|piece| Line::new("", vec![piece]))
             .collect(),
@@ -931,6 +952,7 @@ fn padded(mut pieces: Vec<Piece>, cells: u16) -> Vec<Piece> {
 fn split(home: &Home, cx: &Cx) -> u16 {
     let least = match home.usage.rates {
         Some(_) => 36,
+        None if forecast::separate_refill(&home.usage, cx.now).is_some() => 36,
         None => SPLIT,
     };
     if cx.width >= least { WORDS } else { 0 }
@@ -996,6 +1018,16 @@ fn above(high: usize, home: &Home, cx: &Cx) -> Vec<Line> {
         None if high < CURVE.0 => 0,
         _ => split(home, cx),
     };
+    // When the two returns won't fit beside the chart, keep the caption
+    // together under it if the curve can spare the rows. [usage.line]
+    if words == 0 && cx.width >= WORDS && forecast::separate_refill(&home.usage, cx.now).is_some() {
+        let caption = dates(home, (cx.width, usize::MAX), cx);
+        if high >= CURVE.0 + caption.len() {
+            let mut rows = drawn(home, (cx.width, high - caption.len()), cx);
+            rows.extend(caption);
+            return rows;
+        }
+    }
     let most = high + 1;
     let mut says = dates(home, (words, most), cx);
     let rates = token_rates(home, (words, most - says.len()));
@@ -1928,7 +1960,8 @@ impl Part for Usage {
         };
         let left: Vec<Vec<Piece>> = match &usage.curve {
             Some(curve) if high > 1 && cells >= CHART => {
-                let rows = curve::all(curve, (cells, 2), cx.utc_offset);
+                let refill = forecast::separate_refill(usage, cx.now).map(|(_, _, at)| at);
+                let rows = curve::all(curve, (cells, 2), cx.utc_offset, refill);
                 rows.into_iter().take(high).map(|row| vec![row]).collect()
             }
             Some(curve) => vec![curve::row(curve, cells)],
