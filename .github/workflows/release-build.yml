@@ -64,6 +64,12 @@ jobs:
             fi
           fi
 
+      - name: Check independent package limits
+        if: github.event_name == 'pull_request'
+        env:
+          PR: ${{ github.event.pull_request.number }}
+        run: python3 -IB scripts/release-budget.py check "$PR"
+
       - name: Install the static build tools
         if: endsWith(matrix.target, '-musl')
         run: |
