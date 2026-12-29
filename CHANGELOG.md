@@ -11,6 +11,8 @@ The [release page](https://github.com/vaportown/vapor/releases) describes the ve
 - **Tell an open dialog from a question.** Some clients report an open dialog and don’t say what it asks. Needs you marks it with `▣` as a session prompt, no longer as a question or a permission request. Choose **Open** to answer it in the session.
 - **Answer only what is still open.** When a session closes, changes its login, or loses its connection, the buttons of its question or permission request disappear. A request that returns with the connection brings no second alert.
 - **Archive a mission by its latest result.** When a worker resumes, or its task changes after the mission reported a result, that result leaves Needs you. **Archive** refuses a result that is out of date.
+- **Let the mission chat finish first.** When the manager marks the brief complete while the mission chat is working, Vapor waits for the chat before it pauses the mission and posts the result. The result now says “Mission paused. The manager marked the brief complete.” A message from you to the manager withdraws an earlier result.
+- **See more of a request in Needs you.** The highlighted request uses the free rows above Usage. If a long request fits there, **Show actions** opens its answers. If it doesn’t, **Show all** opens the whole text.
 - **Hear the current state of a pull request.** While a session works, its pull request can pass another review, leave the merge queue, or merge. At its next prompt, the session hears the latest result once. Vapor could ask for a review that was already done, or tell you to take a pull request out of a queue that it had left.
 
 ## 0.8.20 (prerelease)
