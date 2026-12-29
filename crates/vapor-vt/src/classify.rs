@@ -2178,11 +2178,13 @@ mod tests {
         }
         // Neither is this the list, nor a menu that the client shows under its editor.
         for under in [
-            "❯ ⏺ reviewer  Look for empty input\r",
-            "  ⏺ main\r\n❯ reviewer  Look for empty input\r",
-            "  ⏺ maintenance\r\n❯ ◯ reviewer  Look for empty input\r",
-            "❯ 1. main\r\n  2. reviewer\x1b[1A\r",
-            "  main\r\n❯ ● Use credits\r",
+            "\r\n❯ ⏺ reviewer  Look for empty input\r",
+            "\r\n  ⏺ main\r\n❯ reviewer  Look for empty input\r",
+            "\r\n  ⏺ maintenance\r\n❯ ◯ reviewer  Look for empty input\r",
+            "\r\n❯ 1. main\r\n  2. reviewer\x1b[1A\r",
+            "\r\n  main\r\n❯ ● Use credits\r",
+            // The client leaves the row above its list empty.
+            "❯ ⏺ main\r\n  ◯ reviewer  Look for empty input\x1b[1A\r",
         ] {
             let under = format!("{LIMIT}{under}");
             let screen = beside_the_conversation(DONE, "", "", &under);
@@ -2193,17 +2195,18 @@ mod tests {
     }
 
     /// Escape stops the agent whose transcript is open. A draft to it hides the hint in the editor,
-    /// and then only the list says that the conversation is not on the screen.
+    /// and then only the list says that the conversation is not on the screen. A status line of the
+    /// person's own can look like that list, but the client draws it right under the editor.
     #[test]
     fn the_list_of_agents_tells_which_transcript_is_open() {
-        let under = |last: &str, editor: &str, rows: &str| {
+        let under = |last: &str, editor: &str, own: &str, rows: &str| {
             let rule = "─".repeat(80);
             feed_screen(
                 20,
                 80,
                 &format!(
-                    "{last}\r\n\r\n{rule}\r\n❯\u{a0}{editor}\r\n{rule}\r\n  ⏵⏵ accept edits on\r\n\r\n\
-                     {rows}\x1b[4;3H"
+                    "{last}\r\n\r\n{rule}\r\n❯\u{a0}{editor}\r\n{rule}\r\n{own}  ⏵⏵ accept edits on\r\n\
+                     \r\n{rows}\x1b[4;3H"
                 ),
             )
         };
@@ -2220,26 +2223,41 @@ mod tests {
             ("  ⏺ main\r\n  ◯ reviewer  Look for empty input", false),
             ("❯ ⏺ main\r\n  ◯ reviewer  Look for empty input", false),
             ("  ● main\r\n❯ ◯ reviewer  Look for empty input", false),
-            // A status line of the person's own.
-            ("  ◯ main", false),
-            ("  ◯ main\r\n  3 files changed", false),
-            ("  ◯ maintenance\r\n  ● 3 files changed", false),
+            ("  ◯ maintenance\r\n  ● reviewer  Look", false),
+            // A low window has room for one row.
+            ("  ◯ main", true),
+            ("  ⏺ main", false),
             ("", false),
         ] {
-            for editor in ["", "Look again."] {
-                let mut screen = under(works, editor, rows);
-                assert_eq!(screen.claude_shows_agent(), open, "{editor:?} {rows:?}");
-                let mut resized = screen.clone();
-                resized.resize(20, 79);
-                screen.feed(b"\x1b[?2026h");
-                for unsure in [resized, screen] {
-                    assert!(!unsure.claude_shows_agent(), "{editor:?} {rows:?}");
+            for own in [
+                "",
+                "  ◯ main\r\n",
+                "  ◯ main\r\n  ● 3 files changed\r\n",
+                "  On the train\r\n  ◯ main\r\n  ● 3 files changed\r\n",
+                "  ● main\r\n  ◯ 3 files changed\r\n",
+            ] {
+                for editor in ["", "Look again."] {
+                    let what = format!("{editor:?} {own:?} {rows:?}");
+                    let mut screen = under(works, editor, own, rows);
+                    assert_eq!(screen.claude_shows_agent(), open, "{what}");
+                    let mut resized = screen.clone();
+                    resized.resize(20, 79);
+                    screen.feed(b"\x1b[?2026h");
+                    for unsure in [resized, screen] {
+                        assert!(!unsure.claude_shows_agent(), "{what}");
+                    }
                 }
             }
         }
         // The hint is enough where the list has no room.
         let hint = "\x1b[2mMessage @reviewer…\x1b[22m";
-        assert!(under(works, hint, "").claude_shows_agent());
+        assert!(under(works, hint, "", "").claude_shows_agent());
+        // A status line can leave a row empty, too. The client's own list is below it.
+        let (own, rows) = (
+            "\x1b[44m \x1b[m\r\n  ◯ main\r\n",
+            "  ⏺ main\r\n  ◯ reviewer  Look",
+        );
+        assert!(!under(works, "", own, rows).claude_shows_agent());
         // Somebody can quote the list in the conversation.
         let quoted = "  ◯ main\r\n  ⏺ reviewer  Look for empty input";
         assert!(

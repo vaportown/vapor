@@ -172,30 +172,36 @@ impl Paying {
     fn records(&self, year: u32, steps: &[&str]) {
         let mut rows = String::new();
         for (at, step) in steps.iter().enumerate() {
-            let (stop, block) = match *step {
+            let answer = |stop: &str, block| {
+                let message = json!({"role":"assistant","id":format!("msg_{at}"),"stop_reason":stop,
+                    "model":"claude-opus-5-6","content":[block]});
+                json!({"type":"assistant","message":message})
+            };
+            let user = |block| json!({"type":"user","message":{"role":"user","content":[block]}});
+            let text = |text: &str| json!({"type":"text","text":text});
+            let mut row = match *step {
                 "call" => {
                     let id = format!("toolu_{at}");
                     let call = json!({"type":"tool_use","id":id,"name":"Bash","input":{}});
-                    (Some("tool_use"), call)
+                    answer("tool_use", call)
                 }
                 "result" => {
                     let id = format!("toolu_{}", at - 1);
-                    let result = json!({"type":"tool_result","tool_use_id":id,"content":"ok"});
-                    (None, result)
+                    user(json!({"type":"tool_result","tool_use_id":id,"content":"ok"}))
                 }
-                "end" => (Some("end_turn"), json!({"type":"text","text":"Fine."})),
-                sent => (None, json!({"type":"text","text":sent})),
+                "end" => answer("end_turn", text("Fine.")),
+                "over" => json!({"type":"system","subtype":"turn_duration"}),
+                "compact" => json!({"type":"system","subtype":"compact_boundary"}),
+                "hook" => json!({"type":"attachment","attachment":{"type":"hook_success"}}),
+                "hook asks" => {
+                    let mut row = user(text("Stop hook feedback:\n[check]: Not yet."));
+                    row["isMeta"] = true.into();
+                    row
+                }
+                sent => user(text(sent)),
             };
-            let (kind, message) = match stop {
-                Some(stop) => (
-                    "assistant",
-                    json!({"role":"assistant","id":format!("msg_{at}"),"stop_reason":stop,
-                        "model":"claude-opus-5-6","content":[block]}),
-                ),
-                None => ("user", json!({"role":"user","content":[block]})),
-            };
-            let row = json!({"type":kind,"sessionId":Self::ID,"message":message,
-                "timestamp":format!("{year}-12-01T10:00:{at:02}.000Z")});
+            row["sessionId"] = Self::ID.into();
+            row["timestamp"] = format!("{year}-12-01T10:00:{at:02}.000Z").into();
             rows += &format!("{row}\n");
         }
         fs::write(&self.file, rows).unwrap();
@@ -291,9 +297,13 @@ fn a_paid_turn_behind_the_list_of_agents_stops_from_the_editor() {
             }
             assert!(session.escapes("", &back), "{before:?} {hidden:?}");
             // It ends by that, or by itself. The words about credits stay on the screen.
-            for end in ["[Request interrupted by user]", "end"] {
-                session.records(2126, &[&sent[..], &step.repeat(3), &[end]].concat());
-                assert!(!session.escapes("", &hidden), "{end} {hidden:?}");
+            for end in [
+                &["[Request interrupted by user]"][..],
+                &["end"],
+                &["end", "hook", "over"],
+            ] {
+                session.records(2126, &[&sent[..], &step.repeat(3), end].concat());
+                assert!(!session.escapes("", &hidden), "{end:?} {hidden:?}");
             }
         }
     }
@@ -303,8 +313,12 @@ fn a_paid_turn_behind_the_list_of_agents_stops_from_the_editor() {
 // of their next message, ends no such turn, although the client can hide then that it runs.
 #[test]
 fn a_turn_that_the_person_pays_for_outlasts_an_open_agent_and_a_draft() {
+    // The client has said before that a turn ended, and a hook sends the model back to work.
+    let before = ["Look for empty input.", "end", "over"];
     let turn = ["Go on.", "call", "result"];
+    let kept_going = [&before[..], &turn, &["end", "hook asks"]].concat();
     let (works, answers) = (with_credits(CLAUDE_WORKING), with_credits(CLAUDE_IDLE));
+    let [agent, ..] = open_agent(CLAUDE_WORKING);
     for hidden in [
         open_agent(&answers)[0].clone(),
         open_agent(&works)[2].clone(),
@@ -316,11 +330,17 @@ fn a_turn_that_the_person_pays_for_outlasts_an_open_agent_and_a_draft() {
         with_draft(CLAUDE_IDLE),
     ] {
         let mut session = Paying::new();
-        session.records(2126, &turn);
+        session.records(2126, &before);
         assert!(!session.escapes("", CLAUDE_LIMIT_WAIT));
+        // First they look after an agent, which works on.
+        assert!(!session.escapes("\x1b[B\x1b[B\r", &agent));
+        assert!(!session.escapes("\x1b[A\r", CLAUDE_LIMIT_WAIT));
         assert!(!session.escapes("Go on.\r", &works));
-        assert!(!session.escapes("", &hidden), "{hidden:?}");
-        assert!(!session.escapes("", &works), "{hidden:?}");
+        for so_far in [&["Go on."][..], &turn, &kept_going] {
+            session.records(2126, so_far);
+            assert!(!session.escapes("", &hidden), "{so_far:?} {hidden:?}");
+            assert!(!session.escapes("", &works), "{so_far:?} {hidden:?}");
+        }
         // Nobody can read the file at that moment.
         fs::remove_file(&session.file).unwrap();
         assert!(!session.escapes("", &hidden), "{hidden:?}");
@@ -332,6 +352,43 @@ fn a_turn_that_the_person_pays_for_outlasts_an_open_agent_and_a_draft() {
         let next = ["end", "News.", "call", "result"];
         session.records(2126, &[&turn[..], &next].concat());
         assert!(session.escapes("", &works), "{hidden:?}");
+    }
+}
+
+// [limit.wait] The person pays for what they send after such a turn, too. Nothing that the client or
+// a hook adds to the file after its end is a turn of its own, whatever the person looks at then.
+#[test]
+fn what_follows_a_turn_that_the_person_pays_for_begins_none() {
+    let turn = ["Go on.", "call", "result"];
+    let (works, rests) = (with_credits(CLAUDE_WORKING), with_credits(CLAUDE_IDLE));
+    let over = [&turn[..], &["end", "over"]].concat();
+    for after in [
+        [&turn[..], &["end", "hook", "over"]].concat(),
+        [&over[..], &["compact"]].concat(),
+        // They took a message back before its first answer.
+        [&over[..], &["And the tests."]].concat(),
+        // `/clear` begins a new file.
+        vec!["<command-name>/clear</command-name>"],
+    ] {
+        for hidden in elsewhere(&rests) {
+            let mut session = Paying::new();
+            session.records(2126, &turn);
+            assert!(!session.escapes("", CLAUDE_LIMIT_WAIT));
+            assert!(!session.escapes("Go on.\r", &works));
+            session.records(2126, &after);
+            assert!(!session.escapes("", &rests));
+            assert!(
+                !session.escapes("\x1b[B\x1b[B\r", &hidden),
+                "{after:?} {hidden:?}"
+            );
+            assert!(!session.escapes("\x1b[A\r", &rests), "{after:?} {hidden:?}");
+            let next = ["And the rest.", "call", "result"];
+            session.records(2126, &[&after[..], &next].concat());
+            assert!(
+                !session.escapes("And the rest.\r", &works),
+                "{after:?} {hidden:?}"
+            );
+        }
     }
 }
 
@@ -351,11 +408,14 @@ fn a_stopped_turn_waits_at_its_limit_while_the_person_looks_after_an_agent() {
         // Nobody can read the file at that moment.
         fs::remove_file(&session.file).unwrap();
         assert!(!session.escapes("", &hidden), "{hidden:?}");
-        session.records(2126, &stopped);
-        assert!(!session.escapes("", &hidden), "{hidden:?}");
-        assert!(session.client.paid.waits(), "{hidden:?}");
-        assert!(!session.escapes("\x1b[A\r", CLAUDE_IDLE), "{hidden:?}");
-        assert!(session.client.paid.waits(), "{hidden:?}");
+        // `/clear` begins a new file.
+        for after in [&stopped[..], &["<command-name>/clear</command-name>"]] {
+            session.records(2126, after);
+            assert!(!session.escapes("", &hidden), "{hidden:?}");
+            assert!(session.client.paid.waits(), "{after:?} {hidden:?}");
+            assert!(!session.escapes("\x1b[A\r", CLAUDE_IDLE), "{hidden:?}");
+            assert!(session.client.paid.waits(), "{after:?} {hidden:?}");
+        }
         session.records(2126, &[&stopped[..], &["News.", "call", "result"]].concat());
         assert!(session.escapes("", &works), "{hidden:?}");
     }

@@ -201,7 +201,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         };
         // An agent's transcript hides the conversation. While the list of agents has the keys, or
         // beside a draft, the client doesn't show that an answer comes in. Its file says whether
-        // the turn goes on. While nobody can read that, nothing changes.
+        // the turn goes on. While the file can't tell, nothing changes.
         let mut tail = None;
         if away || draft && active.paid.state.is_some_and(|(worked, _)| worked) {
             if active.paid.agreed || active.paid.stopped || pays() {
@@ -210,8 +210,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
                 active.paid.next = Some(now + settle / 3);
                 tail = record();
-                let Some(tail) = &tail else { return };
-                works = tail.unfinished();
+                let Some(runs) = tail.as_ref().and_then(|tail| tail.turn_runs()) else {
+                    return;
+                };
+                works = runs;
             } else if away {
                 return;
             }

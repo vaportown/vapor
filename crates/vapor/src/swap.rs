@@ -332,6 +332,12 @@ impl WriterRecheck {
         })
     }
 
+    /// The same for work that can end at any moment. The pause between two looks stays short.
+    fn often(self) -> Self {
+        let misses = self.misses.min(5);
+        Self { misses, ..self }
+    }
+
     fn applies(self, now: Instant, generation: u64, screen: ScreenClassification) -> bool {
         self.generation == generation
             && (self.screen == screen
@@ -5329,7 +5335,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     && goes_on
                     && (misses < 4 || (view.elsewhere && failures.claude_busy()))
                 {
-                    writer_recheck = look_again();
+                    writer_recheck = look_again().map(WriterRecheck::often);
                     continue;
                 }
                 if codex_limit
@@ -13995,6 +14001,24 @@ mod tests {
             misses = retry.misses;
         }
         assert!(WriterRecheck::after_miss(misses, quiet, 1, refusal).is_none());
+    }
+
+    #[test]
+    fn looks_at_work_that_can_end_at_any_moment_stay_frequent() {
+        let limit = ScreenClassification::ClaudeCode(ClaudeCodeState::ClientResetWait);
+        let quiet = Pace::default().output_quiet;
+        let (mut misses, mut often) = (0, 0);
+        for look in 0..20 {
+            let start = Instant::now();
+            let pause = |retry: WriterRecheck| retry.next.duration_since(start).as_secs();
+            let seldom = WriterRecheck::incomplete(misses, quiet, 1, limit);
+            let again = WriterRecheck::incomplete(often, quiet, 1, limit).often();
+            assert!(pause(again) <= 5, "{look}");
+            assert_eq!(pause(again), pause(seldom).min(5), "{look}");
+            assert!(again.applies(again.next, 1, limit));
+            (misses, often) = (seldom.misses, again.misses);
+        }
+        assert_eq!((misses, often), (20, 5));
     }
 
     #[test]

@@ -18,7 +18,8 @@ use super::follow::KeptRows;
 use super::{CompletedTurn, MAX_PRIOR_TURNS, leaves_open, turn_id};
 use crate::claude::{
     AssistantMessage, BackgroundTracker, HELD_ROW, Inbox, arrived, extract_text_content,
-    main_record, parse_claude_turn, request_text, same_answer, strip_media_from_jsonl_line,
+    final_message, main_record, parse_claude_turn, request_text, same_answer,
+    strip_media_from_jsonl_line,
 };
 use crate::interrupted::{
     CONTINUE_PROMPT, WINDOW_MS, claude_failed, claude_refused, claude_transient,
@@ -68,6 +69,10 @@ pub(super) struct Fold {
     /// never ends, so no answer waits for them.
     left: HashSet<String>,
     inbox: Inbox,
+    /// Whether a turn runs. Nothing while the rows can't tell.
+    runs: Option<bool>,
+    /// The client says when a turn ends. Until it does here, the last answer counts as the end.
+    closes: bool,
 }
 
 /// The rows of `text` that a reader needs, in order. Nothing while the last row is unfinished.
@@ -108,7 +113,10 @@ impl KeptRows for Fold {
             Ok(row) if row.is_object() => self.observe(&row, line),
             Ok(_) => {}
             // Whatever a damaged row said, it came after the rows before it.
-            Err(_) => self.went_on(&json!({"type": "user"})),
+            Err(_) => {
+                self.went_on(&json!({"type": "user"}));
+                self.runs = None;
+            }
         }
     }
 
@@ -118,8 +126,9 @@ impl KeptRows for Fold {
             .filter(|job| !self.left.contains(&job.id))
             .collect();
         let waiting = self.inbox.waiting();
-        let held = (!jobs.is_empty() || !waiting.is_empty()).then(|| -> Kept {
-            let row = json!({"type": HELD_ROW, "jobs": jobs, "waiting": waiting});
+        let held = (self.rows > 0).then(|| -> Kept {
+            let row = json!({"type": HELD_ROW, "jobs": jobs, "waiting": waiting,
+                "runs": self.runs});
             (u64::MAX, row.to_string().into())
         });
         // Where one row is kept twice, the later copy is the fuller one.
@@ -152,11 +161,16 @@ impl Fold {
         self.inbox.observe(row);
         match row["type"].as_str() {
             Some("assistant") if main_record(row) => self.message(row, line),
-            Some("user" | "system") if is_note(row) => {}
+            Some("user" | "system") if is_note(row) => {
+                if row["subtype"] == "turn_duration" {
+                    (self.runs, self.closes) = (Some(false), true);
+                }
+            }
             // While a limit stands, the client adds the result of a job without a request to
             // the model. It waits for the next one, like a message in the queue.
             Some("user") if arrived(row).is_some() => {
                 self.open = false;
+                self.runs = None;
                 self.wait(row, "");
             }
             Some("user") => self.user(row, line),
@@ -167,6 +181,7 @@ impl Fold {
             }
             Some("attachment" | "system") => self.went_on(row),
             Some("queue-operation") => self.queue(row),
+            Some(HELD_ROW) => self.runs = row["runs"].as_bool(),
             _ => {}
         }
     }
@@ -188,6 +203,8 @@ impl Fold {
             self.speaks = false;
         }
         self.open = true;
+        // A hook can send the model back to work after its last answer.
+        self.runs = Some(!by_client(row) && (self.closes || !final_message(row)));
         self.last = None;
         self.waiting.clear();
         self.newest.push(kept.clone());
@@ -242,6 +259,12 @@ impl Fold {
         }
         let request = request_text(row);
         self.went_on(row);
+        // Until its first answer, a message can be taken back, and nothing says so.
+        self.runs = match &request {
+            _ if !results.is_empty() => Some(true),
+            Some(text) if text.starts_with(STOPPED) => Some(false),
+            _ => None,
+        };
         if request.is_none() {
             if !results.is_empty() && record_ms(&row["timestamp"]).is_some() {
                 self.work.clone_from(&self.last);
@@ -380,6 +403,12 @@ pub(super) fn broke_off(rows: &str) -> bool {
         .is_some_and(|row| {
             by_client(&row) || request_text(&row).is_some_and(|text| text.starts_with(STOPPED))
         })
+}
+
+/// Whether a turn runs, as the kept `rows` say.
+pub(super) fn turn_runs(rows: &str) -> Option<bool> {
+    let held: Value = serde_json::from_str(rows.lines().last()?).ok()?;
+    held["runs"].as_bool()
 }
 
 /// Whether the client wrote this message itself, such as a refusal, and no model did.
@@ -893,47 +922,137 @@ pub(super) mod tests {
         }
     }
 
-    /// A turn can run while the screen hides it, and so can the agents that outlast it.
+    /// A turn can run while the screen hides it, and so can the agents that outlast it. Its rows
+    /// tell, except after a message: the person can take that back, and no row says so.
     #[test]
-    fn a_turn_is_unfinished_until_its_last_answer_a_failure_or_a_stop() {
+    fn a_turn_runs_until_the_client_says_that_it_ended() {
+        const RUNS: Option<bool> = Some(true);
+        const OVER: Option<bool> = Some(false);
+        let marked = |mark: &str, text: &str| {
+            let mut row = request(text);
+            row[mark] = json!(true);
+            row
+        };
+        let hook = |kind: &str| json!({"parentUuid": "p", "type": "attachment", "attachment": {"type": kind}});
+        let says = |stop: Value| [part("m", stop, json!({"type": "text", "text": "I look."}))];
+        let news = [
+            queue("enqueue", NOTICE),
+            queue("dequeue", ""),
+            request(NOTICE),
+        ];
+        let sent = [request("Go on.")];
+        let step = [call("b", "Bash", json!({})), result("b", "ok", json!("ok"))];
+        let works = [&sent[..], &step].concat();
+        let begins = says(Value::Null);
+        let last = [&works[..], &says(json!("end_turn"))].concat();
+        let ended = [system("turn_duration", "")];
+        let stopped = [request(&format!("{STOPPED}]"))];
+        let (limited, failed) = ([refusal()], [server_error()]);
+        // The client writes a last answer of its own, or marks one of the model as failed.
+        let (mut own, mut cut) = (says(json!("stop_sequence")), says(Value::Null));
+        own[0]["message"]["model"] = json!("<synthetic>");
+        cut[0]["isApiErrorMessage"] = json!(true);
+        let hook_ran = [system("stop_hook_summary", "")];
+        let feedback = [marked("isMeta", "Stop hook feedback:\n[check]: Not yet.")];
+        let caveat = [marked("isMeta", "<local-command-caveat>The person ran it.")];
+        let compacted = [
+            system("compact_boundary", "Conversation compacted"),
+            hook("date"),
+            marked("isCompactSummary", "They want a parser."),
+            hook("skill_listing"),
+        ];
+        let mut after = vec![
+            (OVER, vec![]),
+            // The first answer comes in, or the person took the message back.
+            (None, vec![&sent[..]]),
+            (RUNS, vec![&sent, &begins]),
+            (RUNS, vec![&sent, &step[..1]]),
+            // The next answer comes in, or it waits for its agents.
+            (RUNS, vec![&works]),
+            (RUNS, vec![&works, &compacted]),
+            // The client goes on by itself, unless the limit stands.
+            (None, vec![&news]),
+            (RUNS, vec![&news, &begins]),
+            // A hook can send the model back to work after its last answer.
+            (RUNS, vec![&last]),
+            (RUNS, vec![&last, &feedback, &hook_ran]),
+            (OVER, vec![&last, &ended]),
+            // Somebody stopped it, or it failed.
+            (OVER, vec![&works, &stopped]),
+            (OVER, vec![&sent, &begins, &stopped]),
+            (OVER, vec![&works, &limited]),
+            (OVER, vec![&works, &limited, &ended]),
+            (OVER, vec![&works, &failed]),
+            (OVER, vec![&works, &own]),
+            (OVER, vec![&works, &cut]),
+            // A message waits in the client.
+            (RUNS, vec![&works, &news[..1]]),
+            (OVER, vec![&last, &ended, &news[..1]]),
+        ];
+        let hooks = [
+            "hook_success",
+            "hook_non_blocking_error",
+            "hook_blocking_error",
+            "hook_stopped_continuation",
+        ]
+        .map(|kind| [hook(kind)]);
+        for hook in &hooks {
+            after.push((RUNS, vec![&last, hook, &hook_ran]));
+            after.push((OVER, vec![&last, hook, &hook_ran, &ended]));
+            after.push((OVER, vec![&works, hook, &ended]));
+        }
+        // What the person runs in the client. Only an answer shows that the model was asked, too.
+        let ran = |text: &str| [&caveat[..], &[request(text)]].concat();
+        let shell = [
+            ran("<bash-input>ls</bash-input>"),
+            vec![request(
+                "<bash-stdout>a</bash-stdout><bash-stderr></bash-stderr>",
+            )],
+        ]
+        .concat();
+        let login = ran("<command-name>/login</command-name>");
+        let compact_now = ran("<command-name>/compact</command-name>");
+        let refused = [system("informational", "Blocked by hook: No.")];
+        after.extend([
+            (None, vec![&shell[..]]),
+            (None, vec![&login]),
+            (OVER, vec![&compacted, &compact_now]),
+            (OVER, vec![&refused]),
+        ]);
+
+        let started = json!({"agentId": "one", "status": "async_launched"});
+        let agent = [
+            call("a", "Agent", json!({})),
+            result("a", "started", started),
+        ];
+        let mut cases = Vec::new();
+        for agent in [&agent[..], &[]] {
+            let built = [&[request("Build it.")], agent, &[answer("Built.")], &ended].concat();
+            for (runs, then) in &after {
+                cases.push((*runs, [&built[..], &then.concat()].concat()));
+            }
+        }
+        // In a new file, no row has said yet that a turn ended. Not every client writes one.
+        let clear = ran("<command-name>/clear</command-name>");
+        cases.extend([
+            (None, vec![]),
+            (None, clear.clone()),
+            (None, [&hooks[0][..], &clear].concat()),
+            (None, sent.to_vec()),
+            (RUNS, works),
+            (OVER, last.clone()),
+            (OVER, [&last[..], &hooks[0]].concat()),
+        ]);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("conversation.jsonl");
-        let says = |stop: Value| part("m", stop, json!({"type": "text", "text": "I look."}));
-        let step = [call("b", "Bash", json!({})), result("b", "ok", json!("ok"))];
-        let stopped = request(&format!("{STOPPED}]"));
-        let notes = [
-            queue("enqueue", "Later."),
-            queue("remove", "Later."),
-            system("turn_duration", ""),
-        ];
-        let ended = [says(json!("end_turn"))];
-        for (unfinished, after) in [
-            (true, vec![]),
-            (true, vec![says(Value::Null)]),
-            (true, step[..1].to_vec()),
-            // The next answer comes in, or it waits for its agents.
-            (true, step.to_vec()),
-            (false, ended.to_vec()),
-            (false, [&step[..], &ended, &notes].concat()),
-            (false, [&step[..], &[refusal()], &notes[2..]].concat()),
-            (false, [&step[..], &[server_error()]].concat()),
-            (false, [&step[..], std::slice::from_ref(&stopped)].concat()),
-            (false, vec![says(Value::Null), stopped]),
-            // The client goes on by itself, or with what the person sent.
-            (true, [&ended[..], &[request(NOTICE)]].concat()),
-            (true, vec![refusal(), request("Go on.")]),
-        ] {
-            for agent_runs in [false, true] {
-                let started = json!({"agentId": "one", "status": "async_launched"});
-                let agent = [
-                    call("a", "Agent", json!({})),
-                    result("a", "started", started),
-                ];
-                let before = &agent[..if agent_runs { 2 } else { 0 }];
-                let rows = text(&[&[request("Build it.")], before, &after].concat());
+        for (runs, rows) in cases {
+            for (runs, torn) in [(runs, ""), (None, "{\"type\":\"user\n")] {
+                let rows = text(&rows) + torn;
                 std::fs::write(&path, &rows).unwrap();
                 let tail = read_turn_tail(ProviderKind::Claude, &path).unwrap();
-                assert_eq!(tail.unfinished(), unfinished, "{rows}");
+                assert_eq!(tail.turn_runs(), runs, "{rows}");
+                let kept = compact(tail.records()).unwrap_or_default();
+                assert_eq!(super::turn_runs(&kept), runs, "{rows}");
             }
         }
     }

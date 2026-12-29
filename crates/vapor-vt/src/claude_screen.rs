@@ -1073,15 +1073,14 @@ fn listed_agent(row: &str) -> Option<(&str, &str)> {
     Some((mark, words.next()?))
 }
 
-/// The rows under the editor that list the agents at work. The conversation is always the first of
-/// them, as `main`. In a low window it can be the only one, and then only its pointer tells it from
-/// a person's own status line.
+/// The rows under the editor that list the agents at work, below an empty one. The conversation is
+/// always the first of them, as `main`, and in a low window it can be the only one. The client draws
+/// a person's own status line, which can look the same, right under the editor.
 fn listed_agents(lines: &[String]) -> Option<Range<usize>> {
     let (_, bottom, last) = composer_bounds(lines)?;
-    let agent = |row: usize| lines.get(row).and_then(|line| listed_agent(line));
-    let main = (bottom + 1..=last).find(|&row| {
-        agent(row).is_some_and(|(_, name)| name == "main")
-            && (is_pointer_row(&lines[row]) || agent(row + 1).is_some())
+    let agent = |row: usize| listed_agent(&lines[row]);
+    let main = (bottom + 2..=last).rfind(|&row| {
+        is_blank(&lines[row - 1]) && agent(row).is_some_and(|(_, name)| name == "main")
     })?;
     let end = (main..=last)
         .take_while(|&row| agent(row).is_some())

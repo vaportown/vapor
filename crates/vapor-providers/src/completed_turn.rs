@@ -463,12 +463,11 @@ impl TurnTail {
         self.provider == ProviderKind::Claude && claude::broke_off(&self.records)
     }
 
-    /// Whether Claude's last turn has neither the answer that ends it, nor a failure or a stop. The
-    /// screen doesn't always show that a turn runs.
-    pub fn unfinished(&self) -> bool {
-        self.provider == ProviderKind::Claude
-            && !self.broke_off()
-            && claude_completed_turn(&self.records).is_none()
+    /// Whether Claude's turn runs, by the client's own record, where the screen doesn't show it.
+    /// Nothing while the record can't tell, such as after a request without an answer.
+    pub fn turn_runs(&self) -> Option<bool> {
+        let claude = self.provider == ProviderKind::Claude;
+        claude.then(|| claude::turn_runs(&self.records)).flatten()
     }
 
     /// When Claude's newest answer began, by its own clock, and the model that gives it.

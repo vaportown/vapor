@@ -588,7 +588,7 @@ proptest! {
     ) {
         let claude = ProviderKind::ClaudeCode;
         let cursor = if listed {
-            "\r\n  ◯ main\r\n❯ ⏺ reviewer  Look for empty input\r"
+            "\r\n\r\n  ◯ main\r\n❯ ⏺ reviewer  Look for empty input\r"
         } else {
             "\x1b[35;3H"
         };
