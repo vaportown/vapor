@@ -132,10 +132,11 @@ esac
                     assert looks == len(seen) + 1, (verb, seen, looks)
                     sequence.unlink()
                     reads.unlink()
+        # Without the service manager it still removes the file. Some Linux computers have none for a person. A Mac always
+        # has one, so there it fails.
+        alone, _ = end('uninstall', '/usr/bin' if mac else str(root / 'nothing'))
+        assert (alone.returncode != 0) == ('launchctl' in alone.stderr) == mac, alone.stderr
         if mac:
-            # Without `launchctl` it can only remove the file, and it says so.
-            failed, _ = end('uninstall', '/usr/bin')
-            assert failed.returncode != 0 and 'launchctl' in failed.stderr, failed.stderr
             service_file.write_text('<plist><dict/></plist>')
         # A daemon from before 0.7.11 can't say whether it has jobs of its own.
         check(False, ('job', 'unknown'))
