@@ -73,6 +73,8 @@ const DUE_LIMIT: usize = 32;
 const IDLE_SECS: u64 = 600;
 /// How much JSON one `gh` call may print.
 const MAX_JSON: u64 = 1024 * 1024;
+/// Inspect at most one page of pull request workflow runs.
+const WORKFLOW_PAGE: usize = 30;
 /// How much of a log's end is read from `gh`.
 const LOG_READ: u64 = 64 * 1024;
 /// How many lines of a failed log are saved.
@@ -217,19 +219,6 @@ fn ghe_host_for_url(url: &str) -> Result<Option<String>, String> {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct GhForge;
 
-/// The `gh` executable: the first on `PATH`, else where Homebrew puts it. A daemon
-/// started at login has a short `PATH`.
-fn find_gh() -> Option<PathBuf> {
-    let on_path = std::env::var_os("PATH")
-        .map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
-        .unwrap_or_default();
-    on_path
-        .into_iter()
-        .chain(["/opt/homebrew/bin".into(), "/usr/local/bin".into()])
-        .map(|dir| dir.join("gh"))
-        .find(|path| crate::rex_client::is_executable_file(path))
-}
-
 /// One line of what `gh` wrote as an error: no control characters, at most 200.
 fn brief(text: &str) -> String {
     let line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
@@ -275,7 +264,8 @@ async fn gh_on_host(
     args: &[&str],
     keep: Keep,
 ) -> Result<ProcessOutput, String> {
-    let bin = find_gh().ok_or("the gh command is not installed where vapord can find it")?;
+    let bin = crate::forge_client::find_cli("gh")
+        .ok_or("the gh command is not installed where vapord can find it")?;
     let mut child = gh_command(&bin, host, args)
         .spawn()
         .map_err(|err| format!("gh could not start: {}", err.kind()))?;
@@ -307,7 +297,9 @@ pub(crate) async fn actions_need_attention(
     if !valid_repo(repo) || pr == 0 || !valid_sha(sha) {
         return None;
     }
-    let path = format!("repos/{repo}/actions/runs?event=pull_request&head_sha={sha}&per_page=30");
+    let path = format!(
+        "repos/{repo}/actions/runs?event=pull_request&head_sha={sha}&per_page={WORKFLOW_PAGE}"
+    );
     let out = gh_json_on_host(host, &["api", "--method", "GET", &path])
         .await
         .ok()?;
@@ -318,13 +310,18 @@ pub(crate) async fn actions_need_attention(
 }
 
 fn workflow_action(page: &Value, repo: &str, pr: u64, sha: &str) -> Option<bool> {
+    struct Workflow {
+        id: u64,
+        order: (u64, u64),
+        blocked: bool,
+    }
     let runs = page["workflow_runs"].as_array()?;
-    if page["total_count"].as_u64()? != runs.len() as u64 {
+    if runs.len() > WORKFLOW_PAGE || page["total_count"].as_u64()? != runs.len() as u64 {
         return None;
     }
     // GitHub can omit the link to the PR for a fork. In that case the
     // result speaks only for this commit in the destination repository.
-    let mut latest = HashMap::new();
+    let mut latest: Vec<Workflow> = Vec::with_capacity(runs.len());
     for run in runs {
         let id = run["workflow_id"].as_u64()?;
         let order = (run["run_number"].as_u64()?, run["run_attempt"].as_u64()?);
@@ -351,14 +348,15 @@ fn workflow_action(page: &Value, repo: &str, pr: u64, sha: &str) -> Option<bool>
             "queued" | "in_progress" | "waiting" | "pending" | "requested" => false,
             _ => return None,
         };
-        let entry = latest.entry(id).or_insert(((0, 0), false));
-        if order > entry.0 {
-            *entry = (order, blocked);
-        } else if order == entry.0 && entry.1 != blocked {
-            return None;
+        let current = Workflow { id, order, blocked };
+        match latest.iter_mut().find(|w| w.id == id) {
+            None => latest.push(current),
+            Some(last) if order > last.order => *last = current,
+            Some(last) if order == last.order && last.blocked != blocked => return None,
+            Some(_) => {}
         }
     }
-    Some(latest.values().any(|(_, blocked)| *blocked))
+    Some(latest.iter().any(|w| w.blocked))
 }
 
 fn text<'a>(value: &'a Value, key: &str, what: &str) -> Result<&'a str, String> {
@@ -1085,21 +1083,26 @@ impl GhForge {
 
 impl Forge for GhForge {
     fn pr<'a>(&'a self, repo: &'a str, pr: u64) -> ForgeFuture<'a, PrView> {
-        Box::pin(async move { Self::pr_on_host(None, repo, pr).await })
+        Box::pin(Self::pr_on_host(None, repo, pr))
     }
 
     fn run_head<'a>(&'a self, repo: &'a str, run: u64) -> ForgeFuture<'a, String> {
-        Box::pin(async move { Self::run_head_on_host(None, repo, run).await })
+        Box::pin(Self::run_head_on_host(None, repo, run))
     }
 
     fn failed_log<'a>(&'a self, repo: &'a str, job: u64) -> ForgeFuture<'a, String> {
-        Box::pin(async move { Self::failed_log_on_host(None, repo, job).await })
+        Box::pin(Self::failed_log_on_host(None, repo, job))
     }
 
     fn queue_merge<'a>(&'a self, repo: &'a str, pr: u64, sha: &'a str) -> MergeFuture<'a> {
-        Box::pin(async move {
-            Self::queue_merge_on_host(None, repo, pr, sha, MergeMethod::Squash, None).await
-        })
+        Box::pin(Self::queue_merge_on_host(
+            None,
+            repo,
+            pr,
+            sha,
+            MergeMethod::Squash,
+            None,
+        ))
     }
 
     fn pr_for_url<'a>(&'a self, url: &'a str, repo: &'a str, pr: u64) -> ForgeFuture<'a, PrView> {
@@ -1215,7 +1218,7 @@ impl Forge for GhForge {
     }
 
     fn recall_merge<'a>(&'a self, repo: &'a str, pr: u64) -> ForgeFuture<'a, ()> {
-        Box::pin(async move { Self::recall_merge_on_host(None, repo, pr).await })
+        Box::pin(Self::recall_merge_on_host(None, repo, pr))
     }
 }
 
@@ -4739,6 +4742,18 @@ mod tests {
         };
         assert_eq!(check(std::slice::from_ref(&run)), Some(true));
         assert_eq!(check(&[]), Some(false));
+        let page: Vec<_> = (1..=30)
+            .map(|id| {
+                let mut entry = run.clone();
+                entry["workflow_id"] = id.into();
+                entry
+            })
+            .collect();
+        assert_eq!(check(&page), Some(true));
+        assert_eq!(check(&vec![run.clone(); 31]), None);
+        let mut conflict = run.clone();
+        conflict["conclusion"] = "success".into();
+        assert_eq!(check(&[run.clone(), conflict]), None);
         assert_eq!(
             workflow_action(
                 &serde_json::json!({"total_count":2,"workflow_runs":[run]}),

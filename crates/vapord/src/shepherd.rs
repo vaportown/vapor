@@ -380,17 +380,24 @@ impl ShepherdForge for GhShepherd {
             }
             let mut found = Vec::new();
             let mut seen: HashSet<(String, u64)> = HashSet::new();
-            if let Some(owner) = owner.map(str::trim).filter(|s| !s.is_empty()) {
-                if !valid_forge_login(owner) {
-                    return Err(format!("invalid GitHub owner `{owner}`"));
+            for (flag, login, kind) in [
+                ("--owner", owner, TrackedPrKind::Internal),
+                ("--author", author, TrackedPrKind::External),
+            ] {
+                let Some(login) = login.map(str::trim).filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                if !valid_forge_login(login) {
+                    let role = flag.trim_start_matches("--");
+                    return Err(format!("invalid GitHub {role} `{login}`"));
                 }
                 let out = run_gh(
                     forge_host,
                     &[
                         "search",
                         "prs",
-                        "--owner",
-                        owner,
+                        flag,
+                        login,
                         "--state",
                         "open",
                         "--limit",
@@ -400,33 +407,7 @@ impl ShepherdForge for GhShepherd {
                     ],
                 )
                 .await?;
-                for item in parse_search_results(forge_host, &out, TrackedPrKind::Internal)? {
-                    if seen.insert((item.repo.clone(), item.pr)) {
-                        found.push(item);
-                    }
-                }
-            }
-            if let Some(author) = author.map(str::trim).filter(|s| !s.is_empty()) {
-                if !valid_forge_login(author) {
-                    return Err(format!("invalid GitHub author `{author}`"));
-                }
-                let out = run_gh(
-                    forge_host,
-                    &[
-                        "search",
-                        "prs",
-                        "--author",
-                        author,
-                        "--state",
-                        "open",
-                        "--limit",
-                        "50",
-                        "--json",
-                        "repository,number,url,isDraft,author",
-                    ],
-                )
-                .await?;
-                for item in parse_search_results(forge_host, &out, TrackedPrKind::External)? {
+                for item in parse_search_results(forge_host, &out, kind)? {
                     if seen.insert((item.repo.clone(), item.pr)) {
                         found.push(item);
                     }
@@ -522,7 +503,7 @@ impl DaemonState {
     }
 
     /// Inserts a discovered pull/merge request without clobbering any existing tracked record.
-    fn insert_discovered_pr(&self, item: DiscoveredPr) -> Result<bool, (StatusCode, String)> {
+    fn insert_discovered_pr(&self, item: &DiscoveredPr) -> Result<bool, (StatusCode, String)> {
         if !valid_forge_repo(item.forge, &item.repo) || item.pr == 0 {
             return Ok(false);
         }
@@ -664,22 +645,17 @@ impl DaemonState {
                 let mut count = 0usize;
                 // Process Internal items before External so owned-org PRs are never
                 // misclassified as external when both owner and author are supplied.
-                let mut ordered = discovered;
-                ordered.sort_by_key(|item| match item.kind {
-                    TrackedPrKind::Internal => 0u8,
-                    TrackedPrKind::External => 1u8,
-                });
-                for item in ordered {
-                    if !seen.insert((
-                        item.forge,
-                        item.forge_host.to_ascii_lowercase(),
-                        item.repo.to_ascii_lowercase(),
-                        item.pr,
-                    )) {
-                        continue;
-                    }
-                    if state.insert_discovered_pr(item)? {
-                        count += 1;
+                for kind in [TrackedPrKind::Internal, TrackedPrKind::External] {
+                    for item in discovered.iter().filter(|item| item.kind == kind) {
+                        if seen.insert((
+                            item.forge,
+                            item.forge_host.to_ascii_lowercase(),
+                            item.repo.to_ascii_lowercase(),
+                            item.pr,
+                        )) && state.insert_discovered_pr(item)?
+                        {
+                            count += 1;
+                        }
                     }
                 }
                 Ok::<usize, (StatusCode, String)>(count)
@@ -884,7 +860,7 @@ impl DaemonState {
                     let state_ins = state.clone();
                     let _ = crate::blocking::run(move || {
                         let mut seen: HashSet<(ForgeKind, String, String, u64)> = HashSet::new();
-                        for item in all_discovered {
+                        for item in &all_discovered {
                             if seen.insert((
                                 item.forge,
                                 item.forge_host.to_ascii_lowercase(),
