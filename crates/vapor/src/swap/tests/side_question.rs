@@ -13,14 +13,19 @@ const PANEL: &str = "▔";
 /// Something that Claude Code asks by itself.
 const DIALOG: &str = "─";
 
-/// Claude Code 2.1.358 with `below` in place of its editor, under a rule. `above` is the row over
-/// that rule.
-fn held(above: &str, rule: &str, below: &str) -> String {
-    let rule = rule.repeat(100);
+/// Claude Code 2.1.358 with `below` in place of its editor.
+fn shown(below: &str) -> String {
     let below = below.replace('\n', "\r\n");
-    format!(
-        "\x1b[2J\x1b[H❯ Check the parser.\r\n\r\n⏺ It accepts an empty list.\r\n\r\n{above}\r\n{rule}\r\n{below}"
-    )
+    format!("\x1b[2J\x1b[H❯ Check the parser.\r\n\r\n⏺ It accepts an empty list.\r\n\r\n{below}")
+}
+
+/// The same with a rule over `below`. `above` is the row over that rule.
+fn held(above: &str, rule: &str, below: &str) -> String {
+    shown(&format!("{above}\n{}\n{below}", rule.repeat(100)))
+}
+
+fn close(title: &str) -> String {
+    format!("Press Esc in this session to close its {title} panel. Its work waits until then.")
 }
 
 /// An answered side question.
@@ -186,17 +191,14 @@ const SERVER: &str = "  New MCP server found in this project: sample\n\n  MCP se
 // [queue.unsure]
 #[test]
 fn a_wait_without_a_name_is_told_by_the_title_on_the_screen() {
-    let close = |title| {
-        format!("Press Esc in this session to close its {title} panel. Its work waits until then.")
-    };
     let unnamed = &report("blocked", "dialog open");
     let working = &report("working", "1 shell still running");
     for (frame, says, expected) in [
         // Esc answers nothing here, because the person opened it.
         (held(WAITS, PANEL, SETTINGS), unnamed, &*close("Settings")),
+        (held("", PANEL, SETTINGS), unnamed, &close("Settings")),
         (held(WAITS, PANEL, MODEL), unnamed, &close("Select model")),
         // Elsewhere it can be an answer.
-        (held("", PANEL, SETTINGS), unnamed, "Settings"),
         (held("", PANEL, MODEL), unnamed, "Select model"),
         (held("", PANEL, MODEL), working, "Select model"),
         // The client can go on before it draws the panel again.
@@ -222,17 +224,151 @@ fn a_wait_without_a_name_is_told_by_the_title_on_the_screen() {
             &String::new(),
             "New MCP server found in this project: token=[redacted]",
         ),
+        // The value can be longer than a row.
+        (
+            held(
+                "",
+                DIALOG,
+                &format!(
+                    "  Wait for the sample check with token={}\n  {}\n\n  ← to go back · esc to close",
+                    "a".repeat(59),
+                    "b".repeat(60)
+                ),
+            ),
+            unnamed,
+            &close("Wait for the sample check with token=[redacted]"),
+        ),
     ] {
         let mut session = Session::new();
         let told = session.shows(&(frame.clone() + says));
         let expected = waits(AttentionKind::Question, expected);
         assert_eq!(told, Vec::from_iter(expected), "{says:?}\n{frame}");
-        assert!(!session.doubts(), "{says:?}\n{frame}");
         // A report that names the wait says more.
         let named = report("blocked:kind=permission", "approve Bash: make");
         let expected = waits(AttentionKind::Permission, "approve Bash: make");
         assert_eq!(session.shows(&named), Vec::from_iter(expected), "{frame}");
         assert!(session.written.text().is_empty(), "{frame}");
+    }
+}
+
+/// A dialog with `rows` rows under its title and a blank one.
+fn tall(title: &str, rows: usize) -> String {
+    let rule = DIALOG.repeat(100);
+    let rows = "  Its safety check can't run here.\n".repeat(rows);
+    format!("{rule}\n  {title}\n\n{rows}\n  enter to stay in auto mode · esc to cancel")
+}
+
+/// The classic renderer draws every rule with the same sign, and puts the line about the work
+/// somewhere else.
+// [queue.unsure]
+#[test]
+fn a_wait_in_the_classic_renderer_is_told_by_its_title_too() {
+    let rule = DIALOG.repeat(100);
+    let aside = "  /btw Which input failed?\n\n    The empty one.\n\n  c to copy · esc to close";
+    let editor = format!("{rule}\n❯ \n{rule}\n  ⏵⏵ auto mode on");
+    let auto_mode = "Auto mode can't check actions in this session";
+    for (below, expected) in [
+        (
+            format!("❯ /config\n\n{rule}\n{SETTINGS}\n{WAITS}"),
+            &*close("Settings"),
+        ),
+        (
+            format!("❯ /model\n{WAITS}\n\n{rule}\n{MODEL}"),
+            &close("Select model"),
+        ),
+        (format!("❯ /model\n\n{rule}\n{MODEL}"), "Select model"),
+        (format!("❯ /btw Which input failed?\n\n{aside}"), CLOSE_IT),
+        // A panel from a turn stays above the editor.
+        (
+            format!("✻ Worked for 5s\n{WAITS}\n\n{aside}\n\n{editor}"),
+            CLOSE_IT,
+        ),
+        (
+            format!("✻ Worked for 5s\n{WAITS}\n\n{rule}\n{MODEL}\n\n{editor}"),
+            &close("Select model"),
+        ),
+        // The top of these is off the screen.
+        (tall(auto_mode, 30), auto_mode),
+        (
+            format!("❯ /model\n{WAITS}\n\n{}", tall("Select model", 18)),
+            &close("Select model"),
+        ),
+    ] {
+        let mut session = Session::new();
+        let frame = shown(&below) + &report("blocked", "dialog open");
+        let expected = waits(AttentionKind::Question, expected);
+        assert_eq!(session.shows(&frame), Vec::from_iter(expected), "{below}");
+        assert!(session.written.text().is_empty(), "{below}");
+    }
+}
+
+/// What scrolled off can belong to a dialog that is long gone.
+#[test]
+fn an_old_title_is_no_name_for_the_next_menu() {
+    let menu = "  ❯ 1. Default\r\n    2. Sample\r\n\r\n  enter to save · esc to cancel";
+    let old = shown(&tall("Settings Error", 30));
+    for next in [
+        // The other screen has nothing above it.
+        format!("\x1b[?1049h\x1b[2J\x1b[H{menu}"),
+        format!("\r\n\r\n⏺ Done.\r\n\r\n{menu}"),
+    ] {
+        let mut session = Session::new();
+        let told = session.shows(&(old.clone() + &next + &report("blocked", "dialog open")));
+        let choices = waits(AttentionKind::Permission, vapor_proto::CLIENT_CHOICES);
+        assert_eq!(told, Vec::from_iter(choices), "{next}");
+    }
+}
+
+/// An agent beside the turn has a question of its own. Its words say more than a panel's title.
+// [queue.unsure]
+#[test]
+fn a_panel_hides_no_question_with_words() {
+    let which = waits(AttentionKind::Question, "Which build?");
+    let asks = report("blocked:kind=question:id=worker/1", "Which build?");
+    for (frame, title) in [
+        (panel(WAITS), CLOSE_IT),
+        (held(WAITS, PANEL, MODEL), &close("Select model")),
+        (
+            held("", DIALOG, SERVER),
+            "New MCP server found in this project: sample",
+        ),
+    ] {
+        let mut session = Session::new();
+        let both = frame.clone() + &report("blocked", "dialog open") + &asks;
+        assert_eq!(
+            session.shows(&both),
+            Vec::from_iter(which.clone()),
+            "{frame}"
+        );
+        let told = session.shows("\x1b]7501;state=clear:id=worker/1\x07");
+        let expected = waits(AttentionKind::Question, title);
+        assert_eq!(told, Vec::from_iter(expected), "{frame}");
+    }
+}
+
+/// Vapor answers this question itself once it can read it. The title is all that a wrong picture
+/// leaves of it here, so the client has to draw it again.
+#[test]
+fn a_question_that_lost_a_row_is_drawn_again() {
+    let lost = vapor_vt::samples::CLAUDE_ACCOUNT_COPY_CONFIRM.replace("    Continue\r\n", "");
+    let unnamed = &report("blocked", "dialog open");
+    for (frame, title, again) in [
+        (&lost, "Copy this session to user@example.com?", true),
+        (&held("", PANEL, MODEL), "Select model", true),
+        (
+            &held("", DIALOG, SERVER),
+            "New MCP server found in this project: sample",
+            true,
+        ),
+        // These pictures say why the client waits.
+        (&held("", PANEL, SETTINGS), &close("Settings"), false),
+        (&held(WAITS, PANEL, MODEL), &close("Select model"), false),
+    ] {
+        let mut session = Session::new();
+        let told = session.shows(&(frame.clone() + unnamed));
+        let expected = waits(AttentionKind::Question, title);
+        assert_eq!(told, Vec::from_iter(expected), "{frame}");
+        assert_eq!(session.doubts(), again, "{frame}");
     }
 }
 

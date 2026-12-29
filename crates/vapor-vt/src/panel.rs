@@ -1,10 +1,10 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: MIT
 
-//! The title of the panel or dialog that stands in place of Claude Code's editor.
+//! The title of the panel or dialog that has the keyboard instead of Claude Code's editor.
 //!
 //! About many of them Claude Code reports only that a dialog is open. It draws them all with a
-//! rule from the left edge and the title right under it. Above a panel that the person opened, it
+//! rule from the left edge and the title right under it. About a panel that the person opened, it
 //! also says when work waits:
 //!
 //! ```text
@@ -13,12 +13,18 @@
 //!   Settings  Status   Config   Usage   Stats
 //!
 //!   Version: 2.1.358
+//!
+//!   ←/→ to switch · esc to close
 //! ```
+//!
+//! The classic renderer draws every rule with `─`. It puts that line a row higher or, for some
+//! panels, under everything else.
 
-use crate::approval::may_wrap_into;
-use crate::claude_screen::{composer, composer_bounds};
-use crate::rows::{above_title_rule, is_blank, is_frame_rule, starts_with_ci};
-use crate::side_question::claude_side_question_open;
+use crate::claude_screen::{composer, composer_bounds, wraps_onto};
+use crate::rows::{
+    above_title_rule, at_left_edge, indent, is_blank, is_frame_rule, starts_with_ci, text_width,
+};
+use crate::side_question::{claude_side_question_open, esc_closes};
 
 /// The most rows that a narrow terminal wraps a title into.
 const TITLE_ROWS: usize = 4;
@@ -26,7 +32,7 @@ const TITLE_ROWS: usize = 4;
 /// What has the keyboard instead of Claude Code's editor, by its title.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ClaudePanel {
-    /// The person opened it, and work waits behind it. Esc closes it and answers nothing.
+    /// The person opened it. Esc closes it and answers nothing.
     Opened(String),
     /// Any other panel or dialog. Esc can be an answer here.
     Titled(String),
@@ -34,59 +40,102 @@ pub enum ClaudePanel {
 
 /// What `lines`, the whole of a terminal `cols` wide, show in place of Claude Code's editor.
 ///
-/// The last rule that starts at the left edge is the dialog's. Its title is indented by two
-/// spaces, and tabs can follow. The requests that Claude Code names itself are indented by one.
-/// A title that is a command keeps only the command, so the words of a side question stay out.
+/// The last row at the left edge is the dialog's rule. Its title is indented by two spaces, and
+/// tabs can follow. The requests that Claude Code names itself are indented by one. A title that
+/// is a command keeps only the command, so the words of a side question stay out.
 #[must_use]
 pub fn claude_panel(lines: &[String], cols: usize) -> Option<ClaudePanel> {
-    let lines = above_title_rule(lines);
+    // What the conversation quotes has the editor under it.
+    let quoted = composer(lines).is_some() && !claude_side_question_open(lines);
+    (!quoted).then(|| panel(lines, cols)).flatten()
+}
+
+/// [`claude_panel`] while Claude Code reports an open dialog. `rows` are those that scrolled off
+/// and the whole of the terminal under them.
+///
+/// The top of a dialog that is taller than the terminal scrolls off. And the classic renderer
+/// leaves a panel from a turn above the editor, which is there without the keyboard.
+#[must_use]
+pub fn claude_reported_panel(rows: &[String], cols: usize) -> Option<ClaudePanel> {
+    let Some((top, ..)) = composer_bounds(rows).filter(|(top, ..)| is_draft(&rows[top + 1])) else {
+        return panel(rows, cols);
+    };
+    // Without its keys at the end, this is conversation.
+    let mut end = rows[..top]
+        .iter()
+        .rev()
+        .skip_while(|row| is_blank(row))
+        .take_while(|row| !is_blank(row))
+        .flat_map(|row| row.split_whitespace().rev());
+    end.any(|word| word == "esc")
+        .then(|| panel(&rows[..top], cols))
+        .flatten()
+}
+
+/// The panel or dialog that `lines` end in.
+fn panel(lines: &[String], cols: usize) -> Option<ClaudePanel> {
+    let last = lines.iter().rposition(|row| !is_blank(row))?;
+    let under = says_work_waits(&lines[last]);
+    let lines = above_title_rule(if under { &lines[..last] } else { lines });
     if claude_side_question_open(lines) {
         return Some(ClaudePanel::Opened("/btw".to_owned()));
     }
-    // What the conversation quotes has the editor under it.
-    if composer(lines).is_some() {
+    // An example can have rules of its own.
+    let rule = lines
+        .iter()
+        .rposition(|row| at_left_edge(row) && !is_frame_rule(row.trim_end(), '╌'))?;
+    let (above, below) = (&lines[..rule], &lines[rule + 1..]);
+    let is = |glyph| is_frame_rule(lines[rule].trim_end(), glyph);
+    let over = if is('▔') {
+        above.last()
+    } else if is('─') {
+        // The editor has such a rule under its draft, and the person's status line can follow.
+        // The transcript has one above its footer, the last row.
+        let editor = composer_bounds(lines)
+            .is_some_and(|(top, bottom, _)| bottom == rule && is_draft(&lines[top + 1]));
+        let mut after = below.iter().skip_while(|row| !is_blank(row));
+        if editor || after.all(|row| is_blank(row)) {
+            return None;
+        }
+        above
+            .split_last()
+            .and_then(|(gap, above)| above.last().filter(|_| is_blank(gap)))
+    } else {
         return None;
-    }
-    let rule = lines.iter().rposition(|row| {
-        ['▔', '─']
-            .iter()
-            .any(|glyph| is_frame_rule(row.trim_end(), *glyph))
-    })?;
-    let below = &lines[rule + 1..];
+    };
     let title = title(below, cols)?;
-    if lines[rule].starts_with('▔') {
-        let waits = lines[..rule].last().is_some_and(|row| says_work_waits(row));
-        return Some(if waits {
-            ClaudePanel::Opened(title)
-        } else {
-            ClaudePanel::Titled(title)
-        });
-    }
-    // The editor has such a rule under its draft, and the person's status line can follow. The
-    // transcript has one above its footer, the last row.
-    let editor = composer_bounds(lines).is_some_and(|(top, bottom, _)| {
-        let draft = lines[top + 1].trim_start();
-        bottom == rule && draft.starts_with(['❯', '>', '!', '#'])
-    });
-    let mut after = below.iter().skip_while(|row| !is_blank(row));
-    (!editor && after.any(|row| !is_blank(row))).then_some(ClaudePanel::Titled(title))
+    let opened = under || over.is_some_and(|row| says_work_waits(row)) || esc_closes(lines);
+    Some(if opened {
+        ClaudePanel::Opened(title)
+    } else {
+        ClaudePanel::Titled(title)
+    })
+}
+
+/// Whether `row`, the first under the editor's rule, has its mark.
+fn is_draft(row: &str) -> bool {
+    row.trim_start().starts_with(['❯', '>', '!', '#'])
 }
 
 /// The title that `below`, the rows under the rule, begin with.
 fn title(below: &[String], cols: usize) -> Option<String> {
     let first = title_row(below.first()?)?;
-    if let Some((title, _tabs)) = first.split_once("  ") {
-        return Some(title.to_owned());
-    }
     if first.starts_with('/') {
         return first.split_whitespace().next().map(str::to_owned);
     }
+    if let Some((title, _tabs)) = first.split_once("  ") {
+        return Some(title.to_owned());
+    }
     let mut title = first.to_owned();
     for rows in below.windows(2).take(TITLE_ROWS - 1) {
-        // Some titles have their description in the next row.
-        let more = title_row(&rows[1]).filter(|_| may_wrap_into(&rows[0], &rows[1], cols));
-        let Some(more) = more else { break };
-        title.push(' ');
+        let more = rows[1].strip_prefix("  ").unwrap_or_default().trim_end();
+        if !splits_a_word(&rows[0], more, cols) {
+            // Some titles have their description in the next row.
+            if title_row(&rows[1]).is_none() || !wraps_onto(&rows[0], more, cols) {
+                break;
+            }
+            title.push(' ');
+        }
         title.push_str(more);
     }
     Some(title)
@@ -98,6 +147,16 @@ fn title_row(row: &str) -> Option<&str> {
     words
         .starts_with(|ch: char| ch == '/' || ch.is_alphanumeric())
         .then_some(words)
+}
+
+/// Whether a word that is longer than a row goes on from `row` in `next`, a trimmed one. The row
+/// can be a column short, because the space after a full one counts and isn't drawn.
+fn splits_a_word(row: &str, next: &str, cols: usize) -> bool {
+    let room = cols.saturating_sub(2 * indent(row));
+    let row = row.trim();
+    let start = text_width(row.rsplit(' ').next().unwrap_or_default());
+    let end = text_width(next.split(' ').next().unwrap_or_default());
+    end > 0 && text_width(row) + 1 >= room && start + end > room
 }
 
 /// Whether `row` is Claude Code's `3 background updates waiting while this panel is open`. A
@@ -128,6 +187,36 @@ mod tests {
     const WAITS: &str = "Background update waiting while this panel is open";
     const PANEL: &str = "▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔";
     const DIALOG: &str = "────────────────────────────────────────";
+    /// The top of the editor in a session with a title.
+    const NAME: &str = "───────────────────────── Dinner plans ─";
+    const MODEL: [&str; 9] = [
+        "  Select model",
+        "  Your pick is the default for new",
+        "  sessions. For other models, use",
+        "  --model.",
+        "",
+        "  ❯ 1. Default        ✔  Use the",
+        "    2. Sample            Another one",
+        "",
+        "  enter to save · esc to cancel",
+    ];
+    const SETTINGS: [&str; 7] = [
+        "  Settings  Status   Config   Usage",
+        "            Stats",
+        "",
+        "  ❯ Auto-compact",
+        "      on",
+        "",
+        "  ↑ to switch tabs · esc to go back",
+    ];
+    const QUESTION: [&str; 6] = [
+        "  /btw Which input failed?",
+        "",
+        "    1. The empty one.",
+        "    2. The one without a newline.",
+        "",
+        "  c to copy · f to fork · esc to close",
+    ];
 
     /// `more` under a conversation.
     fn screen(more: &[&str]) -> Vec<String> {
@@ -163,12 +252,7 @@ mod tests {
             (
                 40,
                 "Background update waiting while this pa…",
-                &[
-                    "  Settings  Status   Config   Usage",
-                    "            Stats",
-                    "",
-                    "  ←/→ to switch · esc to close",
-                ],
+                &SETTINGS,
                 "Settings",
             ),
             (
@@ -180,6 +264,9 @@ mod tests {
                     "               Auto mode   Workspace",
                     "",
                     "  Nothing was blocked.",
+                    "",
+                    "  ←/→ to switch · ↓ to go to list ·",
+                    "  esc to close",
                 ],
                 "Permissions",
             ),
@@ -204,18 +291,19 @@ mod tests {
                 ],
                 "Theme",
             ),
+            (40, WAITS, &MODEL, "Select model"),
             (
                 40,
                 WAITS,
                 &[
-                    "  Select model",
-                    "  Your pick is the default for new",
-                    "  sessions. For other models, use",
-                    "  --model.",
+                    "  Wait for the sample check",
+                    "  shell",
                     "",
-                    "  ❯ 1. Default        ✔  Use the",
+                    "  Status:   running",
+                    "",
+                    "  ← to go back · esc to close",
                 ],
-                "Select model",
+                "Wait for the sample check",
             ),
             (
                 100,
@@ -243,14 +331,138 @@ mod tests {
                 opened(title),
                 "{rows:#?}"
             );
-            // Without that line nobody knows whether Esc only closes it.
+            // Without that line only the last key tells whether Esc answers something.
             rows[1] = "";
-            assert_eq!(
-                claude_panel(&screen(&rows), cols),
-                titled(title),
-                "{rows:#?}"
-            );
+            let closes = below
+                .last()
+                .is_some_and(|keys| keys.ends_with("esc to close"));
+            let expected = if closes { opened(title) } else { titled(title) };
+            assert_eq!(claude_panel(&screen(&rows), cols), expected, "{rows:#?}");
         }
+    }
+
+    /// Every rule has the same sign there, and the line about the work is somewhere else.
+    #[test]
+    fn a_panel_of_the_classic_renderer_has_its_title() {
+        for (name, waits) in [
+            (&[][..], &[][..]),
+            (&[], &[WAITS]),
+            (&[NAME], &[]),
+            (&[NAME], &[WAITS]),
+            (&[NAME], &["2 background updates waiting while this…"]),
+        ] {
+            let told = |title| {
+                if waits.is_empty() {
+                    titled(title)
+                } else {
+                    opened(title)
+                }
+            };
+            for (rows, expected) in [
+                (
+                    [&["❯ /config", "", DIALOG], &SETTINGS[..], name, waits].concat(),
+                    told("Settings"),
+                ),
+                (
+                    [&["❯ /model"], name, waits, &["", DIALOG], &MODEL].concat(),
+                    told("Select model"),
+                ),
+                (
+                    [
+                        &["❯ /btw Which input failed?"],
+                        name,
+                        waits,
+                        &[""],
+                        &QUESTION,
+                    ]
+                    .concat(),
+                    opened("/btw"),
+                ),
+            ] {
+                let screen = screen(&rows);
+                assert_eq!(claude_panel(&screen, 40), expected, "{rows:#?}");
+                assert_eq!(claude_reported_panel(&screen, 40), expected, "{rows:#?}");
+            }
+        }
+    }
+
+    /// The classic renderer keeps a panel from a turn above the editor. The screen can't tell it
+    /// from a quote, but the client says that a dialog is open.
+    #[test]
+    fn a_reported_panel_can_have_the_editor_under_it() {
+        for top in [DIALOG, NAME] {
+            let editor = ["", top, "❯ ", DIALOG, "  ⏵⏵ auto mode on", ""];
+            for waits in [&[][..], &[WAITS]] {
+                let over = [&["✻ Worked for 5s"], waits, &[""]].concat();
+                let told = |title| {
+                    if waits.is_empty() {
+                        titled(title)
+                    } else {
+                        opened(title)
+                    }
+                };
+                for (panel, expected) in [
+                    (&QUESTION[..], opened("/btw")),
+                    (&[&[DIALOG], &MODEL[..]].concat(), told("Select model")),
+                    (&[&[DIALOG], &SETTINGS[..]].concat(), told("Settings")),
+                    (
+                        &[DIALOG, "  Settings  Status", "", "  esc to close"],
+                        opened("Settings"),
+                    ),
+                    (
+                        &[WAITS, PANEL, "  Theme", "", "  esc to cancel"],
+                        opened("Theme"),
+                    ),
+                    // These rows are conversation.
+                    (&["⏺ Then press esc to close it."], None),
+                    (&["  Select model", "", "  esc to close"], None),
+                    (&[DIALOG, "  Select model", "", "  ❯ 1. Default"], None),
+                    (
+                        &[&[DIALOG], &MODEL[..], &["", "⏺ Press esc to cancel."]].concat(),
+                        None,
+                    ),
+                    (&[], None),
+                ] {
+                    let rows = screen(&[&over, panel, &editor].concat());
+                    assert_eq!(claude_panel(&rows, 40), None, "{rows:#?}");
+                    assert_eq!(claude_reported_panel(&rows, 40), expected, "{rows:#?}");
+                }
+            }
+        }
+        let idle: Vec<_> = samples::CLAUDE_IDLE.lines().map(str::to_owned).collect();
+        assert_eq!(claude_reported_panel(&idle, 40), None);
+    }
+
+    /// The rows above the screen keep the top of a tall dialog, and of those before it.
+    #[test]
+    fn a_dialog_whose_top_scrolled_off_has_its_title() {
+        let head = [
+            DIALOG,
+            "  Auto mode can't check actions in",
+            "  this session",
+        ];
+        let mut rows = vec!["", DIALOG, "  Select model", ""];
+        rows.extend(head);
+        rows.extend(head);
+        rows.extend(["", "  Its safety check can't run here."].repeat(20));
+        rows.extend([
+            " ↑ 13 more lines",
+            "  enter to stay in auto mode ·",
+            "  esc to cancel",
+        ]);
+        let title = titled("Auto mode can't check actions in this session");
+        assert_eq!(claude_reported_panel(&screen(&rows), 40), title);
+        assert_eq!(claude_panel(&screen(&rows[30..]), 40), None);
+        // The conversation went on after that dialog, so its title belongs to nothing here.
+        rows.extend([
+            "",
+            "⏺ The turn stopped.",
+            "",
+            "  ❯ 1. Go on",
+            "",
+            "  esc to cancel",
+        ]);
+        assert_eq!(claude_reported_panel(&screen(&rows), 40), None);
     }
 
     /// The question of the person stays in the terminal.
@@ -258,10 +470,11 @@ mod tests {
     fn a_side_question_is_known_by_its_command_alone() {
         for (question, keys) in [
             ("  /btw Which input failed?", "  c to copy · esc to close"),
+            ("  /btw The other?  Which one", "  esc to close"),
             ("  (+12 earlier /btw)\n  /btw Which next?", "  esc to close"),
         ] {
-            for above in ["", WAITS] {
-                let mut rows = vec![above, PANEL];
+            for above in [&["", PANEL][..], &[WAITS, PANEL], &["❯ /btw", WAITS, ""]] {
+                let mut rows = above.to_vec();
                 rows.extend(question.lines());
                 rows.extend(["", "    The empty one.", "", keys]);
                 assert_eq!(
@@ -271,9 +484,13 @@ mod tests {
                 );
                 // The keys can be off the screen.
                 rows.truncate(rows.len() - 2);
-                let cut = claude_panel(&screen(&rows), 100);
-                let words = format!("{cut:?}");
-                assert!(!words.contains("Which"), "{words}");
+                for cut in [
+                    claude_panel(&screen(&rows), 100),
+                    claude_reported_panel(&screen(&rows), 100),
+                ] {
+                    let words = format!("{cut:?}");
+                    assert!(!words.contains("Which"), "{words}");
+                }
             }
         }
     }
@@ -330,8 +547,80 @@ mod tests {
         }
     }
 
+    /// A project chooses the name of a server. A word that has no room in one row goes on in the
+    /// next, whatever it begins with there. After a full row it can break a column early.
+    #[test]
+    fn a_title_goes_on_in_the_next_rows() {
+        let long = "New MCP server found in this project: sample-server-with-a-name-that-is-longer-than-one-row-of-this-text";
+        let found = "  New MCP server found in this";
+        for (cols, head, title) in [
+            (
+                80,
+                &[
+                    "  New MCP server found in this project:",
+                    "  sample-server-with-a-name-that-is-longer-than-one-row-of-this-text",
+                ][..],
+                long,
+            ),
+            (
+                40,
+                &[
+                    found,
+                    "  project:",
+                    "  sample-server-with-a-name-that-is-lo",
+                    "  nger-than-one-row-of-this-text",
+                ],
+                long,
+            ),
+            (
+                32,
+                &[
+                    found,
+                    "  project: sample-server-with",
+                    "  -a-name-that-is-longer-than-",
+                    "  one-row-of-this-text",
+                ],
+                long,
+            ),
+            // The rest of a longer one says little.
+            (
+                32,
+                &[
+                    found,
+                    "  project: sample-server-with",
+                    "  -a-name-that-is-longer-than-",
+                    "  one-row-of-this-text-and-lon",
+                    "  ger-than-four",
+                ],
+                "New MCP server found in this project: sample-server-with-a-name-that-is-longer-than-one-row-of-this-text-and-lon",
+            ),
+            // A row with room for the next word ended the title.
+            (
+                32,
+                &["  Remove sample-one", "  server"],
+                "Remove sample-one",
+            ),
+            (32, &[found, "  - sample"], "New MCP server found in this"),
+        ] {
+            let rows = [&[DIALOG], head, &["", "  enter to confirm · esc to reject"]].concat();
+            assert_eq!(
+                claude_panel(&screen(&rows), cols),
+                titled(title),
+                "{rows:#?}"
+            );
+        }
+    }
+
     #[test]
     fn work_waits_only_where_claude_code_says_so() {
+        let help = ["  Help  General   Commands", "", "  esc to cancel"];
+        let told = |waits| {
+            if waits {
+                opened("Help")
+            } else {
+                titled("Help")
+            }
+        };
         for (above, waits) in [
             (WAITS, true),
             (
@@ -356,35 +645,52 @@ mod tests {
             ("3", false),
             ("", false),
         ] {
-            let rows = screen(&[
-                above,
-                PANEL,
-                "  Help  General   Commands",
-                "",
-                "  ←/→ to switch · esc to close",
-            ]);
-            let expected = if waits {
-                opened("Help")
-            } else {
-                titled("Help")
-            };
-            assert_eq!(claude_panel(&rows, 100), expected, "{above:?}");
+            let rows = screen(&[&[above, PANEL], &help[..]].concat());
+            assert_eq!(claude_panel(&rows, 100), told(waits), "{above:?}");
+        }
+        // Each renderer has its own place for the line.
+        for (rule, gap, waits) in [
+            (PANEL, 0, true),
+            (PANEL, 1, false),
+            (DIALOG, 0, false),
+            (DIALOG, 1, true),
+            (DIALOG, 2, false),
+        ] {
+            let gap = [""].repeat(gap);
+            let rows = screen(&[&[WAITS][..], &gap, &[rule], &help].concat());
+            assert_eq!(claude_panel(&rows, 100), told(waits), "{rows:#?}");
+        }
+        // Claude Code says about what the person opened that Esc closes it.
+        for (keys, closes) in [
+            ("  ←/→ to switch · esc to close", true),
+            ("  esc to close", true),
+            ("  Press esc to close", false),
+            ("  esc to close · enter to save", false),
+            ("  esc to go back", false),
+        ] {
+            for rule in [PANEL, DIALOG] {
+                let rows = screen(&[rule, help[0], "", keys]);
+                assert_eq!(claude_panel(&rows, 100), told(closes), "{keys:?}");
+            }
         }
     }
 
     #[test]
     fn a_screen_without_a_title_has_no_name() {
-        let idle: Vec<_> = samples::CLAUDE_IDLE.lines().skip(1).collect();
-        let settings = [
-            WAITS,
-            PANEL,
-            "  Settings  Status   Config",
-            "",
-            "  ←/→ to switch · esc to close",
-        ];
         for rows in [
-            // A conversation quotes a panel. The editor has the keyboard.
-            &[&settings[..], &idle].concat()[..],
+            // The conversation went on, and this menu has no title.
+            &[
+                &[DIALOG],
+                &MODEL[..],
+                &["⏺ Done.", "", "  ❯ 1. Yes", "", "  esc to cancel"],
+            ]
+            .concat()[..],
+            &[
+                &[PANEL],
+                &MODEL[..],
+                &["⏺ Done.", "", "  ❯ 1. Yes", "", "  esc to cancel"],
+            ]
+            .concat(),
             // The transcript, and an editor for something else than a message.
             &[DIALOG, "  Showing detailed transcript · ctrl+o to toggle"],
             &[DIALOG, "! ", DIALOG, "  ! for shell mode"],
@@ -424,6 +730,7 @@ mod tests {
             &[],
         ] {
             assert_eq!(claude_panel(&screen(rows), 40), None, "{rows:#?}");
+            assert_eq!(claude_reported_panel(&screen(rows), 40), None, "{rows:#?}");
         }
     }
 }

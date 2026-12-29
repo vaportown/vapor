@@ -90,10 +90,12 @@ impl LivePty {
         now: Instant,
     ) -> Option<Doubt> {
         let reported = self.reported.as_ref();
-        // The client says no more about it than that it is open.
-        let titled = view.panel.is_some() && reported.is_some_and(ReportedStatuses::unnamed_dialog);
+        // The client says why it waits. Any other title can be all that the picture kept of a
+        // question.
+        let opened = matches!(view.panel, Some(ClaudePanel::Opened(_)))
+            && reported.is_some_and(ReportedStatuses::unnamed_dialog);
         let asks = view.shows_question()
-            || titled
+            || opened
             || is_limit_state(view.classification).is_some()
             || self.stop_screen.get().is_some();
         let works = at_work(view.classification);

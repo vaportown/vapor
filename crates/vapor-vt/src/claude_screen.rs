@@ -110,7 +110,7 @@ pub(crate) struct FolderReading {
 /// `columns` wide. The client pads its text by a column on each side and wraps a paragraph
 /// only where its next word does not fit, so a row with room left for that word ended its
 /// paragraph.
-fn wraps_onto(row: &str, next: &str, columns: usize) -> bool {
+pub(crate) fn wraps_onto(row: &str, next: &str, columns: usize) -> bool {
     let word = next.split(' ').next().unwrap_or_default();
     text_width(row.trim()) + 1 + text_width(word) > columns.saturating_sub(2 * indent(row))
 }

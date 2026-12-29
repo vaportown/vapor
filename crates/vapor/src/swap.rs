@@ -1892,6 +1892,22 @@ impl LivePty {
         })
     }
 
+    /// What has the keyboard instead of Claude Code's editor. `lines` are the visible rows, and
+    /// `menu` is whether they end in one.
+    fn claude_panel(&self, lines: &[String], menu: bool) -> Option<ClaudePanel> {
+        let cols = self.screen.cols();
+        let panel = vapor_vt::claude_panel(lines, cols);
+        let reported = self.reported.as_ref();
+        let waits = menu || reported.is_some_and(ReportedStatuses::unnamed_dialog);
+        // The alternate screen has no rows above it, and Claude Code fits its panels to it.
+        if !waits || self.screen.alternate() || matches!(panel, Some(ClaudePanel::Opened(_))) {
+            return panel;
+        }
+        let rows = self.screen.tail_text(SCREEN_SCROLLBACK + lines.len());
+        let rows: Vec<_> = rows.lines().map(str::to_owned).collect();
+        vapor_vt::claude_reported_panel(&rows, cols).or(panel)
+    }
+
     fn pending_question(&self, view: &ScreenView, answering: bool) -> Option<ScreenQuestion> {
         // A live answer panel takes priority over a delivery warning.
         // Keep the saved handoff available after the question clears.
@@ -1911,8 +1927,8 @@ impl LivePty {
             ))
         } else {
             let reported = self.reported.as_ref();
-            let unnamed = reported.is_some_and(ReportedStatuses::unnamed_dialog);
             // A report that names the wait says more. Claude Code's "dialog open" doesn't.
+            let unnamed = reported.is_some_and(ReportedStatuses::waits_at_unnamed_dialog);
             let menu =
                 view.menu && reported.is_none_or(ReportedStatuses::allows_limit_dialog_beside_work);
             match &view.panel {
@@ -10782,10 +10798,11 @@ impl ScreenView {
             || view.person_question()
             || is_limit_state(classification).is_some()
             || at_work(classification);
+        let menu = !known && vapor_vt::menu_waits(provider, &lines, cols);
         Self {
-            menu: !known && vapor_vt::menu_waits(provider, &lines, cols),
+            menu,
             panel: (!known && pty.provider == ProviderKind::Claude)
-                .then(|| vapor_vt::claude_panel(&lines, cols))
+                .then(|| pty.claude_panel(&lines, menu))
                 .flatten(),
             ..view
         }

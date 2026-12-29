@@ -187,6 +187,11 @@ pub(crate) fn is_blank(line: &str) -> bool {
     line.trim().is_empty()
 }
 
+/// Whether a row has something in its first column.
+pub(crate) fn at_left_edge(line: &str) -> bool {
+    line.starts_with(|ch: char| !ch.is_whitespace())
+}
+
 /// Normalizes purely typographic character variants that CLIs drift between across releases:
 /// ASCII case, no-break space (`\u{a0}` -> `' '`), curly apostrophes (`’`, `‘`, `ʼ` -> `'`),
 /// and curly double quotes (`“`, `”` -> `"`). Codex draws the Control key as `⌃` on a Mac and as

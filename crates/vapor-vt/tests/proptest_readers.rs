@@ -8,9 +8,9 @@ use vapor_vt::{
     AntigravityState, ClaudeCodeState, ClaudePanel, CodexState, LimitedModel, ProviderKind,
     ScreenClassification, VtScreen, classify, classify_antigravity_lines,
     classify_claude_code_lines, classify_codex_lines, claude_limited_model_lines, claude_panel,
-    claude_side_question_open, has_empty_working_composer, menu_waits, read_account_copy_question,
-    read_account_copy_question_lines, read_approval_request, read_approval_request_lines,
-    read_folder_question, read_folder_question_lines,
+    claude_reported_panel, claude_side_question_open, has_empty_working_composer, menu_waits,
+    read_account_copy_question, read_account_copy_question_lines, read_approval_request,
+    read_approval_request_lines, read_folder_question, read_folder_question_lines,
 };
 
 const RULE: &str = "────────────────────────────────────────────────────────────────────────";
@@ -61,6 +61,7 @@ const FRAGMENTS: &[&str] = &[
     "   2. Switch to usage credits (pay-as-you-go)",
     " Enter to confirm · Esc to cancel",
     "▔▔▔▔▔▔▔▔▔▔▔▔",
+    "❯ /btw Which input failed?",
     "  /btw Which input failed?",
     "  c to copy · f to fork · esc to close",
     "  esc to close",
@@ -536,10 +537,13 @@ proptest! {
             prop_assert!(!menu_waits(ProviderKind::ClaudeCode, &lines, cols));
             prop_assert_eq!(&panel, &Some(ClaudePanel::Opened("/btw".into())));
         }
-        if let Some(ClaudePanel::Opened(title) | ClaudePanel::Titled(title)) = panel {
-            // What stays of a command is one word.
-            prop_assert!(!title.starts_with('/') || !title.contains(' '), "{:?}", title);
-            prop_assert!(title.starts_with(|ch: char| ch == '/' || ch.is_alphanumeric()));
+        let reported = claude_reported_panel(&lines, cols);
+        for panel in [panel, reported] {
+            if let Some(ClaudePanel::Opened(title) | ClaudePanel::Titled(title)) = panel {
+                // What stays of a command is one word.
+                prop_assert!(!title.starts_with('/') || !title.contains(' '), "{:?}", title);
+                prop_assert!(title.starts_with(|ch: char| ch == '/' || ch.is_alphanumeric()));
+            }
         }
         for provider in PROVIDERS {
             let _ = read(provider, &lines);
@@ -577,6 +581,7 @@ proptest! {
             let _ = menu_waits(provider, &screen.visible_lines(), cols);
             let _ = claude_side_question_open(&screen.visible_lines());
             let _ = claude_panel(&screen.visible_lines(), cols);
+            let _ = claude_reported_panel(&screen.visible_lines(), cols);
             if let Some(request) = read_approval_request(provider, &screen) {
                 prop_assert!(request.selected < request.choice_count);
             }

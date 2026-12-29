@@ -1349,7 +1349,8 @@ fn above_prompt(grid: &[Vec<char>]) -> &[Vec<char>] {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ScreenQuestion {
     Answer,
-    /// Claude Code waits at something that has no reader of its own.
+    /// Claude Code waits at something that has no reader of its own. Home calls such a wait a
+    /// prompt of the session, and a permission would promise choices.
     Titled(String),
     Permission(Cow<'static, str>),
 }
