@@ -15,6 +15,7 @@ pub mod folder_question;
 mod imports_question;
 mod menu_end;
 pub mod osc7501;
+mod panel;
 pub mod question;
 mod resume_question;
 mod rows;
@@ -61,6 +62,7 @@ pub use osc7501::{
     BlockedKind, CAPABILITY_REPLY, ProgramStatus, StatusFrame, StatusReport, VAPOR_APP_NAME,
     encode_osc_7501, encode_status_report, parse_osc_7501_payload, sanitize_osc_message,
 };
+pub use panel::{ClaudePanel, claude_panel, claude_reported_panel};
 pub use resume_question::{ResumeQuestion, read_resume_question};
 pub use screen::{UnreadControl, VtScreen};
 pub use side_question::claude_side_question_open;

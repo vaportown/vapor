@@ -24,7 +24,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use vapor_proto::home::{
     Answer, Given, Home, HomeReply, HomeRequest, Login, Moment, MomentKind, Need, NeedKind, Recent,
-    Refusal, Reply, Secs, Session, SessionState,
+    Refusal, Reply, Secs, Session, SessionSection, SessionState,
 };
 
 /// The daemon's name for an answer in the person's own words.
@@ -579,6 +579,17 @@ fn login<'a>(need: &Need, home: &'a Home) -> Option<&'a Login> {
 
 /// Who asks, for the right end of a row. What Vapor itself asks about a login has no client.
 fn who(need: &Need, home: &Home, cx: &Cx) -> [Token; 2] {
+    // [missions.chat] Keep the age of the report when its chat had a later turn.
+    if need.kind == NeedKind::MissionResult
+        && !need.failed
+        && let Some(id) = need.mission.as_deref()
+        && let Some(mission) = home.missions.iter().find(|m| m.id == id)
+        && let Some(chat) = mission.chat.as_deref().and_then(|id| home.session(id))
+        && chat.updated > need.since
+        && chat.section() == SessionSection::Idle
+    {
+        return [Token::new(Tone::Dim, "Chat idle").or(1, ""), Token::none()];
+    }
     let account = |client| tiles::account(client, login(need, home), cx);
     let nobody = || [Token::none(), Token::none()];
     need.client.map_or_else(nobody, account)
@@ -1695,9 +1706,12 @@ impl Part for Queue {
             }
             None if self.writing && self.voice.hears() => {
                 let key = dim("F2 voice").or(1, "F2").tap(speak);
-                vec![key, dim(enter)]
+                [key]
+                    .into_iter()
+                    .chain(enter.split(" · ").map(dim))
+                    .collect()
             }
-            None => vec![dim(enter)],
+            None => enter.split(" · ").map(dim).collect(),
         };
         Foot { left, right }
     }
@@ -2071,12 +2085,16 @@ impl Part for Queue {
         if self.voice.is_open() {
             return true;
         }
+        let drawn = Cx {
+            rows: WRITTEN,
+            ..under(cx)
+        };
         if let Some(field) = self.waiting_field(home) {
-            field.move_to_end();
+            field.tap_beside(&drawn);
             return true;
         }
         if let Some(field) = self.finished_field() {
-            field.move_to_end();
+            field.tap_beside(&drawn);
             return true;
         }
         let Some(index) = self.input_index(home, cx) else {
@@ -2090,8 +2108,16 @@ impl Part for Queue {
         }
         self.on = Some(Choice::Write);
         self.writing = true;
-        self.written.entry(version(need)).or_default().move_to_end();
+        let field = self.written.entry(version(need)).or_default();
+        field.tap_beside(&drawn);
         true
+    }
+
+    fn field(&mut self) -> Option<&mut Field> {
+        if self.writing {
+            return Some(self.written.entry(self.at.clone()?).or_default());
+        }
+        self.finished_field()
     }
 
     fn paste(&mut self, text: &str, home: &Home, cx: &Cx) -> Did {

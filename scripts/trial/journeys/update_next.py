@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 
 """The update from an earlier 0.8 to the programs under test, and the way back. Skipped while these are that release themselves."""
-import json, time
+import json, sqlite3, time
 from collections import Counter
 
 from home import comes, processes, until
@@ -165,7 +165,7 @@ def mission(home):
     screen.type("Keep the suite green")
     screen.key("tab")
     screen.tap("Mission")
-    screen.key("enter")
+    screen.key("tab", "enter")
     screen.sees("1 active", "Keep the suite green")
     worker = home.client("Fix the screen test", 200)["pid"]
     for way in (me.update, me.go_back, me.update):
@@ -179,4 +179,78 @@ def mission(home):
     screen.sees("The screen test is fixed.", within=120)
     briefs = [call for call in home.calls("prompt") if "Fix the screen test" in call["prompt"]]
     home.check(len(briefs) == 1, f"its worker was started {len(briefs)} times")
+    me.all_well()
+
+
+def counted(me):
+    """What Vapor knows about each client's login once this daemon has read it: tenths of a percent an hour, now and usually, the points of its
+    curve, and the hour in which the client is empty. Before that reading a daemon that saved no start counts everything."""
+    asked = int(time.time())
+    me.home.act(do="login", id="claude:ana-example", act="read_again")  # It waits for a pass over every login.
+    usage = until(lambda: (now := me.feed()["usage"]) and all(login.get("read", 0) >= asked for login in now["logins"]) and now, "a login isn't read again")
+    empty = {client["client"]: client["outlook"].get("at") for client in usage["clients"] if client["outlook"]["is"] == "depleted"}
+    return {login["client"]: (login.get("speed"), login.get("usual_speed"), len((login.get("week") or {}).get("past", [])),
+                              empty.get(login["client"]) and round(empty[login["client"]] / 3600)) for login in usage["logins"]}
+
+
+@journey("usage.login", "usage.line", "usage.forecast", limit=290)
+def usage(home):
+    """The rates, the forecasts, and the curves of the logins are there after the update, and again after the way back and a second update.
+    The earlier version counts the readings of Codex only from its own start on, as 0.8.19 did after its update, and shows no rate and no curve
+    for that login. After the way back it does so for every login."""
+    home.approvals("off")
+    home.window = (80, 50)
+    resets, used, week = 100, 60, 7 * 86400
+    me = Person(home, clients=("claude", "codex"), since="0.8.20", five=20, week=used, week_resets=resets)
+    names = until(lambda: (feed := me.feed()["usage"]["logins"]) and len(feed) == 2 and all(login.get("read") for login in feed) and [login["id"] for login in feed],
+                  "Vapor doesn't read both logins", 100)
+    home.vapor("daemon", "stop")
+    now = int(time.time())
+    begins = now + resets * 3600 - week
+    with sqlite3.connect(home.root / ".local/share/vapor/vapor.db") as db:
+        db.execute("delete from usage_readings")
+        # The used part rises between two readings, a quarter of an hour from the edge of the three hours that the rate counts.
+        times = range(begins + 960, now - 300, 1800)
+        for name in names:
+            db.executemany("insert into usage_readings values (?,?,?,?,?,?,?,?)",
+                           [(name, at, min(at + 1740, now - 200), round(100 * used * (n + 1) / len(times)), begins + week, week, None, None) for n, at in enumerate(times)])
+    db.close()
+    file = home.root / ".config/vapor/pool.json"
+    pool = json.loads(file.read_text())
+    series = json.loads(pool["metadata"]["usage_series"])
+    home.say("0.8.20 counts from:", {name: round((now - one["since"]) / 60) for name, one in series.items()}, "minutes ago")
+    for name, one in series.items():
+        if name.startswith("claude:"):
+            one["since"] = begins
+    pool["metadata"]["usage_series"] = json.dumps(series)
+    file.write_text(json.dumps(pool))
+    home.vapor("daemon", "start")
+    me.runs(me.old)
+    before = counted(me)
+    home.say("in 0.8.20:", before)
+    whole = before["claude"]
+    home.check(all(whole) and whole[2] > 60, f"0.8.20 knows too little about Claude: {whole}")
+    home.check(before["codex"][:3] == (None, None, 0), f"0.8.20 has something for Codex: {before['codex']}")
+    screen = me.open()
+    screen.picture("before")
+    screen.end()
+    for time_ in ("first", "second"):
+        screen = me.update()
+        after = counted(me)
+        home.say(f"after the {time_} update:", after)
+        for client, seen in after.items():  # The two logins have the same readings.
+            home.check(all(seen) and seen[:3] == whole[:3] and abs(seen[3] - whole[3]) <= 1, f"after the {time_} update {client} has {seen} and not {whole}")
+        until(lambda: screen.text().count("empty ~") == 2, lambda: f"the heading doesn't say when each client is empty: {screen.text()[-300:]}")
+        screen.picture(f"closed-{time_}")
+        screen.tap("USAGE")
+        until(lambda: sum("empty ~" in row and "%/h" in row for row in screen.rows()) == 2,
+              lambda: f"a login's row doesn't have its rate or doesn't say when it is empty: {screen.text()[-600:]}")
+        screen.picture(f"opened-{time_}")
+        screen.key("esc")
+        screen.end()
+        if time_ == "first":
+            me.go_back()
+            back = counted(me)
+            home.say("back in 0.8.20:", back)
+            home.check(len(back) == 2 and all(one[:3] == (None, None, 0) for one in back.values()), f"0.8.20 still counts earlier readings, so the second update proves nothing: {back}")
     me.all_well()

@@ -10,7 +10,7 @@ use crate::layout::{Spot, What};
 use crate::motion;
 use crate::paint::{Canvas, Painter};
 use crate::sample;
-use crate::theme::{Colors, Rgb, Theme};
+use crate::theme::{Colors, Look, Rgb, Theme};
 use crate::view::Tap;
 use crate::voice::{State, Voice};
 use proptest::prelude::*;
@@ -143,6 +143,10 @@ fn here() -> impl Strategy<Value = Here> {
 enum Act {
     Key(Key),
     Tap(u16, u16),
+    /// The button goes down here, the pointer comes here with it, and it goes up here.
+    Press(u16, u16),
+    Drag(u16, u16),
+    Release(u16, u16),
     Point(u16, u16),
     Wheel(i16, u16, u16),
     Paste(usize),
@@ -170,11 +174,12 @@ fn act() -> impl Strategy<Value = Act> {
         2 => Just(Code::Tab),
         2 => proptest::sample::select(vec![
             Code::Backspace, Code::Delete, Code::Home, Code::End, Code::PageUp, Code::PageDown,
+            Code::All, Code::Copy, Code::Cut, Code::Undo, Code::Erase,
         ]),
         3 => proptest::sample::select(vec!['a', ' ', '/', '@', '鍵', '1', '?']).prop_map(Code::Char),
     ];
     let ctrl = proptest::sample::select(vec![
-        'a', 'c', 'e', 'f', 'g', 'k', 'l', 'n', 'p', 'u', 'w', 'y',
+        'a', 'c', 'e', 'f', 'g', 'k', 'l', 'n', 'p', 'u', 'w', 'x', 'y',
     ]);
     let key = prop_oneof![
         8 => (code, any::<bool>(), 0_u8..8).prop_map(|(code, shift, alt)| Key {
@@ -187,6 +192,10 @@ fn act() -> impl Strategy<Value = Act> {
     prop_oneof![
         12 => key.prop_map(Act::Key),
         4 => cell().prop_map(|(col, row)| Act::Tap(col, row)),
+        // Most fields are near the top.
+        2 => prop_oneof![cell(), (0_u16..90, 0_u16..9)].prop_map(|(col, row)| Act::Press(col, row)),
+        3 => prop_oneof![cell(), (0_u16..90, 0_u16..9)].prop_map(|(col, row)| Act::Drag(col, row)),
+        1 => cell().prop_map(|(col, row)| Act::Release(col, row)),
         2 => cell().prop_map(|(col, row)| Act::Point(col, row)),
         1 => (-9_i16..10, cell()).prop_map(|(by, (col, row))| Act::Wheel(by, col, row)),
         1 => (0..WORDS.len()).prop_map(Act::Paste),
@@ -382,6 +391,109 @@ fn a_terminal_shows_the_frame_when_a_day_without_sessions_follows() {
         Act::Wait(0),
     ];
     walk(1, Just((here, day([1, 1, 0, 0]), acts, false)));
+}
+
+// [screen.rows] [screen.widths] [sessions.live]
+#[test]
+fn a_landing_shows_a_gray_light_behind_its_second_row_and_nowhere_else() {
+    use vapor_proto::home::{Live, Now, TurnEnd};
+    let theme = Theme {
+        motion: true,
+        colors: Some(Colors {
+            ink: Rgb([237; 3]),
+            paper: Rgb([10; 3]),
+        }),
+        ..Theme::default()
+    };
+    let widths = [40, 60, 80, 100, 160, 240].into_iter();
+    for (cols, chosen) in widths.flat_map(|cols| [(cols, false), (cols, true)]) {
+        let mut home = sample::busy();
+        home.sessions.truncate(6);
+        home.needs.clear();
+        home.missions.clear();
+        // The first one answers, the second one is done, and the others land.
+        home.live = vec![Now {
+            id: home.sessions[0].id.clone(),
+            live: vec![Live::Output {
+                at: sample::NOW,
+                count: 220,
+            }],
+        }];
+        for (i, session) in home.sessions.iter_mut().enumerate() {
+            session.title = format!("Task {i}");
+            session.state = match i {
+                0 => SessionState::Working,
+                _ => SessionState::Done,
+            };
+            session.turn_end = (i > 1).then_some(TurnEnd::Landing);
+            session.summary = "demo/site#8 checks passed".into();
+        }
+        let landing = home.sessions[2].id.clone();
+        let mut screen = opened(home, true, cols, 40);
+        if chosen {
+            screen.move_to(Which::Sessions);
+            screen.stale = true;
+            for i in 0.. {
+                let mut rows = screen.frame().rows.iter();
+                if rows.any(|row| row.marked && row.key == landing) {
+                    break;
+                }
+                assert!(i < 12, "{cols} columns");
+                screen.input(Input::Key(Key::plain(Code::Down)), 1_000 + i * 500);
+            }
+        }
+        let mut canvas = Canvas::new(screen.frame(), 40, &theme);
+        let cells = |canvas: &Canvas| -> Vec<_> {
+            let runs = canvas.grid.runs().into_iter();
+            runs.flat_map(|run| {
+                let mut letters: Vec<_> = run.text.chars().collect();
+                // Vapor's own sign takes two characters for one cell.
+                if letters.len() != usize::from(run.width) {
+                    letters = vec!['\u{fffd}'; run.width.into()];
+                }
+                // The sign of what works turns.
+                let turns = |c: &char| ('\u{2800}'..='\u{28ff}').contains(c);
+                letters
+                    .iter_mut()
+                    .filter(|c| turns(c))
+                    .for_each(|c| *c = '●');
+                let places = (run.x..).map(move |x| (run.y, x));
+                places.zip(letters).map(move |(at, c)| (at, c, run.look))
+            })
+            .collect()
+        };
+        let first = cells(&canvas);
+        let mut lit = std::collections::BTreeMap::new();
+        for step in 0..64 {
+            canvas.turn(step);
+            for (now, before) in cells(&canvas).into_iter().zip(&first) {
+                let ((at, c, look), (_, same, still)) = (now, *before);
+                let paper = still.paper;
+                assert_eq!((c, Look { paper, ..look }), (same, still));
+                if look.paper != paper {
+                    lit.insert(at, c);
+                }
+            }
+        }
+        // Sessions can stand next to each other.
+        let mut words = Vec::<String>::new();
+        let mut next = None;
+        for ((y, x), c) in lit {
+            if next != Some((y, x)) {
+                words.push(String::new());
+            }
+            words.last_mut().unwrap().push(c);
+            next = Some((y, x + 1));
+        }
+        // Updates can show the same sessions again.
+        let places = canvas.grid.text().matches("Landing · demo/").count();
+        assert!(places >= 4, "{cols} columns: {places}");
+        // The highlight stands out already.
+        let lit = places - usize::from(chosen);
+        assert_eq!(words.len(), lit, "{cols} columns: {words:?}");
+        let landing = |words: &String| words.starts_with("Landing · demo/");
+        assert!(words.iter().all(landing), "{cols} columns: {words:?}");
+    }
 }
 
 // [sessions.live] [screen.fast] [screen.widths] [screen.guard]
@@ -708,6 +820,9 @@ fn walk(cases: u32, ways: impl Strategy<Value = Way>) {
             match act {
                 Act::Key(key) => screen.input(Input::Key(key), ms),
                 Act::Tap(col, row) => screen.input(Input::Tap { col, row }, ms),
+                Act::Press(col, row) => screen.input(Input::Press { col, row }, ms),
+                Act::Drag(col, row) => screen.input(Input::Drag { col, row }, ms),
+                Act::Release(col, row) => screen.input(Input::Release { col, row }, ms),
                 Act::Point(col, row) => screen.input(Input::Point { col, row }, ms),
                 Act::Wheel(by, col, row) => screen.input(Input::Wheel { by, col, row }, ms),
                 Act::Paste(which) => screen.input(Input::Paste(WORDS[which].into()), ms),
@@ -731,7 +846,7 @@ fn walk(cases: u32, ways: impl Strategy<Value = Way>) {
                         screen.daemon(FromDaemon::Reply(number, answer(number)), ms);
                     }
                     Effect::Edit(part, text) => screen.edited(part, Ok(text + WORDS[3])),
-                    Effect::Bug | Effect::Reopen | Effect::Started | Effect::Flash(..) | Effect::End(_) => {}
+                    Effect::Bug | Effect::Reopen | Effect::Started | Effect::Flash(..) | Effect::Copy(_) | Effect::End(_) => {}
                 }
             }
             let (cols, rows) = (screen.cols, screen.rows);
@@ -749,6 +864,13 @@ fn walk(cases: u32, ways: impl Strategy<Value = Way>) {
             let frame = screen.frame();
             prop_assert_eq!(&kept, frame);
             let shown = Canvas::new(frame, rows, &theme).grid.text();
+            // Only the field that somebody types in shows a selection, and all of it at once.
+            let typed = frame.rows.iter().find(|row| row.cursor.is_some());
+            for row in frame.rows.iter().filter(|row| row.selected.is_some()) {
+                prop_assert_eq!(typed.map(Row::item), Some(row.item()), "{:?}", so_far);
+                prop_assert!(typed.is_some_and(|typed| typed.selected.is_some()), "{:?}", so_far);
+                prop_assert!(row.selected.iter().all(|part| part.end <= row.margins.end()));
+            }
             if cols >= 20 && rows >= 8 && !freely {
                 let main = frame.main().map(|i| frame.rows[i].which);
                 prop_assert_eq!(main, Some(focus),
@@ -961,8 +1083,10 @@ fn a_fresh_screen_can_start_without_adding_a_login_and_follows_a_moved_choice() 
                 .iter()
                 .all(|e| !matches!(e, Effect::Ask(_, HomeRequest::Start { .. })))
         );
+        let chosen = press(&mut screen, Code::Enter, 3_100);
+        assert!(chosen.iter().all(|e| !matches!(e, Effect::Ask(..))));
         assert_eq!(draft(&screen), "Check the build");
-        let effects = press(&mut screen, Code::Enter, 3_100);
+        let effects = press(&mut screen, Code::Enter, 3_600);
         assert!(
             effects.iter().any(
                 |e| matches!(e, Effect::Ask(_, HomeRequest::Start{choice,..})
@@ -2113,6 +2237,7 @@ fn wake_shortcuts_wait_for_the_service_and_match_the_pictures() {
     screen.frame();
     assert_eq!(change(&mut screen, 2_300, true), None);
     screen.daemon(FromDaemon::Reply(n, HomeReply::Done), 2_400);
+    assert!(text(&mut screen).contains("Awake until you turn it off."));
     let theme = Theme {
         colors: Some(Colors {
             ink: Rgb([20; 3]),
@@ -3110,7 +3235,7 @@ fn the_models_to_choose_from_start_at_the_first_one() {
     );
 }
 
-// [screen.way-back] [sessions.reopen]
+// [sessions.count] [sessions.reopen]
 #[test]
 fn the_last_closed_session_returns_to_the_prompt_without_sending() {
     for cols in [60, 240] {
@@ -3437,6 +3562,7 @@ fn session_detail_opens_here_and_keeps_the_new_session_draft() {
 
 mod columns;
 mod replies;
+mod selection;
 mod updates;
 
 // [sessions.open] When the last tile disappears, focus stays on the reader
@@ -4358,9 +4484,7 @@ fn a_short_picker_keeps_the_destination_the_cost_warning_and_the_way_back_in_vie
             let chosen = text(&mut screen);
             let client = if cols == 40 { "Cdx" } else { "Codex" };
             assert!(chosen.lines().next().unwrap().contains(client), "{chosen}");
-            for words in [
-                "payments", "Payments", "Pinned", "start", "keep", "Esc undo",
-            ] {
+            for words in ["payments", "Payments", "Pinned", "choose", "Esc undo"] {
                 assert!(chosen.contains(words), "{cols} missing {words}\n{chosen}");
             }
             press(&mut screen, Code::Esc, 4_000);
@@ -4479,9 +4603,7 @@ fn remembering_a_connection_stays_in_view_when_the_list_scrolls_and_waits_for_a_
             press(&mut screen, Code::Down, 1_500 + 500 * n);
         }
         let shown = text(&mut screen);
-        for words in [
-            "search", "Research", "Ctrl+S", "default", "start", "keep", "Esc",
-        ] {
+        for words in ["search", "Research", "Ctrl+S", "default", "choose", "Esc"] {
             assert!(shown.contains(words), "{cols} missing {words}\n{shown}");
         }
         home.choices.connections.reverse();
@@ -4930,7 +5052,7 @@ fn new_sessions_changes_one_client_and_cancel_keeps_the_prompt() {
 #[test]
 fn a_clipped_confirmation_waits_until_the_model_and_payer_are_visible() {
     let mut home = sample::connections();
-    home.choices.connections[0].model = "large-model-name-".repeat(7);
+    home.choices.connections[0].model = "large-model-name-".repeat(9);
     home.choices.connections[0].payer = "Accounting operations and infrastructure budget".into();
     let mut screen = opened(home, false, 40, 12);
     screen.input(Input::Paste("keep this draft".into()), 1_000);

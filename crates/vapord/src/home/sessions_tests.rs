@@ -1406,7 +1406,7 @@ fn closed_sessions_are_found_by_title_and_chapter() {
     assert_eq!(all("resum"), ["uploads"]);
 }
 
-// [screen.way-back]
+// [sessions.count]
 #[test]
 fn the_snapshot_counts_a_week_of_closed_sessions_without_their_contents() {
     let state = daemon();

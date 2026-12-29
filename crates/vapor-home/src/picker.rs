@@ -1507,6 +1507,10 @@ impl Folders {
         }
     }
 
+    pub(crate) fn field(&mut self) -> &mut Field {
+        &mut self.field
+    }
+
     fn path(typed: &str, me: Option<&str>) -> Option<String> {
         match (typed.strip_prefix('~'), me) {
             (Some(rest), Some(me)) if rest.is_empty() || rest.starts_with('/') => {
@@ -1529,7 +1533,10 @@ impl Folders {
         if self.field.at() != typed.len() || self.pending.is_some() {
             return true;
         }
-        if typed == "~" {
+        let home = typed == "~";
+        // What is selected stays, and the rest goes behind it.
+        self.field.let_go();
+        if home {
             self.field.insert("/");
         } else if let Some(reader) = reader {
             self.pending = Some(reader.lookup(path));
@@ -1539,6 +1546,7 @@ impl Folders {
 
     pub(crate) fn completed(&mut self) {
         if let Some(rest) = self.pending.as_ref().and_then(|p| p.get()) {
+            self.field.move_to_end();
             self.field.insert(rest);
             self.pending = None;
         }
@@ -1583,37 +1591,20 @@ impl Folders {
     }
 
     pub(crate) fn tap(&mut self, tap: &Tap, cell: u16, cx: &Cx) -> bool {
-        let Some(place) = tap.0.strip_prefix("folder ") else {
-            return false;
-        };
-        self.pending = None;
-        self.field
-            .tap(&Tap(place.into()), cell, &Cx { rows: 1, ..*cx })
+        let ours = self.field.tap_in("folder", tap, cell, cx);
+        if ours {
+            self.pending = None;
+        }
+        ours
     }
 
-    pub(crate) fn focus_input(&mut self) {
+    pub(crate) fn focus_input(&mut self, cx: &Cx) {
         self.pending = None;
-        self.field.move_to_end();
+        self.field.tap_beside(&Cx { rows: 1, ..*cx });
     }
 
     pub(crate) fn field_lines(&self, cx: &Cx) -> Vec<Line> {
-        let one = Cx { rows: 1, ..*cx };
-        let mut lines = self.field.lines("folder", "Find or type a folder", &one);
-        for line in &mut lines {
-            // Namespace taps so the prompt's own field doesn't claim them.
-            let pieces = line.left.iter_mut().filter_map(|piece| match piece {
-                Piece::Text { tap, .. } => tap.as_mut(),
-                Piece::Bar { .. }
-                | Piece::Curve(_)
-                | Piece::Mark(_)
-                | Piece::Switch { .. }
-                | Piece::Keycap(_) => None,
-            });
-            for tap in line.tap.iter_mut().chain(pieces) {
-                tap.0 = format!("folder {}", tap.0);
-            }
-        }
-        lines
+        self.field.lines_in("folder", "Find or type a folder", cx)
     }
 
     pub(crate) fn lines(&self, home: &Home, cx: &Cx, me: Option<&str>) -> Vec<Line> {
@@ -2002,7 +1993,7 @@ pub(crate) mod tests {
                         ..Pick::default()
                     };
                     let list = Chooser::open(&pick, &home);
-                    let mut lines = list.lines(&pick, &home, &cx, false);
+                    let mut lines = list.lines(&pick, &home, &cx);
                     let keys = ends::of_prompt(&cx, true);
                     lines.push(ends::place(&pick, &home, &cx, &keys, None));
                     // The loop may cut what the list says about a mission.

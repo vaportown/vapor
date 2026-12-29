@@ -274,6 +274,7 @@ fn an_interrupted_reading_keeps_the_login_and_count() {
 #[test]
 fn an_empty_login_promotes_its_reset_time() {
     let ahead = |points: [u16; 3]| Curve {
+        refills: Vec::new(),
         read: NOW,
         step: HOUR,
         past: vec![430],
@@ -500,6 +501,101 @@ fn an_open_login_lists_its_sessions_only_where_no_other_part_does() {
     }
     let alone = Cx { room: None, ..low };
     assert!(count(&part, &alone) > 0);
+}
+
+// [usage.line] [usage.forecast] One five-hour window opens on Wednesday.
+// The combined balance doesn't rise until the following Monday.
+#[test]
+fn a_login_can_return_days_before_the_chart_rises() {
+    use vapor_core::usage_outlook::{Meter, forecast};
+    use vapor_proto::{QuotaWindow, UsageReading};
+
+    let now = NOW - 2 * DAY - 5 * HOUR - 20 * 60; // Tuesday at 10am.
+    let window = |used, at, span| QuotaWindow {
+        used: BasisPoints(used),
+        resets_at_secs: Some(at),
+        window_secs: span,
+    };
+    let login = |id: &str, client, size, (before, used), reset, five: bool| {
+        let reading = |at, used| UsageReading {
+            from_secs: at,
+            to_secs: at,
+            weekly: window(used, reset, WEEK),
+            five_hour: five.then(|| window(0, now + HOUR, 5 * HOUR)),
+        };
+        Meter {
+            id: id.into(),
+            client,
+            size,
+            usable: true,
+            readings: vec![reading(now - 3 * HOUR, before), reading(now, used)],
+            slides: false,
+            parked: false,
+            stays: false,
+            limited_until: 0,
+            claim_after: 0,
+            claim_cooldown: 0,
+            credits: Vec::new(),
+            to_claim: 0,
+        }
+    };
+    let first = login(
+        "a",
+        Client::Claude,
+        32.0,
+        (900, 1950),
+        now + 146 * HOUR,
+        false,
+    );
+    let last = login("b", Client::Codex, 1.0, (7430, 7430), now + WEEK, true);
+    let result = forecast(&[first, last], now, false, true);
+    let mut home = metered();
+    home.usage.outlook = result.all;
+    home.usage.curve = result.curve;
+    let mut part = Usage::default();
+    let mut check = |home: &Home, width| {
+        let cx = Cx {
+            now,
+            ..tall(width, 22)
+        };
+        part.changed(home, &cx);
+        let heading = part.head(home, &cx).unwrap().rows(width, false, false)[0].text();
+        let lines = part.lines(home, &cx);
+        let shown = format!("{heading}\n{}", text(&lines));
+        let labels = lines
+            .iter()
+            .map(Line::text)
+            .find(|s| s.contains("now "))
+            .unwrap();
+        assert!(labels.contains("Mon"), "{width}: {labels}");
+        for words in ["Pause ~Wed 9am", "login back ~Wed 2pm", "refill Mon 12pm"] {
+            assert_eq!(
+                shown.matches(words).count(),
+                1,
+                "{width}: {words} in {shown}"
+            );
+        }
+    };
+    for width in [27, 30, 35, 36, 40, 48, 60, 76, 80, 92] {
+        check(&home, width);
+    }
+    // The three times fit under a narrow chart only if two rows of the
+    // curve and its day labels can stay. Never push out a login.
+    let narrow = Cx { now, ..cx(27) };
+    for high in CURVE.0..=CURVE.1 {
+        let rows = above(high, &home, &narrow);
+        assert_eq!(rows.len(), high + 1);
+        assert!(curves(&rows) >= CURVE.0);
+        for event in ["Pause", "login back", "refill"] {
+            assert_eq!(text(&rows).contains(event), high >= CURVE.0 + 3);
+        }
+    }
+    home.usage.rates = None;
+    check(&home, 27);
+    check(&home, 40);
+    home.usage.clients.truncate(1);
+    check(&home, 27);
+    check(&home, 40);
 }
 
 // [usage.forecast]
@@ -1621,6 +1717,7 @@ fn a_reset_more_than_a_week_away_is_a_date_at_every_width() {
         login.windows[0].resets = Some(NOW + 8 * 24 * HOUR);
         // It loses so little that it reaches the reset.
         login.week = Some(Curve {
+            refills: Vec::new(),
             read: NOW,
             step: HOUR,
             past: vec![431],
@@ -1686,6 +1783,7 @@ fn an_old_reading_shows_its_age_in_place_of_a_speed_and_a_forecast() {
         separate.families.push(separate.only.take().unwrap());
         separate.speed = Some(70);
         login.week = Some(vapor_proto::home::Curve {
+            refills: Vec::new(),
             read: NOW,
             step: HOUR,
             past: vec![430],
@@ -1734,6 +1832,7 @@ fn the_five_hours_have_a_row_of_their_own_while_they_end_before_the_week() {
     let fast = shown(|login| {
         login.windows[1].left = 40;
         login.day = Some(vapor_proto::home::Curve {
+            refills: Vec::new(),
             read: NOW,
             step: HOUR / 2,
             past: vec![400],
@@ -3048,6 +3147,7 @@ fn returns_in(login: &mut Login, seconds: Secs) {
 fn a_few_words_say_what_comes_next_for_a_login() {
     let ahead = |step, ahead: Vec<u16>| {
         Some(Curve {
+            refills: Vec::new(),
             read: NOW,
             step,
             past: vec![430],

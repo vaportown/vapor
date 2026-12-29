@@ -18,6 +18,7 @@ const DOTS: std::ops::RangeInclusive<char> = '\u{2801}'..='\u{28ff}';
 
 fn curve(past: Vec<u16>, ahead: Vec<u16>) -> Curve {
     Curve {
+        refills: Vec::new(),
         read: NOW,
         step: HOUR,
         past,
@@ -36,7 +37,7 @@ fn level(percent: u16) -> Curve {
 fn rows(curve: &Curve, form: Form, size: (u16, u16)) -> Vec<Slice> {
     let reach = match form {
         Form::Large => WEEK,
-        Form::All | Form::Row => AHEAD,
+        Form::All | Form::Row => ahead(curve),
     };
     let pieces = slices(curve, form, reach, size).into_iter();
     let slice = |piece| match piece {
@@ -91,6 +92,49 @@ fn a_reset_goes_straight_up() {
     assert_eq!(left, [0.1, 0.05, 0.05, 1.0, 0.9]);
     assert_eq!(past[2].0, past[3].0, "it takes no time");
     assert_eq!(ahead, []);
+}
+
+// [usage.line] An opening between samples survives in pictures and in Braille.
+#[test]
+fn a_refill_spent_before_the_next_hour_has_a_stroke() {
+    let mut usage = curve(vec![0], vec![0; 168]);
+    let at = NOW + 146 * HOUR + HOUR / 4;
+    usage.refills.push(Refill {
+        at,
+        before: 0,
+        after: 900,
+    });
+    for form in [Form::All, Form::Row] {
+        let slices = rows(&usage, form, (28, 3));
+        let slice = &slices[1];
+        let [path, _] = slice.paths();
+        let x = 146.25 / 168.0;
+        assert!(path.windows(2).any(|p| p == [(x, 0.0), (x, 0.9)]));
+        let image = slice.draw((10, 20), INK);
+        assert!((242..247).any(|x| image.solid(x, 10) > 0.5));
+        assert!(DOTS.contains(&dots(slice).0.chars().nth(24).unwrap()));
+    }
+}
+
+// [usage.line] A credit can be claimed when the forecast begins.
+#[test]
+fn a_refill_at_the_reading_does_not_move_to_the_next_hour() {
+    let mut usage = curve(vec![0], vec![900]);
+    let refill = Refill {
+        at: NOW,
+        before: 0,
+        after: 1_000,
+    };
+    usage.refills = vec![
+        Refill {
+            at: NOW - 1,
+            ..refill
+        },
+        refill,
+    ];
+    let [path, _] = rows(&usage, Form::All, (28, 3))[0].paths();
+    assert!(path.windows(2).any(|p| p == [(0.0, 0.0), (0.0, 1.0)]));
+    assert_eq!(path.last().unwrap().1, 0.9);
 }
 
 #[test]
@@ -209,7 +253,7 @@ fn days_and_hours_stand_under_the_curve() {
         Piece::Text { text, .. } => text,
         other => panic!("{other:?}"),
     };
-    let of = |reach, cells| words(days(NOW, reach, cells, 0));
+    let of = |reach, cells| words(days(NOW, reach, cells, 0, None));
     assert_eq!(
         of(WEEK, 56),
         "    Sun   Mon   Tue   Wed   Thu   Fri   Sat   Sun   Mon"
@@ -217,6 +261,12 @@ fn days_and_hours_stand_under_the_curve() {
     assert_eq!(of(WEEK, 28), " Sun   Tue   Thu   Sat   Mon");
     assert_eq!(of(AHEAD, 28), "now Fri    Sat   Sun   Mon");
     assert_eq!(of(AHEAD, 12), "now Sat  Mon");
+    let midnight = NOW - NOW % (24 * HOUR);
+    let week = |hour: u64| words(days(midnight + hour * HOUR, (0, ALL_AHEAD), 28, 0, None));
+    assert_eq!(week(10), "now Fri Sat Sun Mon Tue Wed");
+    // Late in the evening the first noon collides with "now". Moving the
+    // name past it would put Friday's label on Saturday.
+    assert_eq!(week(23), "now  Sat Sun Mon Tue Wed Thu");
     let of = |offset| words(hours(NOW, 48, offset));
     assert_eq!(of(0), "        9pm      3am       9am      3pm");
     assert_eq!(
@@ -326,12 +376,16 @@ proptest! {
     #[test]
     fn any_curve_can_be_drawn_at_any_size(
         (past, ahead) in (points(130), points(130)),
+        rises in proptest::collection::vec((0..=ALL_AHEAD, 0_u16..=1200, 0_u16..=1200), 0..10),
         step in 0_u64..100_000,
         form in proptest::sample::select(FORMS.to_vec()),
         size in (1_u16..60, 1_u16..6),
         cell in (1_u16..16, 1_u16..32),
     ) {
-        let curve = Curve { step, ..curve(past, ahead) };
+        let refills = rises.into_iter().map(|(s, before, after)| Refill {
+            at: NOW + s, before, after,
+        }).collect();
+        let curve = Curve { step, refills, ..curve(past, ahead) };
         for slice in rows(&curve, form, size) {
             let image = slice.draw(cell, INK);
             prop_assert_eq!(image.size.1, u32::from(cell.1));
@@ -350,7 +404,7 @@ proptest! {
         cells in 0_u16..120,
         utc_offset in -12 * 3_600..14 * 3_600_i32,
     ) {
-        let days = [WEEK, AHEAD].map(|reach| days(read, reach, cells, utc_offset));
+        let days = [WEEK, AHEAD, (0, ALL_AHEAD)].map(|reach| days(read, reach, cells, utc_offset, Some(read + 6 * 24 * HOUR)));
         for piece in days.into_iter().chain([hours(read, cells, utc_offset)]) {
             prop_assert!(piece.width() <= usize::from(cells));
             let Piece::Text { text, .. } = &piece else {

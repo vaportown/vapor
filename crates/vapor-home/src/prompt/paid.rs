@@ -289,7 +289,7 @@ impl Prompt {
             || picker::retired(choice)
             || choice.searches_openrouter()
             || self.pick.unselected(home)
-            || self.from.is_some()
+            || self.field.session().is_some()
             || self.pick.instead(home).is_some()
             || picker::needs_connection(choice, home)
         {
@@ -425,7 +425,7 @@ impl Prompt {
         )])
     }
 
-    /// Enter on a list chooses a model. Enter before a quote is visible
+    /// Enter with the names open only closes them. Enter before a quote is visible
     /// cannot authorize a later start, even if dictation is finishing.
     pub(super) fn wait_for_paid(&mut self, draft: Draft, home: &Home) {
         if !matches!(self.under, Under::Nothing) {

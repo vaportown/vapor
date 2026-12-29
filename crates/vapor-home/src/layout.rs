@@ -6,6 +6,7 @@
 
 use crate::columns::Wall;
 use crate::curve::Slice;
+use crate::defaults::REVIEW;
 use crate::grid::Safe;
 use crate::view::{Form, Ground, Line, Mark, Metadata, Piece, Stick, Tap, Tone, Which};
 use std::iter::repeat_n;
@@ -134,6 +135,8 @@ pub struct Row {
     pub start: u16,
     /// The column of the text cursor.
     pub cursor: Option<u16>,
+    /// The columns of selected text. In the row with the cursor, it stands in for the cursor.
+    pub selected: Option<Range<u16>>,
     pub marked: bool,
     pub edge: Option<char>,
     pub tap: Option<Tap>,
@@ -316,6 +319,7 @@ impl Frame {
         let quiet = |line: Line| Line {
             marked: detail && line.marked,
             cursor: None,
+            selected: None,
             ..line
         };
         let asks = lines.iter().filter(|line| line.asks).count();
@@ -602,6 +606,10 @@ fn fit(which: Which, line: Line, margins: Margins) -> Row {
         metadata,
         start,
         cursor: line.cursor.map(|c| start.saturating_add(c).min(last)),
+        selected: line.selected.map(|cells| {
+            let at = |cell: u16| start.saturating_add(cell).min(margins.end());
+            at(cells.start)..at(cells.end)
+        }),
         marked: line.marked,
         edge: line.edge,
         tap: line.tap,
@@ -790,7 +798,15 @@ impl Stack {
 
         // Whatever stands under the prompt, the highlight stays in view.
         let kept = highlight(&list).map_or(0, |_| list.len().min(4));
-        top.truncate(rows.saturating_sub(kept).max(rows.min(2)));
+        let most = rows.saturating_sub(kept).max(rows.min(2));
+        // So do the row that somebody types in and a question about a default, which needs its
+        // buttons. The rows above them go first.
+        let stays = |(_, line): &&Placed| line.cursor.is_some() || line.key.starts_with(REVIEW);
+        while top.len() > most {
+            let stay = top.iter().rev().take_while(stays).count();
+            let last = top.len() - 1;
+            top.remove(last.checked_sub(stay).unwrap_or(last));
+        }
         let above = top.len();
         let Viewport { list, thumb, pages } = view(list, rows - above, self.open, scroll);
         let whole = top.into_iter().map(|row| (row, Cut::default()));

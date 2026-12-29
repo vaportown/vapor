@@ -1,17 +1,20 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: MIT
 
-//! The text cursor, words, and undo, for every field that takes text.
+//! The text cursor, the selection, words, cuts, and undo, for every field that takes text.
 //!
 //! Offer a key to [`Field::key`] first. It says whether the field used the key. Draw
-//! [`Field::lines`], and give a tap on them to [`Field::tap`] from `Part::tap_at`.
+//! [`Field::lines`], and give a tap on them to [`Field::tap`] from `Part::tap_at`. Give the field
+//! out in `Part::field`. The loop does the rest there: it drags, copies, and moves what one field
+//! cut into another.
 //!
 //! A long paste shows as a short label, while the text keeps every letter of it. The cursor
 //! stands only where a person would put it: never inside a letter made of several code
 //! points, and never inside a folded paste.
 
-use crate::view::{Code, Cx, FIELD, Key, Line, Piece, Tap, Tone};
-use serde::{Deserialize, Serialize};
+use crate::select::{Grain, word_at};
+use crate::view::{Code, Cx, FIELD, Key, Line, Piece, Tap, Tone, letters};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{borrow::Cow, collections::VecDeque, mem, ops::Range};
 use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 use unicode_width::UnicodeWidthStr;
@@ -44,9 +47,20 @@ pub struct Field {
     all: Bit,
     /// Where the cursor stands, in bytes from the start of the text.
     at: usize,
+    /// Where the selection began. It ends at the cursor.
+    from: Option<usize>,
+    held: Option<Held>,
+    view: View,
     one_line: bool,
     undo: VecDeque<Step>,
     redo: Vec<Step>,
+    last: Last,
+    /// What Ctrl+Y puts back.
+    cut: Cut,
+    /// What Vapor put on the clipboard last. It may come back from there as a paste.
+    clip: Cut,
+    /// Set by a cut until somebody asks. True sends that to the clipboard, too.
+    fresh: Option<bool>,
     /// The column that Up and Down aim for.
     column: Option<usize>,
     /// Words that may still change, which are dim. Only a copy from [`Field::with`] has any.
@@ -55,20 +69,146 @@ pub struct Field {
     changes: u64,
 }
 
-/// Text, and the parts of it that show as a label.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// The rows that the person saw when they last did something in the field.
+#[derive(Debug, Clone, Copy, Default)]
+struct View {
+    width: usize,
+    rows: usize,
+    /// The first letter on the top row.
+    top: usize,
+}
+
+/// What the pointer took with its press. A drag goes on from there until the button goes up.
+#[derive(Debug, Clone)]
+struct Held {
+    part: Range<usize>,
+    grain: Grain,
+    /// The press was on the label of a folded paste. Without a drag, that was a click on it.
+    opens: bool,
+}
+
+/// The last key, as far as the next one depends on it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Last {
+    #[default]
+    Other,
+    /// Ctrl+A, which takes everything when it comes again.
+    LineStart,
+    /// Cuts in a row add up. True when one of them went to the clipboard.
+    Cut(bool),
+}
+
+/// How far a key moves the cursor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Go {
+    Letter,
+    Word,
+    Row,
+    /// The edge of the line.
+    Edge,
+    /// The edge of the text.
+    End,
+}
+
+/// The rows of a field that the pointer reached while it dragged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reach {
+    /// The row that begins with this letter.
+    Row(usize),
+    Above,
+    Below,
+}
+
+/// What was cut or copied last, with its folded pastes. All fields share one.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Cut {
+    bit: Bit,
+    /// The closed sessions that words outside of it still came from. Of those it has only a piece.
+    rest: Vec<String>,
+}
+
+impl Cut {
+    pub(crate) fn plain(text: impl Into<String>) -> Self {
+        Self {
+            bit: Bit::plain(text),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn text(&self) -> &str {
+        &self.bit.text
+    }
+}
+
+/// A part of the text whose letters came from a closed session. The mark goes wherever they go,
+/// and letters that somebody writes beside them or in their place have none.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Origin {
+    session: String,
+    part: Range<usize>,
+}
+
+/// Puts a mark behind the others. Two that touch are one if they name the same session, so equal
+/// texts have equal marks.
+fn mark(all: &mut Vec<Origin>, next: Origin) {
+    match all.last_mut() {
+        _ if next.part.is_empty() => {}
+        Some(last) if last.part.end == next.part.start && last.session == next.session => {
+            last.part.end = next.part.end;
+        }
+        _ => all.push(next),
+    }
+}
+
+/// The marks on a part, as they stand in a text where that part begins at `to`.
+fn marks(all: &[Origin], part: Range<usize>, to: usize) -> impl Iterator<Item = Origin> {
+    all.iter().filter_map(move |of| {
+        let own = of.part.start.max(part.start)..of.part.end.min(part.end);
+        (!own.is_empty()).then(|| Origin {
+            session: of.session.clone(),
+            part: own.start - part.start + to..own.end - part.start + to,
+        })
+    })
+}
+
+/// Text, the parts of it that show as a label, and those that came from a closed session. Whoever
+/// cuts, copies, or saves the text takes the rest along.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Bit {
     text: String,
-    #[serde(default)]
     folds: Vec<Range<usize>>,
+    of: Vec<Origin>,
 }
 
 impl Bit {
     fn plain(text: impl Into<String>) -> Self {
         Self {
             text: text.into(),
-            folds: Vec::new(),
+            ..Self::default()
         }
+    }
+
+    /// Text that came in one piece. A long one is a label.
+    fn folded(text: String) -> Self {
+        let long = text.len() >= FOLD_LETTERS && text.chars().count() >= FOLD_LETTERS;
+        let mut folds = Vec::new();
+        if long || text.lines().count() >= FOLD_LINES {
+            folds.push(0..text.len());
+        }
+        Self {
+            text,
+            folds,
+            ..Self::default()
+        }
+    }
+
+    /// Puts another one after it.
+    fn add(&mut self, next: Self) {
+        let by = self.text.len();
+        let moved = next.folds.into_iter().map(|f| f.start + by..f.end + by);
+        self.folds.extend(moved);
+        self.text.push_str(&next.text);
+        marks(&next.of, 0..next.text.len(), by).for_each(|of| mark(&mut self.of, of));
     }
 }
 
@@ -92,7 +232,8 @@ impl Step {
             return false;
         }
         let space = |c: Option<char>| c.is_some_and(char::is_whitespace);
-        if self.old.text.is_empty()
+        // The first letter may have taken the place of a selection.
+        if (self.old.text.is_empty() || !self.new.text.is_empty())
             && next.old.text.is_empty()
             && self.start + self.new.text.len() == next.start
             && (!space(self.new.text.chars().next_back()) || space(next.new.text.chars().next()))
@@ -102,8 +243,9 @@ impl Step {
             && next.new.text.is_empty()
             && next.start + next.old.text.len() == self.start
         {
-            self.old.text.insert_str(0, &next.old.text);
-            self.start = next.start;
+            let mut old = next.old.clone();
+            old.add(mem::take(&mut self.old));
+            (self.start, self.old) = (next.start, old);
         } else {
             return false;
         }
@@ -175,6 +317,10 @@ fn label(text: &str) -> String {
     }
 }
 
+fn is_blank(text: &str) -> bool {
+    text.trim_start().is_empty()
+}
+
 /// How many bytes two texts share before they first differ.
 fn shared<'a>(pairs: impl Iterator<Item = (&'a u8, &'a u8)>) -> usize {
     pairs.take_while(|(a, b)| a == b).count()
@@ -202,10 +348,124 @@ impl Field {
         self.at
     }
 
+    /// The closed session whose limits the request here has: the first one that a word of it came
+    /// from.
+    pub(crate) fn session(&self) -> Option<&str> {
+        self.sessions(0..self.all.text.len()).next()
+    }
+
+    /// The closed sessions that the words of a part came from.
+    fn sessions(&self, part: Range<usize>) -> impl Iterator<Item = &str> {
+        let has_words = move |of: &&Origin| {
+            let own = of.part.start.max(part.start)..of.part.end.min(part.end);
+            self.all.text.get(own).is_some_and(|text| !is_blank(text))
+        };
+        self.all.of.iter().filter(has_words).map(|of| &*of.session)
+    }
+
+    /// All of the text came from this session, unless the field knows which words did.
+    pub(crate) fn belongs_to(&mut self, session: Option<String>) {
+        if let Some(session) = session.filter(|session| self.session() != Some(session)) {
+            let part = 0..self.all.text.len();
+            self.all.of.clear();
+            mark(&mut self.all.of, Origin { session, part });
+        }
+    }
+
     /// Puts the cursor after the last letter.
     pub fn move_to_end(&mut self) {
+        self.let_go();
         self.at = self.all.text.len();
         self.column = None;
+    }
+
+    /// What is selected, if anything is.
+    fn selection(&self) -> Option<Range<usize>> {
+        let from = self.from.filter(|from| *from != self.at)?;
+        Some(from.min(self.at)..from.max(self.at))
+    }
+
+    /// What the next letter takes the place of: the selection, or nothing at the cursor.
+    fn here(&self) -> Range<usize> {
+        self.selection().unwrap_or(self.at..self.at)
+    }
+
+    /// The text before and after the place of the next letter.
+    pub(crate) fn sides(&self) -> (&str, &str) {
+        let (here, text) = (self.here(), &self.all.text);
+        (&text[..here.start], &text[here.end..])
+    }
+
+    /// The selected letters.
+    pub fn selected(&self) -> Option<&str> {
+        Some(&self.all.text[self.selection()?])
+    }
+
+    /// Selects everything. False when there is nothing.
+    pub(crate) fn select_all(&mut self) -> bool {
+        self.let_go();
+        (self.from, self.at) = (Some(0), self.all.text.len());
+        self.selection().is_some()
+    }
+
+    /// Drops the selection and leaves the text. False when nothing was selected.
+    pub(crate) fn let_go(&mut self) -> bool {
+        let had = self.selection().is_some();
+        (self.from, self.held, self.last) = (None, None, Last::Other);
+        had
+    }
+
+    /// A copy of what is selected.
+    pub(crate) fn copy(&self) -> Option<Cut> {
+        let part = self.selection()?;
+        let around = [0..part.start, part.end..self.all.text.len()];
+        let rest = around.into_iter().flat_map(|part| self.sessions(part));
+        Some(Cut {
+            rest: rest.map(str::to_owned).collect(),
+            bit: self.part(part),
+        })
+    }
+
+    /// A copy of everything, for [`Field::go_back`].
+    pub(crate) fn whole(&self) -> Cut {
+        Cut {
+            bit: self.all.clone(),
+            ..Cut::default()
+        }
+    }
+
+    /// What was cut since the last look, and what of it goes to the clipboard.
+    pub(crate) fn take_cut(&mut self) -> Option<(Cut, Option<Cut>)> {
+        let clipboard = self.fresh.take()?;
+        Some((self.cut.clone(), clipboard.then(|| self.clip.clone())))
+    }
+
+    /// Gives the field what another one cut, for Ctrl+Y, and what went to the clipboard.
+    pub(crate) fn lend(&mut self, cut: &Cut, clip: &Cut) {
+        (self.cut, self.clip) = (cut.clone(), clip.clone());
+    }
+
+    /// Whether a paste is a closed request that was cut or copied here, or a part of one that goes
+    /// back among its other words. Then it is the same as with Ctrl+Y.
+    pub(crate) fn comes_back(&self, text: &str) -> bool {
+        self.clean(text) == self.clip.bit.text && !self.brought(&self.clip).is_empty()
+    }
+
+    /// Ctrl+A was the last key, and there is more than the line that it went to the start of.
+    pub(crate) fn offers_all(&self) -> bool {
+        self.last == Last::LineStart && self.line(self.at) != (0..self.all.text.len())
+    }
+
+    /// Whether Ctrl+Y brings back an undone change instead of a cut.
+    #[cfg(test)]
+    pub(crate) fn redoes(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
+    /// Whether Ctrl+Y puts back words of a closed request without their mark.
+    #[cfg(test)]
+    pub(crate) fn unmarks(&self) -> bool {
+        self.redo.is_empty() && self.brought(&self.cut).len() < self.cut.bit.of.len()
     }
 
     /// Another number after each change that isn't an undo.
@@ -213,21 +473,33 @@ impl Field {
         self.changes
     }
 
-    /// Puts text at the cursor. False, and no change, when it doesn't fit.
+    /// Puts text at the cursor or in the place of the selection. False, and no change, when it
+    /// doesn't fit.
     pub fn insert(&mut self, text: &str) -> bool {
         let text = self.clean(text);
-        text.is_empty() || self.change(self.at..self.at, Bit::plain(text), false)
+        text.is_empty() || self.change(self.here(), Bit::plain(text), false)
     }
 
-    /// Puts pasted text at the cursor, and folds it when it is long.
+    /// The same with pasted text, which is folded when it is long.
     pub fn paste(&mut self, text: &str) -> bool {
-        let text = self.clean(text);
-        let long = text.len() >= FOLD_LETTERS && text.chars().count() >= FOLD_LETTERS;
-        let mut folds = Vec::new();
-        if !self.one_line && (long || text.lines().count() >= FOLD_LINES) {
-            folds.push(0..text.len());
-        }
-        text.is_empty() || self.change(self.at..self.at, Bit { text, folds }, false)
+        self.paste_rest(text, self.comes_back(text))
+    }
+
+    /// The same with what somebody left of a paste. `back` is what [`Field::comes_back`] says about
+    /// all of it.
+    pub(crate) fn paste_rest(&mut self, rest: &str, back: bool) -> bool {
+        let text = self.clean(rest);
+        let of = if back {
+            self.brought(&self.clip)
+        } else {
+            Vec::new()
+        };
+        let bit = if self.one_line {
+            Bit::plain(text)
+        } else {
+            Bit::folded(text)
+        };
+        bit.text.is_empty() || self.change(self.here(), Bit { of, ..bit }, false)
     }
 
     /// Puts an earlier prompt in place of everything, as one step to undo. Of a long one, the
@@ -240,7 +512,12 @@ impl Field {
             let shown = rest <= FOLD_LETTERS && rest < text.len();
             folds.push(if shown { rest } else { 0 }..text.len());
         }
-        self.change(0..self.all.text.len(), Bit { text, folds }, false)
+        let bit = Bit {
+            text,
+            folds,
+            ..Bit::default()
+        };
+        self.change(0..self.all.text.len(), bit, false)
     }
 
     /// Makes the text read `text`. Folds outside the part that differs stay folded.
@@ -265,7 +542,7 @@ impl Field {
         let mut end = old.len() - tail;
         end = self.fold_around(end).map_or(end, |f| f.end);
         let new_end = new.len() - (old.len() - end);
-        self.change(start..end, Bit::plain(&new[start..new_end]), false)
+        self.rework(start..end, &new[start..new_end])
     }
 
     /// Empties the field and gives its text. Undo brings it back.
@@ -279,24 +556,35 @@ impl Field {
 
     /// Puts `text` in place of a part. The part must not cut a fold or a letter in two.
     pub(crate) fn replace(&mut self, part: Range<usize>, text: &str) -> bool {
-        self.change(part, Bit::plain(text), false)
+        self.rework(part, text)
     }
 
-    /// The same, and the cursor stays at its letter, because the person went on writing.
-    pub(crate) fn mend(&mut self, part: Range<usize>, text: &str) -> bool {
-        let at = self.at;
-        let fits = self.replace(part.clone(), text);
-        if fits && at <= part.start {
-            self.at = at;
-        } else if fits && at >= part.end {
-            self.at = at - part.len() + text.len();
+    /// Puts other words in place of a part while the person goes on. The cursor stays at its
+    /// letter, and so does a drag.
+    pub(crate) fn mend(&mut self, part: Range<usize>, new: Cut) -> bool {
+        let (at, from, held) = (self.at, self.from, self.held.clone());
+        let len = new.text().len();
+        if !self.change(part.clone(), new.bit, false) {
+            return false;
         }
-        fits
+        let moved = |at: usize| match at {
+            at if at <= part.start => Some(at),
+            at if at >= part.end => Some(at - part.len() + len),
+            _ => None,
+        };
+        if let Some(at) = moved(at) {
+            (self.at, self.from) = (at, from.and_then(moved));
+        }
+        self.held = held.and_then(|held| {
+            let part = moved(held.part.start)?..moved(held.part.end)?;
+            Some(Held { part, ..held })
+        });
+        true
     }
 
-    /// Makes the text read `text` again, with the cursor where it was then.
-    pub(crate) fn go_back(&mut self, text: &str, at: usize) {
-        if self.set(text) {
+    /// Puts what [`Field::whole`] gave in place of everything, with the cursor where it was then.
+    pub(crate) fn go_back(&mut self, to: Cut, at: usize) {
+        if to.bit != self.all && self.change(0..self.all.text.len(), to.bit, false) {
             self.at = self.settle(at);
         }
     }
@@ -318,24 +606,35 @@ impl Field {
 
     /// `cx` is the one that the field is drawn with.
     pub fn key(&mut self, key: Key, cx: &Cx) -> Typed {
+        self.hold(room(cx), cx.rows.into());
+        let with_ctrl = |c| Key {
+            code: Code::Char(c),
+            ctrl: true,
+            ..key
+        };
+        let key = match key.code {
+            Code::Undo => with_ctrl('z'),
+            Code::Erase => with_ctrl('u'),
+            _ => key,
+        };
         let (ctrl, alt, shift) = (key.ctrl, key.alt, key.shift);
         let word = ctrl || alt;
-        let aim = self.column.take();
-        let to = match key.code {
+        let last = mem::take(&mut self.last);
+        self.held = None;
+        match key.code {
             Code::Char('j') if ctrl => return self.type_in("\n"),
             Code::Enter if shift || alt => return self.type_in("\n"),
+            Code::Char('y') if ctrl && self.redo.is_empty() => return self.put_back(),
             Code::Char('y') if ctrl => return self.redo(),
             Code::Char('z' | 'Z') if ctrl && shift => return self.redo(),
             Code::Char('z') if ctrl => return self.undo(),
 
-            Code::Backspace if word => return self.delete(self.word(false), false),
-            Code::Char('w') if ctrl => return self.delete(self.word(false), false),
-            Code::Delete if word => return self.delete(self.word(true), false),
-            Code::Char('d') if alt => return self.delete(self.word(true), false),
-            // Ctrl+Backspace arrives as Ctrl+H from a terminal without the newer key codes.
-            Code::Char('h') if ctrl => return self.delete(self.step(false), true),
-            Code::Backspace => return self.delete(self.step(false), true),
-            Code::Delete => return self.delete(self.step(true), false),
+            Code::Cut => return self.cut_selection(),
+            Code::Char('x') if ctrl => return self.cut_selection(),
+            Code::Backspace if word => return self.cut_to(self.word(false), false, last),
+            Code::Char('w') if ctrl => return self.cut_to(self.word(false), false, last),
+            Code::Delete if word => return self.cut_to(self.word(true), false, last),
+            Code::Char('d') if alt => return self.cut_to(self.word(true), false, last),
             // At the edge of a line these take the line end too, so that repeating them
             // clears the whole prompt.
             Code::Char(c @ ('u' | 'k')) if ctrl => {
@@ -346,47 +645,104 @@ impl Field {
                 } else {
                     edge
                 };
-                return self.delete(to, false);
+                // Ctrl+U makes room for something else, which may be what was copied elsewhere.
+                return self.cut_to(to, right, last);
             }
+            // Ctrl+Backspace arrives as Ctrl+H from a terminal without the newer key codes.
+            Code::Char('h') if ctrl => return self.delete(self.step(false)),
+            Code::Backspace => return self.delete(self.step(false)),
+            Code::Char('d') if ctrl => return self.delete(self.step(true)),
+            Code::Delete => return self.delete(self.step(true)),
 
-            Code::Char('a') if ctrl => self.edge(false),
-            Code::Char('e') if ctrl => self.edge(true),
-            Code::Char('b') if alt => self.word(false),
-            Code::Char('f') if alt => self.word(true),
-            Code::Home if ctrl => 0,
-            Code::End if ctrl => self.all.text.len(),
-            Code::Home => self.edge(false),
-            Code::End => self.edge(true),
-            Code::Left if word => self.word(false),
-            Code::Right if word => self.word(true),
-            Code::Left => self.step(false),
-            Code::Right => self.step(true),
-            Code::Up | Code::Down if !word => {
-                let near = self.near(room(cx), 1);
-                let next = if key.code == Code::Up {
-                    near.row.checked_sub(1)
-                } else {
-                    Some(near.row + 1).filter(|r| *r < near.rows.len())
-                };
-                let Some(next) = next else {
-                    return Typed::Pass;
-                };
-                let aim = aim.unwrap_or(near.col);
-                let to = self.nearest(&near, next, aim);
-                self.column = Some(aim);
-                to
+            Code::All if self.is_empty() => return Typed::Pass,
+            Code::All => {
+                self.select_all();
+                return Typed::Moved;
             }
-            _ => match key.letter() {
-                Some(c) => return self.type_in(c.encode_utf8(&mut [0; 4])),
-                None => return Typed::Pass,
-            },
+            Code::Char('a') if ctrl && !shift => {
+                if last == Last::LineStart {
+                    self.select_all();
+                    return Typed::Moved;
+                }
+                self.last = Last::LineStart;
+            }
+            _ => {}
+        }
+        let (go, right) = match key.code {
+            Code::Char('a') if ctrl => (Go::Edge, false),
+            Code::Char('e') if ctrl => (Go::Edge, true),
+            Code::Char('b') if alt => (Go::Word, false),
+            Code::Char('f') if alt => (Go::Word, true),
+            Code::Home if ctrl => (Go::End, false),
+            Code::End if ctrl => (Go::End, true),
+            Code::Home => (Go::Edge, false),
+            Code::End => (Go::Edge, true),
+            Code::Left if word => (Go::Word, false),
+            Code::Right if word => (Go::Word, true),
+            Code::Left => (Go::Letter, false),
+            Code::Right => (Go::Letter, true),
+            Code::Up if !word => (Go::Row, false),
+            Code::Down if !word => (Go::Row, true),
+            _ => {
+                return match key.letter() {
+                    Some(c) => self.type_in(c.encode_utf8(&mut [0; 4])),
+                    None => Typed::Pass,
+                };
+            }
+        };
+        self.go(go, right, shift)
+    }
+
+    /// Moves the cursor. With Shift, the selection follows it. Without, a selection ends, and the
+    /// cursor goes on from the side of it that the key points to.
+    fn go(&mut self, go: Go, right: bool, shift: bool) -> Typed {
+        let aim = self.column.take();
+        let end = if right { self.all.text.len() } else { 0 };
+        let held = self.selection();
+        if shift {
+            self.from.get_or_insert(self.at);
+        } else {
+            self.from = None;
+            if let Some(held) = &held {
+                self.at = if right { held.end } else { held.start };
+            }
+        }
+        let drops = held.is_some() && !shift;
+        let to = match go {
+            Go::Letter if drops => self.at,
+            Go::Letter => self.step(right),
+            Go::Word => self.word(right),
+            Go::Edge => self.edge(right),
+            Go::End => end,
+            Go::Row => {
+                let near = self.near(self.view.width, 1);
+                let next = if right {
+                    Some(near.row + 1).filter(|row| *row < near.rows.len())
+                } else {
+                    near.row.checked_sub(1)
+                };
+                match next {
+                    Some(next) => {
+                        let aim = aim.unwrap_or(near.col);
+                        let to = self.nearest(&near, next, aim);
+                        self.column = Some(aim);
+                        to
+                    }
+                    None if shift => end,
+                    None if drops => self.at,
+                    None => return Typed::Pass,
+                }
+            }
         };
         self.at = to;
         Typed::Moved
     }
 
-    /// Puts the cursor where the person tapped, or opens a folded paste. False when the tap
-    /// was on something else. `cell` counts from the start of the row.
+    // ---- The pointer ----
+
+    /// Puts the cursor where the person pressed. The loop goes on with [`Field::drag`] and
+    /// [`Field::release`], and a click on a folded paste opens it then. False when the press was
+    /// on something else. `cell` counts from the start of the row.
     pub fn tap(&mut self, tap: &Tap, cell: u16, cx: &Cx) -> bool {
         let Some((what, n)) = tap.0.split_once(':') else {
             return false;
@@ -394,22 +750,155 @@ impl Field {
         let Ok(n) = n.parse::<usize>() else {
             return false;
         };
-        match what {
-            "row" => {
-                let near = self.near(room(cx), cx.rows.into());
-                let row = near.rows.iter().rposition(|row| self.begins(row) <= n);
-                self.at = self.nearest(&near, row.unwrap_or(0), cell.into());
-            }
-            "open" => {
-                if let Some(fold) = self.all.folds.iter().find(|f| f.start == n).cloned() {
-                    let text = self.all.text[fold.clone()].to_owned();
-                    self.change(fold, Bit::plain(text), false);
-                }
-            }
+        let opens = match what {
+            "row" => false,
+            "open" => true,
             _ => return false,
-        }
+        };
+        self.hold(room(cx), cx.rows.into());
+        self.let_go();
         self.column = None;
+        if !opens {
+            self.at = self.under(Reach::Row(n), cell);
+        } else if self.all.folds.iter().any(|fold| fold.start == n) {
+            self.at = n;
+        } else {
+            return true;
+        }
+        self.grab(Grain::Letter);
+        if let Some(held) = &mut self.held {
+            held.opens = opens;
+        }
         true
+    }
+
+    /// The first letter of the row that a tap is on, if it is a row of a field. A part with more
+    /// than one field may put a word of its own before or after it.
+    pub(crate) fn row_of(tap: &Tap) -> Option<usize> {
+        let row = |word: &str| word.strip_prefix("row:")?.parse().ok();
+        tap.0.split(' ').take(2).find_map(row)
+    }
+
+    /// A press on empty space beside the text puts the cursor after the last letter. `cx` is the
+    /// one that the field is drawn with.
+    pub(crate) fn tap_beside(&mut self, cx: &Cx) {
+        self.hold(room(cx), cx.rows.into());
+        self.move_to_end();
+        self.grab(Grain::Letter);
+    }
+
+    /// Begins to drag at the cursor, which a press has just put there. After more than one click
+    /// it takes the word or the line at once.
+    pub(crate) fn grab(&mut self, grain: Grain) {
+        let part = self.taken(self.at, grain);
+        if grain != Grain::Letter {
+            (self.from, self.at) = (Some(part.start), part.end);
+        }
+        self.held = Some(Held {
+            part,
+            grain,
+            opens: false,
+        });
+    }
+
+    /// Whether the pointer holds the text, so that a drag selects.
+    pub(crate) fn is_held(&self) -> bool {
+        self.held.is_some()
+    }
+
+    /// The button went up. True when that opened a folded paste, which only a click does.
+    pub(crate) fn release(&mut self, click: bool) -> bool {
+        let Some(held) = self.held.take().filter(|held| held.opens && click) else {
+            return false;
+        };
+        let mut bit = self.part(held.part.clone());
+        bit.folds.clear();
+        self.change(held.part, bit, false)
+    }
+
+    /// The pointer came here with its button down. The selection holds what lies under both of
+    /// its ends. False when that is what it held before, or when nothing holds the text any more.
+    pub(crate) fn drag(&mut self, to: Reach, cell: u16) -> bool {
+        let Some(held) = &mut self.held else {
+            return false;
+        };
+        held.opens = false;
+        let Held { part, grain, .. } = held.clone();
+        self.hold(self.view.width, self.view.rows);
+        let here = self.taken(self.under(to, cell), grain);
+        let (from, at) = if here.start < part.start {
+            (part.end, here.start)
+        } else {
+            (part.start, here.end.max(part.end))
+        };
+        let was = (self.from, self.at);
+        (self.from, self.at, self.column) = (Some(from), at, None);
+        was != (self.from, self.at)
+    }
+
+    /// The place at a cell of a row in view, or of the next row outside of it.
+    fn under(&self, to: Reach, cell: u16) -> usize {
+        let near = self.near(self.view.width, self.view.rows);
+        let first = self.first(&near, self.view.rows);
+        let row = match to {
+            Reach::Row(n) => {
+                let row = near.rows.iter().rposition(|row| self.begins(row) <= n);
+                Some(row.unwrap_or(0))
+            }
+            Reach::Above => first.checked_sub(1),
+            Reach::Below => Some(first + self.view.rows.max(1)).filter(|r| *r < near.rows.len()),
+        };
+        match row {
+            Some(row) => self.nearest(&near, row, cell.into()),
+            None if to == Reach::Above => 0,
+            None => self.all.text.len(),
+        }
+    }
+
+    /// What a click at a place takes. Beyond the last letter of a line that is nothing, but three
+    /// clicks take the line there, too.
+    fn taken(&self, at: usize, grain: Grain) -> Range<usize> {
+        let line = self.line(at);
+        if grain == Grain::Line {
+            return line;
+        }
+        if at >= line.end {
+            return at..at;
+        }
+        if grain == Grain::Letter || self.folded(at) {
+            return at..self.step_from(at, true);
+        }
+        let (near, (piece, _)) = (self.stretch(at), self.piece(at));
+        let start = near.start.max(piece.start);
+        let end = near.end.min(piece.end).min(line.end);
+        let word = word_at(&self.all.text[start..end], at - start);
+        self.settle_back(start + word.start)..self.settle(start + word.end)
+    }
+
+    // ---- What it looks like ----
+
+    /// Remembers the rows that the person sees, before anything moves the cursor among them.
+    fn hold(&mut self, width: usize, rows: usize) {
+        let near = self.near(width, rows);
+        let top = self.begins(&near.rows[self.first(&near, rows)]);
+        self.view = View { width, rows, top };
+    }
+
+    /// The first of the rows to draw. It changes only when the cursor would leave them.
+    fn first(&self, near: &Near<'_>, rows: usize) -> usize {
+        let (all, row) = (&near.rows, near.row);
+        let show = rows.clamp(1, all.len());
+        let top = all
+            .iter()
+            .rposition(|row| self.begins(row) <= self.view.top);
+        let top = top.unwrap_or(0).clamp((row + 1).saturating_sub(show), row);
+        top.min(all.len() - show)
+    }
+
+    /// A tap on a row that `lines_in` drew.
+    pub(crate) fn tap_in(&mut self, list: &str, tap: &Tap, cell: u16, cx: &Cx) -> bool {
+        let place = tap.0.strip_prefix(list).and_then(|t| t.strip_prefix(' '));
+        place.is_some_and(|place| self.tap(&Tap(place.into()), cell, &Cx { rows: 1, ..*cx }))
     }
 
     /// A copy to draw, with words at the cursor that aren't in the text yet.
@@ -417,26 +906,31 @@ impl Field {
         let mut copy = Self {
             all: self.all.clone(),
             at: self.at,
+            from: self.from,
+            view: self.view,
             one_line: self.one_line,
             ..Self::default()
         };
         if copy.insert(words) {
-            copy.soft = self.at..copy.at;
+            copy.soft = self.here().start..copy.at;
         }
         copy
     }
 
-    /// The rows to draw: at most `cx.rows` of them, around the cursor. An empty field shows
+    /// The rows to draw: at most `cx.rows` of them, with the cursor. An empty field shows
     /// `hint`. `name` is the key of the rows.
     pub fn lines(&self, name: &str, hint: &str, cx: &Cx) -> Vec<Line> {
         let width = room(cx);
-        let Near { rows, row, col, .. } = self.near(width, cx.rows.into());
+        let near = self.near(width, cx.rows.into());
+        let top = self.first(&near, cx.rows.into());
+        let Near { rows, row, col, .. } = near;
         let show = usize::from(cx.rows).clamp(1, rows.len());
-        let top = row.saturating_sub(show / 2).min(rows.len() - show);
+        let held = self.selection().filter(|_| cx.focused);
         let tone = |soft| if soft { Tone::Dim } else { Tone::Text };
         let line = |r: usize| {
             let mut left = Vec::new();
             let (mut text, mut cells, mut soft) = (String::new(), 0, false);
+            let mut selected = None::<Range<usize>>;
             for unit in &rows[r] {
                 if self.soft.contains(&unit.at) != soft {
                     left.push(Piece::new(tone(soft), mem::take(&mut text)));
@@ -444,6 +938,12 @@ impl Field {
                 }
                 // Spaces may hang past the edge, where nothing is drawn.
                 let fits = unit.cells.min(width.saturating_sub(cells));
+                if held.as_ref().is_some_and(|held| held.contains(&unit.at)) {
+                    // A line end takes a cell, so that an empty line shows that it is selected.
+                    let wide = if unit.kind == Kind::Break { 1 } else { fits };
+                    let start = cells.min(width);
+                    selected.get_or_insert(start..start).end = start + wide;
+                }
                 cells += unit.cells;
                 match unit.kind {
                     Kind::Letter => text.push_str(&unit.shown),
@@ -462,8 +962,12 @@ impl Field {
                 Piece::new(tone(soft), text)
             });
             let here = cx.focused && r == row;
+            if here && held.is_some() {
+                selected.get_or_insert(0..0);
+            }
             Line {
                 cursor: here.then_some(col.min(width) as u16),
+                selected: selected.map(|cells| cells.start as u16..cells.end as u16),
                 marked: here,
                 edge: (r == top).then_some(FIELD),
                 tap: Some(Tap(format!("row:{}", self.begins(&rows[r])))),
@@ -473,36 +977,66 @@ impl Field {
         (top..top + show).map(line).collect()
     }
 
+    /// The row of a field in a list under the prompt. Its taps begin with the name of the list,
+    /// so that the prompt's own field doesn't claim them.
+    pub(crate) fn lines_in(&self, list: &str, hint: &str, cx: &Cx) -> Vec<Line> {
+        let mut lines = self.lines(list, hint, &Cx { rows: 1, ..*cx });
+        for line in &mut lines {
+            let words = line.left.iter_mut().filter_map(|piece| match piece {
+                Piece::Text { tap, .. } => tap.as_mut(),
+                _ => None,
+            });
+            for tap in line.tap.iter_mut().chain(words) {
+                tap.0 = format!("{list} {}", tap.0);
+            }
+        }
+        lines
+    }
+
     /// What to keep when Vapor restarts.
     pub fn save(&self) -> serde_json::Value {
-        serde_json::json!({ "text": self.all.text, "folds": self.all.folds, "at": self.at })
+        let Bit { text, folds, of } = &self.all;
+        serde_json::json!({ "text": text, "folds": folds, "of": of, "at": self.at })
     }
 
     /// Takes back what [`Field::save`] gave. Anything else changes nothing.
     pub fn restore(&mut self, saved: serde_json::Value) {
-        let at = saved["at"].as_u64().map_or(usize::MAX, |n| n as usize);
-        let Ok(mut all) = serde_json::from_value::<Bit>(saved) else {
+        /// Parts of a text, in order. If one of them is damaged, there are none.
+        fn parts<T: DeserializeOwned>(
+            saved: &serde_json::Value,
+            text: &str,
+            place: impl Fn(&T) -> &Range<usize>,
+        ) -> Vec<T> {
+            let mut all = Vec::<T>::deserialize(saved).unwrap_or_default();
+            let mut end = 0;
+            let sound = all.iter().map(place).all(|part| {
+                let after = part.start >= end && part.start < part.end;
+                end = part.end;
+                after && text.get(part.clone()).is_some()
+            });
+            if !sound {
+                all.clear();
+            }
+            all
+        }
+        let Some(text) = saved["text"].as_str() else {
             return;
         };
-        let mut end = 0;
-        let sound = all.folds.iter().all(|f| {
-            let after = f.start >= end && f.start < f.end;
-            end = f.end;
-            after && all.text.get(f.clone()).is_some()
-        });
-        let clean = self.clean(&all.text);
-        if clean.len() > MOST {
+        let mut all = Bit::plain(self.clean(text));
+        if all.text.len() > MOST {
             return;
         }
-        if !sound || clean != all.text {
-            all = Bit::plain(clean);
+        // Whatever is damaged, the words are worth more than what is known about them.
+        if all.text == text {
+            all.folds = parts(&saved["folds"], text, |fold| fold);
+            all.of = parts(&saved["of"], text, |of: &Origin| &of.part);
         }
         *self = Self {
             all,
             one_line: self.one_line,
             ..Self::default()
         };
-        self.at = self.settle(at);
+        self.at = self.settle(saved["at"].as_u64().map_or(usize::MAX, |n| n as usize));
     }
 
     // ---- Changes ----
@@ -525,30 +1059,123 @@ impl Field {
             return Typed::Pass;
         }
         let text = self.clean(text);
-        if !text.is_empty() && self.change(self.at..self.at, Bit::plain(text), true) {
+        if !text.is_empty() && self.change(self.here(), Bit::plain(text), true) {
             Typed::Changed
         } else {
             Typed::Moved
         }
     }
 
-    /// Deletes from the cursor to another place.
-    fn delete(&mut self, to: usize, typing: bool) -> Typed {
-        let part = self.at.min(to)..self.at.max(to);
+    /// The selection, or what stands between the cursor and another place.
+    fn up_to(&self, to: usize) -> Range<usize> {
+        self.selection().unwrap_or(self.at.min(to)..self.at.max(to))
+    }
+
+    /// Deletes the selection, or else a letter beside the cursor.
+    fn delete(&mut self, to: usize) -> Typed {
+        let part = self.up_to(to);
         if part.is_empty() {
             return Typed::Moved;
         }
-        let typing = typing && !self.folded(part.start);
+        // Letters deleted to the left, one after another, come back together.
+        let typing = to < self.at && self.selection().is_none() && !self.folded(part.start);
         self.change(part, Bit::default(), typing);
         Typed::Changed
     }
 
+    /// The same, and keeps the text for Ctrl+Y. What the cuts before it took stays with it.
+    fn cut_to(&mut self, to: usize, clipboard: bool, last: Last) -> Typed {
+        let part = self.up_to(to);
+        if part.is_empty() {
+            self.last = last;
+            return Typed::Moved;
+        }
+        let leftward = part.start < self.at && self.selection().is_none();
+        let mut gone = self.part(part.clone());
+        self.change(part, Bit::default(), false);
+        let outside = self.sessions(0..self.all.text.len());
+        let outside: Vec<_> = outside.map(str::to_owned).collect();
+        let goes_on = last == Last::Cut(true);
+        if !matches!(last, Last::Cut(_)) {
+            self.cut = Cut::default();
+        }
+        if clipboard {
+            if !goes_on {
+                self.clip = Cut::default();
+            }
+            // Each of these goes on to the right, whatever other keys cut on the left meanwhile.
+            self.clip.bit.add(gone.clone());
+            self.clip.rest = outside.clone();
+        }
+        if leftward {
+            gone.add(mem::take(&mut self.cut.bit));
+            self.cut.bit = gone;
+        } else {
+            self.cut.bit.add(gone);
+        }
+        // Together they may have taken all of a request.
+        self.cut.rest = outside;
+        (self.last, self.fresh) = (Last::Cut(goes_on || clipboard), Some(clipboard));
+        Typed::Changed
+    }
+
+    /// Without a selection nothing happens. The key belongs to the field all the same, so that
+    /// pressing it once more doesn't lead anywhere else.
+    fn cut_selection(&mut self) -> Typed {
+        if self.selection().is_none() {
+            return Typed::Moved;
+        }
+        self.cut_to(self.at, true, Last::Other)
+    }
+
+    /// Puts back what was cut last, as it was.
+    fn put_back(&mut self) -> Typed {
+        let mut bit = self.cut.bit.clone();
+        if self.one_line {
+            // Each line end is a space then, so every letter keeps its place.
+            (bit.text, bit.folds) = (self.clean(&bit.text), Vec::new());
+        }
+        bit.of = self.brought(&self.cut);
+        if bit.text.is_empty() || !self.change(self.here(), bit, false) {
+            return Typed::Moved;
+        }
+        Typed::Changed
+    }
+
+    /// The marks that a cut brings along. A whole request has them wherever it goes. A piece of one
+    /// has them only among other words of that request, so that a file name out of it doesn't give
+    /// its limits to another one.
+    fn brought(&self, cut: &Cut) -> Vec<Origin> {
+        let comes = |of: &&Origin| {
+            let mut here = self.sessions(0..self.all.text.len());
+            !cut.rest.contains(&of.session) || here.any(|one| one == of.session)
+        };
+        cut.bit.of.iter().filter(comes).cloned().collect()
+    }
+
+    /// Changes a part the way an editor does, which doesn't tell what became of each letter. So
+    /// what stands in the place of a closed request's words belongs to that request, too.
+    fn rework(&mut self, part: Range<usize>, text: &str) -> bool {
+        let mut new = Bit::plain(text);
+        let session = self.sessions(part.clone()).next();
+        if let Some(session) = session.filter(|_| !is_blank(text)) {
+            new.of.push(Origin {
+                session: session.to_owned(),
+                part: 0..text.len(),
+            });
+        }
+        self.change(part, new, false)
+    }
+
+    /// Puts something in the place of a part, with the marks that it brings along.
     fn change(&mut self, part: Range<usize>, new: Bit, typing: bool) -> bool {
         if self.all.text.len() - part.len() + new.text.len() > MOST {
             return false;
         }
         let (start, before) = (part.start, self.at);
         self.changes += 1;
+        self.last = Last::Other;
+        self.let_go();
         let old = self.swap(part, &new);
         self.at = self.settle(start + new.text.len());
         self.column = None;
@@ -574,6 +1201,13 @@ impl Field {
 
     /// Puts `new` in place of a part, and returns what stood there.
     fn swap(&mut self, part: Range<usize>, new: &Bit) -> Bit {
+        let (old, len) = (mem::take(&mut self.all.of), self.all.text.len());
+        let end = part.start + new.text.len();
+        marks(&old, 0..part.start, 0)
+            .chain(marks(&new.of, 0..new.text.len(), part.start))
+            .chain(marks(&old, part.end..len, end))
+            .for_each(|of| mark(&mut self.all.of, of));
+        let of = marks(&old, part.clone(), 0).collect();
         let folds = &mut self.all.folds;
         let first = folds.partition_point(|f| f.end <= part.start);
         let last = folds.partition_point(|f| f.start < part.end);
@@ -591,14 +1225,33 @@ impl Field {
         folds.extend(later);
         let text = self.all.text[part.clone()].to_owned();
         self.all.text.replace_range(part, &new.text);
-        Bit { text, folds: gone }
+        Bit {
+            text,
+            folds: gone,
+            of,
+        }
+    }
+
+    /// A copy of a part, with its folds and marks.
+    fn part(&self, part: Range<usize>) -> Bit {
+        let inside = |f: &&Range<usize>| part.start <= f.start && f.end <= part.end;
+        let folds = self.all.folds.iter().filter(inside);
+        Bit {
+            text: self.all.text[part.clone()].to_owned(),
+            folds: folds
+                .map(|f| f.start - part.start..f.end - part.start)
+                .collect(),
+            of: marks(&self.all.of, part, 0).collect(),
+        }
     }
 
     fn undo(&mut self) -> Typed {
-        let Some(step) = self.undo.pop_back() else {
+        self.let_go();
+        let Some(mut step) = self.undo.pop_back() else {
             return Typed::Moved;
         };
-        self.swap(step.start..step.start + step.new.text.len(), &step.old);
+        self.column = None;
+        step.new = self.swap(step.start..step.start + step.new.text.len(), &step.old);
         self.at = step.before;
         self.redo.push(step);
         // The next letter begins a step of its own.
@@ -609,10 +1262,12 @@ impl Field {
     }
 
     fn redo(&mut self) -> Typed {
+        self.let_go();
         let Some(mut step) = self.redo.pop() else {
             return Typed::Moved;
         };
-        self.swap(step.start..step.start + step.old.text.len(), &step.new);
+        self.column = None;
+        step.old = self.swap(step.start..step.start + step.old.text.len(), &step.new);
         self.at = step.after;
         step.typing = false;
         self.undo.push_back(step);
@@ -659,22 +1314,34 @@ impl Field {
         next.map_or(near.end, |n| near.start + n)
     }
 
+    /// The last place at or before `at` where the cursor may stand.
+    fn settle_back(&self, at: usize) -> usize {
+        match self.settle(at) {
+            next if next > at => self.step_from(next, false),
+            _ => at,
+        }
+    }
+
     /// One letter or fold to the left or right.
     fn step(&self, right: bool) -> usize {
-        let near = self.stretch(self.at);
+        self.step_from(self.at, right)
+    }
+
+    fn step_from(&self, at: usize, right: bool) -> usize {
+        let near = self.stretch(at);
         let mut folds = self.all.folds.iter();
         if right {
-            if let Some(fold) = folds.find(|f| f.start == self.at) {
+            if let Some(fold) = folds.find(|f| f.start == at) {
                 return fold.end;
             }
-            let mut letters = self.all.text[self.at..near.end].graphemes(true);
-            self.at + letters.next().map_or(0, str::len)
+            let mut letters = self.all.text[at..near.end].graphemes(true);
+            at + letters.next().map_or(0, str::len)
         } else {
-            if let Some(fold) = folds.find(|f| f.end == self.at) {
+            if let Some(fold) = folds.find(|f| f.end == at) {
                 return fold.start;
             }
-            let mut letters = self.all.text[near.start..self.at].graphemes(true);
-            self.at - letters.next_back().map_or(0, str::len)
+            let mut letters = self.all.text[near.start..at].graphemes(true);
+            at - letters.next_back().map_or(0, str::len)
         }
     }
 
@@ -761,26 +1428,28 @@ impl Field {
         let ends = folds.iter().map(Some).chain(std::iter::once(None));
         starts.zip(ends).flat_map(move |(start, fold)| {
             let end = fold.map_or(part.end, |f| f.start);
-            let letters = text[start..end].grapheme_indices(true).map(move |(i, s)| {
+            let mut next = start;
+            let letters = letters(&text[start..end]).map(move |(s, cells)| {
                 let (kind, cells) = match s {
                     "\n" => (Kind::Break, 0),
                     "\t" => (Kind::Space, 4),
-                    s if s.chars().all(char::is_whitespace) => (Kind::Space, s.width().max(1)),
-                    s => (Kind::Letter, s.width()),
+                    s if s.chars().all(char::is_whitespace) => (Kind::Space, cells.max(1)),
+                    _ => (Kind::Letter, cells),
                 };
+                let at = next;
+                next += s.len();
                 Unit {
-                    at: start + i,
+                    at,
                     shown: s.into(),
                     cells,
                     kind,
                 }
             });
             let folded = fold.map(|f| {
-                let mut shown = label(&text[f.clone()]);
-                shown.truncate(width);
+                let shown: String = label(&text[f.clone()]).chars().take(width).collect();
                 Unit {
                     at: f.start,
-                    cells: shown.len(),
+                    cells: shown.width(),
                     shown: shown.into(),
                     kind: Kind::Fold,
                 }
@@ -966,16 +1635,48 @@ mod tests {
         }
     }
 
+    fn shift(key: Key) -> Key {
+        Key { shift: true, ..key }
+    }
+
     fn type_all(field: &mut Field, text: &str) {
         for c in text.chars() {
             field.key(plain(Code::Char(c)), &CX);
         }
     }
 
-    /// The text with `|` where the cursor stands.
+    /// The text with `|` where the cursor stands, and with brackets around what is selected.
     fn shown(field: &Field) -> String {
-        let (before, after) = field.text().split_at(field.at());
-        format!("{before}|{after}")
+        let held = field.selection();
+        let ends = field.text().char_indices().map(|(i, c)| (i, Some(c)));
+        let mut shown = String::new();
+        for (i, letter) in ends.chain([(field.text().len(), None)]) {
+            let marks = [
+                ('[', held.as_ref().is_some_and(|h| h.start == i)),
+                ('|', field.at() == i),
+                (']', held.as_ref().is_some_and(|h| h.end == i)),
+            ];
+            shown.extend(marks.iter().filter(|(_, here)| *here).map(|(mark, _)| mark));
+            shown.extend(letter);
+        }
+        shown
+    }
+
+    /// A field that [`shown`] shows like this.
+    fn like(marked: &str) -> Field {
+        let is_mark = |c: char| "[|]".contains(c);
+        let place = |mark| {
+            let before = &marked[..marked.find(mark)?];
+            Some(before.replace(is_mark, "").len())
+        };
+        let mut field = with(&marked.replace(is_mark, ""));
+        field.at = place('|').unwrap();
+        field.from = place('[').map(|start| match start == field.at {
+            true => place(']').unwrap(),
+            false => start,
+        });
+        assert_eq!(shown(&field), marked);
+        field
     }
 
     /// The rows on screen, and the row and column of the cursor.
@@ -1061,6 +1762,426 @@ mod tests {
         assert_eq!(field.key(plain(Code::Char('x')), &CX), Typed::Changed);
     }
 
+    // [screen.select]
+    #[test]
+    fn shift_selects_and_the_next_key_acts_on_the_selection() {
+        let word = |code| shift(alt(code));
+        let end = |code| Key {
+            ctrl: true,
+            ..shift(plain(code))
+        };
+        for (before, key, after) in [
+            ("one |two", shift(plain(Code::Right)), "one [t|]wo"),
+            ("one |two", shift(plain(Code::Left)), "one[| ]two"),
+            ("one [t|]wo", shift(plain(Code::Left)), "one |two"),
+            ("one two|", word(Code::Left), "one [|two]"),
+            ("|one two", word(Code::Right), "[one|] two"),
+            ("one tw|o", shift(plain(Code::Home)), "[|one tw]o"),
+            ("o|ne\ntwo", shift(plain(Code::End)), "o[ne|]\ntwo"),
+            (
+                "one two\nth|ree",
+                shift(plain(Code::Up)),
+                "on[|e two\nth]ree",
+            ),
+            ("o|ne\ntwo", shift(plain(Code::Down)), "o[ne\nt|]wo"),
+            // There is no row to go to, so the rest of this one follows.
+            ("on|e", shift(plain(Code::Up)), "[|on]e"),
+            ("on|e", shift(plain(Code::Down)), "on[e|]"),
+            ("one\ntw|o", end(Code::Home), "[|one\ntw]o"),
+            ("o|ne\ntwo", end(Code::End), "o[ne\ntwo|]"),
+            ("one\nt|wo", plain(Code::All), "[one\ntwo|]"),
+            // Without Shift, the cursor goes on from the side that the key points to.
+            ("one [two|] three", plain(Code::Left), "one |two three"),
+            ("one [two|] three", plain(Code::Right), "one two| three"),
+            ("one [|two] three", plain(Code::Right), "one two| three"),
+            ("one [two|] three", alt(Code::Left), "|one two three"),
+            ("one [|two] three", alt(Code::Right), "one two three|"),
+            ("one [|two] three", plain(Code::End), "one two three|"),
+            ("one\n[two|]", plain(Code::Up), "|one\ntwo"),
+            ("[|one]\ntwo", plain(Code::Down), "one\ntwo|"),
+            // A letter takes its place, and a key that deletes takes nothing else.
+            ("one [two|] three", plain(Code::Char('x')), "one x| three"),
+            ("one [two|] three", ctrl('j'), "one \n| three"),
+            ("one [|two] three", plain(Code::Backspace), "one | three"),
+            ("one [two|] three", plain(Code::Delete), "one | three"),
+            ("one [two|] three", ctrl('d'), "one | three"),
+            ("one |two", ctrl('d'), "one |wo"),
+            ("one [two|] three", ctrl('w'), "one | three"),
+            ("one [two|] three", ctrl('k'), "one | three"),
+            ("one [two|] three", ctrl('u'), "one | three"),
+            ("one [two|] three", ctrl('x'), "one | three"),
+            ("one [two|] three", plain(Code::Cut), "one | three"),
+        ] {
+            let mut field = like(before);
+            assert_ne!(field.key(key, &CX), Typed::Pass, "{before} {key:?}");
+            assert_eq!(shown(&field), after, "{before} {key:?}");
+        }
+        // Another key may do something with the text, and the selection waits for it.
+        let mut field = like("one [two|]");
+        for key in [plain(Code::Enter), plain(Code::Tab), ctrl('s')] {
+            assert_eq!(field.key(key, &CX), Typed::Pass);
+            assert_eq!(field.selected(), Some("two"));
+        }
+        // At the edge, a selection ends before the key goes on to what stands there.
+        let mut field = like("[one|] two");
+        assert_eq!(field.key(plain(Code::Up), &CX), Typed::Moved);
+        assert_eq!(shown(&field), "|one two");
+        assert_eq!(field.key(plain(Code::Up), &CX), Typed::Pass);
+        // Without a selection there is nothing to cut, and the key leads nowhere else.
+        for key in [ctrl('x'), plain(Code::Cut)] {
+            assert_eq!(field.key(key, &CX), Typed::Moved);
+            assert_eq!(
+                (shown(&field).as_str(), field.take_cut()),
+                ("|one two", None)
+            );
+        }
+        assert_eq!(field.key(plain(Code::Copy), &CX), Typed::Pass);
+        assert_eq!(Field::default().key(plain(Code::All), &CX), Typed::Pass);
+    }
+
+    #[test]
+    fn what_took_the_place_of_a_selection_goes_back_in_one_step() {
+        let mut field = like("fix [the test|] now");
+        type_all(&mut field, "it");
+        assert_eq!(shown(&field), "fix it| now");
+        field.key(ctrl('z'), &CX);
+        // It isn't selected again, so writing on can't take it a second time.
+        assert_eq!(shown(&field), "fix the test| now");
+        field.key(ctrl('y'), &CX);
+        assert_eq!(shown(&field), "fix it| now");
+
+        let mut field = like("fix [the test|] now");
+        assert!(field.paste("a log"));
+        assert_eq!(shown(&field), "fix a log| now");
+        // What the voice hears takes its place, too, and until then only the drawing shows it.
+        let field = like("fix [|the test] now");
+        assert_eq!(field.sides(), ("fix ", " now"));
+        let copy = field.with("it");
+        assert_eq!((copy.text(), copy.soft.clone()), ("fix it now", 4..6));
+        assert_eq!(field.selected(), Some("the test"));
+        // Late words don't touch a selection elsewhere in the text.
+        let mut field = like("say at a test, then [go|]");
+        assert!(field.mend(4..13, Cut::plain("Add a test")));
+        assert_eq!(shown(&field), "say Add a test, then [go|]");
+        assert!(field.mend(16..22, Cut::plain("so g")));
+        assert_eq!(shown(&field), "say Add a test, so go|");
+    }
+
+    // [screen.select]
+    #[test]
+    fn ctrl_a_twice_and_ctrl_k_cut_everything_and_ctrl_y_puts_it_back() {
+        let mut field = like("first line\nsecond line\nthird line|");
+        field.key(ctrl('a'), &CX);
+        assert_eq!(shown(&field), "first line\nsecond line\n|third line");
+        field.key(ctrl('a'), &CX);
+        assert_eq!(shown(&field), "[first line\nsecond line\nthird line|]");
+        field.key(ctrl('k'), &CX);
+        assert!(field.is_empty());
+        let (cut, clipboard) = field.take_cut().unwrap();
+        assert_eq!(cut.text(), "first line\nsecond line\nthird line");
+        assert_eq!(clipboard.as_ref(), Some(&cut));
+        assert_eq!(field.take_cut(), None, "it comes once");
+        field.key(ctrl('y'), &CX);
+        assert_eq!(shown(&field), "first line\nsecond line\nthird line|");
+        // Any other key in between, and it only goes to the start again.
+        for key in [plain(Code::Right), plain(Code::Char('x')), ctrl('e')] {
+            let mut field = like("one\ntwo|");
+            field.key(ctrl('a'), &CX);
+            field.key(key, &CX);
+            field.key(ctrl('a'), &CX);
+            assert_eq!(field.selection(), None);
+            assert_eq!(field.at(), 4);
+        }
+        // A third one leaves the selection at its start.
+        let mut field = like("one\ntwo|");
+        for _ in 0..3 {
+            field.key(ctrl('a'), &CX);
+        }
+        assert_eq!(shown(&field), "|one\ntwo");
+    }
+
+    // [screen.select]
+    #[test]
+    fn what_ctrl_u_and_ctrl_w_took_stays_off_the_clipboard_among_other_cuts() {
+        for (keys, all, on_it) in [
+            ("wk", "secret three", " three"),
+            ("kw", "secret three", " three"),
+            ("uk", "one secret three", " three"),
+            ("ku", "one secret three", " three"),
+            ("kwk", "secret three\n", " three\n"),
+        ] {
+            let mut field = like("one secret| three\nfour");
+            let (mut cut, mut clipboard) = (Cut::default(), None);
+            for key in keys.chars() {
+                field.key(ctrl(key), &CX);
+                let (now, copied) = field.take_cut().unwrap();
+                (cut, clipboard) = (now, copied.or(clipboard));
+            }
+            assert_eq!(
+                (cut.text(), clipboard.as_ref().map(Cut::text)),
+                (all, Some(on_it)),
+                "{keys}"
+            );
+        }
+    }
+
+    // [screen.select]
+    #[test]
+    fn cuts_in_a_row_add_up_and_only_some_go_to_the_clipboard() {
+        let mut field = like("|one\ntwo\nthree");
+        for want in ["one", "one\n", "one\ntwo"] {
+            field.key(ctrl('k'), &CX);
+            let (cut, clipboard) = field.take_cut().unwrap();
+            assert_eq!((cut.text(), clipboard.as_ref()), (want, Some(&cut)));
+        }
+        field.key(plain(Code::End), &CX);
+        field.key(ctrl('e'), &CX);
+        assert_eq!(shown(&field), "|\nthree");
+        // The key moved the cursor, so this cut begins anew. To the left, it goes in front.
+        let mut field = like("fix the upload test|");
+        for want in ["test", "upload test"] {
+            field.key(ctrl('w'), &CX);
+            let (cut, clipboard) = field.take_cut().unwrap();
+            assert_eq!((cut.text(), clipboard), (want, None));
+        }
+        field.key(plain(Code::Left), &CX);
+        field.key(alt(Code::Backspace), &CX);
+        assert_eq!(field.take_cut().unwrap().0.text(), "the");
+        assert_eq!(shown(&field), "fix | ");
+        field.key(ctrl('u'), &CX);
+        let (_, clipboard) = field.take_cut().unwrap();
+        assert_eq!(clipboard, None, "it makes room for a paste");
+        // Letters deleted one by one leave what was cut alone, and so does a cut of nothing.
+        field.key(plain(Code::Delete), &CX);
+        field.key(ctrl('k'), &CX);
+        assert_eq!(field.take_cut(), None);
+        // While there is something to redo, Ctrl+Y does that.
+        let mut field = like("one two|");
+        field.key(ctrl('w'), &CX);
+        field.key(ctrl('z'), &CX);
+        assert!(field.redoes());
+        for want in ["one |", "one two|"] {
+            field.key(ctrl('y'), &CX);
+            assert_eq!(shown(&field), want);
+        }
+    }
+
+    // [screen.select]
+    #[test]
+    fn a_cut_keeps_its_labels_and_goes_into_another_field() {
+        let mut field = with("Read this: ");
+        field.paste(&"a line\n".repeat(12));
+        type_all(&mut field, "Fix it");
+        let rows = drawn(&field, 60, 9).0;
+        assert_eq!(rows, ["Read this: [paste · 12 lines]Fix it"]);
+        let whole = field.text().to_owned();
+        field.key(plain(Code::All), &CX);
+        assert_eq!(field.copy().unwrap().text(), whole);
+        field.key(ctrl('x'), &CX);
+        let (cut, _) = field.take_cut().unwrap();
+        for before in ["", "And "] {
+            let mut other = with(before);
+            other.lend(&cut, &cut);
+            other.key(ctrl('y'), &CX);
+            assert_eq!(other.text(), format!("{before}{whole}"));
+            assert_eq!(drawn(&other, 60, 9).0, [format!("{before}{}", rows[0])]);
+        }
+        let mut search = Field::one_line();
+        search.lend(&cut, &cut);
+        search.key(ctrl('y'), &CX);
+        assert_eq!(search.text(), whole.replace('\n', " "));
+        assert!(search.all.folds.is_empty());
+    }
+
+    // [screen.select]
+    #[test]
+    fn a_drag_takes_what_lies_under_both_ends() {
+        use Grain::{Letter, Line, Word};
+        let at = |text: &str, find: &str| {
+            let (row, line) = text
+                .lines()
+                .enumerate()
+                .find(|(_, line)| line.contains(find))
+                .unwrap();
+            (row, line[..line.find(find).unwrap()].width() as u16)
+        };
+        let text = "fix the flaky upload\nsee src/main.rs now\n\nthen 修复 it";
+        for (grain, from, to, want) in [
+            (Letter, "the", "flaky", Some("the f")),
+            (Letter, "flaky", "the", Some("the f")),
+            (Letter, "fix", "the", Some("fix t")),
+            (Letter, "修", "复", Some("修复")),
+            (Letter, "upload", "see", Some("upload\ns")),
+            (Letter, "fix", "fix", Some("f")),
+            (Word, "laky", "laky", Some("flaky")),
+            (Word, "laky", "pload", Some("flaky upload")),
+            (Word, "laky", "ix", Some("fix the flaky")),
+            (Word, "main", "main", Some("src/main.rs")),
+            (Word, "main", "ow", Some("src/main.rs now")),
+            (Line, "the", "the", Some("fix the flaky upload")),
+            (
+                Line,
+                "main",
+                "the",
+                Some("fix the flaky upload\nsee src/main.rs now"),
+            ),
+        ] {
+            let mut field = with(text);
+            let press = |field: &mut Field, (row, cell): (usize, u16)| {
+                let tap = field.lines("f", "", &CX)[row].tap.clone().unwrap();
+                assert!(field.tap(&tap, cell, &CX));
+                Reach::Row(Field::row_of(&tap).unwrap())
+            };
+            let row = press(&mut field.clone(), at(text, to));
+            press(&mut field, at(text, from));
+            field.grab(grain);
+            if grain == Letter {
+                assert_eq!(field.selected(), None, "a click selects nothing");
+            }
+            field.drag(row, at(text, to).1);
+            assert_eq!(field.selected(), want, "{from} to {to}");
+            assert!(!field.drag(row, at(text, to).1), "it stays the same");
+            assert!(!field.release(true));
+            assert!(!field.drag(row, 0), "the button is up");
+            assert_eq!(field.selected(), want, "{from} to {to}");
+        }
+        // Beyond the end of a line there is no letter to take, and an empty line has none.
+        let mut field = with(text);
+        let rows: Vec<_> = (field.lines("f", "", &CX).into_iter())
+            .map(|line| line.tap.unwrap())
+            .collect();
+        let row = |n: usize| Reach::Row(Field::row_of(&rows[n]).unwrap());
+        field.tap(&rows[0], 38, &CX);
+        field.grab(Letter);
+        field.drag(row(0), 15);
+        assert_eq!(field.selected(), Some("pload"));
+        field.drag(row(1), 0);
+        assert_eq!(field.selected(), Some("\ns"));
+        field.tap(&rows[2], 0, &CX);
+        field.grab(Word);
+        assert_eq!(field.selected(), None);
+        field.drag(row(3), 0);
+        assert_eq!(field.selected(), Some("\nthen"));
+        // A change from elsewhere ends the drag.
+        field.insert("x");
+        assert!(!field.drag(row(0), 0));
+        // A folded paste is one piece.
+        let mut field = with("ab ");
+        field.paste(&"y".repeat(1_000));
+        field.insert(" cd");
+        let tap = field.lines("f", "", &CX)[0].tap.clone().unwrap();
+        for grain in [Letter, Word] {
+            field.tap(&tap, 6, &CX);
+            field.grab(grain);
+            field.drag(Reach::Row(0), 8);
+            assert_eq!(field.selected().map(str::len), Some(1_000));
+        }
+        assert_eq!(Field::row_of(&Tap("row:12 answer/3".into())), Some(12));
+        assert_eq!(Field::row_of(&Tap("folder row:0".into())), Some(0));
+        assert_eq!(Field::row_of(&Tap("open:12".into())), None);
+    }
+
+    // [screen.select]
+    #[test]
+    fn a_click_leaves_the_rows_and_a_drag_past_them_brings_the_next() {
+        let lines: Vec<_> = (0..30).map(|n| format!("line {n}")).collect();
+        let mut field = with(&lines.join("\n"));
+        let view = |field: &Field| drawn(field, 40, 5).0;
+        let cx = Cx { rows: 5, ..CX };
+        assert_eq!(view(&field), lines[25..]);
+        let tap = |field: &mut Field, row: usize, cell| {
+            let tap = field.lines("f", "", &cx)[row].tap.clone().unwrap();
+            assert!(field.tap(&tap, cell, &cx));
+        };
+        for row in [0, 4, 2] {
+            tap(&mut field, row, 3);
+            assert_eq!(view(&field), lines[25..], "row {row}");
+        }
+        // The cursor moves among the rows before they move.
+        for _ in 0..2 {
+            field.key(plain(Code::Up), &cx);
+        }
+        assert_eq!(view(&field), lines[25..]);
+        field.key(plain(Code::Up), &cx);
+        assert_eq!(view(&field), lines[24..29]);
+        for _ in 0..4 {
+            field.key(plain(Code::Down), &cx);
+        }
+        assert_eq!(view(&field), lines[24..29]);
+
+        field.grab(Grain::Letter);
+        for n in 1..4 {
+            assert!(field.drag(Reach::Above, 0));
+            assert_eq!(view(&field), lines[24 - n..29 - n]);
+        }
+        // Back among the rows, they stay.
+        let row = field.lines("f", "", &cx)[3].tap.clone().unwrap();
+        field.drag(Reach::Row(Field::row_of(&row).unwrap()), 2);
+        assert_eq!(view(&field), lines[21..26]);
+        for _ in 0..40 {
+            field.drag(Reach::Below, 0);
+        }
+        assert_eq!(view(&field), lines[25..]);
+        assert!(field.selected().unwrap().ends_with("line 29"));
+        for _ in 0..40 {
+            field.drag(Reach::Above, 9);
+        }
+        assert!(field.selected().unwrap().starts_with("line 0"));
+        // Words that arrive with the text in view keep it there, too.
+        tap(&mut field, 3, 0);
+        let before = view(&field);
+        field.insert("so ");
+        assert_eq!(view(&field)[..3], before[..3]);
+    }
+
+    // [screen.select]
+    #[test]
+    fn the_rows_say_which_of_their_cells_are_selected() {
+        let cells = |field: &Field, width, rows| {
+            let cx = Cx { width, rows, ..CX };
+            let lines = field.lines("f", "", &cx).into_iter();
+            lines.map(|line| line.selected).collect::<Vec<_>>()
+        };
+        // A line end takes a cell, so an empty line shows that it is selected.
+        let field = like("[ab\n\n修c|]d");
+        assert_eq!(cells(&field, 40, 9), [Some(0..3), Some(0..1), Some(0..3)]);
+        let field = like("a[b c|]d\ne");
+        assert_eq!(cells(&field, 40, 9), [Some(1..4), None]);
+        assert_eq!(cells(&like("ab|\ne"), 40, 9), [None, None]);
+        // Without the text cursor, a field keeps its selection to itself.
+        let cx = Cx {
+            focused: false,
+            ..CX
+        };
+        let lines = field.lines("f", "", &cx);
+        assert!(lines.iter().all(|line| line.selected.is_none()));
+        // The cursor doesn't show, and it stands on a row without a selected cell.
+        assert_eq!(cells(&like("[ab\n|]e"), 40, 9), [Some(0..3), Some(0..0)]);
+        // Spaces and line ends stay on the pane.
+        let field = like("[abcdef    \nabcdefg\n|]");
+        let selected = cells(&field, 8, 9);
+        assert_eq!(selected, [Some(0..8), Some(0..8), Some(0..0)]);
+        // The label of a paste is one piece.
+        let mut field = with("ab ");
+        field.paste(&"y".repeat(1_000));
+        field.key(shift(plain(Code::Left)), &CX);
+        let label = "[paste · 1000 letters]".width() as u16;
+        assert_eq!(cells(&field, 40, 9), [Some(3..3 + label)]);
+    }
+
+    // [screen.widths]
+    #[test]
+    fn the_label_of_a_paste_ends_with_a_narrow_field() {
+        let mut field = Field::default();
+        field.paste(&"a line\n".repeat(12));
+        for width in 2..30 {
+            let rows = drawn(&field, width, 9).0;
+            let label = &rows[0];
+            assert!("[paste · 12 lines]".starts_with(label.as_str()), "{label}");
+            assert!(label.width() < width.into(), "{width} {label}");
+        }
+    }
+
     #[test]
     fn undo_takes_back_a_word_at_a_time_and_redo_brings_it_back() {
         let mut field = Field::default();
@@ -1102,7 +2223,15 @@ mod tests {
         field.key(ctrl('z'), &CX);
         assert_eq!(drawn(&field, 60, 9).0, [row]);
 
+        // A drag that begins on the label selects it, and a click opens it.
         assert!(field.tap(&Tap("open:11".into()), 0, &CX));
+        field.drag(Reach::Row(0), 14);
+        assert!(!field.release(false));
+        assert_eq!(field.selected(), Some(&*log));
+        assert_eq!(drawn(&field, 60, 9).0, [row]);
+        assert!(field.tap(&Tap("open:11".into()), 0, &CX));
+        assert_eq!(drawn(&field, 60, 9).0, [row], "the button is still down");
+        assert!(field.release(true));
         assert_eq!(field.text(), whole);
         assert_eq!(drawn(&field, 60, 99).0.len(), 13);
 
@@ -1126,19 +2255,183 @@ mod tests {
         assert_eq!(field.text(), "A draft");
     }
 
+    // [screen.restart]
+    #[test]
+    fn a_damaged_part_of_a_closed_request_loses_no_text() {
+        use serde_json::json;
+        let part = |start: i32, end: i32| json!({ "start": start, "end": end });
+        let of = |start, end| json!({ "session": "old", "part": part(start, end) });
+        for (folds, marks) in [
+            (json!([]), json!([of(0, 99)])),
+            (json!([]), json!([of(0, 5)])),
+            (json!([]), json!([of(4, 2)])),
+            (json!([]), json!([of(3, 3)])),
+            (json!([]), json!([of(-1, 3)])),
+            (json!([]), json!([of(0, 3), of(2, 4)])),
+            (json!([]), json!([of(0, 3), 7])),
+            (json!([]), json!([{ "session": "old" }])),
+            (json!([]), json!("old")),
+            (json!([]), of(0, 6)),
+            (json!("all"), json!([])),
+            (json!([part(4, 5)]), json!(null)),
+            (json!([part(4, 6), part(0, 3)]), json!([])),
+        ] {
+            let mut field = Field::default();
+            field.restore(json!({ "text": "Fix é", "at": 2, "folds": folds, "of": marks }));
+            assert_eq!((field.text(), field.at()), ("Fix é", 2), "{folds} {marks}");
+            assert_eq!(
+                (field.session(), field.all.folds.len()),
+                (None, 0),
+                "{folds} {marks}"
+            );
+            // Then all of it counts.
+            field.belongs_to(Some("old".into()));
+            assert_eq!(field.all.of[0].part, 0..6);
+        }
+    }
+
+    /// A request from the closed session `old`.
+    fn closed(marked: &str) -> Field {
+        let mut field = like(marked);
+        field.belongs_to(Some("old".into()));
+        field
+    }
+
+    // [sessions.options] [screen.select]
+    #[test]
+    fn a_piece_of_a_closed_request_brings_its_limits_only_back_to_that_request() {
+        // What is copied, what stands in the other field, and whether it has the limits then.
+        for (copied, other, has) in [
+            ("[Fix it|]", "Now ", true),
+            ("[Fix it|]", "", true),
+            ("Fix [it|]", "Now ", false),
+            ("Fix [it|]", "  ", false),
+            ("Fix [it|]", "", false),
+        ] {
+            for paste in [false, true] {
+                let cut = closed(copied).copy().unwrap();
+                let mut field = Field::default();
+                field.insert(other);
+                field.lend(&cut, &cut);
+                if paste {
+                    field.paste(cut.text());
+                } else {
+                    field.put_back();
+                }
+                assert_eq!(field.text(), format!("{other}{}", cut.text()));
+                assert_eq!(field.session().is_some(), has, "{copied} {other:?} {paste}");
+                // Beside other words of the request, it is one of them again.
+                let mut field = closed("Fix |");
+                field.lend(&cut, &cut);
+                if paste {
+                    field.paste(cut.text());
+                } else {
+                    field.put_back();
+                }
+                assert_eq!(field.all.of[0].part, 0..field.text().len(), "{copied}");
+            }
+        }
+    }
+
+    // [sessions.options] [screen.select]
+    #[test]
+    fn a_closed_request_that_was_cut_line_by_line_comes_back_whole() {
+        let mut field = closed("|Fix it\nand test it");
+        for (all, has) in [
+            ("Fix it", false),
+            ("Fix it\n", false),
+            ("Fix it\nand test it", true),
+        ] {
+            field.key(ctrl('k'), &CX);
+            let (cut, clip) = field.take_cut().unwrap();
+            let clip = clip.unwrap();
+            for paste in [false, true] {
+                let mut empty = Field::default();
+                empty.lend(&cut, &clip);
+                if paste {
+                    empty.paste(clip.text());
+                } else {
+                    empty.put_back();
+                }
+                assert_eq!(empty.text(), all);
+                assert_eq!(empty.session().is_some(), has, "{all:?} {paste}");
+            }
+        }
+    }
+
+    // [sessions.options]
+    #[test]
+    fn what_an_editor_puts_in_the_place_of_a_closed_request_belongs_to_it() {
+        // The request, what the editor makes of it, and which words have the limits then.
+        for (request, written, own) in [
+            ("Fix the upload", "Look at logs", "Look at logs"),
+            // Whatever letters the two share by chance, and wherever.
+            ("Fix the upload.", "Look at the logs.", "Look at the logs."),
+            ("Fix the upload", "Find the login", "Find the login"),
+            ("Fix the upload", "Open the thread", "Open the thread"),
+            ("Fix it", "Fix now", "Fix now"),
+            ("Fix it", "Mend it", "Mend it"),
+            ("Fix it", "Fix it now", "Fix it"),
+            ("Fix it", "Now fix it", ""),
+        ] {
+            let mut field = closed(&format!("{request}|"));
+            assert!(field.set(written));
+            assert_eq!(field.text(), written);
+            let own = if own.is_empty() { written } else { own };
+            let start = written.find(own).unwrap();
+            let [marked] = &field.all.of[..] else {
+                panic!("{request:?} {written:?}: {:?}", field.all.of);
+            };
+            let own = start..start + own.len();
+            assert_eq!(marked.part, own, "{request:?} {written:?}");
+        }
+        // Words that somebody wrote beside it stay their own.
+        for (written, own) in [("Then Fix it", 5..11), ("Now Mend it", 4..11)] {
+            let mut field = closed("|Fix it");
+            field.insert("Now ");
+            assert!(field.set(written));
+            assert_eq!(field.all.of[0].part, own, "{written}");
+        }
+    }
+
+    /// Also when only some of the letters came from a closed session, and others from another one.
+    // [screen.select] [sessions.options]
+    #[test]
+    fn a_cut_that_goes_right_back_changes_nothing() {
+        for text in ["LookFix", "Do Fix it", " Fix ", "Do\nFix\n"] {
+            let parts = || (0..text.len()).flat_map(|a| (a + 1..=text.len()).map(move |b| a..b));
+            for (own, cut) in parts().flat_map(|own| parts().map(move |cut| (own.clone(), cut))) {
+                let mut field = Field::default();
+                field.insert(text);
+                for (session, part) in [("old", own.clone()), ("other", own.end..text.len())] {
+                    let session = session.to_owned();
+                    mark(&mut field.all.of, Origin { session, part });
+                }
+                let before = field.all.clone();
+                (field.from, field.at) = (Some(cut.start), cut.end);
+                field.key(plain(Code::Cut), &CX);
+                let gone = field.all.clone();
+                for (key, then) in [('y', &before), ('z', &gone), ('z', &before), ('y', &gone)] {
+                    field.key(ctrl(key), &CX);
+                    assert_eq!(&field.all, then, "{own:?} is old, {cut:?} was cut, {key}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn words_that_come_late_leave_the_cursor_at_its_letter() {
         let mut field = Field::default();
         field.insert("say at a test, then go");
         field.at = "say at a test, th".len();
-        assert!(field.mend(4..13, "Add a test"));
+        assert!(field.mend(4..13, Cut::plain("Add a test")));
         assert_eq!(field.text(), "say Add a test, then go");
         assert_eq!(field.at(), "say Add a test, th".len());
         field.at = 2;
-        assert!(field.mend(4..14, "Go"));
+        assert!(field.mend(4..14, Cut::plain("Go")));
         assert_eq!((field.text(), field.at()), ("say Go, then go", 2));
 
-        field.go_back("say at a test", 5);
+        field.go_back(Cut::plain("say at a test"), 5);
         assert_eq!((field.text(), field.at()), ("say at a test", 5));
         let undo = Key {
             ctrl: true,
@@ -1330,19 +2623,28 @@ mod tests {
 
         #[test]
         fn any_keys_keep_the_cursor_between_letters_and_undo_is_exact(
-            actions in prop::collection::vec((0u8..21, 0usize..7), 1..60),
+            actions in prop::collection::vec((0u8..34, 0usize..7), 1..60),
             width in 12u16..40,
+            closed in any::<bool>(),
         ) {
             const LETTERS: [&str; 7] = ["e", "\u{301}", "猫", "👩‍💻", "\n", " ", "🇳"];
             let cx = Cx { width, rows: 5, ..CX };
             let mut field = Field::default();
-            // The text before each step that undo knows.
+            // The text before each step that undo knows, and what of it came from where.
             let mut before = Vec::new();
+            let mut edited = false;
+            if closed {
+                field.set(" Fix it\n");
+                field.belongs_to(Some("old".into()));
+                before.push((String::new(), Vec::new()));
+            }
             for (action, n) in actions {
                 // Terminals send a letter of several code points one point at a time.
                 let typed = if action <= 5 { LETTERS[n] } else { "-" };
                 for c in typed.chars() {
                     let (text, known) = (field.text().to_owned(), field.undo.len());
+                    let of = field.all.of.clone();
+                    edited |= action == 8;
                     match action {
                         0..=5 => { field.key(plain(Code::Char(c)), &cx); }
                         6 => { field.paste("a word, and\tmore\r\n"); }
@@ -1351,6 +2653,7 @@ mod tests {
                         9 => {
                             let fold = field.all.folds.first().map_or(0, |f| f.start);
                             field.tap(&Tap(format!("open:{fold}")), 0, &cx);
+                            field.release(n % 2 == 0);
                         }
                         10 => { field.key(ctrl('z'), &cx); }
                         11 => { field.key(ctrl('y'), &cx); }
@@ -1362,15 +2665,57 @@ mod tests {
                         17 => { field.key(alt(Code::Right), &cx); }
                         18 => { field.key(plain(Code::Left), &cx); }
                         19 => { field.key(plain(Code::Up), &cx); }
-                        _ => { field.key(plain(Code::Down), &cx); }
+                        20 => { field.key(plain(Code::Down), &cx); }
+                        21 => { field.key(shift(plain(Code::Left)), &cx); }
+                        22 => { field.key(shift(plain(Code::Right)), &cx); }
+                        23 => { field.key(shift(plain(Code::Up)), &cx); }
+                        24 => { field.key(shift(plain(Code::Down)), &cx); }
+                        25 => { field.key(shift(alt(Code::Left)), &cx); }
+                        26 => { field.key(ctrl('a'), &cx); }
+                        27 => { field.key(ctrl('k'), &cx); }
+                        28 => { field.key(ctrl('x'), &cx); }
+                        29 => { field.insert("word "); }
+                        // A click, and after it a drag, which may leave the rows.
+                        30 | 31 => {
+                            let lines = field.lines("f", "", &cx);
+                            let tap = lines[n % lines.len()].tap.clone().unwrap();
+                            field.tap(&tap, n as u16 * 3, &cx);
+                            field.grab(Grain::of_clicks(n as u8 % 4));
+                            let seen: Vec<_> = lines.iter().map(|line| line.tap.clone()).collect();
+                            let lines = field.lines("f", "", &cx);
+                            let still: Vec<_> = lines.iter().map(|line| line.tap.clone()).collect();
+                            prop_assert!(n % 4 > 1 || seen == still, "the click moved the rows");
+                        }
+                        32 => {
+                            let lines = field.lines("f", "", &cx);
+                            let row = lines[n % lines.len()].tap.as_ref().and_then(Field::row_of);
+                            field.drag(Reach::Row(row.unwrap()), n as u16 * 4);
+                        }
+                        _ => {
+                            let to = if n % 2 == 0 { Reach::Above } else { Reach::Below };
+                            field.drag(to, n as u16);
+                        }
                     }
                     if field.undo.len() > known {
-                        before.push(text);
+                        before.push((text, of));
                     } else if field.undo.len() < known {
-                        let earlier = before.pop();
-                        prop_assert_eq!(Some(field.text()), earlier.as_deref());
+                        let earlier = before.pop().unwrap();
+                        prop_assert_eq!((field.text(), &field.all.of), (&*earlier.0, &earlier.1));
                     }
-                    prop_assert_eq!(field.settle(field.at()), field.at());
+                    // The marks are in order, and only on letters that came from there, unless an
+                    // editor changed them.
+                    let mut end = 0;
+                    for of in &field.all.of {
+                        prop_assert!(end <= of.part.start && of.part.start < of.part.end);
+                        prop_assert!(end == 0 || end < of.part.start, "two marks touch");
+                        end = of.part.end;
+                        let words = field.text().get(of.part.clone());
+                        let own = |words: &str| words.chars().all(|c| " Fixt\n".contains(c));
+                        prop_assert!(words.is_some_and(|words| edited || own(words)), "{words:?}");
+                    }
+                    for place in [Some(field.at()), field.from].into_iter().flatten() {
+                        prop_assert_eq!(field.settle(place), place);
+                    }
                 }
                 // What is near the cursor are rows of the whole.
                 let (rows, row) = all_rows(&field, 9);
@@ -1389,18 +2734,54 @@ mod tests {
                     let cells: usize = line.left.iter().map(Piece::width).sum();
                     prop_assert!(cells < usize::from(width));
                     prop_assert!(line.cursor.is_none_or(|c| c < width));
+                    let shade = line.selected.as_ref();
+                    prop_assert!(shade.is_none_or(|s| s.start <= s.end && s.end <= width));
+                    prop_assert!(line.cursor.is_none() || shade.is_some() == field.selected().is_some());
                 }
             }
-            let end = field.text().to_owned();
+            let end = field.all.clone();
             let mut steps = 0;
             while field.key(ctrl('z'), &cx) == Typed::Changed {
                 steps += 1;
             }
-            prop_assert_eq!(field.text(), "");
+            prop_assert_eq!(&field.all, &Bit::default());
             for _ in 0..steps {
                 field.key(ctrl('y'), &cx);
             }
-            prop_assert_eq!(field.text(), end);
+            prop_assert_eq!(field.all, end);
+        }
+
+        // [screen.select]
+        #[test]
+        fn what_was_cut_goes_back_as_it_was_with_its_folds(
+            bits in prop::collection::vec((0usize..6, 0usize..5), 1..10),
+            (from, at) in (any::<prop::sample::Index>(), any::<prop::sample::Index>()),
+        ) {
+            const WORDS: [&str; 6] = ["one two ", "\n", "修复", "👩‍💻", "e\u{301}", "a row\n"];
+            let mut field = Field::default();
+            for (word, times) in bits {
+                // The last two are long enough for a fold.
+                field.paste(&WORDS[word].repeat([1, 2, 3, 500, 1_100][times]));
+            }
+            let len = field.text().len() + 1;
+            field.at = field.settle(at.index(len));
+            field.from = Some(field.settle(from.index(len)));
+            let Some(part) = field.selection() else {
+                return Ok(());
+            };
+            let whole = field.all.clone();
+            field.key(ctrl('x'), &CX);
+            let (cut, clipboard) = field.take_cut().unwrap();
+            prop_assert_eq!(cut.text(), &whole.text[part.clone()]);
+            prop_assert_eq!(clipboard.as_ref(), Some(&cut));
+            let rest = field.all.clone();
+            prop_assert_eq!(rest.text.len() + cut.text().len(), whole.text.len());
+            field.key(ctrl('y'), &CX);
+            prop_assert_eq!((&field.all, field.at), (&whole, part.end));
+            for want in [&rest, &whole] {
+                field.key(ctrl('z'), &CX);
+                prop_assert_eq!(&field.all, want);
+            }
         }
     }
 }

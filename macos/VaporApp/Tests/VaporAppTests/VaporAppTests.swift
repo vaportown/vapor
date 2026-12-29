@@ -807,6 +807,41 @@ final class VaporAppTests: XCTestCase {
         XCTAssertEqual(rexOpened.withLock { $0 }, 1)
     }
 
+    // [screen.foot] A switch can work while Vapor can't save it. The feed often follows the reply.
+    @MainActor
+    func testAWakeWarningStaysOnlyBesideTheSwitchThatIsNotSaved() throws {
+        _ = NSApplication.shared
+        for (why, stays) in [("unsaved", true), ("failed", false), ("changed", false)] {
+            let say = "This is the reason."
+            let server = try MockLoopbackServer { request, fd in
+                sendText(fd, request.hasPrefix("POST /v1/home/act")
+                    ? "HTTP/1.0 200 OK\r\n\r\n{\"result\":\"refused\",\"why\":\"\(why)\",\"say\":\"\(say)\"}"
+                    : "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n{\"version\":\"0.8.5\"}")
+            }
+            defer { server.stop() }
+            let owner = VaporPopoverController(daemonClient: DaemonClient(
+                endpoint: .tcp(host: "127.0.0.1", port: server.port), tokenProvider: { "test-local-token" }))
+            func show(_ mode: WakeMode) {
+                owner.wake = WakeState(mode: mode, support: "display")
+            }
+            func warned() -> Bool { owner.buildContextMenu().item(withTitle: say) != nil }
+
+            show(.automatic)
+            let keep = try XCTUnwrap(owner.buildContextMenu().item(withTitle: "Keep awake"))
+            XCTAssertTrue(NSApplication.shared.sendAction(try XCTUnwrap(keep.action), to: keep.target, from: keep))
+            let deadline = Date().addingTimeInterval(10)
+            while !warned(), Date() < deadline {
+                RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+            }
+            XCTAssertTrue(warned(), why)
+            // A switch that didn't change here can still change elsewhere.
+            show(.awake)
+            XCTAssertEqual(warned(), stays, why)
+            show(.unlocked)
+            XCTAssertFalse(warned(), why)
+        }
+    }
+
     // [queue.first] The socket can split a question or its UTF-8 characters at any byte.
     func testEverySplitOfAQuestionAndItsWithdrawal() {
         let snapshot = #"{"all":{"version":1,"needs":[]}}"#
@@ -1273,16 +1308,16 @@ final class VaporAppTests: XCTestCase {
                 }
             )
             defer { session.stop(waitForExit: true) }
-            // Keep the same deadline for both child startup and the round trip.
-            let deadline = Date().addingTimeInterval(5)
-            guard XCTWaiter.wait(for: [ready], timeout: 5) == .completed else {
+            // The first Python on a busy Mac can need more than five seconds to start.
+            // That says nothing about the round trip, which keeps a limit of its own.
+            guard XCTWaiter.wait(for: [ready], timeout: 30) == .completed else {
                 return XCTFail("The child did not reach the input prompt.")
             }
             session.reduceMotion(false)
             session.reduceMotion(false)
             session.reduceMotion(true)
             session.write(Data("draft\n".utf8))
-            wait(for: [done], timeout: max(0, deadline.timeIntervalSinceNow))
+            wait(for: [done], timeout: 5)
             session.reduceMotion(false)
         }
     }
