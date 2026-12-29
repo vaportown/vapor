@@ -18,7 +18,8 @@ use vapor_proto::work::Subject;
 use vapor_proto::{ProviderKind, TaskState, TrackedPrAction};
 
 use crate::landing::{
-    CONFLICTING, RERUN_CONFLICT, RERUN_INCOMPLETE, RERUN_PASSED, RERUN_PENDING, WORKFLOW_ACTION,
+    CHECK_ACTION, CONFLICTING, RERUN_CONFLICT, RERUN_INCOMPLETE, RERUN_PASSED, RERUN_PENDING,
+    WORKFLOW_ACTION,
 };
 use crate::secrets::redact_secrets;
 
@@ -263,6 +264,7 @@ fn landing_is_actionable(landing: &LandingFact, live: bool, input: &SweepInput) 
         || landing.cancel_requested
         || landing.detail == CONFLICTING
         || landing.detail == WORKFLOW_ACTION
+        || landing.detail.starts_with(CHECK_ACTION)
         || (is_failed_or_blocked_landing(&landing.phase, false) && landing.detail != RERUN_PENDING)
 }
 
@@ -279,6 +281,9 @@ fn landing_next_step(landing: &LandingFact, live: bool) -> &'static str {
         }
         CONFLICTING => "Check `vapor land --list` and verify the merge conflicts on GitHub.",
         WORKFLOW_ACTION => "Inspect the workflow on GitHub. Vapor keeps watching the pull request.",
+        detail if detail.starts_with(CHECK_ACTION) => {
+            "A check asks for action. Open it on GitHub to see what it needs. Vapor keeps watching the pull request."
+        }
         RERUN_INCOMPLETE => {
             "Retry results are incomplete. Compare `vapor land --list` with the jobs on GitHub."
         }
@@ -2050,6 +2055,15 @@ mod tests {
         let report = evaluate_session_sweep(&input);
         assert_eq!(report.findings[0].kind, SweepKind::StalledLanding);
         assert!(report.findings[0].next_step.contains("workflow"));
+        for phase in ["checking", "failed"] {
+            input.landings[0].phase = phase.into();
+            input.landings[0].detail = format!("{CHECK_ACTION}DCO");
+            let report = evaluate_session_sweep(&input);
+            assert_eq!(report.findings[0].kind, SweepKind::StalledLanding);
+            let next = &report.findings[0].next_step;
+            assert!(next.starts_with("A check asks for action. "), "{next}");
+        }
+        input.landings[0].phase = "checking".into();
         input.landings[0].detail.clear();
         input.landings[0].next_poll_secs = Some(input.now_secs - input.stale_after_secs);
         let report = evaluate_session_sweep(&input);

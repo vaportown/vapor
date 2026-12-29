@@ -565,11 +565,10 @@ fn check_context(node: &Value) -> Result<(Check, Option<CheckRun<'_>>), String> 
         "SUCCESS" => Bucket::Pass,
         "NEUTRAL" | "SKIPPED" => Bucket::Skipping,
         "CANCELLED" => Bucket::Cancel,
-        // Apps and scripts end a check with ACTION_REQUIRED to ask for a change or an
-        // approval. GitHub creates no check for a workflow it holds.
-        "FAILURE" | "ERROR" | "TIMED_OUT" | "STARTUP_FAILURE" | "STALE" | "ACTION_REQUIRED" => {
-            Bucket::Fail
-        }
+        // An app or a script ends a check so to ask for a change or an approval. GitHub
+        // creates no check for a workflow it holds.
+        "ACTION_REQUIRED" => Bucket::ActionRequired,
+        "FAILURE" | "ERROR" | "TIMED_OUT" | "STARTUP_FAILURE" | "STALE" => Bucket::Fail,
         _ => Bucket::Pending,
     };
     let check = Check {
@@ -2034,9 +2033,6 @@ fn timeout_message(row: &LandingRow, waiting: bool) -> String {
 /// The words that end a failure the landing watches on: the session is told to
 /// push a fix.
 const WATCHES: &str = "Fix it and push. Vapor watches the new commit.";
-/// The same for a failure without a log. Some apps end a check while they wait for
-/// approval, as Google Cloud Build does for a pull request from a fork.
-const WATCHES_UNSAVED: &str = "If the check waits for approval, leave that to a maintainer. Otherwise, fix it and push. Vapor watches the new commit.";
 /// The words that end a line of a landing that ended when 24 hours passed.
 const STOPPED: &str = "Vapor stopped watching after 24 hours. Run `vapor land --no-merge` again.";
 const LOG_IN: &str = "The end of its log is in ";
@@ -2057,15 +2053,6 @@ enum Log<'a> {
 impl<'a> Log<'a> {
     fn of(log: Option<&'a Path>) -> Self {
         log.map_or(Self::Unsaved, |path| Self::Saved(typable(path)))
-    }
-
-    /// The words that end a line about a failure with this log, while the landing
-    /// watches for a fix.
-    fn watches(self) -> &'static str {
-        match self {
-            Self::Unsaved => WATCHES_UNSAVED,
-            Self::Saved(_) => WATCHES,
-        }
     }
 
     /// The sentences that can name the log in a line, the fullest first.
@@ -2110,17 +2097,10 @@ pub(crate) enum FailedOn {
     TimedOut,
 }
 
-fn failure_line(
-    on: FailedOn,
-    label: &str,
-    check: &str,
-    sha: &str,
-    log: &str,
-    watches: &str,
-) -> String {
+fn failure_line(on: FailedOn, label: &str, check: &str, sha: &str, log: &str) -> String {
     match on {
         FailedOn::Watched => format!(
-            "The check {check} failed on pull request {label} at commit {sha}. {log} {watches}"
+            "The check {check} failed on pull request {label} at commit {sha}. {log} {WATCHES}"
         ),
         FailedOn::Merged => format!(
             "Pull request {label} merged, and the check {check} failed on its merged commit {sha}. {log}"
@@ -2152,6 +2132,61 @@ fn fit(labels: &[String], phrases: &[String], line: impl Fn(&str, &str) -> Strin
         .unwrap_or_else(|| line(bare, last))
 }
 
+/// How many of the checks that ask for action a message names.
+const ASKS_NAMED: usize = 5;
+
+/// The names of the checks that ask for action, as a line can carry them.
+fn asking_names(asks: &[Check]) -> Vec<String> {
+    let mut names: Vec<String> = asks
+        .iter()
+        .map(|check| sanitize_check_name(&check.name))
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// The words that say which checks ask for action, the fullest first: `The checks A, B,
+/// and C ask for action`, then `The checks A, B, and 1 more ask for action`.
+fn who_asks(names: &[String]) -> Vec<String> {
+    if let [name] = names {
+        return vec![format!("The check {name} asks for action")];
+    }
+    let most = names.len().min(ASKS_NAMED);
+    let named = (1..=most).rev().map(|shown| {
+        let mut list = names[..shown].to_vec();
+        if shown < names.len() {
+            list.push(format!("{} more", names.len() - shown));
+        }
+        let list = vapor_core::usage_outlook::series(&list);
+        format!("The checks {list} ask for action")
+    });
+    let mut named: Vec<String> = named.collect();
+    if named.is_empty() {
+        named.push("A check asks for action".into());
+    }
+    named
+}
+
+/// The line about checks that ask for action, after the words of [`who_asks`]. The
+/// repository in its command gives way first, since the line names it already.
+fn check_action_line(who: &str, many: bool, label: &str, state: &LandingState) -> String {
+    let sha = short(&state.head_sha);
+    let (them, one) = if many { ("them", "one") } else { ("it", "it") };
+    let line = |of: &str| {
+        format!(
+            "{who} on pull request {label} at commit {sha}. Run `gh pr checks {}{of}` to find {them}. If {one} asks for a change, such as a sign-off, fix the commits and push to the same branch. If {one} waits for approval, leave that to a maintainer. Vapor keeps watching.",
+            state.pr
+        )
+    };
+    let full = line(&format!(" -R {}", state.repo));
+    if valid_repo(&state.repo) && full.chars().count() <= LINE_MAX {
+        full
+    } else {
+        line("")
+    }
+}
+
 /// The one line a session is sent, which the wrapper types after `Vapor: `. Every
 /// part is fixed text, a number, seven hex digits, a sanitized check name, the
 /// repository a landing took, or the path of a file this daemon wrote.
@@ -2159,7 +2194,8 @@ fn fit(labels: &[String], phrases: &[String], line: impl Fn(&str, &str) -> Strin
 /// A pull request is named with its repository, `owner/name#84`. In the rare line
 /// that would pass [`LINE_MAX`] that way (a long repository, check name, and log
 /// path at once), it is named `name#84`, then the path gives way to the folder it
-/// is in, and only then is the pull request named by its number alone.
+/// is in, and only then is the pull request named by its number alone. In a line about
+/// checks that ask for action, a count takes the place of their names in the same way.
 pub fn message(kind: NotifyKind, state: &LandingState, log: Option<&Path>) -> String {
     let pr = state.pr;
     let sha = short(&state.head_sha);
@@ -2168,10 +2204,13 @@ pub fn message(kind: NotifyKind, state: &LandingState, log: Option<&Path>) -> St
         .as_ref()
         .map_or_else(|| "check".to_owned(), |c| sanitize_check_name(&c.name));
     let labels = pr_labels(&state.repo, pr);
-    let log = Log::of(log);
-    let (phrases, watches) = (log.phrases(&state.repo, pr), log.watches());
+    let asking = asking_names(&state.asks);
+    let phrases = match kind {
+        NotifyKind::CheckAction => who_asks(&asking),
+        _ => Log::of(log).phrases(&state.repo, pr),
+    };
     fit(&labels, &phrases, |label, log| match kind {
-        NotifyKind::Failed => failure_line(FailedOn::Watched, label, &check, sha, log, watches),
+        NotifyKind::Failed => failure_line(FailedOn::Watched, label, &check, sha, log),
         NotifyKind::Rerun => {
             let result = match base_detail(&state.detail) {
                 RERUN_CONFLICT => {
@@ -2192,6 +2231,7 @@ pub fn message(kind: NotifyKind, state: &LandingState, log: Option<&Path>) -> St
         NotifyKind::MergeFailed => merge_failed_line(label, sha, false),
         NotifyKind::Conflicting => conflicting_line(label, sha, false),
         NotifyKind::WorkflowAction => workflow_action_line(label, sha),
+        NotifyKind::CheckAction => check_action_line(log, asking.len() > 1, label, state),
     })
 }
 
@@ -2248,11 +2288,10 @@ pub(crate) fn failure_again(stored: &str, state: &LandingState, on: FailedOn) ->
     let rest = stored.strip_prefix("The check ")?;
     let (check, rest) = rest.split_once(" failed on pull request ")?;
     let rest = rest.split_once(" at commit ")?.1;
-    let rest = rest.strip_prefix(sha)?.strip_prefix(". ")?;
-    // Vapor 0.8.21 and earlier end a line the same way with and without a log.
-    let phrase = [WATCHES, WATCHES_UNSAVED]
-        .iter()
-        .find_map(|watches| rest.strip_suffix(watches))?
+    let phrase = rest
+        .strip_prefix(sha)?
+        .strip_prefix(". ")?
+        .strip_suffix(WATCHES)?
         .strip_suffix(' ')?;
     if sanitize_check_name(check) != check {
         return None;
@@ -2261,7 +2300,7 @@ pub(crate) fn failure_again(stored: &str, state: &LandingState, on: FailedOn) ->
     Some(fit(
         &pr_labels(&state.repo, state.pr),
         &log.phrases(&state.repo, state.pr),
-        |label, phrase| failure_line(on, label, check, sha, phrase, log.watches()),
+        |label, log| failure_line(on, label, check, sha, log),
     ))
 }
 
@@ -2433,6 +2472,10 @@ pub(crate) fn plan_inbox(
                     // A conflict can appear or clear while the session is busy.
                     texts.insert(at, message(NotifyKind::Rerun, state, None));
                 }
+                (Some(Line::CheckAction { .. }), _, Some(state)) => {
+                    // So can another check that asks for action.
+                    texts.insert(at, message(NotifyKind::CheckAction, state, None));
+                }
                 (Some(Line::MergeFailed { .. }), _, Some(state)) if state.timed_out() => {
                     texts.insert(at, merge_failed_again(state));
                 }
@@ -2570,7 +2613,10 @@ async fn observe(
         let reply = checks?;
         if view.state != PrState::Merged
             && view.action_required != Some(true)
-            && !reply.checks.iter().any(|c| c.bucket.failed())
+            && !reply
+                .checks
+                .iter()
+                .any(|c| c.bucket.failed() || c.bucket == Bucket::ActionRequired)
         {
             let again = forge.reviewed_pr_for_url(url, repo, pr).await?;
             queue.read(&again);
@@ -2735,6 +2781,7 @@ impl DaemonState {
                 Some(Line::MergeFailed { .. }) => "Merge failure message",
                 Some(Line::Conflicting { .. }) => "Merge-conflict message",
                 Some(Line::WorkflowAction { .. }) => "Workflow action message",
+                Some(Line::CheckAction { .. }) => "Check action message",
                 Some(Line::Merged) => "Merge message",
                 Some(Line::AdvisoryFailed) => "Advisory check message",
                 Some(Line::NoChecks) => "No-checks message",
@@ -3068,12 +3115,13 @@ impl DaemonState {
         let target_sha = explicit_expected.unwrap_or(initial_view.head_sha.as_str());
         let pre_head = pre_head.as_deref();
         let parsed_current = serde_json::from_str::<LandingState>(&row.state_json).ok();
-        // A retarget or workflow approval can change the result on the same commit.
+        // A retarget or an approval can change the result on the same commit.
         let stale_poll = parsed_current
             .as_ref()
             .filter(|state| {
                 state.base_ref != initial_view.base_ref
                     || base_detail(&state.detail) == WORKFLOW_ACTION
+                    || state.asks_for_action()
             })
             .map(|state| state.observations);
         let mut effective_watched_sha = target_sha.to_owned();
@@ -3306,6 +3354,30 @@ impl DaemonState {
 
         let rerun = format!("vapor land --no-merge --wait {}", row.url);
 
+        // An earlier failure on this commit can have passed on retry. What a check asks for
+        // is the work left.
+        if state.asks_for_action() {
+            let asking = asking_names(&state.asks);
+            let one = if asking.len() > 1 { "one" } else { "it" };
+            let mut summary = format!(
+                "{} on pull request {repo}#{pr} at commit {sha}.",
+                who_asks(&asking)[0]
+            );
+            let links = state.asks.iter().map(|check| brief(&check.link));
+            for link in links.filter(|link| !link.is_empty()).take(ASKS_NAMED) {
+                summary.push_str(&format!("\nCheck URL: {link}"));
+            }
+            summary.push_str(&format!(
+                "\nIf {one} asks for a change, such as a sign-off, fix the commits, push to the same branch, and run `{rerun}` again. If {one} waits for approval, leave that to a maintainer."
+            ));
+            if state.phase == LandingPhase::Failed {
+                summary.push_str(
+                    "\nA check failed on this commit earlier, so Vapor waits for a new commit.",
+                );
+            }
+            return Ok((Some((1, summary)), record));
+        }
+
         if state.phase == LandingPhase::Failed {
             let check_name = state
                 .failed_check
@@ -3326,8 +3398,7 @@ impl DaemonState {
             {
                 summary.push_str(&format!("\nCheck URL: {link}"));
             }
-            let saved = self.saved_landing_log_path(&row.id, &state);
-            if let Some(log_path) = &saved {
+            if let Some(log_path) = self.saved_landing_log_path(&row.id, &state) {
                 let clean_path: String = log_path
                     .to_string_lossy()
                     .chars()
@@ -3360,17 +3431,9 @@ impl DaemonState {
                 RERUN_INCOMPLETE => summary.push_str(
                     "\nThe latest results are incomplete. Vapor waits for a new commit.",
                 ),
-                _ => {
-                    // The saved log says nothing about another check that failed later.
-                    let fix = if saved.is_some() && *current == check_name {
-                        "Fix"
-                    } else {
-                        "If the check waits for approval, leave that to a maintainer. Otherwise, fix"
-                    };
-                    summary.push_str(&format!(
-                        "\n{fix} the failure, push to the same branch, and run `{rerun}` again."
-                    ));
-                }
+                _ => summary.push_str(&format!(
+                    "\nFix the failure, push to the same branch, and run `{rerun}` again."
+                )),
             }
             return Ok((Some((1, summary)), record));
         }
@@ -5018,7 +5081,7 @@ mod tests {
         for (replaced, expected) in [
             ("FAILURE", Bucket::Fail),
             ("CANCELLED", Bucket::Cancel),
-            ("ACTION_REQUIRED", Bucket::Fail),
+            ("ACTION_REQUIRED", Bucket::ActionRequired),
         ] {
             let old = run(1, "Checks", "pull_request", replaced, before);
             for checks in [read(&old, &pass), read(&pass, &old)] {
@@ -5491,6 +5554,7 @@ mod tests {
             workflow: "CI".into(),
             link: String::new(),
         });
+        state.asks = vec![asks("sign\noff `$(halt)` @all")];
         let log = Path::new("/home/u/.local/state/vapor/landings/l-1/358e171-build.log");
         let failed = message(NotifyKind::Failed, &state, Some(log));
         assert_eq!(
@@ -5512,12 +5576,7 @@ mod tests {
         assert!(file_check_name(&"x".repeat(200)).len() == FILE_CHECK_NAME);
         assert_eq!(file_check_name("\u{1b}"), "check");
         let bare = message(NotifyKind::Failed, &state, None);
-        assert!(
-            bare.ends_with(
-                " No log was saved. Run `gh pr checks 84 -R vaportown/vapor` to find it. If the check waits for approval, leave that to a maintainer. Otherwise, fix it and push. Vapor watches the new commit."
-            ),
-            "{bare}"
-        );
+        assert!(bare.contains("No log was saved. Run `gh pr checks 84 -R vaportown/vapor`"));
         // A head commit that is not a commit id never reaches a message.
         state.head_sha = "$(reboot)".into();
         for kind in [
@@ -5526,10 +5585,14 @@ mod tests {
             NotifyKind::Merged,
             NotifyKind::NoChecks,
             NotifyKind::MergeFailed,
+            NotifyKind::CheckAction,
         ] {
             let line = message(kind, &state, None);
             assert!(line.starts_with(char::is_uppercase), "{line}");
-            assert!(!line.contains("reboot") && !line.contains('\n'), "{line}");
+            assert!(
+                !line.contains("reboot") && !line.contains(['$', '@', '\n']),
+                "{line}"
+            );
             // Every line names the repository: two have the same number.
             assert!(line.contains("vaportown/vapor#84"), "{line}");
         }
@@ -5543,8 +5606,83 @@ mod tests {
             message(NotifyKind::Merged, &state, None),
             "Pull request #84 merged."
         );
+        for kind in [NotifyKind::Failed, NotifyKind::CheckAction] {
+            let line = message(kind, &state, None);
+            assert!(
+                line.contains(" pull request #84 ")
+                    && line.contains("Run `gh pr checks 84` to find it."),
+                "{line}"
+            );
+        }
+    }
+
+    fn asks(name: &str) -> Check {
+        Check {
+            name: name.into(),
+            bucket: Bucket::ActionRequired,
+            workflow: String::new(),
+            link: String::new(),
+        }
+    }
+
+    // [land.commit] One line covers every check that asks for action.
+    #[test]
+    fn a_line_names_the_checks_that_ask_for_action_as_far_as_they_fit() {
+        let mut state = LandingState::new("acme/door", 7, "", true, 0);
+        state.head_sha = HEAD.into();
+        state.asks = vec![asks("DCO")];
+        assert_eq!(
+            message(NotifyKind::CheckAction, &state, None),
+            "The check DCO asks for action on pull request acme/door#7 at commit 358e171. Run `gh pr checks 7 -R acme/door` to find it. If it asks for a change, such as a sign-off, fix the commits and push to the same branch. If it waits for approval, leave that to a maintainer. Vapor keeps watching."
+        );
+        let mut line = |names: &[&str], repo: &str| {
+            assert!(valid_repo(repo), "{repo}");
+            state.repo = repo.into();
+            state.asks = names.iter().map(|name| asks(name)).collect();
+            let line = message(NotifyKind::CheckAction, &state, None);
+            assert!("Vapor: ".len() + line.chars().count() <= 500, "{line}");
+            line
+        };
+        assert_eq!(
+            line(&["Cloud Build", "DCO"], "acme/door"),
+            "The checks Cloud-Build and DCO ask for action on pull request acme/door#7 at commit 358e171. Run `gh pr checks 7 -R acme/door` to find them. If one asks for a change, such as a sign-off, fix the commits and push to the same branch. If one waits for approval, leave that to a maintainer. Vapor keeps watching."
+        );
+        // Two names that read the same are one check to the reader.
+        assert!(line(&["a b", "a  b"], "acme/door").starts_with("The check a-b asks for action "));
         assert!(
-            message(NotifyKind::Failed, &state, None).contains("Run `gh pr checks 84` to find it.")
+            line(&["a", "b", "c", "d", "e"], "acme/door")
+                .starts_with("The checks a, b, c, d, and e ask for action on ")
+        );
+        assert!(
+            line(&["a", "b", "c", "d", "e", "f", "g"], "acme/door")
+                .starts_with("The checks a, b, c, d, e, and 2 more ask for action on ")
+        );
+        // Long names give way to a count, and the command's repository before them.
+        let long = ["a", "b", "c"].map(|first| first.repeat(CHECK_NAME_MAX));
+        let long = long.each_ref().map(String::as_str);
+        let [a, b, _] = long;
+        let two = line(&long[..2], "acme/door");
+        assert!(
+            two.starts_with(&format!("The checks {a} and {b} ask for action on "))
+                && two.contains("acme/door#7 ")
+                && two.contains(" -R acme/door`"),
+            "{two}"
+        );
+        let three = line(&long, "acme/door");
+        assert!(
+            three.starts_with(&format!(
+                "The checks {a}, {b}, and 1 more ask for action on "
+            )) && three.contains("acme/door#7 ")
+                && three.contains(" -R acme/door`"),
+            "{three}"
+        );
+        let repo = format!("{}/{}", "o".repeat(15), "n".repeat(15));
+        let two = line(&long[..2], &repo);
+        assert!(
+            two.starts_with(&format!("The checks {a} and {b} ask for action on "))
+                && two.contains(&format!(" pull request {repo}#7 "))
+                && two.contains(" Run `gh pr checks 7` to find them. "),
+            "{two}"
         );
     }
 
@@ -5560,6 +5698,9 @@ mod tests {
             workflow: "CI".into(),
             link: String::new(),
         });
+        state.asks = (0..12)
+            .map(|n| asks(&format!("{n}-{}", "c".repeat(200))))
+            .collect();
         let longest = PathBuf::from(format!("/{}", "p".repeat(LOG_PATH - 1)));
         let deep = PathBuf::from(format!("/{}", "p".repeat(150)));
         // A repository of an ordinary length, the whole check name, and a deep path.
@@ -5610,6 +5751,7 @@ mod tests {
                 NotifyKind::Merged,
                 NotifyKind::NoChecks,
                 NotifyKind::MergeFailed,
+                NotifyKind::CheckAction,
             ] {
                 for log in [None, Some(longest.as_path())] {
                     let line = message(kind, &state, log);
@@ -5683,6 +5825,7 @@ mod tests {
                 | NotifyKind::NoChecks
                 | NotifyKind::MergeFailed
                 | NotifyKind::WorkflowAction
+                | NotifyKind::CheckAction
                 | NotifyKind::Conflicting => work(line),
             }
         };
@@ -5694,6 +5837,7 @@ mod tests {
                 conflicting: false,
                 action_required: false,
                 failed_check: None,
+                asking_check: None,
                 latest_external_activity_at: None,
                 latest_external_author: None,
                 latest_external_excerpt: None,
@@ -5805,6 +5949,7 @@ mod tests {
                         landing(NotifyKind::MergeFailed),
                         landing(NotifyKind::Conflicting),
                         landing(NotifyKind::WorkflowAction),
+                        landing(NotifyKind::CheckAction),
                         again(FailedOn::Merged),
                         again(FailedOn::TimedOut),
                         work(conflicting_again(&state)),
@@ -6057,16 +6202,11 @@ mod tests {
             Some(stored.as_str())
         );
         let unsaved = message(NotifyKind::Failed, &state, None);
-        // Vapor 0.8.21 and earlier end this line like one with a log.
-        let older = unsaved.replace(WATCHES_UNSAVED, WATCHES);
-        assert_ne!(older, unsaved);
-        for stored in [&unsaved, &older] {
-            assert!(
-                failure_again(stored, &state, FailedOn::Merged)
-                    .unwrap()
-                    .ends_with("commit 358e171. No log was saved. Run `gh pr checks 84 -R vaportown/vapor` to find it.")
-            );
-        }
+        assert!(
+            failure_again(&unsaved, &state, FailedOn::Merged)
+                .unwrap()
+                .ends_with("commit 358e171. No log was saved. Run `gh pr checks 84 -R vaportown/vapor` to find it.")
+        );
         let folder = message(NotifyKind::Failed, &state, Some(Path::new("/a@b/x.log")));
         assert!(
             failure_again(&folder, &state, FailedOn::Merged)
@@ -6570,10 +6710,10 @@ mod tests {
         );
     }
 
-    // [land.commit] GitHub holds a workflow before it creates a check. A check that
-    // asks for action comes from an app or a script, and it blocks the commit.
+    // [land.commit] An app or a script ends a check with `action_required` to ask for
+    // something, such as a sign-off. That says nothing about a workflow GitHub holds.
     #[tokio::test]
-    async fn a_check_that_asks_for_action_fails_the_commit() {
+    async fn a_check_that_asks_for_action_is_named_to_the_waiter() {
         let script = serde_json::json!({"event":"pull_request","workflow":{"name":"Review"}});
         for (name, link, run) in [
             ("DCO", "https://probot.github.io/apps/dco/", Value::Null),
@@ -6581,51 +6721,131 @@ mod tests {
         ] {
             let h = WaitHarness::new().await;
             let mut pr = h.forge.0.lock().unwrap().pr.clone();
-            let page = serde_json::json!([{"data":{"repository":{"object":{
-                "oid":pr.head_sha, "statusCheckRollup":{"contexts":{
-                    "totalCount":1, "pageInfo":{"hasNextPage":false}, "nodes":[{
-                        "__typename":"CheckRun", "name":name, "status":"COMPLETED",
-                        "conclusion":"ACTION_REQUIRED", "startedAt":"2026-12-29T09:00:00Z",
-                        "detailsUrl":link, "isRequired":false, "checkSuite":{"workflowRun":run}
-                    }]
-                }}
-            }}}}])
-            .to_string();
+            let head = pr.head_sha.clone();
+            let page = |conclusion: &str| {
+                serde_json::json!([{"data":{"repository":{"object":{
+                    "oid":head, "statusCheckRollup":{"contexts":{
+                        "totalCount":1, "pageInfo":{"hasNextPage":false}, "nodes":[{
+                            "__typename":"CheckRun", "name":name, "status":"COMPLETED",
+                            "conclusion":conclusion, "startedAt":"2026-12-29T09:00:00Z",
+                            "detailsUrl":link, "isRequired":true, "checkSuite":{"workflowRun":run}
+                        }]
+                    }}
+                }}}}])
+                .to_string()
+            };
             // GitHub holds workflows of forks only.
             let own = serde_json::json!({"isCrossRepository":false});
-            read_checks(&own, &mut pr, &page, async { panic!("read the runs") })
+            let asks = page("ACTION_REQUIRED");
+            read_checks(&own, &mut pr, &asks, async { panic!("read the runs") })
                 .await
                 .unwrap();
-            // It holds a workflow of the same commit here. The failed check comes first.
+            // It holds one of this commit too. The check comes first.
             let fork = serde_json::json!({"isCrossRepository":true});
-            let reply = read_checks(&fork, &mut pr, &page, async { Some(true) }).await;
+            let read = read_checks(&fork, &mut pr, &asks, async { Some(true) })
+                .await
+                .unwrap();
             assert_eq!(pr.action_required, Some(true), "{name}");
-            h.forge
-                .update(|f| (f.pr, f.checks) = (pr, reply.unwrap().checks));
+            h.forge.update(|f| {
+                (f.pr, f.checks, f.required) = (pr.clone(), read.checks, read.required)
+            });
             let request = serde_json::json!({"repo":"o/r","pr":7,"url":"","merge":false});
+            let start = "/v1/landings/wait";
             let (_, first) = h
-                .http("POST", "/v1/landings/wait", Some(WAIT_TOKEN), Some(request))
+                .http("POST", start, Some(WAIT_TOKEN), Some(request.clone()))
                 .await;
             let id = first["landing"]["id"].as_str().unwrap();
             let db = h.state.landing_store().unwrap();
             let now = db.landing(id).unwrap().unwrap().created;
-            // A failure without a log has to be there on two polls.
-            for later in [1, 21] {
-                h.state.landing_tick(now + later).await.unwrap();
-            }
-            let poll = serde_json::json!({"waiter_id":first["waiter_id"],"timeout_ms":0});
+            h.state.landing_tick(now + 1).await.unwrap();
+            let poll = |waiter: &Value| serde_json::json!({"waiter_id":waiter["waiter_id"],"timeout_ms":0});
             let path = format!("/v1/landings/{id}/wait");
-            let (_, told) = h.http("POST", &path, Some(WAIT_TOKEN), Some(poll)).await;
+            let (_, told) = h
+                .http("POST", &path, Some(WAIT_TOKEN), Some(poll(&first)))
+                .await;
             assert_eq!(told["exit_code"], 1, "{told}");
             let summary = told["summary"].as_str().unwrap();
-            let failed = format!("The check {name} failed on pull request o/r#7 at commit ");
-            assert!(summary.starts_with(&failed), "{summary}");
-            assert!(summary.contains(link), "{summary}");
-            let next = "\nIf the check waits for approval, leave that to a maintainer. Otherwise, fix the failure, push to the same branch, and run `vapor land ";
-            assert!(summary.contains(next), "{summary}");
+            let asked =
+                format!("The check {name} asks for action on pull request o/r#7 at commit ");
+            assert!(summary.starts_with(&asked), "{summary}");
+            assert!(
+                summary.contains(&format!("\nCheck URL: {link}\n")),
+                "{summary}"
+            );
+            assert!(
+                summary.contains("push to the same branch, and run `vapor land "),
+                "{summary}"
+            );
+            assert!(summary.contains("leave that to a maintainer"), "{summary}");
             assert!(!summary.contains(WORKFLOW_ACTION), "{summary}");
-            assert_eq!(db.landing(id).unwrap().unwrap().phase, "failed");
+            assert_eq!(db.landing(id).unwrap().unwrap().phase, "checking");
+
+            // It can pass on the same commit. The next waiter hears of that, not of the
+            // request the last poll found.
+            let read = read_checks(&fork, &mut pr, &page("SUCCESS"), async { Some(false) })
+                .await
+                .unwrap();
+            h.forge.update(|f| (f.pr, f.checks) = (pr, read.checks));
+            let (_, next) = h.http("POST", start, Some(WAIT_TOKEN), Some(request)).await;
+            let (_, stale) = h
+                .http("POST", &path, Some(WAIT_TOKEN), Some(poll(&next)))
+                .await;
+            assert_eq!(stale["done"], false, "{stale}");
+            h.state.landing_tick(now + 22).await.unwrap();
+            let (_, passed) = h
+                .http("POST", &path, Some(WAIT_TOKEN), Some(poll(&next)))
+                .await;
+            assert_eq!(passed["exit_code"], 0, "{passed}");
         }
+    }
+
+    // [land.commit] A failure that passed on retry leaves what the other checks ask for.
+    #[tokio::test]
+    async fn the_waiter_of_a_failed_watch_hears_which_checks_ask_for_action() {
+        let h = WaitHarness::new().await;
+        h.adopt_session("original").await;
+        let request = wait_for_original();
+        let watch = h.state.register_landing(request).await.unwrap().landing;
+        let now = DaemonState::now_secs();
+        let lint = h.forge.0.lock().unwrap().checks[0].clone();
+        let app = |name, link: &str| Check {
+            link: link.into(),
+            ..asks(name)
+        };
+        for (at, bucket) in [
+            (5, Bucket::Fail),
+            (605, Bucket::Fail),
+            (1_205, Bucket::Pass),
+        ] {
+            let lint = Check {
+                bucket,
+                ..lint.clone()
+            };
+            let build = app("Cloud Build", "https://ci.example/build/1");
+            let checks = vec![lint, build, app("DCO", "https://ci.example/dco/2")];
+            h.forge.update(|f| f.checks = checks);
+            h.state.landing_tick(now + at).await.unwrap();
+        }
+        let db = h.state.landing_store().unwrap();
+        let (told, record) = h
+            .state
+            .evaluate_wait(&db, &watch.id, None, None, None)
+            .unwrap();
+        assert_eq!(record.phase, LandingPhase::Failed);
+        let (code, summary) = told.expect("a result");
+        assert_eq!(code, 1);
+        assert!(
+            summary.starts_with(
+                "The checks Cloud-Build and DCO ask for action on pull request vaportown/vapor#85 at commit 358e171.\nCheck URL: https://ci.example/build/1\nCheck URL: https://ci.example/dco/2\nIf one asks for a change, "
+            ),
+            "{summary}"
+        );
+        assert!(
+            summary.ends_with(
+                "\nA check failed on this commit earlier, so Vapor waits for a new commit."
+            ),
+            "{summary}"
+        );
     }
 
     // [land.commit] A workflow that GitHub holds has no check. The other checks of the
@@ -7687,7 +7907,6 @@ mod tests {
             "{summary}"
         );
         assert!(summary.contains("Saved log tail: "), "{summary}");
-        assert!(summary.contains("\nFix the failure, push"), "{summary}");
         assert!(
             summary.contains("run `vapor land --no-merge --wait https://github.com/vaportown/vapor/pull/84` again."),
             "{summary}"
@@ -8869,9 +9088,5 @@ mod tests {
         );
         assert!(summary.contains("Saved log tail: "), "{summary}");
         assert!(!summary.contains("job/9002"), "{summary}");
-        assert!(
-            summary.contains("\nIf the check waits for approval, leave that to a maintainer."),
-            "{summary}"
-        );
     }
 }

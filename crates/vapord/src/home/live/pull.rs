@@ -78,9 +78,16 @@ pub(in crate::home) fn landing_line(row: &vapor_store::landings::SessionLanding)
     }
     let checks: Checks = serde_json::from_str(&row.state_json).unwrap_or_default();
     let detail = crate::landing::base_detail(&checks.detail);
+    let needs_action = detail == vapor_core::landing::WORKFLOW_ACTION
+        || detail.starts_with(vapor_core::landing::CHECK_ACTION);
     let label = match row.phase {
         LandingPhase::Merged | LandingPhase::Abandoned => return None,
         LandingPhase::Advisory => "merged, checking other jobs".into(),
+        _ if row.cancelling && row.phase != LandingPhase::Failed => "cancelling".into(),
+        // A narrow tile may cut off the repository name.
+        _ if needs_action => {
+            return Some(format!("CI needs action on {}#{}", row.repo, row.pr));
+        }
         LandingPhase::Failed => match detail {
             vapor_core::landing::RERUN_CONFLICT => "checks passed, merge conflicts",
             vapor_core::landing::RERUN_INCOMPLETE => "rerun incomplete",
@@ -89,11 +96,6 @@ pub(in crate::home) fn landing_line(row: &vapor_store::landings::SessionLanding)
             _ => "checks failed",
         }
         .into(),
-        _ if row.cancelling => "cancelling".into(),
-        // A narrow tile may cut off the repository name.
-        _ if detail == vapor_core::landing::WORKFLOW_ACTION => {
-            return Some(format!("CI needs action on {}#{}", row.repo, row.pr));
-        }
         _ if detail == "held by the hold label" => "held".into(),
         _ if detail == "draft" => "draft".into(),
         _ if detail.starts_with("has merge conflicts") => "merge conflicts".into(),

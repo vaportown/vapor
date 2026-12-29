@@ -153,6 +153,7 @@ async fn inspect_pr_view(
         && value["isCrossRepository"] == true
         && valid_sha(&obs.head_sha)
         && obs.failed_check.is_none()
+        && obs.asking_check.is_none()
         && value["statusCheckRollup"]
             .as_array()
             .is_some_and(|checks| checks.iter().all(Value::is_object))
@@ -198,7 +199,15 @@ fn parse_pr_observation(value: &Value) -> Result<PrLiveObservation, String> {
         .and_then(parse_rfc3339_secs)
         .unwrap_or(0);
 
+    let name = |check: &Value| {
+        check
+            .get("name")
+            .or_else(|| check.get("context"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
     let mut failed_check = None;
+    let mut asking_check: Option<String> = None;
     if let Some(checks) = value["statusCheckRollup"].as_array() {
         for check in checks {
             let conclusion = check
@@ -210,14 +219,12 @@ fn parse_pr_observation(value: &Value) -> Result<PrLiveObservation, String> {
                 .get("status")
                 .is_none_or(|status| status == "COMPLETED");
             match conclusion.to_ascii_uppercase().as_str() {
-                "FAILURE" | "ERROR" | "TIMED_OUT" | "CANCELLED" | "ACTION_REQUIRED"
-                    if completed && failed_check.is_none() =>
-                {
-                    failed_check = check
-                        .get("name")
-                        .or_else(|| check.get("context"))
-                        .and_then(Value::as_str)
-                        .map(str::to_owned);
+                // Two of them can ask at once. Name the same one on every read.
+                "ACTION_REQUIRED" if state == PrState::Open && completed => {
+                    asking_check = asking_check.into_iter().chain(name(check)).min();
+                }
+                "FAILURE" | "ERROR" | "TIMED_OUT" | "CANCELLED" if failed_check.is_none() => {
+                    failed_check = name(check);
                 }
                 _ => {}
             }
@@ -272,6 +279,7 @@ fn parse_pr_observation(value: &Value) -> Result<PrLiveObservation, String> {
         head_sha,
         conflicting,
         failed_check,
+        asking_check,
         action_required: false,
         latest_external_activity_at,
         latest_external_author,
@@ -1119,10 +1127,10 @@ mod tests {
         );
     }
 
-    // [land.commit]
+    // [land.commit] The check is no workflow that GitHub holds, and it clears on a retry.
     #[tokio::test]
-    async fn a_check_that_asks_for_action_is_a_failed_check() {
-        for (status, conclusion, failed) in [
+    async fn a_check_that_asks_for_action_is_named_until_it_runs_again() {
+        for (status, conclusion, asks) in [
             ("COMPLETED", "ACTION_REQUIRED", Some("DCO")),
             ("IN_PROGRESS", "ACTION_REQUIRED", None),
             ("IN_PROGRESS", "", None),
@@ -1135,24 +1143,35 @@ mod tests {
             let mut read_runs = false;
             let obs = inspect_pr_view(&view.to_string(), "", "org/repo", 7, async |_, _, _, _| {
                 read_runs = true;
-                Some(false)
+                Some(true)
             })
             .await
             .unwrap();
-            assert_eq!(obs.failed_check.as_deref(), failed, "{status} {conclusion}");
-            assert!(!obs.action_required, "{status} {conclusion}");
-            // Report the check first. The next commit gets its own read of the runs.
-            assert_eq!(read_runs, failed.is_none(), "{status} {conclusion}");
+            assert_eq!(obs.asking_check.as_deref(), asks, "{status} {conclusion}");
+            assert_eq!(obs.failed_check, None, "{status} {conclusion}");
+            // The check comes first, so its workflows can wait for the next look.
+            assert_eq!(read_runs, asks.is_none(), "{status} {conclusion}");
+            assert_eq!(obs.action_required, asks.is_none(), "{status} {conclusion}");
         }
-        // A commit status has a state and says nothing about being completed.
-        for (state, failed) in [("FAILURE", true), ("ERROR", true), ("PENDING", false)] {
-            let view = serde_json::json!({
-                "state":"OPEN", "headRefOid":"a".repeat(40),
-                "statusCheckRollup":[{"context":"lint","state":state}]
-            });
-            let check = parse_pr_observation(&view).unwrap().failed_check;
-            assert_eq!(check.as_deref(), failed.then_some("lint"), "{state}");
+        let mut merged = serde_json::json!({
+            "state":"OPEN", "statusCheckRollup":[
+                {"name":"lint","status":"COMPLETED","conclusion":"FAILURE"},
+                {"name":"DCO","status":"COMPLETED","conclusion":"ACTION_REQUIRED"},
+                {"name":"Build","status":"COMPLETED","conclusion":"ACTION_REQUIRED"}
+            ]
+        });
+        // The order GitHub lists them in says nothing about them.
+        for _ in 0..2 {
+            let obs = parse_pr_observation(&merged).unwrap();
+            assert_eq!(obs.failed_check.as_deref(), Some("lint"));
+            assert_eq!(obs.asking_check.as_deref(), Some("Build"));
+            merged["statusCheckRollup"]
+                .as_array_mut()
+                .unwrap()
+                .reverse();
         }
+        merged["state"] = serde_json::json!("MERGED");
+        assert_eq!(parse_pr_observation(&merged).unwrap().asking_check, None);
     }
 
     #[tokio::test]
@@ -1218,6 +1237,7 @@ mod tests {
                 head_sha: "2077b49".into(),
                 conflicting: false,
                 failed_check: None,
+                asking_check: None,
                 action_required: false,
                 latest_external_activity_at: Some(1_796_954_833),
                 latest_external_author: Some("ystreet".into()),
@@ -1256,6 +1276,7 @@ mod tests {
                 head_sha: "e593057".into(),
                 conflicting: false,
                 failed_check: None,
+                asking_check: None,
                 action_required: false,
                 latest_external_activity_at: None,
                 latest_external_author: None,
@@ -1319,6 +1340,7 @@ mod tests {
                 head_sha: "abc1234".into(),
                 conflicting: true,
                 failed_check: None,
+                asking_check: None,
                 action_required: false,
                 latest_external_activity_at: None,
                 latest_external_author: None,

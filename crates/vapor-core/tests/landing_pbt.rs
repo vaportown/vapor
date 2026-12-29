@@ -31,6 +31,7 @@ fn arb_bucket() -> impl Strategy<Value = Bucket> {
         1 => Just(Bucket::Fail),
         1 => Just(Bucket::Skipping),
         1 => Just(Bucket::Cancel),
+        1 => Just(Bucket::ActionRequired),
     ]
 }
 
@@ -130,14 +131,20 @@ fn failing(seen: &Observation) -> bool {
     matches!(seen, Observation::Poll { checks, .. } if checks.iter().any(|c| c.bucket.failed()))
 }
 
+fn asking(seen: &Observation) -> bool {
+    matches!(seen, Observation::Poll { checks, .. }
+        if checks.iter().any(|c| c.bucket == Bucket::ActionRequired))
+}
+
 fn can_wait(state: &LandingState, key: &str) -> bool {
     !state.phase.is_final()
         && (!state.notified(key)
             || (state.phase == LandingPhase::Failed
-                && matches!(
-                    state.detail.as_str(),
-                    vapor_core::landing::RERUN_INCOMPLETE | vapor_core::landing::RERUN_PENDING
-                )
+                && (state.asks_for_action()
+                    || matches!(
+                        state.detail.as_str(),
+                        vapor_core::landing::RERUN_INCOMPLETE | vapor_core::landing::RERUN_PENDING
+                    ))
                 && matches!(Line::parse(key), Some(Line::Rerun { sha }) if sha == state.head_sha)))
 }
 
@@ -191,6 +198,7 @@ proptest! {
                             return Err(TestCaseError::fail("a merge was queued without a poll"));
                         };
                         prop_assert!(!failing(&seen), "queued with a failed check");
+                        prop_assert!(!asking(&seen), "queued while a check asked for action");
                         prop_assert!(before.merge, "queued for a landing that only watches");
                         prop_assert_eq!(sha, &pr.head_sha, "queued for a stale head");
                         prop_assert!(pr.state == PrState::Open && !pr.draft);
@@ -348,7 +356,7 @@ proptest! {
     /// may stop after it queued a step's lines and before it stored the step. Every
     /// line typed is true of the landing when it is typed, a landing that merged
     /// tells the session so, and a failure that stays true on the final head is
-    /// typed in the end.
+    /// typed in the end. Every check that asks for action there had its line.
     #[test]
     fn a_line_is_typed_only_while_it_is_true_and_a_merge_always_reaches_the_session(
         run in prop::collection::vec(
@@ -373,13 +381,15 @@ proptest! {
          -> Result<(), TestCaseError> {
             let waiting: Vec<&str> = queued.iter().map(String::as_str).collect();
             let fates = judge_lines(&waiting, LandingNow::Stored(state));
-            // One line, or a failure on the merged commit and the merge.
-            let picked: Vec<&str> = waiting
+            // One line, or a failure on the merged commit and the merge. One request for
+            // action can come beside it.
+            let (requests, picked): (Vec<&str>, Vec<&str>) = waiting
                 .iter()
                 .zip(&fates)
                 .filter(|(_, f)| **f == LineFate::Type)
                 .map(|(k, _)| *k)
-                .collect();
+                .partition(|k| matches!(Line::parse(k), Some(Line::CheckAction { .. })));
+            prop_assert!(requests.len() <= 1, "{:?}", requests);
             prop_assert!(
                 picked.len() <= 1
                     || (picked.len() == 2
@@ -413,6 +423,16 @@ proptest! {
                                 prop_assert_eq!(&state.head_sha, sha);
                                 prop_assert!(!state.required_ready);
                                 prop_assert_eq!(&state.detail, vapor_core::landing::WORKFLOW_ACTION);
+                            }
+                            Some(Line::CheckAction { sha }) => {
+                                prop_assert_eq!(&state.head_sha, sha);
+                                prop_assert!(!state.required_ready && !state.asks.is_empty());
+                                prop_assert!(matches!(
+                                    state.phase,
+                                    LandingPhase::Checking
+                                        | LandingPhase::Merging
+                                        | LandingPhase::Failed
+                                ));
                             }
                             Some(Line::MergeFailed { sha } | Line::Conflicting { sha }) => {
                                 prop_assert!(state.phase == LandingPhase::Checking || state.timed_out());
@@ -486,6 +506,15 @@ proptest! {
             prop_assert!(typed.contains(&head_failure) || typed.iter().any(|key|
                 matches!(Line::parse(key), Some(Line::Rerun {sha}) if sha == state.head_sha)),
                 "{} never typed: {:?}", head_failure, typed);
+        }
+        // A request goes stale while its check runs again, and that check is no news
+        // when it asks once more.
+        if state.asks_for_action() && !returned {
+            prop_assert!(
+                typed.iter().chain(&dropped).any(|key|
+                    matches!(Line::parse(key), Some(Line::CheckAction { sha }) if sha == state.head_sha)),
+                "{:?} ask for action, and no line said so: {:?}", state.asks, typed
+            );
         }
         if let Some(last) = typed.last() {
             prop_assert_eq!(typed.iter().filter(|t| *t == last).count(), 1);
