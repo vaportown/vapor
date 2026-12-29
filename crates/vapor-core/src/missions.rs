@@ -1060,6 +1060,27 @@ pub fn finished(mission: &MissionRecord, manager: &Manager) -> bool {
         && !manager.has_pending_work()
 }
 
+/// [missions.stop] A worker can start another turn in its pane before the
+/// manager sees it. Activity in the mission chat alone keeps the result.
+pub fn finished_with_sessions(
+    mission: &MissionRecord,
+    manager: &Manager,
+    session: impl Fn(&str) -> Option<SessionState>,
+) -> bool {
+    finished(mission, manager)
+        && !manager.workers.iter().any(|w| {
+            w.stage == Stage::Open
+                && matches!(
+                    w.session.as_deref().and_then(&session),
+                    Some(
+                        SessionState::Working
+                            | SessionState::NeedsYou
+                            | SessionState::WaitingForUsage { .. }
+                    )
+                )
+        })
+}
+
 /// What the list shows. `asked` says whether a question of this mission is open.
 pub fn shown(
     mission: &MissionRecord,
@@ -1069,7 +1090,9 @@ pub fn shown(
 ) -> MissionState {
     match mission.status {
         Status::Paused if manager.stop.asked.is_some() => return MissionState::NeedsYou,
-        Status::Paused if finished(mission, manager) => return MissionState::Done,
+        Status::Paused if finished_with_sessions(mission, manager, &session) => {
+            return MissionState::Done;
+        }
         Status::Paused => return MissionState::Paused,
         Status::Archived => return MissionState::Archived,
         Status::Active => {}

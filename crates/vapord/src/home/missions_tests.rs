@@ -633,7 +633,7 @@ async fn an_unconfirmed_result_is_not_done_on_the_screen_or_in_the_cli() {
     listed.mission.auto_stop = Some(Default::default());
     listed.mission.done = true;
     listed.mission.status_line = "All done.".into();
-    let (cli, _) = for_display(&listed);
+    let (cli, _) = for_display(&listed, &[]);
     assert!(!cli.done);
     let row = on_the_screen(&listed, &[], &[], str::to_string);
     assert_ne!(row.state, MissionState::Done);

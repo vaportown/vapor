@@ -4486,6 +4486,166 @@ fn a_terminal_draft_never_becomes_a_saved_or_reusable_answer() {
     }
 }
 
+fn client_question() -> Need {
+    Need {
+        seen: "question-1".into(),
+        text: "Which file?".into(),
+        ..name()
+    }
+}
+
+fn suspended(need: &Need) -> Need {
+    Need {
+        kind: NeedKind::CheckSession,
+        text: "Open session".into(),
+        reply: Reply::Pane,
+        ..need.clone()
+    }
+}
+
+// [queue.unsure] [queue.changed] The wrapper can renew a poll after the last one ended.
+#[test]
+fn a_suspended_question_keeps_its_draft_only_until_withdrawal_or_replacement() {
+    let q = client_question();
+    let live = home([q.clone()]);
+    let away = home([suspended(&q)]);
+    let replacement = home([Need {
+        seen: "question-2".into(),
+        ..q.clone()
+    }]);
+    for width in [PHONE, WIDE] {
+        let cx = cx(width);
+        for next in [&live, &replacement, &home([])] {
+            let mut queue = entered(&live);
+            read(&mut queue, &live, &cx);
+            assert_eq!(queue.paste("Canary", &live, &cx), Did::Done);
+            queue.changed(&away, &cx);
+            queue.changed(&away, &cx);
+            let waiting = draw(&queue, &away, width);
+            assert!(waiting.contains("Canary") && waiting.contains("Waiting for"));
+            assert!(!waiting.contains("Which file?"));
+            assert!(!queue.save().to_string().contains("Canary"));
+            assert_eq!(queue.paste("2", &away, &cx), Did::Done);
+            assert_eq!(press_in(&mut queue, &away, &[Code::Enter], &cx), Did::Done);
+            queue.changed(next, &cx);
+            if next == &live {
+                read(&mut queue, &live, &cx);
+                assert!(draw(&queue, &live, width).contains("Canary2"));
+                assert_eq!(
+                    press_in(&mut queue, &live, &[Code::Enter], &cx),
+                    ask(said(&q, "Canary2"))
+                );
+            } else {
+                assert!(queue.written.is_empty());
+                queue.changed(&live, &cx);
+                assert!(!draw(&queue, &live, width).contains("Canary"));
+            }
+        }
+    }
+}
+
+// [queue.changed] Even an Enter waiting on the last dictated words expires with the form.
+#[test]
+fn a_suspended_question_cancels_a_pending_voice_send() {
+    let q = client_question();
+    let live = home([q.clone()]);
+    let away = home([suspended(&q)]);
+    for next in [&away, &live] {
+        let (mut queue, voice) = speaking(&live);
+        press(&mut queue, &live, &[Code::Enter]);
+        queue.changed(&away, &cx(WIDE));
+        assert_eq!(hear(&mut queue, next, &voice, &[WORDS, OVER]), None);
+        assert_eq!(answer_to(&queue, &q), "Settings and themes.");
+    }
+}
+
+// [queue.unsure] [queue.person-answers] A dropped feed cannot vouch for an active form.
+#[test]
+fn a_stale_feed_hides_the_client_form_until_a_new_snapshot() {
+    let q = client_question();
+    for cols in [40, 80, 120] {
+        let missed = vapor_proto::home::HomeChange {
+            version: 99,
+            ..Default::default()
+        };
+        let pause = vapor_proto::home::HomeChange {
+            version: 1,
+            needs: Some(vec![suspended(&q)]),
+            ..Default::default()
+        };
+        for loss in [
+            FromDaemon::Offline {
+                words: "Disconnected".into(),
+                stuck: false,
+            },
+            FromDaemon::Event(HomeEvent::Change(Box::new(missed))),
+            FromDaemon::Event(HomeEvent::Change(Box::new(pause))),
+            feed([suspended(&q)]),
+        ] {
+            let offline = matches!(loss, FromDaemon::Offline { .. });
+            let mut screen = at_the_queue((cols, 32), feed([q.clone()]));
+            screen.input(Input::Paste("Canary".into()), 3_000);
+            assert!(in_queue(screen.frame(), "Canary").is_some());
+            screen.daemon(loss, 3_100);
+            assert!(in_queue(screen.frame(), "Which file?").is_none());
+            assert!(in_queue(screen.frame(), "Canary").is_some());
+            assert_eq!(answered(&mut screen, pressed(Code::Enter), 3_200), NONE);
+            screen.input(Input::Paste("secret".into()), 3_300);
+            screen.input(pressed(Code::Char('x')), 3_400);
+            screen.settle(4_000);
+            if offline {
+                // The first delta on a new connection has no base, even with a matching number.
+                let delta = vapor_proto::home::HomeChange {
+                    version: 1,
+                    needs: Some(vec![q.clone()]),
+                    ..Default::default()
+                };
+                screen.daemon(FromDaemon::Event(HomeEvent::Change(Box::new(delta))), 4_100);
+                assert!(screen.effects().contains(&Effect::Reopen));
+            }
+            assert!(in_queue(screen.frame(), "Which file?").is_none());
+            assert!(in_queue(screen.frame(), "Canarysecretx").is_some());
+            assert!(
+                !serde_json::to_string(&screen.save(None))
+                    .unwrap()
+                    .contains("secret")
+            );
+            assert_eq!(answered(&mut screen, pressed(Code::Enter), 5_000), NONE);
+            screen.daemon(feed([q.clone()]), 6_000);
+            assert!(in_queue(screen.frame(), "Canarysecretx").is_some());
+            assert_eq!(answered(&mut screen, pressed(Code::Enter), 7_000), ["name"]);
+        }
+    }
+}
+
+// [queue.changed] Permissions lose their controls. An explicit request keeps its own draft.
+#[test]
+fn a_stale_feed_separates_a_permission_from_a_durable_question() {
+    let mut screen = at_the_queue((80, 32), feed([name(), keys()]));
+    screen.input(Input::Paste("Keep me".into()), 3_000);
+    // Another session's suspended question waits for a pause in typing.
+    let other = Need {
+        id: "other".into(),
+        ..suspended(&client_question())
+    };
+    screen.daemon(feed([name(), keys(), other]), 3_100);
+    assert_eq!(screen.save(None).home.unwrap().needs.len(), 2);
+    screen.daemon(
+        FromDaemon::Offline {
+            words: "Disconnected".into(),
+            stuck: true,
+        },
+        4_000,
+    );
+    assert!(in_queue(screen.frame(), "Keep me").is_some());
+    screen.input(pressed(Code::Down), 5_000);
+    assert!(in_queue(screen.frame(), "Allow once").is_none());
+    assert_eq!(answered(&mut screen, pressed(Code::Enter), 6_000), NONE);
+    screen.daemon(feed([name(), keys()]), 7_000);
+    screen.input(pressed(Code::Up), 8_000);
+    assert!(in_queue(screen.frame(), "Keep me").is_some());
+}
+
 // [queue.changed]
 #[test]
 fn an_unsent_client_choice_has_no_saved_position_or_ticks() {

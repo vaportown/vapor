@@ -40,11 +40,15 @@ async fn session(state: &DaemonState, name: &str) -> String {
 }
 
 async fn wrapped(state: &DaemonState, name: &str, wrapper: u32) -> String {
+    wrapped_on(state, name, wrapper, "codex:work").await
+}
+
+async fn wrapped_on(state: &DaemonState, name: &str, wrapper: u32, login: &str) -> String {
     let task = state.adopt_session(AdoptSessionRequest {
         pid: wrapper,
         host_id: Some(state.host_id().clone()),
         session_id: SessionId(name.into()),
-        account_id: AccountId("codex:work".into()),
+        account_id: AccountId(login.into()),
         provider: ProviderKind::Codex,
         cwd: "/w".into(),
         rex_session: None,
@@ -192,6 +196,13 @@ async fn a_prompt_gets_its_answer_through_its_own_wrapper() {
     let blind = answer(&state, need.clone(), seen, Given::One(ALLOW.into())).await;
     assert_eq!(blind.unwrap_err().0, Refusal::Changed);
 
+    // [queue.unsure] Some wrappers use a permission report for any menu.
+    prompts(&state, "s1", Some("Waiting for your answer"));
+    let generic = read(&state).remove(0);
+    assert_eq!(generic.kind, NeedKind::CheckSession);
+    assert_eq!(generic.reply, wire::Reply::Pane);
+    assert!(!generic.text.contains("your answer"));
+
     let shown = shows(Some((1, "Run git push")), None);
     // An older wrapper ignores an expiry field. Leave its menu in the pane.
     let (status, _) = post(&state, wrapper(), &token, "/v2/permission-menu", &shown).await;
@@ -201,6 +212,7 @@ async fn a_prompt_gets_its_answer_through_its_own_wrapper() {
     let person = async {
         let mut needs = until(&state, |needs| needs[0].reply != wire::Reply::Pane).await;
         let asked = needs.remove(0);
+        assert_eq!(asked.kind, NeedKind::Permission);
         assert_eq!(asked.text, "Run git push");
         assert_eq!(asked.detail.as_deref(), Some("The release needs it."));
         assert_eq!(labels(&asked.reply), ["Allow once", "Reject"]);
@@ -668,6 +680,147 @@ async fn a_question_with_a_deadline_stays_answerable_after_its_session_ends() {
     assert!(read(&state).is_empty());
 }
 
+fn mission_fixture() -> (crate::TempDir, DaemonState, String) {
+    let dir = crate::TempDir::new("queue-startup");
+    let state = DaemonState::new(Default::default(), Some(dir.join("pool.json")), None)
+        .with_home_dir(dir.to_path_buf());
+    let db = state.vapor_store().unwrap();
+    let (mission, _) = db
+        .create_mission(
+            &NewMission {
+                key: "check".into(),
+                title: "Check".into(),
+                brief: "Check the build.".into(),
+                folder: "/w".into(),
+                by: Author::Person,
+                auto_stop: Some(Default::default()),
+            },
+            1,
+        )
+        .unwrap();
+    (dir, state, mission.id)
+}
+
+fn open_result(state: &DaemonState, id: &str) -> String {
+    let mut result = content(
+        &format!("mission/{id}/notice/lifecycle"),
+        None,
+        &CHOICE
+            .replace("Redis", "Archive")
+            .replace("Postgres", "Keep paused"),
+    );
+    result.refs.mission = Some(id.into());
+    result.origin.signal = "manager".into();
+    result.need = Asks::Review;
+    open(state, result, 1)
+}
+
+// [missions.stop] [queue.changed] The screen can be older than the worker's latest report.
+#[tokio::test]
+async fn a_resumed_worker_prevents_archiving_from_an_older_screen() {
+    use vapor_core::missions::{Manager, StopOutcome};
+    let (_dir, state, id) = mission_fixture();
+    let worker = session(&state, "w1").await;
+    state.emit_event(PoolEvent::SessionStatus {
+        session_id: SessionId("w1".into()),
+        activity: SessionActivity::Idle,
+        attention: None,
+        detail: None,
+    });
+    let mut manager = Manager::default();
+    manager.stop.outcome = Some(StopOutcome::Finished);
+    manager.workers.push(
+        serde_json::from_value(json!({
+            "name": "w1", "brief": "Build it.", "model": "sol",
+            "stage": "open", "session": worker, "ran": true
+        }))
+        .unwrap(),
+    );
+    let raw = vapor_store::sqlite_ffi::open_raw_for_tests(state.database_path().unwrap()).unwrap();
+    raw.execute(
+        "UPDATE missions SET status='paused',done=1,check_at=NULL,manager=?1 WHERE id=?2",
+        [manager.json(), id.clone()],
+    )
+    .unwrap();
+    let request = open_result(&state, &id);
+    let screen = || {
+        crate::home::read(&state)
+            .needs
+            .into_iter()
+            .find(|n| n.id == request)
+    };
+    let notice = screen().unwrap();
+    prompts(&state, "w1", None);
+    let act = answer(&state, request.clone(), notice.seen, Given::One("0".into())).await;
+    assert_eq!(act, Err(changed()));
+    let db = state.vapor_store().unwrap();
+    assert!(
+        db.notification(&request)
+            .unwrap()
+            .unwrap()
+            .life
+            .resolution
+            .is_none()
+    );
+    assert!(screen().is_none());
+}
+
+// [missions.stop] [queue.changed] An interruption during startup cannot
+// leave an old Archive action available until the next daemon restart.
+#[tokio::test]
+async fn retry_interrupted_mission_recovery_before_showing_its_archive_action() {
+    use vapor_proto::missions::{EntryKind, Status};
+    use vapor_store::missions::NewEntry;
+    let (_dir, state, ref id) = mission_fixture();
+    let db = state.vapor_store().unwrap();
+    db.add_to_mission(
+        id,
+        &NewEntry {
+            author: Author::Chat,
+            kind: EntryKind::Problem,
+            text: "Build failed.".into(),
+            session: None,
+            key: None,
+        },
+        2,
+    )
+    .unwrap();
+    let request = open_result(&state, id);
+    let other = ask(&state, "Other question", None, 2, TEXT);
+    let raw = vapor_store::sqlite_ffi::open_raw_for_tests(state.database_path().unwrap()).unwrap();
+    raw.execute_batch(
+        "UPDATE missions SET status='paused',done=1,check_at=NULL;
+         CREATE TRIGGER fail_write BEFORE UPDATE ON notifications
+         BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END",
+    )
+    .unwrap();
+    let notice = read(&state).into_iter().find(|n| n.id == request).unwrap();
+    assert_eq!(notice.kind, NeedKind::MissionResult);
+    assert!(records::reconcile_at_start(&state).is_err());
+    raw.execute_batch("DROP TRIGGER fail_write").unwrap();
+    assert_eq!(
+        read(&state).iter().map(|n| &n.id).collect::<Vec<_>>(),
+        [&other]
+    );
+    assert!(
+        answer(&state, request.clone(), notice.seen, Given::One("0".into()))
+            .await
+            .is_err()
+    );
+    records::tick(&state, now()).unwrap();
+    let recovered = db.mission_record(id).unwrap().unwrap();
+    assert_eq!(recovered.status, Status::Paused);
+    assert!(!recovered.done);
+    assert!(
+        db.notification(&request)
+            .unwrap()
+            .unwrap()
+            .life
+            .resolution
+            .is_some()
+    );
+}
+
 #[tokio::test]
 async fn an_error_can_be_told_from_finished_work() {
     let state = state();
@@ -992,6 +1145,138 @@ async fn the_next_prompt_cannot_inherit_an_old_questions_choices() {
     );
 }
 
+// [queue.changed] Nobody has to open the queue for the first prompt to end.
+#[tokio::test]
+async fn a_question_that_no_screen_read_cannot_supply_the_next_prompts_choices() {
+    let state = state();
+    session(&state, "q1").await;
+    let (token, _) = state.tokens().issue("q1", "report").unwrap().unwrap();
+    client_question(&state);
+    let report = json!({"session_id":"q1", "instance":INSTANCE, "form":{
+        "id":1,"original":"Which target?", "input":{"choices":["Desktop","Phone"]}
+    }});
+    let mut wake = state.home_signal().subscribe();
+    let mut poll = Box::pin(post(
+        &state,
+        wrapper(),
+        &token,
+        vapor_notify::question::PATH,
+        &report,
+    ));
+    tokio::select! {
+        _ = &mut poll => panic!("the poll ended before the next status"),
+        changed = wake.changed() => changed.unwrap(),
+    }
+    prompts(&state, "q1", None);
+    client_question(&state);
+    let fresh = read(&state).remove(0);
+    assert_eq!(fresh.kind, NeedKind::CheckSession);
+    assert_eq!(fresh.reply, wire::Reply::Pane);
+    assert!(!fresh.text.contains("Which target?"));
+}
+
+// [queue.changed] A menu stays with the pause that offered it.
+#[tokio::test]
+async fn a_permission_that_no_screen_read_cannot_supply_the_next_prompts_choices() {
+    let state = state();
+    session(&state, "s1").await;
+    let (token, _) = state.tokens().issue("s1", "report").unwrap().unwrap();
+    prompts(&state, "s1", Some("Run a command?"));
+    let report = shows(Some((1, "Run the first command")), None);
+    let mut wake = state.home_signal().subscribe();
+    let mut poll = Box::pin(post(&state, wrapper(), &token, menu::PATH, &report));
+    tokio::select! {
+        _ = &mut poll => panic!("the poll ended before the next status"),
+        changed = wake.changed() => changed.unwrap(),
+    }
+    prompts(&state, "s1", None);
+    prompts(&state, "s1", Some("Run a command?"));
+    let fresh = read(&state).remove(0);
+    assert_eq!(fresh.reply, wire::Reply::Pane);
+    assert_eq!(fresh.text, "Run a command?");
+}
+
+// [queue.changed] The client can offer a form before its status reaches the daemon.
+#[tokio::test]
+async fn an_early_form_survives_only_the_same_login() {
+    for same_login in [true, false] {
+        let state = state();
+        let id = session(&state, "q1").await;
+        let (token, _) = state.tokens().issue("q1", "report").unwrap().unwrap();
+        let report = json!({"session_id":"q1", "instance":INSTANCE, "form":{
+            "id":1,"original":"Which target?", "input":"text"
+        }});
+        let mut wake = state.home_signal().subscribe();
+        let mut poll = Box::pin(post(
+            &state,
+            wrapper(),
+            &token,
+            vapor_notify::question::PATH,
+            &report,
+        ));
+        tokio::select! {
+            _ = &mut poll => panic!("the poll ended before the first status"),
+            changed = wake.changed() => changed.unwrap(),
+        }
+        let login = if same_login {
+            "codex:work"
+        } else {
+            "codex:other"
+        };
+        assert_eq!(
+            wrapped_on(&state, "q1", std::process::id(), login).await,
+            id
+        );
+        client_question(&state);
+        let prompt = read(&state).remove(0);
+        if same_login {
+            assert_eq!(prompt.reply, wire::Reply::Text);
+        } else {
+            assert_eq!(prompt.reply, wire::Reply::Pane);
+            assert!(!prompt.text.contains("Which target?"));
+        }
+    }
+}
+
+// [queue.changed] The store can miss the entire lifetime of a prompt.
+#[tokio::test]
+async fn a_prompt_during_a_failed_open_cannot_supply_the_next_prompts_choices() {
+    let dir = crate::TempDir::new("queue-unwritten");
+    let state = DaemonState::new(Default::default(), Some(dir.join("pool.json")), None)
+        .with_home_dir(dir.to_path_buf());
+    session(&state, "q1").await;
+    let (token, _) = state.tokens().issue("q1", "report").unwrap().unwrap();
+    let raw = vapor_store::sqlite_ffi::open_raw_for_tests(state.database_path().unwrap()).unwrap();
+    raw.execute_batch(
+        "CREATE TRIGGER fail_write BEFORE INSERT ON notifications
+         BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END",
+    )
+    .unwrap();
+    client_question(&state);
+    assert!(read(&state).is_empty());
+    let report = json!({"session_id":"q1", "instance":INSTANCE, "form":{
+        "id":1,"original":"Which target?", "input":"text"
+    }});
+    let mut wake = state.home_signal().subscribe();
+    let mut poll = Box::pin(post(
+        &state,
+        wrapper(),
+        &token,
+        vapor_notify::question::PATH,
+        &report,
+    ));
+    tokio::select! {
+        _ = &mut poll => panic!("the poll ended before the next status"),
+        changed = wake.changed() => changed.unwrap(),
+    }
+    prompts(&state, "q1", None);
+    raw.execute_batch("DROP TRIGGER fail_write").unwrap();
+    client_question(&state);
+    let prompt = read(&state).remove(0);
+    assert_eq!(prompt.reply, wire::Reply::Pane);
+    assert!(!prompt.text.contains("Which target?"));
+}
+
 // [queue.changed] A worker can close before its detected record is withdrawn.
 #[tokio::test]
 async fn a_closed_worker_keeps_only_the_explicit_mission_question() {
@@ -1121,13 +1406,14 @@ async fn only_the_current_client_question_can_receive_a_choice() {
     drop(interrupted);
     let after = read(&state).remove(0);
     assert_eq!(after.id, initial.id);
+    assert_eq!(after.seen, shown[0].seen, "a poll renewal keeps the draft");
     assert_eq!(after.kind, NeedKind::CheckSession);
     assert_eq!(after.reply, wire::Reply::Pane);
     assert!(!after.text.contains("Which target?"));
 
     let show = post(&state, wrapper(), &token, path, &report);
     let person = async {
-        let need = until(&state, |needs| needs[0].seen != initial.seen)
+        let need = until(&state, |needs| needs[0].kind == NeedKind::Question)
             .await
             .remove(0);
         assert_eq!(need.text, "Which target?");

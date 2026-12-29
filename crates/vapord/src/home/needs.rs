@@ -65,6 +65,26 @@ impl std::fmt::Debug for Menus {
 }
 
 impl Menus {
+    pub(crate) fn status(&self, task: &TaskRecord) {
+        let kind = task.attention.as_ref().map(|a| a.kind);
+        if kind != Some(vapor_proto::AttentionKind::Question) {
+            self.questions.retire(&task.id);
+        }
+        if kind != Some(vapor_proto::AttentionKind::Permission) {
+            self.live.retire(&task.id);
+        }
+    }
+
+    // [queue.changed] Terminal status and form reports arrive separately.
+    // When a pause ends, only a fresh report can supply the next controls.
+    pub(crate) fn replaced(&self, session: &str, previous: Asks) {
+        match previous {
+            Asks::Question => self.questions.retire(session),
+            Asks::Permission => self.live.retire(session),
+            _ => {}
+        }
+    }
+
     pub(crate) fn forget(&self, session: &str) {
         self.live.forget(session);
         self.questions.forget(session);
@@ -226,6 +246,9 @@ fn need(
     row: &NotificationRow,
     login: Option<String>,
 ) -> Option<Need> {
+    if state.notifications().awaiting_recovery(row) {
+        return None;
+    }
     let content = &row.content;
     let refs = &content.refs;
     let task = current_session(state, row).ok()?;
@@ -265,29 +288,36 @@ fn need(
     if row.key == "rex/ended-sessions" {
         describe_interruptions(state, &mut need.text);
     }
-    if let Some(session) = question(row) {
-        // [queue.unsure] A dialog alone does not establish that a question is open.
+    // [queue.unsure] A dialog can be a menu, a question, or another prompt.
+    // Older wrappers send the same fallback text for questions and menus.
+    let form = question(row);
+    let permission = prompt(row);
+    let generic = content.body.is_none()
+        || matches!(
+            need.text.trim(),
+            "Waiting for your answer"
+                | "A question is waiting for you."
+                | "Check the session for a request"
+                | "dialog open"
+        );
+    if form.is_some() || (permission.is_some() && generic) {
         need.kind = NeedKind::CheckSession;
-        if content.body.is_none()
-            || matches!(
-                need.text.as_str(),
-                "Waiting for your answer"
-                    | "A question is waiting for you."
-                    | "Check the session for a request"
-            )
-        {
+        if generic {
             need.text = "Open the session to review the prompt.".into();
         }
+    }
+    if let Some(session) = form {
         state.notifications().menus.questions.show(
             session,
             task.as_ref().and_then(|t| t.pid),
             &mut need,
         );
     }
-    if let Some(session) = prompt(row) {
+    if let Some(session) = permission {
         let menus = &state.notifications().menus;
         match menus.shown(session, task.as_ref().and_then(|task| task.pid)) {
             Shown::Menu { menu, seen } => {
+                need.kind = NeedKind::Permission;
                 let answers = [ALLOW, REJECT].into_iter().filter_map(known).collect();
                 need.reply = wire::Reply::One { answers };
                 let place = held::Place {

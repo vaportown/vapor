@@ -3,7 +3,6 @@
 
 //! [missions.turn] Stored facts, the local clock, and the event cursor.
 use super::*;
-use vapor_core::missions::{Manager, finished};
 use vapor_proto::{TaskState, missions::Status, verification::CheckOutcome};
 use vapor_store::EventFilter;
 
@@ -76,10 +75,8 @@ pub(super) fn observe(
             // A worker can delay auto-stop. Read the final outcome and the
             // pause from the same snapshot, even after a daemon restart.
             let done = if row.auto_stop.is_some() {
-                row.status == Status::Paused && {
-                    let manager = Manager::decode(&peer.manager).map_err(|_| UNAVAILABLE)?;
-                    finished(row, &manager)
-                }
+                row.status == Status::Paused
+                    && state.mission_finished(&peer).map_err(|_| UNAVAILABLE)?
             } else {
                 row.done
             };

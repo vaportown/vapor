@@ -1088,7 +1088,11 @@ impl VaporStore {
             let mut changed = 0;
             for row in open {
                 let from_reports = row.key.starts_with(&prefix);
-                let keep = current.as_ref().is_some_and(|(key, _)| *key == row.key);
+                // [queue.changed] An interrupted login switch can leave a
+                // record with the same key. Start a new request for its new owner.
+                let keep = current.as_ref().is_some_and(|(key, content)| {
+                    *key == row.key && content.refs.harness == row.content.refs.harness
+                });
                 if ended && row.has_question_deadline() {
                     continue;
                 }

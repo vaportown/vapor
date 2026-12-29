@@ -74,6 +74,7 @@ public final class NotificationCoordinator {
     private var seeded = false
     private var lastSeen: [String: String] = [:]
     private var delivered: [SeenKey: String] = [:]
+    private var recentResults: [SeenKey] = []
     private(set) var hasDeferredQuestions = false
 
     public init(deliverer: NotificationDelivering) {
@@ -97,6 +98,17 @@ public final class NotificationCoordinator {
         isPopoverVisible: Bool,
         isRexFrontmost: Bool
     ) -> BadgeState {
+        // [queue.changed] A lost feed can carry the last snapshot. Withdraw its
+        // banners and keep the versions for the first live snapshot after it.
+        guard hasSnapshot, case .connected = connection else {
+            if !delivered.isEmpty {
+                deliverer.removeDelivered(identifiers: Array(delivered.values))
+                delivered.removeAll()
+            }
+            hasDeferredQuestions = false
+            return BadgeState(connection: connection)
+        }
+
         var blockingCount = 0
         var failedCount = 0
         for need in needs {
@@ -109,7 +121,6 @@ public final class NotificationCoordinator {
             failedCount: failedCount,
             connection: connection
         )
-        guard hasSnapshot, case .connected = connection else { return badge }
 
         // [queue.changed] Keep a new unanswered question eligible while the screen is
         // in front. A replacement or withdrawal retires the previous version.
@@ -123,17 +134,29 @@ public final class NotificationCoordinator {
             let previous = lastSeen[need.id]
             // [queue.changed] Withdraw the banner during confirmation or
             // a disconnect. Remember the form in case the same one returns.
+            if need.kind == .checkSession && need.reply == .pane && need.seen.hasPrefix("question-") {
+                seen[need.id] = previous
+                continue
+            }
             if need.kind == .checkSession &&
                 (need.reply == .one([]) || (previous != nil && previous != need.seen)) {
                 seen[need.id] = previous ?? need.seen
                 continue
             }
-            if seeded && previous != need.seen {
-                if quiet && need.kind == .question {
+            if previous != need.seen {
+                if seeded && quiet && need.kind == .question {
                     hasDeferredQuestions = true
                     continue
                 }
-                if !quiet { fresh.insert(key) }
+                // [missions.stop] A missing mission read hides a result until
+                // the next successful read. Keep only recent result versions.
+                let result = need.kind == .missionResult
+                let repeated = result && recentResults.contains(key)
+                if result && !repeated {
+                    recentResults.append(key)
+                    if recentResults.count > 256 { recentResults.removeFirst() }
+                }
+                if seeded && !quiet && !repeated { fresh.insert(key) }
             }
             seen[need.id] = need.seen
             active.insert(key)

@@ -270,8 +270,24 @@ impl Menus {
         }
     }
 
+    /// Close the poll, but allow a receipt for an answer already sent.
+    pub(super) fn retire(&self, session: &str) {
+        let mut sessions = self.lock();
+        if let Some(wrapper) = sessions.get_mut(session) {
+            if wrapper.asked.as_ref().is_some_and(|a| a.dispatch.is_none()) {
+                wrapper.menu = None;
+                wrapper.pressed = None;
+            } else {
+                sessions.remove(session);
+            }
+            self.moved();
+        }
+    }
+
     pub(super) fn forget(&self, session: &str) {
-        self.lock().remove(session);
+        if self.lock().remove(session).is_some() {
+            self.moved();
+        }
     }
 }
 
@@ -304,6 +320,7 @@ pub(crate) async fn report(
     let (reader, peer) = (state.clone(), peer.map(|p| p.0.0));
     let id = report.session_id.clone();
     let (session, number, changed) = crate::blocking::run(move || {
+        let _report = reader.report_lock();
         let (session, pid) = wrapper(&reader, &id, peer)?;
         let save = |allow| {
             if let Some(task) = reader.get_task(&session)

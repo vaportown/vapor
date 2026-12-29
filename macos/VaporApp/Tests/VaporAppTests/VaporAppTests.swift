@@ -310,6 +310,88 @@ final class VaporAppTests: XCTestCase {
         }
     }
 
+    // [queue.unsure] An interrupted form keeps its version while its controls are away.
+    func testSuspendedFormWithdrawsItsBannerAndResumesWithoutAnAlert() {
+        let deliverer = RecordingDeliverer()
+        let coordinator = NotificationCoordinator(deliverer: deliverer)
+        func show(_ items: [Need]) {
+            coordinator.process(needs: items, connection: .connected(rex: .connected),
+                                isPopoverVisible: false, isRexFrontmost: false)
+        }
+        let form = Need(id: "q", kind: .question, from: "Build", text: "Which file?", seen: "question-1")
+        let pane = Need(id: "q", kind: .checkSession, from: "Build", text: "Open session",
+                        reply: .pane, seen: form.seen)
+        show([])
+        show([form])
+        show([pane])
+        XCTAssertEqual(deliverer.removed, [["vapor.need.q"]])
+        show([pane])
+        show([form])
+        XCTAssertEqual(deliverer.delivered.count, 1)
+        show([Need(id: "q", kind: .question, from: "Build", text: "Which branch?", seen: "question-2")])
+        XCTAssertEqual(deliverer.delivered.count, 2)
+
+        // A question first seen in Rex has yet to alert outside it.
+        show([])
+        coordinator.process(needs: [form], connection: .connected(rex: .connected),
+                            isPopoverVisible: false, isRexFrontmost: true)
+        show([pane])
+        XCTAssertEqual(deliverer.delivered.count, 2)
+        show([form])
+        XCTAssertEqual(deliverer.delivered.count, 3)
+    }
+
+    // [queue.changed] On a broken feed the watcher can supply its previous snapshot.
+    func testLostFeedWithdrawsStaleBannersAndWaitsForFreshVersions() {
+        for loss in [DaemonConnectionState.offline("Disconnected"), .offline("Feed out of sync."), .formatMismatch] {
+            let deliverer = RecordingDeliverer()
+            let coordinator = NotificationCoordinator(deliverer: deliverer)
+            @discardableResult
+            func show(_ items: [Need], _ connection: DaemonConnectionState = .connected(rex: .connected)) -> BadgeState {
+                coordinator.process(needs: items, hasSnapshot: connection != .formatMismatch, connection: connection,
+                                    isPopoverVisible: false, isRexFrontmost: false)
+            }
+            let form = Need(id: "q", kind: .question, from: "Build", text: "Which file?", seen: "question-1")
+            show([])
+            show([form])
+            XCTAssertEqual(show(loss == .formatMismatch ? [] : [form], loss).totalNeeds, 0)
+            XCTAssertEqual(deliverer.removed, [["vapor.need.q"]])
+            XCTAssertEqual(show([form]).blockingCount, 1)
+            XCTAssertEqual(deliverer.delivered.count, 1)
+            show([Need(id: "q", kind: .question, from: "Build", text: "Which branch?", seen: "question-2")])
+            XCTAssertEqual(deliverer.delivered.count, 2)
+        }
+    }
+
+    // [missions.stop] A temporarily missing mission cannot announce the same result twice.
+    func testMissionResultReturnsAfterAnEmptyFrameWithoutAnotherAlert() {
+        let deliverer = RecordingDeliverer()
+        let coordinator = NotificationCoordinator(deliverer: deliverer)
+        func show(_ items: [Need]) {
+            coordinator.process(needs: items, connection: .connected(rex: .connected),
+                                isPopoverVisible: false, isRexFrontmost: false)
+        }
+        func result(_ version: String) -> Need {
+            Need(id: "m", kind: .missionResult, from: "Build", mission: "one", text: "Done", seen: version)
+        }
+        show([])
+        show([result("1")])
+        show([])
+        XCTAssertEqual(deliverer.removed, [["vapor.need.m"]])
+        show([result("1")])
+        XCTAssertEqual(deliverer.delivered.count, 1)
+        show([result("2")])
+        XCTAssertEqual(deliverer.delivered.count, 2)
+
+        // Startup can list the result before the mission read has warmed up.
+        let restored = NotificationCoordinator(deliverer: deliverer)
+        for items in [[result("2")], [], [result("2")]] {
+            restored.process(needs: items, connection: .connected(rex: .connected),
+                             isPopoverVisible: false, isRexFrontmost: false)
+        }
+        XCTAssertEqual(deliverer.delivered.count, 2)
+    }
+
     // [queue.next] [queue.changed]
     func testBrowserStepReplacesAnEarlierBannerEvenWhileRexIsVisible() {
         let deliverer = RecordingDeliverer()
@@ -1143,27 +1225,35 @@ final class VaporAppTests: XCTestCase {
             pipe = os.fstat(63)
             assert stat.S_ISFIFO(pipe.st_mode) and not os.get_blocking(63)
             assert os.environ["VAPOR_DESKTOP_MOTION_PIPE"] == f"{pipe.st_dev}:{pipe.st_ino}"
-        assert input() == "draft"
+        assert input(">") == "draft"
         if not os.environ.get("VAPOR_REDUCE_MOTION"):
             assert os.read(63, 128) == b"01"
         """
         for override in ["", "1", "0"] {
+            let ready = XCTestExpectation(description: "Child is reading from its terminal")
             let done = XCTestExpectation(description: "Child received only the draft on its terminal")
             let session = try PTYSession(
                 executablePath: "/usr/bin/python3", arguments: ["-I", "-c", child],
                 environment: ["VAPOR_REDUCE_MOTION": override], reduceMotion: true,
-                onOutput: { _ in },
+                onOutput: { data in
+                    if data.first == UInt8(ascii: ">") { ready.fulfill() }
+                },
                 onExit: { code in
                     XCTAssertEqual(code, 0)
                     done.fulfill()
                 }
             )
             defer { session.stop(waitForExit: true) }
+            // Keep the same deadline for both child startup and the round trip.
+            let deadline = Date().addingTimeInterval(5)
+            guard XCTWaiter.wait(for: [ready], timeout: 5) == .completed else {
+                return XCTFail("The child did not reach the input prompt.")
+            }
             session.reduceMotion(false)
             session.reduceMotion(false)
             session.reduceMotion(true)
             session.write(Data("draft\n".utf8))
-            wait(for: [done], timeout: 5)
+            wait(for: [done], timeout: max(0, deadline.timeIntervalSinceNow))
             session.reduceMotion(false)
         }
     }

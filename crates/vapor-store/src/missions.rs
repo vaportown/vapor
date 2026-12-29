@@ -708,6 +708,35 @@ fn withdraw_result(conn: &SqliteConn, host: &str, id: &str, now: Secs) -> Result
     notifications::clear_in(conn, &by_vapor(host, now), &notice_key(id, LIFECYCLE))
 }
 
+// [queue.changed] A failed stop can have unfinished work. Anchor the check
+// to the Problem saved with its notice, even for edits in the same second.
+fn work_after_failure(
+    conn: &SqliteConn,
+    id: &str,
+    body: Option<&str>,
+    revisions_since_brief: u64,
+    pending: bool,
+) -> Result<bool, String> {
+    let Some(body) = body else { return Ok(false) };
+    let later = conn.query_cached(
+        "SELECT count(*),max(kind='brief'),
+           max(request_id IS NULL AND ((author IN ('person','chat') AND kind='decision')
+             OR (author='person' AND kind='note'))),
+           max(author='vapor' AND kind='message')
+         FROM mission_log WHERE mission_id=?1 AND seq>(
+           SELECT max(seq) FROM mission_log WHERE mission_id=?1 AND author='vapor'
+           AND kind='problem' AND session_id IS NULL AND text=?2)",
+        &[id.into(), body.into()],
+    )?;
+    // Each line advances the revision at least once. More lines than
+    // revisions since the last scope change put that change after the stop.
+    let change = &later[0];
+    let scope = change.get_u64(0) > revisions_since_brief || change.get_i64(1) != 0;
+    let assignment = change.get_i64(2) != 0 && pending;
+    let work = change.get_i64(3) != 0 && crate::work::mission_has_open_work(conn, id)?;
+    Ok(scope || assignment || work)
+}
+
 fn saved_plan(conn: &SqliteConn, id: &str) -> Result<(serde_json::Value, Plan), String> {
     let rows = conn.query_cached(
         "SELECT CAST(manager AS BLOB) FROM missions WHERE id=?1",
@@ -1141,25 +1170,59 @@ impl VaporStore {
     }
 
     /// [queue.changed] Older daemons could leave a result open after an edit
-    /// or queue work on a stopped mission. The manager owns its saved format.
+    /// or queue work on a stopped mission. The manager checks assignments
+    /// and which reports past its cursor it already read.
     pub fn reconcile_mission_results(
         &self,
         host: &str,
         now: Secs,
-        pending: impl Fn(&str) -> bool,
+        pending: impl Fn(&str, &[u64]) -> bool,
     ) -> Result<(), String> {
         self.write_missions(|conn| {
+            // A paused manager never turns the page. Check every report past
+            // its cursor, even when the person already dismissed the notice.
             for row in conn.query_cached(
-                "SELECT n.key, CAST(m.manager AS BLOB) FROM notifications n
+                "SELECT id,CAST(manager AS BLOB),read_to FROM missions
+                 WHERE status='paused' AND done=1",
+                &[],
+            )? {
+                let id = row.text(0);
+                let reports: Vec<_> = conn
+                    .query_cached(
+                        "SELECT seq FROM mission_log WHERE mission_id=?1 AND seq>?2
+                         AND author IN ('worker','chat','vapor') AND kind IN ('problem','result')",
+                        &[id.into(), row.get_u64(2).into()],
+                    )?
+                    .iter()
+                    .map(|r| r.get_u64(0))
+                    .collect();
+                if pending(manager_text(&row, 1), &reports)
+                    || crate::work::mission_has_open_work(conn, id)?
+                {
+                    conn.execute_cached(
+                        "UPDATE missions SET done=0,status_line='',revision=revision+1 WHERE id=?1",
+                        &[id.into()],
+                    )?;
+                }
+            }
+            for row in conn.query_cached(
+                "SELECT n.key,CAST(m.manager AS BLOB),m.revision-m.brief_revision FROM notifications n
                  LEFT JOIN missions m ON n.mission=m.id WHERE n.state<>'resolved'
                  AND n.signal='manager' AND n.session IS NULL AND n.mission IS NOT NULL
                  AND n.need IN ('review','error')",
                 &[],
             )? {
-                if let Some(result) = notifications::unresolved(conn, row.text(0))?
-                    && let Some(id) = result.result_mission()
-                    && (result.stale_mission_result(conn)?
-                        || (result.content.need == Need::Review && pending(manager_text(&row, 1))))
+                let Some(result) = notifications::unresolved(conn, row.text(0))? else { continue };
+                let Some(id) = result.result_mission() else { continue };
+                if result.stale_mission_result(conn)?
+                    || (result.content.need == Need::Error
+                        && work_after_failure(
+                            conn,
+                            id,
+                            result.content.body.as_deref(),
+                            row.get_u64(2),
+                            pending(manager_text(&row, 1), &[]),
+                        )?)
                 {
                     withdraw_result(conn, host, id, now)?;
                 }
@@ -1417,12 +1480,12 @@ impl VaporStore {
         self.write_missions(|conn| {
             let old = get(conn, id)?;
             let seq = append_with_key(conn, id, new, key, now)?;
-            // [missions.stop] A worker may report a problem after the final
+            // [missions.stop] A session may report a problem after the final
             // turn. A replay of a line the manager already read changes nothing.
             if seq > old.last_line
                 && old.status == Status::Paused
                 && old.done
-                && new.author == Author::Worker
+                && matches!(new.author, Author::Worker | Author::Chat)
                 && matches!(new.kind, EntryKind::Problem | EntryKind::Result)
             {
                 conn.execute_cached(
@@ -1827,9 +1890,12 @@ impl VaporStore {
         )?.is_empty() {
             return Err("Replace the finished mission plan with vapor mission edit ID --replace-plan before resuming.".into());
         }
+        // [missions.turn] A manual pause does not certify an active
+        // manager's provisional answer against the pinned project checks.
+        let keep_done = old.done && old.status == Status::Paused && status == Status::Archived;
         let status_line = match (old.status, status) {
             (Status::Archived, Status::Paused) => OPENED,
-            (_, Status::Active) if old.done => "",
+            _ if old.done && !keep_done => "",
             // Its next line comes from the manager.
             (Status::Paused, Status::Active) if old.status_line.ends_with(RESUME) => "",
             _ => old.status_line.as_str(),
@@ -1853,7 +1919,7 @@ impl VaporStore {
         // Even two changes between looks need a fresh decision about the panes.
         conn.execute_cached(
             "UPDATE missions SET status=?2,check_at=?3,run_at=?4,status_line=?5,busy=1,
-                 done=CASE WHEN ?2='active' OR status='archived' THEN 0 ELSE done END,
+                 done=?7,
                  updated=CASE WHEN ?2='archived' THEN ?6 ELSE updated END WHERE id=?1",
             &[
                 id.into(),
@@ -1862,6 +1928,7 @@ impl VaporStore {
                 or_null(run_at),
                 status_line.into(),
                 now.into(),
+                keep_done.into(),
             ],
         )?;
         notice::withdraw(conn, host, id, now)?;

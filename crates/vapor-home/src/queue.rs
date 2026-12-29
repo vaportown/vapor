@@ -222,6 +222,13 @@ pub(crate) fn version(need: &Need) -> (String, String) {
     (need.id.clone(), need.seen.clone())
 }
 
+// [queue.unsure] A poll can end before the client renews it for the same question.
+pub(crate) fn suspended_form(need: &Need) -> bool {
+    need.kind == NeedKind::CheckSession
+        && need.reply == Reply::Pane
+        && need.seen.starts_with("question-")
+}
+
 /// All rows of a request. A long line of a command breaks before `&&`, `||`, and `|` first, and
 /// goes on further in, so that nobody takes the rest of it for a line of its own.
 fn request(need: &Need, width: usize) -> Vec<Piece> {
@@ -806,11 +813,13 @@ impl Queue {
         false
     }
 
-    /// Before the first feed, the answer can take more words but cannot go out.
+    /// Before a live form returns, the draft can take more words but cannot go out.
     fn waiting(&self, home: &Home) -> Option<&(String, String)> {
-        self.at
-            .as_ref()
-            .filter(|_| self.writing && home.needs.is_empty())
+        self.at.as_ref().filter(|at| {
+            self.writing
+                && (home.needs.is_empty()
+                    || home.needs.iter().any(|n| is(n, at) && suspended_form(n)))
+        })
     }
 
     fn waiting_field(&mut self, home: &Home) -> Option<&mut Field> {
@@ -1354,6 +1363,11 @@ impl Part for Queue {
                 "waiting",
                 vec![Piece::new(Tone::Title, &self.from)],
             )];
+            if !home.needs.is_empty() {
+                for text in wrap("Waiting for the question to return.", cx.width.into(), 0) {
+                    lines.push(Line::new("waiting", vec![Piece::new(Tone::Dim, text)]));
+                }
+            }
             let empty = Field::default();
             let field = self.written.get(at).unwrap_or(&empty);
             lines.extend(field.lines(
@@ -1466,6 +1480,9 @@ impl Part for Queue {
             .or(1, kinds(true, all))
             .or(3, kinds(true, 2))
             .or(4, "");
+        if self.waiting(home).is_some() {
+            return Some(head.left(vec![count]).right(vec![kinds]));
+        }
         if let Some(now) = self.voice.now() {
             let head = head.left(self.voice.head(&now)).right(vec![kinds]);
             return Some(head.tap(KEYS[0].0));
@@ -2060,6 +2077,20 @@ impl Part for Queue {
     }
 
     fn changed(&mut self, home: &Home, cx: &Cx) {
+        // A pending Enter needs a live form too. Keep the last dictated words
+        // in this draft, even when they arrive after the client reconnects.
+        if self.spoken.is_some()
+            && home
+                .needs
+                .iter()
+                .any(|n| self.hears(n) && suspended_form(n))
+        {
+            if self.voice.sends() {
+                self.interrupt(Key::plain(Code::Esc));
+            } else {
+                self.stop();
+            }
+        }
         self.hear(home, &under(cx));
         // The highlight went on before the microphone was open.
         if !cx.focused {
@@ -2089,7 +2120,10 @@ impl Part for Queue {
         let same = selected.filter(|&index| self.is_at(items[index]));
         if self.writing
             && let Some(at) = &self.at
-            && !same.is_some_and(|i| choices(items[i], None, home, cx).contains(&Choice::Write))
+            && !same.is_some_and(|i| {
+                suspended_form(items[i])
+                    || choices(items[i], None, home, cx).contains(&Choice::Write)
+            })
         {
             self.writing = false;
             let mut field = self.written.remove(at).unwrap_or_default();

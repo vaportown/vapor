@@ -83,9 +83,10 @@ const TEXT_REQUEST: &str = r#"{"answer": {"kind": "text"},
 /// one brings the records up to date.
 #[derive(Debug, Default)]
 pub(crate) struct NotificationNotes {
-    seen: StdMutex<HashMap<String, Option<(Need, String)>>>,
+    seen: StdMutex<HashMap<String, Option<Box<Content>>>>,
     retries: StdMutex<BTreeSet<String>>,
     missed_read: AtomicBool,
+    recovering_results: AtomicBool,
     retry_due: tokio::sync::Notify,
     // A long poll and the clock can find the same answer at once.
     ask_delivery: StdMutex<HashMap<String, usize>>,
@@ -93,6 +94,10 @@ pub(crate) struct NotificationNotes {
 }
 
 impl NotificationNotes {
+    pub(crate) fn awaiting_recovery(&self, row: &NotificationRow) -> bool {
+        self.recovering_results.load(Ordering::Acquire) && row.result_mission().is_some()
+    }
+
     fn ask_readers(&self) -> BTreeSet<String> {
         self.ask_delivery
             .lock()
@@ -235,12 +240,13 @@ pub(crate) fn session_changed(state: &DaemonState, task: &TaskRecord) {
         .then(|| {
             task.attention
                 .as_ref()
-                .map(|a| (need_of(a.kind), a.message.clone()))
+                .map(|a| detected(task, need_of(a.kind), &a.message))
                 .or_else(|| {
                     state
                         .browser_message(task)
-                        .map(|m| (Need::Handoff, m.to_owned()))
+                        .map(|m| detected(task, Need::Handoff, m))
                 })
+                .map(Box::new)
         })
         .flatten();
     let notes = state.notifications();
@@ -249,23 +255,27 @@ pub(crate) fn session_changed(state: &DaemonState, task: &TaskRecord) {
         if !ended && seen.get(&task.id) == Some(&current) {
             return;
         }
+        if let Some(Some(previous)) = seen.get(&task.id)
+            && current
+                .as_ref()
+                .is_some_and(|c| c.need == previous.need && c.refs.harness == previous.refs.harness)
+        {
+            notes.menus.replaced(&task.id, previous.need);
+        }
     }
     let Ok(db) = state.vapor_store() else {
         notes.retry_session(&task.id);
         return;
     };
-    let record = current.as_ref().map(|(need, message)| {
-        (
-            vapor_notify::pause_key(&task.id, *need),
-            detected(task, *need, message),
-        )
-    });
+    // [queue.changed] The login is part of the committed report. Repeating
+    // the same words on a new login must survive an interrupted withdrawal.
+    let key = current
+        .as_ref()
+        .map(|c| vapor_notify::pause_key(&task.id, c.need));
     if let Err(err) = db.sync_session_needs(
         write(state, None, "", Trust::Internal),
         &task.id,
-        record
-            .as_ref()
-            .map(|(key, content)| (key.as_str(), content.clone())),
+        key.as_deref().zip(current.as_deref().cloned()),
         ended,
     ) {
         notes.retry_session(&task.id);
@@ -303,7 +313,7 @@ pub(crate) fn refresh_session(state: &DaemonState, id: &str) {
     // Leave questions the person was asked through other channels alone.
     let notes = state.notifications();
     let seen = notes.seen.lock().unwrap_or_else(|e| e.into_inner());
-    if matches!(seen.get(id), Some(Some((Need::Handoff, _)))) {
+    if matches!(seen.get(id), Some(Some(c)) if c.need == Need::Handoff) {
         drop(seen);
         if let Ok(db) = state.vapor_store()
             && db
@@ -370,7 +380,30 @@ fn take_step(
     step: &Step,
     surface: Option<&str>,
 ) -> Result<Result<Option<StepReceipt>, Refusal>, String> {
+    if state.notifications().awaiting_recovery(row) {
+        return Err("Vapor is checking this mission's result. Try again shortly.".into());
+    }
+    // [queue.changed] Order Archive with incoming reports until the store
+    // checks the pause and commits the answer in the same transaction.
+    let reports = if matches!(step, Step::Answer { .. })
+        && row.life.resolution.is_none()
+        && row.content.need == Need::Review
+        && let Some(id) = row.result_mission()
+    {
+        let guard = state.report_lock();
+        if !db
+            .list_missions(Some(id), 0)?
+            .pop()
+            .is_some_and(|m| state.mission_finished(&m) == Ok(true))
+        {
+            return Ok(Err(Refusal::Stale));
+        }
+        Some(guard)
+    } else {
+        None
+    };
     let done = db.notification_step_receipt(w, &row.id, step, surface)?;
+    drop(reports);
     wake_readers(state, db);
     if let Ok(Some(receipt)) = &done {
         if row.life.resolution.is_none() {
@@ -461,6 +494,13 @@ pub(crate) fn tick(state: &DaemonState, at: Timestamp) -> Result<usize, String> 
     if changed > 0 {
         wake_readers(state, &db);
     }
+    if state
+        .notifications()
+        .recovering_results
+        .load(Ordering::Acquire)
+    {
+        recover_results(state, &db)?;
+    }
     Ok(changed)
 }
 
@@ -483,15 +523,36 @@ fn withdraw_ended(state: &DaemonState, db: &VaporStore) -> Result<usize, String>
 /// Brings every session's records up to date with the session table at start, and
 /// applies session-end rules to records whose session the table no longer holds.
 pub(crate) fn reconcile_at_start(state: &DaemonState) -> Result<(), String> {
+    // [queue.changed] A failed startup write leaves old results unverified.
+    // The clock retries while other questions remain available.
+    state
+        .notifications()
+        .recovering_results
+        .store(true, Ordering::Release);
     for task in &state.list_tasks() {
         session_changed(state, task);
     }
     let db = state.vapor_store().map_err(|e| e.to_string())?;
     withdraw_ended(state, &db)?;
-    db.reconcile_mission_results(&state.host_id().0, DaemonState::now_secs(), |saved| {
-        vapor_core::missions::Manager::decode(saved).is_ok_and(|manager| manager.has_pending_work())
-    })?;
-    wake_readers(state, &db);
+    recover_results(state, &db)
+}
+
+fn recover_results(state: &DaemonState, db: &VaporStore) -> Result<(), String> {
+    db.reconcile_mission_results(
+        &state.host_id().0,
+        DaemonState::now_secs(),
+        |saved, reports| {
+            vapor_core::missions::Manager::decode(saved).is_ok_and(|manager| {
+                manager.has_pending_work()
+                    || reports.iter().any(|seq| !manager.read_ahead.contains(seq))
+            })
+        },
+    )?;
+    state
+        .notifications()
+        .recovering_results
+        .store(false, Ordering::Release);
+    wake_readers(state, db);
     Ok(())
 }
 
@@ -1372,6 +1433,36 @@ mod tests {
                 ..ListQuery::default()
             })
             .unwrap()
+    }
+
+    // [queue.changed] A failed clear must not hide the next login's identical request.
+    #[tokio::test]
+    async fn a_retry_distinguishes_the_same_question_from_a_new_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = DaemonState::new(Default::default(), Some(dir.path().join("pool.json")), None);
+        let (state, _) = adopt(state, "s1").await;
+        let prompt = Some((AttentionKind::Question, "Which file?"));
+        status(&state, "s1", prompt);
+        let old = needs::read(&state).remove(0);
+        let raw = vapor_store::sqlite_ffi::open_raw_for_tests(dir.path().join("vapor.db")).unwrap();
+        raw.execute_batch(
+            "CREATE TRIGGER fail_write BEFORE UPDATE ON notifications
+             BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END",
+        )
+        .unwrap();
+        register_terminal(&state, "s1", "claude:other").await;
+        status(&state, "s1", prompt);
+        assert!(needs::read(&state).is_empty());
+        raw.execute_batch("DROP TRIGGER fail_write").unwrap();
+        tick(&state, now()).unwrap();
+        let needs = needs::read(&state);
+        assert_eq!(needs.len(), 1);
+        assert_ne!(needs[0].id, old.id);
+        assert_eq!(needs[0].text, "Which file?");
+        assert_eq!(
+            rows(&state, false)[0].content.refs.harness.as_deref(),
+            Some("claude:other")
+        );
     }
 
     // [queue.changed] A registration can precede the switch report.

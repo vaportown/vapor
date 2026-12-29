@@ -1697,6 +1697,10 @@ fn stop_for_review(db: &VaporStore, failed: bool) -> (MissionRecord, Notificatio
     }
     .into();
     stop.check_at = None;
+    if failed {
+        stop.lines
+            .push(line(Author::Vapor, EntryKind::Problem, &stop.status_line));
+    }
     stop.notices.push(NewNotice {
         key: LIFECYCLE.into(),
         title: if failed {
@@ -1767,6 +1771,12 @@ fn interrupting_the_withdrawal_rolls_back_the_brief_and_keeps_the_result() {
             .is_err()
     );
     assert_eq!(db.mission_record(&m.id).unwrap().unwrap(), m);
+    assert_eq!(db.needs_you().unwrap(), std::slice::from_ref(&notice));
+    assert!(
+        db.reconcile_mission_results(HOST, NOW + 2, |_, _| true)
+            .is_err()
+    );
+    assert_eq!(db.mission_record(&m.id).unwrap().unwrap(), m);
     assert_eq!(db.needs_you().unwrap(), [notice]);
 }
 
@@ -1787,15 +1797,121 @@ fn a_stale_archive_cannot_archive_the_replacement_work() {
 #[test]
 fn startup_retires_a_success_with_pending_assignments() {
     let db = store();
-    let (_, result) = stop_for_review(&db, false);
-    db.reconcile_mission_results(HOST, NOW, |_| false).unwrap();
-    assert_eq!(db.needs_you().unwrap(), [result]);
-    db.reconcile_mission_results(HOST, NOW + 1, |saved| {
+    let (m, result) = stop_for_review(&db, false);
+    db.reconcile_mission_results(HOST, NOW, |_, _| false)
+        .unwrap();
+    assert_eq!(db.needs_you().unwrap(), std::slice::from_ref(&result));
+    db.reconcile_mission_results(HOST, NOW + 1, |saved, reports| {
         assert_eq!(saved, "{}");
+        assert!(reports.is_empty());
         true
     })
     .unwrap();
     assert!(db.needs_you().unwrap().is_empty());
+    cannot_archive(&db, &m.id, &result);
+}
+
+// [missions.stop] A previous daemon could append a report to a finished mission.
+#[test]
+fn startup_retires_success_for_a_late_report_beyond_the_first_page() {
+    for author in [Author::Worker, Author::Chat, Author::Vapor] {
+        let db = store();
+        let first = start(&db, "finished");
+        let prior = line(author.clone(), EntryKind::Problem, "Fixed before the stop.");
+        db.add_to_mission(&first.id, &prior, NOW).unwrap();
+        let (m, result) = stop_for_review(&db, false);
+        let add = |entry: NewEntry| {
+            db.write_missions(|c| append(c, &m.id, &entry, NOW))
+                .unwrap()
+        };
+        add(line(
+            Author::Manager,
+            EntryKind::Problem,
+            "An earlier check.",
+        ));
+        let read = add(line(author.clone(), EntryKind::Result, "Reviewed."));
+        db.write_missions(|c| {
+            c.execute_cached(
+                "UPDATE missions SET manager=?1",
+                &[serde_json::json!({"read_ahead":[read]}).to_string().into()],
+            )?;
+            for _ in 0..UNREAD {
+                append(
+                    c,
+                    &m.id,
+                    &line(Author::Worker, EntryKind::Note, "Idle."),
+                    NOW,
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let pending = |saved: &str, reports: &[u64]| {
+            assert_eq!(saved, serde_json::json!({"read_ahead":[read]}).to_string());
+            assert!(reports.contains(&read));
+            reports.iter().any(|seq| *seq != read)
+        };
+        db.reconcile_mission_results(HOST, NOW, pending).unwrap();
+        assert_eq!(db.needs_you().unwrap(), std::slice::from_ref(&result));
+        if author == Author::Vapor {
+            answer(&db, &result, "choose", Some("Keep paused"));
+        }
+        add(line(author, EntryKind::Problem, "Build failed."));
+        let before = db.mission_record(&m.id).unwrap().unwrap();
+        for now in [NOW + 10, NOW + 11] {
+            db.reconcile_mission_results(HOST, now, pending).unwrap();
+            assert!(db.needs_you().unwrap().is_empty());
+            cannot_archive(&db, &m.id, &result);
+            let after = db.mission_record(&m.id).unwrap().unwrap();
+            assert_eq!(after.revision, before.revision + 1);
+            assert_eq!(after.read_to, before.read_to);
+            assert_eq!(after.last_line, before.last_line);
+        }
+    }
+}
+
+// [missions.stop] [queue.changed] The failure and the next assignment can share a timestamp.
+#[test]
+fn startup_retires_a_failure_only_for_work_after_the_stop() {
+    for (author, kind, pending) in [
+        (Author::Chat, EntryKind::Brief, false),
+        (Author::Chat, EntryKind::Decision, true),
+        (Author::Person, EntryKind::Note, true),
+        (Author::Person, EntryKind::Decision, false),
+    ] {
+        let db = store();
+        let m = start(&db, "failed");
+        let add = |entry: NewEntry| {
+            db.write_missions(|c| append(c, &m.id, &entry, NOW))
+                .unwrap()
+        };
+        add(line(Author::Chat, EntryKind::Decision, "Start the build."));
+        let (_, result) = stop_for_review(&db, true);
+        add(line(Author::Manager, EntryKind::Note, "Build pending."));
+        add(line(Author::Worker, EntryKind::Result, "Build failed."));
+        let mut permission = line(Author::Person, EntryKind::Decision, "Allowed.");
+        permission.key = Some("permission/2".into());
+        add(permission);
+        db.reconcile_mission_results(HOST, NOW, |_, _| true)
+            .unwrap();
+        assert_eq!(db.needs_you().unwrap(), std::slice::from_ref(&result));
+        add(line(author, kind, "Build a new version."));
+        if kind == EntryKind::Decision && !pending {
+            // Older versions changed the scope without withdrawing the notice.
+            db.write_missions(|c| {
+                c.exec_batch("UPDATE missions SET folder='/new',revision=revision+1,brief_revision=revision+1")
+            })
+            .unwrap();
+        }
+        db.reconcile_mission_results(HOST, NOW + 1, |_, _| pending)
+            .unwrap();
+        assert!(db.needs_you().unwrap().is_empty());
+        cannot_archive(&db, &m.id, &result);
+        assert_eq!(
+            db.mission_record(&m.id).unwrap().unwrap().status_line,
+            "Time ran out."
+        );
+    }
 }
 
 // [queue.changed] An upgrade can find a mix of old and current results.
@@ -1822,7 +1938,8 @@ fn startup_retires_only_superseded_mission_results() {
     expected.retain(|n| n.id != stale.id);
     assert_eq!(expected.len(), 2);
     for now in [NOW + 1, NOW + 2] {
-        db.reconcile_mission_results(HOST, now, |_| false).unwrap();
+        db.reconcile_mission_results(HOST, now, |_, _| false)
+            .unwrap();
         assert_eq!(db.needs_you().unwrap(), expected);
     }
 }
@@ -1912,24 +2029,25 @@ fn resuming_and_pausing_before_the_next_look_retires_success() {
 
 // [missions.stop] [queue.changed]
 #[test]
-fn a_late_worker_problem_retires_the_result_but_a_replayed_entry_does_not() {
-    let db = store();
-    let m = start(&db, "finished");
-    let mut issue = NewEntry {
-        author: Author::Worker,
-        kind: EntryKind::Problem,
-        text: "Build failed.".into(),
-        session: Some("w1".into()),
-        key: Some("first".into()),
-    };
-    db.add_to_mission(&m.id, &issue, NOW).unwrap();
-    let (stopped, old) = stop_for_review(&db, false);
-    db.add_to_mission(&m.id, &issue, NOW + 1).unwrap();
-    assert_eq!(db.mission_record(&m.id).unwrap().unwrap(), stopped);
-    issue.key = Some("next".into());
-    db.add_to_mission(&m.id, &issue, NOW + 2).unwrap();
-    assert!(db.needs_you().unwrap().is_empty());
-    cannot_archive(&db, &m.id, &old);
+fn a_late_report_retires_the_result_but_a_replayed_entry_does_not() {
+    for author in [Author::Worker, Author::Chat] {
+        for kind in [EntryKind::Problem, EntryKind::Result] {
+            let db = store();
+            let m = start(&db, "finished");
+            let mut issue = line(author.clone(), kind, "Build failed.");
+            issue.session = Some(if author == Author::Chat { "chat" } else { "w1" }.into());
+            issue.key = Some("first".into());
+            db.add_to_mission(&m.id, &issue, NOW).unwrap();
+            let (stopped, old) = stop_for_review(&db, false);
+            db.add_to_mission(&m.id, &issue, NOW + 1).unwrap();
+            assert_eq!(db.mission_record(&m.id).unwrap().unwrap(), stopped);
+            assert_eq!(db.needs_you().unwrap(), std::slice::from_ref(&old));
+            issue.key = Some("next".into());
+            db.add_to_mission(&m.id, &issue, NOW + 2).unwrap();
+            assert!(db.needs_you().unwrap().is_empty());
+            cannot_archive(&db, &m.id, &old);
+        }
+    }
 }
 
 // [queue.changed] [missions.stop]
@@ -2400,11 +2518,64 @@ fn only_person_edits_can_pin_move_or_clear_and_each_change_revokes_done() {
     assert!(!free.done);
 }
 
+fn passed_check(db: &VaporStore) -> vapor_proto::verification::Attempt {
+    use vapor_proto::verification::{Attempt, CheckOutcome};
+    let mut pass = Attempt {
+        number: 0,
+        worktree: "same".into(),
+        clean: true,
+        revision: "b".repeat(40),
+        digest: pins()[0].digest.clone(),
+        decision: None,
+        author: None,
+        started: NOW,
+        finished: Some(NOW + 1),
+        outcome: CheckOutcome::Passed,
+        failed_case: None,
+    };
+    pass.number = db.begin_check("repo", "dns", &pass).unwrap();
+    db.finish_check("repo", "dns", &pass).unwrap();
+    pass
+}
+
+// [missions.turn] [missions.stop] A manual stop cannot certify a provisional result.
+#[test]
+fn a_manual_pause_or_archive_discards_provisional_completion_with_pins() {
+    for (action, status) in [
+        (MissionAct::Pause, Status::Paused),
+        (MissionAct::Archive, Status::Archived),
+    ] {
+        let db = store();
+        let m = start(&db, "m");
+        let edit = Edit {
+            require_checks: Some(vec!["dns".into()]),
+            auto_stop: Some(AutoStop::when_done(StopPolicy::default())),
+            ..Edit::default()
+        };
+        let pinned = db.edit_mission_checks(&m, &edit, &pins(), NOW).unwrap();
+        let pass = passed_check(&db);
+        let fence = db
+            .check_fence(&m.folder, "repo".into(), &pins(), vec![pass.number])
+            .unwrap();
+        let mut provisional = step(&pinned);
+        provisional.done = true;
+        assert!(
+            db.step_mission_with_checks(HOST, &provisional, NOW + 1, Some(&fence))
+                .unwrap()
+        );
+        let paused = db.set_mission(HOST, &m.id, action, NOW + 2).unwrap();
+        assert_eq!(paused.status, status);
+        assert!(!paused.done);
+        assert!(paused.status_line.is_empty());
+        assert_eq!(paused.checks, pinned.checks);
+        assert!(db.needs_you().unwrap().is_empty());
+    }
+}
+
 // [missions.turn] A replay starting after a pass but before the write
 // voids the whole step, including the success notification.
 #[test]
 fn concurrent_replay_rolls_back_completion_and_the_notice() {
-    use vapor_proto::verification::{Attempt, CheckOutcome};
     let db = store();
     let m = start(&db, "m");
     let edit = Edit {
@@ -2428,21 +2599,7 @@ fn concurrent_replay_rolls_back_completion_and_the_notice() {
         db.write_missions(|conn| conn.exec_batch("UPDATE missions SET done=1,revision=revision+1"))
             .is_err()
     );
-    let mut pass = Attempt {
-        number: 0,
-        worktree: "same".into(),
-        clean: true,
-        revision: "b".repeat(40),
-        digest: pins()[0].digest.clone(),
-        decision: None,
-        author: None,
-        started: NOW,
-        finished: Some(NOW + 1),
-        outcome: CheckOutcome::Passed,
-        failed_case: None,
-    };
-    pass.number = db.begin_check("repo", "dns", &pass).unwrap();
-    db.finish_check("repo", "dns", &pass).unwrap();
+    let mut pass = passed_check(&db);
     let old = db
         .check_fence(&pinned.folder, "repo".into(), &pins(), vec![pass.number])
         .unwrap();

@@ -192,6 +192,16 @@ impl Manager {
 }
 
 impl Work<'_> {
+    fn workers_busy(&self) -> bool {
+        self.step.manager.workers.iter().any(|w| {
+            let seen = w
+                .session
+                .as_deref()
+                .and_then(|id| self.view.seen.sessions.get(id));
+            worker_busy(w, seen)
+        })
+    }
+
     fn unread_for_stop(&self) -> impl Iterator<Item = &Entry> {
         self.view.unread.iter().filter(|entry| {
             entry.seq > self.step.read_to && !self.step.manager.read_ahead.contains(&entry.seq)
@@ -242,7 +252,7 @@ impl Work<'_> {
         // keep the outcome until the rule below extends any reached bounds.
         if self.step.status == Status::Paused
             && self.step.manager.stop.outcome == Some(StopOutcome::Finished)
-            && (!self.step.done || self.view.manager.has_pending_work())
+            && (!self.step.done || self.view.manager.has_pending_work() || self.workers_busy())
         {
             self.retire_completion();
         }
@@ -383,17 +393,19 @@ impl Work<'_> {
             }
         }
 
-        // [missions.stop] A result can arrive during a pause, while a
-        // worker is writing, or after a turn chose its entries. Withdraw
-        // the provisional verdict before the manager can take another turn.
-        if self.step.done && self.step.manager.stop.outcome.is_none() {
+        // [missions.stop] A late report can invalidate both a provisional
+        // answer and a finished pause, including in the step that logs it.
+        if self.step.done {
             // A page can include a worker's latest result beyond a gap.
-            // Until the next page arrives we cannot rule out a problem in it.
+            // Wait for every page before stopping. After a stop a backlog of
+            // notes alone changes nothing. Startup checks the full log.
             let pending = self
                 .step
                 .manager
                 .pending_entries(self.step.read_to, self.view.mission.last_line);
-            if pending > self.unread_for_stop().count() as u64 {
+            if self.step.manager.stop.outcome.is_none()
+                && pending > self.unread_for_stop().count() as u64
+            {
                 self.retire_completion();
                 self.step.manager.look_at = Some(self.view.now);
             } else if self.step.lines.iter().any(|line| {
@@ -415,14 +427,8 @@ impl Work<'_> {
         // Auto-stop on completion: once the manager marks `done: true`, no workers are running or
         // queued, and no unread worker result or problem awaits manager review, stop checking and
         // notify the person with the final status line.
-        let workers_busy = self.step.manager.workers.iter().any(|w| {
-            let seen = w
-                .session
-                .as_deref()
-                .and_then(|id| self.view.seen.sessions.get(id));
-            worker_busy(w, seen)
-        });
-        if self.step.done && !workers_busy && !self.unread_for_stop().any(|e| self.wakes(e)) {
+        if self.step.done && !self.workers_busy() && !self.unread_for_stop().any(|e| self.wakes(e))
+        {
             self.step.status = Status::Paused;
             self.step.manager.stop.outcome = Some(StopOutcome::Finished);
             if self.step.manager.stop.asked.take().is_some() {

@@ -1131,7 +1131,12 @@ impl DaemonState {
                 {
                     self.approval_controls().interrupt_prompt(&session_id.0);
                 }
-                store.apply_pool_event(&event, Self::now_secs())
+                let task = store.apply_pool_event(&event, Self::now_secs())?;
+                // [queue.changed] The store can miss the entire pause. Drop
+                // its controls at the transition, before a reader can see
+                // another task state or a notification write can fail.
+                self.notifications().menus.status(&task);
+                Some(task)
             })
         } else {
             None
@@ -1740,12 +1745,21 @@ impl DaemonState {
 
     /// A new login or wrapper can retire a terminal prompt before the next report.
     /// Check the Browser handoff under the same task lock and refresh both after dropping it.
-    fn registration_changed_needs(&self, task: &TaskRecord, had_attention: bool) -> bool {
+    fn registration_changed_needs(&self, task: &TaskRecord, prior: Option<&TaskRecord>) -> bool {
+        let changed = prior.is_some_and(|old| {
+            old.pid != task.pid
+                || old.session_id != task.session_id
+                || old.account_id != task.account_id
+        });
+        if changed {
+            // [queue.changed] A form can precede its first status report.
+            self.notifications().menus.forget(&task.id);
+        }
         self.inner
             .runtime
             .browser
             .registration(task, self.host_id())
-            || (had_attention && task.attention.is_none())
+            || (prior.is_some_and(|old| old.attention.is_some()) && task.attention.is_none())
     }
 
     /// Attaches a live `vapor` PTY process and session to a dispatched task.
@@ -1779,6 +1793,8 @@ impl DaemonState {
             let home = state.effective_home_dir();
             let holds = vapor_providers::mission_receipts::holds(&home, &id, req.pid);
             let wrapper = crate::connections::wrapper(&state, &id);
+            // A form cannot register between checking its owner and replacing it.
+            let report = state.report_lock();
             let mut store = state
                 .inner
                 .tasks
@@ -1806,7 +1822,7 @@ impl DaemonState {
             if req.host_id.as_ref().is_none_or(|h| h == state.host_id()) {
                 store.allow_pane_registration(req.rex_block.as_deref(), Some(&id))?;
             }
-            let had_attention = prior.is_some_and(|task| task.attention.is_some());
+            let prior = prior.cloned();
             let attached = store
                 .attach_registered(
                     &id,
@@ -1819,8 +1835,9 @@ impl DaemonState {
                 .map(|task| store.keep_options(task, choices));
             let invalidated = attached
                 .as_ref()
-                .is_some_and(|task| state.registration_changed_needs(task, had_attention));
+                .is_some_and(|task| state.registration_changed_needs(task, prior.as_ref()));
             drop(store);
+            drop(report);
             if invalidated {
                 crate::notifications_v2::refresh_session(&state, &id);
             }
@@ -1857,6 +1874,7 @@ impl DaemonState {
             .filter(|(provider, _)| *provider == req.provider)
             .and_then(|(_, tier)| tier);
         let (task, invalidated) = {
+            let _report = self.report_lock();
             let mut store = self
                 .inner
                 .tasks
@@ -1882,7 +1900,7 @@ impl DaemonState {
                     prior.map(|task| task.id.as_str()),
                 )?;
             }
-            let had_attention = prior.is_some_and(|task| task.attention.is_some());
+            let prior = prior.cloned();
             let title = store.adoption_title(&req);
             let task = store.adopt_with_title(
                 &req,
@@ -1892,7 +1910,7 @@ impl DaemonState {
                 title,
             );
             let task = store.keep_options(task, choices);
-            let invalidated = self.registration_changed_needs(&task, had_attention);
+            let invalidated = self.registration_changed_needs(&task, prior.as_ref());
             (task, invalidated)
         };
         if invalidated {

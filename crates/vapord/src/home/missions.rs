@@ -21,7 +21,8 @@ use axum::{Extension, Json, Router};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use vapor_core::missions::{
-    Count, Manager, Stage, StopOutcome, Worker as Hired, finished, for_a_model, model_for, shown,
+    Count, Manager, Stage, StopOutcome, Worker as Hired, finished_with_sessions, for_a_model,
+    model_for, shown,
 };
 use vapor_core::naming::title_from_intent;
 use vapor_core::secrets::redact_secrets;
@@ -125,16 +126,23 @@ pub(crate) fn read(state: &DaemonState, sessions: &[Session], needs: &[Need]) ->
         .collect()
 }
 
+fn session_state(sessions: &[Session]) -> impl Fn(&str) -> Option<SessionState> + Copy {
+    |id| sessions.iter().find(|s| s.id == id).map(|s| s.state)
+}
+
 /// Only the list and the command see a pause. Keep the saved schedule and
 /// the person's choice intact for a version that can read this manager.
-fn for_display(listed: &Listed) -> (std::borrow::Cow<'_, MissionRecord>, Manager) {
+fn for_display<'a>(
+    listed: &'a Listed,
+    sessions: &[Session],
+) -> (std::borrow::Cow<'a, MissionRecord>, Manager) {
     let mut mission = std::borrow::Cow::Borrowed(&listed.mission);
     let (manager, problem) = Manager::read(&listed.manager, 0);
     // [missions.stop] A manager's provisional answer can precede the last worker.
     if mission.done
         && mission.auto_stop.is_some()
         && mission.status != Status::Archived
-        && !finished(&mission, &manager)
+        && !finished_with_sessions(&mission, &manager, session_state(sessions))
         && mission
             .checks
             .as_ref()
@@ -181,7 +189,7 @@ fn on_the_screen(
     needs: &[Need],
     title: impl Fn(&str) -> String,
 ) -> Mission {
-    let (record, manager) = for_display(listed);
+    let (record, manager) = for_display(listed, sessions);
     let mission = record.as_ref();
     let line = |entry: &Entry| LogLine {
         at: entry.at,
@@ -198,7 +206,7 @@ fn on_the_screen(
         _ => (BRIEF, LINES),
     };
     let open = manager.workers.iter().filter(|w| w.holds_place());
-    let state = |id: &str| sessions.iter().find(|s| s.id == id).map(|s| s.state);
+    let state = session_state(sessions);
     let waiting = manager.workers.iter().filter_map(|worker| {
         let why = waits(worker, mission, &manager, state)?;
         // Its session gets the same title.
@@ -239,8 +247,7 @@ fn state_of(
     let asked = needs
         .iter()
         .any(|n| n.kind.waits_for_person() && n.mission.as_ref() == Some(&mission.id));
-    let state = |id: &str| sessions.iter().find(|s| s.id == id).map(|s| s.state);
-    shown(mission, manager, asked, state)
+    shown(mission, manager, asked, session_state(sessions))
 }
 
 /// What a worker waits for that isn't open, such as `waits for w1`.
@@ -1558,9 +1565,9 @@ async fn look(state: &DaemonState, id: Option<String>, log: usize) -> Result<Vec
                 } else {
                     reader.mission_memory().show_checks(&mut listed.mission);
                 }
-                let (mission, manager) = for_display(&listed);
+                let (mission, manager) = for_display(&listed, &sessions);
                 let state = state_of(&mission, &manager, &sessions, &needs);
-                let doing = |id: &str| sessions.iter().find(|s| s.id == id).map(|s| s.state);
+                let doing = session_state(&sessions);
                 let workers = manager.workers.iter().map(|w| Worker {
                     waits: waits(w, &mission, &manager, doing),
                     state: w.session.as_deref().and_then(doing),

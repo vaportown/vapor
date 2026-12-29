@@ -394,6 +394,110 @@ fn idle_worker(bed: &mut Bed) {
         .insert("m-dns-w1".into(), bed.seen.sessions["m-dns-chat"].clone());
 }
 
+// [missions.stop] [missions.list] A worker can resume in its own pane before it reports.
+#[test]
+fn a_worker_that_resumes_after_a_stop_retires_the_result_before_any_report() {
+    for (doing, state) in [
+        (Doing::Working, SessionState::Working),
+        (Doing::Opening, SessionState::Working),
+        (Doing::Asking, SessionState::NeedsYou),
+        (
+            Doing::WaitingForUsage,
+            SessionState::WaitingForUsage { until: None },
+        ),
+    ] {
+        let mut bed = Bed::new(StopPolicy::default());
+        idle_worker(&mut bed);
+        bed.wait(120);
+        bed.answer_turn("All done.", true, DAY, vec![]);
+        assert!(finished(&bed.mission, &bed.manager));
+        let display = |active: &str| {
+            shown(&bed.mission, &bed.manager, false, |id| {
+                (id == active).then_some(state)
+            })
+        };
+        assert_eq!(display("m-dns-chat"), MissionState::Done);
+        assert_eq!(display("m-dns-w1"), MissionState::Paused);
+        bed.seen.sessions.get_mut("m-dns-w1").unwrap().doing = doing;
+        bed.look();
+        assert_eq!(bed.mission.status, Status::Paused);
+        assert!(!bed.mission.done);
+        assert!(bed.notices.is_empty());
+        assert_eq!(bed.manager.stop.outcome, None);
+        bed.seen.sessions.get_mut("m-dns-w1").unwrap().doing = Doing::Idle { since: bed.now };
+        bed.look();
+        assert_eq!(bed.cleared, [LIFECYCLE]);
+        assert!(!finished(&bed.mission, &bed.manager));
+    }
+}
+
+// [missions.stop] [queue.changed] A paused mission still receives worker observations.
+#[test]
+fn a_new_turn_or_landing_failure_retires_success_in_the_same_look() {
+    for landing in [false, true] {
+        let mut bed = Bed::new(StopPolicy::default());
+        idle_worker(&mut bed);
+        bed.wait(120);
+        bed.answer_turn("All done.", true, DAY, vec![]);
+        assert!(finished(&bed.mission, &bed.manager));
+        let worker = bed.seen.sessions.get_mut("m-dns-w1").unwrap();
+        let report = Some(("build-2".into(), "Build failed.".into()));
+        if landing {
+            worker.landing = report;
+        } else {
+            worker.turn = report;
+        }
+        bed.look();
+        assert!(bed.log.last().unwrap().text.contains("Build failed."));
+        assert_eq!(bed.mission.status, Status::Paused);
+        assert!(!bed.mission.done);
+        assert!(bed.mission.status_line.is_empty());
+        assert!(bed.notices.is_empty());
+        assert_eq!(bed.manager.stop.outcome, None);
+        assert!(bed.manager.turn.is_none());
+        let last = bed.mission.last_line;
+        bed.manager = Manager::decode(&bed.manager.json()).unwrap();
+        bed.look();
+        assert_eq!(bed.mission.last_line, last);
+        assert_eq!(bed.cleared, [LIFECYCLE]);
+    }
+}
+
+// [missions.stop] A saved success can outlive its notice or predate the upgrade.
+#[test]
+fn only_an_unread_report_retires_a_saved_success() {
+    for author in [Author::Worker, Author::Chat, Author::Vapor] {
+        let mut bed = Bed::new(StopPolicy::default());
+        bed.push_entry(Author::Worker, EntryKind::Result, "First build.", None);
+        bed.wait(120);
+        bed.answer_turn("All done.", true, DAY, vec![]);
+        bed.push_entry(Author::Manager, EntryKind::Problem, "Older check.", None);
+        bed.push_entry(author.clone(), EntryKind::Result, "Already read.", None);
+        bed.manager.read_ahead.insert(bed.mission.last_line);
+        bed.manager = Manager::decode(&bed.manager.json()).unwrap();
+        let page = bed.log.len();
+        bed.push_entry(Author::Worker, EntryKind::Note, "Working notes.", None);
+        let step = View {
+            unread: &bed.log[bed.mission.read_to as usize..page],
+            ..bed.view()
+        }
+        .look();
+        bed.apply_step(step);
+        assert!(finished(&bed.mission, &bed.manager));
+        assert_eq!(bed.notices.len(), 1);
+        bed.push_entry(author, EntryKind::Problem, "Build failed.", None);
+        bed.manager = Manager::decode(&bed.manager.json()).unwrap();
+        bed.look();
+        assert_eq!(bed.mission.status, Status::Paused);
+        assert!(!bed.mission.done);
+        assert!(bed.mission.status_line.is_empty());
+        assert!(bed.notices.is_empty());
+        assert_eq!(bed.manager.stop.outcome, None);
+        bed.look();
+        assert_eq!(bed.cleared, [LIFECYCLE]);
+    }
+}
+
 // [missions.stop] [missions.turn]
 #[test]
 fn new_assignments_retire_a_finished_result_without_resuming_work() {

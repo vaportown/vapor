@@ -150,6 +150,20 @@ enum LiveNeeds {
     Reported,
 }
 
+fn client_form(need: &Need) -> bool {
+    need.kind == NeedKind::Permission || need.seen.starts_with("question-")
+}
+
+// [queue.unsure] Keep the identity for drafts, but a command, the line the
+// session waits on, and its controls all require a live feed.
+fn hide_client_forms(needs: &mut [Need]) {
+    for need in needs.iter_mut().filter(|n| client_form(n)) {
+        need.kind = NeedKind::CheckSession;
+        (need.text, need.detail) = (String::new(), None);
+        (need.held, need.reply) = (None, Reply::Pane);
+    }
+}
+
 /// A part, and the key of the lines that belong to one of its items.
 type Item = (Which, String);
 
@@ -502,7 +516,9 @@ impl Screen {
     /// When something that waits may change the screen, or has to be asked for. What the daemon
     /// says waits while the person types.
     pub fn wake_at(&self) -> Option<u64> {
-        if !self.effects.is_empty() {
+        // A full backlog can interrupt the feed after the terminal drew
+        // its last frame. Retire the controls before another event arrives.
+        if !self.effects.is_empty() || self.missed && self.stale {
             return Some(0);
         }
         let held = self.held.front().map(|_| 0);
@@ -579,13 +595,7 @@ impl Screen {
             // Only a live feed can say which requests the service holds.
             home.wake = Default::default();
             home.update = Update::Quiet;
-        }
-        // A command can hold a password. The line of the session that waits may say it, too.
-        for need in home.iter_mut().flat_map(|home| &mut home.needs) {
-            if need.kind == NeedKind::Permission || need.seen.starts_with("question-") {
-                (need.text, need.detail) = (String::new(), None);
-                (need.held, need.reply) = (None, Reply::Pane);
-            }
+            hide_client_forms(&mut home.needs);
         }
         for session in home.iter_mut().flat_map(|home| &mut home.sessions) {
             if session.state == SessionState::NeedsYou {
@@ -2842,11 +2852,45 @@ impl Screen {
 
     // ---- What the daemon does ----
 
+    // [queue.changed] Ordinary updates wait for a pause in typing. A lost
+    // connection or a suspended poll must disable the answer before Enter.
+    fn interrupts_form(&self, from: &FromDaemon) -> bool {
+        let active = |n: &Need| client_form(n) && n.reply != Reply::Pane;
+        let suspended = |next: &Need| {
+            queue::suspended_form(next)
+                && self
+                    .home
+                    .needs
+                    .iter()
+                    .any(|n| n.id == next.id && n.seen == next.seen && active(n))
+        };
+        match from {
+            FromDaemon::Offline { .. } => self.home.needs.iter().any(active),
+            FromDaemon::Event(HomeEvent::All(home)) => home.needs.iter().any(suspended),
+            FromDaemon::Event(HomeEvent::Change(change)) => {
+                let version = match self.held.back() {
+                    Some(FromDaemon::Event(HomeEvent::All(home))) => home.version,
+                    Some(FromDaemon::Event(HomeEvent::Change(last))) => last.version,
+                    _ => self.home.version,
+                };
+                if version.checked_add(1) != Some(change.version) {
+                    return self.home.needs.iter().any(active);
+                }
+                change.needs.iter().flatten().any(suspended)
+            }
+            _ => false,
+        }
+    }
+
     pub fn daemon(&mut self, from: FromDaemon, ms: u64) {
         self.ms = ms;
         match from {
             FromDaemon::Event(_) | FromDaemon::Offline { .. } => {
+                let interrupt = ms < self.still_until && self.interrupts_form(&from);
                 self.held.push_back(from);
+                if interrupt {
+                    self.take_in(ms);
+                }
                 self.settle(ms);
             }
             other => self.receive(other, ms),
@@ -2897,16 +2941,30 @@ impl Screen {
         }
     }
 
+    pub(crate) fn missed_feed(&mut self) {
+        self.lost_feed();
+        self.missed = true;
+    }
+
+    fn lost_feed(&mut self) {
+        self.activity = activity::Activity::default();
+        self.live_needs = LiveNeeds::Waiting;
+        // [work.request] Only a live feed can say what to do next.
+        self.home.work.clear();
+        self.replies.disconnected();
+        self.idle.cancel();
+        if self.home.needs.iter().any(client_form) {
+            hide_client_forms(&mut self.home.needs);
+            let cx = self.cx(Which::Queue);
+            self.parts[Which::Queue as usize].changed(&self.home, &cx);
+            (self.by_daemon, self.stale) = (true, true);
+        }
+    }
+
     fn receive(&mut self, event: FromDaemon, ms: u64) {
         match event {
             FromDaemon::Offline { words, stuck } => {
-                self.activity = activity::Activity::default();
-                self.live_needs = LiveNeeds::Waiting;
-                // [work.request] Only a live feed can say what to do next.
-                // Reconnecting starts with the whole screen.
-                self.home.work.clear();
-                self.replies.disconnected();
-                self.idle.cancel();
+                self.lost_feed();
                 // A wake request belongs to that service. A fresh feed owns the switches.
                 self.asked
                     .retain(|_, asked| !matches!(asked.request, HomeRequest::SetWake { .. }));
@@ -3024,13 +3082,9 @@ impl Screen {
                         self.live_needs = LiveNeeds::Changed;
                     }
                 }
-                if self.home.apply(*change).is_err() {
-                    self.activity = activity::Activity::default();
-                    self.live_needs = LiveNeeds::Waiting;
-                    self.idle.cancel();
-                    self.replies.disconnected();
-                    self.missed = true;
-                    self.home.work.clear();
+                // A delta on a new connection cannot extend a previous snapshot.
+                if self.live_needs == LiveNeeds::Waiting || self.home.apply(*change).is_err() {
+                    self.missed_feed();
                     self.effects.push(Effect::Reopen);
                     return;
                 }

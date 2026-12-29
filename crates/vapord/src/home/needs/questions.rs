@@ -50,15 +50,31 @@ impl Questions {
             .unwrap_or_else(|e| e.into_inner())
             .remove(session);
     }
+
+    /// A status change ends the offer even if no screen ever read it.
+    /// A dispatched answer can still get a receipt for the old request.
+    pub(super) fn retire(&self, session: &str) {
+        let mut table = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if table.get(session).is_some_and(|live| live.sent.is_none()) {
+            table.remove(session);
+        }
+    }
+
     pub(super) fn show(&self, session: &str, pid: Option<u32>, need: &mut Need) {
         let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(live) = guard.get_mut(session).filter(|l| {
-            Some(l.pid) == pid
-                && (l.waiting.is_some() && l.last.elapsed() < HOLD
-                    || l.sent.as_ref().is_some_and(|sent| !sent.is_closed()))
-        }) else {
+        let Some(live) = guard.get_mut(session).filter(|l| Some(l.pid) == pid) else {
             return;
         };
+        // [queue.changed] A poll can time out before its renewal reaches us.
+        // Retain only the version so the screen can keep a private draft.
+        if !(live.waiting.is_some() && live.last.elapsed() < HOLD
+            || live.sent.as_ref().is_some_and(|sent| !sent.is_closed()))
+        {
+            if live.request.as_ref() == Some(&need.id) {
+                need.seen = live.seen();
+            }
+            return;
+        }
         // [queue.changed] The first status can follow the form. A later
         // pause in the same process must never inherit these choices.
         if live.request.get_or_insert_with(|| need.id.clone()) != &need.id {
@@ -300,9 +316,11 @@ pub(crate) async fn report(
     }
     let reader = state.clone();
     let (changed, wait, id) = crate::blocking::run(move || {
+        let _report = reader.report_lock();
         let (id, pid) = menus::wrapper(&reader, &r.session_id, peer.map(|p| p.0.0))
             .ok_or(StatusCode::FORBIDDEN)?;
         let (changed, wait) = reader.notifications().menus.questions.offer(&id, pid, r)?;
+        drop(_report);
         let poll = wait.map(|rx| Poll {
             state: reader,
             session: id.clone(),
