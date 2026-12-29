@@ -19,7 +19,7 @@
 use std::mem;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use crate::cursor::{Cut, Field, Origin};
+use crate::cursor::{Cut, Field};
 use crate::fit::Token;
 use crate::guide;
 use crate::view::{Code, Key, Tone};
@@ -71,9 +71,8 @@ pub struct Dictation {
 #[derive(Debug, Clone)]
 struct Spoken {
     /// The text and the cursor before it, which Esc brings back.
-    text: String,
+    before: Cut,
     at: usize,
-    of: Option<Origin>,
     /// What the last words take the place of, once the person has gone on.
     draft: Option<Draft>,
     /// Enter was pressed, so the text goes out after the last words.
@@ -260,9 +259,8 @@ impl Dictation {
                 self.microphone_denied = false;
                 self.close_guide();
                 self.spoken = Some(Spoken {
-                    text: field.text().to_owned(),
+                    before: field.whole(),
                     at: field.at(),
-                    of: field.origin().cloned(),
                     draft: None,
                     send: false,
                     next: Vec::new(),
@@ -386,10 +384,8 @@ impl Dictation {
         if let Some(voice) = &self.voice {
             voice.cancel();
         }
-        if let Some(Spoken { text, at, of, .. }) = self.spoken.take()
-            && (field.text() != text || field.origin() != of.as_ref())
-        {
-            field.go_back(&text, at, of);
+        if let Some(Spoken { before, at, .. }) = self.spoken.take() {
+            field.go_back(before, at);
         }
     }
 

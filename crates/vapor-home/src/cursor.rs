@@ -14,7 +14,7 @@
 
 use crate::select::{Grain, word_at};
 use crate::view::{Code, Cx, FIELD, Key, Line, Piece, Tap, Tone};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{borrow::Cow, collections::VecDeque, mem, ops::Range};
 use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 use unicode_width::UnicodeWidthStr;
@@ -123,15 +123,15 @@ pub(crate) enum Reach {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Cut {
     bit: Bit,
-    /// It was a whole request, and not a piece of one.
-    whole: bool,
+    /// The closed sessions that words outside of it still came from. Of those it has only a piece.
+    rest: Vec<String>,
 }
 
 impl Cut {
     pub(crate) fn plain(text: impl Into<String>) -> Self {
         Self {
             bit: Bit::plain(text),
-            whole: false,
+            ..Self::default()
         }
     }
 
@@ -140,41 +140,44 @@ impl Cut {
     }
 }
 
-/// The closed session that a request came from, and the words that came from there. Another
-/// request beside them or in their place has none, even one with the same words.
+/// A part of the text whose letters came from a closed session. The mark goes wherever they go,
+/// and letters that somebody writes beside them or in their place have none.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Origin {
+struct Origin {
     session: String,
     part: Range<usize>,
 }
 
-impl Origin {
-    fn moved(self, by: usize) -> Self {
-        let part = self.part.start + by..self.part.end + by;
-        Self { part, ..self }
-    }
-
-    /// Both of them and what stands between. A request has one session, so of two the first wins.
-    fn both(one: Option<Self>, other: Option<Self>) -> Option<Self> {
-        match (one, other) {
-            (Some(one), Some(other)) if one.session == other.session => Some(Self {
-                part: one.part.start.min(other.part.start)..one.part.end.max(other.part.end),
-                ..one
-            }),
-            (one, other) => one.or(other),
+/// Puts a mark behind the others. Two that touch are one if they name the same session, so equal
+/// texts have equal marks.
+fn mark(all: &mut Vec<Origin>, next: Origin) {
+    match all.last_mut() {
+        _ if next.part.is_empty() => {}
+        Some(last) if last.part.end == next.part.start && last.session == next.session => {
+            last.part.end = next.part.end;
         }
+        _ => all.push(next),
     }
 }
 
-/// Text, the parts of it that show as a label, and where it came from. Whoever cuts, copies, or
-/// saves the text takes the rest along.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// The marks on a part, as they stand in a text where that part begins at `to`.
+fn marks(all: &[Origin], part: Range<usize>, to: usize) -> impl Iterator<Item = Origin> {
+    all.iter().filter_map(move |of| {
+        let own = of.part.start.max(part.start)..of.part.end.min(part.end);
+        (!own.is_empty()).then(|| Origin {
+            session: of.session.clone(),
+            part: own.start - part.start + to..own.end - part.start + to,
+        })
+    })
+}
+
+/// Text, the parts of it that show as a label, and those that came from a closed session. Whoever
+/// cuts, copies, or saves the text takes the rest along.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Bit {
     text: String,
-    #[serde(default)]
     folds: Vec<Range<usize>>,
-    #[serde(default)]
-    of: Option<Origin>,
+    of: Vec<Origin>,
 }
 
 impl Bit {
@@ -195,7 +198,7 @@ impl Bit {
         Self {
             text,
             folds,
-            of: None,
+            ..Self::default()
         }
     }
 
@@ -205,7 +208,7 @@ impl Bit {
         let moved = next.folds.into_iter().map(|f| f.start + by..f.end + by);
         self.folds.extend(moved);
         self.text.push_str(&next.text);
-        self.of = Origin::both(self.of.take(), next.of.map(|of| of.moved(by)));
+        marks(&next.of, 0..next.text.len(), by).for_each(|of| mark(&mut self.of, of));
     }
 }
 
@@ -217,9 +220,6 @@ struct Step {
     new: Bit,
     before: usize,
     after: usize,
-    /// Where the request came from before this step. While the step is undone, where it came from
-    /// after it.
-    of: Option<Origin>,
     /// The next letter may join this step.
     typing: bool,
 }
@@ -243,8 +243,9 @@ impl Step {
             && next.new.text.is_empty()
             && next.start + next.old.text.len() == self.start
         {
-            self.old.text.insert_str(0, &next.old.text);
-            self.start = next.start;
+            let mut old = next.old.clone();
+            old.add(mem::take(&mut self.old));
+            (self.start, self.old) = (next.start, old);
         } else {
             return false;
         }
@@ -347,21 +348,27 @@ impl Field {
         self.at
     }
 
-    /// The closed session that the request here came from.
+    /// The closed session whose limits the request here has: the first one that a word of it came
+    /// from.
     pub(crate) fn session(&self) -> Option<&str> {
-        self.all.of.as_ref().map(|of| &*of.session)
+        self.sessions(0..self.all.text.len()).next()
     }
 
-    pub(crate) const fn origin(&self) -> Option<&Origin> {
-        self.all.of.as_ref()
+    /// The closed sessions that the words of a part came from.
+    fn sessions(&self, part: Range<usize>) -> impl Iterator<Item = &str> {
+        let has_words = move |of: &&Origin| {
+            let own = of.part.start.max(part.start)..of.part.end.min(part.end);
+            self.all.text.get(own).is_some_and(|text| !is_blank(text))
+        };
+        self.all.of.iter().filter(has_words).map(|of| &*of.session)
     }
 
-    /// All of the text came from this session, unless the field knows which part of it did.
+    /// All of the text came from this session, unless the field knows which words did.
     pub(crate) fn belongs_to(&mut self, session: Option<String>) {
-        if self.session() != session.as_deref() {
+        if let Some(session) = session.filter(|session| self.session() != Some(session)) {
             let part = 0..self.all.text.len();
-            let of = session.filter(|_| !is_blank(&self.all.text));
-            self.all.of = of.map(|session| Origin { session, part });
+            self.all.of.clear();
+            mark(&mut self.all.of, Origin { session, part });
         }
     }
 
@@ -411,10 +418,20 @@ impl Field {
     /// A copy of what is selected.
     pub(crate) fn copy(&self) -> Option<Cut> {
         let part = self.selection()?;
+        let around = [0..part.start, part.end..self.all.text.len()];
+        let rest = around.into_iter().flat_map(|part| self.sessions(part));
         Some(Cut {
-            whole: self.is_all(&part),
+            rest: rest.map(str::to_owned).collect(),
             bit: self.part(part),
         })
+    }
+
+    /// A copy of everything, for [`Field::go_back`].
+    pub(crate) fn whole(&self) -> Cut {
+        Cut {
+            bit: self.all.clone(),
+            ..Cut::default()
+        }
     }
 
     /// What was cut since the last look, and what of it goes to the clipboard.
@@ -451,15 +468,21 @@ impl Field {
         text.is_empty() || self.change(self.here(), Bit::plain(text), false)
     }
 
-    /// The same with pasted text, which is folded when it is long.
+    /// The same with pasted text, which is folded when it is long. What was cut or copied here can
+    /// come back through the clipboard, and then it is the same as with Ctrl+Y.
     pub fn paste(&mut self, text: &str) -> bool {
         let text = self.clean(text);
+        let of = if text == self.cut.bit.text {
+            self.brought()
+        } else {
+            Vec::new()
+        };
         let bit = if self.one_line {
             Bit::plain(text)
         } else {
             Bit::folded(text)
         };
-        bit.text.is_empty() || self.change(self.here(), bit, false)
+        bit.text.is_empty() || self.change(self.here(), Bit { of, ..bit }, false)
     }
 
     /// Puts an earlier prompt in place of everything, as one step to undo. Of a long one, the
@@ -475,7 +498,7 @@ impl Field {
         let bit = Bit {
             text,
             folds,
-            of: None,
+            ..Bit::default()
         };
         self.change(0..self.all.text.len(), bit, false)
     }
@@ -502,7 +525,7 @@ impl Field {
         let mut end = old.len() - tail;
         end = self.fold_around(end).map_or(end, |f| f.end);
         let new_end = new.len() - (old.len() - end);
-        self.rework(start..end, Bit::plain(&new[start..new_end]))
+        self.rework(start..end, &new[start..new_end])
     }
 
     /// Empties the field and gives its text. Undo brings it back.
@@ -516,7 +539,7 @@ impl Field {
 
     /// Puts `text` in place of a part. The part must not cut a fold or a letter in two.
     pub(crate) fn replace(&mut self, part: Range<usize>, text: &str) -> bool {
-        self.rework(part, Bit::plain(text))
+        self.rework(part, text)
     }
 
     /// Puts other words in place of a part while the person goes on. The cursor stays at its
@@ -542,12 +565,10 @@ impl Field {
         true
     }
 
-    /// Makes the text read `text` again, with the cursor where it was then and with what
-    /// [`Field::origin`] gave.
-    pub(crate) fn go_back(&mut self, text: &str, at: usize, of: Option<Origin>) {
-        if self.set(text) {
+    /// Puts what [`Field::whole`] gave in place of everything, with the cursor where it was then.
+    pub(crate) fn go_back(&mut self, to: Cut, at: usize) {
+        if to.bit != self.all && self.change(0..self.all.text.len(), to.bit, false) {
             self.at = self.settle(at);
-            self.all.of = of;
         }
     }
 
@@ -773,8 +794,9 @@ impl Field {
         let Some(held) = self.held.take().filter(|held| held.opens && click) else {
             return false;
         };
-        let text = self.all.text[held.part.clone()].to_owned();
-        self.rework(held.part, Bit::plain(text))
+        let mut bit = self.part(held.part.clone());
+        bit.folds.clear();
+        self.change(held.part, bit, false)
     }
 
     /// The pointer came here with its button down. The selection holds what lies under both of
@@ -940,31 +962,42 @@ impl Field {
 
     /// Takes back what [`Field::save`] gave. Anything else changes nothing.
     pub fn restore(&mut self, saved: serde_json::Value) {
-        let at = saved["at"].as_u64().map_or(usize::MAX, |n| n as usize);
-        let Ok(mut all) = serde_json::from_value::<Bit>(saved) else {
+        /// Parts of a text, in order. If one of them is damaged, there are none.
+        fn parts<T: DeserializeOwned>(
+            saved: &serde_json::Value,
+            text: &str,
+            place: impl Fn(&T) -> &Range<usize>,
+        ) -> Vec<T> {
+            let mut all = Vec::<T>::deserialize(saved).unwrap_or_default();
+            let mut end = 0;
+            let sound = all.iter().map(place).all(|part| {
+                let after = part.start >= end && part.start < part.end;
+                end = part.end;
+                after && text.get(part.clone()).is_some()
+            });
+            if !sound {
+                all.clear();
+            }
+            all
+        }
+        let Some(text) = saved["text"].as_str() else {
             return;
         };
-        let mut end = 0;
-        let sound = all.folds.iter().all(|f| {
-            let after = f.start >= end && f.start < f.end;
-            end = f.end;
-            after && all.text.get(f.clone()).is_some()
-        });
-        let clean = self.clean(&all.text);
-        if clean.len() > MOST {
+        let mut all = Bit::plain(self.clean(text));
+        if all.text.len() > MOST {
             return;
         }
-        if !sound || clean != all.text {
-            all = Bit::plain(clean);
+        // Whatever is damaged, the words are worth more than what is known about them.
+        if all.text == text {
+            all.folds = parts(&saved["folds"], text, |fold| fold);
+            all.of = parts(&saved["of"], text, |of: &Origin| &of.part);
         }
-        let words = |of: &Origin| all.text.get(of.part.clone()).is_some_and(|t| !is_blank(t));
-        all.of = all.of.take().filter(words);
         *self = Self {
             all,
             one_line: self.one_line,
             ..Self::default()
         };
-        self.at = self.settle(at);
+        self.at = self.settle(saved["at"].as_u64().map_or(usize::MAX, |n| n as usize));
     }
 
     // ---- Changes ----
@@ -1019,7 +1052,6 @@ impl Field {
             return Typed::Moved;
         }
         let leftward = part.start < self.at && self.selection().is_none();
-        let whole = self.is_all(&part);
         let mut gone = self.part(part.clone());
         self.change(part, Bit::default(), false);
         if last != Last::Cut {
@@ -1036,8 +1068,11 @@ impl Field {
         } else {
             self.cut.bit.add(gone);
         }
-        // Together they took all of it, also when the last of them took nothing but blanks.
-        self.cut.whole |= whole;
+        // Together they may have taken all of a request.
+        self.cut.rest = self
+            .sessions(0..self.all.text.len())
+            .map(str::to_owned)
+            .collect();
         (self.last, self.fresh) = (Last::Cut, Some(clipboard));
         Typed::Changed
     }
@@ -1051,80 +1086,50 @@ impl Field {
         self.cut_to(self.at, true, Last::Other)
     }
 
-    /// Puts back what was cut last, as it was. Whoever puts a request back goes on with it, also
-    /// beside other words. A piece of one brings nothing along to them, unless the rest is there.
+    /// Puts back what was cut last, as it was.
     fn put_back(&mut self) -> Typed {
         let mut bit = self.cut.bit.clone();
         if self.one_line {
             // Each line end is a space then, so every letter keeps its place.
             (bit.text, bit.folds) = (self.clean(&bit.text), Vec::new());
         }
-        let here = self.here();
-        let around = [&self.all.text[..here.start], &self.all.text[here.end..]];
-        let request = self.cut.whole || around.into_iter().all(is_blank);
-        let session = self.session();
-        bit.of = bit.of.filter(|of| request || session == Some(&*of.session));
-        if bit.text.is_empty() || !self.change(here, bit, false) {
+        bit.of = self.brought();
+        if bit.text.is_empty() || !self.change(self.here(), bit, false) {
             return Typed::Moved;
         }
         Typed::Changed
     }
 
-    /// Whether only blanks are left of the request without this part. Words that somebody wrote
-    /// beside those from a closed session don't count. What takes its place is another request.
-    fn is_all(&self, part: &Range<usize>) -> bool {
-        let text = &self.all.text;
-        let own = self.origin().map_or(0..text.len(), |of| of.part.clone());
-        let inside = |at: usize| at.clamp(own.start, own.end);
-        is_blank(&text[own.start..inside(part.start)]) && is_blank(&text[inside(part.end)..own.end])
-    }
-
-    /// Where the request came from once `len` other bytes stand in the place of a part. Whoever
-    /// corrects it goes on with the same one, as long as a word of it is left.
-    fn origin_after(&self, part: &Range<usize>, len: usize) -> Option<Origin> {
-        let Origin { session, part: own } = self.all.of.clone()?;
-        if self.is_all(part) {
-            return None;
-        }
-        let text = &self.all.text;
-        let moved = |at: usize| at.max(part.end) - part.len() + len;
-        let around = [&text[..own.start], &text[own.end..]];
-        let part = if around.into_iter().all(is_blank) {
-            // Nothing else is there, so whatever somebody adds belongs to it.
-            0..moved(text.len())
-        } else {
-            // What stands in the place of one of its letters belongs to it, and what somebody
-            // adds before or behind them doesn't.
-            let takes = !part.is_empty() && part.start == own.start;
-            let from = if own.start < part.start || takes {
-                own.start
-            } else {
-                moved(own.start)
-            };
-            let to = if own.end <= part.start {
-                own.end
-            } else {
-                moved(own.end)
-            };
-            from..to
+    /// The marks that the last cut brings to the cursor. A whole request brings them along, also
+    /// to other words. A piece of one doesn't, unless other words of the request are still there.
+    fn brought(&self) -> Vec<Origin> {
+        let (here, text) = (self.here(), &self.all.text);
+        let alone = is_blank(&text[..here.start]) && is_blank(&text[here.end..]);
+        let comes = |of: &&Origin| {
+            let mut here = self.sessions(0..text.len());
+            alone || !self.cut.rest.contains(&of.session) || here.any(|one| one == of.session)
         };
-        Some(Origin { session, part })
+        self.cut.bit.of.iter().filter(comes).cloned().collect()
     }
 
-    /// Changes a part the way a person corrects a request, so it stays the same one, also when
-    /// all of its words are others then.
-    fn rework(&mut self, part: Range<usize>, mut new: Bit) -> bool {
-        if self.is_all(&part) && !is_blank(&new.text) {
-            let words = 0..new.text.len();
-            new.of = self.origin().cloned();
-            new.of = new.of.map(|of| Origin { part: words, ..of });
+    /// Changes a part the way an editor does, which doesn't tell what became of each letter. So a
+    /// closed request stays the same one there, also when all of its words are others.
+    fn rework(&mut self, part: Range<usize>, text: &str) -> bool {
+        let mut new = Bit::plain(text);
+        let mut around = [0..part.start, part.end..self.all.text.len()].into_iter();
+        let goes_on = around.any(|part| self.sessions(part).next().is_some());
+        let session = self.sessions(part.clone()).next();
+        if let Some(session) = session.filter(|_| !goes_on && !is_blank(text)) {
+            new.of.push(Origin {
+                session: session.to_owned(),
+                part: 0..text.len(),
+            });
         }
         self.change(part, new, false)
     }
 
-    /// Puts something in the place of a part. A request that comes back brings its session along,
-    /// unless words from another one are there.
-    fn change(&mut self, part: Range<usize>, mut new: Bit, typing: bool) -> bool {
+    /// Puts something in the place of a part, with the marks that it brings along.
+    fn change(&mut self, part: Range<usize>, new: Bit, typing: bool) -> bool {
         if self.all.text.len() - part.len() + new.text.len() > MOST {
             return false;
         }
@@ -1132,11 +1137,7 @@ impl Field {
         self.changes += 1;
         self.last = Last::Other;
         self.let_go();
-        let of = self.all.of.clone();
-        let came = new.of.take().map(|of| of.moved(start));
-        let after = Origin::both(self.origin_after(&part, new.text.len()), came);
         let old = self.swap(part, &new);
-        self.all.of = after;
         self.at = self.settle(start + new.text.len());
         self.column = None;
         let step = Step {
@@ -1145,7 +1146,6 @@ impl Field {
             new,
             before,
             after: self.at,
-            of,
             typing,
         };
         self.redo.clear();
@@ -1160,9 +1160,15 @@ impl Field {
         true
     }
 
-    /// Puts `new` in place of a part, and returns what stood there. Both without where they came
-    /// from, which each step keeps for all of the text.
+    /// Puts `new` in place of a part, and returns what stood there.
     fn swap(&mut self, part: Range<usize>, new: &Bit) -> Bit {
+        let (old, len) = (mem::take(&mut self.all.of), self.all.text.len());
+        let end = part.start + new.text.len();
+        marks(&old, 0..part.start, 0)
+            .chain(marks(&new.of, 0..new.text.len(), part.start))
+            .chain(marks(&old, part.end..len, end))
+            .for_each(|of| mark(&mut self.all.of, of));
+        let of = marks(&old, part.clone(), 0).collect();
         let folds = &mut self.all.folds;
         let first = folds.partition_point(|f| f.end <= part.start);
         let last = folds.partition_point(|f| f.start < part.end);
@@ -1183,27 +1189,20 @@ impl Field {
         Bit {
             text,
             folds: gone,
-            of: None,
+            of,
         }
     }
 
-    /// A copy of a part, with its folds and where it came from.
+    /// A copy of a part, with its folds and marks.
     fn part(&self, part: Range<usize>) -> Bit {
         let inside = |f: &&Range<usize>| part.start <= f.start && f.end <= part.end;
         let folds = self.all.folds.iter().filter(inside);
-        let from_part = |f: Range<usize>| f.start - part.start..f.end - part.start;
-        let of = self.origin().and_then(|of| {
-            let own = of.part.start.max(part.start)..of.part.end.min(part.end);
-            let words = self.all.text.get(own.clone()).filter(|t| !is_blank(t));
-            words.map(|_| Origin {
-                session: of.session.clone(),
-                part: from_part(own),
-            })
-        });
         Bit {
             text: self.all.text[part.clone()].to_owned(),
-            folds: folds.cloned().map(from_part).collect(),
-            of,
+            folds: folds
+                .map(|f| f.start - part.start..f.end - part.start)
+                .collect(),
+            of: marks(&self.all.of, part, 0).collect(),
         }
     }
 
@@ -1213,8 +1212,7 @@ impl Field {
             return Typed::Moved;
         };
         self.column = None;
-        self.swap(step.start..step.start + step.new.text.len(), &step.old);
-        mem::swap(&mut self.all.of, &mut step.of);
+        step.new = self.swap(step.start..step.start + step.new.text.len(), &step.old);
         self.at = step.before;
         self.redo.push(step);
         // The next letter begins a step of its own.
@@ -1230,8 +1228,7 @@ impl Field {
             return Typed::Moved;
         };
         self.column = None;
-        self.swap(step.start..step.start + step.old.text.len(), &step.new);
-        mem::swap(&mut self.all.of, &mut step.of);
+        step.old = self.swap(step.start..step.start + step.old.text.len(), &step.new);
         self.at = step.after;
         step.typing = false;
         self.undo.push_back(step);
@@ -2219,17 +2216,90 @@ mod tests {
     // [screen.restart]
     #[test]
     fn a_damaged_part_of_a_closed_request_loses_no_text() {
-        for (start, end) in [(0, 99), (0, 5), (3, 4), (4, 2), (3, 3)] {
+        use serde_json::json;
+        let part = |start: i32, end: i32| json!({ "start": start, "end": end });
+        let of = |start, end| json!({ "session": "old", "part": part(start, end) });
+        for (folds, marks) in [
+            (json!([]), json!([of(0, 99)])),
+            (json!([]), json!([of(0, 5)])),
+            (json!([]), json!([of(4, 2)])),
+            (json!([]), json!([of(3, 3)])),
+            (json!([]), json!([of(-1, 3)])),
+            (json!([]), json!([of(0, 3), of(2, 4)])),
+            (json!([]), json!([of(0, 3), 7])),
+            (json!([]), json!([{ "session": "old" }])),
+            (json!([]), json!("old")),
+            (json!([]), of(0, 6)),
+            (json!("all"), json!([])),
+            (json!([part(4, 5)]), json!(null)),
+            (json!([part(4, 6), part(0, 3)]), json!([])),
+        ] {
             let mut field = Field::default();
-            field.restore(serde_json::json!({
-                "text": "Fix é", "at": 2,
-                "of": { "session": "old", "part": { "start": start, "end": end } },
-            }));
-            assert_eq!((field.text(), field.at()), ("Fix é", 2));
-            assert_eq!(field.session(), None, "{start}..{end}");
+            field.restore(json!({ "text": "Fix é", "at": 2, "folds": folds, "of": marks }));
+            assert_eq!((field.text(), field.at()), ("Fix é", 2), "{folds} {marks}");
+            assert_eq!(
+                (field.session(), field.all.folds.len()),
+                (None, 0),
+                "{folds} {marks}"
+            );
             // Then all of it counts.
             field.belongs_to(Some("old".into()));
-            assert_eq!(field.origin().map(|of| of.part.clone()), Some(0..6));
+            assert_eq!(field.all.of[0].part, 0..6);
+        }
+    }
+
+    // [sessions.options] [screen.select]
+    #[test]
+    fn a_piece_of_a_closed_request_brings_its_limits_only_to_an_empty_field() {
+        let closed = |marked: &str| {
+            let mut field = like(marked);
+            field.belongs_to(Some("old".into()));
+            field
+        };
+        // What is copied, what stands in the other field, and whether it has the limits then.
+        for (copied, other, has) in [
+            ("[Fix it|]", "Now ", true),
+            ("Fix [it|]", "Now ", false),
+            ("Fix [it|]", "  ", true),
+            ("Fix [it|]", "", true),
+        ] {
+            let mut field = Field::default();
+            field.insert(other);
+            field.lend(&closed(copied).copy().unwrap());
+            field.put_back();
+            assert_eq!(field.session().is_some(), has, "{copied} {other:?}");
+        }
+        // A word that somebody wrote in an editor is their own as soon as the others are gone.
+        let mut field = closed("Fix it|");
+        assert!(field.set("Fix now"));
+        assert_eq!(field.session(), Some("old"));
+        (field.from, field.at) = (Some(0), "Fix ".len());
+        field.cut_selection();
+        assert_eq!((field.text(), field.session()), ("now", None));
+    }
+
+    /// Also when only some of the letters came from a closed session, and others from another one.
+    // [screen.select] [sessions.options]
+    #[test]
+    fn a_cut_that_goes_right_back_changes_nothing() {
+        for text in ["LookFix", "Do Fix it", " Fix ", "Do\nFix\n"] {
+            let parts = || (0..text.len()).flat_map(|a| (a + 1..=text.len()).map(move |b| a..b));
+            for (own, cut) in parts().flat_map(|own| parts().map(move |cut| (own.clone(), cut))) {
+                let mut field = Field::default();
+                field.insert(text);
+                for (session, part) in [("old", own.clone()), ("other", own.end..text.len())] {
+                    let session = session.to_owned();
+                    mark(&mut field.all.of, Origin { session, part });
+                }
+                let before = field.all.clone();
+                (field.from, field.at) = (Some(cut.start), cut.end);
+                field.key(plain(Code::Cut), &CX);
+                let gone = field.all.clone();
+                for (key, then) in [('y', &before), ('z', &gone), ('z', &before), ('y', &gone)] {
+                    field.key(ctrl(key), &CX);
+                    assert_eq!(&field.all, then, "{own:?} is old, {cut:?} was cut, {key}");
+                }
+            }
         }
     }
 
@@ -2245,7 +2315,7 @@ mod tests {
         assert!(field.mend(4..14, Cut::plain("Go")));
         assert_eq!((field.text(), field.at()), ("say Go, then go", 2));
 
-        field.go_back("say at a test", 5, None);
+        field.go_back(Cut::plain("say at a test"), 5);
         assert_eq!((field.text(), field.at()), ("say at a test", 5));
         let undo = Key {
             ctrl: true,
@@ -2446,17 +2516,19 @@ mod tests {
             let mut field = Field::default();
             // The text before each step that undo knows, and what of it came from where.
             let mut before = Vec::new();
+            let mut edited = false;
             if closed {
                 field.set(" Fix it\n");
                 field.belongs_to(Some("old".into()));
-                before.push((String::new(), None));
+                before.push((String::new(), Vec::new()));
             }
             for (action, n) in actions {
                 // Terminals send a letter of several code points one point at a time.
                 let typed = if action <= 5 { LETTERS[n] } else { "-" };
                 for c in typed.chars() {
                     let (text, known) = (field.text().to_owned(), field.undo.len());
-                    let of = field.origin().cloned();
+                    let of = field.all.of.clone();
+                    edited |= action == 8;
                     match action {
                         0..=5 => { field.key(plain(Code::Char(c)), &cx); }
                         6 => { field.paste("a word, and\tmore\r\n"); }
@@ -2512,11 +2584,18 @@ mod tests {
                         before.push((text, of));
                     } else if field.undo.len() < known {
                         let earlier = before.pop().unwrap();
-                        prop_assert_eq!((field.text(), field.origin()), (&*earlier.0, earlier.1.as_ref()));
+                        prop_assert_eq!((field.text(), &field.all.of), (&*earlier.0, &earlier.1));
                     }
-                    if let Some(of) = field.origin() {
+                    // The marks are in order, and only on letters that came from there, unless an
+                    // editor changed them.
+                    let mut end = 0;
+                    for of in &field.all.of {
+                        prop_assert!(end <= of.part.start && of.part.start < of.part.end);
+                        prop_assert!(end == 0 || end < of.part.start, "two marks touch");
+                        end = of.part.end;
                         let words = field.text().get(of.part.clone());
-                        prop_assert!(words.is_some_and(|words| !is_blank(words)), "{of:?}");
+                        let own = |words: &str| words.chars().all(|c| " Fixt\n".contains(c));
+                        prop_assert!(words.is_some_and(|words| edited || own(words)), "{words:?}");
                     }
                     for place in [Some(field.at()), field.from].into_iter().flatten() {
                         prop_assert_eq!(field.settle(place), place);

@@ -3325,8 +3325,15 @@ Claude A   1 session                    resets Mon 7pm   71%
             // It keeps them when it goes back, also behind another word.
             ("ctrl+a ctrl+a ctrl+x ctrl+y", "Fix", Some("old")),
             ("ctrl+a ctrl+k Do ctrl+y", "DoFix", Some("old")),
-            // A piece of it brings nothing along.
+            // A piece of it brings nothing along, unless it is all that there is. Two cuts in a
+            // row that took all of it are the whole request.
             ("shift+left ctrl+x ctrl+c Do ctrl+y", "Dox", None),
+            (
+                "shift+left ctrl+x ctrl+a ctrl+a back ctrl+y",
+                "x",
+                Some("old"),
+            ),
+            ("left ctrl+k ctrl+u Do ctrl+y", "DoFix", Some("old")),
             // What somebody writes beside it has none of them once it is gone again.
             ("ctrl+a ctrl+k Look ctrl+y back back back", "Look", None),
             (
@@ -3388,6 +3395,45 @@ Claude A   1 session                    resets Mon 7pm   71%
                 "Look Do Fix",
                 Some("old"),
             ),
+            // What somebody writes beside it or inside of it never belongs to it, wherever a cut
+            // takes either of them.
+            ("ctrl+a Look ctrl+e back back back", "Look", None),
+            (
+                "space Look ctrl+a shift+right shift+right shift+right shift+right back",
+                "Look",
+                None,
+            ),
+            (
+                "ctrl+a ctrl+k Lo ctrl+y left left left back back Look right right right \
+                 back back back",
+                "Look",
+                None,
+            ),
+            (
+                "ctrl+a Look ctrl+a shift+right shift+right shift+right shift+right ctrl+x \
+                 ctrl+y ctrl+e back back back",
+                "Look",
+                None,
+            ),
+            (
+                "ctrl+a Look ctrl+a shift+right shift+right shift+right shift+right ctrl+x \
+                 ctrl+e ctrl+y ctrl+a right right right back back back",
+                "Look",
+                None,
+            ),
+            (
+                "ctrl+a ctrl+k ctrl+y Look ctrl+y back back back ctrl+a right right right \
+                 back back back",
+                "Look",
+                None,
+            ),
+            // All of its words are back, and only they were cut.
+            (
+                "space now ctrl+a shift+right shift+right shift+right ctrl+x ctrl+a ctrl+a back \
+                 Look space ctrl+y",
+                "Look Fix",
+                Some("old"),
+            ),
         ] {
             let mut t = closed_request();
             t.press(keys);
@@ -3422,6 +3468,11 @@ Claude A   1 session                    resets Mon 7pm   71%
             t.press("back back back");
             t.owns("Look", None, "later");
         }
+        // A blank isn't a word of it.
+        let mut t = Try::empty();
+        t.give_back("Fix it", "old");
+        t.press("back back ctrl+a shift+right shift+right shift+right back Look");
+        assert_eq!((t.text(), t.prompt.field.session()), ("Look ", None));
         // Here the last cuts in a row find only blanks.
         let mut t = Try::empty();
         t.give_back("Fix\n  ", "old");
@@ -3435,6 +3486,95 @@ Claude A   1 session                    resets Mon 7pm   71%
         t.give_back("Look", "other");
         t.press("ctrl+y");
         t.owns("LookFix", Some("other"), "put behind");
+    }
+
+    // [sessions.options] [screen.select]
+    #[test]
+    fn each_of_two_closed_requests_keeps_its_own_limits() {
+        // "Mend" from the session `other` was cut, and "Fix" from `old` is in the prompt.
+        for (keys, text, of) in [
+            // A request has the limits of one session, which is the first in the text.
+            ("ctrl+y", "FixMend", Some("old")),
+            ("ctrl+a ctrl+y", "MendFix", Some("other")),
+            ("ctrl+a ctrl+y back back back back", "Fix", Some("old")),
+            (
+                "ctrl+y ctrl+a right right right back back back",
+                "Mend",
+                Some("other"),
+            ),
+            (
+                "ctrl+y ctrl+a right right right back back back ctrl+z",
+                "FixMend",
+                Some("old"),
+            ),
+            ("ctrl+y Look left left left left ctrl+u", "Look", None),
+        ] {
+            let mut t = Try::empty();
+            t.give_back("Mend", "other");
+            t.press("ctrl+a ctrl+k");
+            t.give_back("Fix", "old");
+            t.press(keys);
+            t.owns(text, of, keys);
+        }
+    }
+
+    // [sessions.options] [screen.select]
+    #[test]
+    fn a_closed_request_keeps_its_limits_through_the_clipboard() {
+        // The keys, what the terminal pastes after them, the text then, and whose limits it has.
+        for (keys, pasted, text, of) in [
+            ("ctrl+a ctrl+a ctrl+x", "Fix", "Fix", Some("old")),
+            ("ctrl+a ctrl+k Do", "Fix", "DoFix", Some("old")),
+            // Other text brings nothing along, and neither does a piece to other words.
+            ("ctrl+a ctrl+a ctrl+x", "Fix it", "Fix it", None),
+            ("shift+left ctrl+x ctrl+c Do", "x", "Dox", None),
+        ] {
+            let mut t = closed_request();
+            t.press(keys);
+            t.paste(pasted);
+            t.owns(text, of, keys);
+        }
+        // Terminals send a line end as a return.
+        let mut t = Try::empty();
+        t.give_back("Fix\nit", "old");
+        t.press("ctrl+a ctrl+a ctrl+x");
+        t.paste("Fix\rit");
+        t.owns("Fix\nit", Some("old"), "two lines");
+    }
+
+    // [screen.restart] [sessions.options]
+    #[test]
+    fn a_damaged_mark_costs_neither_the_words_nor_their_limits() {
+        for of in [
+            json!("old"),
+            json!(true),
+            json!(7),
+            json!({ "session": "old" }),
+            json!({ "session": "old", "part": { "start": 0, "end": 3 } }),
+            json!([{}]),
+            json!([{ "session": "old", "part": { "start": -1, "end": 3 } }]),
+            json!([{ "session": "old", "part": { "start": 2, "end": 1 } }]),
+            json!([{ "session": "old", "part": { "start": 0, "end": 30 } }]),
+        ] {
+            for failed in [false, true] {
+                let mut t = closed_request();
+                if failed {
+                    t.press("enter");
+                }
+                let mut saved = t.prompt.save();
+                if failed {
+                    saved["pending"][0]["field"]["of"] = of.clone();
+                } else {
+                    saved["field"]["of"] = of.clone();
+                }
+                let mut t = Try::empty();
+                t.prompt.restore(saved);
+                if failed {
+                    t.refuse("No.");
+                }
+                t.owns("Fix", Some("old"), &format!("{failed} {of}"));
+            }
+        }
     }
 
     // [sessions.options]
@@ -3472,20 +3612,19 @@ Claude A   1 session                    resets Mon 7pm   71%
                 "back", "back back back", "ctrl+w", "ctrl+u", "space", "left", "@opus tab",
             ];
             let mut t = closed_request();
-            // No letter comes twice, so each one tells which session its request came from.
-            let of_old = |c| (c, Some("old".to_owned()));
-            let mut owners: BTreeMap<char, Option<String>> = "Fix".chars().map(of_old).collect();
+            // No letter comes twice, so each one tells which closed session it came from.
+            let of_old = |c| (c, "old".to_owned());
+            let mut owners: BTreeMap<char, String> = "Fix".chars().map(of_old).collect();
             let mut letters = '一'..='龥';
             for action in actions {
                 let letter = letters.next().unwrap();
                 let word = letter.to_string();
                 let before = t.text().trim();
-                let owner = if action < 2 {
-                    Some(Some(word.clone()))
-                } else if before.is_empty() || action == 40 {
-                    Some(None)
-                } else {
-                    before.chars().find_map(|c| owners.get(&c).cloned())
+                let owner = match action {
+                    0 | 1 => Some(word.clone()),
+                    // An editor doesn't tell what became of each word.
+                    12 => before.chars().find_map(|c| owners.get(&c).cloned()),
+                    _ => None,
                 };
                 owners.extend(owner.map(|owner| (letter, owner)));
                 match action {
@@ -3521,8 +3660,8 @@ Claude A   1 session                    resets Mon 7pm   71%
                         t.prompt.key(key, &t.home, &t.cx);
                     }
                     20 => { t.prompt.key(Key::plain(Code::Delete), &t.home, &t.cx); }
-                    // What goes back into another request belongs to that one, and then its
-                    // letters don't tell.
+                    // A piece of a request that goes back to other words brings nothing along, and
+                    // then its letters don't tell.
                     29 | 30 if !before.is_empty() && !t.prompt.field.redoes() => {}
                     40 => {
                         t.press("ctrl+a ctrl+a");
@@ -3534,20 +3673,14 @@ Claude A   1 session                    resets Mon 7pm   71%
                     }
                     n => { t.press(KEYS[n - 21]); }
                 }
-                let owner = |text: &str| text.chars().find_map(|c| owners.get(&c));
+                let owner = |text: &str| text.chars().find_map(|c| owners.get(&c).cloned());
                 for request in t.sent.drain(..) {
-                    if let HomeRequest::Start { prompt, from, .. } = request
-                        && let Some(owner) = owner(&prompt)
-                    {
-                        prop_assert_eq!(&from, owner, "sent {}", prompt);
+                    if let HomeRequest::Start { prompt, from, .. } = request {
+                        prop_assert_eq!(from, owner(&prompt), "sent {}", prompt);
                     }
                 }
-                let text = t.text();
-                if text.trim().is_empty() {
-                    prop_assert_eq!(t.prompt.field.session(), None);
-                } else if let Some(owner) = owner(text) {
-                    prop_assert_eq!(t.prompt.field.session(), owner.as_deref(), "{}", text);
-                }
+                let of = t.prompt.field.session().map(str::to_owned);
+                prop_assert_eq!(of, owner(t.text()), "{}", t.text());
             }
         }
     }

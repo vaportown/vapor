@@ -1046,6 +1046,34 @@ fn a_recording_that_ends_in_nothing_keeps_the_limits_of_a_closed_session() {
     }
 }
 
+/// The selection takes letters from the closed request and from the words beside it.
+// [prompt.voice] [screen.select] [sessions.options]
+#[test]
+fn a_recording_that_ends_in_nothing_leaves_the_words_beside_a_closed_request_alone() {
+    for end in ["hush", "right", "esc"] {
+        for (keys, text, of) in [
+            ("ctrl+a right right right back back back", "Look", None),
+            ("ctrl+e back back back back", "Fix", Some("old")),
+        ] {
+            let (mut t, voice) = heard("");
+            t.give_back("Fix", "old");
+            t.press("Look left left left shift+left shift+left f2");
+            voice.say(LISTENS);
+            t.draft(&voice, "so");
+            if end == "hush" {
+                t.prompt.hush();
+            } else {
+                t.press(end);
+            }
+            t.draft(&voice, "");
+            t.hear(&voice, OVER);
+            assert_eq!(t.text(), "FixLook", "{end}");
+            t.press(keys);
+            t.owns(text, of, end);
+        }
+    }
+}
+
 /// The pane lost the focus, something else took the place of what was selected, and then the last
 /// words come. Both stay.
 // [prompt.voice] [screen.select]
