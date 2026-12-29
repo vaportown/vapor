@@ -807,6 +807,37 @@ final class VaporAppTests: XCTestCase {
         XCTAssertEqual(rexOpened.withLock { $0 }, 1)
     }
 
+    // [screen.foot] A switch can work while Vapor can't save it. The feed often follows the reply.
+    @MainActor
+    func testAWakeWarningStaysUntilTheSwitchChangesAgain() throws {
+        _ = NSApplication.shared
+        let say = "Vapor may forget this when it restarts."
+        let server = try MockLoopbackServer { request, fd in
+            sendText(fd, request.hasPrefix("POST /v1/home/act")
+                ? "HTTP/1.0 200 OK\r\n\r\n{\"result\":\"refused\",\"why\":\"failed\",\"say\":\"\(say)\"}"
+                : "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n{\"version\":\"0.8.5\"}")
+        }
+        defer { server.stop() }
+        let owner = VaporPopoverController(daemonClient: DaemonClient(
+            endpoint: .tcp(host: "127.0.0.1", port: server.port), tokenProvider: { "test-local-token" }))
+        func show(_ mode: WakeMode) {
+            owner.wake = WakeState(support: "display", mode: mode)
+        }
+        func warned() -> Bool { owner.buildContextMenu().item(withTitle: say) != nil }
+
+        show(.automatic)
+        let keep = try XCTUnwrap(owner.buildContextMenu().item(withTitle: "Keep awake"))
+        XCTAssertTrue(NSApplication.shared.sendAction(try XCTUnwrap(keep.action), to: keep.target, from: keep))
+        let deadline = Date().addingTimeInterval(10)
+        while !warned(), Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+        }
+        show(.awake)
+        XCTAssertTrue(warned(), "the change that the warning is about")
+        show(.unlocked)
+        XCTAssertFalse(warned())
+    }
+
     // [queue.first] The socket can split a question or its UTF-8 characters at any byte.
     func testEverySplitOfAQuestionAndItsWithdrawal() {
         let snapshot = #"{"all":{"version":1,"needs":[]}}"#

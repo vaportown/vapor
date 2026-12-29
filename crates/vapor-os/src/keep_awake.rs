@@ -2,11 +2,17 @@
 // SPDX-License-Identifier: MIT
 
 //! A request to the system not to sleep only because nobody touches the computer. The display
-//! may turn off unless requested separately. Closing a laptop's lid puts it to sleep as always. The system drops the
-//! request when the program that made it ends in any way. On a Mac it goes on when another
-//! program takes over the same process: see [`IdleInhibitor::end_leftovers`].
+//! may turn off unless requested separately. Closing a laptop's lid puts it to sleep as always.
+//! The system drops the request when the program that made it ends in any way. On a Mac it goes
+//! on when another program takes over the same process: see [`IdleInhibitor::end_leftovers`]. A
+//! program that starts again asks for the time between with [`IdleInhibitor::bridge`].
 
 use std::io;
+
+/// How long a Mac's `caffeinate` can take until it holds a request or ends without one. On a busy
+/// Mac it took 60 ms.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const MOMENT: std::time::Duration = std::time::Duration::from_millis(250);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Power {
@@ -52,12 +58,19 @@ impl IdleInhibitor {
     /// that replaces the daemon in place. Call it before the first request.
     pub fn end_leftovers() {
         #[cfg(target_os = "macos")]
-        if crate::process::has_children(std::process::id()) {
-            platform::end_requests_of(std::process::id());
-        }
+        platform::end_requests_of(std::process::id());
     }
 
-    /// Returns only after the OS or its broker has accepted this request.
+    /// Asks once more for what this program holds, for a minute and without this program. A
+    /// computer that nobody touched for an hour could fall asleep before the next program asks.
+    /// Call it while the requests are held. It returns once the system had the time to agree.
+    pub fn bridge() {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        platform::bridge(std::process::id(), 60);
+    }
+
+    /// Returns only after the broker on Linux or Windows has accepted this request. A Mac says
+    /// nothing: see [`Self::confirmed`].
     pub fn acquire() -> io::Result<Self> {
         Self::acquire_on(Power::Any)
     }
@@ -68,6 +81,38 @@ impl IdleInhibitor {
 
     pub fn is_held(&mut self) -> bool {
         self.0.is_held()
+    }
+
+    /// Takes the time to notice that a Mac refused. The request then ends at once.
+    pub fn confirmed(mut self) -> io::Result<Self> {
+        #[cfg(target_os = "macos")]
+        std::thread::sleep(MOMENT);
+        if self.is_held() {
+            Ok(self)
+        } else {
+            Err(io::Error::other("the request ended at once"))
+        }
+    }
+}
+
+/// Starts `command` so that it goes on without this program, and gives it the time to ask.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn detach(command: &std::process::Command) {
+    use std::process::{Command, Stdio};
+    // The shell ends at once, so nobody has to wait for the command. launchd ends what is in the
+    // group of a daemon that ended.
+    let mut shell = Command::new("/bin/sh");
+    shell
+        .args(["-c", "\"$@\" &", "sh"])
+        .arg(command.get_program())
+        .args(command.get_args());
+    let started = crate::process::own_group(&mut shell)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    if started.is_ok() {
+        std::thread::sleep(MOMENT);
     }
 }
 
@@ -98,20 +143,40 @@ mod logind {
         helper: Child,
     }
 
+    /// The broker's idle lock for as long as the program after it runs.
+    fn broker() -> Command {
+        let mut broker = Command::new("/usr/bin/systemd-inhibit");
+        broker.args([
+            "--what=idle",
+            "--no-ask-password",
+            "--mode=block",
+            "--who=Vapor",
+            "--why=Keep awake while Vapor is open",
+            "--",
+        ]);
+        broker
+    }
+
+    /// Asks once more, without the program `pid`, if one of its children is a broker.
+    #[cfg(target_os = "linux")]
+    pub fn bridge(pid: u32, seconds: u32) {
+        let is_broker = |child: &i32| {
+            let command = std::fs::read(format!("/proc/{child}/cmdline")).unwrap_or_default();
+            command.starts_with(b"/usr/bin/systemd-inhibit\0--what=idle\0")
+        };
+        if crate::process::children(pid).iter().any(is_broker) {
+            let mut broker = broker();
+            broker.args(["/bin/sleep", &seconds.to_string()]);
+            super::detach(&broker);
+        }
+    }
+
     impl Guard {
         pub fn acquire(_power: super::Power) -> io::Result<Self> {
             // Absolute system executables; cat is started by the broker only once its
             // idle lock is held. EOF on Vapor exit releases it even on an abrupt exit.
-            let mut helper = Command::new("/usr/bin/systemd-inhibit");
-            helper.args([
-                "--what=idle",
-                "--no-ask-password",
-                "--mode=block",
-                "--who=Vapor",
-                "--why=Keep awake while Vapor is open",
-                "--",
-                "/bin/cat",
-            ]);
+            let mut helper = broker();
+            helper.arg("/bin/cat");
             Self::start(helper)
         }
 
@@ -255,16 +320,48 @@ mod platform {
         command
     }
 
-    /// Ends the requests of [`command`] from this process and no others. Someone who starts
-    /// the daemon with `caffeinate` has a request of their own in it.
-    pub fn end_requests_of(pid: u32) {
+    /// The requests of [`command`] that the process `pid` holds, each by its helper's process and
+    /// its flag. Someone who starts the daemon with `caffeinate` has a request of their own in
+    /// it, which is not among them.
+    fn requests_of(pid: u32) -> Vec<(u32, String)> {
+        if !crate::process::has_children(pid) {
+            return Vec::new();
+        }
         let request = format!("/usr/bin/caffeinate -[a-z]+ -w {pid}");
-        let _ = Command::new("/usr/bin/pkill")
-            .args(["-P", &pid.to_string(), "-f", "-x", &request])
+        let listed = Command::new("/usr/bin/pgrep")
+            .args(["-P", &pid.to_string(), "-l", "-f", "-x", &request])
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status();
+            .output();
+        let listed = listed.map(|found| found.stdout).unwrap_or_default();
+        let helper = |line: &str| {
+            let mut words = line.split(' ');
+            Some((words.next()?.parse().ok()?, words.nth(1)?.to_owned()))
+        };
+        let lines = String::from_utf8_lossy(&listed);
+        lines.lines().filter_map(helper).collect()
+    }
+
+    pub fn end_requests_of(pid: u32) {
+        for (helper, _) in requests_of(pid) {
+            // SAFETY: both calls take plain numbers. A child that nobody waited for keeps its own.
+            unsafe {
+                libc::kill(helper.cast_signed(), libc::SIGKILL);
+                libc::waitpid(helper.cast_signed(), std::ptr::null_mut(), 0);
+            }
+        }
+    }
+
+    /// Asks once more for what the process `pid` holds, without that process.
+    pub fn bridge(pid: u32, seconds: u32) {
+        let requests = requests_of(pid);
+        if !requests.is_empty() {
+            let mut again = Command::new("/usr/bin/caffeinate");
+            again
+                .args(requests.iter().map(|(_, flag)| flag))
+                .args(["-t", &seconds.to_string()]);
+            super::detach(&again);
+        }
     }
 
     #[derive(Debug)]
@@ -302,6 +399,7 @@ mod platform {
 
     #[cfg(test)]
     mod tests {
+        use super::super::IdleInhibitor;
         use super::*;
         use std::io::{Read, Write};
         use std::time::Duration;
@@ -373,6 +471,50 @@ mod platform {
             assert!(elsewhere.is_held(), "another program started it");
             drop(program.stdin.take());
             assert!(program.wait().unwrap().success());
+        }
+
+        #[test]
+        fn a_request_that_ends_at_once_was_refused() {
+            // It waits for a program that can't exist, so it ends as a refused one does. A busy
+            // Mac can take longer than a moment, and then the daemon notices at its next look.
+            let refused = || IdleInhibitor(Guard::for_process("-i", 99_999_999).unwrap());
+            assert!((0..20).any(|_| refused().confirmed().is_err()));
+            let mut accepted = IdleInhibitor::acquire().unwrap().confirmed().unwrap();
+            assert!(accepted.is_held());
+        }
+
+        #[test]
+        fn a_program_that_ends_leaves_the_same_requests_for_a_while() {
+            // Keep unlocked, and a wait for a reset. The third request is somebody else's.
+            let script = "for flag in -di -s; do /usr/bin/caffeinate $flag -w $$ & done
+                /usr/bin/caffeinate -w $$ -m & exec /bin/cat";
+            let mut program = Command::new("/bin/sh")
+                .args(["-c", script])
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let pid = program.id();
+            let both = (0..3_000).any(|_| {
+                std::thread::sleep(Duration::from_millis(5));
+                requests_of(pid).len() == 2
+            });
+            assert!(both);
+            bridge(pid, 20);
+            drop(program.stdin.take());
+            assert!(program.wait().unwrap().success());
+
+            // launchd has it now. It ends by itself.
+            let left = |group: &[&str]| {
+                let same = "/usr/bin/caffeinate (-di -s|-s -di) -t 20";
+                let found = Command::new("/usr/bin/pgrep")
+                    .args(["-P", "1", "-f", "-x"])
+                    .args(group)
+                    .arg(same)
+                    .status();
+                found.unwrap().success()
+            };
+            assert!(left(&[]));
+            assert!(!left(&["-g", "0"]), "launchd ends the group of a daemon");
         }
     }
 }

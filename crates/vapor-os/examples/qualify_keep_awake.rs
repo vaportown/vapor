@@ -14,5 +14,9 @@ fn main() -> io::Result<()> {
     io::stdout().flush()?;
     let mut line = String::new();
     io::stdin().lock().read_line(&mut line)?;
+    if line == "again\n" {
+        // As a service that starts again.
+        IdleInhibitor::bridge();
+    }
     Ok(())
 }

@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: MIT
 
 //! Keep the computer awake during work, and on the charger while a reset is near.
-//! The system drops the request when the daemon ends.
+//! The system drops the request when the daemon ends. For the time until the next daemon asks,
+//! one that starts again leaves another: see [`IdleInhibitor::bridge`].
 
 use crate::home::sessions::{reset_times, state_of};
 use crate::home::{self, No, Reply};
@@ -174,7 +175,8 @@ pub(crate) async fn set(state: &DaemonState, from: WakeMode, to: WakeMode) -> Re
         crate::settings::save_wake(&state, |state| lock(&state.home_signal().manual.0).mode)
             .await
             .map_err(|No(why, say)| {
-                No::new(why, format!("This lasts until the service restarts. {say}"))
+                let say = format!("Vapor may forget this when it restarts. {say}");
+                No::new(why, say)
             })?;
         Ok(HomeReply::Done)
     })
@@ -208,14 +210,17 @@ pub(crate) fn start(state: &DaemonState) {
             // Both reading the meters and asking the system can take a moment.
             let reader = state.clone();
             let looked = crate::blocking::run(move || {
-                if renew(&reader.home_signal().manual.0, ask, IdleInhibitor::is_held) {
+                let manual = &reader.home_signal().manual.0;
+                let chosen = |mode| ask(mode)?.confirmed();
+                if renew(manual, chosen, IdleInhibitor::is_held) {
                     home::touch(&reader);
                 }
                 let wanted = request(&reader, DaemonState::now_secs());
                 if wanted.is_some_and(|power| !power.available()) {
                     return Awake::default();
                 }
-                awake.look(wanted, IdleInhibitor::acquire_on, IdleInhibitor::is_held);
+                let acquire = |power| IdleInhibitor::acquire_on(power)?.confirmed();
+                awake.look(wanted, acquire, IdleInhibitor::is_held);
                 awake
             });
             awake = match looked.await {

@@ -468,6 +468,9 @@ async fn run(mut cfg: CliConfig) -> Result<bool, String> {
         () = restart.notified() => true,
     };
     eprintln!("vapord shutting down...");
+    // The next daemon has to ask the system again. This takes a moment, beside the rest.
+    let bridge = (restarting || crate::update::under_service())
+        .then(|| crate::blocking::run(vapor_os::keep_awake::IdleInhibitor::bridge));
     updates.abort();
     let _ = shutdown_tx.send(true);
     summaries.abort();
@@ -527,6 +530,9 @@ async fn run(mut cfg: CliConfig) -> Result<bool, String> {
     #[cfg(unix)]
     if let Some(path) = socket_cleanup_path {
         let _ = std::fs::remove_file(path);
+    }
+    if let Some(bridge) = bridge {
+        let _ = bridge.await;
     }
 
     // Threads that still run may write. The system gives the lock back when the process ends.

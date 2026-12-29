@@ -1321,6 +1321,7 @@ async fn both_idle_requests_follow_the_local_person_through_a_restart() {
     }
     let limit = Duration::from_secs(10);
     let home = tempfile::tempdir().unwrap();
+    let file = home.path().join(vapor_proto::settings::Saved::FILE);
     let service = || {
         let state = state().with_home_dir(home.path().into());
         crate::awake::start(&state);
@@ -1346,6 +1347,8 @@ async fn both_idle_requests_follow_the_local_person_through_a_restart() {
     for (from, to) in [(Automatic, Awake), (Awake, Unlocked), (Unlocked, Automatic)] {
         assert_eq!(ask(&state, from, to).await, HomeReply::Done);
         assert_eq!(crate::home::read(&state).wake.mode, to);
+        let saved = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(saved.contains("wake"), to != Automatic, "{saved}");
         // An update starts another service. The switch comes back without a key press.
         state = service();
         let mut changes = state.home_signal().subscribe();
@@ -1358,14 +1361,13 @@ async fn both_idle_requests_follow_the_local_person_through_a_restart() {
             .await
             .unwrap_or_else(|_| panic!("{to:?} is gone after the restart"));
     }
-    // The switch still works when Vapor can't save it, and the person learns how long.
-    let file = home.path().join(vapor_proto::settings::Saved::FILE);
+    // The switch still works when Vapor can't save it, and the person learns why.
     std::fs::write(&file, "{").unwrap();
     let HomeReply::Refused { say, .. } = ask(&state, Automatic, Awake).await else {
         panic!("the file can't be read")
     };
     assert!(
-        say.starts_with("This lasts until the service restarts."),
+        say.starts_with("Vapor may forget this when it restarts."),
         "{say}"
     );
     assert_eq!(crate::home::read(&state).wake.mode, Awake);

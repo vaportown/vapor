@@ -376,7 +376,7 @@ fn supervised(var: impl Fn(&str) -> Option<String>, pid: u32, parent: Option<u32
 }
 
 /// Whether a service manager runs this process as the daemon's own job.
-fn under_service() -> bool {
+pub(crate) fn under_service() -> bool {
     let pid = std::process::id();
     supervised(
         |key| std::env::var(key).ok(),

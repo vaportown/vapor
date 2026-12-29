@@ -654,7 +654,7 @@ pub fn direct_children() -> Vec<u32> {
 }
 
 /// The programs that `pid` started, with those that ended and that it hasn't cleared away.
-fn children(pid: u32) -> Vec<i32> {
+pub(crate) fn children(pid: u32) -> Vec<i32> {
     #[cfg(target_os = "linux")]
     {
         let mut found = Vec::new();
