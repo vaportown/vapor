@@ -1905,14 +1905,15 @@ impl LivePty {
         }
         let rows = self.screen.tail_text(SCREEN_SCROLLBACK + lines.len());
         let rows: Vec<_> = rows.lines().map(str::to_owned).collect();
-        vapor_vt::claude_reported_panel(&rows, cols).or(panel)
+        vapor_vt::claude_reported_panel(&rows, cols)
     }
 
     fn pending_question(&self, view: &ScreenView, answering: bool) -> Option<ScreenQuestion> {
         // A live answer panel takes priority over a delivery warning.
         // Keep the saved handoff available after the question clears.
         if view.person_question() {
-            Some(ScreenQuestion::Answer)
+            let asks = self.reported.as_ref().and_then(ReportedStatuses::question);
+            Some(ScreenQuestion::answer(asks))
         } else if self.blocked_handoff.is_some() || answering {
             None
         } else if view.model_change {
@@ -1956,7 +1957,7 @@ impl LivePty {
     ) -> Result<(), String> {
         let drawn = self.screen.frame_complete() && self.screen.drawn_since_resize();
         if let Some(blocked) = &self.blocked_handoff
-            && question != Some(ScreenQuestion::Answer)
+            && !matches!(question, Some(ScreenQuestion::Answer(_)))
         {
             // A live question temporarily outranks the unsent handoff. A
             // permission menu cannot resolve it, nor can a partial redraw.
@@ -1966,7 +1967,7 @@ impl LivePty {
             }
             return Ok(());
         }
-        let approval = if question == Some(ScreenQuestion::Answer) {
+        let approval = if matches!(question, Some(ScreenQuestion::Answer(_))) {
             None
         } else {
             approval
@@ -6828,7 +6829,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 &mut tracker,
                 active
                     .pending_question(&view, answering)
-                    .or_else(|| questions.clipped(&active).then_some(ScreenQuestion::Answer)),
+                    .or_else(|| (questions.clipped(&active)).then(|| ScreenQuestion::answer(None))),
                 approver.notice(),
                 &mut host_out,
                 &mut last_osc_status,

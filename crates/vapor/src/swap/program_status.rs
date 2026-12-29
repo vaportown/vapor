@@ -3,6 +3,7 @@
 
 use crate::autopilot::Status;
 use std::collections::VecDeque;
+use vapor_proto::home::client_prompt_hint;
 use vapor_proto::{AttentionKind, SessionActivity};
 use vapor_vt::{BlockedKind, ProgramStatus, StatusReport};
 
@@ -209,6 +210,13 @@ impl ReportedStatuses {
     pub(super) fn current(&self) -> Status {
         self.first()
             .map_or_else(Status::idle, |record| record.status.clone())
+    }
+
+    /// What the client asks the person, in its own words.
+    pub(super) fn question(&self) -> Option<&str> {
+        let (kind, words) = self.first()?.status.attention.as_ref()?;
+        let named = *kind == AttentionKind::Question && client_prompt_hint(words).is_none();
+        named.then_some(words)
     }
 
     /// The record that speaks for the session.

@@ -20,7 +20,7 @@
 //! The classic renderer draws every rule with `─`. It puts that line a row higher or, for some
 //! panels, under everything else.
 
-use crate::claude_screen::{composer, composer_bounds, wraps_onto};
+use crate::claude_screen::{composer_bounds, wraps_onto};
 use crate::rows::{
     above_title_rule, at_left_edge, indent, is_blank, is_frame_rule, starts_with_ci, text_width,
 };
@@ -45,35 +45,6 @@ pub enum ClaudePanel {
 /// is a command keeps only the command, so the words of a side question stay out.
 #[must_use]
 pub fn claude_panel(lines: &[String], cols: usize) -> Option<ClaudePanel> {
-    // What the conversation quotes has the editor under it.
-    let quoted = composer(lines).is_some() && !claude_side_question_open(lines);
-    (!quoted).then(|| panel(lines, cols)).flatten()
-}
-
-/// [`claude_panel`] while Claude Code reports an open dialog. `rows` are those that scrolled off
-/// and the whole of the terminal under them.
-///
-/// The top of a dialog that is taller than the terminal scrolls off. And the classic renderer
-/// leaves a panel from a turn above the editor, which is there without the keyboard.
-#[must_use]
-pub fn claude_reported_panel(rows: &[String], cols: usize) -> Option<ClaudePanel> {
-    let Some((top, ..)) = composer_bounds(rows).filter(|(top, ..)| is_draft(&rows[top + 1])) else {
-        return panel(rows, cols);
-    };
-    // Without its keys at the end, this is conversation.
-    let mut end = rows[..top]
-        .iter()
-        .rev()
-        .skip_while(|row| is_blank(row))
-        .take_while(|row| !is_blank(row))
-        .flat_map(|row| row.split_whitespace().rev());
-    end.any(|word| word == "esc")
-        .then(|| panel(&rows[..top], cols))
-        .flatten()
-}
-
-/// The panel or dialog that `lines` end in.
-fn panel(lines: &[String], cols: usize) -> Option<ClaudePanel> {
     let last = lines.iter().rposition(|row| !is_blank(row))?;
     let under = says_work_waits(&lines[last]);
     let lines = above_title_rule(if under { &lines[..last] } else { lines });
@@ -90,7 +61,8 @@ fn panel(lines: &[String], cols: usize) -> Option<ClaudePanel> {
         above.last()
     } else if is('─') {
         // The editor has such a rule under its draft, and the person's status line can follow.
-        // The transcript has one above its footer, the last row.
+        // What the conversation quotes has the editor under it. The transcript has a rule above
+        // its footer, the last row.
         let editor = composer_bounds(lines)
             .is_some_and(|(top, bottom, _)| bottom == rule && is_draft(&lines[top + 1]));
         let mut after = below.iter().skip_while(|row| !is_blank(row));
@@ -109,6 +81,28 @@ fn panel(lines: &[String], cols: usize) -> Option<ClaudePanel> {
         ClaudePanel::Opened(title)
     } else {
         ClaudePanel::Titled(title)
+    })
+}
+
+/// [`claude_panel`] while Claude Code reports an open dialog. `rows` are those that scrolled off
+/// and the whole of the terminal under them.
+///
+/// The top of a dialog that is taller than the terminal scrolls off. And the classic renderer
+/// leaves a panel from a turn above the editor, which is there without the keyboard.
+#[must_use]
+pub fn claude_reported_panel(rows: &[String], cols: usize) -> Option<ClaudePanel> {
+    claude_panel(rows, cols).or_else(|| {
+        let (top, ..) = composer_bounds(rows).filter(|(top, ..)| is_draft(&rows[top + 1]))?;
+        // Without its keys at the end, this is conversation.
+        let mut end = rows[..top]
+            .iter()
+            .rev()
+            .skip_while(|row| is_blank(row))
+            .take_while(|row| !is_blank(row))
+            .flat_map(|row| row.split_whitespace().rev());
+        end.any(|word| word == "esc")
+            .then(|| claude_panel(&rows[..top], cols))
+            .flatten()
     })
 }
 
@@ -433,6 +427,18 @@ mod tests {
         assert_eq!(claude_reported_panel(&idle, 40), None);
     }
 
+    /// What is lowest has the keyboard.
+    #[test]
+    fn a_panel_under_an_editor_has_its_title() {
+        let editor = [DIALOG, "❯ Look for", DIALOG, "  ⏵⏵ auto mode on", ""];
+        for rule in [PANEL, DIALOG] {
+            let rows = screen(&[&editor[..], &[rule], &MODEL].concat());
+            let title = titled("Select model");
+            assert_eq!(claude_panel(&rows, 40), title, "{rows:#?}");
+            assert_eq!(claude_reported_panel(&rows, 40), title, "{rows:#?}");
+        }
+    }
+
     /// The rows above the screen keep the top of a tall dialog, and of those before it.
     #[test]
     fn a_dialog_whose_top_scrolled_off_has_its_title() {
@@ -470,7 +476,7 @@ mod tests {
     fn a_side_question_is_known_by_its_command_alone() {
         for (question, keys) in [
             ("  /btw Which input failed?", "  c to copy · esc to close"),
-            ("  /btw The other?  Which one", "  esc to close"),
+            ("  /btw Which one?  The other", "  esc to close"),
             ("  (+12 earlier /btw)\n  /btw Which next?", "  esc to close"),
         ] {
             for above in [&["", PANEL][..], &[WAITS, PANEL], &["❯ /btw", WAITS, ""]] {
@@ -650,14 +656,14 @@ mod tests {
         }
         // Each renderer has its own place for the line.
         for (rule, gap, waits) in [
-            (PANEL, 0, true),
-            (PANEL, 1, false),
-            (DIALOG, 0, false),
-            (DIALOG, 1, true),
-            (DIALOG, 2, false),
+            (PANEL, &[][..], true),
+            (PANEL, &[""], false),
+            (DIALOG, &[], false),
+            (DIALOG, &[""], true),
+            (DIALOG, &["", ""], false),
+            (DIALOG, &["  ⎿  Ran 2 tests"], false),
         ] {
-            let gap = [""].repeat(gap);
-            let rows = screen(&[&[WAITS][..], &gap, &[rule], &help].concat());
+            let rows = screen(&[&[WAITS][..], gap, &[rule], &help].concat());
             assert_eq!(claude_panel(&rows, 100), told(waits), "{rows:#?}");
         }
         // Claude Code says about what the person opened that Esc closes it.
@@ -701,7 +707,17 @@ mod tests {
                 "  ◯ main",
                 "  ◯ reviewer",
             ],
-            // The cursor is in the list of agents, under the person's own status line.
+            // The person's own status line and the agents are under the editor. The cursor can be
+            // in either.
+            &[
+                DIALOG,
+                "❯ Look for",
+                DIALOG,
+                "  sample on main",
+                "",
+                "  ◯ main",
+                "  ◯ reviewer",
+            ],
             &[
                 "───────────────── Look for empty input ─",
                 "❯ Look for",

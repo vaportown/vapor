@@ -300,6 +300,11 @@ fn a_wait_in_the_classic_renderer_is_told_by_its_title_too() {
         assert_eq!(session.shows(&frame), Vec::from_iter(expected), "{below}");
         assert!(session.written.text().is_empty(), "{below}");
     }
+    // Claude Code can offer choices before its first report.
+    let error = "Settings Error";
+    let choices = tall(error, 30).replace("stay in auto mode", "confirm");
+    let told = Session::new().shows(&shown(&choices));
+    assert_eq!(told, Vec::from_iter(waits(AttentionKind::Question, error)));
 }
 
 /// What scrolled off can belong to a dialog that is long gone.
@@ -344,6 +349,64 @@ fn a_panel_hides_no_question_with_words() {
         let expected = waits(AttentionKind::Question, title);
         assert_eq!(told, Vec::from_iter(expected), "{frame}");
     }
+}
+
+/// Vapor's hook holds a question for some minutes. Then Claude Code asks it in the pane, where it
+/// can wait for hours.
+// [queue.unsure]
+#[test]
+fn a_question_on_the_screen_keeps_its_own_words() {
+    let asks = |words: &str| {
+        let choices = "  ❯ 1. Old\n       Use the old one\n    2. New\n       Use the new one\n    3. Type something else";
+        let keys = "  ↑/↓ to navigate · enter to select · esc to cancel";
+        let below = format!("  Ask · Sample\n\n  {words}\n\n{choices}\n\n{keys}");
+        held("", DIALOG, &below)
+    };
+    let (parser, folder) = ("Which parser should stay?", "Which folder is the sample?");
+    let (old, new) = (&format!("answer: {parser} (Old · New)"), folder);
+    let named = &report("blocked:kind=question", old);
+    let title = base64::engine::general_purpose::STANDARD.encode(new);
+    let mut session = Session::new();
+    for (frame, expected) in [
+        // A panel can be over it. Its words are the same once the panel is closed.
+        (panel("") + named, Some(&**old)),
+        (asks(parser), None),
+        (
+            asks(folder) + &report(&format!("blocked:title={title}"), "dialog open"),
+            Some(new),
+        ),
+        (
+            asks(parser) + &report("blocked:kind=question", "Is token=fixture-value old?"),
+            Some("Is token=[redacted] old?"),
+        ),
+        // The client says what it asks next before it draws that.
+        (
+            asks(parser) + &report("blocked:kind=permission", "approve Bash: make"),
+            Some(vapor_proto::CLIENT_QUESTION),
+        ),
+        // Of two questions, the one with words counts.
+        (
+            asks(parser)
+                + &report("blocked", "dialog open")
+                + &report("blocked:kind=question:id=worker/1", old),
+            Some(old),
+        ),
+        (
+            asks(parser) + &report("blocked:kind=question", ""),
+            Some(vapor_proto::CLIENT_QUESTION),
+        ),
+    ] {
+        let expected = expected.and_then(|words| waits(AttentionKind::Question, words));
+        assert_eq!(session.shows(&frame), Vec::from_iter(expected), "{frame}");
+    }
+    // The person can answer it although Vapor has text that it couldn't send.
+    let mut session = Session::new();
+    session.pty.blocked_handoff =
+        PromptDelivery::Refused(TypedTextRefused::Control).blocked("fixture", false);
+    let expected = waits(AttentionKind::Question, old);
+    let told = session.shows(&(asks(parser) + named));
+    assert_eq!(told, Vec::from_iter(expected));
+    assert!(session.written.text().is_empty());
 }
 
 /// Vapor answers this question itself once it can read it. The title is all that a wrong picture

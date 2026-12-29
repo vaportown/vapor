@@ -1348,7 +1348,8 @@ fn above_prompt(grid: &[Vec<char>]) -> &[Vec<char>] {
 /// A menu read off the screen. An answer is never an authorization.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ScreenQuestion {
-    Answer,
+    /// The client's own question.
+    Answer(String),
     /// Claude Code waits at something that has no reader of its own. Home calls such a wait a
     /// prompt of the session, and a permission would promise choices.
     Titled(String),
@@ -1356,6 +1357,11 @@ pub(crate) enum ScreenQuestion {
 }
 
 impl ScreenQuestion {
+    /// `asks` is what the client says that it asks.
+    pub(crate) fn answer(asks: Option<&str>) -> Self {
+        Self::Answer(asks.unwrap_or(vapor_proto::CLIENT_QUESTION).to_owned())
+    }
+
     /// A title can have words of the project.
     pub(crate) fn titled(title: &str) -> Self {
         Self::Titled(vapor_core::secrets::redact_secrets(title))
@@ -1370,15 +1376,14 @@ impl ScreenQuestion {
 
     pub(crate) fn kind(&self) -> AttentionKind {
         match self {
-            Self::Answer | Self::Titled(_) => AttentionKind::Question,
+            Self::Answer(_) | Self::Titled(_) => AttentionKind::Question,
             Self::Permission(_) => AttentionKind::Permission,
         }
     }
 
     pub(crate) fn message(&self) -> &str {
         match self {
-            Self::Answer => vapor_proto::CLIENT_QUESTION,
-            Self::Titled(message) => message,
+            Self::Answer(message) | Self::Titled(message) => message,
             Self::Permission(message) => message,
         }
     }
@@ -1494,10 +1499,7 @@ impl StatusTracker {
     pub(crate) fn working_question(&mut self, visible: bool) {
         if visible != self.working_question.is_some() {
             self.working_question = visible.then(|| Status {
-                attention: Some((
-                    AttentionKind::Question,
-                    ScreenQuestion::Answer.message().into(),
-                )),
+                attention: Some((AttentionKind::Question, vapor_proto::CLIENT_QUESTION.into())),
                 ..Status::working()
             });
         }

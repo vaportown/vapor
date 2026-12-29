@@ -237,6 +237,13 @@ mod tests {
                 "",
                 "  esc to close",
             ]),
+            rows(&[
+                "⏺ These have no rule:",
+                "  /agents",
+                "  /btw Ask aside",
+                "",
+                "  esc to close",
+            ]),
             // Parts of a panel.
             rows(&open[..open.len() - 1]),
             rows(&open[1..]),
