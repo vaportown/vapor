@@ -1466,38 +1466,49 @@ fn a_question_outlives_the_session_that_asked_it() {
     assert!(open_questions(&db).is_empty());
 }
 
-fn worker_question_after_success(
+fn session_question_after_success(
     db: &VaporStore,
+    role: Role,
     expires: Option<Secs>,
 ) -> (MissionRecord, NotificationRow, NotificationRow) {
     let (mission, result) = stop_for_review(db, false);
-    let mut worker = session(&mission.id, Role::Worker, "m-w1");
-    worker.state = TaskState::Idle;
-    db.upsert_task(&worker).unwrap();
+    let mut task = session(&mission.id, role, "m-session");
+    task.state = TaskState::Idle;
+    db.upsert_task(&task).unwrap();
     let mut question = question("db");
     question.expires = expires;
     let mut content = question.content(&mission.id);
     content.refs = Refs {
-        session: Some(worker.id.clone()),
+        session: Some(task.id.clone()),
         ..Refs::default()
     };
     db.open_notification(
         by_vapor(HOST, NOW),
-        "ntf_worker",
-        "session/m-w1/ask/db",
+        "ntf_session",
+        "session/m-session/ask/db",
         content,
     )
     .unwrap()
     .unwrap();
-    let ask = db.notification("ntf_worker").unwrap().unwrap();
+    let ask = db.notification("ntf_session").unwrap().unwrap();
     (mission, result, ask)
 }
 
-// [queue.changed] A worker can post a question and go idle before the next click.
+// [queue.changed] A session can post a question and go idle before the next click.
 #[test]
 fn an_older_success_cannot_archive_a_workers_unanswered_question() {
+    archive_after_answer(Role::Worker);
+}
+
+// [missions.chat] [queue.changed]
+#[test]
+fn an_older_success_cannot_archive_the_chats_unanswered_question() {
+    archive_after_answer(Role::Chat);
+}
+
+fn archive_after_answer(role: Role) {
     let db = store();
-    let (mission, result, ask) = worker_question_after_success(&db, None);
+    let (mission, result, ask) = session_question_after_success(&db, role, None);
     let archive = Step::Answer {
         given: Given {
             action: "choose".into(),
@@ -1535,7 +1546,7 @@ fn an_older_success_cannot_archive_a_workers_unanswered_question() {
 #[test]
 fn an_expired_worker_question_retires_success_before_the_next_look() {
     let db = store();
-    let (mission, result, ask) = worker_question_after_success(&db, Some(NOW + 8));
+    let (mission, result, ask) = session_question_after_success(&db, Role::Worker, Some(NOW + 8));
     let expire = || db.notification_step(by_vapor(HOST, NOW + 8), &ask.id, &Step::Due);
     db.write_missions(|c| {
         c.exec_batch(
@@ -2455,6 +2466,36 @@ fn a_late_report_retires_the_result_but_a_replayed_entry_does_not() {
             assert!(db.needs_you().unwrap().is_empty());
             cannot_archive(&db, &m.id, &old);
         }
+    }
+}
+
+// [queue.changed] [missions.stop]
+#[test]
+fn a_personal_follow_up_retires_success_once_even_after_a_restart() {
+    for upgrade in [false, true] {
+        let db = store();
+        let (mission, result) = stop_for_review(&db, false);
+        let mut message = line(Author::Person, EntryKind::Message, "Check the other site.");
+        message.key = Some("other-site".into());
+        let id = &mission.id;
+        if upgrade {
+            let mut old = message.clone();
+            old.key =
+                Some(serde_json::to_string(&("log", &message.session, "other-site")).unwrap());
+            db.write_missions(|c| append(c, id, &old, NOW)).unwrap();
+            db.reconcile_mission_results(HOST, NOW, |_, history| {
+                matches!(history, StopHistory::Finished(changes) if !changes.is_empty())
+            }).unwrap();
+        } else {
+            db.add_to_mission(id, &message, NOW).unwrap();
+        }
+        let paused = db.mission_record(id).unwrap().unwrap();
+        assert!(!paused.done && paused.status_line.is_empty());
+        assert_eq!(paused.status, Status::Paused);
+        assert!(db.needs_you().unwrap().is_empty());
+        cannot_archive(&db, id, &result);
+        db.add_to_mission(id, &message, NOW + 1).unwrap();
+        assert_eq!(db.mission_record(id).unwrap().unwrap(), paused);
     }
 }
 

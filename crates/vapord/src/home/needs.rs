@@ -292,6 +292,15 @@ fn need(
             .map(|at| at.millis() / 1000),
         seen: row.life.updated.millis().to_string(),
     };
+    // [missions.stop] A result can survive an upgrade. Leave the saved
+    // notification, its version, and the manager's own words intact.
+    if need.kind == NeedKind::MissionResult
+        && !need.failed
+        && content.title == "Mission finished"
+        && let Some(report) = need.text.strip_prefix(&content.title)
+    {
+        need.text = format!("{}{report}", vapor_core::missions::stop::COMPLETION_TITLE);
+    }
     if row.has_question_deadline() && session_ended(refs, task.as_ref()) {
         need.text.insert_str(0, "The session ended. ");
     }

@@ -1014,18 +1014,25 @@ impl VaporStore {
         let mut removed = 0;
         // Each batch visits the next PRUNE_BATCH ids after the last one it visited,
         // so ids it keeps (fresh ones, or ones the log holds) are read once per
-        // run, never again by each later batch.
+        // run, never again by each later batch. The start has to be a condition of its
+        // own: SQLite can't seek to `?4 IS NULL OR id > ?4`, and steps over every
+        // earlier id in each batch.
         let mut after: Option<String> = None;
         loop {
+            let (start, from) = match after.as_deref() {
+                Some(last) => ("id > ?2", last),
+                None => ("id >= ?2", prefix),
+            };
             let (gone, visited, last) = self.write_tx(|conn| {
                 let rows = conn.query(
-                    "SELECT id FROM event_ids WHERE source = ?1 AND id >= ?2 AND id < ?3 \
-                     AND (?4 IS NULL OR id > ?4) ORDER BY id LIMIT ?5",
+                    &format!(
+                        "SELECT id FROM event_ids WHERE source = ?1 AND {start} AND id < ?3 \
+                         ORDER BY id LIMIT ?4"
+                    ),
                     &[
                         source.into(),
-                        prefix.into(),
+                        from.into(),
                         end.as_str().into(),
-                        after.as_deref().map_or(SqlVal::Null, SqlVal::from),
                         int(PRUNE_BATCH),
                     ],
                 )?;
@@ -1087,6 +1094,7 @@ fn seq_of(row: &SqlRow) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sqlite_ffi::QUERY_STEPS;
     use proptest::prelude::*;
     use serde_json::json;
     use vapor_events::{Draft, Origin, Retention};
@@ -1303,11 +1311,12 @@ mod tests {
         };
         store.prune_events(newest, 20).unwrap();
         VISITED.with(|v| v.borrow_mut().clear());
-        let batches = std::cell::Cell::new(0);
+        QUERY_STEPS.set(0);
+        let steps = std::cell::RefCell::new(Vec::new());
         let removed = store
             .prune_event_ids_until("daemon", "report/", 500, &|| {
-                batches.set(batches.get() + 1);
-                assert!(batches.get() <= 6, "a batch read the kept ids again");
+                steps.borrow_mut().push(QUERY_STEPS.replace(0));
+                assert!(steps.borrow().len() <= 6, "a batch read the kept ids again");
                 false
             })
             .unwrap();
@@ -1318,6 +1327,13 @@ mod tests {
         let visited = VISITED.with(|v| v.borrow().clone());
         assert!(visited.iter().all(|n| *n <= PRUNE_BATCH), "{visited:?}");
         assert_eq!(visited.iter().sum::<u64>(), fresh + 5, "each id read once");
+        // The returned rows hide the ids SQLite steps over on its way to them.
+        let steps = steps.into_inner();
+        assert!(steps.len() == 5 && steps[0] > PRUNE_BATCH, "{steps:?}");
+        assert!(
+            steps.iter().all(|n| *n <= steps[0] * 11 / 10),
+            "a later batch stepped over the ids before it: {steps:?}"
+        );
     }
 
     #[test]

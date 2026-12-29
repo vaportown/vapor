@@ -1060,26 +1060,30 @@ pub fn finished(mission: &MissionRecord, manager: &Manager) -> bool {
         && !manager.has_pending_work()
 }
 
-/// [missions.stop] A worker can start another turn in its pane before the
-/// manager sees it. Activity in the mission chat alone keeps the result.
+/// [missions.stop] [missions.chat] A session can start another turn before
+/// the manager sees it. A busy chat holds the result without undoing the stop.
 pub fn finished_with_sessions(
     mission: &MissionRecord,
     manager: &Manager,
     session: impl Fn(&str) -> Option<SessionState>,
 ) -> bool {
+    let busy = |id: &str| {
+        matches!(
+            session(id),
+            Some(
+                SessionState::Working
+                    | SessionState::NeedsYou
+                    | SessionState::WaitingForUsage { .. }
+            )
+        )
+    };
     finished(mission, manager)
+        && !mission.chat.as_deref().is_some_and(busy)
         && !manager.workers.iter().any(|w| {
             // A reopen keeps the worker's session ID. The manager adopts
             // that pane on its next pass, unless it is closing the old one.
             matches!(w.stage, Stage::Open | Stage::Ended { closing: false, .. })
-                && matches!(
-                    w.session.as_deref().and_then(&session),
-                    Some(
-                        SessionState::Working
-                            | SessionState::NeedsYou
-                            | SessionState::WaitingForUsage { .. }
-                    )
-                )
+                && w.session.as_deref().is_some_and(busy)
         })
 }
 
@@ -2125,6 +2129,11 @@ impl<'a> Work<'a> {
             Some(run_at.saturating_add(((now - run_at) / every + 1).saturating_mul(every)));
         if !self.step.manager.plan.judge && self.step.manager.look_at == Some(run_at) {
             self.step.manager.look_at = self.step.run_at;
+        }
+        // [missions.stop] A final report waiting for the chat must not cost
+        // another scheduled check. Keep the next tick if the brief changes.
+        if self.chat_holds_result() {
+            return;
         }
         if self.step.manager.plan.judge {
             let manager = &mut self.step.manager;

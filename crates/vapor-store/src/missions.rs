@@ -407,7 +407,7 @@ fn get(conn: &SqliteConn, id: &str) -> Result<MissionRecord, String> {
 }
 
 /// [queue.changed] The same check runs on a peer observation and under
-/// the writer lock before a success can clear any worker's question.
+/// the writer lock before a success can clear any session's question.
 pub(crate) fn reviewable(
     conn: &SqliteConn,
     id: &str,
@@ -424,13 +424,12 @@ pub(crate) fn reviewable(
     {
         return Ok(false);
     }
-    // A worker can leave a question in the mailbox while its pane is idle.
-    // Mission chat is independent of worker assignments.
+    // [missions.chat] A question from the chat or a worker can outlive its pane.
     Ok(conn
         .query_cached(
             "SELECT 1 FROM notifications WHERE mission=?1 AND state<>'resolved'
-         AND need='question' AND session IS NOT NULL AND session IS NOT ?2 LIMIT 1",
-            &[id.into(), mission.chat.into()],
+         AND need='question' AND session IS NOT NULL LIMIT 1",
+            &[id.into()],
         )?
         .is_empty())
 }
@@ -523,8 +522,8 @@ fn append(conn: &SqliteConn, id: &str, new: &NewEntry, now: Secs) -> Result<u64,
     append_with_key(conn, id, new, new.key.clone(), now).map(|(seq, _)| seq)
 }
 
-// [missions.stop] Reports outside the manager's turn can arrive after its
-// final decision. Replaying an entry it already read changes nothing.
+// [missions.stop] A new request from the person or a late report supersedes
+// a final decision. Replaying an entry the manager read changes nothing.
 fn append_report(
     conn: &SqliteConn,
     host: &str,
@@ -535,8 +534,9 @@ fn append_report(
 ) -> Result<u64, String> {
     let (seq, added) = append_with_key(conn, id, new, key, now)?;
     if added
-        && matches!(new.author, Author::Worker | Author::Chat | Author::Vapor)
-        && matches!(new.kind, EntryKind::Problem | EntryKind::Result)
+        && ((new.author == Author::Person && new.kind == EntryKind::Message)
+            || (matches!(new.author, Author::Worker | Author::Chat | Author::Vapor)
+                && matches!(new.kind, EntryKind::Problem | EntryKind::Result)))
         && conn.execute_cached(
             "UPDATE missions SET done=0,status_line='' WHERE id=?1 AND status='paused' AND done=1",
             &[id.into()],
@@ -1302,6 +1302,7 @@ impl VaporStore {
                         "SELECT seq, CASE WHEN kind='decision' THEN text END
                          FROM mission_log WHERE mission_id=?1 AND seq>?2 AND (
                            (author IN ('worker','chat','vapor') AND kind IN ('problem','result'))
+                           OR (author='person' AND kind='message')
                            OR (author='person' AND kind='decision' AND request_id IS NULL))",
                         &[id.into(), row.get_u64(2).into()],
                     )?
