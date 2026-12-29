@@ -132,6 +132,7 @@ async fn a_line_follows_the_pull_request_from_its_first_check_to_its_end() {
         auto_merge: false,
         in_merge_queue: false,
         conflicting: false,
+        action_required: Some(false),
         review: None,
     };
     let forge = Arc::new(OnePull(Mutex::new((pull, Vec::new()))));

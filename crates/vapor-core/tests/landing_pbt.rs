@@ -31,6 +31,7 @@ fn arb_bucket() -> impl Strategy<Value = Bucket> {
         1 => Just(Bucket::Fail),
         1 => Just(Bucket::Skipping),
         1 => Just(Bucket::Cancel),
+        1 => Just(Bucket::ActionRequired),
     ]
 }
 
@@ -58,10 +59,11 @@ fn arb_pr() -> impl Strategy<Value = PrView> {
         prop::bool::weighted(0.15),
         prop::bool::weighted(0.1),
         prop::bool::weighted(0.1),
+        prop_oneof![8 => Just(Some(false)), 1 => Just(Some(true)), 1 => Just(None)],
         prop_oneof![8 => Just(None), 1 => Just(Some(ReviewBlock::ChangesRequested)), 1 => Just(Some(ReviewBlock::Required))],
     )
         .prop_map(
-            |(state, draft, sha, label, auto_merge, in_merge_queue, conflicting, review)| PrView {
+            |(state, draft, sha, label, auto_merge, in_merge_queue, conflicting, action_required, review)| PrView {
                 base_ref: "main".into(),
                 state,
                 draft,
@@ -71,6 +73,7 @@ fn arb_pr() -> impl Strategy<Value = PrView> {
                 auto_merge,
                 in_merge_queue,
                 conflicting,
+                action_required,
                 review,
             },
         )
@@ -394,6 +397,11 @@ proptest! {
                                 prop_assert_eq!(state.phase, LandingPhase::Failed);
                                 prop_assert_eq!(&state.head_sha, sha);
                                 prop_assert!(!state.required_ready);
+                            }
+                            Some(Line::WorkflowAction { sha }) => {
+                                prop_assert_eq!(&state.head_sha, sha);
+                                prop_assert!(!state.required_ready);
+                                prop_assert_eq!(&state.detail, vapor_core::landing::WORKFLOW_ACTION);
                             }
                             Some(Line::MergeFailed { sha } | Line::Conflicting { sha }) => {
                                 prop_assert!(state.phase == LandingPhase::Checking || state.timed_out());

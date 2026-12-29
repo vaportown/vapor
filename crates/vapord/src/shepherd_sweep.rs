@@ -269,7 +269,10 @@ pub(crate) fn collect_and_evaluate(
                     }
                     rows.into_iter()
                         .map(|row| {
-                            let detail = if matches!(row.phase.as_str(), "failed" | "checking") {
+                            let detail = if matches!(
+                                row.phase.as_str(),
+                                "failed" | "checking" | "merging"
+                            ) {
                                 serde_json::from_str::<vapor_core::landing::LandingState>(
                                     &row.state_json,
                                 )
