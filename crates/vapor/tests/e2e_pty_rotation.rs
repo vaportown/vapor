@@ -14575,8 +14575,9 @@ cat handoffs/* >> received 2>/dev/null || :
             recorded: false,
             status: "busy",
             then: "sleep 3\n: > refused-again\nrefuses\nsays idle",
-            takes: "[ -e refused-again ] || exit 4\nstty -echo\ncat idle\n\
-                    IFS= read -r line || exit 3\nprintf '%s' \"$line\" > received\n",
+            // Vapor starts a client again that ends at once. One that came too early says so.
+            takes: "[ -e refused-again ] && early= || early='Too early: '\nstty -echo\ncat idle\n\
+                    IFS= read -r line || exit 3\nprintf '%s' \"$early$line\" > received\n",
             ..AtLimit::after(&history)
         };
         let (given, limits) = session.run("open-agent-old-words");
