@@ -155,6 +155,9 @@ enum LiveNeeds {
 
 /// A part, and the key of the lines that belong to one of its items.
 type Item = (Which, String);
+/// The inputs that arrived together with this one. A single type keeps a single copy of all that
+/// happens to an input in the program.
+type More<'a> = std::iter::Peekable<std::vec::Drain<'a, Input>>;
 
 /// The column beside the list. A pointed or selected item takes the place of the feed.
 #[derive(Debug, Default)]
@@ -1898,16 +1901,10 @@ impl Screen {
 
     /// Only the guard uses the arrival time. Timers keep running while input waits.
     pub(crate) fn input_at(&mut self, input: Input, ms: u64, arrived: u64) {
-        self.input_with(input, ms, arrived, &mut std::iter::empty().peekable());
+        self.input_with(input, ms, arrived, &mut Vec::new().drain(..).peekable());
     }
 
-    fn take(
-        &mut self,
-        input: Input,
-        ms: u64,
-        arrived: u64,
-        more: &mut std::iter::Peekable<impl Iterator<Item = Input>>,
-    ) {
+    fn take(&mut self, input: Input, ms: u64, arrived: u64, more: &mut More) {
         self.ms = ms;
         if matches!(input, Input::Key(_) | Input::Paste(_) | Input::Tap { .. }) {
             self.last_key = arrived;

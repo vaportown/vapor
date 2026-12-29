@@ -92,13 +92,7 @@ const BACK: &str = "selection/back";
 const ALL: &str = "selection/all";
 
 impl Screen {
-    pub(crate) fn input_with(
-        &mut self,
-        input: Input,
-        ms: u64,
-        arrived: u64,
-        more: &mut std::iter::Peekable<impl Iterator<Item = Input>>,
-    ) {
+    pub(crate) fn input_with(&mut self, input: Input, ms: u64, arrived: u64, more: &mut More) {
         match input {
             Input::Press { col, row } => self.press((col, row), ms, arrived),
             // A slow connection brings many at once, and only the last place counts.
@@ -216,7 +210,7 @@ impl Screen {
         self.selection.beside = false;
         let (col, row) = cell;
         let tap = Input::Tap { col, row };
-        self.take(tap, ms, arrived, &mut std::iter::empty().peekable());
+        self.take(tap, ms, arrived, &mut Vec::new().drain(..).peekable());
         if !self.field().is_some_and(|field| field.is_held()) {
             return;
         }
