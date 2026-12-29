@@ -242,6 +242,26 @@ fn a_turn_that_the_login_includes_goes_on() {
     }
 }
 
+// [limit.wait] Vapor stopped a paid turn, and it goes on there once the login has room again. The
+// more often that login had none after all, the longer Vapor waits. A look after an agent keeps
+// that count.
+#[test]
+fn a_look_after_an_agent_keeps_how_often_the_login_had_no_room() {
+    for hidden in elsewhere(CLAUDE_IDLE) {
+        let mut session = Paying::new();
+        session.records(2126, &["Look for empty input.", "call", "result"]);
+        assert!(session.escapes("", &with_credits(CLAUDE_WORKING)));
+        assert!(!session.escapes("", CLAUDE_IDLE));
+        let enters = &session.client.enters_written;
+        enters.set(enters.get() + 1);
+        assert!(!session.escapes("", CLAUDE_WORKING));
+        assert_eq!(session.client.paid.again(), 1);
+        assert!(!session.escapes(keys_to(&hidden), &hidden), "{hidden:?}");
+        assert!(!session.escapes("\x1b[A\r", CLAUDE_WORKING), "{hidden:?}");
+        assert_eq!(session.client.paid.again(), 1, "{hidden:?}");
+    }
+}
+
 // [limit.wait] Escape stops the agent whose transcript is open. The conversation's own turn goes on
 // with paid credits behind it, and Vapor stops that one once the person is back.
 #[test]
